@@ -28,6 +28,7 @@ import type {
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -88,6 +89,7 @@ export function emitFreeCallFallback(
     /** Per-language veto on a name guess — see
      *  `ScopeResolver.isGlobalNameFallbackPlausible`. */
     readonly isGlobalNameFallbackPlausible?: ScopeResolver['isGlobalNameFallbackPlausible'];
+    readonly isBareConstructorCandidatePlausible?: ScopeResolver['isBareConstructorCandidatePlausible'];
     readonly resolveQualifiedConstructor?: ScopeResolver['resolveQualifiedConstructor'];
     readonly resolutionConfig?: unknown;
     /** Raw source lookup handed to `isGlobalNameFallbackPlausible` (optional). */
@@ -206,6 +208,38 @@ export function emitFreeCallFallback(
     parsedByPathMemo ??= new Map(parsedFiles.map((p) => [p.filePath, p]));
     return (filePath) => parsedByPathMemo!.get(filePath);
   };
+  function refusesGlobalName(
+    parsed: ParsedFile,
+    site: ReferenceSite,
+    candidate: SymbolDefinition,
+  ): boolean {
+    // A named import cannot bind a declaration proven private to another module.
+    const importsPrivateDeclaration =
+      candidate.filePath !== parsed.filePath &&
+      candidate.isExported === false &&
+      parsed.parsedImports.some(
+        (imported) =>
+          (imported.kind === 'named' || imported.kind === 'alias') &&
+          imported.localName === site.name,
+      );
+    return (
+      scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
+      scopes.nameFallbackFiles?.has(candidate.filePath) === false ||
+      importsPrivateDeclaration ||
+      refusedWildcardCandidate(scopes, site, candidate.nodeId) ||
+      // Re-exports publish names without binding them in the barrel.
+      scopes.moduleExports?.isReexported(parsed.filePath, site.name) ||
+      options.isGlobalNameFallbackPlausible?.({
+        scopes,
+        callerParsed: parsed,
+        candidate,
+        resolutionConfig: options.resolutionConfig,
+        parsedFileOf: parsedFileByPath(),
+        sourceTextOf: options.sourceTextOf,
+        site: { name: site.name, rawQualifiedName: site.rawQualifiedName, inScope: site.inScope },
+      }) === false
+    );
+  }
   // Per-pass memo of pickUniqueGlobalCallable's post-filter candidate list,
   // keyed (simpleName, callerFilePath). Only created when no per-caller
   // visibility filter applies (the list is then a pure function of name+file —
@@ -405,6 +439,7 @@ export function emitFreeCallFallback(
       // Language visibility vetoes the constructed TYPE (Class/Struct), not a
       // Constructor child — Go refuses any `qualifiedName` containing `.`.
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
+      let invisibleConstructor = false;
       let resolution: UnqualifiedCallResolution | undefined;
       if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
@@ -492,6 +527,15 @@ export function emitFreeCallFallback(
           }
         }
         if (classDef !== undefined && classDef.type !== 'Interface') {
+          invisibleConstructor =
+            site.rawQualifiedName === undefined &&
+            options.isBareConstructorCandidatePlausible?.({
+              callerParsed: parsed,
+              candidate: classDef,
+              workspaceParsedFiles: parsedFiles,
+              site,
+              resolutionConfig: options.resolutionConfig,
+            }) === false;
           writtenDefinition = classDef;
           // Most languages link `Type(...)` to the explicit Constructor def
           // when one exists (else the Class). Languages that model the call
@@ -956,57 +1000,24 @@ export function emitFreeCallFallback(
         fnDefFromGlobalNameFallback = fnDef !== undefined;
         if (fnDef !== undefined) globalFallbackVetoTarget = fnDef;
       }
-      if (fnDefFromGlobalNameFallback && fnDef !== undefined) {
-        // An explicit named import cannot bind a declaration proven private
-        // to another module. In particular, a rejected named import must not
-        // reappear as a name guess to a class member or nested function.
-        // Unknown export evidence (e.g. dynamic module exports) keeps the
-        // existing fallback behavior.
-        const vetoCandidate = globalFallbackVetoTarget ?? fnDef;
-        const importsPrivateDeclaration =
-          vetoCandidate.filePath !== parsed.filePath &&
-          vetoCandidate.isExported === false &&
-          parsed.parsedImports.some(
-            (imported) =>
-              (imported.kind === 'named' || imported.kind === 'alias') &&
-              imported.localName === site.name,
-          );
-        if (
-          scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
-          scopes.nameFallbackFiles?.has(vetoCandidate.filePath) === false ||
-          importsPrivateDeclaration ||
-          refusedWildcardCandidate(scopes, site, vetoCandidate.nodeId) ||
-          // Re-exports publish names without binding them in the barrel.
-          scopes.moduleExports?.isReexported(parsed.filePath, site.name) ||
-          options.isGlobalNameFallbackPlausible?.({
-            scopes,
-            callerParsed: parsed,
-            candidate: vetoCandidate,
-            resolutionConfig: options.resolutionConfig,
-            parsedFileOf: parsedFileByPath(),
-            sourceTextOf: options.sourceTextOf,
-            site: {
-              name: site.name,
-              rawQualifiedName: site.rawQualifiedName,
-              inScope: site.inScope,
-            },
-          }) === false
-        ) {
-          // The language proved this call impossible. Mark the site handled so
-          // `emit-references` does not substitute its own looser guess for the
-          // edge we just refused — the point is no edge, not a different one.
-          options.recordResolutionOutcome?.({
-            kind: 'fallback-refused',
-            candidateId: fnDef.nodeId,
-            language: options.language,
-            phase: 'free-call-fallback',
-            filePath: parsed.filePath,
-            name: site.name,
-            range: site.atRange,
-          });
-          handledSites.add(siteKey(parsed.filePath, site));
-          continue;
-        }
+      if (
+        fnDef !== undefined &&
+        (invisibleConstructor ||
+          (fnDefFromGlobalNameFallback &&
+            refusesGlobalName(parsed, site, globalFallbackVetoTarget ?? fnDef)))
+      ) {
+        // A proven refusal also prevents a later reference pass from substituting a looser guess.
+        options.recordResolutionOutcome?.({
+          kind: 'fallback-refused',
+          candidateId: fnDef.nodeId,
+          language: options.language,
+          phase: 'free-call-fallback',
+          filePath: parsed.filePath,
+          name: site.name,
+          range: site.atRange,
+        });
+        handledSites.add(siteKey(parsed.filePath, site));
+        continue;
       }
       if (fnDef === undefined) {
         // A class called with ordinary call syntax still names its type, even
@@ -1185,7 +1196,7 @@ export function emitFreeCallFallback(
         const preciseHere = fnDefFromGlobalNameFallback
           ? undefined
           : {
-              confidence: 0.85,
+              confidence: EdgeConfidence.resolvedFreeCall,
               // Match legacy DAG's reason convention so consumers that
               // assert `reason === 'import-resolved'` keep working. The
               // construction-site marker is opt-in for the same reason.
@@ -1216,7 +1227,7 @@ export function emitFreeCallFallback(
             targetId: tgtGraphId,
             type: 'CALLS',
             // Guess values as placeholders; decided at flush from `precise`.
-            confidence: 0.5,
+            confidence: EdgeConfidence.globalNameFallback,
             reason: GLOBAL_NAME_FALLBACK_REASON,
           },
         });

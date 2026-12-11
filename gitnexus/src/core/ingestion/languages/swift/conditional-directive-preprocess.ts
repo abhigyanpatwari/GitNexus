@@ -281,3 +281,41 @@ export function preprocessSwiftConditionalDirectives(sourceText: string): string
 
   return blankedAny ? parts.join('') : sourceText;
 }
+
+/** A conditional-compilation directive line and the string index it starts at. */
+export interface SwiftDirectiveLine {
+  readonly offset: number;
+  /** The directive without its indentation, for example `#if DEBUG`. */
+  readonly text: string;
+}
+
+/**
+ * Every `#if` / `#elseif` / `#else` / `#endif` line of `sourceText`, wherever it
+ * nests, found with the same literal and comment tracking as the blanking
+ * above. Blanking removes nested directives from the parsed tree, so a
+ * consumer that needs the branch a declaration sits in reads them from the
+ * text that was parsed instead. Offsets index the string, and blanking
+ * preserves its length.
+ */
+export function swiftDirectiveLines(sourceText: string): SwiftDirectiveLine[] {
+  const lines: SwiftDirectiveLine[] = [];
+  if (!HAS_CONDITIONAL_DIRECTIVE_HINT.test(sourceText)) return lines;
+  const state: SwiftPreprocessScanState = {
+    blockCommentDepth: 0,
+    multilineStringPounds: null,
+    braceDepth: 0,
+  };
+  let offset = 0;
+  // Alternating [line, terminator, line, ...]: offsets advance over both.
+  for (const [index, part] of sourceText.split(/(\r\n|\n|\r)/).entries()) {
+    if (index % 2 === 0) {
+      const insideLiteralOrComment =
+        state.multilineStringPounds !== null || state.blockCommentDepth > 0;
+      if (!insideLiteralOrComment && SWIFT_CONDITIONAL_DIRECTIVE_RE.test(part))
+        lines.push({ offset, text: part.trim() });
+      scanSwiftLine(part, state);
+    }
+    offset += part.length;
+  }
+  return lines;
+}

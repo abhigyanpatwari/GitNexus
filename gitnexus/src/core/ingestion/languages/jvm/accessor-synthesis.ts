@@ -6,6 +6,7 @@
  */
 import type Parser from 'tree-sitter';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import { toZeroBasedLine } from '../../utils/line-base.js';
 
 export type SyntheticVisibility = 'public' | 'protected' | 'private' | 'package';
@@ -260,7 +261,7 @@ function emitPlannedAccessors(args: {
       sourceId: args.ownerId,
       targetId: nodeId,
       type: 'HAS_METHOD',
-      confidence: 1.0,
+      confidence: EdgeConfidence.memberOwnership,
       reason: acc.kind === 'getter' ? `${args.synthetic}-getter` : `${args.synthetic}-setter`,
     });
   }

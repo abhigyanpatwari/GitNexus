@@ -23,7 +23,12 @@ import fs from 'fs';
 import path from 'path';
 import { stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { getGlobalDir } from './global-dir.js';
-import { GITNEXUS_DIR, INDEX_METADATA_FILE, LBUG_DIRECTORY } from './storage-constants.js';
+import {
+  GITNEXUS_DIR,
+  INDEX_METADATA_FILE,
+  LEGACY_METADATA_FILE,
+  LBUG_DIRECTORY,
+} from './storage-constants.js';
 import { slotNameForCanonicalPath, STORAGE_PATH_ENV, STORAGE_ROOT_ENV } from './storage-slot.js';
 import type { RepoMeta } from './repo-meta.js';
 
@@ -240,9 +245,12 @@ export const storeRootOfCheckoutSlot = (storagePath: string): string | null => {
 // small; add eviction if a process ever tracks thousands of slots.
 const recordedGraphCache = new Map<string, { key: string; recorded: unknown }>();
 
-const readRecordedGraphPath = (slot: string): unknown => {
+const readRecordedGraphPath = (
+  slot: string,
+  filename: typeof INDEX_METADATA_FILE | typeof LEGACY_METADATA_FILE = INDEX_METADATA_FILE,
+): unknown => {
   const root = path.resolve(slot);
-  const metaPath = path.resolve(root, INDEX_METADATA_FILE);
+  const metaPath = path.resolve(root, filename);
   const rel = path.relative(root, metaPath);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
   const cached = recordedGraphCache.get(metaPath);
@@ -283,6 +291,7 @@ const readRecordedGraphPath = (slot: string): unknown => {
 export const resolveGraphPath = (
   storagePath: string,
   metadata?: Pick<RepoMeta, 'graphPath'>,
+  options?: { allowLegacyMirror?: boolean },
 ): string => {
   const own = path.join(storagePath, LBUG_DIRECTORY);
   let recorded: unknown;
@@ -290,8 +299,22 @@ export const resolveGraphPath = (
     // Capability readers already loaded this receipt; validate that same
     // snapshot without another stat, read, or parse on the status hot path.
     recorded = metadata === undefined ? readRecordedGraphPath(storagePath) : metadata.graphPath;
-  } catch {
-    return own;
+  } catch (error) {
+    if (
+      !options?.allowLegacyMirror ||
+      metadata !== undefined ||
+      (error as NodeJS.ErrnoException).code !== 'ENOENT'
+    )
+      return own;
+    try {
+      // Recovery can register a mirror-only pin. A present but unreadable
+      // primary must never select a stale mirror, even on a warm cache.
+      if (fs.lstatSync(path.join(storagePath, INDEX_METADATA_FILE), { throwIfNoEntry: false }))
+        return own;
+      recorded = readRecordedGraphPath(storagePath, LEGACY_METADATA_FILE);
+    } catch {
+      return own;
+    }
   }
   if (typeof recorded !== 'string') return own;
   if (/^lbug\.generation\.[a-f0-9]{32}$/.test(recorded)) {

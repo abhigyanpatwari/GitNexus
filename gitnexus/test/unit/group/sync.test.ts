@@ -1385,7 +1385,7 @@ describe('syncGroup windowed manifest resolution (issue #2189 / PR #2191 review)
       // Two extraction leases (one per repo, released after extraction), then
       // one window lease (app-repo-1) acquired before app-repo-2's window init
       // threw. The window finally released it — no leaked lease.
-      expect(releaseSpies.length).toBe(3);
+      expect(releaseSpies).toHaveLength(3);
       for (const release of releaseSpies) expect(release).toHaveBeenCalled();
     } finally {
       initSpy.mockRestore();

@@ -143,7 +143,7 @@ describe('JavaWorkspaceExtractor', () => {
     ]);
   });
 
-  async function extractNamed(names: string[]) {
+  function extractNamed(names: string[]) {
     return extractJavaWorkspaceLinks(
       Object.fromEntries(names.map((name) => [name, name])),
       new Map(names.map((name) => [name, path.join(tmpDir, name)])),

@@ -20,7 +20,7 @@ import {
   importAlignsWithDeclaredNamespaces,
 } from '../../../../src/core/ingestion/languages/csharp/namespace-gate.js';
 import { csharpScopeResolver } from '../../../../src/core/ingestion/languages/csharp/scope-resolver.js';
-import type { CSharpProjectConfig } from '../../../../src/core/ingestion/language-config.js';
+import type { CSharpProjectConfig } from '../../../../src/core/ingestion/languages/csharp/project-scan.js';
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
 
 function importsFor(src: string): ParsedImport[] {
@@ -630,6 +630,45 @@ describe('loadCsharpResolutionConfig — one-pass namespace scan (#1881)', () =>
       expect([...ns.rootNamespaces!].sort()).toEqual(['Alpha', 'Beta', 'Gamma', 'MyApp']);
       expect(config.csharpConfigs).toHaveLength(1);
       expect(config.csharpConfigs[0]!.rootNamespace).toBe('MyApp');
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reports incomplete namespaces when a compiled source is a symlink', async () => {
+    const root = await makeTempRepo({
+      'App/App.csproj':
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>',
+      'Shared/Linked.code': 'namespace Vendor.Proto; public class Color {}',
+      'App/Painter.cs': 'class Painter { public Vendor.Proto.Color Paint() => new(); }',
+    });
+    try {
+      await fsp.symlink('../Shared/Linked.code', path.join(root, 'App', 'Linked.cs'));
+      const config = await loadCsharpResolutionConfig(root);
+      expect(config.namespaces?.truncated).toBe(true);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['', 'Actual'],
+    ['<PropertyGroup><RootNamespace>Live.Name</RootNamespace></PropertyGroup>', 'Live.Name'],
+  ])('ignores a commented project root before %s', async (setting, expected) => {
+    const project =
+      '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>';
+    // Split the opening comment delimiter across the stream boundary.
+    const xml =
+      project.padEnd(65534) +
+      '<!--<RootNamespace>Old.Name</RootNamespace>' +
+      ' '.repeat(65536) +
+      '-->' +
+      setting +
+      '</Project>';
+    const root = await makeTempRepo({ 'Actual.csproj': xml });
+    try {
+      const config = await loadCsharpResolutionConfig(root);
+      expect(config.csharpConfigs.map(({ rootNamespace }) => rootNamespace)).toEqual([expected]);
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
     }

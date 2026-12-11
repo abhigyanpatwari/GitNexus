@@ -9,7 +9,7 @@ import {
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
+import { interpretPythonImport, interpretPythonTypeBinding, PY_NAME } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 
@@ -29,6 +29,14 @@ const CONDITIONAL = new Set([
 ]);
 /** A string annotation (PEP 484 forward reference): Python evaluates it later. */
 const isQuoted = (text: string): boolean => /^(["']).*\1$/s.test(text);
+
+const DEFERRED_NAME_RE = new RegExp(PY_NAME, 'gu');
+
+/** Deferred unions look up their arms and any enclosing typing constructors. */
+function deferredUnionNames(spelling: string): readonly string[] {
+  if (!spelling.includes('|') && !spelling.includes(',')) return [];
+  return Array.from(spelling.matchAll(DEFERRED_NAME_RE), (found) => found[0]);
+}
 
 interface Environment {
   node: SyntaxNode;
@@ -652,8 +660,13 @@ export function applyPythonLexicalBindings(
         if (lookedUp && (futureAnnotations || isQuoted(written) || isQuoted(lookedUp))) {
           const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
           const [head = ''] = unquoted.split(/[.[]/, 1);
-          if (boundAfter(lookupEnv, head.trim(), mapRange(range(node))))
+          const at = mapRange(range(node));
+          if (
+            boundAfter(lookupEnv, head.trim(), at) ||
+            deferredUnionNames(written).some((name) => boundAfter(lookupEnv, name, at))
+          ) {
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
+          }
         }
       }
       return { ...referenceMatch, ...extra };

@@ -114,15 +114,22 @@ export function composeFrameworkRoutePaths(
 export function resolveFrameworkRoutePaths(
   files: readonly FrameworkRouteFacts[],
   resolveImportTargets: FrameworkImportResolver,
+  acceptsOptionalParameters?: (importer: string) => boolean,
 ): FrameworkRoute[] {
-  return composeFrameworkRoutePaths(resolveFrameworkRouteFacts(files, resolveImportTargets));
+  return composeFrameworkRoutePaths(
+    resolveFrameworkRouteFacts(files, resolveImportTargets, acceptsOptionalParameters),
+  );
 }
 
 /** The same function identity intentionally groups JS/TS/TSX facts together. */
-export const resolveProjectFrameworkRouteFacts: NonNullable<
-  LanguageProvider['resolveRouteFacts']
-> = (files, context) =>
+type RouteFactInputs = Parameters<NonNullable<LanguageProvider['resolveRouteFacts']>>;
+export const resolveProjectFrameworkRouteFacts = (
+  files: RouteFactInputs[0],
+  context: RouteFactInputs[1],
+  acceptsOptionalParameters?: (importer: string) => boolean,
+) =>
   resolveFrameworkRoutePaths(
     files.map(({ facts }) => facts as FrameworkRouteFacts),
     context.resolveImportTargets,
+    acceptsOptionalParameters,
   );

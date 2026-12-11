@@ -9,6 +9,8 @@
  * size of the module rather than its number of directories or files.
  */
 
+import { compareCodeUnits } from '../../lib/utils.js';
+
 /** One page of a split module. */
 export interface ModulePart {
   /**
@@ -33,7 +35,8 @@ interface Directory {
   tokens: number;
 }
 
-const directoriesOf = (file: string): string[] => file.replace(/\\/g, '/').split('/').slice(0, -1);
+const directoriesOf = (file: string): string[] =>
+  file.replaceAll('\\', '/').split('/').slice(0, -1);
 
 /** Number of leading directories every file shares. */
 function sharedDepth(files: readonly string[]): number {
@@ -53,13 +56,12 @@ function sharedDepth(files: readonly string[]): number {
   return shared.length;
 }
 
-const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-const byName = (a: Directory, b: Directory): number => compare(a.name, b.name);
+const byName = (a: Directory, b: Directory): number => compareCodeUnits(a.name, b.name);
 
 /** `a`, `a, b`, or `a … z` for directories sharing a page, in name order. */
 function sharedPageName(directories: readonly Directory[]): string {
   const first = directories[0].name;
-  const last = directories[directories.length - 1].name;
+  const last = directories.at(-1).name;
   if (directories.length === 1) return first;
   return directories.length === 2 ? `${first}, ${last}` : `${first} … ${last}`;
 }
@@ -90,7 +92,7 @@ export function splitModuleByDirectory(
     const pages: string[][] = [];
     let page: string[] = [];
     let pageTokens = 0;
-    for (const file of [...list].sort(compare)) {
+    for (const file of [...list].sort(compareCodeUnits)) {
       const tokens = tokensOf(file);
       if (page.length > 0 && pageTokens + tokens > budget) {
         pages.push(page);

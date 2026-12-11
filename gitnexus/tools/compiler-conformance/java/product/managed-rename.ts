@@ -70,13 +70,14 @@ for (const entry of cases) {
 test('refuses rename when the Java grammar cannot inventory Unicode escapes', async () => {
   const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.Java)!;
   await assert.rejects(
-    async () =>
+    Promise.resolve().then(() =>
       resolver.languageProvider.rename!.parseSource({
         filePath: 'model.java',
         content: String.raw`class Model { void t\u0061rget() {} }`,
         languageProvider: resolver.languageProvider,
         scopeResolver: resolver,
       }),
+    ),
     { code: 'parse_error' },
   );
 });

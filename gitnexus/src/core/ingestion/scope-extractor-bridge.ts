@@ -47,7 +47,11 @@ export function extractParsedFile(
   cachedTree?: unknown,
   source:
     | ScopeCaptureSourceKind
-    | { sourceKind?: ScopeCaptureSourceKind; parseContext?: string } = 'full-file',
+    | {
+        sourceKind?: ScopeCaptureSourceKind;
+        parseContext?: string;
+        originalText?: string;
+      } = 'full-file',
   notebookSegments?: readonly NotebookLineSegment[],
   lineOffset?: number,
   scriptLanguage?: string,
@@ -59,16 +63,24 @@ export function extractParsedFile(
     // A provider that rewrites source before parsing must see the same text
     // here that the parse worker fed tree-sitter, or the two halves of the
     // pipeline analyze different programs. Only the cache-miss path re-parses;
-    // with a cached tree the emitter ignores the text. The transform is
-    // length-preserving, so every offset still indexes the original.
+    // with a cached tree the emitter parses nothing, though it may still read
+    // the text. The transform is length-preserving, so every offset still
+    // indexes the original.
     const parseText =
       cachedTree === undefined
         ? (provider.preprocessSource?.(sourceText, filePath) ?? sourceText)
         : sourceText;
+    // The emitter reads the text before the rewrite where the rewrite discards
+    // something it needs. A caller that already rewrote it passes that text;
+    // when nothing was rewritten here the emitter's text is already the original.
+    const originalText =
+      (typeof source === 'string' ? undefined : source.originalText) ??
+      (parseText === sourceText ? undefined : sourceText);
     const captures = provider.emitScopeCaptures(parseText, filePath, cachedTree, {
       ...(typeof source === 'string'
         ? { sourceKind: source }
         : { ...source, sourceKind: source.sourceKind ?? 'full-file' }),
+      ...(originalText !== undefined ? { originalText } : {}),
       ...(scriptLanguage !== undefined ? { scriptLanguage } : {}),
       ...(notebookSegments ? { notebookSegments } : {}),
       ...(lineOffset !== undefined ? { lineOffset } : {}),
@@ -76,6 +88,13 @@ export function extractParsedFile(
     });
     return extractScope(captures, filePath, provider);
   } catch (err) {
+    // Callers drain the capture side channel only for a produced ParsedFile,
+    // so discard whatever the capture pass recorded before the failure.
+    try {
+      provider.collectCaptureSideChannel?.(filePath);
+    } catch {
+      // The extraction failure below is the one to report.
+    }
     const message = `scope extraction failed for ${filePath}: ${
       err instanceof Error ? err.message : String(err)
     }`;

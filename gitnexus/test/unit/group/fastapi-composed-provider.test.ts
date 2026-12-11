@@ -62,6 +62,64 @@ const CONSTANTS = [
 ].join('\n');
 
 describe('group FastAPI composed-constant providers (#2391)', () => {
+  it('keeps unresolved router aliases in their precise or basename fallback maps', async () => {
+    const files: Record<string, string> = {
+      'main.py': `from external import users as routes
+from pkg.team import router as nested
+from edge import router as local
+from present import router as installed
+import single
+from fastapi import FastAPI
+
+app = FastAPI()
+app.include_router(routes.router, prefix='/users')
+app.include_router(nested.router, prefix='/nested')
+app.include_router(nested, prefix='/team')
+app.include_router(local, prefix='/edge')
+app.include_router(single.router, prefix='/single')
+app.include_router(installed, prefix='/installed')
+`,
+      'present.py': 'from fastapi import APIRouter\nrouter = APIRouter()',
+    };
+    const context = await PYTHON_HTTP_PLUGIN.prepareRepo?.({
+      repoPath: '/repo',
+      files: Object.keys(files),
+      parser,
+      readFile: (rel) => files[rel],
+      parseSource,
+    });
+    expect(context).toMatchObject({
+      prefixesByFile: new Map([['present.py', new Set(['/installed'])]]),
+      prefixesByLongKey: new Map([
+        ['external/users', new Set(['/users'])],
+        ['pkg/team', new Set(['/nested', '/team'])],
+      ]),
+      prefixesByShortKey: new Map([
+        ['edge', new Set(['/edge'])],
+        ['single', new Set(['/single'])],
+      ]),
+    });
+  });
+
+  it('stops before parsing the next file when tree release rejects', async () => {
+    const parsed: string[] = [];
+    const files = ['first.py', 'second.py', 'third.py'];
+    const failure = new Error('release failed');
+    const prepare = PYTHON_HTTP_PLUGIN.prepareRepo?.({
+      repoPath: '/repo',
+      files,
+      parser,
+      readFile: (rel) => `# include_router in ${rel}`,
+      parseSource: (p, source) => {
+        parsed.push(source);
+        return parseSource(p, source);
+      },
+      releaseTrees: () => (parsed.length ? Promise.reject(failure) : Promise.resolve()),
+    });
+    await expect(prepare).rejects.toBe(failure);
+    expect(parsed).toEqual(['# include_router in first.py']);
+  });
+
   it('resolves an imported composed constant to its full path', async () => {
     const { providers } = await run({
       'app/constants.py': CONSTANTS,

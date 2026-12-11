@@ -109,6 +109,22 @@ export interface SiteRecord {
    */
   readonly args?: ReadonlyArray<readonly SiteArgOccurrence[]>;
   /**
+   * Bindings that appear as bare identifiers in each argument position
+   * (`exec(data)` / `exec(data.host + data)`), as opposed to only as the
+   * object of a *static* member-read (`exec(data.host)`). Trailing empties
+   * trimmed. Present (even as `[]`) when the harvester tracks bare-vs-member
+   * uses; absent when the provider does not — property-path suppression then
+   * under-kills.
+   */
+  readonly argBare?: ReadonlyArray<readonly number[]>;
+  /**
+   * Bindings read through a dynamic index (`data[key]`) in each argument
+   * position. The property is unproven, so barrier matching must not let a
+   * check on the whole binding or on one property vouch for that read
+   * (#4399 / #4424). Trailing empties trimmed; absent when no argument has one.
+   */
+  readonly argDynamic?: ReadonlyArray<readonly number[]>;
+  /**
    * Bindings defined by a declarator/assignment whose ENTIRE value (after
    * unwrapping parens/`await`/`as`/`!`) is this call — `const b = escape(t)`
    * ⇒ `[b]`. Per-declarator: `const a = t, b = escape(t)` attaches `[b]`

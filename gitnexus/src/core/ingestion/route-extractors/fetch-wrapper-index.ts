@@ -5,7 +5,11 @@ import type {
   FetchWrapperReexport,
   ForwardedCallee,
 } from './fetch-wrapper.js';
-import { evaluateFetchUrlExpression, type FetchUrlExpression } from './fetch-url-expression.js';
+import {
+  evaluateFetchUrlExpression,
+  type FetchUrlArgument,
+  type FetchUrlExpression,
+} from './fetch-url-expression.js';
 
 interface NameGroup {
   remainingCarriers: number;
@@ -19,6 +23,17 @@ function addUnique(index: Map<string, number | null>, key: string, definition: n
   else if (existing !== definition) index.set(key, null);
 }
 
+/**
+ * A URL a wrapper sends for one call. `flow` names the request of the wrapper
+ * that sends it, the same text for the readings of one call that differ only in
+ * the argument: the position of each request in the wrapper, and of the ones
+ * behind it when the wrapper forwards the argument to another.
+ */
+export interface WrapperRequestUrl {
+  url: string;
+  flow: string;
+}
+
 /** Build target indexes and propagate URL carriers once through each dependency. */
 export function buildFetchWrapperIndex(
   definitions: readonly FetchWrapperDef[],
@@ -26,6 +41,9 @@ export function buildFetchWrapperIndex(
 ): {
   isWrapperCall(call: Pick<FetchWrapperCall, 'filePath' | 'functionName' | 'target'>): boolean;
   urlsForCall(call: FetchWrapperCall): string[];
+  /** The same URLs, each with the request of the wrapper that sends it. */
+  readingsForCall(call: FetchWrapperCall): WrapperRequestUrl[];
+  methodForCall(call: FetchWrapperCall): string | undefined;
 } {
   const configured = new Set(configuredNames);
   const seen = new Set<string>();
@@ -132,7 +150,7 @@ export function buildFetchWrapperIndex(
     functionName,
     target,
   }: Pick<FetchWrapperCall, 'filePath' | 'functionName' | 'target'>) => {
-    if (configured.has(functionName)) return true;
+    if (target.kind === 'fetch-alias' || configured.has(functionName)) return true;
     if (target.kind === 'member') return names.get(functionName)?.hasWrapper ?? false;
     const index = targetDefinition(filePath, functionName, target);
     return index !== undefined && index !== null && (defs[index].seed || carriers.has(index));
@@ -172,58 +190,75 @@ export function buildFetchWrapperIndex(
     for (const entry of path) identityRoots.set(entry, root);
     return root;
   };
+  /** A member call sends the URL when it is a configured client or the last carrier of its name. */
+  const memberSends = (callee: string): boolean => {
+    const group = names.get(callee);
+    return configured.has(callee) || Boolean(group?.hasWrapper && group.remainingCarriers === 0);
+  };
+  /** The readings of a URL one wrapper hands to another definition, each under its own request. */
+  const forwardedReadings = (
+    definition: FetchWrapperDef,
+    position: number,
+    flow: FetchUrlArgument,
+    argument: string,
+    active: Set<number>,
+    budget: { remaining: number },
+  ): WrapperRequestUrl[] => {
+    const own = [{ url: argument, flow: `${position}` }];
+    const target = targetDefinition(definition.filePath, flow.callee.callee, flow.callee.target);
+    if (target === undefined || target === null || !(defs[target].seed || carriers.has(target)))
+      return configured.has(flow.callee.callee) ? own : [];
+    if (flow.callee.target.kind !== 'binding' && flow.callee.target.kind !== 'resolved-import')
+      return own; // Legacy name-only classification cannot prove a transformation.
+    return urlsForDefinition(target, argument, active, budget).map((forwarded) => ({
+      url: forwarded.url,
+      flow: `${position}.${forwarded.flow}`,
+    }));
+  };
+  /** The readings one URL argument of a wrapper yields: the request it sends or the ones it forwards. */
+  const readingsOfFlow = (
+    definition: FetchWrapperDef,
+    position: number,
+    flow: FetchUrlArgument,
+    argument: string,
+    active: Set<number>,
+    budget: { remaining: number },
+  ): WrapperRequestUrl[] => {
+    if (flow.fetch) return [{ url: argument, flow: `${position}` }];
+    if (flow.callee.target.kind === 'member')
+      return memberSends(flow.callee.callee) ? [{ url: argument, flow: `${position}` }] : [];
+    return forwardedReadings(definition, position, flow, argument, active, budget);
+  };
   const urlsForDefinition = (
     index: number,
     input: string,
     active: Set<number>,
     budget: { remaining: number },
-  ): string[] => {
+  ): WrapperRequestUrl[] => {
     index = identityRoot(index);
     if (active.has(index) || active.size >= 32 || --budget.remaining < 0) return [];
     const definition = defs[index];
     // Existing/configured wrappers without string-operation evidence retain
     // their literal path. New facts with an empty list explicitly prove none.
-    if (definition.urlArguments === undefined) return [input];
+    if (definition.urlArguments === undefined) return [{ url: input, flow: '' }];
     active.add(index);
     const evaluate = (expression: FetchUrlExpression): string | undefined =>
       evaluateFetchUrlExpression(expression, input, (callee, argument) =>
         returnedUrl(index, callee, argument, active, budget),
       );
-    const urls = new Set<string>();
-    for (const flow of definition.urlArguments) {
+    // One reading per request site: two sends of one URL are two requests, told apart by `flow`.
+    const urls = new Map<string, WrapperRequestUrl>();
+    for (const [position, flow] of definition.urlArguments.entries()) {
       if (--budget.remaining < 0) break;
       const argument = evaluate(flow.argument);
       if (argument === undefined) continue;
-      if (flow.fetch) urls.add(argument);
-      else if (flow.callee.target.kind === 'member') {
-        const group = names.get(flow.callee.callee);
-        if (
-          configured.has(flow.callee.callee) ||
-          (group?.hasWrapper && group.remainingCarriers === 0)
-        )
-          urls.add(argument);
-      } else {
-        const target = targetDefinition(
-          definition.filePath,
-          flow.callee.callee,
-          flow.callee.target,
-        );
-        if (
-          target !== undefined &&
-          target !== null &&
-          (defs[target].seed || carriers.has(target))
-        ) {
-          if (
-            flow.callee.target.kind === 'binding' ||
-            flow.callee.target.kind === 'resolved-import'
-          )
-            for (const url of urlsForDefinition(target, argument, active, budget)) urls.add(url);
-          else urls.add(argument); // Legacy name-only classification cannot prove a transformation.
-        } else if (configured.has(flow.callee.callee)) urls.add(argument);
-      }
+      for (const reading of readingsOfFlow(definition, position, flow, argument, active, budget))
+        urls.set(`${reading.flow}\0${reading.url}`, reading);
     }
     active.delete(index);
-    return urls.size === 0 && configured.has(definition.functionName) ? [input] : [...urls];
+    if (urls.size === 0 && configured.has(definition.functionName))
+      return [{ url: input, flow: '' }];
+    return [...urls.values()];
   };
   const returnedUrl = (
     from: number,
@@ -252,24 +287,38 @@ export function buildFetchWrapperIndex(
     active.delete(target);
     return result;
   };
+  const readingsForCall = (call: FetchWrapperCall): WrapperRequestUrl[] => {
+    if (!isWrapperCall(call)) return [];
+    const index = targetDefinition(call.filePath, call.functionName, call.target);
+    const literal = [{ url: call.fetchURL, flow: '' }];
+    // Configuration explicitly establishes an opaque HTTP sink, including
+    // custom clients whose internals are outside auto-detection's evidence.
+    if (
+      configured.has(call.functionName) &&
+      (index === undefined || index === null || (!defs[index].seed && !carriers.has(index)))
+    )
+      return literal;
+    return index === undefined ||
+      index === null ||
+      (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
+      ? literal
+      : urlsForDefinition(index, call.fetchURL, new Set(), { remaining: 256 });
+  };
   return {
     isWrapperCall,
-    urlsForCall: (call) => {
-      if (!isWrapperCall(call)) return [];
+    methodForCall: (call) => {
+      if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
+        return undefined;
       const index = targetDefinition(call.filePath, call.functionName, call.target);
-      // Configuration explicitly establishes an opaque HTTP sink, including
-      // custom clients whose internals are outside auto-detection's evidence.
-      if (
-        configured.has(call.functionName) &&
-        (index === undefined || index === null || (!defs[index].seed && !carriers.has(index)))
-      )
-        return [call.fetchURL];
-      return index === undefined ||
-        index === null ||
-        (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
-        ? [call.fetchURL]
-        : urlsForDefinition(index, call.fetchURL, new Set(), { remaining: 256 });
+      if (index == null) return undefined;
+      const flows = defs[identityRoot(index)].urlArguments;
+      const method = flows?.[0]?.httpMethod;
+      return method && flows?.every((flow) => flow.fetch && flow.httpMethod === method)
+        ? method
+        : undefined;
     },
+    urlsForCall: (call) => [...new Set(readingsForCall(call).map(({ url }) => url))],
+    readingsForCall,
   };
 }
 
@@ -277,14 +326,30 @@ export function buildFetchWrapperIndex(
  * Resolve serialized import facts with the pipeline's existing project resolver.
  * Only providers whose modules link by ECMAScript rules emit re-export facts, so
  * the barrel walk applies ResolveExport; it names no language and consults no
- * provider.
+ * provider. `declarations` are the other exports a caller resolves through
+ * `resolveImport`, each with every name its module exports it under, so two
+ * star exports that reach one of them by different names do not conflict.
  */
 export function resolveFetchWrapperTargets(
   definitions: readonly FetchWrapperDef[],
   calls: readonly FetchWrapperCall[],
   resolveModuleTargets: (fromFile: string, specifier: string) => readonly string[],
   reexports: readonly FetchWrapperReexport[] = [],
-): { definitions: FetchWrapperDef[]; calls: FetchWrapperCall[] } {
+  declarations: readonly { filePath: string; exportedNames: readonly string[] }[] = [],
+): {
+  definitions: FetchWrapperDef[];
+  calls: FetchWrapperCall[];
+  /**
+   * The module and export name an import reaches through the same barrel walk.
+   * The export need not be a wrapper: a name no barrel forwards reaches the
+   * imported module itself, under the name it is imported by.
+   */
+  resolveImport(
+    fromFile: string,
+    specifier: string,
+    importedName: string,
+  ): { filePath: string; importedName: string } | undefined;
+} {
   const modules = new Map<string, readonly string[]>();
   const moduleTargets = (filePath: string, specifier: string): readonly string[] => {
     const key = `${filePath}\0${specifier}`;
@@ -306,6 +371,12 @@ export function resolveFetchWrapperTargets(
         const existing = declared.get(key);
         declared.set(key, existing === undefined || existing === identity ? identity : `${key}\0`);
       }
+  // The same identity for an export that declares no wrapper.
+  const exported = new Map<string, string>();
+  declarations.forEach((declaration, index) => {
+    for (const name of declaration.exportedNames)
+      exported.set(`${declaration.filePath}\0${name}`, `${declaration.filePath}\0#${index}`);
+  });
   const named = new Map<string, FetchWrapperReexport[]>();
   const stars = new Map<string, FetchWrapperReexport[]>();
   for (const reexport of reexports) {
@@ -328,14 +399,24 @@ export function resolveFetchWrapperTargets(
     found: Map<string, CalleeTarget>;
     /** A branch stopped at an export already on this walk, so the result is not reusable. */
     partial: boolean;
+    /** Whether every candidate is a loose forward, asked once on a strict walk. */
+    unknown?: boolean;
   }
   type ExportStep = { frame: ExportFrame } | { value: CalleeTarget | undefined; partial?: true };
   // Fully explored exports, shared by every walk: calls that enter a chain at
   // different hops reuse the hops below, keeping the work linear in the chain.
-  const resolvedExports = new Map<string, CalleeTarget | undefined>();
+  // The walk of a wrapper and the strict walk of a constant are kept apart.
+  const resolvedByWalk = [
+    new Map<string, CalleeTarget | undefined>(),
+    new Map<string, CalleeTarget | undefined>(),
+  ];
+  // Set by `resolve` for the walk it starts: a strict walk, the one of a
+  // constant, stops at a loose forward, which the module may not end with.
+  let strict = false;
   // Explicit frames instead of recursion, so long re-export chains cannot
   // exhaust the call stack. One walk shares `seen` across all of its branches.
   const exporter = (startFile: string, startName: string): CalleeTarget | undefined => {
+    const resolvedExports = resolvedByWalk[strict ? 1 : 0];
     const seen = new Set<string>();
     const open = (filePath: string, name: string): ExportStep => {
       const key = `${filePath}\0${name}`;
@@ -352,10 +433,9 @@ export function resolveFetchWrapperTargets(
     // export names of one declaration are one candidate.
     const record = (frame: ExportFrame, target: CalleeTarget | undefined) => {
       if (!target) return;
-      const identity =
-        target.kind === 'resolved-import'
-          ? declared.get(`${target.filePath}\0${target.importedName}`)
-          : undefined;
+      const exportKey =
+        target.kind === 'resolved-import' ? `${target.filePath}\0${target.importedName}` : '';
+      const identity = declared.get(exportKey) ?? exported.get(exportKey);
       const key = identity ?? JSON.stringify(target);
       if (!frame.found.has(key)) frame.found.set(key, target);
     };
@@ -368,11 +448,18 @@ export function resolveFetchWrapperTargets(
       let nested: ExportFrame | undefined;
       let local = false;
       while (frame.cursor < frame.candidates.length) {
-        const { from } = frame.candidates[frame.cursor++];
+        const { from, loose } = frame.candidates[frame.cursor++];
         // A local export that declares no wrapper shadows every forwarded name.
         if (!from) {
           local = true;
           break;
+        }
+        // Beside a record that is shown, a loose forward is one the module
+        // does not end with; alone, it leaves the name unknown.
+        if (strict && loose) {
+          frame.unknown ??= frame.candidates.every((other) => other.loose);
+          if (frame.unknown) record(frame, { kind: 'blocked' });
+          continue;
         }
         const targets = moduleTargets(frame.filePath, from.specifier);
         if (targets.length !== 1) continue;
@@ -406,11 +493,12 @@ export function resolveFetchWrapperTargets(
     }
     return finished;
   };
-  const resolve = (filePath: string, target: CalleeTarget): CalleeTarget => {
+  const resolve = (filePath: string, target: CalleeTarget, constant = false): CalleeTarget => {
     if (target.kind !== 'import') return target;
     const targets = moduleTargets(filePath, target.specifier);
     if (targets.length === 0) return target;
     if (targets.length !== 1) return { kind: 'blocked' };
+    strict = constant;
     return (
       exporter(targets[0], target.importedName) ?? {
         kind: 'resolved-import',
@@ -480,5 +568,11 @@ export function resolveFetchWrapperTargets(
         ? { ...call, target: resolve(call.filePath, call.target) }
         : call,
     ),
+    resolveImport: (fromFile, specifier, importedName) => {
+      const target = resolve(fromFile, { kind: 'import', specifier, importedName }, true);
+      return target.kind === 'resolved-import'
+        ? { filePath: target.filePath, importedName: target.importedName }
+        : undefined;
+    },
   };
 }

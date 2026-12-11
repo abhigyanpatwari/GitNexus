@@ -43,11 +43,14 @@ import { isPythonGlobalDeclaration, pythonFunctionDefinitionLabel } from './simp
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { applyPythonLexicalBindings } from './lexical-bindings.js';
+import { pythonCallShapeOf } from './call-binding.js';
 import { isPythonTypeAnnotation, pythonAttributeAccessKinds } from './attribute-references.js';
 import {
   beginPythonSubtypeDispatchCapture,
+  recordPythonKeywordCall,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
+  recordPythonUnionClass,
 } from './subtype-dispatch.js';
 import {
   beginPythonModuleAccessorCapture,
@@ -230,11 +233,10 @@ export function emitPythonScopeCaptures(
       continue;
     }
 
-    if (grouped['@scope.class'] !== undefined) {
-      out.push(
-        grouped,
-        ...synthesizePythonInstanceFieldCaptures(nodeMap['@scope.class']!, filePath),
-      );
+    const classNode = nodeMap['@scope.class'];
+    if (classNode !== undefined) {
+      recordPythonUnionClass(filePath, classNode, subtypeLineMapper);
+      out.push(grouped, ...synthesizePythonInstanceFieldCaptures(classNode, filePath));
       continue;
     }
 
@@ -415,9 +417,11 @@ function remapCaptureMatch(
 }
 
 /**
- * Record fixed positional argument counts only for Python's conservative
- * missing-member subtype fallback. Ordinary reference arity stays unchanged:
- * count-only metadata cannot model Python keyword binding or definition order.
+ * Record fixed positional argument counts for inferred method results
+ * and missing-member subtype dispatch, and the keywords of a member call for
+ * union argument binding. Ordinary reference arity stays unchanged: count-only
+ * metadata cannot model Python keyword binding or definition order. A call that
+ * unpacks `*` or `**` arguments is recorded for neither.
  */
 function recordPythonSubtypeCallShape(
   grouped: Record<string, Capture>,
@@ -441,18 +445,25 @@ function recordPythonSubtypeCallShape(
   const args = argumentList.namedChildren.filter(
     (child): child is SyntaxNode => child !== null && child.type !== 'comment',
   );
-  if (
-    args.some(
-      (arg) =>
-        arg.type === 'list_splat' ||
-        arg.type === 'dictionary_splat' ||
-        arg.type === 'keyword_argument',
-    )
-  ) {
+  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
+  if (args.some((arg) => arg.type === 'keyword_argument')) {
+    // Keywords stay out of the positional-only evidence; only union argument binding
+    // reads them, and only for a member call.
+    const selector = nodeMap['@reference.name'];
+    const shape = pythonCallShapeOf(callNode);
+    if (callTag === '@reference.call.member' && selector !== undefined && shape !== undefined) {
+      recordPythonKeywordCall(filePath, selector, shape, mapLine);
+    }
     return;
   }
 
-  recordPythonSimplePositionalCall(filePath, callNode, args.length, mapLine);
+  recordPythonSimplePositionalCall(
+    filePath,
+    callNode,
+    args.length,
+    mapLine,
+    callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined,
+  );
 }
 
 /**

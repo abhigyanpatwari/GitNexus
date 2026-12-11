@@ -275,6 +275,142 @@
     "captureGroups": 10,
     "digest": "014f2ea08b5a45692b8fbd2dc6cc3e16004908fe6aa229535f59c59c7a4c6a93"
   },
+  "swift-property-wrappers/ambiguous/First.swift": {
+    "captureGroups": 3,
+    "digest": "2aa00c12a16527a876d54d82a461a3f6ec0fec90dff0cf9f4f9c08ac7e64ecec"
+  },
+  "swift-property-wrappers/ambiguous/Second.swift": {
+    "captureGroups": 3,
+    "digest": "2aa00c12a16527a876d54d82a461a3f6ec0fec90dff0cf9f4f9c08ac7e64ecec"
+  },
+  "swift-property-wrappers/ambiguous/Views.swift": {
+    "captureGroups": 7,
+    "digest": "c26bf1ce66f7ff4cffd4898817686dace8b4b48cb76445aefb307b0d863e5308"
+  },
+  "swift-property-wrappers/gate/FilePrivate.swift": {
+    "captureGroups": 6,
+    "digest": "032c84787abe4eca873c8d698ed50a249187180f63cd4244d702f67620560fa4"
+  },
+  "swift-property-wrappers/gate/Scoped.swift": {
+    "captureGroups": 7,
+    "digest": "d39aef30b0e4843502c7d76be3136e0e262634728d656912218f007c4bd699f0"
+  },
+  "swift-property-wrappers/gate/Scopes.swift": {
+    "captureGroups": 24,
+    "digest": "8197e5927943709f10f923088ae571a568e7efb06062162394892d17ee17b1ae"
+  },
+  "swift-property-wrappers/gate/Wrappers.swift": {
+    "captureGroups": 17,
+    "digest": "99408552d4c2dcea78e3dc59ba4471c3508f783bc0ca40c2c9d7de029e3e042c"
+  },
+  "swift-property-wrappers/generic-bounds/Models.swift": {
+    "captureGroups": 37,
+    "digest": "54dd754eac35e4136455cf65e34bcfa453dd6517b0fe3ac6f48c9d086a198850"
+  },
+  "swift-property-wrappers/generic-bounds/Views.swift": {
+    "captureGroups": 63,
+    "digest": "6d17bf03724707223dac82dc73cb5e5a28c38950bfb4749bb1e47b7a048e9025"
+  },
+  "swift-property-wrappers/imports/Conditional.swift": {
+    "captureGroups": 7,
+    "digest": "c12e4a2b2741d0ed04fdb19c1fb556334368aa82b7c3c32b4d1818a9d6d55925"
+  },
+  "swift-property-wrappers/imports/Partial.swift": {
+    "captureGroups": 7,
+    "digest": "2be75a0de12f774a58489d9c15c752f318fa25543d67b53eaf4c644918c2b8c0"
+  },
+  "swift-property-wrappers/imports/Service.swift": {
+    "captureGroups": 4,
+    "digest": "090c8f79ebd2ad89e7e9ed844159bd7b07ef7ec2840e4a5cde6d63dcda924759"
+  },
+  "swift-property-wrappers/imports/Unimported.swift": {
+    "captureGroups": 6,
+    "digest": "5c0ce21ac6eb72f426880b6d3c03c02978500abc94efa70c7d228c13be6b5fd2"
+  },
+  "swift-property-wrappers/local/Local.swift": {
+    "captureGroups": 15,
+    "digest": "ce1525d8fff44d47b37513963fca69fdb7df6fef78818b6f094687abc1d22120"
+  },
+  "swift-property-wrappers/local/Views.swift": {
+    "captureGroups": 13,
+    "digest": "6275c2724db632d77454065a05278e116cff41012cff418724500741dde4e9ce"
+  },
+  "swift-property-wrappers/modules-project/Package.swift": {
+    "captureGroups": 6,
+    "digest": "e7265ada22f8b72d523d696f38686cae63ce8ffd010d4922a99e40cbfb79c910"
+  },
+  "swift-property-wrappers/modules-project/Sources/CustomKit/Custom.swift": {
+    "captureGroups": 12,
+    "digest": "48f5d3a3dce62a2e78a20b21cde29f311df9c6b58fd68b2a5fa5085f6f3ebbc3"
+  },
+  "swift-property-wrappers/modules-project/Sources/Feature/Bad.swift": {
+    "captureGroups": 23,
+    "digest": "c038a5fce78b4191974efaf7952d850450839530f3105328595a5a132c6c3194"
+  },
+  "swift-property-wrappers/modules-project/Sources/Feature/Good.swift": {
+    "captureGroups": 15,
+    "digest": "4f6984dda7b68eafe8b4f1b11ff75becd13396a881126e6000ec8039ba846906"
+  },
+  "swift-property-wrappers/modules-project/Sources/Feature/Scoped.swift": {
+    "captureGroups": 9,
+    "digest": "79fc6aed693f26e4e56facb8d75f6b4c32eeaefd0691c0f73be8782c41d6f880"
+  },
+  "swift-property-wrappers/modules-project/Sources/Support/Models.swift": {
+    "captureGroups": 8,
+    "digest": "a18b48a189fb2d51efca798bad38c8dae974fa3ac88762909f3a68b0b8fd0ee0"
+  },
+  "swift-property-wrappers/nested-conditions/Service.swift": {
+    "captureGroups": 3,
+    "digest": "5c2d22b924689b75a10edb660c6e7d717561539e2dab12e61f5cd3a504f5a3d9"
+  },
+  "swift-property-wrappers/nested-conditions/Views.swift": {
+    "captureGroups": 28,
+    "digest": "f6a44a90349879837d167416c8e2ae11b1f28e48381672dd10b7f51eda44b648"
+  },
+  "swift-property-wrappers/operands/Bad.swift": {
+    "captureGroups": 116,
+    "digest": "287ad0bb86528990baf0940c165497eb3e3b54ac99d5e968b9bd560993baace1"
+  },
+  "swift-property-wrappers/operands/Collection.swift": {
+    "captureGroups": 17,
+    "digest": "4dc428e54f7c450e5f4ed0f7ec3c15f2ebe2cbd24c6ac7064a5e17f0050b88c2"
+  },
+  "swift-property-wrappers/operands/EscapedImport.swift": {
+    "captureGroups": 8,
+    "digest": "673228f8e840377dcd3cc6a983877f740467710098aec8a81fe569575b8c6b43"
+  },
+  "swift-property-wrappers/operands/Good.swift": {
+    "captureGroups": 66,
+    "digest": "9be9c973f61ddee9ad82c28d71c7606c8616a8ef6aa9dbd6fba8a29f238461b8"
+  },
+  "swift-property-wrappers/operands/Models.swift": {
+    "captureGroups": 33,
+    "digest": "7b3766e4238af910b5f7a837159ad60386af40813b50d1bdc226e91551bd6011"
+  },
+  "swift-property-wrappers/qualifier/Types.swift": {
+    "captureGroups": 17,
+    "digest": "969057b36f0830d8eb49e1e4d22cd12be6438532937e6b08c60abf8a6b8b21dc"
+  },
+  "swift-property-wrappers/qualifier/Views.swift": {
+    "captureGroups": 13,
+    "digest": "e030ed15a8fc8bc669df590eba327d002923032fc85ef05420abd8fe6f0238ec"
+  },
+  "swift-property-wrappers/sort-access/Model.swift": {
+    "captureGroups": 21,
+    "digest": "d45a1ad8668dd36191db60c7b33e243489d5ac063594eebae854bd961d5e41df"
+  },
+  "swift-property-wrappers/sort-access/Views.swift": {
+    "captureGroups": 44,
+    "digest": "0d4f225ba9f1869f3fc9bb26cd23656241892b7daba1cee3abd1d22e6d8d1ef8"
+  },
+  "swift-property-wrappers/visibility/One.swift": {
+    "captureGroups": 9,
+    "digest": "c19e8173404b1d1fa4dce16dc20285ab3ef2dd93427dbccb8e7e3a46b0ac8040"
+  },
+  "swift-property-wrappers/visibility/Scopes.swift": {
+    "captureGroups": 25,
+    "digest": "ef7cf5927dadd62f50095ab060f8f2f9bb991f041b02197689eacf73c6f26905"
+  },
   "swift-protocol-extension-implicit-self/AUnrelated.swift": {
     "captureGroups": 33,
     "digest": "2df68574e940bc9d384517dc8ab845525e05a0cd8612973360e4c5c2619622dc"

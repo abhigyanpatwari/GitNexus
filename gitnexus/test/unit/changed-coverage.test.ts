@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -193,6 +194,53 @@ it('credits every conformance report once, even when each hits a different branc
   });
   expect(check(true, false, true, ['second.json', 'first.json']).stdout).toContain('17/22');
   expect(check(true, false, true, ['first.json']).stdout).toContain('16/22');
+});
+
+it('reads selected reports inside the checkout and runner temp and rejects other files', () => {
+  commit('coverage run');
+  const checkout = path.join(cwd, 'checkout');
+  const runner = path.join(cwd, 'reports');
+  const outside = path.join(cwd, 'reports-extra');
+  write('checkout/lcov.info', lcov(cli, []));
+  write('reports/lcov.info', lcov(web, []));
+  write('checkout/vitest.json', '{}');
+  write('reports/evidence.json', '{}');
+  write('reports-extra/lcov.info', lcov(cli, []));
+  write('reports-extra/evidence.json', '{}');
+  const reports = [
+    'lcov.info',
+    path.join(runner, 'lcov.info'),
+    'vitest.json',
+    path.join(runner, 'evidence.json'),
+  ];
+  const run = (args: string[], temp = runner, selected = 'true') =>
+    spawnSync(process.execPath, [script, ...args], {
+      cwd: checkout,
+      env: { ...env, CLI: selected, WEB: selected, CONFORMANCE: selected, RUNNER_TEMP: temp },
+      encoding: 'utf8',
+    });
+  expect(run(reports)).toMatchObject({ status: 0, stderr: '' });
+  for (const [index, file] of [
+    'lcov.info',
+    'lcov.info',
+    'evidence.json',
+    'evidence.json',
+  ].entries()) {
+    const args = [...reports];
+    args[index] = path.join(outside, file);
+    expect(run(args)).toMatchObject({ status: 1, stderr: expect.stringContaining('outside') });
+    expect(run(args, runner, 'false')).toMatchObject({
+      status: 1,
+      stderr: expect.stringContaining('outside'),
+    });
+  }
+  expect(run(reports, '')).toMatchObject({ status: 1, stderr: expect.stringContaining('outside') });
+  expect(run(['a', 'b', 'c', 'd'], runner, 'false')).toMatchObject({ status: 0, stderr: '' });
+  symlinkSync(outside, path.join(checkout, 'linked'), 'junction');
+  expect(run(['linked/lcov.info', ...reports.slice(1)])).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('outside'),
+  });
 });
 
 it('fails closed without conformance evidence or with a missing report', () => {

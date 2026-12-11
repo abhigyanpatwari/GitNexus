@@ -252,6 +252,152 @@ export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
   return enclosingClass === null ? null : classDefinitionName(enclosingClass);
 }
 
+/** Nodes whose `return` statements belong to a different callable or scope. */
+const NESTED_RETURN_SCOPES = new Set(['function_definition', 'lambda', 'class_definition']);
+
+/** Pattern and sequence nodes that can hold several assignment targets. */
+const TARGET_CONTAINERS = new Set([
+  'pattern_list',
+  'expression_list',
+  'tuple_pattern',
+  'list_pattern',
+  'list_splat_pattern',
+  'tuple',
+  'list',
+  'parenthesized_expression',
+  'as_pattern_target',
+]);
+
+/** Statements and patterns that bind or unbind a name anywhere inside them. */
+const NAME_BINDING_NODES = new Set([
+  'import_statement',
+  'import_from_statement',
+  'case_pattern',
+  'type_alias_statement',
+  'global_statement',
+  'nonlocal_statement',
+]);
+
+/** Whether `target`, used as a binding target, binds the identifier `name`. */
+function targetBinds(target: SyntaxNode | null, name: string): boolean {
+  if (target === null) return false;
+  if (target.type === 'identifier') return target.text.normalize('NFKC') === name;
+  if (target.type === 'attribute') {
+    const object = target.childForFieldName('object');
+    return (
+      object?.type === 'identifier' &&
+      object.text.normalize('NFKC') === name &&
+      target.childForFieldName('attribute')?.text.normalize('NFKC') === '__class__'
+    );
+  }
+  return (
+    TARGET_CONTAINERS.has(target.type) &&
+    target.namedChildren.some((child) => targetBinds(child, name))
+  );
+}
+
+/**
+ * Whether `node` itself rebinds, deletes or redeclares `name` in the
+ * enclosing function: assignment, loop and walrus targets, `with` / `except`
+ * aliases, `del`, `import`, `match` capture patterns, `global` / `nonlocal`,
+ * and a nested `def` or `class` of that name or one that declares it `nonlocal`.
+ */
+function rebindsName(node: SyntaxNode, name: string): boolean {
+  switch (node.type) {
+    case 'assignment':
+    case 'augmented_assignment':
+    case 'for_statement':
+      return targetBinds(node.childForFieldName('left'), name);
+    case 'named_expression':
+      return targetBinds(node.childForFieldName('name'), name);
+    case 'as_pattern_target':
+      return targetBinds(node, name);
+    case 'delete_statement':
+      return node.namedChildren.some((child) => targetBinds(child, name));
+    case 'function_definition':
+    case 'class_definition':
+      // The nested scope's own `return`s are skipped, but its name binds here
+      // and a `nonlocal` declaration lets it rebind the receiver from inside.
+      return (
+        node.childForFieldName('name')?.text.normalize('NFKC') === name ||
+        node
+          .descendantsOfType('nonlocal_statement')
+          .some((decl) => decl.namedChildren.some((id) => id.text.normalize('NFKC') === name))
+      );
+    default:
+      return (
+        NAME_BINDING_NODES.has(node.type) &&
+        node.descendantsOfType('identifier').some((id) => id.text.normalize('NFKC') === name)
+      );
+  }
+}
+
+/** The last named child of `body` that is not a comment. */
+function lastStatement(body: SyntaxNode): SyntaxNode | null {
+  const statements = body.namedChildren.filter((child) => child.type !== 'comment');
+  return statements[statements.length - 1] ?? null;
+}
+
+/** Whether `statement` is `return <name>` with nothing else returned. */
+function returnsName(statement: SyntaxNode, name: string): boolean {
+  const values = statement.namedChildren.filter((child) => child.type !== 'comment');
+  const [value] = values;
+  return (
+    values.length === 1 && value?.type === 'identifier' && value.text.normalize('NFKC') === name
+  );
+}
+
+/**
+ * Whether `body` returns `name` on every `return` of its own scope, is not a
+ * generator, and never rebinds `name`. A nested definition's signature
+ * and bases can execute in this frame, even though its body has its own scope.
+ */
+function onlyReturnsName(body: SyntaxNode, name: string): boolean {
+  const pending = [...body.namedChildren];
+  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+    if (rebindsName(node, name)) return false;
+    if (node.type === 'yield') return false;
+    if (node.type === 'return_statement' && !returnsName(node, name)) return false;
+    const nestedBody = NESTED_RETURN_SCOPES.has(node.type) ? node.childForFieldName('body') : null;
+    for (const child of node.namedChildren) {
+      if (child.id !== nestedBody?.id) pending.push(child);
+    }
+  }
+  return true;
+}
+
+/**
+ * The enclosing class name when `fnNode` is an unannotated instance method
+ * that always hands back its own receiver — the fluent-builder shape
+ * `def step(self): ...; return self` — or `null` otherwise.
+ *
+ * Such a method returns exactly what `-> Self` describes, so callers type its
+ * result the same way: `Builder().step().build()` reaches `Builder.build`.
+ * Only a provable shape qualifies, so an unrelated return never borrows the
+ * class:
+ * - no return annotation (an annotation, `-> Self` included, keeps its own path);
+ * - a bound instance receiver (not `@classmethod`, `@staticmethod`, or a
+ *   free function);
+ * - not `async` and not a generator, whose call results are not the receiver;
+ * - every `return` in the method's own body returns the receiver by name,
+ *   and the last top-level statement is such a `return`, so no path falls
+ *   through to an implicit `None`;
+ * - the receiver name is never rebound, deleted or redeclared in the body
+ *   (see `rebindsName`).
+ */
+export function pythonImplicitSelfReturnClassName(fnNode: SyntaxNode): string | null {
+  if (fnNode.childForFieldName('return_type') !== null) return null;
+  // A property binds the getter's value on a read, and a decorator may
+  // replace the function entirely. Only an ordinary method qualifies.
+  if (fnNode.parent?.type === 'decorated_definition') return null;
+  if (fnNode.children.some((child) => child.type === 'async')) return null;
+  const receiver = classifyPythonBoundReceiver(fnNode);
+  if (receiver?.kind !== 'instance') return null;
+  const body = fnNode.childForFieldName('body');
+  if (!body || lastStatement(body)?.type !== 'return_statement') return null;
+  return onlyReturnsName(body, receiver.name.normalize('NFKC')) ? receiver.className : null;
+}
+
 /**
  * Build a `@type-binding.self` (instance method) or `@type-binding.cls`
  * (`@classmethod`) match for `fnNode`, or `null` if `fnNode` is not a

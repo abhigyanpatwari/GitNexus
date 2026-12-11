@@ -49,6 +49,7 @@
 
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { bindSwiftWrapperReferences } from './wrapper-bindings.js';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
@@ -85,6 +86,7 @@ const swiftScopeResolver: ScopeResolver = {
   populateWorkspaceReferences: (parsedFiles) =>
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Swift,
+  bindTypeReferences: bindSwiftWrapperReferences,
   languageProvider: swiftProvider,
   elementTypeOf: swiftElementType,
   importEdgeReason: 'swift-scope: import',

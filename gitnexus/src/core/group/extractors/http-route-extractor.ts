@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
@@ -10,7 +11,11 @@ import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
-import { stripLeadingTemplatePrefix } from '../../ingestion/route-extractors/route-path.js';
+import {
+  replaceTemplateSubstitutions,
+  stripLeadingTemplatePrefix,
+} from '../../ingestion/route-extractors/route-path.js';
+import { urlBaseLabel, withUrlBasePath } from '../../ingestion/route-extractors/fetch-url-base.js';
 import {
   getPluginForFile,
   HTTP_SCAN_GLOB,
@@ -82,69 +87,29 @@ function orderGraphContractRows(rows: Record<string, unknown>[]): Record<string,
     .map(({ row }) => row);
 }
 
-// Function/Method/CodeElement symbols (with line spans) in a file, addressed by
-// repo-relative path so the source-scan paths — which have a path but no graph
-// `fileId` — can resolve the symbol CONTAINING an HTTP call by line-span
-// containment. Matched by `filePath` rather than a File-[DEFINES]->sym edge so
-// it also reaches methods nested in classes (Java/Kotlin), where the File
-// defines the class and the class defines the method. (Exported, with
-// CONTAINING_FILES_QUERY, so integration tests can compare the two against a
-// real LadybugDB.)
-//
-// No ORDER BY: on a connection with more than one execution thread the engine
-// returns the UNION ALL branches, and the rows inside one branch, in an order
-// that changes from call to call. `ord` is the row's scan offset in its node
-// table; orderFileSymbols sorts on it, so the resolvers never see that order.
-export const CONTAINING_QUERY = `
-MATCH (sym:Function)
-WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-MATCH (sym:Method)
-WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-MATCH (sym:CodeElement)
-WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord`;
+// Keep the historical ordering for fallback by name or span. A persisted site
+// can also name a Constructor by ID. Both query shapes must read the same tables.
+const SYMBOL_LABEL_ORDER = ['Function', 'Method', 'CodeElement', 'Constructor'];
 
-// CONTAINING_QUERY for many files in one query. `filePath` has no index, so
-// each CONTAINING_QUERY scans the three node tables to find one file's rows.
-// Joining the tables to the unwound path list is a hash join in the engine:
-// one scan per table whatever the length of the list, and only the listed
-// files' rows come back. (`sym.filePath IN $filePaths` is a LIST_CONTAINS
-// filter instead, which walks the whole list for every scanned row.) The paths
-// must be distinct, or a file's rows repeat.
-export const CONTAINING_FILES_QUERY = `
-UNWIND $filePaths AS fp MATCH (sym:Function)
-WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
+function containingQuery(batch: boolean): string {
+  const match = batch ? 'UNWIND $filePaths AS fp MATCH' : 'MATCH';
+  const file = batch ? 'fp' : '$filePath';
+  return SYMBOL_LABEL_ORDER.map(
+    (label) => `
+${match} (sym:${label})
+WHERE sym.filePath = ${file} AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
 RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
        sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-UNWIND $filePaths AS fp MATCH (sym:Method)
-WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-UNWIND $filePaths AS fp MATCH (sym:CodeElement)
-WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord`;
+       offset(id(sym)) AS ord`,
+  ).join('\nUNION ALL');
+}
 
-const SYMBOL_LABEL_ORDER = ['Function', 'Method', 'CodeElement'];
+export const CONTAINING_QUERY = containingQuery(false);
+export const CONTAINING_FILES_QUERY = containingQuery(true);
 
 /**
  * One file's symbol rows in a fixed order: Function rows, then Method, then
- * CodeElement, each by scan offset. That is the order a single-thread
+ * CodeElement and Constructor, each by scan offset. That is the order a single-thread
  * CONTAINING_QUERY returns. resolveSymbolByName takes the first name match and
  * resolveContainingSymbol the first of two equal spans, so without this the
  * winner of such a tie would depend on the engine's row order and on which
@@ -428,10 +393,14 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 }
 
 /** Canonicalize a consumer URL after `stripLeadingTemplatePrefix`. */
-function normalizeConsumerPath(url: string): string | null {
+export function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
-  const withExpressions = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();
+  // Delimit each substitution by its syntax. Text the scanner cannot delimit (a slash it cannot read
+  // as a division or a regular expression, a substitution that never closes) names no path.
+  const replaced = replaceTemplateSubstitutions(stripped, CONSUMER_PARAM_SENTINEL);
+  if (replaced === null) return null;
+  const withExpressions = replaced.trim();
   // Path variables only. A sentinel in the host makes `new URL` throw.
   const authority = /^https?:\/\/[^/]*/i.exec(withExpressions)?.[0] ?? '';
   const templated =
@@ -445,7 +414,8 @@ function normalizeConsumerPath(url: string): string | null {
       pathOnly = templated.replace(/^https?:\/\/[^/]+/i, '');
     }
   }
-  pathOnly = restoreConsumerParamSentinel(pathOnly);
+  // A request never sends its fragment (the `URL` branch above already drops it).
+  pathOnly = restoreConsumerParamSentinel(pathOnly).split('#', 1)[0];
   const normalized = normalizeHttpPath(pathOnly || '/');
   const segments = normalized
     .split('/')
@@ -454,12 +424,129 @@ function normalizeConsumerPath(url: string): string | null {
   return `/${segments.join('/')}`.replace(/\/+$/, '') || '/';
 }
 
+/**
+ * The requests of a file an edge to `routePath` may come from: the ones
+ * written with that path, and the ones the edge says it links under a base.
+ * `bases` holds what the edge names, a path for each name a URL may open
+ * with: `${API_BASE}/orders` is a request of the edge to `/api/orders` when
+ * the edge names `API_BASE=/api`, and of no edge that does not name it.
+ */
+function requestsOfEdge(
+  consumers: HttpDetection[],
+  routePath: string,
+  bases: ReadonlyMap<string, readonly string[]>,
+): HttpDetection[] {
+  return consumers.filter((d) => {
+    if (normalizeConsumerPath(d.path) === routePath) return true;
+    const url = d.path.trim();
+    const paths = bases.get(urlBaseLabel(url) ?? '') ?? [];
+    return paths.some((path) => {
+      const based = withUrlBasePath(url, path);
+      return based !== undefined && normalizeConsumerPath(based) === routePath;
+    });
+  });
+}
+
+/**
+ * The bases a `FETCHES` edge names in its reason, one `|base:<name>=<path>`
+ * field each: the name a request URL opens with, and the path under which the
+ * ingestion linked that request to the route.
+ */
+function basesOfEdge(reason: unknown): Map<string, string[]> {
+  const bases = new Map<string, string[]>();
+  if (typeof reason !== 'string') return bases;
+  for (const field of reason.split('|')) {
+    const separator = field.lastIndexOf('=');
+    if (!field.startsWith('base:') || separator < 0) continue;
+    const name = field.slice('base:'.length, separator);
+    bases.set(name, [...(bases.get(name) ?? []), field.slice(separator + 1)]);
+  }
+  return bases;
+}
+
+interface FetchRequest {
+  method: string;
+  detection?: HttpDetection;
+  /** Persisted callable id, or `-` for a request outside a callable. */
+  owner?: string;
+}
+
+/** A recorded site identifies the exact request even when two scopes spell a base alike. */
+function requestsForFetchContract(
+  consumers: HttpDetection[],
+  pathNorm: string,
+  routePath: string,
+  reason: string,
+): FetchRequest[] {
+  const sites = [...reason.matchAll(/\|site:(\d+:\d+):([A-Z]*):([^|]*)(?=\||$)/g)];
+  if (!sites.length) {
+    const candidates = requestsOfEdge(consumers, pathNorm, basesOfEdge(reason));
+    const methods = new Set(candidates.map((d) => d.method));
+    return [
+      {
+        method: methods.size === 1 ? candidates[0].method : 'GET',
+        detection: candidates.length === 1 ? candidates[0] : undefined,
+      },
+    ];
+  }
+  const bySite = new Map(consumers.map((d) => [d.requestSite, d]));
+  const requests: FetchRequest[] = [];
+  // One request is listed once per reading, and only a reading under a base proves the method.
+  const provedAt = new Map(sites.filter((s) => s[2]).map((s) => [s[1], s[2]]));
+  for (const [, site, , owner] of sites) {
+    const detection = bySite.get(site);
+    // A request nobody proves a method for keeps the conservative `GET` of a graph consumer.
+    const method = provedAt.get(site) || detection?.method || 'GET';
+    requests.push({
+      method,
+      owner,
+      detection: detection ?? {
+        role: 'consumer',
+        framework: 'fetch',
+        method,
+        path: routePath,
+        name: null,
+        line: Number(site.split(':')[0]),
+        confidence: 0.9,
+      },
+    });
+  }
+  return requests;
+}
+
+async function resolveFetchOwner(
+  { owner, detection }: FetchRequest,
+  filePath: string,
+  symbols: FileSymbols,
+  resolve: (file: string, detection: HttpDetection) => Promise<ResolvedSymbol | null>,
+): Promise<ResolvedSymbol | null> {
+  if (owner === '-') return null;
+  if (!owner) return detection ? resolve(filePath, detection) : null;
+  const hit = await symbols.findById(filePath, owner);
+  if (!hit) return null;
+  const name = hit.name ?? hit[1];
+  return { uid: owner, name: typeof name === 'string' ? name : '', filePath };
+}
+
 function contractIdFor(method: string, pathNorm: string): string {
   return `http::${method.toUpperCase()}::${pathNorm}`;
 }
 
 export function normalizeRepoRelPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function mergeProjectDetections(
+  results: ReturnType<HttpProjectScan['resolve']>,
+  projectDetections: Map<string, HttpDetection[]>,
+  cachedDetections: Map<string, HttpDetection[]>,
+): void {
+  for (const result of results) {
+    const key = normalizeRepoRelPath(result.filePath);
+    const existing = projectDetections.get(key) ?? [];
+    projectDetections.set(key, [...existing, ...result.detections]);
+    cachedDetections.delete(key);
+  }
 }
 
 // ─── Graph row helpers ───────────────────────────────────────────────
@@ -620,7 +707,7 @@ export class HttpRouteExtractor implements ContractExtractor {
         HttpProjectScan,
         { facts: unknown[]; repoContext: unknown; plugins: Set<string> }
       >();
-      for (const rel of files) {
+      await inSeries(files, async (rel) => {
         const plugin = getPluginForFile(rel);
         const projectScan = plugin?.projectScan;
         if (
@@ -629,7 +716,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           completedProjectScans.has(projectScan) ||
           (onlyScan && onlyScan !== projectScan)
         )
-          continue;
+          return;
         const family = byScan.get(projectScan) ?? {
           facts: [],
           repoContext: undefined,
@@ -637,13 +724,13 @@ export class HttpRouteExtractor implements ContractExtractor {
         };
         byScan.set(projectScan, family);
         family.plugins.add(plugin.name);
-        if (ownDetections.has(rel)) continue;
+        if (ownDetections.has(rel)) return;
         const analyzed = await analyzeFile(rel, projectScan);
-        if (!analyzed) continue;
+        if (!analyzed) return;
         // The family resolves against its first parsed file's context.
         if (family.facts.length === 0) family.repoContext = analyzed.repoContext;
         family.facts.push(analyzed.facts);
-      }
+      });
 
       // Shared project-scan identity pools grammar variants without teaching
       // the orchestrator which languages belong to the same project family.
@@ -660,12 +747,7 @@ export class HttpRouteExtractor implements ContractExtractor {
             cause: err,
           });
         }
-        for (const result of results) {
-          const key = normalizeRepoRelPath(result.filePath);
-          const existing = projectDetections.get(key) ?? [];
-          projectDetections.set(key, [...existing, ...result.detections]);
-          cachedDetections.delete(key);
-        }
+        mergeProjectDetections(results, projectDetections, cachedDetections);
       }
     };
 
@@ -917,7 +999,12 @@ export class HttpRouteExtractor implements ContractExtractor {
 
     const graphConsumers =
       dbExecutor != null
-        ? await this.extractConsumersGraph(dbExecutor, getDetections, resolveDetectionSymbol)
+        ? await this.extractConsumersGraph(
+            dbExecutor,
+            getDetections,
+            resolveDetectionSymbol,
+            fileSymbols,
+          )
         : [];
     const consumers = this.mergeGraphAndSourceContracts(
       graphConsumers,
@@ -1173,6 +1260,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     db: CypherExecutor,
     getDetections: (rel: string) => Promise<HttpDetection[]>,
     resolveSymbol: (filePath: string, d: HttpDetection) => Promise<ResolvedSymbol | null>,
+    fileSymbols: FileSymbols,
   ): Promise<ExtractedContract[]> {
     const out: ExtractedContract[] = [];
     let rows: Record<string, unknown>[];
@@ -1186,63 +1274,38 @@ export class HttpRouteExtractor implements ContractExtractor {
       );
       return [];
     }
-    for (const row of rows) {
+    // Sequential: the resolvers share one database connection and fill caches
+    // as they go, and `out` keeps row order, then request order within a row.
+    await inSeries(rows, async (row) => {
       const filePath = String(row.filePath ?? '');
       const routePath = String(row.routePath ?? '');
       const pathNorm = normalizeHttpPath(routePath);
-      let method = 'GET';
-      // Prefer the plugin's detected method if we can find a matching
-      // fetch/axios call in the same file.
       const detections = filePath ? await getDetections(filePath) : [];
-      // Symmetric to the provider path: if multiple consumer calls in
-      // the same file share the same normalized path (e.g. a GET
-      // fetch AND a POST fetch to `/api/orders`), `.find()` silently
-      // picked the first verb and keyed the contract id on the wrong
-      // method. With no upstream method signal here, refuse to guess
-      // when candidates are ambiguous — leave `method` at its
-      // conservative 'GET' default.
-      const consumerCandidates = detections.filter(
-        (d) => d.role === 'consumer' && normalizeConsumerPath(d.path) === pathNorm,
-      );
-      if (consumerCandidates.length === 1) {
-        method = consumerCandidates[0].method;
-      }
-
-      const cid = contractIdFor(method, pathNorm);
-      let symbolUid = '';
-      let symbolName = 'fetch';
-      let symPath = filePath;
-      // Resolve the function CONTAINING the fetch by line-span. Do NOT fall back
-      // to the old `pickSymbolUid(syms, null)` first-symbol-in-file guess: an
-      // arbitrary wrong uid is worse than an empty one because it would win the
-      // contractId merge over a correctly-resolved source-scan contract (and the
-      // empty case degrades to the file-level boundary fallback downstream).
-      const resolved =
-        consumerCandidates.length === 1
-          ? await resolveSymbol(filePath, consumerCandidates[0])
-          : null;
-      if (resolved) {
-        symbolUid = resolved.uid;
-        symbolName = resolved.name;
-        symPath = resolved.filePath || filePath;
-      }
-      out.push({
-        contractId: cid,
-        type: 'http',
-        role: 'consumer',
-        symbolUid,
-        symbolRef: { filePath: symPath, name: symbolName },
-        symbolName,
-        confidence: 0.9,
-        meta: {
-          method,
-          path: pathNorm,
-          extractionStrategy: 'graph_assisted',
-          fetchReason: String(row.fetchReason ?? ''),
-        },
+      const consumers = detections.filter((d) => d.role === 'consumer');
+      const reason = typeof row.fetchReason === 'string' ? row.fetchReason : '';
+      const requests = requestsForFetchContract(consumers, pathNorm, routePath, reason);
+      await inSeries(requests, async (request) => {
+        const { method } = request;
+        const resolved = await resolveFetchOwner(request, filePath, fileSymbols, resolveSymbol);
+        const symbolName = resolved?.name ?? 'fetch';
+        out.push({
+          contractId: contractIdFor(method, pathNorm),
+          type: 'http',
+          role: 'consumer',
+          symbolUid: resolved?.uid ?? '',
+          symbolRef: { filePath: resolved?.filePath || filePath, name: symbolName },
+          symbolName,
+          confidence: 0.9,
+          meta: {
+            method,
+            path: pathNorm,
+            extractionStrategy: 'graph_assisted',
+            fetchReason: reason,
+          },
+        });
       });
-    }
-    return out;
+    });
+    return this.dedupeContracts(out);
   }
 
   // ─── Source-scan consumers ─────────────────────────────────────────
@@ -1293,7 +1356,9 @@ export class HttpRouteExtractor implements ContractExtractor {
     const seen = new Set<string>();
     const out: ExtractedContract[] = [];
     for (const c of items) {
-      const k = `${c.contractId}|${c.symbolRef.filePath}|${c.symbolRef.name}`;
+      // Two functions of one name in one file (a method in each of two classes) are two symbols:
+      // the uid, where the contract has one, tells them apart.
+      const k = `${c.contractId}|${c.symbolRef.filePath}|${c.symbolRef.name}|${c.symbolUid}`;
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(c);

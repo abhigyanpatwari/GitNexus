@@ -192,6 +192,39 @@ describe('emitCppScopeCaptures — function declarations', () => {
     expect(m).toBeDefined();
     expect(m!['@declaration.name'].text).toBe('foo');
   });
+
+  it.each([
+    ['lvalue ref definition', 'int& slot() { return g; }', 'slot'],
+    ['const ref definition', 'const int& peek() { return g; }', 'peek'],
+    ['rvalue ref definition', 'int&& take() { return 1; }', 'take'],
+    ['lvalue ref prototype', 'int& slot();', 'slot'],
+    ['deleted ref declaration', 'int& gone() = delete;', 'gone'],
+    ['pointer ref definition', 'int*& cell() { return p; }', 'cell'],
+    ['pointer ref prototype', 'int*& cell();', 'cell'],
+  ])(
+    'captures free function with reference return (%s) as @declaration.function',
+    (_label, src, name) => {
+      const m = findMatch(src, (t) => t.includes('@declaration.function'));
+      expect(m).toBeDefined();
+      expect(m!['@declaration.name'].text).toBe(name);
+    },
+  );
+
+  it.each([
+    ['free ref definition', 'User& getUser() { static User u; return u; }', 'getUser'],
+    ['free const ref definition', 'const User& getUser() { static User u; return u; }', 'getUser'],
+    ['free ref prototype', 'User& getUser();', 'getUser'],
+    ['inline method ref definition', 'class Foo { User& getUser() { return u; } };', 'getUser'],
+    ['inline method ref prototype', 'class Foo { User& getUser(); };', 'getUser'],
+  ])('captures %s return type binding', (_label, src, name) => {
+    const m = findMatch(
+      src,
+      (t) => t.includes('@type-binding.return') && t.includes('@type-binding.name'),
+    );
+    expect(m).toBeDefined();
+    expect(m!['@type-binding.name'].text).toBe(name);
+    expect(m!['@type-binding.type'].text).toBe('User');
+  });
 });
 
 // ── Declarations — fields ───────────────────────────────────────────────────

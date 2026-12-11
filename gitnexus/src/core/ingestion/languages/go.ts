@@ -28,6 +28,7 @@ import { goVariableConfig } from '../variable-extractors/configs/go.js';
 import { resolveGoRouteHandler } from './go/route-handler.js';
 import { extractGoRouteFacts, resolveGoRouteFacts } from './go/route-facts.js';
 import { goPackageDir } from './go/package-clause.js';
+import { isGoResolutionConfigFile } from './go/resolution-config-files.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { goCallConfig } from '../call-extractors/configs/go.js';
 import {
@@ -97,6 +98,7 @@ export const goProvider = defineLanguage({
   // Package members resolve without imports. Include internal/external test
   // packages conservatively for invalidation, including when a file is gone.
   incrementalResolutionGroup: goPackageDir,
+  isResolutionConfigFile: isGoResolutionConfigFile,
   entryPointPatterns: [/Handler$/, /^Serve/, /^New[A-Z]/, /^Make[A-Z]/],
   astFrameworkPatterns: [
     {

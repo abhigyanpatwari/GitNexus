@@ -249,6 +249,9 @@ export function emitRustScopeCaptures(
     recordRustCacheHit();
   }
 
+  // A previous pass for this path may have ended before its facts were
+  // drained; never let a fact-free source inherit them.
+  macroFactsByFile.delete(filePath);
   const facts = rustMacroFacts(tree.rootNode);
   if (
     facts.macros.length > 0 ||

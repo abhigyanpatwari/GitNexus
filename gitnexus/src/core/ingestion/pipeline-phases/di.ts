@@ -11,6 +11,7 @@
  */
 
 import type { GraphNode, SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { PipelinePhase, PipelineContext } from './types.js';
 import {
   DI_RESOLVERS,
@@ -379,7 +380,9 @@ export const diPhase: PipelinePhase<DIOutput> = {
       }
 
       if (candidate.cardinality === 'collection') {
-        const confidence = usedNamedSelection ? 0.9 : 0.8;
+        const confidence = usedNamedSelection
+          ? EdgeConfidence.namedCollectionInjection
+          : EdgeConfidence.typedCollectionInjection;
         for (const targetId of viable) {
           queueEdge({
             sourceId: edgeSourceId,
@@ -392,10 +395,15 @@ export const diPhase: PipelinePhase<DIOutput> = {
       }
 
       if (viable.length === 1) {
+        // A named site whose name matched nothing fell back to its type.
+        const typeMatch =
+          namedSelection === undefined
+            ? EdgeConfidence.typedInjection
+            : EdgeConfidence.typeFallbackInjection;
         queueEdge({
           sourceId: edgeSourceId,
           targetId: viable[0],
-          confidence: usedNamedSelection ? 0.95 : namedSelection === undefined ? 0.9 : 0.85,
+          confidence: usedNamedSelection ? EdgeConfidence.namedInjection : typeMatch,
           reason: candidate.reason + selectionSuffix,
         });
         continue;
@@ -410,7 +418,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
         queueEdge({
           sourceId: edgeSourceId,
           targetId: selected.id,
-          confidence: 0.95,
+          confidence: EdgeConfidence.preferredProviderInjection,
           reason: `${candidate.reason}${selectionSuffix}; ${selected.reason}`,
         });
         continue;
@@ -425,7 +433,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
         queueEdge({
           sourceId: edgeSourceId,
           targetId,
-          confidence: 0.5,
+          confidence: EdgeConfidence.ambiguousInjection,
           reason: `${candidate.reason}${selectionSuffix}; ambiguous candidates: ${candidateNames}`,
         });
       }

@@ -1595,3 +1595,27 @@ The Swift provider now answers `elementTypeOf` for array sugar: `[User]`, or
 `[K: V]` and every other spelling decline. `indexElement`
 (`repos: [User]`, `repos[0].save()`) moves VISIBLE-GAP -> RESOLVES. No fixture
 under `lang-resolution` changed, and the count arm is identical.
+
+### JavaScript indexed element (JAVASCRIPT-01)
+
+The JavaScript provider now answers `elementTypeOf` for array spellings only
+(`{User[]}`, `{Array<User>}`, `{ReadonlyArray<User>}`), so `indexElement`
+(`@param {User[]} repos`, `repos[0].save()`) moves VISIBLE-GAP -> RESOLVES.
+Other generics (`Map<string, User>`, `Promise<User>`) decline, and only a
+numeric literal with an integral value from 0 through 4,294,967,294 selects
+an element. Named, fractional, out-of-range and variable keys retain their
+unresolved call sites. Lexically shadowed array generics and JSDoc template
+parameters also lack a concrete element target. The
+new `javascript-typed-array-index` fixture adds six intended
+`receiver-unresolved` call drops, all `chain-unwrap` in `.js`: a partial index
+of `User[][]`, an untyped receiver, indexed `Map` and `Promise` receivers, a
+string key and a variable key.
+
+The December 2 `python-self-return-type` and `ts-cast-receiver` fixtures add
+six `no-chain` calls on current main and this branch. Python contributes
+`use_outside_class` (`in-program`). TypeScript contributes `unresolvedTarget`,
+`typeParameter`, `knownField`, `bracketField` and `groupedCall` (`unknown`).
+Current main records 182 calls, with 73 unknown and 62 in-program. The six
+new sites and the previously measured reclassification of one existing drop
+from unknown to in-program account for the change from 69 unknown and 60
+in-program. This branch records 188 calls, with 74 unknown and 67 in-program.

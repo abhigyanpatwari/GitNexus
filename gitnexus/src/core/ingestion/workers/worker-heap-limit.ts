@@ -75,7 +75,7 @@ export function percentageOldSpaceMb(
 ): number | undefined {
   const name = 'max-old-space-size-percentage';
   const value = readNodeFlagValue(execArgv, name) ?? readNodeFlagValue(nodeOptions, name);
-  const percent = value === undefined ? NaN : Number(value);
+  const percent = value === undefined ? Number.NaN : Number(value);
   if (!(percent > 0 && percent <= 100)) return undefined;
   // Read only under the flag. Node treats UINT64_MAX, which reaches
   // JavaScript as 2 ** 64, as no limit.
@@ -102,6 +102,29 @@ export interface InheritedHeap {
 function isYoungGeneration(bytes: number): boolean {
   const pages = bytes / 3 / (256 * 1024);
   return Number.isInteger(pages) && pages >= 1 && Number.isInteger(Math.log2(pages));
+}
+
+const isSet = (mb: number | undefined): mb is number => mb !== undefined && mb !== 0;
+
+function inheritedYoungBytes(
+  semiMb: number | undefined,
+  oldMb: number | undefined,
+  heapLimitBytes: number,
+): number | undefined {
+  if (isSet(semiMb)) return 3 * 2 ** Math.ceil(Math.log2(semiMb)) * MIB;
+  if (isSet(oldMb)) return heapLimitBytes - oldMb * MIB;
+  return undefined;
+}
+
+function matchesHeapLimit(
+  youngBytes: number | undefined,
+  oldMb: number | undefined,
+  heapMb: number | undefined,
+  heapLimitBytes: number,
+): boolean {
+  if (youngBytes !== undefined && !isYoungGeneration(youngBytes)) return false;
+  if (isSet(oldMb)) return heapLimitBytes - (youngBytes ?? 0) === oldMb * MIB;
+  return !isSet(heapMb) || heapLimitBytes === heapMb * MIB;
 }
 
 /**
@@ -142,7 +165,6 @@ export function inheritedHeap(
   const semiMb = processNodeSizeFlag('max-semi-space-size', execArgv, nodeOptions);
   const heapMb = processNodeSizeFlag('max-heap-size', execArgv, nodeOptions);
   // Undefined and an explicit 0 both leave V8's default in place.
-  const isSet = (mb: number | undefined): mb is number => mb !== undefined && mb !== 0;
   if (!isSet(oldMb) && !isSet(semiMb) && !isSet(heapMb)) {
     return { flags: [], limits: undefined, consistent: true };
   }
@@ -150,14 +172,8 @@ export function inheritedHeap(
   // A size too large to read exactly (NaN) has an unknown effect.
   if ([oldMb, semiMb, heapMb].some((mb) => Number.isNaN(mb))) return unknown;
 
-  const youngBytes = isSet(semiMb)
-    ? 3 * 2 ** Math.ceil(Math.log2(semiMb)) * MIB
-    : isSet(oldMb)
-      ? heapLimitBytes - oldMb * MIB
-      : undefined;
-  if (youngBytes !== undefined && !isYoungGeneration(youngBytes)) return unknown;
-  if (isSet(oldMb) && heapLimitBytes - (youngBytes ?? 0) !== oldMb * MIB) return unknown;
-  if (!isSet(oldMb) && isSet(heapMb) && heapLimitBytes !== heapMb * MIB) return unknown;
+  const youngBytes = inheritedYoungBytes(semiMb, oldMb, heapLimitBytes);
+  if (!matchesHeapLimit(youngBytes, oldMb, heapMb, heapLimitBytes)) return unknown;
 
   const flags: string[] = [];
   if (isSet(oldMb)) flags.push(`--max-old-space-size=${oldMb}`);

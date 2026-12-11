@@ -129,16 +129,25 @@ export function registerGroupCommands(program: Command): void {
       const { LocalBackend } = await import('../mcp/local/local-backend.js');
 
       const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
-      const registry = await readContractRegistry(groupDir);
-
-      console.log(
-        `Group: ${name}${registry ? ` (last sync: ${registry.generatedAt})` : ' (never synced)'}\n`,
-      );
 
       const backend = new LocalBackend();
       try {
         await backend.init();
         const raw = await backend.getGroupService().groupStatus({ name });
+        // Checked before the contracts file is read and the header printed
+        // from it: for a name no group is configured under, the header would
+        // say "never synced", or give the date of a contracts file left behind.
+        if (raw && typeof raw === 'object' && 'error' in raw) {
+          logger.error(String((raw as { error: string }).error));
+          process.exitCode = 1;
+          return;
+        }
+
+        const registry = await readContractRegistry(groupDir);
+        console.log(
+          `Group: ${name}${registry ? ` (last sync: ${registry.generatedAt})` : ' (never synced)'}\n`,
+        );
+
         const st = raw as {
           repos?: Record<
             string,

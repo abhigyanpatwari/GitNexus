@@ -227,16 +227,148 @@ def _pid_namespace_wrapper(command: Sequence[str] | str, shell: bool) -> bool:
     return "--unshare-pid" in args and "--die-with-parent" in args
 
 
-def _group_exists(pgid: int) -> bool:
+def _probe_group(pgid: int) -> Literal["gone", "exists", "uncertain"]:
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
-        return False
+        return "gone"
     except PermissionError:
         # The group exists but ownership is unexpectedly insufficient. Keep
         # the conservative path and attempt the terminating signal.
+        return "uncertain"
+    return "exists"
+
+
+def _group_exists(pgid: int) -> bool:
+    return _probe_group(pgid) != "gone"
+
+
+_PROC_ROOT = Path("/proc")
+
+
+def _parse_proc_stat(stat_text: str) -> tuple[str, int] | None:
+    """Return `(state, pgrp)` from a Linux `/proc/<pid>/stat` line, or `None`."""
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _read_proc_stat(stat_path: Path) -> tuple[str, int] | None | Literal["missing"]:
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except OSError:
+        return None
+    return _parse_proc_stat(raw)
+
+
+def _task_group_has_non_zombie(proc_entry: Path) -> bool | None | Literal["missing"]:
+    """Inspect `/proc/<pid>/task/*/stat` for any non-zombie thread."""
+    try:
+        task_entries = list(os.scandir(proc_entry / "task"))
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except OSError:
+        return None
+
+    saw_zombie_task = False
+    for task_entry in task_entries:
+        if not task_entry.name.isdigit():
+            continue
+        parsed = _read_proc_stat(Path(task_entry.path) / "stat")
+        if parsed == "missing":
+            continue
+        if parsed is None:
+            return None
+        if parsed[0] != "Z":
+            return True
+        saw_zombie_task = True
+    return False if saw_zombie_task else "missing"
+
+
+def _proc_group_member_liveness(entry: Path, pgid: int) -> bool | None | Literal["missing"]:
+    parsed = _read_proc_stat(entry / "stat")
+    if parsed is None or parsed == "missing":
+        return parsed
+    state, pgrp = parsed
+    if pgrp != pgid:
+        return "missing"
+    if state != "Z":
         return True
-    return True
+    return _task_group_has_non_zombie(entry)
+
+
+def _scan_proc_group(pgid: int, proc_root: Path) -> frozenset[int] | bool | None:
+    """One pass over `/proc`: ``True`` for any non-zombie member of ``pgid``,
+    the pids of its zombie members when only zombies were seen, ``None`` when
+    the pass is inconclusive (unreadable entries, or no member seen at all).
+    """
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+
+    zombies: set[int] = set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        live = _proc_group_member_liveness(Path(entry.path), pgid)
+        if live == "missing":
+            continue
+        if live is not False:
+            return live
+        zombies.add(int(entry.name))
+    return frozenset(zombies) if zombies else None
+
+
+def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) -> bool | None:
+    """Inspect Linux `/proc` to tell live/stopped members from zombie-only groups.
+
+    Returns ``True`` if any non-zombie process or task in ``pgid`` exists,
+    ``False`` if the group provably holds only zombies (``'Z'``), or ``None``
+    if liveness is uncertain.
+
+    A directory listing is a snapshot: a member forked while it is being read
+    is not in it, and its parent may be a zombie by the time it is read. So a
+    single zombie-only pass proves nothing. Zombies cannot fork, though: when
+    a second listing shows no member beyond the zombies of the first, no live
+    member existed in between. Anything else in the second pass (a live
+    member, a zombie the first pass did not see) is not zombie-only.
+    """
+    first = _scan_proc_group(pgid, proc_root)
+    if not isinstance(first, frozenset):
+        return first
+    second = _scan_proc_group(pgid, proc_root)
+    if not isinstance(second, frozenset):
+        return second
+    return False if second <= first else None
+
+
+def _group_has_live_members(pgid: int) -> bool:
+    """Return whether `pgid` may contain live (including stopped) processes.
+
+    On Linux, distinguishes a zombie-only process group awaiting reaping
+    (returns ``False``) from one with any running, sleeping, or stopped member
+    (returns ``True``). Falls back conservatively to ``True`` whenever liveness
+    cannot be verified.
+    """
+    probe = _probe_group(pgid)
+    if probe == "gone":
+        return False
+    if probe == "uncertain" or sys.platform != "linux":
+        return True
+    live = _classify_proc_group_liveness(pgid)
+    if live is not None:
+        return live
+    return _probe_group(pgid) != "gone"
 
 
 class _WindowsJob:
@@ -433,6 +565,28 @@ def _empty_result(state: ProcessState, started: float, detail: str) -> ManagedPr
     )
 
 
+def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.Event | None) -> bool:
+    """Return whether the exited leader's process group needed SIGKILL."""
+    if sys.platform == "linux":
+        # killpg succeeds even when all that remains is a zombie awaiting
+        # reaping by init. Stop any live descendants immediately so they
+        # cannot keep working while we wait for the kernel to retire the group.
+        os.killpg(pgid, signal.SIGSTOP)
+        deadline = time.monotonic() + reap_grace
+        while True:
+            if not _group_exists(pgid):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                break
+            time.sleep(min(0.02, remaining))
+        # An unreaped group can still accept signals after every member exited.
+        if not _group_has_live_members(pgid):
+            return False
+    os.killpg(pgid, signal.SIGKILL)
+    return True
+
+
 def _abort_owned_process(
     process: subprocess.Popen[bytes],
     job: _WindowsJob | None,
@@ -604,15 +758,20 @@ def _run_managed_inner(
                 pgid = owned_pgid
                 os.killpg(pgid, signal.SIGTERM)
                 deadline = time.monotonic() + terminate_grace
-                while time.monotonic() < deadline and _group_exists(pgid):
-                    # Reap an exited group leader while waiting. An unreaped
-                    # zombie keeps killpg(..., 0) true and used to make every
-                    # cooperative SIGTERM look like a forced SIGKILL.
+                while True:
+                    # Reap an exited group leader while waiting and stop polling
+                    # once only zombies remain, so a delayed reaper cannot turn
+                    # a clean exit or cooperative SIGTERM into a forced-kill.
                     process.poll()
-                    if not _group_exists(pgid):
+                    if not _group_has_live_members(pgid):
+                        still_live = False
                         break
-                    time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-                if _group_exists(pgid):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        still_live = True
+                        break
+                    time.sleep(min(0.02, remaining))
+                if still_live:
                     os.killpg(pgid, signal.SIGKILL)
                     forced_kill = True
                     state = "forced-kill"
@@ -674,15 +833,15 @@ def _run_managed_inner(
     # every inherited pipe. Pipe draining alone cannot reveal that descendant,
     # so explicitly close the owned POSIX process group before returning.
     try:
-        quiet_descendant_exists = state == "exited" and owned_pgid is not None and _group_exists(owned_pgid)
+        quiet_descendant_exists = state == "exited" and owned_pgid is not None and _group_has_live_members(owned_pgid)
     except (KeyboardInterrupt, SystemExit):
         _abort_owned_process(process, job, owned_pgid)
         raise
     if quiet_descendant_exists:
         try:
-            os.killpg(owned_pgid, signal.SIGKILL)
-            forced_kill = True
-            state = "forced-kill"
+            if _kill_remaining_group(owned_pgid, terminate_grace, cancel_event):
+                forced_kill = True
+                state = "forced-kill"
         except ProcessLookupError:
             pass
         except (KeyboardInterrupt, SystemExit):
@@ -691,6 +850,8 @@ def _run_managed_inner(
         except BaseException as exc:
             state = "reap-failure"
             detail = f"quiet-descendant kill failed: {type(exc).__name__}: {exc}"
+        # Cancellation can arrive after the leader exits, while its group is being reaped.
+        cancelled = cancel_event is not None and cancel_event.is_set()
 
     for reader in readers:
         try:
@@ -756,7 +917,7 @@ def _run_managed_inner(
             raise
 
     captured_stdout, capture_overflow = stdout_capture.result() if stdout_capture is not None else (None, False)
-    if cancelled and state in ("timeout", "forced-kill", "cancelled"):
+    if cancelled and state in ("exited", "timeout", "forced-kill", "cancelled"):
         state = "cancelled"
     return ManagedProcessResult(
         state=state,

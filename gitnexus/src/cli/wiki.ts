@@ -6,7 +6,7 @@
  */
 
 import path from 'path';
-import { realpathSync, statSync } from 'fs';
+import { realpathSync, statSync } from 'node:fs';
 import readline from 'readline';
 import { execSync, execFileSync } from 'child_process';
 import cliProgress from 'cli-progress';

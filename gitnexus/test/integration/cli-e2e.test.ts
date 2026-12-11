@@ -375,6 +375,9 @@ describe('CLI end-to-end', () => {
   // an earlier sibling test's analyze cannot push this one onto the
   // alreadyUpToDate fast path, which would skip the very wiring this
   // test is here to protect.
+  //
+  // The same run guards #1194: with piped stdio (Docker without -t, CI),
+  // analyze used to print no progress at all until it finished.
   it('analyze persists meta.json AND a matching registry entry (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-home-'));
     const repo = makeMiniRepoCopy('mini-repo', 'gn-1169-repo-');
@@ -400,6 +403,13 @@ describe('CLI end-to-end', () => {
           `stderr: ${result.stderr}`,
         ].join('\n'),
       ).toBe(0);
+
+      // #1194: no terminal here, so progress arrives as plain lines, with no
+      // bar characters and no cursor controls in what is a log.
+      expect(result.stderr).toMatch(/^\s*0% \| Initializing\.\.\./m);
+      expect(result.stderr).toMatch(/^\s*100% \| Done/m);
+      expect(result.stderr).not.toMatch(/[█░]/);
+      expect(`${result.stdout}${result.stderr}`).not.toContain('\x1b');
 
       // Both metadata filenames must exist after a successful analyze:
       // gitnexus.json is the primary (what assertAnalysisFinalized checks —
@@ -635,6 +645,35 @@ describe('CLI end-to-end', () => {
         cleanupTempDirSync(parentB);
       }
     }, 360000); // 6-min outer budget (4 × ~60s analyze calls + fixture setup)
+
+    // A blank alias used to be written to the registry at the end of a complete
+    // analysis. The strict reader refuses such a row together with the whole
+    // file, so that one run made every later analyze on the machine fail.
+    it('a blank --name is refused before anything is indexed or registered', () => {
+      const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-blank-name-'));
+      const repo = makeMiniRepoCopy('blank-name', 'gn-blank-name-');
+      const parent = path.dirname(repo);
+
+      try {
+        for (const name of ['', '   ']) {
+          const result = runCliWithEnv(
+            ['analyze', '--name', name],
+            repo,
+            { GITNEXUS_HOME: gnHome },
+            60000,
+          );
+          const label = `gitnexus analyze --name ${JSON.stringify(name)}`;
+          const output = `${result.stdout}${result.stderr}`;
+          expect(result.status, `${label}\n${output}`).toBe(1);
+          expect(output, label).toContain('--name must not be empty.');
+          expect(fs.existsSync(path.join(repo, '.gitnexus')), label).toBe(false);
+          expect(fs.existsSync(path.join(gnHome, 'registry.json')), label).toBe(false);
+        }
+      } finally {
+        cleanupTempDirSync(gnHome);
+        cleanupTempDirSync(parent);
+      }
+    }, 150000); // 2 calls that stop before the analysis; on the code before the fix each one runs it
   });
 
   // ─── gitnexus remove <target> (#664) ─────────────────────────────
