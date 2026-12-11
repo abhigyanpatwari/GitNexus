@@ -1,9 +1,10 @@
 import type Parser from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getJavaParser } from './query.js';
-import type {
-  AnnotationFileFacts,
-  AnnotationLookup,
+import {
+  trackAnnotationReads,
+  type AnnotationFileFacts,
+  type AnnotationLookup,
 } from '../../route-extractors/spring-annotation-project.js';
 import {
   resolveSpringAnnotationAlias,
@@ -380,7 +381,20 @@ function collectAnnotationMembers(
   for (const [member, kind] of members) out.push({ name: ownerName + '.' + member, kind });
 }
 
-export function javaAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFacts {
+export function javaAnnotationFacts(
+  root: Parser.SyntaxNode,
+  lineOffset?: number,
+): AnnotationFileFacts {
+  const tracker =
+    lineOffset === undefined
+      ? undefined
+      : trackAnnotationReads(
+          (lookup) => springAnnotationBinder(root, lookup),
+          namedTypes,
+          'method_declaration',
+          declaredName,
+          lineOffset,
+        );
   const packageName = javaAnnotationPackage(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
   const qualified = (name: string) => (packageName ? packageName + '.' + name : name);
@@ -398,10 +412,17 @@ export function javaAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFact
   );
   for (const annotation of root.descendantsOfType(['annotation', 'marker_annotation'])) {
     const name = annotationWrittenName(annotation);
+    if (knownAnnotation(name)) tracker?.record(annotation);
     if (!name.includes('.') && !imports.single.has(name) && knownAnnotation(name))
       requests.add(qualified(name));
   }
-  return { packageName, definitions, requests: [...requests] };
+  for (const read of tracker?.reads ?? []) for (const target of read.names) requests.add(target);
+  return {
+    packageName,
+    definitions,
+    requests: [...requests],
+    ...(tracker && { reads: tracker.reads }),
+  };
 }
 
 /** The Java grammar can detach the enclosing class's entire modifier list when an

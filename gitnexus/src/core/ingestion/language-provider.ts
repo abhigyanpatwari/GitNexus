@@ -815,6 +815,7 @@ interface LanguageProviderConfig {
       readonly replaceFileRoutes?: (
         filePath: string,
         inheritance?: readonly SharedSpringType[],
+        retainFirstPass?: (capture: ExtractedDecoratorRoute | SharedSpringType) => boolean,
       ) => void;
       readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];

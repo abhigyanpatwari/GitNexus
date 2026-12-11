@@ -1,7 +1,8 @@
 import type Parser from 'tree-sitter';
-import type {
-  AnnotationFileFacts,
-  AnnotationLookup,
+import {
+  trackAnnotationReads,
+  type AnnotationFileFacts,
+  type AnnotationLookup,
 } from '../../route-extractors/spring-annotation-project.js';
 import {
   resolveSpringAnnotationAlias,
@@ -79,6 +80,11 @@ interface Lookup {
 
 const ANNOTATION_CLASS: Lookup = { key: 'annotation', declares: declaresAnnotationClass };
 const ANY_TYPE: Lookup = { key: 'type', declares: declaresType };
+const SUPERTYPE: Lookup = {
+  key: 'supertype',
+  declares: (member, name) =>
+    declaresType(member, name) || (member.type === 'type_alias' && nameOf(member) === name),
+};
 
 interface Imports {
   /** The name an import gives (its alias, if it has one) to the qualified name it imports. */
@@ -167,7 +173,20 @@ function kotlinAnnotationDefinition(
   };
 }
 
-export function kotlinAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFacts {
+export function kotlinAnnotationFacts(
+  root: Parser.SyntaxNode,
+  lineOffset?: number,
+): AnnotationFileFacts {
+  const tracker =
+    lineOffset === undefined
+      ? undefined
+      : trackAnnotationReads(
+          (lookup) => kotlinAnnotationBinder(root, lookup),
+          TYPE_DECLARATIONS,
+          'function_declaration',
+          nameOf,
+          lineOffset,
+        );
   const packageName = kotlinAnnotationPackage(root);
   const imports = readImports(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
@@ -182,9 +201,16 @@ export function kotlinAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFa
     const path = annotationPath(annotation);
     const name = path.at(-1) ?? '';
     if (!springAnnotationHomes(name) && !resolveSpringAnnotationAlias(name)) continue;
+    tracker?.record(annotation);
     for (const target of lookupGroups(path, imports, packageName).flat()) requests.add(target);
   }
-  return { packageName, definitions, requests: [...requests] };
+  for (const read of tracker?.reads ?? []) for (const target of read.names) requests.add(target);
+  return {
+    packageName,
+    definitions,
+    requests: [...requests],
+    ...(tracker && { reads: tracker.reads }),
+  };
 }
 
 /**
@@ -215,6 +241,7 @@ class KotlinAnnotationScope {
   private readonly bound = new Map<number, KotlinAnnotationBinding>();
   private readonly topLevel = new Map<string, Set<string>>();
   private readonly following = new Set<number>();
+  private readonly supertypeAliases = new Set<number>();
 
   constructor(
     private readonly root: Parser.SyntaxNode,
@@ -440,17 +467,17 @@ class KotlinAnnotationScope {
   private typesInScope(from: Parser.SyntaxNode, name: string): Parser.SyntaxNode[] {
     for (let node = from.parent; node; node = node.parent) {
       if (!TYPE_BODIES.has(node.type) || !node.parent) continue;
-      const found = this.membersNamed(node.parent, name, ANY_TYPE, new Set(), false);
+      const found = this.membersNamed(node.parent, name, SUPERTYPE, new Set(), false);
       if (found.length > 0) return found;
     }
     this.imports ??= readImports(this.root);
     const imported = this.imports.single.get(name);
     if (imported !== undefined) return this.typesOfOwnPackage(imported.split('.')) ?? [];
-    const topLevel = this.root.namedChildren.filter((child) => declaresType(child, name));
+    const topLevel = this.root.namedChildren.filter((child) => SUPERTYPE.declares(child, name));
     if (topLevel.length > 0) return topLevel;
     return [...this.imports.star].flatMap((target) =>
       (this.typesOfOwnPackage(target.split('.')) ?? []).flatMap((type) =>
-        this.membersNamed(type, name, ANY_TYPE, new Set(), true),
+        this.membersNamed(type, name, SUPERTYPE, new Set(), true),
       ),
     );
   }
@@ -459,7 +486,7 @@ class KotlinAnnotationScope {
   private typesOfOwnPackage(path: string[]): Parser.SyntaxNode[] | undefined {
     const [first, ...rest] = this.afterOwnPackage(path) ?? [];
     if (first === undefined) return undefined;
-    const tops = this.root.namedChildren.filter((child) => declaresType(child, first));
+    const tops = this.root.namedChildren.filter((child) => SUPERTYPE.declares(child, first));
     return this.memberChain(tops, rest);
   }
 
@@ -473,16 +500,34 @@ class KotlinAnnotationScope {
   }
 
   private memberChain(types: Parser.SyntaxNode[], names: string[]): Parser.SyntaxNode[] {
-    let found = types;
-    for (const name of names) found = found.flatMap((type) => this.memberTypesNamed(type, name));
+    let found = this.expandSupertypeAliases(types);
+    for (const name of names) {
+      found = this.expandSupertypeAliases(
+        found.flatMap((type) => this.memberTypesNamed(type, name)),
+      );
+    }
     return found;
+  }
+
+  private expandSupertypeAliases(types: Parser.SyntaxNode[]): Parser.SyntaxNode[] {
+    return types.flatMap((type) => {
+      if (type.type !== 'type_alias') return [type];
+      if (this.supertypeAliases.has(type.id)) return [];
+      this.supertypeAliases.add(type.id);
+      try {
+        const path = aliasTarget(type);
+        return path.length ? this.typesNamed(type, path) : [];
+      } finally {
+        this.supertypeAliases.delete(type.id);
+      }
+    });
   }
 
   /** The member classes called `name` that a class declares; its companion's are not reached through it. */
   private memberTypesNamed(type: Parser.SyntaxNode, name: string): Parser.SyntaxNode[] {
     const body = type.namedChildren.find((child) => TYPE_BODIES.has(child.type));
     return (body?.namedChildren ?? []).filter(
-      (member) => declaresType(member, name) && !isPrivate(member),
+      (member) => SUPERTYPE.declares(member, name) && !isPrivate(member),
     );
   }
 

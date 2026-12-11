@@ -18,6 +18,15 @@ export interface AnnotationFileFacts {
   packageName: string;
   definitions: AnnotationDefinition[];
   requests: string[];
+  /** First-pass declaration ranges whose annotation binding consulted another file. */
+  reads?: AnnotationRead[];
+}
+
+interface AnnotationRead {
+  names: string[];
+  start: number;
+  end: number;
+  owner?: string;
 }
 
 function sourceRoot(file: string, packageName: string): string {
@@ -97,6 +106,50 @@ export class AnnotationLookup {
   }
 }
 
+/** Track which lookups could change an annotation after sibling files have been indexed. */
+export function trackAnnotationReads(
+  binder: (lookup: AnnotationLookup) => (annotation: Parser.SyntaxNode) => unknown,
+  classes: ReadonlySet<string>,
+  methodKind: string,
+  typeName: (node: Parser.SyntaxNode) => string | undefined,
+  lineOffset: number,
+) {
+  const names = new Set<string>();
+  class FirstPassLookup extends AnnotationLookup {
+    override has(name: string): boolean {
+      names.add(name);
+      return false;
+    }
+    override valueOnly(name: string): boolean {
+      names.add(name);
+      return false;
+    }
+  }
+  const bind = binder(new FirstPassLookup(new Map()));
+  const reads: AnnotationRead[] = [];
+  return {
+    reads,
+    record(annotation: Parser.SyntaxNode) {
+      names.clear();
+      bind(annotation);
+      if (!names.size) return;
+      let declaration: Parser.SyntaxNode | undefined;
+      let node: Parser.SyntaxNode | null = annotation;
+      while (node && !classes.has(node.type)) {
+        if (node.type === methodKind) declaration ??= node;
+        node = node.parent;
+      }
+      declaration ??= node ?? annotation.tree.rootNode;
+      reads.push({
+        names: [...names],
+        start: declaration.startPosition.row + lineOffset,
+        end: declaration.endPosition.row + lineOffset,
+        owner: node ? typeName(node) : undefined,
+      });
+    },
+  };
+}
+
 type Rescan = (
   tree: Parser.Tree,
   file: string,
@@ -113,7 +166,7 @@ function rescanSource(parser: Parser, source: string, file: string): Parser.Tree
     if (!(error instanceof ParseTimeoutError)) throw error;
     logger.warn(
       { file, budgetMs: error.budgetMs },
-      'Spring annotation rescan timed out, skipping routes for this file',
+      'Spring annotation rescan timed out, retaining independent first-pass routes',
     );
     return undefined;
   }
@@ -129,14 +182,28 @@ export function projectAnnotationRoutes(
     for (const { filePath, facts } of files) project.add(filePath, facts as AnnotationFileFacts);
     const routes: ExtractedDecoratorRoute[] = [];
     for (const { filePath, facts } of files) {
-      const { packageName, requests } = facts as AnnotationFileFacts;
+      const { packageName, requests, reads } = facts as AnnotationFileFacts;
       const lookup = project.lookup(filePath, packageName);
       if (!lookup || !requests.some((name) => lookup.has(name))) continue;
       const source = context.readRouteSource?.(filePath);
-      if (source === undefined || !context.replaceFileRoutes) continue;
-      const tree = rescanSource(parser(), source, filePath);
+      if (!context.replaceFileRoutes) continue;
+      const tree = source === undefined ? undefined : rescanSource(parser(), source, filePath);
       if (!tree) {
-        context.replaceFileRoutes(filePath);
+        const affected = reads?.filter((read) => read.names.some((name) => lookup.has(name)));
+        context.replaceFileRoutes(
+          filePath,
+          [],
+          affected &&
+            ((capture) => {
+              if ('lineNumber' in capture)
+                return affected.every(
+                  (read) => capture.lineNumber < read.start || capture.lineNumber > read.end,
+                );
+              return affected.every(
+                (read) => read.owner !== undefined && read.owner !== capture.name,
+              );
+            }),
+        );
         continue;
       }
       const result = scan(tree, filePath, lookup);

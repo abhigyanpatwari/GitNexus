@@ -1681,6 +1681,10 @@ export async function runChunkedParseAndResolve(
     (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
   >();
   const replacedRoutes = new Map<string, readonly SharedSpringType[]>();
+  const retainFirstPass = new Map<
+    string,
+    (capture: ExtractedDecoratorRoute | SharedSpringType) => boolean
+  >();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
@@ -1691,8 +1695,9 @@ export async function runChunkedParseAndResolve(
           return undefined;
         }
       },
-      replaceFileRoutes: (file, inheritance = []) => {
+      replaceFileRoutes: (file, inheritance = [], retain) => {
         replacedRoutes.set(file, inheritance);
+        if (retain) retainFirstPass.set(file, retain);
       },
       resolutionConfigFor: (file) => {
         const language = getLanguageFromFilename(file);
@@ -1724,7 +1729,11 @@ export async function runChunkedParseAndResolve(
   for (let index = 0; index <= allDecoratorRoutes.length; index++) {
     for (const route of routesAtPosition.get(index) ?? []) withResolvedRoutes.push(route);
     const captured = allDecoratorRoutes[index];
-    if (captured && !replacedRoutes.has(captured.filePath)) withResolvedRoutes.push(captured);
+    if (
+      captured &&
+      (!replacedRoutes.has(captured.filePath) || retainFirstPass.get(captured.filePath)?.(captured))
+    )
+      withResolvedRoutes.push(captured);
   }
   allDecoratorRoutes.length = 0;
   // A mount another file declares re-homes routes a file already emitted. Each
@@ -1982,7 +1991,9 @@ export async function runChunkedParseAndResolve(
   // interface's own per-file routes were suppressed at extraction). Mirrors the
   // group layer via the shared `resolveInheritedSpringRoutes` so both agree.
   const inheritanceTypes = replacedRoutes.size
-    ? allSpringTypes.filter((type) => !replacedRoutes.has(type.filePath))
+    ? allSpringTypes.filter(
+        (type) => !replacedRoutes.has(type.filePath) || retainFirstPass.get(type.filePath)?.(type),
+      )
     : allSpringTypes;
   for (const types of replacedRoutes.values())
     for (const type of types) inheritanceTypes.push(type);

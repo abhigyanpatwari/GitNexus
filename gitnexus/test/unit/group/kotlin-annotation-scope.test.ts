@@ -162,6 +162,16 @@ const SPELLINGS: Spelling[] = [
     binds: () => 'other',
   },
   {
+    label: 'a nested annotation inherited through a chain of superclass type aliases',
+    imports: single,
+    before: (kind) => `open class Base { ${local(kind)} }
+typealias Parent = Base
+typealias ParentAgain = Parent`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer : ParentAgain() {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
     label: 'a top-level class of the file beside the import on demand',
     imports: () => `import ${WEB}.*`,
     before: local,

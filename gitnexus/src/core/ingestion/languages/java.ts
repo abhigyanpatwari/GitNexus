@@ -253,8 +253,8 @@ export const javaProvider = defineLanguage({
   orderSameNameTypeCandidates: orderJavaSameNameTypeCandidates,
 
   // ── Route extraction ──
-  extractRouteFacts: (tree) => {
-    const facts = javaAnnotationFacts(tree.rootNode);
+  extractRouteFacts: (tree, _file, lineOffset) => {
+    const facts = javaAnnotationFacts(tree.rootNode, lineOffset);
     return facts.definitions.length || facts.requests.length ? facts : undefined;
   },
   resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {

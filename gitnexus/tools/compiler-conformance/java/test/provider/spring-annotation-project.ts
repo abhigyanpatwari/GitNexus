@@ -3,6 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
+import { javaAnnotationFacts } from '../../../../../dist/core/ingestion/languages/java/spring-annotation-scope.js';
+import {
+  extractSpringRoutes,
+  extractSpringTypes,
+} from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
 import { projectAnnotationRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-annotation-project.js';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
@@ -170,7 +175,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
   }
 });
 
-it('discards first-pass routes for a timed-out reader, continues with the next reader, and propagates other failures', (t) => {
+it('retains independent first-pass routes on timeout, continues with the next reader, and propagates other failures', (t) => {
   const parser = new Parser();
   parser.setLanguage(Java);
   const parse = parser.parse.bind(parser);
@@ -180,17 +185,35 @@ it('discards first-pass routes for a timed-out reader, continues with the next r
     if (source === 'fail') throw failed;
     return parse(source);
   });
-  const reader = { packageName: 'app', definitions: [], requests: ['app.Route'] };
+  const slowSource = `package app;
+import org.springframework.web.bind.annotation.*;
+@org.springframework.web.bind.annotation.RestController class Slow {
+  @GetMapping("/uncertain") void bad() {}
+  @org.springframework.web.bind.annotation.GetMapping("/stable") void good() {}
+}
+@org.springframework.web.bind.annotation.RestController class Independent {
+  @org.springframework.web.bind.annotation.GetMapping("/other") void other() {}
+}`;
+  const slowFile = 'app/Slow.java';
+  const original = parse(slowSource);
+  const capturedRoutes = extractSpringRoutes(original, slowFile, 0);
+  const inherited = extractSpringTypes(original, slowFile);
+  assert.deepEqual(capturedRoutes.map((r) => r.routePath).sort(), [
+    '/other',
+    '/stable',
+    '/uncertain',
+  ]);
+  const reader = { packageName: 'app', definitions: [], requests: ['app.GetMapping'] };
   const facts = [
     {
-      filePath: 'app/Route.java',
+      filePath: 'app/GetMapping.java',
       facts: {
         packageName: 'app',
-        definitions: [{ name: 'app.Route', kind: 'type' }],
+        definitions: [{ name: 'app.GetMapping', kind: 'type' }],
         requests: [],
       },
     },
-    { filePath: 'app/Slow.java', facts: reader },
+    { filePath: slowFile, facts: javaAnnotationFacts(original.rootNode, 0) },
     { filePath: 'app/Good.java', facts: reader },
   ];
   const replaced: string[] = [];
@@ -210,8 +233,25 @@ it('discards first-pass routes for a timed-out reader, continues with the next r
   );
   const context = {
     readRouteSource: (file: string) => (file.endsWith('Slow.java') ? 'timeout' : 'class Good {}'),
-    replaceFileRoutes: (file: string) => {
+    replaceFileRoutes: (
+      file: string,
+      _replacement?: typeof inherited,
+      retain?: (capture: (typeof capturedRoutes)[number] | (typeof inherited)[number]) => boolean,
+    ) => {
       replaced.push(file);
+      if (file !== slowFile) return;
+      assert.ok(retain);
+      assert.deepEqual(
+        capturedRoutes
+          .filter(retain)
+          .map((r) => r.routePath)
+          .sort(),
+        ['/other', '/stable'],
+      );
+      assert.deepEqual(
+        inherited.filter(retain).map((type) => type.name),
+        ['Independent'],
+      );
     },
     resolveImportTargets: () => [],
   };

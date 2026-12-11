@@ -253,8 +253,8 @@ export const kotlinProvider = defineLanguage({
   synthesizeStructureMembers: synthesizeLombokAccessors,
 
   // ── Spring decorator routes + composed path constants (#3130) ──
-  extractRouteFacts: (tree) => {
-    const facts = kotlinAnnotationFacts(tree.rootNode);
+  extractRouteFacts: (tree, _file, lineOffset) => {
+    const facts = kotlinAnnotationFacts(tree.rootNode, lineOffset);
     return facts.definitions.length || facts.requests.length ? facts : undefined;
   },
   resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {
