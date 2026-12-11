@@ -153,51 +153,61 @@ function directCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
 
 const namespaceBuiltins = new Set(['globals', 'locals', 'vars']);
 
+function removePossibleName(calls: Map<string, SyntaxNode[]>, name: string | undefined): void {
+  if (name === undefined) calls.clear();
+  else calls.delete(name);
+}
+
 function removeNamespaceRead(expression: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
   const parent = expression.parent;
   const item =
     parent?.type === 'subscript' && parent.childForFieldName('value')?.id === expression.id
       ? parent.childForFieldName('subscript')
       : null;
-  const name = item ? pythonStringLiteral(item) : undefined;
-  if (name === undefined) calls.clear();
-  else calls.delete(name);
+  removePossibleName(calls, item ? pythonStringLiteral(item) : undefined);
 }
 
-/** Reflective attribute reads can return the installer without naming it as an
- * identifier. Literal keys narrow the uncertainty to that exact runtime name. */
+function removeNamespaceReference(identifier: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
+  const name = identifier.text.normalize('NFKC');
+  const parent = identifier.parent;
+  if (!parent) return;
+  const attribute =
+    parent.type === 'attribute' && parent.childForFieldName('attribute')?.id === identifier.id;
+  if (attribute && name === '__dict__') {
+    removeNamespaceRead(parent, calls);
+    return;
+  }
+  if (!namespaceBuiltins.has(name)) return;
+  const callee = attribute ? parent : identifier;
+  const call = callee.parent;
+  if (call?.type === 'call' && call.childForFieldName('function')?.id === callee.id) {
+    removeNamespaceRead(call, calls);
+  } else {
+    // A saved namespace builtin may be called through another name later.
+    calls.clear();
+  }
+}
+
+function removeGetattrCall(call: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
+  const target = call.childForFieldName('function');
+  const name = target?.type === 'attribute' ? target.childForFieldName('attribute') : target;
+  if (name?.type !== 'identifier' || name.text.normalize('NFKC') !== 'getattr') return;
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type !== 'comment');
+  removePossibleName(calls, args?.[1] && pythonStringLiteral(args[1]));
+}
+
+/** Reflective reads can reach an installer through a namespace or an attribute.
+ * A literal key narrows the uncertainty to that exact runtime name. */
 function removeReflectiveCalls(root: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
   for (const identifier of root.descendantsOfType('identifier')) {
     if (calls.size === 0) return;
-    const name = identifier.text.normalize('NFKC');
-    const parent = identifier.parent;
-    if (!parent) continue;
-    const attribute =
-      parent.type === 'attribute' && parent.childForFieldName('attribute')?.id === identifier.id;
-    if (name === '__dict__' && attribute) {
-      removeNamespaceRead(parent, calls);
-    } else if (namespaceBuiltins.has(name)) {
-      const callee = attribute ? parent : identifier;
-      const call = callee.parent;
-      if (call?.type === 'call' && call.childForFieldName('function')?.id === callee.id) {
-        removeNamespaceRead(call, calls);
-      } else {
-        // A saved namespace builtin may be called through another name later.
-        calls.clear();
-      }
-    }
+    removeNamespaceReference(identifier, calls);
   }
   for (const call of root.descendantsOfType('call')) {
     if (calls.size === 0) return;
-    const target = call.childForFieldName('function');
-    const name = target?.type === 'attribute' ? target.childForFieldName('attribute') : target;
-    if (name?.type !== 'identifier' || name.text.normalize('NFKC') !== 'getattr') continue;
-    const args = call
-      .childForFieldName('arguments')
-      ?.namedChildren.filter((arg) => arg.type !== 'comment');
-    const key = args?.[1] && pythonStringLiteral(args[1]);
-    if (key === undefined) calls.clear();
-    else calls.delete(key);
+    removeGetattrCall(call, calls);
   }
 }
 
