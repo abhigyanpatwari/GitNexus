@@ -474,11 +474,19 @@ export function emitSwiftScopeCaptures(
     if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
       const callNode = nodeIfType(nodeMap[callTag], 'call_expression');
       if (callNode !== null) {
+        const args = callValueArguments(callNode);
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,
-          String(countCallArguments(callNode)),
+          String(args.length),
         );
+        if (args.length > 0 && grouped['@reference.argument-labels'] === undefined) {
+          grouped['@reference.argument-labels'] = syntheticCapture(
+            '@reference.argument-labels',
+            callNode,
+            JSON.stringify(args.map(argumentLabelOf)),
+          );
+        }
       }
     }
 
@@ -737,24 +745,38 @@ function attachArityMetadata(grouped: Record<string, Capture>, fnNode: SyntaxNod
       JSON.stringify(arity.parameterTypes),
     );
   }
+  if (arity.parameterLabels !== undefined) {
+    grouped['@declaration.parameter-labels'] = syntheticCapture(
+      '@declaration.parameter-labels',
+      fnNode,
+      JSON.stringify(arity.parameterLabels),
+    );
+  }
 }
 
-/** Count call arguments: the `value_argument` named children of the
- *  call's `call_suffix > value_arguments`. */
-function countCallArguments(callNode: SyntaxNode): number {
+/** Collect the `value_argument` named children of the call's `call_suffix > value_arguments`. */
+function callValueArguments(callNode: SyntaxNode): SyntaxNode[] {
   for (let i = 0; i < callNode.namedChildCount; i++) {
     const child = callNode.namedChild(i);
     if (child === null || child.type !== 'call_suffix') continue;
     for (let j = 0; j < child.namedChildCount; j++) {
       const va = child.namedChild(j);
       if (va === null || va.type !== 'value_arguments') continue;
-      let n = 0;
+      const args: SyntaxNode[] = [];
       for (let k = 0; k < va.namedChildCount; k++) {
         const arg = va.namedChild(k);
-        if (arg !== null && arg.type === 'value_argument') n++;
+        if (arg !== null && arg.type === 'value_argument') args.push(arg);
       }
-      return n;
+      return args;
     }
   }
-  return 0;
+  return [];
+}
+
+function argumentLabelOf(argNode: SyntaxNode): string {
+  for (let i = 0; i < argNode.namedChildCount; i++) {
+    const child = argNode.namedChild(i);
+    if (child?.type === 'value_argument_label') return child.text;
+  }
+  return '_';
 }

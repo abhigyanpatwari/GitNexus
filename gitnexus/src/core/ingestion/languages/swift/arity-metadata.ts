@@ -24,6 +24,26 @@ interface SwiftArityMetadata {
   readonly parameterCount: number | undefined;
   readonly requiredParameterCount: number | undefined;
   readonly parameterTypes: readonly string[] | undefined;
+  readonly parameterLabels: readonly string[] | undefined;
+}
+
+function extractSwiftParameterLabels(fnNode: SyntaxNode): readonly string[] | undefined {
+  const labels: string[] = [];
+  for (let i = 0; i < fnNode.namedChildCount; i++) {
+    const child = fnNode.namedChild(i);
+    if (child === null || child.type !== 'parameter') continue;
+    let externalLabel: string | undefined;
+    for (let j = 0; j < child.namedChildCount; j++) {
+      const part = child.namedChild(j);
+      if (part?.type === 'simple_identifier') {
+        externalLabel = part.text;
+        break;
+      }
+    }
+    if (externalLabel === undefined) return undefined;
+    labels.push(externalLabel);
+  }
+  return labels.length > 0 ? labels : undefined;
 }
 
 export function computeSwiftArityMetadata(fnNode: SyntaxNode): SwiftArityMetadata {
@@ -46,10 +66,15 @@ export function computeSwiftArityMetadata(fnNode: SyntaxNode): SwiftArityMetadat
   const total = params.length;
   const parameterCount = hasVariadic ? undefined : total;
   const requiredParameterCount = hasVariadic ? undefined : total - optionalCount;
+  const parameterLabels = extractSwiftParameterLabels(fnNode);
 
   return {
     parameterCount,
     requiredParameterCount,
     parameterTypes: types.length > 0 ? types : undefined,
+    parameterLabels:
+      parameterLabels !== undefined && parameterLabels.length === total
+        ? parameterLabels
+        : undefined,
   };
 }

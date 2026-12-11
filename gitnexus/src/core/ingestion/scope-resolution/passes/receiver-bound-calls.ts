@@ -2548,6 +2548,7 @@ function emitReceiverBoundCallsInPass(
                 site.arity,
                 site.argumentTypes,
                 {
+                  argumentLabels: site.argumentLabels,
                   argumentTypeClasses: site.argumentTypeClasses,
                   conversionRankFn: provider.conversionRankFn,
                   conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
@@ -4130,6 +4131,7 @@ function pickOverload(
   if (overloads.length === 1) return overloads[0];
 
   const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
+    argumentLabels: site.argumentLabels,
     argumentTypeClasses: site.argumentTypeClasses,
     conversionRankFn: provider.conversionRankFn,
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
@@ -4240,6 +4242,7 @@ function pickFirstNonStaticOnly(
   if (overloads.length === 1) return overloads[0];
 
   const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
+    argumentLabels: site.argumentLabels,
     argumentTypeClasses: site.argumentTypeClasses,
     conversionRankFn: provider.conversionRankFn,
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
@@ -4473,6 +4476,7 @@ function recordReceiverOverloadSuppression(
     .lookupAllByOwner(ownerId, memberName)
     .filter((def) => excludeMember?.(def) !== true);
   const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
+    argumentLabels: site.argumentLabels,
     argumentTypeClasses: site.argumentTypeClasses,
     conversionRankFn: provider.conversionRankFn,
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
