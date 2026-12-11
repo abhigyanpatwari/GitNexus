@@ -29,6 +29,19 @@ interface AnnotationRead {
   owner?: string;
 }
 
+/** Include every name observed by the first-pass binder in the project rescan requests. */
+export function annotationFileFacts(
+  packageName: string,
+  definitions: AnnotationDefinition[],
+  requests: Set<string>,
+  reads?: AnnotationRead[],
+): AnnotationFileFacts {
+  for (const read of reads ?? []) {
+    for (const name of read.names) requests.add(name);
+  }
+  return { packageName, definitions, requests: [...requests], ...(reads && { reads }) };
+}
+
 function sourceRoot(file: string, packageName: string): string {
   const parts = file.replaceAll('\\', '/').split('/').slice(0, -1);
   const src = parts.lastIndexOf('src');

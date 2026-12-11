@@ -2,6 +2,7 @@ import type Parser from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getJavaParser } from './query.js';
 import {
+  annotationFileFacts,
   trackAnnotationReads,
   type AnnotationFileFacts,
   type AnnotationLookup,
@@ -430,13 +431,7 @@ export function javaAnnotationFacts(
     if (!name.includes('.') && !imports.single.has(name) && knownAnnotation(name))
       requests.add(qualified(name));
   }
-  for (const read of tracker?.reads ?? []) for (const target of read.names) requests.add(target);
-  return {
-    packageName,
-    definitions,
-    requests: [...requests],
-    ...(tracker && { reads: tracker.reads }),
-  };
+  return annotationFileFacts(packageName, definitions, requests, tracker?.reads);
 }
 
 /** The Java grammar can detach the enclosing class's entire modifier list when an

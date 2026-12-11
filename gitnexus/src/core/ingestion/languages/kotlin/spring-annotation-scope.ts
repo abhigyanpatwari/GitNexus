@@ -1,5 +1,6 @@
 import type Parser from 'tree-sitter';
 import {
+  annotationFileFacts,
   trackAnnotationReads,
   type AnnotationFileFacts,
   type AnnotationLookup,
@@ -234,13 +235,7 @@ export function kotlinAnnotationFacts(
     tracker?.record(annotation);
     for (const target of lookupGroups(path, imports, packageName).flat()) requests.add(target);
   }
-  for (const read of tracker?.reads ?? []) for (const target of read.names) requests.add(target);
-  return {
-    packageName,
-    definitions,
-    requests: [...requests],
-    ...(tracker && { reads: tracker.reads }),
-  };
+  return annotationFileFacts(packageName, definitions, requests, tracker?.reads);
 }
 
 /**

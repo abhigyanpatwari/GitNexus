@@ -1695,8 +1695,8 @@ export async function runChunkedParseAndResolve(
           return undefined;
         }
       },
-      replaceFileRoutes: (file, inheritance = [], retain) => {
-        replacedRoutes.set(file, inheritance);
+      replaceFileRoutes: (file, inheritance, retain) => {
+        replacedRoutes.set(file, inheritance ?? []);
         if (retain) retainFirstPass.set(file, retain);
       },
       resolutionConfigFor: (file) => {
