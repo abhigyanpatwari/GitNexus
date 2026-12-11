@@ -34,7 +34,10 @@ export function manifest(file = script('./fixtures.json')) {
   for (const property of root.children) {
     const [key, config] = property.children;
     assert.ok(!Object.hasOwn(configs, key.value), `Duplicate Python fixture: ${key.value}`);
-    configs[key.value] = getNodeValue(config);
+    const value = getNodeValue(config);
+    if (value?.compilerExclusion !== undefined && !text(value.compilerExclusion))
+      delete value.compilerExclusion;
+    configs[key.value] = value;
   }
   return configs;
 }

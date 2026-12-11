@@ -1,4 +1,5 @@
 import type { SyntaxNode } from 'tree-sitter';
+import { pythonStringLiteral } from './string-literal.js';
 
 interface Store {
   readonly name: string;
@@ -150,8 +151,27 @@ function directCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
   return calls;
 }
 
+/** Reflective attribute reads can return the installer without naming it as an
+ * identifier. Literal keys narrow the uncertainty to that exact runtime name. */
+function removeReflectiveCalls(root: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
+  for (const call of root.descendantsOfType('call')) {
+    if (calls.size === 0) return;
+    const target = call.childForFieldName('function');
+    const name = target?.type === 'attribute' ? target.childForFieldName('attribute') : target;
+    if (name?.type !== 'identifier' || name.text.normalize('NFKC') !== 'getattr') continue;
+    const args = call
+      .childForFieldName('arguments')
+      ?.namedChildren.filter((arg) => arg.type !== 'comment');
+    const key = args?.[1] && pythonStringLiteral(args[1]);
+    if (key === undefined) calls.clear();
+    else calls.delete(key);
+  }
+}
+
 function unescapedModuleCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
   const calls = directCalls(root);
+  if (calls.size === 0) return calls;
+  removeReflectiveCalls(root, calls);
   const knownUses = new Set<number>();
   for (const sites of calls.values()) {
     for (const site of sites) {

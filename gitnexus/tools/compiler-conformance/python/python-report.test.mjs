@@ -557,6 +557,20 @@ for (const launch of [
   });
 }
 
+test('blank compiler exclusions leave fixed and inline fixtures runnable', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'python-blank-exclusion-'));
+  dirs.push(dir);
+  const file = path.join(dir, 'fixtures.json');
+  const runnable = { entry: 'pass', sites: 0, edges: 0, compilerExclusion: ' \t ' };
+  const excluded = { compilerExclusion: 'requires an external service', product: 'product case' };
+  writeFileSync(file, JSON.stringify({ fixed: runnable, 'inline/sample': runnable, excluded }));
+  const configs = manifest(file);
+  assert.equal(fixtureEntries(configs).length, 3);
+  assert.equal(configs.fixed.compilerExclusion, undefined);
+  assert.equal(configs['inline/sample'].compilerExclusion, undefined);
+  assert.equal(configs.excluded.compilerExclusion, excluded.compilerExclusion);
+});
+
 test('the manifest requires pinned counts, an entry or named product exclusion, and rejects name selectors', () => {
   assert.throws(() => fixtureEntries({}), /at least one fixture/);
   for (const config of [

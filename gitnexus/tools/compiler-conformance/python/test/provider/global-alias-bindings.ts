@@ -289,3 +289,24 @@ ${invocation}
 `);
   });
 }
+
+for (const [label, invocation] of [
+  ['literal', 'getattr(module, "install")(Other())'],
+  ['escaped literal', 'getattr(module, "inst\\x61ll")(Other())'],
+  ['computed key', 'name = "install"\ngetattr(module, name)(Other())'],
+  ['unrelated key', 'getattr(module, "Plain")()'],
+  ['distinct runtime spelling', 'getattr(module, "ｉｎｓｔａｌｌ", Plain)()'],
+]) {
+  test(`compares reflective installer access with CPython: ${label}`, () => {
+    assertAliasClaimMatchesCPython(`import sys
+module = sys.modules[__name__]
+class Plain: pass
+class Other: pass
+def install(source: Plain):
+    global alias
+    alias = source
+install(Plain())
+${invocation}
+`);
+  });
+}
