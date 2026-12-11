@@ -519,15 +519,18 @@ function captureCallArguments(
   });
   const types = values.map((value) => (value ? inferArgType(value) : ''));
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
-  grouped['@reference.parameter-types'] = syntheticCapture(
-    '@reference.parameter-types',
-    call,
-    JSON.stringify(types),
-  );
+  const positional = args.every((arg) => !arg.childForFieldName('name'));
+  if (positional) {
+    grouped['@reference.parameter-types'] = syntheticCapture(
+      '@reference.parameter-types',
+      call,
+      JSON.stringify(types),
+    );
+  }
   if (nodes['@reference.call.member'] && nodes['@reference.name']) {
     recordExtensionCall(facts, nodes['@reference.name'], args, types, values);
   }
-  captureNumericLiteralShapes(grouped, call, values, types);
+  if (positional) captureNumericLiteralShapes(grouped, call, values, types);
 }
 
 // A newly typed literal and a construction such as new float() can have the

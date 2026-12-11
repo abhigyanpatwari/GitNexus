@@ -362,15 +362,18 @@ function methodsAtLevel(
       // An inaccessible declaration leaves an accessible base overload in scope.
       if (!access) continue;
       foundMethods = true;
+      // This call is written through an instance. A static method cannot compete
+      // with its instance overloads or an applicable extension.
+      if (invocationFacts(method, ctx.scopes)?.static) continue;
       const fit = methodFit(method, part, ctx);
       if (fit !== 'no') possible.push(method);
       proven ||= fit === 'yes';
     }
   }
-  return { decision: selectMethod(possible, proven, ctx), foundMethods };
+  return { decision: selectMethod(possible, proven), foundMethods };
 }
 
-function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
+function selectMethod(possible: SymbolDefinition[], proven: boolean): Decision {
   const method = possible[0];
   if (!method) return undefined;
   if (!proven)
@@ -380,8 +383,6 @@ function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup
       detail: 'csharp-instance-method-arguments',
     };
   if (possible.length > 1) return 'method-group';
-  if (invocationFacts(method, ctx.scopes)?.static)
-    return refusal('inapplicable', 'csharp-static-member-through-instance', method);
   return { kind: 'resolved', definition: method };
 }
 

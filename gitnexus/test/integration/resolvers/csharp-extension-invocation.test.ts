@@ -53,6 +53,7 @@ checkInvocations(
   'conversion-arguments',
   ['Program.cs', 'StaticExtensions.cs'],
   [
+    ['FromNamed', 'Select', 'Method:Program.cs:Ext.Select#3~R,int,string'],
     ['FromFileScoped', 'Visible', 'Method:StaticExtensions.cs:StaticExtensions.Visible'],
     ['FromNull', 'Take', 'Method:Program.cs:Ext.Take#2'],
     ['FromDelegate', 'Boxed', 'Method:Program.cs:Ext.Boxed#2'],
@@ -181,8 +182,12 @@ checkInvocations(
 
 checkInvocations(
   'members',
-  ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Rejected.cs'],
+  ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Overloads.cs', 'Rejected.cs'],
   [
+    ['StaticGroup', 'Choose', 'Method:Overloads.cs:OverloadExtensions.Choose#2'],
+    ['NoArgs', 'Empty', 'Method:Overloads.cs:OverloadExtensions.Empty#1'],
+    ['MixedGroup', 'Mixed', 'Method:Overloads.cs:Overloads.Mixed#1~long'],
+    ['InstanceOnly', 'Mixed', 'Method:Overloads.cs:Overloads.Mixed#1~long'],
     ['FirstBase', 'Stay', 'Property:Bases.cs:Base.Stay'],
     // Invocation considers invocable members. A new scalar property or field still leaves Base.Go callable.
     ['HiddenProperty', 'Go', 'Property:Bases.cs:Base.Go'],
@@ -204,6 +209,12 @@ checkInvocations(
   ],
   [
     ['OutsideEvent', 'Signal', 'overload-inapplicable', 'csharp-event-invocation'],
+    [
+      'WithoutOverloadImport',
+      'Choose',
+      'overload-inapplicable',
+      'csharp-extension-method-out-of-scope',
+    ],
     ['StaticInstance', 'Shared', 'overload-inapplicable', 'csharp-static-member-through-instance'],
     ['WrongDelegate', 'Stay', 'overload-inapplicable', 'csharp-delegate-arguments'],
   ],
