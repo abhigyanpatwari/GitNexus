@@ -26,7 +26,6 @@ import {
   WEB_CLIENT_LONG_VERB_RE,
   EXCHANGE_ANNOTATION_TO_HTTP,
   parseRequestLine,
-  pushPrefix,
   springProviderPath,
   scanSpringInheritanceProject,
   OPENFEIGN_FRAMEWORK,
@@ -498,7 +497,7 @@ interface RequestLineAnnotation {
 }
 
 interface RouteAnnotationScan {
-  httpExchangePrefixByTypeId: Map<number, string[]>;
+  exchangeTypeAnnotations: Map<number, Parser.SyntaxNode>;
   mappingFor: ReturnType<typeof springTypeMappings>;
   /** Whether an annotation name binds to the framework's type (`springAnnotationBinder`). */
   bind: ReturnType<typeof springAnnotationBinder>;
@@ -571,17 +570,10 @@ function collectClientAnnotation(
   name: string,
   scan: RouteAnnotationScan,
 ): void {
+  if (node.type !== 'method_declaration' || !captures.value) return;
   const key = captures.key?.text;
-  if (!captures.value || (key !== undefined && key !== 'value' && key !== 'url')) return;
+  if (key !== undefined && key !== 'value' && key !== 'url') return;
   const rawPath = capturedLiteral(captures.value);
-  if (node.type !== 'method_declaration') {
-    if (name === 'HttpExchange') {
-      if (rawPath !== null) pushPrefix(scan.httpExchangePrefixByTypeId, node.id, rawPath);
-      else if (!scan.httpExchangePrefixByTypeId.has(node.id))
-        scan.httpExchangePrefixByTypeId.set(node.id, []);
-    }
-    return;
-  }
   if (rawPath === null) return;
   const methodName = captures.member?.text ?? null;
   if (name === 'RequestLine') {
@@ -619,35 +611,50 @@ function collectRouteAnnotation(
   collectClientAnnotation(captures, node, annotationName(annotation), scan);
 }
 
-/** HTTP exchanges use `url` and `value` as aliases. An explicit expression is never the default. */
-function hasDefaultExchangePath(annotation: Parser.SyntaxNode): boolean {
-  if (annotation.hasError) return false;
+function exchangePathArguments(annotation: Parser.SyntaxNode): Parser.SyntaxNode[] {
   const args = annotation.childForFieldName('arguments');
-  return !args?.namedChildren.some((arg) => {
-    if (arg.isExtra) return false;
-    const key = arg.childForFieldName('key');
-    return !key || ['url', 'value'].includes(memberKeyName(key));
-  });
+  return (
+    args?.namedChildren.filter((arg) => {
+      if (arg.isExtra) return false;
+      const key = arg.childForFieldName('key');
+      return !key || ['url', 'value'].includes(memberKeyName(key));
+    }) ?? []
+  );
+}
+
+/** Spring's url and value members are aliases for one scalar path. */
+function exchangeTypePrefix(
+  annotation: Parser.SyntaxNode,
+  resolve: (value: Parser.SyntaxNode) => string | null,
+): string | null {
+  // The binder already recovered the annotation name, including Unicode escapes.
+  const args = annotation.childForFieldName('arguments');
+  if (args ? args.hasError : annotation.type !== 'marker_annotation') return null;
+  let prefix = '';
+  for (const arg of exchangePathArguments(annotation)) {
+    const value = arg.type === 'element_value_pair' ? arg.childForFieldName('value') : arg;
+    if (!value) return null;
+    const path = capturedLiteral(value) ?? resolve(value);
+    if (path === null || path.includes('${') || path.includes('#{') || path.includes('\\'))
+      return null;
+    if (prefix && path && prefix !== path) return null;
+    if (path) prefix = path;
+  }
+  return prefix;
 }
 
 function collectDefaultExchange(
   method: Parser.SyntaxNode,
   annotation: Parser.SyntaxNode,
-  type: Parser.SyntaxNode,
   scan: RouteAnnotationScan,
 ): void {
   const name = annotationName(annotation);
   if (
     !Object.hasOwn(EXCHANGE_ANNOTATION_TO_HTTP, name) ||
     scan.bind(annotation) !== 'spring' ||
-    !hasDefaultExchangePath(annotation)
+    annotation.hasError ||
+    exchangePathArguments(annotation).length !== 0
   )
-    return;
-  const prefix = declarationAnnotations(type).find(
-    (candidate) =>
-      annotationName(candidate) === 'HttpExchange' && scan.bind(candidate) !== 'foreign',
-  );
-  if (prefix && !hasDefaultExchangePath(prefix) && !scan.httpExchangePrefixByTypeId.has(type.id))
     return;
   scan.exchangeRoutes.push({
     methodNode: method,
@@ -658,9 +665,14 @@ function collectDefaultExchange(
 }
 
 function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotationScan): void {
+  const exchange = declarationAnnotations(type).find(
+    (annotation) =>
+      annotationName(annotation) === 'HttpExchange' && scan.bind(annotation) !== 'foreign',
+  );
+  if (exchange) scan.exchangeTypeAnnotations.set(type.id, exchange);
   for (const method of collectDirectMethods(type)) {
     for (const annotation of declarationAnnotations(method)) {
-      collectDefaultExchange(method, annotation, type, scan);
+      collectDefaultExchange(method, annotation, scan);
       if (annotationHasRouteMember(annotation)) continue;
       const verbs = mappingHttpMethods(annotation, scan.bind);
       if (!verbs.length) continue;
@@ -674,7 +686,7 @@ function scanRouteAnnotations(tree: Parser.Tree, lookup?: AnnotationLookup): Rou
   const scan: RouteAnnotationScan = {
     mappingFor: springTypeMappings(bind),
     bind,
-    httpExchangePrefixByTypeId: new Map(),
+    exchangeTypeAnnotations: new Map(),
     methodRoutes: [],
     requestLines: [],
     exchangeRoutes: [],
@@ -1078,7 +1090,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // `scanRouteAnnotations` resolves every route-defining annotation —
     // class/interface prefixes, method shortcut/`@RequestMapping`s and native
     // `@RequestLine`s — from a single `matches()` pass over the tree.
-    const { httpExchangePrefixByTypeId, mappingFor, methodRoutes, requestLines, exchangeRoutes } =
+    const { exchangeTypeAnnotations, mappingFor, methodRoutes, requestLines, exchangeRoutes } =
       scanRouteAnnotations(tree, annotationLookup(tree, fileRel, repoContext));
 
     // A `@(Get|...)Mapping` inside a `@FeignClient` interface is an OpenFeign
@@ -1294,21 +1306,24 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // (over RestClient / WebClient / RestTemplate). Always a consumer — no
     // provider ambiguity — with an optional type-level `@HttpExchange(url)`
     // prefix. The verb comes from the annotation name (`@GetExchange` → GET).
+    const exchangePrefixes = new Map<number, string | null>();
+    for (const [typeId, annotation] of exchangeTypeAnnotations) {
+      exchangePrefixes.set(typeId, exchangeTypePrefix(annotation, resolveConstant));
+    }
     for (const route of exchangeRoutes) {
       const enclosing =
         findEnclosingInterface(route.methodNode) ?? findEnclosingClass(route.methodNode);
-      const prefixes = enclosing ? (httpExchangePrefixByTypeId.get(enclosing.id) ?? ['']) : [''];
-      for (const prefix of prefixes) {
-        out.push({
-          role: 'consumer',
-          framework: HTTP_INTERFACE_FRAMEWORK,
-          method: route.httpMethod,
-          path: springProviderPath(prefix, route.rawPath),
-          name: route.methodName,
-          line: route.methodNode.startPosition.row + 1,
-          confidence: EXCHANGE_CONFIDENCE,
-        });
-      }
+      const prefix = enclosing ? exchangePrefixes.get(enclosing.id) : undefined;
+      if (prefix === null) continue;
+      out.push({
+        role: 'consumer',
+        framework: HTTP_INTERFACE_FRAMEWORK,
+        method: route.httpMethod,
+        path: springProviderPath(prefix ?? '', route.rawPath),
+        name: route.methodName,
+        line: route.methodNode.startPosition.row + 1,
+        confidence: EXCHANGE_CONFIDENCE,
+      });
     }
 
     // ─── Consumers: RestTemplate & WebClient (type-aware receivers) ─

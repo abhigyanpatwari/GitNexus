@@ -569,8 +569,11 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
 
 describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => {
   const FEIGN = `${HEAD}import org.springframework.cloud.openfeign.FeignClient;\n`;
-  async function consumers(source: string): Promise<string[]> {
-    const files = { 'A.java': source };
+  async function consumers(
+    source: string,
+    extraFiles: Record<string, string> = {},
+  ): Promise<string[]> {
+    const files = { 'A.java': source, ...extraFiles };
     const context = await JAVA_HTTP_PLUGIN.prepareRepo?.({
       repoPath: '/repo',
       files: Object.keys(files),
@@ -674,6 +677,35 @@ describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => 
       ),
       ['spring-http-interface GET /g', 'spring-http-interface POST /'],
     );
+  });
+
+  it('applies one scalar HTTP exchange prefix to explicit and default methods', async () => {
+    const source = (prefix: string) =>
+      'package example; import org.springframework.web.service.annotation.*; @HttpExchange(' +
+      prefix +
+      ') interface A { @GetExchange("/leaf") String explicit(); @GetExchange String implicit(); }';
+    const paths = {
+      'src/main/java/example/Paths.java':
+        'package example; public class Paths { public static final String PREFIX = "/prefix"; }',
+    };
+    const accepted = [
+      'spring-http-interface GET /prefix',
+      'spring-http-interface GET /prefix/leaf',
+    ];
+    assert.deepEqual(await consumers(source('url = Paths.PREFIX'), paths), accepted);
+    assert.deepEqual(
+      await consumers(source('value = "/prefix", url = Paths.PREFIX'), paths),
+      accepted,
+    );
+    for (const arg of [
+      'url = Missing.PREFIX',
+      'url = {"/ok", Paths.PREFIX}',
+      'url = {Paths.PREFIX, "/ok"}',
+      'url = "${base}"',
+      'value = "/other", url = Paths.PREFIX',
+    ]) {
+      assert.deepEqual(await consumers(source(arg), paths), []);
+    }
   });
 
   it('publishes the interface root only when the exchange leaves the URL at its default', async () => {
