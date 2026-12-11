@@ -93,37 +93,31 @@ export function declaredName(declaration: Parser.SyntaxNode): string | undefined
   return /^\s*([\p{L}\p{N}_$]+)/u.exec(headerText(declaration))?.[1];
 }
 
-/** `text` without the `open ... close` groups, nested ones too. */
-function withoutGroups(text: string, open: string, close: string): string {
-  let depth = 0;
-  let out = '';
-  for (const char of text) {
-    if (char === open) depth += 1;
-    else if (char === close) depth = Math.max(0, depth - 1);
-    else if (depth === 0) out += char;
-  }
-  return out;
-}
-
-/**
- * The supertypes a declaration names, read from its header text: the types after `extends`
- * (a superclass, or the superinterfaces of an interface) and after `implements`.
- */
+/** Reparse an escaped declaration header so Java comments and annotation arguments cannot supply a supertype. */
 export function headerSupertypes(declaration: Parser.SyntaxNode): {
   extended: string[][];
   implemented: string[][];
 } {
-  const named = headerText(declaration).replace(/^\s*[\p{L}\p{N}_$]+/u, '');
-  const header = withoutGroups(withoutGroups(named, '<', '>'), '(', ')');
-  const parts = header.split(/\b(extends|implements|permits)\b/);
   const out = { extended: [] as string[][], implemented: [] as string[][] };
-  for (let i = 1; i + 1 < parts.length; i += 2) {
-    const target = parts[i] === 'extends' ? out.extended : out.implemented;
-    if (parts[i] === 'permits') continue;
-    for (const type of parts[i + 1].split(',')) {
-      const path = type.split('.').map((segment) => segment.trim());
-      if (path.every(Boolean)) target.push(path);
-    }
+  const keyword = declaration.children.find((child) => isDeclarationKeyword(child.type));
+  if (!keyword) return out;
+  let root: Parser.SyntaxNode;
+  try {
+    root = parseSourceSafe(
+      getJavaParser(),
+      keyword.text + ' ' + headerText(declaration) + ' {}',
+    ).rootNode;
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return out;
+    throw error;
+  }
+  const recovered = root.firstNamedChild;
+  if (root.hasError || root.namedChildCount !== 1 || recovered?.type !== declaration.type)
+    return out;
+  for (const child of recovered.namedChildren) {
+    if (child.type === 'super_interfaces') collectTypePaths(child, out.implemented);
+    if (child.type === 'superclass' || child.type === 'extends_interfaces')
+      collectTypePaths(child, out.extended);
   }
   return out;
 }
@@ -169,7 +163,9 @@ export function collectTypeNames(node: Parser.SyntaxNode, out: string[]): void {
  */
 export type AnnotationBinding = 'spring' | 'foreign' | 'unproven';
 
-export type AnnotationBinder = (annotation: Parser.SyntaxNode) => AnnotationBinding;
+export type AnnotationBinder = ((annotation: Parser.SyntaxNode) => AnnotationBinding) & {
+  isNonMapping?: (annotation: Parser.SyntaxNode) => boolean;
+};
 
 const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
 const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
@@ -319,8 +315,17 @@ export function javaAnnotationPackage(root: Parser.SyntaxNode): string {
       )?.text ?? '');
 }
 
+// These JDK annotations describe a declaration and carry no Spring request mapping.
+const metadataHomes = new Map([
+  ['SuppressWarnings', 'java.lang'],
+  ['Retention', 'java.lang.annotation'],
+  ['Target', 'java.lang.annotation'],
+]);
+
 function knownAnnotation(name: string): boolean {
-  return !!springAnnotationHomes(name) || !!resolveSpringAnnotationAlias(name);
+  return (
+    metadataHomes.has(name) || !!springAnnotationHomes(name) || !!resolveSpringAnnotationAlias(name)
+  );
 }
 
 /** Prescreen declaration files without parsing the controllers that only import or use the name. */
@@ -333,6 +338,7 @@ export function mayDefineJavaAnnotationMember(source: string): boolean {
   )) {
     const name = match[0];
     if (
+      metadataHomes.has(name) ||
       springAnnotationHomes(name) ||
       (name.endsWith('Mapping') && resolveSpringAnnotationAlias(name))
     )
@@ -389,7 +395,14 @@ export function javaAnnotationFacts(
     lineOffset === undefined
       ? undefined
       : trackAnnotationReads(
-          (lookup) => springAnnotationBinder(root, lookup),
+          (lookup) => {
+            const bind = springAnnotationBinder(root, lookup);
+            return (annotation) => {
+              bind(annotation);
+              if (namedTypes.has(annotation.parent?.parent?.type ?? ''))
+                bind.isNonMapping?.(annotation);
+            };
+          },
           namedTypes,
           'method_declaration',
           declaredName,
@@ -412,7 +425,8 @@ export function javaAnnotationFacts(
   );
   for (const annotation of root.descendantsOfType(['annotation', 'marker_annotation'])) {
     const name = annotationWrittenName(annotation);
-    if (knownAnnotation(name)) tracker?.record(annotation);
+    if (knownAnnotation(name) || namedTypes.has(annotation.parent?.parent?.type ?? ''))
+      tracker?.record(annotation);
     if (!name.includes('.') && !imports.single.has(name) && knownAnnotation(name))
       requests.add(qualified(name));
   }
@@ -428,37 +442,73 @@ export function javaAnnotationFacts(
 /** The Java grammar can detach the enclosing class's entire modifier list when an
  * identifier contains a Unicode escape. Recover just that list to establish whether
  * it could have supplied a Spring request prefix to the independently parsed method. */
-function foreignRequestPrefix(diagnostic: Parser.SyntaxNode): boolean {
-  if (diagnostic.parent?.type !== 'program') return false;
+interface DetachedHeader {
+  readonly owner: number;
+  readonly standard: Parser.SyntaxNode[];
+}
+const detachedByTree = new WeakMap<Parser.Tree, Map<number, DetachedHeader | undefined>>();
+const recoveredSpringAnnotations = new WeakSet<Parser.SyntaxNode>();
+
+function detachedHeader(diagnostic: Parser.SyntaxNode): DetachedHeader | undefined {
+  let headers = detachedByTree.get(diagnostic.tree);
+  if (!headers) {
+    headers = new Map();
+    detachedByTree.set(diagnostic.tree, headers);
+  }
+  if (!headers.has(diagnostic.id)) {
+    const recovered = readDetachedHeader(diagnostic);
+    for (const annotation of recovered?.standard ?? []) recoveredSpringAnnotations.add(annotation);
+    headers.set(diagnostic.id, recovered);
+  }
+  return headers.get(diagnostic.id);
+}
+
+export function detachedSpringAnnotations(owner: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  if (owner.type !== 'class_declaration') return [];
+  const previous = owner.previousNamedSibling;
+  const error =
+    previous?.type === 'expression_statement' ? previous.previousNamedSibling : previous;
+  if (error?.type !== 'ERROR' || !error.text.includes(String.raw`\u`)) return [];
+  const recovered = detachedHeader(error);
+  return recovered?.owner === owner.id ? recovered.standard : [];
+}
+
+function readDetachedHeader(diagnostic: Parser.SyntaxNode): DetachedHeader | undefined {
+  if (diagnostic.parent?.type !== 'program') return undefined;
   // Recovery can also split the annotation arguments into a sibling expression.
   // Parse both pieces together before accepting the next declaration as the owner.
   const next = diagnostic.nextNamedSibling;
   const argumentsNode = next?.type === 'expression_statement' ? next : undefined;
   const declaration = argumentsNode ? argumentsNode.nextNamedSibling : next;
-  if (declaration?.type !== 'class_declaration') return false;
+  if (declaration?.type !== 'class_declaration') return undefined;
   const source =
     javaIdentifier(diagnostic.text + (argumentsNode?.text ?? '')) + ' class RouteOwner {}';
   let root: Parser.SyntaxNode;
   try {
     root = parseSourceSafe(getJavaParser(), source).rootNode;
   } catch (error) {
-    if (error instanceof ParseTimeoutError) return false;
+    if (error instanceof ParseTimeoutError) return undefined;
     throw error;
   }
   const [owner, extra] = root.namedChildren;
   if (root.hasError || extra || owner?.childForFieldName('name')?.text !== 'RouteOwner')
-    return false;
+    return undefined;
   const annotations =
     owner.namedChildren.find((node) => node.type === 'modifiers')?.namedChildren ?? [];
   const home = springAnnotationHomes('RequestMapping')?.[0];
-  let foreign = false;
+  const mapping = home + '.RequestMapping';
+  let hasMapping = false;
+  const standard: Parser.SyntaxNode[] = [];
   for (const annotation of annotations) {
     const name = annotation.childForFieldName('name')?.text;
-    if (name === home + '.RestController') continue;
-    if (!name?.endsWith('.RequestMapping') || name === home + '.RequestMapping') return false;
-    foreign = true;
+    if (name === home + '.RestController') standard.push(annotation);
+    else if (name?.endsWith('.RequestMapping')) {
+      hasMapping = true;
+      if (name === mapping) standard.push(annotation);
+    } else return undefined;
   }
-  return foreign;
+  if (!hasMapping) return undefined;
+  return { owner: declaration.id, standard };
 }
 
 /**
@@ -485,14 +535,16 @@ export function springAnnotationBinder(
   project?: AnnotationLookup,
 ): AnnotationBinder {
   const scope = new AnnotationScope(root, project);
-  return (annotation) => scope.bind(annotation);
+  return Object.assign((annotation: Parser.SyntaxNode) => scope.bind(annotation), {
+    isNonMapping: (annotation: Parser.SyntaxNode) => scope.isNonMapping(annotation),
+  });
 }
 
 class AnnotationScope {
   private imports: Imports | undefined;
   private packageRead = false;
   private unreadable: Parser.SyntaxNode[] | undefined;
-  private onlyForeignRequestPrefixes?: boolean;
+  private readableRequestPrefixes?: boolean;
   private packageText: string | undefined;
   private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
   private readonly bound = new Map<number, AnnotationBinding>();
@@ -504,7 +556,43 @@ class AnnotationScope {
     private readonly project?: AnnotationLookup,
   ) {}
 
+  /** A local annotation decorated only with non-routing JDK metadata cannot supply a path. */
+  isNonMapping(annotation: Parser.SyntaxNode): boolean {
+    if (this.root.hasError) return false;
+    const path = annotationWrittenName(annotation).split('.');
+    if (this.isJdkMetadata(annotation, path)) return true;
+    const types = this.typesNamed(annotation, path, new Set());
+    const decl = types[0];
+    if (types.length !== 1 || decl.type !== 'annotation_type_declaration') return false;
+    const modifiers = decl.namedChildren.find((child) => child.type === 'modifiers');
+    const annotations =
+      modifiers?.namedChildren.filter(
+        (child) => child.type === 'annotation' || child.type === 'marker_annotation',
+      ) ?? [];
+    return annotations.every((meta) =>
+      this.isJdkMetadata(meta, annotationWrittenName(meta).split('.')),
+    );
+  }
+
+  private isJdkMetadata(annotation: Parser.SyntaxNode, path: string[]): boolean {
+    const name = path.at(-1) ?? '';
+    const home = metadataHomes.get(name);
+    if (!home || this.typesNamed(annotation, path, new Set()).length) return false;
+    if (path.length > 1) return path.join('.') === home + '.' + name;
+    this.imports ??= readImports(this.root);
+    const imports = this.imports;
+    const explicit = imports.single.get(name);
+    if (explicit) return explicit === home + '.' + name;
+    if (imports.staticNames.has(name) || imports.staticOnDemand.size) return false;
+    const own = this.packageName();
+    if (this.project?.has(own ? own + '.' + name : name)) return false;
+    for (const pkg of imports.onDemand)
+      if (pkg !== home && this.project?.has(pkg + '.' + name)) return false;
+    return home === 'java.lang' || imports.onDemand.has(home);
+  }
+
   bind(annotation: Parser.SyntaxNode): AnnotationBinding {
+    if (recoveredSpringAnnotations.has(annotation)) return 'spring';
     let binding = this.bound.get(annotation.id);
     if (binding === undefined) {
       const written = annotationWrittenName(annotation);
@@ -551,8 +639,10 @@ class AnnotationScope {
       written === web + '.' + name &&
       annotation.parent?.parent?.type === 'method_declaration'
     ) {
-      this.onlyForeignRequestPrefixes ??= this.unreadable.every(foreignRequestPrefix);
-      return !this.onlyForeignRequestPrefixes;
+      this.readableRequestPrefixes ??= this.unreadable.every(
+        (error) => detachedHeader(error) !== undefined,
+      );
+      return !this.readableRequestPrefixes;
     }
     const service = springAnnotationHomes('HttpExchange')?.[0];
     if (

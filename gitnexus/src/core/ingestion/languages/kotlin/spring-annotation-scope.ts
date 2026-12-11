@@ -149,28 +149,54 @@ function lookupGroups(path: string[], imports: Imports, pkg: string): string[][]
   const [first, ...rest] = path;
   const single = imports.single.get(first);
   if (single) return [[[single, ...rest].join('.')]];
-  if (rest.length) return [[path.join('.')]];
+  if (rest.length) {
+    const written = path.join('.');
+    return pkg ? [[pkg + '.' + written], [written]] : [[written]];
+  }
   return [[pkg ? pkg + '.' + first : first], [...imports.star].map((p) => p + '.' + first)];
 }
 
-function kotlinAnnotationDefinition(
+/** Record nested classifiers by their importable name, retaining the declaring scope of aliases. */
+function collectKotlinAnnotationDefinitions(
   child: Parser.SyntaxNode,
   imports: Imports,
-  packageName: string,
-): AnnotationFileFacts['definitions'][number] | undefined {
-  const name = nameOf(child);
-  if (!name || !declaresAnnotationClass(child, name)) return undefined;
-  const qualified = packageName ? packageName + '.' + name : name;
-  const targets =
-    child.type === 'type_alias'
-      ? lookupGroups(aliasTarget(child), imports, packageName)
-      : undefined;
-  return {
-    name: qualified,
-    kind: targets ? 'alias' : 'type',
-    ...(targets && { targets }),
-    ...(isPrivate(child) && { filePrivate: true }),
-  };
+  pkg: string,
+  owners: readonly string[],
+  hidden: boolean,
+  definitions: AnnotationFileFacts['definitions'],
+  requests: Set<string>,
+): void {
+  const name = nameOf(child) ?? (child.type === 'companion_object' ? 'Companion' : undefined);
+  if (!name) return;
+  const path = [...owners, name];
+  const qualified = (parts: readonly string[]) => [pkg, ...parts].filter(Boolean).join('.');
+  const filePrivate = hidden || isPrivate(child);
+  if (declaresAnnotationClass(child, name)) {
+    const target = child.type === 'type_alias' ? aliasTarget(child) : undefined;
+    const targets = target && [
+      ...owners.map((_, i) => [qualified([...owners.slice(0, owners.length - i), ...target])]),
+      ...lookupGroups(target, imports, pkg),
+    ];
+    definitions.push({
+      name: qualified(path),
+      kind: targets ? 'alias' : 'type',
+      ...(targets && { targets }),
+      ...(filePrivate && { filePrivate: true }),
+    });
+    for (const candidate of targets?.flat() ?? []) requests.add(candidate);
+  }
+  if (!TYPE_DECLARATIONS.has(child.type) && child.type !== 'companion_object') return;
+  const body = child.namedChildren.find((member) => TYPE_BODIES.has(member.type));
+  for (const member of body?.namedChildren ?? [])
+    collectKotlinAnnotationDefinitions(
+      member,
+      imports,
+      pkg,
+      path,
+      filePrivate,
+      definitions,
+      requests,
+    );
 }
 
 export function kotlinAnnotationFacts(
@@ -191,12 +217,16 @@ export function kotlinAnnotationFacts(
   const imports = readImports(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
   const requests = new Set<string>();
-  for (const child of root.namedChildren) {
-    const definition = kotlinAnnotationDefinition(child, imports, packageName);
-    if (!definition) continue;
-    definitions.push(definition);
-    for (const target of definition.targets?.flat() ?? []) requests.add(target);
-  }
+  for (const child of root.namedChildren)
+    collectKotlinAnnotationDefinitions(
+      child,
+      imports,
+      packageName,
+      [],
+      false,
+      definitions,
+      requests,
+    );
   for (const annotation of root.descendantsOfType('annotation')) {
     const path = annotationPath(annotation);
     const name = path.at(-1) ?? '';

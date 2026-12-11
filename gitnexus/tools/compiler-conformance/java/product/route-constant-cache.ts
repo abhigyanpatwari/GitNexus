@@ -129,9 +129,9 @@ describe('#2980 provider-hook constant harvest — real pipeline (cold + warm)',
     for (const d of [repoDir]) fs.rmSync(d, { recursive: true, force: true });
   });
 
-  for (const [label, path, keepFile] of [
-    ['scalar', '""', true],
-    ['array', '{""}', false],
+  for (const [label, path] of [
+    ['scalar', '""'],
+    ['array', '{""}'],
   ] as const) {
     it(`preserves only the file association already present for ${label} method paths`, async () => {
       const files = writeFixture(`package com.example;
@@ -148,7 +148,7 @@ import org.springframework.web.bind.annotation.*;
       const roots = routes.filter((route) => !route.prefix && route.routePath === '');
       assert.deepEqual(
         roots.map((route) => route.handlerName),
-        keepFile ? [undefined] : [],
+        [undefined],
       );
       assert.deepEqual(
         routes.filter((route) => route.prefix === '/a').map((route) => route.handlerName),

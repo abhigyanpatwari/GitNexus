@@ -8,6 +8,7 @@ import {
 import {
   annotationWrittenName,
   collectTypeNames,
+  detachedSpringAnnotations,
   headerHasError,
   headerSupertypes,
   javaIdentifier,
@@ -41,11 +42,12 @@ export function nonClassOwnerServes(owner: Parser.SyntaxNode, mapping: SpringTyp
 
 export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
-  return (
+  const attached =
     modifiers?.namedChildren.filter(
       (child) => child.type === 'annotation' || child.type === 'marker_annotation',
-    ) ?? []
-  );
+    ) ?? [];
+  const recovered = detachedSpringAnnotations(node);
+  return recovered.length ? [...recovered, ...attached] : attached;
 }
 
 export function implementedInterfaceNames(typeNode: Parser.SyntaxNode): string[] {
@@ -225,20 +227,21 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
     owner.childForFieldName('superclass') ||
     owner.childForFieldName('interfaces') ||
     owner.namedChildren.some((node) => node.type === 'extends_interfaces');
-  // An annotation that is not Spring's `@RestController`, `@Controller` or `@FeignClient` may be a
-  // composed mapping, whatever it is called: a type of the file that shares one of those names
-  // is not known to be free of one.
+  const isController = annotations.some(
+    (ann) => CONTROLLER_ANNOTATIONS.has(annotationName(ann)) && bind(ann) !== 'foreign',
+  );
+  // A local marker can be ruled out as a composed prefix on an identified controller.
+  // A foreign controller stereotype cannot establish a handler for a vendor mapping.
   const mayBeComposed = annotations.some(
     (ann) =>
       ann.id !== mvc?.id &&
-      !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign'),
+      !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign') &&
+      !(isController && bind.isNonMapping?.(ann)),
   );
   return {
     prefix,
     clientPrefix,
-    isController: annotations.some(
-      (ann) => CONTROLLER_ANNOTATIONS.has(annotationName(ann)) && bind(ann) !== 'foreign',
-    ),
+    isController,
     isFeign: client !== undefined,
     rejectedClient: !!client && !!mvc,
     // Spring chooses a direct RequestMapping ahead of meta-annotations on the same type.

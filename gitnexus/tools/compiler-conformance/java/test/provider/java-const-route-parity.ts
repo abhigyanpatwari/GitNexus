@@ -1071,7 +1071,7 @@ class Annotated {
     assert.ok(ingestionRoutes(filesFor(annotated)).includes('GET /api'));
   });
 
-  it('withholds an empty route under an unrelated annotation named RequestMapping', () => {
+  it('keeps the root under an unrelated non-composed annotation named RequestMapping', async () => {
     const foreign = `class Other {
   @Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
   @interface RequestMapping { String value(); }
@@ -1081,7 +1081,14 @@ class Foreign {
   static final String EMPTY = "";
   @GetMapping(EMPTY) public void root() {}
 }`;
-    assert.deepEqual(ingestionRoutes(filesFor(foreign)), []);
+    assert.deepEqual(ingestionRoutes(filesFor(foreign)), ['GET /']);
+    assert.deepEqual(await groupProviders(filesFor(foreign)), ['GET /']);
+    const composed = foreign.replace(
+      '@interface RequestMapping',
+      '@org.springframework.web.bind.annotation.RequestMapping("/actual") @interface RequestMapping',
+    );
+    assert.deepEqual(ingestionRoutes(filesFor(composed)), []);
+    assert.deepEqual(await groupProviders(filesFor(composed)), []);
   });
 
   // `Other.RequestMapping` names the annotation type nested in `Other`, which javac binds it to,

@@ -189,13 +189,14 @@ function rememberRelativeRoot(
     !context.prefixedByArray ||
     path !== '' ||
     !value ||
-    value.parent?.type === 'element_value_array_initializer'
+    (value.parent?.type === 'element_value_array_initializer' &&
+      value.parent.namedChildren.filter((item) => !item.isExtra).length !== 1)
   )
     return;
   for (const route of routes) methods.add(route.httpMethod);
 }
 
-// Scalar method paths under a type-level array historically contributed their
+// Singleton method paths under a type-level array can contribute their
 // relative URL to the file index. An unrelated opaque handler cannot claim that
 // URL by name. Preserve the existing file lookup only if its verb already occurred.
 function useExistingFileRoot(routes: ExtractedDecoratorRoute[], rootMethods: Set<string>): void {

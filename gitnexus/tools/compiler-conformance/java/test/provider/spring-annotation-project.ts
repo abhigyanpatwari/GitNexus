@@ -28,6 +28,19 @@ const files: Record<string, string> = {
     'package p; public class Types { public @interface GetMapping { String value(); } }',
   [java + 'sibling/GetMapping.java']:
     'package sibling; public @interface GetMapping { String value(); }',
+  [java + 'metadata/SuppressWarnings.java']: `package metadata;
+@${web}.RequestMapping("/actual")
+public @interface SuppressWarnings { String value(); }`,
+  [java + 'metadata/Shadow.java']: `package metadata;
+import ${web}.*;
+@RestController @SuppressWarnings("custom") class Shadow {
+  static final String EMPTY = ""; @GetMapping(EMPTY) void root() {}
+}`,
+  [kt + 'row/RelativeAlias.kt']: 'package row\ntypealias GetMapping = Holder.Layer.GetMapping',
+  [kt + 'relative/AliasUser.kt']: `package relative
+import row.GetMapping
+import ${web}.RestController
+@RestController class AliasUser { @GetMapping("/relative-foreign") fun get() {} }`,
   [java + 'sibling/Unqualified.java']: `package sibling;
 import ${web}.*;
 @RestController class Unqualified { @GetMapping("/wrong") void run() {} }`,
@@ -75,6 +88,21 @@ import ${web}.*
   [java + 'app/Shadow.java']: `package app;
 import ${web}.*;
 @RestController class Shadow { class GetMapping {} @GetMapping("/invalid") void route() {} }`,
+  [kt + 'row/Holder.kt']:
+    'package row\nclass Holder { class Layer { annotation class GetMapping(val value:String) }; annotation class PostMapping(val value:String) }',
+  [kt + 'app/MemberApi.kt']: `package app
+import row.Holder.*
+import row.Holder.Layer.*
+import ${web}.RestController
+@RestController class MemberApi {
+  @GetMapping("/nested-foreign") fun get() {}
+  @PostMapping("/other-foreign") fun post() {}
+  @${web}.GetMapping("/nested-real") fun real() {}
+}`,
+  [java + 'comment/ChildC.java']: String.raw`package comment; import ${web}.*;
+class Base { @interface GetMapping { String value(); } }
+@RestController class Child\u0043 // extends Base
+{ @GetMapping("/comment") void handle() {} }`,
   [kt + 'standin/Fake.kt']: 'package standin\nannotation class Fake(val value: String)',
   [kt + 'foreign/Foreign.kt']: 'package foreign\ntypealias GetMapping = standin.Fake',
   [kt + 'app/KotlinApi.kt']: `package app
@@ -130,11 +158,13 @@ async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<str
 
 it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
   assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), [
+    '/comment',
     '/explicit',
     '/field',
     '/independent',
     '/inherited',
     '/isolated',
+    '/real/requires-prefix',
   ]);
 });
 
@@ -142,6 +172,7 @@ if (KOTLIN_HTTP_PLUGIN)
   it('binds imported alias chains in their declaring package and source set', async () => {
     assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), [
       '/alias',
+      '/nested-real',
       '/visible',
       '/wildcard',
     ]);
@@ -157,6 +188,8 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       .map((n) => [n.properties.name, n.properties.filePath])
       .sort();
     const expected = [
+      ['/comment', java + 'comment/ChildC.java'],
+      ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
       ['/explicit', java + 'sibling/Explicit.java'],
       ['/field', java + 'app/JavaApi.java'],
       ['/isolated', java + 'isolated/Api.java'],
@@ -165,6 +198,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
     ];
     if (KOTLIN_HTTP_PLUGIN)
       expected.push(
+        ['/nested-real', kt + 'app/MemberApi.kt'],
         ['/alias', kt + 'app/KotlinApi.kt'],
         ['/wildcard', kt + 'app/Wildcard.kt'],
         ['/visible', kt + 'visibility/Public.kt'],
