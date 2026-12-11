@@ -259,7 +259,9 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('links in the analysed checkout', () => {
+// The step runs on ubuntu-latest and resolves links with GNU `realpath -m`,
+// which the BSD realpath on macOS rejects as an illegal option.
+describe.skipIf(process.platform !== 'linux')('links in the analysed checkout', () => {
   function check(setup: (dir: string) => void) {
     const temp = tempDir('gitnexus-sonar-links-');
     const checkout = path.join(temp, 'checkout');
