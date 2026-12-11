@@ -115,13 +115,19 @@ export interface OverloadNarrowingHookCtx {
   ) => ArityVerdict;
 }
 
+interface NarrowingOptions extends OverloadNarrowingHookCtx {
+  /** Candidate-list callers retain competing possibilities when ranking cannot distinguish them. */
+  readonly retainUnresolvedSet?: boolean;
+}
+
 export function narrowOverloadCandidates(
   overloads: readonly SymbolDefinition[],
   argCount: number | undefined,
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
 ): readonly SymbolDefinition[] {
-  return narrowOverloadCandidatesOrUnknown(overloads, argCount, argTypes, hookCtx) ?? [];
+  const options = hookCtx?.conversionRankFn ? { ...hookCtx, retainUnresolvedSet: true } : hookCtx;
+  return narrowOverloads(overloads, argCount, argTypes, options) ?? [];
 }
 
 /** An unresolved conversion cannot authorize a call or prove the candidates inapplicable. */
@@ -130,6 +136,15 @@ export function narrowOverloadCandidatesOrUnknown(
   argCount: number | undefined,
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
+): readonly SymbolDefinition[] | undefined {
+  return narrowOverloads(overloads, argCount, argTypes, hookCtx);
+}
+
+function narrowOverloads(
+  overloads: readonly SymbolDefinition[],
+  argCount: number | undefined,
+  argTypes: readonly string[] | undefined,
+  hookCtx?: NarrowingOptions,
 ): readonly SymbolDefinition[] | undefined {
   const candidates = candidatesByArity(overloads, argCount);
   let result = argTypes?.length
@@ -241,7 +256,7 @@ function allArgumentSlotsKnown(
 function candidatesByConversion(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
-  hookCtx?: OverloadNarrowingHookCtx,
+  hookCtx?: NarrowingOptions,
 ): readonly SymbolDefinition[] | undefined {
   if (!hookCtx?.conversionRankFn) return candidates;
   const ranked = rankByConversion(
@@ -249,6 +264,7 @@ function candidatesByConversion(
     argTypes,
     hookCtx.conversionRankFn,
     hookCtx.argumentTypeClasses,
+    hookCtx.retainUnresolvedSet,
   );
   if (ranked === undefined || ranked.length > 0) return ranked;
   if (
@@ -292,7 +308,7 @@ function partialParameterMatch(
 function candidatesByArgumentTypes(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
-  hookCtx?: OverloadNarrowingHookCtx,
+  hookCtx?: NarrowingOptions,
 ): readonly SymbolDefinition[] | undefined {
   const typed = candidates.filter((candidate) =>
     candidate.parameterTypes
@@ -387,7 +403,8 @@ function rankByConversion(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
-  argTypeClasses?: readonly ParameterTypeClass[],
+  argTypeClasses: readonly ParameterTypeClass[] | undefined,
+  retainUnresolvedSet = false,
 ): readonly SymbolDefinition[] | undefined {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
   const viable: Array<{ def: SymbolDefinition; ranks: number[] }> = [];
@@ -436,7 +453,10 @@ function rankByConversion(
     }
   }
   const winners = viable.filter((_, index) => !dominated.has(index));
-  if (winners.length === 1 && winners[0].ranks.some(Number.isNaN)) return undefined;
+  // An unresolved rank on a surviving candidate cannot establish a definite tie.
+  const reportUnresolved = !retainUnresolvedSet || winners.length === 1;
+  if (reportUnresolved && winners.some((winner) => winner.ranks.some(Number.isNaN)))
+    return undefined;
   return winners.map((winner) => winner.def);
 }
 

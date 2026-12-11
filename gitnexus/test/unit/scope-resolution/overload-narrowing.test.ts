@@ -11,7 +11,10 @@
 
 import { describe, it, expect } from 'vitest';
 import type { SymbolDefinition } from 'gitnexus-shared';
-import { narrowOverloadCandidates } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
+import {
+  narrowOverloadCandidates,
+  narrowOverloadCandidatesOrUnknown,
+} from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): SymbolDefinition => ({
   nodeId: overrides.nodeId,
@@ -145,6 +148,17 @@ describe('narrowOverloadCandidates — type narrowing', () => {
     const result = narrowOverloadCandidates([byInt, byString], 1, ['']);
     // Both candidates survive because "" is an unknown slot.
     expect(result.map((d) => d.nodeId).sort()).toEqual(['m:int', 'm:string']);
+  });
+
+  it('distinguishes unresolved survivors from a proven conversion tie', () => {
+    const candidates = [byInt, byString];
+    const rank = (scores: readonly number[]) =>
+      narrowOverloadCandidatesOrUnknown(candidates, 1, ['input'], {
+        conversionRankFn: (_, param) => scores[param === 'int' ? 0 : 1],
+      });
+    expect(rank([Number.NaN, Number.NaN])).toBeUndefined();
+    expect(rank([2, Number.NaN])).toBeUndefined();
+    expect(rank([2, 2])).toEqual(candidates);
   });
 
   it('retains an unknown parameter slot alongside an exact typed match', () => {

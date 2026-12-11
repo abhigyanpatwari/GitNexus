@@ -65,6 +65,15 @@ struct Box { Box(int, int = 0) {} };
 int convert(Box) { return 1; }
 int convert(...) { return 2; }
 int constructorSite() { return convert(1); }
+struct ConvBase { operator int() const { return 1; } };
+struct ConvChild : ConvBase { operator int() const { return 2; } };
+struct ConvOther : ConvBase { operator long() const { return 3; } };
+struct ConvLvalue : ConvBase { operator int() & { return 4; } };
+int takeConverted(int) { return 1; }
+int takeConverted(...) { return 2; }
+int hiddenBaseOperator(ConvChild d) { return takeConverted(d); }
+int hiddenOnTemporary() { return takeConverted(ConvLvalue{}); }
+int differentBaseOperator(ConvOther d) { return takeConverted(d); }
 struct Switch { explicit(false) operator int() const { return 1; } };
 int operatorSite() { return numeric(Switch{}); }
 struct ZeroExplicit { explicit(0) ZeroExplicit(int) {} };
@@ -246,6 +255,8 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 `;
 
 const selected = [
+  ['hiddenBaseOperator', 'takeConverted', 'int takeConverted(int)'],
+  ['hiddenOnTemporary', 'takeConverted', 'int takeConverted(...)'],
   ['dependentConversion', 'fallback', 'template<class U> int fallback(U&&)'],
   ['forwardLiteral', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
   ['forwardNamed', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
@@ -353,6 +364,7 @@ describe('C++ overload conversion boundaries', () => {
   // `shadowed` is true). The index cannot prove those, so it records no edge.
   it.each([
     ['constProbe', 'constDest'],
+    ['differentBaseOperator', 'takeConverted'],
     ['dependentExplicit', 'numeric'],
     ['shadowedExplicit', 'numeric'],
   ])('declines %s when applicability is unresolved', (caller, name) => {

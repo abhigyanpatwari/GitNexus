@@ -11,6 +11,8 @@ const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
 const classIdentitiesBySimpleName = new Map<string, Set<string>>();
 
 interface CppConversion {
+  /** A conversion-type-id whose meaning is independent of the declaring class's scope. */
+  readonly builtinTarget?: string;
   readonly targetTypeClass?: ParameterTypeClass;
   readonly receiver?: CppImplicitObject;
   readonly requiresSelection?: boolean;
@@ -99,9 +101,18 @@ function inheritedConversionMayApply(
   arg?: ParameterTypeClass,
   param?: ParameterTypeClass,
 ): boolean {
+  const declared = lookupConversionTargets(argType, '*');
   for (const base of cppConversionBaseNames(argType) ?? []) {
     const operators = lookupConversionTargets(base, '*');
-    if (operators?.some((op) => conversionTargetMatchesParam(op, arg, param))) return true;
+    if (
+      operators?.some((op) => {
+        // A derived declaration hides the same conversion-type-id regardless of its receiver qualifiers.
+        if (op.builtinTarget && declared?.some((local) => local.builtinTarget === op.builtinTarget))
+          return false;
+        return conversionTargetMatchesParam(op, arg, param);
+      })
+    )
+      return true;
   }
   // An inherited constructor produces a temporary of the destination class.
   if (
@@ -266,6 +277,7 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
         for (const owner of ownerNames) {
           registerPendingCppUserDefinedConversion(owner, convTarget.targetType, owner, {
             targetTypeClass: convTarget.targetTypeClass,
+            builtinTarget: convTarget.builtinTarget,
             receiver: object,
             requiresSelection,
           });
@@ -337,9 +349,38 @@ function addUserDefinedConversionEntry(
   userDefinedConversions.set(key, bucket);
 }
 
+/** Keyword-only type-ids have the same meaning in both class scopes. Keep each
+ * pointer, reference, and qualifier in place and never equate typedefs by spelling. */
+function builtinConversionTypeId(target: string): string | undefined {
+  const tokens = target.match(/\w+|[^\s\w]/g);
+  if (!tokens?.length || !tokens.every((token) => BUILTIN_TYPE_TOKENS.has(token))) return undefined;
+  return tokens.join(' ');
+}
+
+const BUILTIN_TYPE_TOKENS = new Set([
+  'void',
+  'bool',
+  'char',
+  'wchar_t',
+  'char8_t',
+  'char16_t',
+  'char32_t',
+  'short',
+  'int',
+  'long',
+  'signed',
+  'unsigned',
+  'float',
+  'double',
+  'const',
+  'volatile',
+  '*',
+  '&',
+]);
+
 function conversionOperatorTarget(
   def: SymbolDefinition,
-): { targetType: string; targetTypeClass: ParameterTypeClass } | undefined {
+): { targetType: string; targetTypeClass: ParameterTypeClass; builtinTarget?: string } | undefined {
   if (!cppMethodObject(def)?.isConversionFunction) return undefined;
   if (def.parameterCount !== undefined && def.parameterCount !== 0) return undefined;
   const rawReturnType = def.returnType?.trim();
@@ -349,6 +390,7 @@ function conversionOperatorTarget(
   return {
     targetType,
     targetTypeClass: classifyCppParameterType(rawReturnType),
+    builtinTarget: builtinConversionTypeId(rawReturnType),
   };
 }
 
