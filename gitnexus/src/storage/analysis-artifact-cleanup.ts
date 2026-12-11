@@ -52,6 +52,7 @@ export async function reclaimAnalysisArtifacts(
           !dropEmbeddings
           ? metadata.graphGeneration?.id
           : undefined,
+        dropEmbeddings,
       );
     }
     const graphs = new Set<string>();

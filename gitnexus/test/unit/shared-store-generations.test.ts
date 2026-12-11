@@ -296,6 +296,54 @@ describe('shared-store logical generations', () => {
     }
   });
 
+  it('refuses explicit vector drop before deleting snapshots if a deferred worker is active', async () => {
+    const pending: RepoMeta = { ...readyVectors(), embeddingDeferred: true };
+    await saveMeta(slot, pending);
+    const idleId = '0'.repeat(32);
+    const activeId = pending.graphGeneration!.id;
+    const idle = deferredSnapshotPath(slot, idleId);
+    const active = deferredSnapshotPath(slot, activeId);
+    for (const [id, snapshot] of [
+      [idleId, idle],
+      [activeId, active],
+    ]) {
+      await fs.mkdir(snapshot);
+      await writeEmbeddingJobRecord(snapshot, 'snapshot.json', {
+        version: 1,
+        generation: id,
+        stagingId: id,
+      });
+      await fs.writeFile(path.join(snapshot, 'paid-vectors-fixture'), 'retained work');
+    }
+    const lease = await acquireIndexLock(active, { sweep: false });
+    try {
+      await expect(
+        reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true),
+      ).rejects.toThrow(/worker.*active|snapshot.*in use/i);
+      for (const snapshot of [idle, active])
+        expect(await fs.readFile(path.join(snapshot, 'paid-vectors-fixture'), 'utf8')).toBe(
+          'retained work',
+        );
+    } finally {
+      lease.release();
+    }
+    await reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true);
+    for (const snapshot of [idle, active])
+      await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not report a successful explicit drop for an unverified snapshot owner', async () => {
+    const pending: RepoMeta = { ...readyVectors(), embeddingDeferred: true };
+    await saveMeta(slot, pending);
+    const snapshot = deferredSnapshotPath(slot, pending.graphGeneration!.id);
+    await fs.mkdir(snapshot);
+    await fs.writeFile(path.join(snapshot, 'snapshot.json'), 'invalid receipt');
+    await expect(
+      reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true),
+    ).rejects.toThrow();
+    expect((await fs.stat(snapshot)).isDirectory()).toBe(true);
+  });
+
   it('keeps a retired branch absent while probing a previously listed pin', async () => {
     const branch = path.join(slot, 'branches', 'retired');
     const dir = path.join(branch, 'embedding-readers');

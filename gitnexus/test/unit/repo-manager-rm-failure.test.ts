@@ -44,6 +44,18 @@ import { initGitRepo, commitAll } from '../helpers/temp-git-repo.js';
 import { _captureLogger } from '../../src/core/logger.js';
 import { createTempDir } from '../helpers/test-db.js';
 
+/** Fail the branch directory removal itself, not earlier lock-file cleanup. */
+function failBranchRemovalOnce(directory: string) {
+  let failed = false;
+  fsCtx.rmMock.mockImplementation(async (target, options) => {
+    if (!failed && String(target) === directory) {
+      failed = true;
+      throw Object.assign(new Error('mock busy'), { code: 'EBUSY' });
+    }
+    return fsCtx.realRm!(target, options);
+  });
+}
+
 describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4)', () => {
   let tmpHome: Awaited<ReturnType<typeof createTempDir>>;
   let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
@@ -80,7 +92,7 @@ describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4
     await saveMeta(path.dirname(metaPath), metaFor('feature/x', 'bbb2222'));
 
     const cap = _captureLogger();
-    fsCtx.rmMock.mockRejectedValueOnce(Object.assign(new Error('mock busy'), { code: 'EBUSY' }));
+    failBranchRemovalOnce(path.dirname(metaPath));
     try {
       await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
     } finally {
@@ -113,9 +125,10 @@ describe('adoptFlatBranchLabel — rm failure keeps the branch summary (#2364 F4
     const { metaPath } = getStoragePaths(tmpRepo.dbPath, 'feature/x');
     await saveMeta(path.dirname(metaPath), metaFor('feature/x', 'bbb2222'));
 
-    fsCtx.rmMock.mockRejectedValueOnce(Object.assign(new Error('mock busy'), { code: 'EBUSY' }));
+    failBranchRemovalOnce(path.dirname(metaPath));
     await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
-    // Retry with the real rm restored: cleanup completes.
+    await expect(fs.access(path.dirname(metaPath))).resolves.toBeUndefined();
+    // Retry after the one injected branch-directory failure: cleanup completes.
     await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
 
     const [entry] = await listRegisteredRepos();
@@ -173,7 +186,7 @@ describe('removeBranchSlot — rm failure keeps the branch summary (#3331)', () 
     const dir = path.dirname(metaPath);
     await saveMeta(dir, metaFor('feature/x', 'bbb2222'));
 
-    fsCtx.rmMock.mockRejectedValueOnce(Object.assign(new Error('mock busy'), { code: 'EBUSY' }));
+    failBranchRemovalOnce(dir);
     const result = await removeBranchSlot({
       repoPath: tmpRepo.dbPath,
       storagePath,

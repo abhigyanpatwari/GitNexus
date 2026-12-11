@@ -14,6 +14,7 @@ import {
   acquireIndexLock,
   IndexLockTimeoutError,
   requireExclusiveIndexLock,
+  type IndexLockHandle,
 } from './index-lock.js';
 import { logger } from '../core/logger.js';
 import { acquireFileLock } from './file-lock.js';
@@ -155,11 +156,15 @@ export async function copySnapshotFile(source: string, target: string) {
   }
 }
 
-async function* deferredSnapshots(slot: string) {
+async function* deferredSnapshots(slot: string, requireAll = false) {
   for (const entry of await fs.readdir(slot, { withFileTypes: true })) {
+    if (!entry.name.startsWith(PREFIX)) continue;
     const id = entry.name.slice(PREFIX.length);
-    if (entry.isDirectory() && entry.name.startsWith(PREFIX) && GENERATION.test(id))
-      yield { id, snapshot: deferredSnapshotPath(slot, id) };
+    if (!entry.isDirectory() || !GENERATION.test(id)) {
+      if (requireAll) throw new Error('Unverified deferred snapshot directory; artifacts retained');
+      continue;
+    }
+    yield { id, snapshot: deferredSnapshotPath(slot, id) };
   }
 }
 
@@ -185,31 +190,59 @@ export async function hasActiveDeferredWorker(slot: string): Promise<boolean> {
   return false;
 }
 
-export async function reclaimDeferredSnapshots(slot: string, keep: string | undefined) {
-  for await (const { id, snapshot } of deferredSnapshots(slot)) {
-    if (id === keep) continue;
-    const lock = await trySnapshotLock(snapshot);
-    if (!lock) continue;
-    try {
-      try {
-        const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
-          version: number;
-          generation: string;
-          stagingId: string;
-        };
-        if (owner.version !== 1 || (owner.stagingId !== id && owner.generation !== id))
-          throw new Error('Unverified deferred snapshot owner');
-      } catch (error) {
-        logger.warn(
-          { err: error, snapshot },
-          'Retaining a deferred snapshot without a verified owner',
-        );
+/** Ordinary GC skips busy/unverified snapshots. Explicit dropping must
+ * acquire and verify every candidate before removing any snapshot. */
+export async function reclaimDeferredSnapshots(
+  slot: string,
+  keep: string | undefined,
+  requireAll = false,
+) {
+  const verified: { snapshot: string; lock: IndexLockHandle }[] = [];
+  try {
+    for await (const { id, snapshot } of deferredSnapshots(slot, requireAll)) {
+      if (id === keep) continue;
+      const lock = await trySnapshotLock(snapshot);
+      if (!lock) {
+        if (requireAll)
+          throw new Error(
+            'Deferred embedding worker is still active; retry dropping embeddings later',
+          );
         continue;
       }
-      await fs.rm(snapshot, { recursive: true, force: true });
-    } finally {
-      lock.release();
+      let retainLock = false;
+      try {
+        try {
+          const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
+            version: number;
+            generation: string;
+            stagingId: string;
+          };
+          if (owner.version !== 1 || (owner.stagingId !== id && owner.generation !== id))
+            throw new Error('Unverified deferred snapshot owner');
+        } catch (error) {
+          if (requireAll)
+            throw new Error('Cannot verify deferred snapshot owner; artifacts retained', {
+              cause: error,
+            });
+          logger.warn(
+            { err: error, snapshot },
+            'Retaining a deferred snapshot without a verified owner',
+          );
+          continue;
+        }
+        if (requireAll) {
+          verified.push({ snapshot, lock });
+          retainLock = true;
+        } else {
+          await fs.rm(snapshot, { recursive: true, force: true });
+        }
+      } finally {
+        if (!retainLock) lock.release();
+      }
     }
+    for (const { snapshot } of verified) await fs.rm(snapshot, { recursive: true, force: true });
+  } finally {
+    for (const { lock } of verified) lock.release();
   }
 }
 

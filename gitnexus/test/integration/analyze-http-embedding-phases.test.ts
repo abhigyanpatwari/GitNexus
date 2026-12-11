@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:http';
-import { execFileSync, fork } from 'node:child_process';
+import { execFile, execFileSync, fork } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import { loadMeta } from '../../src/storage/repo-manager.js';
@@ -90,7 +91,9 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
     const request = async (route: string, body?: unknown) => {
       const response = await fetch(`http://127.0.0.1:${port}${route}`, {
         method: body === undefined ? 'GET' : 'POST',
-        headers: { 'content-type': 'application/json' },
+        // Avoid reusing a socket the fixture server may have closed during
+        // a long-running analysis between requests. Do not retry POSTs.
+        headers: { 'content-type': 'application/json', connection: 'close' },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       const value = (await response.json()) as Record<string, any>;
@@ -166,7 +169,9 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
     await fs.writeFile(path.join(repo, 'a.ts'), 'export function featureInvoice() { return 3; }');
     git('add', 'a.ts');
     git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'feature graph');
-    execFileSync(
+    // Keep the test runner and its local embedding provider responsive
+    // while the child publishes the branch graph.
+    await promisify(execFile)(
       process.execPath,
       [
         '--max-old-space-size=512',
@@ -182,7 +187,7 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
         '--workers',
         '1',
       ],
-      { env, stdio: 'pipe', timeout: 60000 },
+      { env, timeout: 60000 },
     );
     const branchSearch = { query: 'alpha000', mode: 'semantic', enrich: false };
     expect(await request('/api/search?repo=repo&branch=feature', branchSearch)).toMatchObject({
