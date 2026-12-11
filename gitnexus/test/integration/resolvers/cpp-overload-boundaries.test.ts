@@ -2,6 +2,22 @@ import { describe, expect, it } from 'vitest';
 import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
 
 const source = `const int globalNumber = 1;
+struct Constructible { Constructible(int) {} };
+struct Derived : Constructible { using Constructible::Constructible; };
+int mutableDest(Derived&) { return 1; }
+int mutableDest(...) { return 2; }
+int mutableProbe() { return mutableDest(7); }
+int constDest(const Derived&) { return 3; }
+int constDest(...) { return 4; }
+int constProbe() { return constDest(7); }
+struct BoolPack { template<class... Ts, bool B=true> BoolPack(int,Ts...){} };
+int booleanDest(BoolPack) {return 5;}
+int booleanDest(...) {return 6;}
+int boolProbe(){return booleanDest(7);}
+struct UnsignedPack { template<class... Ts, unsigned N=3> UnsignedPack(int,Ts...){} };
+int unsignedDest(UnsignedPack) {return 7;}
+int unsignedDest(...) {return 8;}
+int unsignedProbe(){return unsignedDest(7);}
 int globalPick(int&) { return 1; }
 int globalPick(const int&) { return 2; }
 int globalSite() { return globalPick(globalNumber); }
@@ -218,6 +234,9 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 `;
 
 const selected = [
+  ['mutableProbe', 'mutableDest', 'int mutableDest(...)'],
+  ['boolProbe', 'booleanDest', 'int booleanDest(BoolPack)'],
+  ['unsignedProbe', 'unsignedDest', 'int unsignedDest(UnsignedPack)'],
   ['exactExtent', 'pick_exactExtent', 'int pick_exactExtent(const char (&)[5])'],
   ['preferredLiteralRef', 'cvExtent', 'int cvExtent(const char (&)[5])'],
   ['wrongExtent', 'pick_wrongExtent', 'int pick_wrongExtent(...)'],
@@ -301,6 +320,7 @@ describe('C++ overload conversion boundaries', () => {
   // condition is a template argument) and numeric(...) (shadowedExplicit, the nearer
   // `shadowed` is true). The index cannot prove those, so it records no edge.
   it.each([
+    ['constProbe', 'constDest'],
     ['dependentConversion', 'fallback'],
     ['dependentExplicit', 'numeric'],
     ['shadowedExplicit', 'numeric'],

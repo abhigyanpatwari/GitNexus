@@ -64,12 +64,11 @@ function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
   if (param.type !== 'optional_parameter_declaration') return false;
   const type = param.childForFieldName('type')?.text;
   const value = param.childForFieldName('default_value');
-  return (
-    type === 'int' &&
-    value?.type === 'number_literal' &&
-    /^(?:0|[1-9]\d*)$/.test(value.text) &&
-    Number(value.text) <= 2_147_483_647
-  );
+  if (type === 'bool') return value?.type === 'true' || value?.type === 'false';
+  const unsigned = type === 'unsigned' || type === 'unsigned int';
+  if (!unsigned && type !== 'int') return false;
+  if (value?.type !== 'number_literal' || !/^(?:0|[1-9]\d*)$/.test(value.text)) return false;
+  return Number(value.text) <= (unsigned ? 4_294_967_295 : 2_147_483_647);
 }
 
 /**

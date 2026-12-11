@@ -103,6 +103,13 @@ function inheritedConversionMayApply(
     const operators = lookupConversionTargets(base, '*');
     if (operators?.some((op) => conversionTargetMatchesParam(op, arg, param))) return true;
   }
+  // An inherited constructor produces a temporary of the destination class.
+  if (
+    param &&
+    param.indirection !== 'unknown' &&
+    !Number.isFinite(conversionResultRank(classifyCppParameterType(paramType), param))
+  )
+    return false;
   for (const base of cppConversionBaseNames(paramType, true) ?? []) {
     const constructors = lookupConversionTargets('*', base);
     if (constructors?.some((ctor) => conversionTargetMatchesParam(ctor, arg))) return true;

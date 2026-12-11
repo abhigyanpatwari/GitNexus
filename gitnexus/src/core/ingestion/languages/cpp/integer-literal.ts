@@ -1,5 +1,13 @@
 const INTEGER_DIGIT_FORMS = [/^0x[0-9a-f]+$/i, /^0b[01]+$/i, /^0[0-7]*$/, /^[1-9]\d*$/];
-const INTEGER_SUFFIX = /^(?:[uU](?:ll?|LL?)?|(?:ll?|LL?)[uU]?)?$/;
+const INTEGER_SUFFIXES = new Set(
+  ['', 'l', 'L', 'll', 'LL'].flatMap((length) => [
+    length,
+    'u' + length,
+    'U' + length,
+    length + 'u',
+    length + 'U',
+  ]),
+);
 
 /**
  * Split an integer literal into its digits and `u`/`l` suffix. No digit form
@@ -9,7 +17,7 @@ export function splitIntegerLiteral(text: string): { digits: string; suffix: str
   const cut = text.search(/[ul]/i);
   const digits = cut === -1 ? text : text.slice(0, cut);
   const suffix = cut === -1 ? '' : text.slice(cut);
-  if (!INTEGER_DIGIT_FORMS.some((form) => form.test(digits)) || !INTEGER_SUFFIX.test(suffix)) {
+  if (!INTEGER_DIGIT_FORMS.some((form) => form.test(digits)) || !INTEGER_SUFFIXES.has(suffix)) {
     return undefined;
   }
   return { digits, suffix };

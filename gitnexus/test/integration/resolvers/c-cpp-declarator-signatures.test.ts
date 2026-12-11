@@ -92,6 +92,43 @@ int main(void) {
   });
 });
 
+describe('virtual dispatch with incomplete multilevel qualifiers', () => {
+  let omittedQualification = false;
+  const emit = flow.emitCallableValueFlow;
+  beforeAll(() => {
+    vi.spyOn(flow, 'emitCallableValueFlow').mockImplementation((input) => {
+      for (const def of input.scopes.defs.byId.values()) {
+        if (def.qualifiedName !== 'VirtualDerived.choose') continue;
+        const type = def.parameterTypeClasses?.[0];
+        if (!type?.cvLevels) continue;
+        delete type.cvLevels;
+        omittedQualification = true;
+      }
+      return emit(input);
+    });
+  });
+  afterAll(() => {
+    vi.restoreAllMocks();
+  });
+  const result = useFixture(
+    'incomplete-virtual-signature',
+    {
+      'probes.cpp': `struct Base { virtual int choose(int* const*) {return 1;} };
+struct VirtualDerived : Base { int choose(const int**) {return 2;} };
+int invoke(VirtualDerived& v, int (Base::*p)(int* const*), int* const* arg){return (v.*p)(arg);}
+int virtualProbe(){VirtualDerived v;return invoke(v, &Base::choose, nullptr);}`,
+    },
+    { skipGraphPhases: false },
+  );
+  it('keeps the base member selected by the pointer', () => {
+    const edges = getRelationships(result(), 'CALLS').filter(
+      (edge) => edge.source === 'invoke' && edge.target === 'choose',
+    );
+    expect(omittedQualification).toBe(true);
+    expect(edges.map((edge) => edge.rel.targetId)).toEqual(['Method:probes.cpp:Base.choose#1']);
+  });
+});
+
 describe('qualifiers at different pointer levels', () => {
   const result = useFixture(
     'different-pointer-levels',

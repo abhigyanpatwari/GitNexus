@@ -1841,8 +1841,14 @@ function sameOptionalArray<T>(
   return left.length === right.length && left.every((item, index) => same(item, right[index]));
 }
 
-/** Compare declared type evidence at the qualification precision both producers supply. */
+/** A qualifier's level is part of a multilevel pointer's type. */
 function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeClass): boolean {
+  if (
+    left.pointerDepth > 1 &&
+    left.cv !== 'none' &&
+    (left.cvLevels === undefined || right.cvLevels === undefined)
+  )
+    return false;
   return (
     left.base === right.base &&
     left.cv === right.cv &&
