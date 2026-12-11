@@ -9,6 +9,8 @@ import type Parser from 'tree-sitter';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 
 import {
+  boundSpringAnnotationName,
+  type SpringAnnotationBinding,
   intersectSpringHttpMethods,
   isClassLevelMappingAnnotation,
   springAnnotationHttpMethods,
@@ -23,14 +25,7 @@ import {
   type Operand,
 } from './kotlin-const-resolver.js';
 
-/**
- * What the name of an annotation binds to in its file: the framework's own annotation, another
- * class, or neither provably. The Kotlin provider hands in the binder it also gives the group scan,
- * so both readers of a file ask one resolver.
- */
-export type KotlinAnnotationBinder = (
-  annotation: Parser.SyntaxNode,
-) => 'spring' | 'foreign' | 'unproven';
+export type KotlinAnnotationBinder = (annotation: Parser.SyntaxNode) => SpringAnnotationBinding;
 
 /** Direct declaration annotations in source order. */
 function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
@@ -39,7 +34,10 @@ function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
 }
 
 /** `@Foo`, `@Foo(...)`, or `@a.b.Foo(...)` → `Foo`. */
-function annotationName(annotation: Parser.SyntaxNode): string | null {
+function annotationName(
+  annotation: Parser.SyntaxNode,
+  bind: KotlinAnnotationBinder,
+): string | undefined {
   const constructor = annotation.namedChildren.find(
     (child) => child.type === 'constructor_invocation',
   );
@@ -49,7 +47,9 @@ function annotationName(annotation: Parser.SyntaxNode): string | null {
   const identifiers =
     userType?.namedChildren.filter((child) => child.type === 'type_identifier') ?? [];
   const identifier = identifiers.at(-1);
-  return identifier ? unquoteKotlinIdentifier(identifier.text) : null;
+  return identifier
+    ? boundSpringAnnotationName(bind(annotation), unquoteKotlinIdentifier(identifier.text))
+    : undefined;
 }
 
 function annotationArguments(annotation: Parser.SyntaxNode): Parser.SyntaxNode[] {
@@ -223,10 +223,8 @@ function classMapping(
   annotations: readonly Parser.SyntaxNode[],
   bind: KotlinAnnotationBinder,
 ): ClassMapping | null {
-  const mappings = annotations.filter(
-    (annotation) =>
-      isClassLevelMappingAnnotation(annotationName(annotation) ?? '') &&
-      bind(annotation) !== 'foreign',
+  const mappings = annotations.filter((annotation) =>
+    isClassLevelMappingAnnotation(annotationName(annotation, bind) ?? ''),
   );
   if (mappings.length === 0) return { prefix: '', methods: ['*'] };
   if (mappings.length !== 1) return null;
@@ -249,7 +247,7 @@ function classMapping(
     }
   }
 
-  const mappingName = annotationName(mapping);
+  const mappingName = annotationName(mapping, bind);
   if (!mappingName) return null;
   const methods = springAnnotationHttpMethods(mappingName, mapping.text);
   return methods.length === 0 ? null : { prefix, methods };
@@ -273,7 +271,7 @@ export function extractKotlinSpringRoutes(
     const annotations = declarationAnnotations(classNode);
     // A marker counts only where its name binds to the framework's annotation, as in the group scan.
     const marked = (name: string): boolean =>
-      annotations.some((ann) => annotationName(ann) === name && bind(ann) !== 'foreign');
+      annotations.some((ann) => annotationName(ann, bind) === name);
     if (!marked('RestController') || marked('FeignClient')) continue;
 
     const ownerMapping = classMapping(annotations, bind);
@@ -284,10 +282,9 @@ export function extractKotlinSpringRoutes(
       if (!handlerName) continue;
 
       for (const annotation of declarationAnnotations(functionNode)) {
-        const decoratorName = annotationName(annotation);
+        const decoratorName = annotationName(annotation, bind);
         if (!decoratorName) continue;
 
-        if (bind(annotation) === 'foreign') continue;
         const methodMethods = springAnnotationHttpMethods(decoratorName, annotation.text);
         const methods = intersectSpringHttpMethods(ownerMapping.methods, methodMethods);
         if (methods.length === 0) continue;

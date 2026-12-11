@@ -54,6 +54,24 @@ const FEIGN_CLIENT = [
   'org.springframework.cloud.netflix.feign',
 ];
 
+/**
+ * A proven framework annotation keeps its canonical name when the source uses an alias.
+ * A foreign annotation is excluded. Without binding evidence the readers use the written name.
+ */
+export type SpringAnnotationBinding =
+  | 'spring'
+  | 'foreign'
+  | 'unproven'
+  | { readonly springName: string };
+
+export function boundSpringAnnotationName(
+  binding: SpringAnnotationBinding,
+  written: string,
+): string | undefined {
+  if (binding === 'foreign') return undefined;
+  return typeof binding === 'string' ? written : binding.springName;
+}
+
 /** The packages that declare each annotation the route extractors recognise by name. */
 const HOMES = new Map<string, readonly string[]>([
   ...[

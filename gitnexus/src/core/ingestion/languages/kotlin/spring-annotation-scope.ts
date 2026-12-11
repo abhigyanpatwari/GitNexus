@@ -6,20 +6,17 @@ import {
   type AnnotationLookup,
 } from '../../route-extractors/spring-annotation-project.js';
 import {
+  type SpringAnnotationBinding,
   resolveSpringAnnotationAlias,
   springAnnotationHomes,
 } from '../../route-extractors/spring-shared.js';
 import { unquoteKotlinIdentifier } from '../../route-extractors/kotlin-const-resolver.js';
 
-/**
- * What the name of an annotation binds to, as kotlinc binds it:
- * - `spring`: the framework's own annotation class, proven by an import or the written-out package;
- * - `foreign`: another class, so the annotation says nothing about Spring;
- * - `unproven`: nothing in the file binds the name (it may come from the package or a package the
- *   file cannot look into), so a reader that only wants to exclude other types reads it as the
- *   framework's.
- */
-export type KotlinAnnotationBinding = 'spring' | 'foreign' | 'unproven';
+export type KotlinAnnotationBinding = SpringAnnotationBinding;
+
+function springTarget(target: string, written: string): KotlinAnnotationBinding {
+  return target === written ? 'spring' : { springName: target };
+}
 
 export type KotlinAnnotationBinder = (annotation: Parser.SyntaxNode) => KotlinAnnotationBinding;
 
@@ -65,12 +62,6 @@ const modifiersOf = (declaration: Parser.SyntaxNode): Parser.SyntaxNode[] =>
 /** What a name in scope can stand for: an annotation class, or a class or object of any kind. */
 type Declares = (member: Parser.SyntaxNode, name: string) => boolean;
 
-const declaresAnnotationClass: Declares = (member, name) =>
-  nameOf(member) === name &&
-  (member.type === 'type_alias' ||
-    (member.type === 'class_declaration' &&
-      modifiersOf(member).some((modifier) => modifier.text === 'annotation')));
-
 const declaresType: Declares = (member, name) =>
   TYPE_DECLARATIONS.has(member.type) && nameOf(member) === name;
 
@@ -79,7 +70,6 @@ interface Lookup {
   declares: Declares;
 }
 
-const ANNOTATION_CLASS: Lookup = { key: 'annotation', declares: declaresAnnotationClass };
 const ANY_TYPE: Lookup = { key: 'type', declares: declaresType };
 const SUPERTYPE: Lookup = {
   key: 'supertype',
@@ -172,7 +162,7 @@ function collectKotlinAnnotationDefinitions(
   const path = [...owners, name];
   const qualified = (parts: readonly string[]) => [pkg, ...parts].filter(Boolean).join('.');
   const filePrivate = hidden || isPrivate(child);
-  if (declaresAnnotationClass(child, name)) {
+  if (SUPERTYPE.declares(child, name)) {
     const target = child.type === 'type_alias' ? aliasTarget(child) : undefined;
     const targets = target && [
       ...owners.map((_, i) => [qualified([...owners.slice(0, owners.length - i), ...target])]),
@@ -278,9 +268,7 @@ class KotlinAnnotationScope {
     const actual = this.project.canonical(target);
     if (!actual) return 'foreign';
     const terminal = actual.slice(actual.lastIndexOf('.') + 1);
-    // Route readers assign the HTTP method from the annotation spelling.
-    // A differently named helper in an alias chain can still denote a Spring annotation.
-    return !springAnnotationHomes(name) || terminal === name ? 'spring' : 'foreign';
+    return springTarget(terminal, name);
   }
 
   bind(annotation: Parser.SyntaxNode): KotlinAnnotationBinding {
@@ -301,20 +289,20 @@ class KotlinAnnotationScope {
   }
 
   private bindSimple(annotation: Parser.SyntaxNode, name: string): KotlinAnnotationBinding {
-    const inBody = this.declarationInBody(annotation, name, ANNOTATION_CLASS);
+    const inBody = this.declarationInBody(annotation, name, SUPERTYPE);
     if (inBody) return this.bindDeclaration(inBody);
     this.imports ??= readImports(this.root);
     const imports = this.imports;
     const homes = springAnnotationHomes(name);
     const single = imports.single.get(name);
     if (single !== undefined) return this.bindImported(single, homes, name);
-    const topLevel = this.topLevelDeclaration(name, ANNOTATION_CLASS);
+    const topLevel = this.topLevelDeclaration(name, SUPERTYPE);
     if (topLevel) return this.bindDeclaration(topLevel);
     const pkg = this.packageName();
     const samePackage = this.projectBinding(pkg ? pkg + '.' + name : name, name);
     if (samePackage) return samePackage;
     // `import p.Holder.*;` of a class of the file imports its member classes.
-    if (this.starImportDeclares(name, imports, ANNOTATION_CLASS)) return 'foreign';
+    if (this.starImportDeclares(name, imports, SUPERTYPE)) return 'foreign';
     const candidates = [...imports.star]
       .map(
         (pkg) =>
@@ -333,11 +321,17 @@ class KotlinAnnotationScope {
     name: string,
   ): KotlinAnnotationBinding {
     const alias = this.aliasOfOwnPackage(target.split('.'));
-    if (alias) return this.bindAlias(alias);
+    const separator = target.lastIndexOf('.');
+    const terminal = target.slice(separator + 1);
+    if (alias) {
+      const bound = this.bindAlias(alias);
+      return bound === 'spring' ? springTarget(terminal, name) : bound;
+    }
     const external = this.projectBinding(target, name);
     if (external) return external;
-    if (!homes) return 'unproven';
-    return homes.some((home) => `${home}.${name}` === target) ? 'spring' : 'foreign';
+    if (springAnnotationHomes(terminal)?.includes(target.slice(0, separator)))
+      return springTarget(terminal, name);
+    return homes ? 'foreign' : 'unproven';
   }
 
   /** A class binds to itself, so the annotation is another class; a typealias binds to its target. */
@@ -361,6 +355,7 @@ class KotlinAnnotationScope {
         path.length === 1
           ? this.bindSimple(alias, name)
           : this.bindQualified(alias, path.slice(0, -1), name);
+      if (bound === 'spring') return springTarget(name, nameOf(alias) ?? name);
       const known =
         springAnnotationHomes(name) !== undefined ||
         resolveSpringAnnotationAlias(name) !== undefined;
@@ -374,7 +369,7 @@ class KotlinAnnotationScope {
   private aliasOfOwnPackage(path: string[]): Parser.SyntaxNode | undefined {
     const rest = this.afterOwnPackage(path);
     const declaration =
-      rest?.length === 1 ? this.topLevelDeclaration(rest[0], ANNOTATION_CLASS) : undefined;
+      rest?.length === 1 ? this.topLevelDeclaration(rest[0], SUPERTYPE) : undefined;
     return declaration?.type === 'type_alias' ? declaration : undefined;
   }
 

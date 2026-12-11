@@ -16,6 +16,7 @@ import {
 import type { HttpDetection, HttpLanguagePlugin, HttpProjectScan } from './types.js';
 import {
   findEnclosingClass,
+  boundSpringAnnotationName,
   intersectSpringHttpMethods,
   isClassLevelMappingAnnotation,
   joinPath,
@@ -507,27 +508,30 @@ function annotationLookup(
 const { kotlin: bindNames } = springAnnotationBinders;
 const annotationBinders = new WeakMap<Parser.Tree, ReturnType<typeof bindNames>>();
 
-/**
- * Whether the annotation that `node` names, or belongs to, may be the framework's: false only where
- * its name binds to another class (`@Other.RequestMapping`, a `GetMapping` the file declares), as
- * kotlinc binds it. A name the file cannot bind stays the framework's, as before.
- */
-function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
-  for (let current = node ?? null; current; current = current.parent) {
+function frameworkName(
+  node: Parser.SyntaxNode,
+  written = unquoteKotlinIdentifier(node.text),
+): string | undefined {
+  for (let current: Parser.SyntaxNode | null = node; current; current = current.parent) {
     if (current.type !== 'annotation') continue;
     let bind = annotationBinders.get(current.tree);
     if (!bind) {
       bind = bindNames(current.tree.rootNode);
       annotationBinders.set(current.tree, bind);
     }
-    return bind(current) !== 'foreign';
+    return boundSpringAnnotationName(bind(current), written);
   }
-  return true;
+  return written;
+}
+
+/** A query for an exact marker also checks its resolved name. */
+function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
+  return !node || frameworkName(node) === unquoteKotlinIdentifier(node.text);
 }
 
 /** Whether `node` names Spring's class-level mapping annotation (or a registered alias of it). */
 const isClassLevelMapping = (node: Parser.SyntaxNode): boolean =>
-  isClassLevelMappingAnnotation(unquoteKotlinIdentifier(node.text)) && denotesFramework(node);
+  isClassLevelMappingAnnotation(frameworkName(node) ?? '');
 
 /**
  * Build the plugin only if the Kotlin grammar is available. Compiling
@@ -1253,7 +1257,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     // to "org" and miss the controller.
     const idents = userType?.namedChildren.filter((c) => c.type === 'type_identifier') ?? [];
     const ident = idents.at(-1);
-    return ident ? unquoteKotlinIdentifier(ident.text) : null;
+    return ident ? (frameworkName(annotation, unquoteKotlinIdentifier(ident.text)) ?? null) : null;
   };
 
   /**
@@ -1271,7 +1275,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     for (const ann of modifiers?.namedChildren ?? []) {
       if (ann.type !== 'annotation') continue;
       const name = kotlinAnnotationName(ann);
-      if (name && CONTROLLER_ANNOTATIONS.has(name) && denotesFramework(ann)) return true;
+      if (name && CONTROLLER_ANNOTATIONS.has(name)) return true;
     }
     return false;
   };
@@ -1308,7 +1312,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     return (modifiers?.namedChildren ?? []).filter((annotation) => {
       if (annotation.type !== 'annotation') return false;
       const name = kotlinAnnotationName(annotation) ?? '';
-      return isClassLevelMappingAnnotation(name) && denotesFramework(annotation);
+      return isClassLevelMappingAnnotation(name);
     });
   };
 
@@ -1360,9 +1364,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const annNode = match.captures.ann;
       const pathNode = match.captures.path;
       const methodNode = match.captures.method;
-      if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
+      if (!annNode || !pathNode || !methodNode) continue;
       const httpMethods = springAnnotationHttpMethods(
-        unquoteKotlinIdentifier(annNode.text),
+        frameworkName(annNode) ?? '',
         enclosingAnnotationText(annNode),
       );
       if (httpMethods.length === 0) continue;
@@ -1588,9 +1592,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const annNode = match.captures.ann;
         const pathNode = match.captures.path;
         const methodNode = match.captures.method;
-        if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
+        if (!annNode || !pathNode || !methodNode) continue;
         const httpMethods = springAnnotationHttpMethods(
-          unquoteKotlinIdentifier(annNode.text),
+          frameworkName(annNode) ?? '',
           enclosingAnnotationText(annNode),
         );
         if (httpMethods.length === 0) continue;
@@ -1609,9 +1613,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const annNode = match.captures.ann;
         const argNode = match.captures.arg;
         const methodNode = match.captures.method;
-        if (!annNode || !argNode || !methodNode || !denotesFramework(annNode)) continue;
+        if (!annNode || !argNode || !methodNode) continue;
         const httpMethods = springAnnotationHttpMethods(
-          unquoteKotlinIdentifier(annNode.text),
+          frameworkName(annNode) ?? '',
           enclosingAnnotationText(annNode),
         );
         if (httpMethods.length === 0) continue;
@@ -1808,8 +1812,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const pathNode = match.captures.path;
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
-        if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
-        const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[unquoteKotlinIdentifier(annNode.text)];
+        if (!annNode || !pathNode || !methodNode) continue;
+        const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[frameworkName(annNode) ?? ''];
         if (!httpMethod) continue;
         const rawPath = unquoteLiteral(pathNode.text);
         if (rawPath === null) continue;

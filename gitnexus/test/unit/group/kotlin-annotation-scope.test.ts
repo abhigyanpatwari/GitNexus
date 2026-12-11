@@ -669,65 +669,95 @@ describeKotlin(
       expect(detections(row.source, otherRole)).toEqual([]);
     });
 
-    it.each(ROWS.filter((row) => row.otherFile))(
-      'binds the companion file for $label',
-      async (row) => {
-        const primary = 'src/main/kotlin/row/C.kt';
-        const sources = new Map([
-          [primary, row.source],
-          ['src/main/kotlin/row/Aliases.kt', 'package row\n' + row.otherFile],
-        ]);
-        const files = [...sources.keys()];
-        const plugin = KOTLIN_HTTP_PLUGIN!;
-        const group = await plugin.prepareRepo!({
-          repoPath: '.',
-          files,
-          parser,
-          readFile: (file) => sources.get(file)!,
-          parseSource: (reader, source) => reader.parse(source),
-        });
-        const inputs = files.map((filePath) => ({
-          filePath,
-          tree: parser.parse(sources.get(filePath)!),
-        }));
-        const detections = inputs.flatMap(({ filePath, tree }) =>
-          plugin.scan(tree, group, filePath),
-        );
-        const expected = row.binds === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
-        expect(
-          detections
-            .filter((hit) => hit.role === row.kind.role)
-            .map((hit) => `${hit.method} ${hit.path}`)
-            .sort(compareCodeUnits),
-        ).toEqual(expected);
-        if (row.kind.role !== 'provider') return;
-        const firstPass = new Map(
-          inputs.map(({ filePath, tree }) => [
-            filePath,
-            kotlinProvider.extractDecoratorRoutes!(tree, filePath, 0),
-          ]),
-        );
-        const resolved = kotlinProvider.resolveRouteFacts!(
-          inputs.map(({ filePath, tree }) => ({
-            filePath,
-            facts: kotlinAnnotationFacts(tree.rootNode, 0),
-          })),
-          {
-            readRouteSource: (file) => sources.get(file),
-            replaceFileRoutes: (file) => {
-              firstPass.delete(file);
-            },
-            resolveImportTargets: () => [],
-          },
-        );
-        const routes = [...firstPass.values()].flat().concat(resolved);
-        expect(
-          routes
-            .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
-            .sort(compareCodeUnits),
-        ).toEqual(expected);
+    it.each([
+      ...ROWS.filter((row) => row.otherFile).map((row) => ({
+        label: row.label,
+        role: row.kind.role,
+        source: row.source,
+        otherFile: row.otherFile,
+        expected: row.binds === 'spring' ? row.kind.expectSpring : row.kind.expectOther,
+      })),
+      {
+        label: 'Kotlin mapping aliases use their declared verb across files',
+        role: 'provider',
+        source: `package row
+import ${WEB}.RestController
+import row.Remote as GetMapping
+typealias PatchMapping = ${WEB}.DeleteMapping
+@RestController class C {
+  @GetMapping("/cross") fun cross() = "ok"
+  @PatchMapping("/local") fun local() = "ok"
+}`,
+        otherFile: `typealias Inner = ${WEB}.PostMapping
+typealias Remote = Inner`,
+        expected: ['DELETE /local', 'POST /cross'],
       },
-    );
+    ])('binds the companion file for $label', async (row) => {
+      const primary = 'src/main/kotlin/row/C.kt';
+      const sources = new Map([
+        [primary, row.source],
+        ['src/main/kotlin/row/Aliases.kt', 'package row\n' + row.otherFile],
+      ]);
+      const files = [...sources.keys()];
+      const plugin = KOTLIN_HTTP_PLUGIN!;
+      const group = await plugin.prepareRepo!({
+        repoPath: '.',
+        files,
+        parser,
+        readFile: (file) => sources.get(file)!,
+        parseSource: (reader, source) => reader.parse(source),
+      });
+      const inputs = files.map((filePath) => ({
+        filePath,
+        tree: parser.parse(sources.get(filePath)!),
+      }));
+      const detections = inputs.flatMap(({ filePath, tree }) => plugin.scan(tree, group, filePath));
+      expect(
+        detections
+          .filter((hit) => hit.role === row.role)
+          .map((hit) => `${hit.method} ${hit.path}`)
+          .sort(compareCodeUnits),
+      ).toEqual(row.expected);
+      if (row.role !== 'provider') return;
+      const firstPass = new Map(
+        inputs.map(({ filePath, tree }) => [
+          filePath,
+          kotlinProvider.extractDecoratorRoutes!(tree, filePath, 0),
+        ]),
+      );
+      const resolved = kotlinProvider.resolveRouteFacts!(
+        inputs.map(({ filePath, tree }) => ({
+          filePath,
+          facts: kotlinAnnotationFacts(tree.rootNode, 0),
+        })),
+        {
+          readRouteSource: (file) => sources.get(file),
+          replaceFileRoutes: (file) => {
+            firstPass.delete(file);
+          },
+          resolveImportTargets: () => [],
+        },
+      );
+      const routes = [...firstPass.values()].flat().concat(resolved);
+      expect(
+        routes
+          .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
+          .sort(compareCodeUnits),
+      ).toEqual(row.expected);
+    });
+
+    it('honors an ordinary nested classifier that shadows a Spring import', () => {
+      const source = `package row
+import ${WEB}.GetMapping
+import ${WEB}.RestController
+@RestController class Handler {
+  class GetMapping(val value: String)
+  @GetMapping("/invalid") fun invalid() = "bad"
+  @${WEB}.GetMapping("/qualified") fun qualified() = "ok"
+}`;
+      expect(ingestionRoutes(source)).toEqual(['GET /qualified']);
+      expect(detections(source, 'provider')).toEqual(['GET /qualified']);
+    });
 
     // The ingestion extractor and the group scan read one file, so they read one answer: the
     // controller marker and every mapping annotation go through the same binder.
