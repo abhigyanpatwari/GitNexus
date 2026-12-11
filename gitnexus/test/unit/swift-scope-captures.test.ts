@@ -664,6 +664,7 @@ describe('a lexical binding that reuses a collection parameter name', () => {
   it.each([
     ['if let items = items as? [Item] { use(items) }', '[Item]'],
     ['if let items = any as? [Guest] { use(items) }', '[Guest]'],
+    ['if let items = any as? [Guest]? { use(items) }', '[Guest]?'],
     ['if let items = other { use(items) }', '[Guest]'],
     ['if case .some(let items) = other { use(items) }', '[Guest]'],
     ['switch other { case .some(let items): use(items); default: break }', '[Guest]'],

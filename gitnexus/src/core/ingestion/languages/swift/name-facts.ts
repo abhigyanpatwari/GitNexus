@@ -130,7 +130,8 @@
  * survive the worker boundary and the parsed-file cache without a re-parse.
  */
 
-import { swiftArrayExtensionMethods } from './array-extension-members.js';
+import type { SwiftNamedOptionalIndex } from './optional-index.js';
+import { swiftArrayCallEffects, swiftArrayExtensionMethods } from './array-extension-members.js';
 import type { ParsedFile, Range } from 'gitnexus-shared';
 import { swiftDeclaredAccess } from './declared-access.js';
 import type { SwiftWrapperFacts } from './wrapper-facts.js';
@@ -249,6 +250,8 @@ export interface SwiftCaptureSideChannel {
   readonly indexTypeParameters?: readonly (readonly [Range, readonly string[]])[];
   readonly indexAliases?: readonly SwiftAlias[];
   readonly arrayDeclarations?: ReturnType<typeof swiftArrayDeclarations>;
+  readonly nominalIndices?: readonly SwiftNamedOptionalIndex[];
+  readonly arrayCallEffects?: ReturnType<typeof swiftArrayCallEffects>;
   readonly arrayExtensionMethods?: ReturnType<typeof swiftArrayExtensionMethods>;
   readonly testableModules?: readonly string[];
   readonly nameFacts: {
@@ -2829,6 +2832,7 @@ function collectIndexFacts(
         : [{ name: identifierText(name.text), of: sortedNames(aliasedNames(right)) }];
     });
     const arrayDeclarations = swiftArrayDeclarations(root);
+    const arrayCallEffects = swiftArrayCallEffects(root);
     const arrayExtensionMethods = swiftArrayExtensionMethods(root);
     const testableModules = swiftTestableModules(root);
     return {
@@ -2837,6 +2841,7 @@ function collectIndexFacts(
       ...(indexAliases.length ? { indexAliases } : {}),
       ...(indexSignatures.length > 0 ? { indexSignatures } : {}),
       arrayDeclarations,
+      ...(arrayCallEffects.length ? { arrayCallEffects } : {}),
       ...(arrayExtensionMethods.length ? { arrayExtensionMethods } : {}),
       ...(testableModules.length ? { testableModules } : {}),
     };
@@ -2853,6 +2858,7 @@ export function recordSwiftNameFacts(
   root: SyntaxNode,
   indexSignatures: readonly SwiftIndexSignature[] = [],
   wrappers?: SwiftWrapperFacts,
+  nominalIndices: readonly SwiftNamedOptionalIndex[] = [],
 ): void {
   let declared: ReturnType<typeof collectDeclarations>;
   let uses: SwiftUsedNames | undefined;
@@ -2875,6 +2881,7 @@ export function recordSwiftNameFacts(
     facts: {
       kind: 'swift',
       ...collectIndexFacts(root, indexSignatures),
+      ...(nominalIndices.length ? { nominalIndices } : {}),
       ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,

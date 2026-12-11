@@ -17,24 +17,49 @@ interface ExtensionMethod {
   head: 'Array' | 'Swift';
   access: string;
   plain: boolean;
+  async?: boolean;
+  throws?: boolean;
 }
 
-const REQUIREMENTS = new Set([
-  'type_constraints',
-  'type_parameters',
-  'attribute',
-  'async',
-  'throws',
-  'throws_clause',
-]);
-const ACCESS_MODIFIERS = new Set(['visibility_modifier']);
+const REQUIREMENTS = new Set(['type_constraints', 'type_parameters', 'attribute', 'throws_clause']);
 
 function needsContext(node: SyntaxNode): boolean {
   const modifiers = node.namedChildren.find((c) => c.type === 'modifiers');
   return (
-    node.children.some((c) => REQUIREMENTS.has(c.type)) ||
-    !!modifiers?.namedChildren.some((c) => !ACCESS_MODIFIERS.has(c.type))
+    node.children.some(
+      (c) => REQUIREMENTS.has(c.type) || (c.type === 'throws' && c.text !== 'throws'),
+    ) ||
+    !!modifiers?.namedChildren.some(
+      (c) =>
+        c.type !== 'visibility_modifier' &&
+        !(c.type === 'attribute' && c.text === '@discardableResult'),
+    )
   );
+}
+
+/** Effects immediately surrounding a call, keyed by its unwrapped source position. */
+export function swiftArrayCallEffects(root: SyntaxNode) {
+  const wrappers = ['try_expression', 'await_expression'];
+  const sites: { line: number; column: number; awaited: boolean; tried: boolean }[] = [];
+  for (const outer of root.descendantsOfType(wrappers)) {
+    if (outer.parent && wrappers.includes(outer.parent.type)) continue;
+    let call: SyntaxNode | null = outer;
+    let awaited = false;
+    let tried = false;
+    while (call && wrappers.includes(call.type)) {
+      awaited ||= call.type === 'await_expression';
+      tried ||= call.type === 'try_expression';
+      call = call.childForFieldName('expr');
+    }
+    if (call?.type === 'call_expression')
+      sites.push({
+        line: call.startPosition.row + 1,
+        column: call.startPosition.column,
+        awaited,
+        tried,
+      });
+  }
+  return sites;
 }
 
 function extensionMethod(
@@ -52,6 +77,8 @@ function extensionMethod(
     column: fn.startPosition.column,
     head,
     access,
+    ...(fn.children.some((c) => c.type === 'async') && { async: true }),
+    ...(fn.children.some((c) => c.type === 'throws' && c.text === 'throws') && { throws: true }),
     plain:
       unconstrained &&
       !needsContext(fn) &&
@@ -87,7 +114,7 @@ interface Candidate {
 
 const lookupByIndex = new WeakMap<
   ScopeResolutionIndexes,
-  (name: string, from: string, scope: ScopeId) => SymbolDefinition | undefined
+  (site: ReferenceSite, from: string) => SymbolDefinition | undefined
 >();
 
 function methodCandidates(file: ParsedFile, source: string, config: unknown): Candidate[] {
@@ -170,9 +197,16 @@ export function prepareSwiftArrayExtensionMethods(
         arrayScopes.add(scope.id);
     }
   }
-  lookupByIndex.set(indexes, (name, from, scope) => {
+  const effects = new Map<string, ReturnType<typeof swiftArrayCallEffects>[number]>();
+  for (const file of files) {
+    const facts = file.captureSideChannel as SwiftCaptureSideChannel | undefined;
+    for (const call of facts?.arrayCallEffects ?? [])
+      effects.set(`${file.filePath}:${call.line}:${call.column}`, call);
+  }
+  lookupByIndex.set(indexes, (site, from) => {
+    const scope = site.inScope;
     const file = sources.get(from);
-    const group = byName.get(name);
+    const group = byName.get(site.name);
     if (!file || !group) return undefined;
     const own = new Set(swiftModuleKeysOf(from, ctx.resolutionConfig));
     const withinArray =
@@ -182,7 +216,12 @@ export function prepareSwiftArrayExtensionMethods(
     const visible = group.filter((c) =>
       visibleMethod(c, file, own, ctx.resolutionConfig, withinArray),
     );
-    return visible.length === 1 && visible[0].method.plain ? visible[0].definition : undefined;
+    if (visible.length !== 1 || !visible[0].method.plain) return undefined;
+    const candidate = visible[0];
+    const call = effects.get(`${from}:${site.atRange.startLine}:${site.atRange.startCol}`);
+    if ((candidate.method.async && !call?.awaited) || (candidate.method.throws && !call?.tried))
+      return undefined;
+    return candidate.definition;
   });
 }
 
@@ -198,5 +237,5 @@ export function swiftExternalArrayMember(
   });
   const array = swiftArraySpelling(binding?.declaredSpelling ?? binding?.rawName ?? '');
   const from = indexes.scopeTree.getScope(site.inScope)?.filePath;
-  return array && !array.optional && from ? lookup(site.name, from, site.inScope) : undefined;
+  return array && !array.optional && from ? lookup(site, from) : undefined;
 }

@@ -92,6 +92,68 @@ function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
 
 const CASES: readonly FixtureCase[] = [
   {
+    name: 'direct subscript on a nominal Optional declared in a sibling file',
+    files: {
+      'Model.swift': 'struct Optional<T> { subscript(_ i: Int) -> Address { Address() } }',
+      'main.swift':
+        MODELS +
+        `func custom(_ items: Optional<[User]>) { items[0].save() }
+func invalidChain(_ items: Optional<[User]>) { items?[0].save() }
+func invalidRange(_ items: Optional<[User]>) { items[0..<1].save() }
+func intrinsic(_ items: [User]?) { items?[0].save() }`,
+    },
+    rows: [
+      requiredTarget('custom', 'Address'),
+      compilerRejects('invalidChain', 5, 'the nominal wrapper is not optional'),
+      compilerRejects('invalidRange', 6, 'the subscript requires Int'),
+      requiredTarget('intrinsic', 'User'),
+    ],
+  },
+  {
+    name: 'Array extension methods with explicit effects',
+    files: {
+      'main.swift': `extension Array { @discardableResult func save() async throws -> Int { count } }
+func validEffects(_ a:[Int]) async throws { try await a.save() }
+func missingEffects(_ a:[Int]) { a.save() }
+func missingTry(_ a:[Int]) async { await a.save() }
+func missingAwait(_ a:[Int]) throws { try a.save() }`,
+    },
+    rows: [
+      requiredTarget('validEffects', 'Array'),
+      // Array is known in all three calls. Missing effects disqualify the method.
+      ...['missingEffects', 'missingTry', 'missingAwait'].map((source) => ({
+        source,
+        targets: [],
+        drops: [],
+        why: 'the call lacks a required effect',
+      })),
+    ],
+  },
+  {
+    name: 'discardableResult on an ordinary Array extension',
+    files: {
+      'main.swift': `extension Array { @discardableResult func save() -> Int { count } }
+func discarded(_ a:[Int]) { a.save() }`,
+    },
+    rows: [requiredTarget('discarded', 'Array')],
+  },
+  {
+    name: 'parentheses preserve optional container and element requirements',
+    files: {
+      'main.swift': `struct Item {func save() {}}
+func missingContainer(_ items: [Item]?) { ((items))[0].save() }
+func validContainer(_ items: [Item]?) { (items)?[0].save() }
+func missingElement(_ items: [Item?]) { (items)[0].save() }
+func validElement(_ items: [Item?]) { (items)[0]?.save() }`,
+    },
+    rows: [
+      compilerRejects('missingContainer', 2, 'the optional container requires an unwrap'),
+      requiredTarget('validContainer', 'Item'),
+      compilerRejects('missingElement', 4, 'the optional element requires an unwrap'),
+      requiredTarget('validElement', 'Item'),
+    ],
+  },
+  {
     name: 'a conditional call shadows its parameter only where the binding succeeds',
     files: {
       'main.swift': `struct Outside { func save() -> String { "outer" } }
@@ -200,6 +262,27 @@ func check(_ table: Table) { table[0].save() }`,
       },
     ],
   })),
+  {
+    name: 'a package nested type declared in an extension is visible from its sibling target',
+    files: {
+      'Package.swift': swiftPackage({ Coll: [], Use: ['Coll'] }),
+      'Sources/Coll/Model.swift': `public struct Good { public func save() {} }
+package struct Shelf {}
+extension Shelf {
+  package struct Table { package subscript(_ i: Int) -> Good { Good() } }
+}`,
+      'Sources/Use/Caller.swift':
+        'import Coll\nfunc check(_ value: Shelf.Table) { value[0].save() }',
+    },
+    rows: [
+      {
+        source: 'check',
+        targets: ['Function:Sources/Coll/Model.swift:Good.save#0'],
+        drops: [],
+        why: 'the extension adds a package member to the package-visible Shelf',
+      },
+    ],
+  },
   {
     name: 'a package-access nested table in a different target of its own package',
     files: {

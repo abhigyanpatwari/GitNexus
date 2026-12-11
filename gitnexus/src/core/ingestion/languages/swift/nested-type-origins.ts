@@ -7,6 +7,7 @@ import { canonicalName } from './identifiers.js';
 import { swiftConditionalLines } from './conditional-directive-preprocess.js';
 import type { SwiftCaptureSideChannel } from './name-facts.js';
 import { type TypePlacement, swiftFullTypeName } from './extension-owner-visibility.js';
+import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { swiftQualifiedArrayOrigin } from './array-identity.js';
 
 interface NestedOrigin {
@@ -34,6 +35,10 @@ function openingType(scope: Scope): SymbolDefinition | undefined {
   );
 }
 
+function packageVisible(access: string | undefined): boolean {
+  return access === 'package' || access === 'public' || access === 'open';
+}
+
 function collectNestedOrigins(
   file: ParsedFile,
   source: string,
@@ -42,24 +47,30 @@ function collectNestedOrigins(
   table: Map<string, NestedOrigin[]>,
   config: unknown,
   packages: ReadonlySet<string>,
+  access: ReadonlyMap<string, string>,
 ): void {
-  const facts = file.captureSideChannel as SwiftCaptureSideChannel | undefined;
-  const access = new Map(
-    (facts?.indexTypeAccess ?? []).map(([line, column, visibility]) => [
-      `${line}:${column}`,
-      visibility,
-    ]),
-  );
+  const extensionOwner = swiftExtensionOwnerReader(source);
+  const scopeAccess = (scope: Scope) =>
+    access.get(`${file.filePath}:${scope.range.startLine}:${scope.range.startCol}`);
   const conditional = swiftConditionalLines(source);
   const modules = new Set(swiftModuleKeysOf(file.filePath, config));
   const packageDirectory = swiftPackageDirectory(file.filePath, packages);
-  const visibleFromPackage = (scope: Scope) =>
+  const visibleFromPackage = (scope: Scope, root: SymbolDefinition) =>
     indexes.scopeTree.getAncestors(scope.id).every((id) => {
       const ancestor = indexes.scopeTree.getScope(id);
       if (!ancestor || ancestor.kind === 'Module') return true;
       if (ancestor.kind !== 'Class') return false;
-      const visibility = access.get(`${ancestor.range.startLine}:${ancestor.range.startCol}`);
-      return visibility === 'package' || visibility === 'public' || visibility === 'open';
+      const visibility = scopeAccess(ancestor);
+      if (visibility) return packageVisible(visibility);
+      // An extension has no nominal access of its own. Its top-level owner bounds visibility.
+      const range = root.declarationRange;
+      return (
+        !!range &&
+        !!root.qualifiedName &&
+        extensionOwner(ancestor) === root.qualifiedName &&
+        !conditional.has(ancestor.range.startLine) &&
+        packageVisible(access.get(`${root.filePath}:${range.startLine}:${range.startCol}`))
+      );
     });
   for (const scope of file.scopes) {
     if (scope.kind !== 'Class' || !scope.parent || conditional.has(scope.range.startLine)) continue;
@@ -67,7 +78,7 @@ function collectNestedOrigins(
     if (!def) continue;
     const full = swiftFullTypeName(def, placement(def));
     if (!full?.includes('.')) continue;
-    const visibility = access.get(`${scope.range.startLine}:${scope.range.startCol}`);
+    const visibility = scopeAccess(scope);
     if (!visibility || visibility === 'private') continue;
     const root = findClassBindingInScope(scope.parent, full.split('.')[0], indexes, undefined, {
       purpose: 'type',
@@ -81,7 +92,7 @@ function collectNestedOrigins(
       root: root.nodeId,
       file: file.filePath,
       fileLocal: visibility === 'fileprivate',
-      ...(visibility === 'package' && packageDirectory && visibleFromPackage(scope)
+      ...(visibility === 'package' && packageDirectory && visibleFromPackage(scope, root)
         ? { packageDirectory }
         : {}),
       modules,
@@ -99,6 +110,12 @@ export function prepareSwiftNestedTypeOrigins(
 ): void {
   const table = new Map<string, NestedOrigin[]>();
   const packages = swiftPackageRoots(contents.keys());
+  const access = new Map<string, string>();
+  for (const file of files) {
+    const facts = file.captureSideChannel as SwiftCaptureSideChannel | undefined;
+    for (const [line, col, visibility] of facts?.indexTypeAccess ?? [])
+      access.set(`${file.filePath}:${line}:${col}`, visibility);
+  }
   for (const file of files)
     collectNestedOrigins(
       file,
@@ -108,6 +125,7 @@ export function prepareSwiftNestedTypeOrigins(
       table,
       config,
       packages,
+      access,
     );
   if (table.size) {
     origins.set(indexes, table);

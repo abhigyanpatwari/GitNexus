@@ -172,9 +172,7 @@ function castType(value: SyntaxNode): WrittenType | undefined {
   const target = value.childForFieldName('name');
   if (!target) return undefined;
   const conditional = value.children.some((c) => c.type === 'as_operator' && c.text === 'as?');
-  return conditional && !swiftOptionalSpelling(target.text)
-    ? { text: `${target.text}?` }
-    : written(target);
+  return conditional ? { text: `${target.text}?` } : written(target);
 }
 
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {

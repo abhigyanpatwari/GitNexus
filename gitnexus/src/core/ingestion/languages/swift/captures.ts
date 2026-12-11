@@ -64,7 +64,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { recordSwiftNameFacts, type SwiftIndexSignature } from './name-facts.js';
-import { swiftOptionalIndexAllowed } from './optional-index.js';
+import { swiftOptionalIndexAllowed, type SwiftNamedOptionalIndex } from './optional-index.js';
 import { collectSwiftWrapperFacts } from './wrapper-facts.js';
 
 const SWIFT_INTEGER_LITERALS = new Set([
@@ -81,14 +81,17 @@ const SWIFT_INTEGER_LITERALS = new Set([
  * user-defined subscript) or any other operand may select a slice or call an
  * overload, so it is left unresolved.
  */
-function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+function swiftSubscriptSelectsElement(
+  subscript: SyntaxNode,
+  record?: (site: SwiftNamedOptionalIndex) => void,
+): boolean {
   const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
   if (operands.length !== 1) return false;
   const [operand] = operands;
   if (operand.childForFieldName('name') !== null) return false;
   return (
     SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type) &&
-    swiftOptionalIndexAllowed(subscript)
+    swiftOptionalIndexAllowed(subscript, record)
   );
 }
 
@@ -102,8 +105,14 @@ function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
 function synthesizeSwiftReceiverChain(
   grouped: Record<string, Capture>,
   receiverNode: SyntaxNode | undefined,
+  nominalIndices: SwiftNamedOptionalIndex[],
 ): void {
-  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, (subscript) =>
+    swiftSubscriptSelectsElement(
+      subscript,
+      subscript.id === receiverNode?.id ? (site) => nominalIndices.push(site) : undefined,
+    ),
+  );
 }
 
 /**
@@ -510,6 +519,7 @@ export function emitSwiftScopeCaptures(
   const bindingRegions = new Set<string>();
   const optionalStatements = new Set<number>();
   const indexSignatures: SwiftIndexSignature[] = [];
+  const nominalIndices: SwiftNamedOptionalIndex[] = [];
   // Dedup genuine field reads by span — tree-sitter-swift can match the
   // same navigation_expression twice (stacked nodes with identical spans).
   const seenReadSpans = new Set<string>();
@@ -559,7 +569,7 @@ export function emitSwiftScopeCaptures(
           continue;
         }
       }
-      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -641,7 +651,7 @@ export function emitSwiftScopeCaptures(
       const span = `${navNode.startIndex}-${navNode.endIndex}`;
       if (seenReadSpans.has(span)) continue;
       seenReadSpans.add(span);
-      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
       out.push(grouped);
       continue;
     }
@@ -742,7 +752,7 @@ export function emitSwiftScopeCaptures(
           );
         }
       }
-      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -814,7 +824,7 @@ export function emitSwiftScopeCaptures(
       }
     }
 
-    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
     out.push(grouped);
   }
 
@@ -836,7 +846,7 @@ export function emitSwiftScopeCaptures(
   // What this file declares and uses, for narrowing persisted `import` edges.
   // A side effect read back by `collectSwiftCaptureSideChannel`; captures
   // unchanged.
-  recordSwiftNameFacts(filePath, tree.rootNode, indexSignatures, wrappers);
+  recordSwiftNameFacts(filePath, tree.rootNode, indexSignatures, wrappers, nominalIndices);
 
   return out;
 }
@@ -920,10 +930,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode, regions: Set<string>):
   let pendingName: SyntaxNode | null = null;
   let awaitingName = false;
 
-  for (let i = 0; i < stmtNode.childCount; i++) {
-    const child = stmtNode.child(i);
-    if (child === null) continue;
-
+  for (const child of stmtNode.children) {
     // The clause list ends at the body / else / statements.
     if (child.type === 'statements' || child.type === '{' || child.text === 'else') break;
 
@@ -935,16 +942,13 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode, regions: Set<string>):
       continue;
     }
 
-    if (awaitingName) {
-      if (child.type === 'simple_identifier') {
-        pendingName = child;
-        awaitingName = false;
-      }
+    if (awaitingName && child.type === 'simple_identifier') {
+      pendingName = child;
+      awaitingName = false;
       continue;
     }
 
-    if (pendingName === null) continue;
-    if (child.text === '=' || child.text === ',') continue;
+    if (pendingName === null || child.text === '=' || child.text === ',') continue;
 
     // First non-`=` node after the name is the clause value. Take a binding
     // only when it's a call; clear pendingName either way so a non-call

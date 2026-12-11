@@ -1,3 +1,5 @@
+import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import type { SwiftNamedOptionalIndex } from './optional-index.js';
 import { isSwiftSdkModule } from './sdk-modules.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ParsedFile, ParsedImport, Range, Scope, ScopeId, TypeRef } from 'gitnexus-shared';
@@ -47,13 +49,13 @@ export function swiftQualifiedArrayOrigin(
   ref: TypeRef,
   indexes?: ScopeResolutionIndexes,
 ): string | { spelling: string; scope: ScopeId } | undefined {
-  if (!indexes || ref.rawName !== 'Array') return undefined;
+  if (!indexes || (ref.rawName !== 'Array' && ref.rawName !== 'Optional')) return undefined;
   const key = originKey(ref);
   const origin = key === undefined ? undefined : workspaceOrigins.get(indexes)?.get(key);
   if (origin === null)
     return ref.declaredSpelling?.startsWith('Array<') ? 'Swift.Array' : undefined;
-  return origin !== undefined && ref.declaredSpelling === 'Array'
-    ? { spelling: 'Array', scope: origin }
+  return origin !== undefined && ref.declaredSpelling === ref.rawName
+    ? { spelling: ref.rawName, scope: origin }
     : undefined;
 }
 
@@ -197,8 +199,14 @@ function fileCandidates(
   if (!declarations.length) return [];
   const conditional = swiftConditionalLines(source);
   const inactive = swiftInactiveLines(source);
-  const arrays = file.localDefs.filter((def) => def.qualifiedName === 'Array');
-  const uniqueLine = arrays.length === 1 ? arrays[0]?.declarationRange?.startLine : undefined;
+  const nominalLines = new Map<string, number | undefined>();
+  for (const def of file.localDefs) {
+    if (def.qualifiedName !== 'Array' && def.qualifiedName !== 'Optional') continue;
+    nominalLines.set(
+      def.qualifiedName,
+      nominalLines.has(def.qualifiedName) ? undefined : def.declarationRange?.startLine,
+    );
+  }
   return declarations
     .filter((decl) => !inactive.has(decl.line))
     .map((declaration) => ({
@@ -207,7 +215,9 @@ function fileCandidates(
       declaration,
       conditional: conditional.has(declaration.line),
       nominalScope:
-        declaration.kind === 'nominal' && !declaration.scope && declaration.line === uniqueLine
+        declaration.kind === 'nominal' &&
+        !declaration.scope &&
+        declaration.line === nominalLines.get(declaration.name)
           ? file.moduleScope
           : undefined,
       packageDirectory:
@@ -447,6 +457,46 @@ export function swiftArrayHeadDeclaredIn(
   };
 }
 
+/** Only a proven nominal Optional can reverse the syntactic refusal of a bare subscript.
+ * Keep the original refusal for every other index shape, shadow and missing binding. */
+function resolveNominalOptionalIndices(
+  file: ParsedFile,
+  scopes: readonly Scope[],
+  proven: ReadonlySet<TypeRef>,
+) {
+  const hints = (file.captureSideChannel as { nominalIndices?: readonly SwiftNamedOptionalIndex[] })
+    ?.nominalIndices;
+  if (!hints?.length || !proven.size) return file.referenceSites;
+  const byPosition = new Map(hints.map((site) => [`${site.line}:${site.column}`, site]));
+  const byScope = new Map(scopes.map((scope) => [scope.id, scope]));
+  return file.referenceSites.map((site) => {
+    const hint = byPosition.get(`${site.atRange.startLine}:${site.atRange.startCol}`);
+    if (!hint) return site;
+    const chain = decodeReceiverChain(site.receiverChain);
+    if (
+      !chain ||
+      chain.baseReceiverName !== hint.name ||
+      chain.steps.length !== 1 ||
+      chain.steps[0]?.kind !== 'index'
+    )
+      return site;
+    for (
+      let scope = byScope.get(site.inScope);
+      scope;
+      scope = scope.parent ? byScope.get(scope.parent) : undefined
+    ) {
+      const binding = scope.typeBindings.get(hint.name);
+      if (!binding) continue;
+      if (!proven.has(binding) || chain.truncated === hint.unwrapsContainer) return site;
+      const receiverChain = encodeReceiverChain(chain.baseReceiverName, chain.steps, {
+        truncated: hint.unwrapsContainer,
+      });
+      return receiverChain ? { ...site, receiverChain } : site;
+    }
+    return site;
+  });
+}
+
 /** Resolve named array spellings in the declaration's module and lexical scope
  * before the language-independent index step sees them. */
 export function qualifySwiftArrayBindings(
@@ -465,6 +515,7 @@ export function qualifySwiftArrayBindings(
     const origins = new Map<string, ArrayOrigin>();
     const view = fileViewOf(file, filesByModule, resolutionConfig, packageRoots);
     const uncertain = uncertainFor(view);
+    const nominalOptionals = new Set<TypeRef>();
 
     function refineBinding(ref: TypeRef): TypeRef {
       const written = ref.declaredSpelling;
@@ -473,6 +524,27 @@ export function qualifySwiftArrayBindings(
       const array = swiftArraySpelling(projection ? written.slice(0, -'.Element'.length) : written);
       if (!array || (!array.arrayHead && !array.optionalHead)) return ref;
       const wrapper = array.optionalHead;
+      if (
+        !incomplete &&
+        !projection &&
+        wrapper === 'Optional' &&
+        !missingImport(file, view, wrapper)
+      ) {
+        const visible = candidates.filter(
+          (c) =>
+            c.declaration.name === wrapper &&
+            c.declaration.kind !== 'subscript' &&
+            candidateVisible(file, view, c, ref.lookupPosition),
+        );
+        const [candidate] = visible;
+        if (visible.length === 1 && candidate?.nominalScope && !uncertain(candidate)) {
+          const key = originKey(ref);
+          const nominal = { ...ref, rawName: wrapper, declaredSpelling: wrapper };
+          if (key) origins.set(key, candidate.nominalScope);
+          nominalOptionals.add(nominal);
+          return nominal;
+        }
+      }
       if (incomplete || wrapperDisplaced(file, view, candidates, wrapper, ref)) {
         return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
       }
@@ -494,8 +566,10 @@ export function qualifySwiftArrayBindings(
     }
 
     const scopes = file.scopes.map((scope) => refineScope(scope, refineBinding));
-    if (scopes.some((scope, index) => scope !== file.scopes[index]))
-      parsedFiles[i] = { ...file, scopes };
+    if (scopes.some((scope, index) => scope !== file.scopes[index])) {
+      const referenceSites = resolveNominalOptionalIndices(file, scopes, nominalOptionals);
+      parsedFiles[i] = { ...file, scopes, referenceSites };
+    }
     if (origins.size) fileOrigins.set(parsedFiles[i], origins);
   }
 }
