@@ -61,6 +61,7 @@ interface ExtensionCandidate {
   readonly scope: ScopeId;
   readonly spelling: string;
   readonly receiverTypeKey?: string;
+  readonly receiverDefinition?: SymbolDefinition;
   readonly interfaceReceiver: boolean;
   readonly namespace: string;
   readonly ownerKey: string;
@@ -230,6 +231,7 @@ function toCandidate(
       scope,
       spelling: signature.parameters[0].type,
       receiverTypeKey,
+      receiverDefinition: receiverTypeKey ? typeKeys.get(receiverTypeKey) : undefined,
       interfaceReceiver: !!receiverTypeKey && typeKeys.get(receiverTypeKey)?.type === 'Interface',
       namespace,
       ownerKey,
@@ -386,6 +388,7 @@ interface ReceiverMatch {
 interface RankedCandidate {
   def: SymbolDefinition;
   receiver: number;
+  receiverDefinition?: SymbolDefinition;
   types: readonly string[];
   fit: Fit;
 }
@@ -458,7 +461,13 @@ function checkCandidate(
   });
   if (fit === 'no') return undefined;
   const eligible = receiver.fit === 'yes' && fit === 'yes' && generic.fit === 'yes';
-  return { def, types, receiver: receiver.rank, fit: eligible ? 'yes' : 'unknown' };
+  return {
+    def,
+    types,
+    receiver: receiver.rank,
+    receiverDefinition: candidate.receiverDefinition,
+    fit: eligible ? 'yes' : 'unknown',
+  };
 }
 
 function insideOwner(def: SymbolDefinition, call: CallEvidence): boolean {
@@ -475,9 +484,21 @@ function better(
   a: RankedCandidate,
   b: RankedCandidate,
   args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
 ): boolean {
-  if (a.receiver > b.receiver) return false;
+  const left = a.receiverDefinition;
+  const right = b.receiverDefinition;
   let improved = a.receiver < b.receiver;
+  if (left && right && left.nodeId !== right.nodeId) {
+    // The better conversion target converts to the other target. A redundant
+    // implements clause changes graph distance but does not change this ordering.
+    if (
+      !invocationHierarchy(left, scopes).owners.has(right.nodeId) ||
+      invocationHierarchy(right, scopes).owners.has(left.nodeId)
+    )
+      return false;
+    improved = true;
+  } else if (a.receiver > b.receiver) return false;
   for (const [i, arg] of args.entries()) {
     const x = a.types[i];
     const y = b.types[i];
@@ -490,12 +511,12 @@ function better(
 
 function pickBetterConversion(
   applicable: readonly RankedCandidate[],
-  args: readonly ExtensionArgument[],
+  call: CallEvidence,
 ): ReceiverMemberResolution {
   const winner = applicable.find(
     (a) =>
       a.fit === 'yes' &&
-      applicable.every((b) => a === b || (b.fit === 'yes' && better(a, b, args))),
+      applicable.every((b) => a === b || (b.fit === 'yes' && better(a, b, call.args, call.scopes))),
   );
   if (winner) return { kind: 'resolved', definition: winner.def };
   const kind = applicable.some((c) => c.fit === 'unknown') ? 'unknown' : 'ambiguous';
@@ -518,7 +539,7 @@ function lookupExtensionCandidates(
     const matches = visible
       .map((c) => checkCandidate(c, call))
       .filter((c): c is RankedCandidate => c !== undefined);
-    if (matches.length) return pickBetterConversion(matches, call.args);
+    if (matches.length) return pickBetterConversion(matches, call);
     rejected.push(...visible.map((candidate) => candidate.def.nodeId));
   }
   return {

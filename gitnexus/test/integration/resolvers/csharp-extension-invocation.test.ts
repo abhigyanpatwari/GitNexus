@@ -67,6 +67,8 @@ checkInvocations(
   ['Program.cs', 'Rejected.cs'],
   [
     ['NullableArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
+    ['DelegateArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
+    ['RedundantInterfaces', 'Specific', 'Method:Program.cs:InterfaceExtensions.Specific#1~IChild'],
     ['NullableStrings', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
     ['OutForward', 'Forward', 'Method:Program.cs:Ext.Forward#2'],
     ['NullableRef', 'RefText', 'Method:Program.cs:Ext.RefText#2'],

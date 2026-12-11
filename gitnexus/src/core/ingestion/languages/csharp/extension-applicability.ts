@@ -1,24 +1,19 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import {
-  findClassBindingInScope,
-  findEnclosingClassDef,
-  findReceiverTypeBinding,
-  lookupNameClaim,
-} from '../../scope-resolution/scope/walkers.js';
+import { findReceiverTypeBinding, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import {
   scalarMemberOf,
   declaredInteger,
   valueTypeOf,
   invocationFacts,
-  invocationTypeNames,
   writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
 } from './extension-facts.js';
 
-import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
@@ -171,25 +166,6 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
   )
     return 'yes';
   return 'unknown';
-}
-
-// Delegate declarations also take part in C# lexical type lookup.
-function conversionType(scope: ScopeId, spelling: string, scopes: ScopeResolutionIndexes) {
-  const name = canonicalName(spelling);
-  if (!name) return undefined;
-  const owner = findEnclosingClassDef(scope, scopes);
-  const names = owner && invocationTypeNames(scopes);
-  if (owner && names) {
-    const shadowed =
-      names.typeParameter(owner, name) ||
-      [scope, ...scopes.scopeTree.getAncestors(scope)].some((id) =>
-        scopes.scopeTree.getScope(id)?.typeParameters?.some((p) => canonicalName(p.name) === name),
-      );
-    if (shadowed) return undefined;
-    const matches = names.lookup(owner, spelling);
-    if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
-  }
-  return findClassBindingInScope(scope, spelling, scopes);
 }
 
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {

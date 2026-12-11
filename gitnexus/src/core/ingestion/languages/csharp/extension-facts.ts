@@ -188,7 +188,7 @@ function recordDeclaredInteger(
   if (initializer?.type !== 'integer_literal') return;
   const raw = initializer.text.replaceAll('_', '');
   // Accept only an unsuffixed, nonnegative literal in range for the declared type.
-  if (!/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)$/u.test(raw)) return;
+  if (!/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)$/u.test(raw)) return;
   const n = BigInt(raw);
   if (n <= (type === 'int' ? 2147483647n : 9223372036854775807n))
     facts.integerDeclarations[nodePosition(name)] = { type, integer: n.toString() };

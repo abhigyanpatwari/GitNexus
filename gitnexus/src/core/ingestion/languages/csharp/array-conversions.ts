@@ -1,6 +1,6 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
+import { conversionType } from './conversion-type.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { valueTypeOf } from './extension-facts.js';
@@ -15,6 +15,7 @@ interface TypeContext {
 function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
   return (
     def.type === 'Class' ||
+    def.type === 'Delegate' ||
     def.type === 'Interface' ||
     (def.type === 'Record' && valueTypeOf(def, scopes) === undefined)
   );
@@ -29,9 +30,7 @@ function arrayElementIdentity(
   const name = type.slice(0, -1);
   if (name === 'object' || name === 'string') return name;
   if (isCsharpReservedTypeKeyword(name)) return type;
-  const definition = findClassBindingInScope(scope, name, scopes, undefined, {
-    uniqueQualifiedNameFallback: false,
-  });
+  const definition = conversionType(scope, name, scopes, false);
   return definition && referenceElement(definition, scopes) ? name : type;
 }
 
@@ -46,11 +45,10 @@ function elementFit(from: string, to: string, ctx: TypeContext): Fit {
     if (from === to || (from === 'string' && to === 'object')) return 'yes';
     return isCsharpReservedTypeKeyword(to.replace(/\?$/u, '')) ? 'no' : 'unknown';
   }
-  const opts = { uniqueQualifiedNameFallback: false };
-  const actual = findClassBindingInScope(ctx.caller, from, ctx.scopes, undefined, opts);
+  const actual = conversionType(ctx.caller, from, ctx.scopes, false);
   if (!actual) return 'unknown';
   if (to === 'object') return referenceElement(actual, ctx.scopes) ? 'yes' : 'no';
-  const formal = findClassBindingInScope(ctx.declaration, to, ctx.scopes, undefined, opts);
+  const formal = conversionType(ctx.declaration, to, ctx.scopes, false);
   if (!formal) return 'unknown';
   if (actual.nodeId === formal.nodeId) return 'yes';
   if (!referenceElement(actual, ctx.scopes)) return 'no';
