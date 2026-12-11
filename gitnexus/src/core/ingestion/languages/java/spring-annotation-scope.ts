@@ -428,21 +428,22 @@ export function javaAnnotationFacts(
 /** The Java grammar can detach the enclosing class's entire modifier list when an
  * identifier contains a Unicode escape. Recover just that list to establish whether
  * it could have supplied a Spring request prefix to the independently parsed method. */
-function foreignRequestPrefix(error: Parser.SyntaxNode): boolean {
-  if (error.parent?.type !== 'program') return false;
+function foreignRequestPrefix(diagnostic: Parser.SyntaxNode): boolean {
+  if (diagnostic.parent?.type !== 'program') return false;
   // Recovery can also split the annotation arguments into a sibling expression.
   // Parse both pieces together before accepting the next declaration as the owner.
-  const next = error.nextNamedSibling;
+  const next = diagnostic.nextNamedSibling;
   const argumentsNode = next?.type === 'expression_statement' ? next : undefined;
   const declaration = argumentsNode ? argumentsNode.nextNamedSibling : next;
   if (declaration?.type !== 'class_declaration') return false;
-  const source = javaIdentifier(error.text + (argumentsNode?.text ?? '')) + ' class RouteOwner {}';
+  const source =
+    javaIdentifier(diagnostic.text + (argumentsNode?.text ?? '')) + ' class RouteOwner {}';
   let root: Parser.SyntaxNode;
   try {
     root = parseSourceSafe(getJavaParser(), source).rootNode;
-  } catch (failure) {
-    if (failure instanceof ParseTimeoutError) return false;
-    throw failure;
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return false;
+    throw error;
   }
   const [owner, extra] = root.namedChildren;
   if (root.hasError || extra || owner?.childForFieldName('name')?.text !== 'RouteOwner')
@@ -568,6 +569,14 @@ class AnnotationScope {
     });
   }
 
+  private samePackageBinding(name: string): AnnotationBinding | undefined {
+    if (!this.project) return undefined;
+    const pkg = this.packageName();
+    const qualified = pkg ? pkg + '.' + name : name;
+    if (!this.project.has(qualified)) return undefined;
+    return this.project.canonical(qualified) === qualified ? 'spring' : 'foreign';
+  }
+
   private bindSimple(annotation: Parser.SyntaxNode, name: string): AnnotationBinding {
     if (this.declaredInScope(annotation, name, ANY_TYPE)) return 'foreign';
     this.imports ??= readImports(this.root);
@@ -580,13 +589,8 @@ class AnnotationScope {
     }
     const importedType = this.staticImportNamesType(imports, name);
     if (importedType) return importedType === 'local' || homes ? 'foreign' : 'unproven';
-    if (this.project) {
-      const pkg = this.packageName();
-      const qualified = pkg ? pkg + '.' + name : name;
-      if (this.project.has(qualified)) {
-        return this.project.canonical(qualified) === qualified ? 'spring' : 'foreign';
-      }
-    }
+    const sibling = this.samePackageBinding(name);
+    if (sibling !== undefined) return sibling;
     // `import T.*;` and `import static T.*;` import the member types of T. What a type of another
     // file declares is not shown here, so such an import leaves the name unproven, as an on-demand
     // import of another package does (and as an `import static ApiPaths.*;` of constants must).
