@@ -70,7 +70,7 @@ export function arrayConversion(from: string, to: string, ctx?: TypeContext): Fi
     if (actual.ranks[i] !== rank) return 'no';
   }
   if (actual.ranks.length > formal.ranks.length) {
-    return formal.element === 'object' ? 'yes' : 'unknown';
+    return formal.element === 'object' || formal.element === 'object?' ? 'yes' : 'unknown';
   }
   return elementFit(actual.element, formal.element, ctx);
 }

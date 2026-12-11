@@ -391,7 +391,7 @@ export function installExtensionFacts(
     tiers: new Map(),
     events,
     names: () => {
-      if (!names) names = createCsharpInvocationTypeNames(nameFiles, config?.constructorProjects);
+      if (!names) names = createCsharpInvocationTypeNames(nameFiles, config);
       return names;
     },
   });
@@ -419,17 +419,19 @@ export function extensionLookupTiers(
   return workspaces.get(scopes.scopeTree)?.tiers;
 }
 
-// A by-value or ref parameter is writable storage. An in, ref readonly or
-// possibly unassigned out parameter cannot supply that proof.
+// Forwarding out storage as out does not read it before assignment.
 export function writableParameter(
   ref: TypeRef | undefined,
   path: string,
   scopes: ScopeResolutionIndexes,
+  mode = 'ref',
 ): boolean {
   if (ref?.source !== 'parameter-annotation' || !ref.bindingRange) return false;
   if (scopes.scopeTree.getScope(ref.declaredAtScope)?.filePath !== path) return false;
   const restricted = workspaces.get(scopes.scopeTree)?.files.get(path)?.restrictedParameters;
-  return !!restricted && !restricted[position(ref.bindingRange)];
+  if (!restricted) return false;
+  const restriction = restricted[position(ref.bindingRange)];
+  return !restriction || (restriction === 'out-only' && mode === 'out');
 }
 
 export function bindingStorage(

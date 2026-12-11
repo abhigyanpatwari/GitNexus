@@ -4,6 +4,8 @@ public class Parent { }
 public class Child : Parent { }
 public static class Ext
 {
+    public static void NullableElements(this Receiver r, object?[] a) => Console.WriteLine(a.GetType());
+    public static void Forward(this Receiver r, out int a) { a = 42; }
     public static void Exact(this Receiver r, string[] a) => Console.WriteLine("Ext.Exact(string[])");
     public static void Covariant(this Receiver r, params object[] a) => Console.WriteLine(a.GetType());
     public static void Ranked(this Receiver r, Parent[,] a) => Console.WriteLine("Ext.Ranked(Parent[,])");
@@ -11,6 +13,9 @@ public static class Ext
 }
 public class Calls
 {
+    public static void NullableArray(Receiver r, string[] a) => r.NullableElements(a);
+    public static void NullableStrings(Receiver r, string?[] a) => r.NullableElements(a);
+    public static void OutForward(Receiver r, out int a) => r.Forward(out a);
     public static void ExactArray(Receiver r, string[] a) => r.Exact(a);
     public static void NormalParams(Receiver r, string[] a) => r.Covariant(a);
     public static void ExpandedParams(Receiver r, int[] a) => r.Covariant(a);

@@ -64,12 +64,22 @@ checkInvocations(
   'arrays',
   ['Program.cs', 'Rejected.cs'],
   [
+    ['NullableArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
+    ['NullableStrings', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
+    ['OutForward', 'Forward', 'Method:Program.cs:Ext.Forward#2'],
     ['ExactArray', 'Exact', 'Method:Program.cs:Ext.Exact#2'],
     ['NormalParams', 'Covariant', 'Method:Program.cs:Ext.Covariant'],
     ['ExpandedParams', 'Covariant', 'Method:Program.cs:Ext.Covariant'],
     ['BestArray', 'Ranked', 'Method:Program.cs:Ext.Ranked#2~Receiver,Child[,]'],
   ],
   [
+    [
+      'NullableValueArray',
+      'NullableElements',
+      'overload-inapplicable',
+      'csharp-extension-method-inapplicable',
+    ],
+    ['ReadonlyForward', 'Forward', 'overload-inapplicable'],
     ['WrongRank', 'Exact', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['WrongElement', 'Exact', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
   ],
@@ -133,6 +143,7 @@ checkInvocations(
   'native-multi',
   ['Program.cs'],
   [
+    ['BInst', 'B', 'Method:Program.cs:R.B#1'],
     ['AInst', 'A', 'Method:Program.cs:R.A#2'],
     ['CInst', 'C', 'Method:Program.cs:R.C#2'],
     ['EInst', 'E', 'Method:Program.cs:R.E#2'],
@@ -208,6 +219,13 @@ for (const fixture of ['external-base', 'missing-base']) {
     [['UnknownBase', 'Tag', 'overload-unknown', 'csharp-incomplete-base-types']],
   );
 }
+
+checkInvocations(
+  'external-base',
+  ['Imported.cs'],
+  [],
+  [['ExternalObject', 'Pick', 'overload-unknown', 'csharp-incomplete-base-types']],
+);
 
 checkInvocations(
   'events',

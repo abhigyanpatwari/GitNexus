@@ -10,3 +10,10 @@ public class Store<T> where T : class {
 public static class Extensions {
   public static string Ext<T>(this Store<T> value) where T : class => "extension";
 }
+
+public interface ITagged {}
+public class Tagged : ITagged {}
+public class Untagged {}
+public class TaggedBox<T> where T : class, ITagged {
+  public string Use(T value) => "ok";
+}

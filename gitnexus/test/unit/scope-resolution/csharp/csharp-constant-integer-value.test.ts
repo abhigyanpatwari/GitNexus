@@ -1,0 +1,17 @@
+import { expect, it } from 'vitest';
+import { getCsharpParser } from '../../../../src/core/ingestion/languages/csharp/query.js';
+import { constantIntegerValue } from '../../../../src/core/ingestion/languages/csharp/argument-evidence.js';
+import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
+
+it.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp)).each([
+  ['4_294_967_295U', '4294967295'],
+  ['4_294_967_296U', undefined],
+  ['0x1_0000_0000u', undefined],
+  ['1UL', undefined],
+  ['4_294_967_296L', '4294967296'],
+])('checks the implicit conversion of %s to long', (written, expected) => {
+  const tree = getCsharpParser().parse(`class C { const long Limit = ${written}; }`);
+  const literal = tree.rootNode.descendantsOfType('integer_literal')[0];
+  expect(constantIntegerValue('long', literal)).toBe(expected);
+});

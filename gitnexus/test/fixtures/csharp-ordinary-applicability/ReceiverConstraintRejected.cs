@@ -10,3 +10,7 @@ class Rejected {
   public string ThroughInvalid(Store<int> value) => value.Next.Zero();
   public string OwnField() => this.store.Zero();
 }
+
+class BadTaggedCalls {
+  public string Reject(TaggedBox<Untagged> box, Untagged value) => box.Use(value);
+}

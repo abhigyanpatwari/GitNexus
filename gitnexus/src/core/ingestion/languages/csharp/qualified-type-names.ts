@@ -655,8 +655,30 @@ class CsharpConstructorNames {
     return identities.size === 1 ? [...identities][0] : undefined;
   }
 
+  private incompleteSources(owner: Project): boolean {
+    if (this.sourcesUnknown || this.missingSources.has(owner)) return true;
+    if (owner === undefined || !this.projects) return false;
+    return (
+      this.projects.inputsUnknown(owner) ||
+      [...this.projects.references(owner, 'global')].some((ref) => this.missingSources.has(ref))
+    );
+  }
+
+  isFrameworkObject(raw: string, start: NameScope): boolean {
+    const owners = this.ownersOf(start.file);
+    return (
+      !!owners?.length &&
+      owners.every(
+        (owner) =>
+          !this.incompleteSources(owner) &&
+          this.lookup(raw, start, owner, false, frameworkPrimitives)?.types ===
+            frameworkPrimitives.types.get('System.Object'),
+      )
+    );
+  }
+
   private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
-    if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
+    if (this.incompleteSources(owner)) return undefined;
     const query: Query = {
       head: raw,
       rest: [],
@@ -795,9 +817,10 @@ function visibleTypeAlias(scope: NameScope, name: string, globals?: readonly Dir
  * and assembly context, including generic arity on enclosing types. */
 export function createCsharpInvocationTypeNames(
   files: readonly ParsedFile[],
-  projects?: CsharpConstructorProjects,
+  config?: CsharpResolutionConfig,
 ) {
-  const names = new CsharpConstructorNames(files, projects, undefined, true);
+  const projects = config?.constructorProjects;
+  const names = new CsharpConstructorNames(files, projects, config, true);
   const owners = new Map<string, NameScope>();
   const parsed = new Map(files.map((file) => [file.filePath, file]));
   // A negative prefilter only. The declaring scope and compilation decide
@@ -839,6 +862,10 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
+    isFrameworkObject(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return !!scope && names.isFrameworkObject(name, scope);
+    },
     sourcePartsAt,
     frameworkExceptionConversion(
       from: string,

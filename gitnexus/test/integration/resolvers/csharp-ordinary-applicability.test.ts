@@ -462,6 +462,14 @@ describe('C# members of a receiver with a class constraint', () => {
   it('rejects the final method when an intermediate receiver violates its type constraint', () => {
     expectConstraintRefusal('ThroughInvalid', 'Zero');
   });
+  it('checks both constraints on a reference type implementing the interface', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === 'Accept');
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Types.cs:TaggedBox.Use#1']);
+  });
+
+  it('rejects a reference type missing the required interface', () => {
+    expectConstraintRefusal('Reject', 'Use');
+  });
   it('rejects an extension invocation on the invalid receiver', () => {
     expectConstraintRefusal('Extension', 'Ext');
   });

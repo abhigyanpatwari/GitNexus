@@ -862,6 +862,19 @@ function lookupExtensionCandidates(
   };
 }
 
+/** An element type projected for an index cannot serve as the receiver of the collection's own call. */
+function isProjectedCollectionReceiver(
+  site: ReferenceSite,
+  owner: SymbolDefinition,
+  declared: string | undefined,
+): boolean {
+  return (
+    !site.receiverChain &&
+    !!declared &&
+    extensionReceiverTypeName('this ' + declared) !== simpleName(owner)
+  );
+}
+
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -899,12 +912,7 @@ export function resolveCsharpExtensionMember(
   if (!candidates) return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
-  // Some type bindings project a collection to its element for chain lookup.
-  // That projection cannot supply an extension receiver for the collection itself.
-  if (!site.receiverChain && spelling && ref?.declaredSpelling) {
-    const written = extensionReceiverTypeName('this ' + spelling);
-    if (written !== simpleName(ownerDef)) return undefined;
-  }
+  if (isProjectedCollectionReceiver(site, ownerDef, ref?.declaredSpelling)) return undefined;
   const call: CallEvidence = {
     args: actual,
     argumentShapes: site.argumentTypeClasses,

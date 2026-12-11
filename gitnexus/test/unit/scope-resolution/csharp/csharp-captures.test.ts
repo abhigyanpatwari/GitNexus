@@ -8,6 +8,7 @@
  *          @reference.call.constructor references with arity.
  */
 import { describe, it, expect } from 'vitest';
+import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/languages/csharp/captures.js';
 
 function ctorRefs(src: string) {
@@ -215,14 +216,18 @@ describe('emitCsharpScopeCaptures — identifier argument types', () => {
   });
 });
 
-it('captures named argument values and their numeric literal shapes in written order', () => {
+it('keeps named arguments in the C# matcher with their values in written order', () => {
   const captured = emitCsharpScopeCaptures(
     wrap('this.Call(second: "text", first: 3u);'),
     'C.cs',
   ).find((match) => match['@reference.call.member'] && match['@reference.name']?.text === 'Call');
-  expect(JSON.parse(captured!['@reference.parameter-types'].text)).toEqual(['string', 'uint']);
-  expect(JSON.parse(captured!['@reference.parameter-type-classes'].text)[1]).toMatchObject({
-    base: 'uint',
-    indirection: 'value',
-  });
+  expect(captured).toBeDefined();
+  expect(captured?.['@reference.parameter-types']).toBeUndefined();
+  expect(captured?.['@reference.parameter-type-classes']).toBeUndefined();
+  expect(Object.values(collectExtensionFacts('C.cs')?.calls ?? {})).toEqual([
+    [
+      { name: 'second', type: 'string' },
+      { name: 'first', type: 'uint', integer: '3u' },
+    ],
+  ]);
 });

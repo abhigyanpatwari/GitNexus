@@ -12,6 +12,7 @@ import {
   type ExtensionParameter,
 } from './extension-facts.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { invocationHierarchy } from './invocation-hierarchy.js';
 import { declaringScope } from './invocation-members.js';
 import type { ScopedTypeParameter } from './qualified-type-names.js';
 
@@ -99,19 +100,44 @@ function sourceTypeArgument(
   return { identity: def.nodeId, kind: 'reference' };
 }
 
+function requiredTypeFit(
+  requirement: string,
+  type: KnownTypeArgument,
+  part: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): Fit {
+  if (requirement === 'class' || requirement === 'class?')
+    return type.kind === 'reference' ? 'yes' : 'no';
+  if (requirement === 'struct') return type.kind === 'value' ? 'yes' : 'no';
+  // Other constraint forms, including generic interface constructions, need their own evidence.
+  if (!/^[\p{ID_Start}_][\p{ID_Continue}.]*$/u.test(requirement)) return 'unknown';
+  const required = invocationTypeNames(scopes)?.lookup(part, requirement);
+  const actual = scopes.defs.get(type.identity);
+  if (!actual || required?.length !== 1 || !['Class', 'Interface'].includes(required[0].type))
+    return 'unknown';
+  const hierarchy = invocationHierarchy(actual, scopes);
+  if (hierarchy.owners.has(required[0].nodeId)) return 'yes';
+  return hierarchy.incomplete ? 'unknown' : 'no';
+}
+
 function constraintFit(
   clause: string,
   part: SymbolDefinition,
   args: readonly KnownTypeArgument[],
+  scopes: ScopeResolutionIndexes,
 ): Fit {
+  const colon = clause.indexOf(':');
+  if (colon < 0) return 'unknown';
   const index =
-    part.typeParameters?.findIndex(
-      (p) => clause === `where${p.name}:class` || clause === `where${p.name}:struct`,
-    ) ?? -1;
+    part.typeParameters?.findIndex((p) => 'where' + p.name === clause.slice(0, colon)) ?? -1;
   const type = args[index];
   if (!type || type.kind === 'parameter') return 'unknown';
-  const requiredKind = clause.endsWith(':class') ? 'reference' : 'value';
-  return type.kind === requiredKind ? 'yes' : 'no';
+  const fits = clause
+    .slice(colon + 1)
+    .split(',')
+    .map((requirement) => requiredTypeFit(requirement, type, part, scopes));
+  if (fits.includes('no')) return 'no';
+  return fits.includes('unknown') ? 'unknown' : 'yes';
 }
 
 function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolutionIndexes): Fit {
@@ -124,9 +150,9 @@ function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolut
   const fits = new Set(
     receiver.parts.flatMap(
       (part) =>
-        invocationFacts(part, scopes)?.constraints?.map((c) => constraintFit(c, part, args)) ?? [
-          'unknown' as const,
-        ],
+        invocationFacts(part, scopes)?.constraints?.map((c) =>
+          constraintFit(c, part, args, scopes),
+        ) ?? ['unknown' as const],
     ),
   );
   if (fits.has('no')) return 'no';

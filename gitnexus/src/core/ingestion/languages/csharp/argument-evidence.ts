@@ -62,10 +62,12 @@ export function constantIntegerValue(
       : undefined;
   }
   const suffix = value.text.slice(integerSuffixStart(value.text));
-  if (type === 'int' ? suffix.length > 0 : /u/i.test(suffix) && /l/i.test(suffix)) return undefined;
   const integer = integerConstantValue(value.text);
+  if (integer === undefined || (type === 'int' && suffix)) return undefined;
+  // A U-only literal wider than uint is ulong, which has no implicit conversion to long.
+  if (/u/i.test(suffix) && (suffix.length !== 1 || integer > 4_294_967_295n)) return undefined;
   const limit = type === 'int' ? 2147483647n : 9223372036854775807n;
-  return integer !== undefined && integer <= limit ? integer.toString() : undefined;
+  return integer <= limit ? integer.toString() : undefined;
 }
 
 export function integerConstantValue(token: string): bigint | undefined {

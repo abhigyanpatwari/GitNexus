@@ -255,9 +255,7 @@ it('keeps namespace and static imports after raw interpolated strings with quote
   });
 });
 
-// Expected values were produced by the regular-expression scanner this replaced and
-// then compared on 200,000 random token sequences: the namespace after each input is
-// found only when the scanner has left every literal, comment and hole it opened.
+// The trailing namespace is visible only after every literal, comment and hole has closed.
 describe('extractCsharpStructureViaScanner literal boundaries', () => {
   const unterminated = [] as string[];
   const reached = ['Tail'];

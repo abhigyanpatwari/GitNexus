@@ -538,11 +538,14 @@ function captureCallArguments(
   const values = args.map(argumentExpression);
   const types = callArgumentTypes(args, values, grouped[tag].range, facts);
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
-  grouped['@reference.parameter-types'] = syntheticCapture(
-    '@reference.parameter-types',
-    call,
-    JSON.stringify(types),
-  );
+  const positional = args.every((arg) => !arg.childForFieldName('name'));
+  if (positional) {
+    grouped['@reference.parameter-types'] = syntheticCapture(
+      '@reference.parameter-types',
+      call,
+      JSON.stringify(types),
+    );
+  }
   if (
     (nodes['@reference.call.member'] || nodes['@reference.call.free']) &&
     nodes['@reference.name']
@@ -560,7 +563,7 @@ function captureCallArguments(
       localReferenceArgument,
     );
   }
-  captureNumericLiteralShapes(grouped, call, values, types);
+  if (positional) captureNumericLiteralShapes(grouped, call, values, types);
 }
 
 function callArgumentTypes(
@@ -672,7 +675,9 @@ function integerLiteralType(text: string): string {
 /** Return the static spelling, a member expression for workspace lookup,
  * or an empty spelling when the argument is opaque to overload ranking. */
 function argumentExpression(arg: SyntaxNode): SyntaxNode | undefined {
-  return arg.namedChildren.filter((child) => child.type !== 'comment').at(-1);
+  let value = arg.lastNamedChild;
+  while (value?.type === 'comment') value = value.previousNamedSibling;
+  return value ?? undefined;
 }
 
 function inferArgType(

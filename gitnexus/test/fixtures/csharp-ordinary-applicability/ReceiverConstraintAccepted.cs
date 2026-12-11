@@ -17,3 +17,7 @@ class Entry {
       c.Select(r), c.Extension(r), c.Field(r), c.OwnField()));
   }
 }
+
+class TaggedCalls {
+  public string Accept(TaggedBox<Tagged> box, Tagged value) => box.Use(value);
+}
