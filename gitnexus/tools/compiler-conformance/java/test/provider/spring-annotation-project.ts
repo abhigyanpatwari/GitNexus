@@ -76,6 +76,18 @@ import ${web}.GetMapping; import ${web}.RestController;
 @RestController class Api { @GetMapping("/isolated") void run() {} }`,
   'elsewhere/src/main/java/isolated/GetMapping.java':
     'package isolated; public @interface GetMapping { String value(); }',
+  [java + 'constants/ApiPaths.java']: `package constants;
+public class ApiPaths { public static final String ROOT="/fixed", EMPTY=""; }`,
+  [java + 'inherit/Routes.java']: `package inherit; import constants.ApiPaths; import ${web}.*;
+public interface Routes {
+  @GetMapping(path={ApiPaths.ROOT,"/literal",java.util.jar.JarFile.MANIFEST_NAME}) String get();
+  @PostMapping(ApiPaths.EMPTY) String empty();
+  @DeleteMapping(java.util.jar.JarFile.MANIFEST_NAME) String unknown();
+}`,
+  [java + 'inherit/Controller.java']: `package inherit; import ${web}.*;
+@RestController @RequestMapping("/base") public class Controller implements Routes {
+  public String get(){return "";} public String empty(){return "";} public String unknown(){return "";}
+}`,
   [java + 'app/JavaApi.java']: `package app;
 import static p.Paths.GetMapping;
 import ${web}.*;
@@ -175,6 +187,9 @@ async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<str
 
 it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
   assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), [
+    '/base',
+    '/base/fixed',
+    '/base/literal',
     '/comment',
     '/explicit',
     '/field',
@@ -208,6 +223,9 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       .map((n) => [n.properties.name, n.properties.filePath])
       .sort();
     const expected = [
+      ['/base', java + 'inherit/Controller.java'],
+      ['/base/fixed', java + 'inherit/Controller.java'],
+      ['/base/literal', java + 'inherit/Controller.java'],
       ['/comment', java + 'comment/ChildC.java'],
       ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
       ['/wild-explicit', java + 'wild/Explicit.java'],

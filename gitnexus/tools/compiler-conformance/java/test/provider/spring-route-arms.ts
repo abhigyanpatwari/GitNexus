@@ -157,7 +157,7 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
 
 describe('Spring method-path reader: ingestion routes and shared types', () => {
   // [name, class body, routes, paths the shared type view records for method `m`]
-  const ROWS: [string, string, string[], string[]][] = [
+  const ROWS: [string, string, string[], string[], string?][] = [
     [
       'a bare mapping maps the class itself',
       '@GetMapping String m() { return ""; }',
@@ -194,12 +194,14 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
       '@GetMapping({"/a", P.B, "/c"}) String m() { return ""; }',
       ['GET ', 'GET /a', 'GET /c'],
       ['GET /a', 'GET /c'],
+      'P.B',
     ],
     [
       'a constant named value defers its path',
       '@GetMapping(value = P.B) String m() { return ""; }',
       ['GET '],
       [],
+      'P.B',
     ],
     [
       'a named path beside a non-route member',
@@ -214,16 +216,23 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
       ['GET /a', 'GET /b'],
     ],
   ];
-  for (const [name, body, routes, paths] of ROWS) {
+  for (const [name, body, routes, paths, reference] of ROWS) {
     it(name, () => {
       const source = CLASS('', body);
       assert.deepEqual(ingestion(source), routes);
       const method = extractSpringTypes(parse(source), 'A.java')[0].methods.find(
         (m) => m.name === 'm',
       );
+      assert.ok(method);
       assert.deepEqual(
-        method?.routes.map((route) => `${route.method} ${route.path}`),
+        method.routes.flatMap((route) =>
+          route.path === undefined ? [] : [`${route.method} ${route.path}`],
+        ),
         paths,
+      );
+      assert.deepEqual(
+        method.routes.flatMap((route) => (route.pathOperands ? [route.pathOperands] : [])),
+        reference ? [[{ kind: 'ref', name: reference }]] : [],
       );
     });
   }

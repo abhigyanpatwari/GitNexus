@@ -1998,7 +1998,11 @@ export async function runChunkedParseAndResolve(
   for (const types of replacedRoutes.values())
     for (const type of types) inheritanceTypes.push(type);
   if (inheritanceTypes.length > 0) {
-    for (const inherited of resolveInheritedSpringRoutes(inheritanceTypes)) {
+    const routes = resolveInheritedSpringRoutes(inheritanceTypes, (filePath, operands) => {
+      const fold = getProviderForFile(filePath)?.foldRoutePathOperands ?? resolveOperands;
+      return fold(filePath, operands, repoConstants);
+    });
+    for (const inherited of routes) {
       allDecoratorRoutes.push({
         filePath: inherited.filePath,
         routePath: inherited.path,

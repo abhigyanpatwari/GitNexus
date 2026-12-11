@@ -17,6 +17,7 @@
  */
 
 import type Parser from 'tree-sitter';
+import type { Operand } from './constant-resolver.js';
 import { parseSpringAnnotationArguments } from '../frameworks/spring/annotation-arguments.js';
 import { springVendorPrefixes } from '../frameworks/spring/vendor-prefixes.js';
 
@@ -352,9 +353,8 @@ export function joinInheritedSpringPath(
  * shape, so the ingestion route extractor and the group Java/Kotlin plugins
  * share one algorithm and cannot drift.
  *
- * `methods[].routes` carry only `{ method, path }` — the interface's own class
- * prefix is applied *inside* `resolveInheritedSpringRoutes` (it is not part of
- * the collector's output).
+ * A method path can be a literal or constant operands scoped to the declaring
+ * file. The project pass folds the operands before it joins the class prefixes.
  */
 export interface SharedSpringType {
   filePath: string;
@@ -371,8 +371,12 @@ export interface SharedSpringType {
   prefixUnreadable?: boolean;
   implementedInterfaces: string[];
   isController: boolean;
-  methods: Array<{ name: string; routes: Array<{ method: string; path: string }> }>;
+  methods: Array<{ name: string; routes: Array<{ method: string } & SpringMethodPath> }>;
 }
+
+export type SpringMethodPath =
+  | { path: string; pathOperands?: never }
+  | { path?: never; pathOperands: readonly Operand[] };
 
 /** One provider route a concrete controller inherits from an interface. */
 interface InheritedSpringRoute {
@@ -412,7 +416,10 @@ function noReadablePrefix(type: SharedSpringType): boolean {
  * avoids doubling a prefix the interface already baked in (#2057). Duplicate
  * `(method, path)` results per controller method are de-duped.
  */
-export function resolveInheritedSpringRoutes(types: SharedSpringType[]): InheritedSpringRoute[] {
+export function resolveInheritedSpringRoutes(
+  types: SharedSpringType[],
+  foldPath?: (declaringFile: string, operands: readonly Operand[]) => string | null,
+): InheritedSpringRoute[] {
   // interface name → (method name → routes). `null` marks an ambiguous
   // (duplicated) interface name. `IntermediateRoute` is declared at module scope.
   const interfaceRoutes = new Map<string, Map<string, IntermediateRoute[]> | null>();
@@ -431,13 +438,13 @@ export function resolveInheritedSpringRoutes(types: SharedSpringType[]): Inherit
     for (const method of type.methods) {
       // Cross-product the interface's class prefixes with each method route, so a
       // multi-element `@RequestMapping(["/a","/b"])` interface yields N bindings.
-      const routes = method.routes.flatMap((route) =>
-        prefixes.map((prefix) => ({
-          method: route.method,
-          path: route.path,
-          ownerPrefix: prefix,
-        })),
-      );
+      const routes = method.routes.flatMap((route) => {
+        const path = route.pathOperands
+          ? foldPath?.(type.filePath, route.pathOperands)
+          : route.path;
+        if (path == null) return [];
+        return prefixes.map((ownerPrefix) => ({ method: route.method, path, ownerPrefix }));
+      });
       if (routes.length > 0) methodMap.set(method.name, routes);
     }
     interfaceRoutes.set(type.name, methodMap);

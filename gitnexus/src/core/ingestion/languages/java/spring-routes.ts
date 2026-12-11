@@ -24,6 +24,7 @@ import {
   intersectSpringHttpMethods,
   unquoteSpringLiteral,
   type SharedSpringType,
+  type SpringMethodPath,
 } from '../../route-extractors/spring-shared.js';
 import { parseJavaConstOperands } from '../../route-extractors/java-const-resolver.js';
 
@@ -297,39 +298,27 @@ function getTypeDeclarationQuery(): Parser.Query {
  * Collect the route path(s) carried by an annotation's argument list, honoring
  * both positional and `path =`/`value =` named arguments and both the bare
  * string and array forms. Non-route named args (`consumes`, `produces`, …) are
- * dropped via `isRouteMemberKey`. Returns one entry per string element.
+ * dropped via `isRouteMemberKey`. Constant operands retain the interface's declaring file for the project-wide fold.
  */
-function annotationRoutePaths(ann: Parser.SyntaxNode): string[] {
-  const args = ann.childForFieldName('arguments');
-  if (!args) return [];
-  const out: string[] = [];
-  const pushLiteral = (lit: Parser.SyntaxNode): void => {
-    const v = unquoteSpringLiteral(lit.text);
-    if (v !== null) out.push(v);
-  };
-  const pushFromValue = (valueNode: Parser.SyntaxNode): void => {
-    if (valueNode.type === 'string_literal') pushLiteral(valueNode);
-    else if (valueNode.type === 'element_value_array_initializer') {
-      for (const el of valueNode.namedChildren) if (el.type === 'string_literal') pushLiteral(el);
-    }
-  };
-  for (const child of args.namedChildren) {
-    if (child.type === 'string_literal' || child.type === 'element_value_array_initializer') {
-      pushFromValue(child); // positional
-    } else if (child.type === 'element_value_pair') {
-      const key = child.childForFieldName('key');
-      if (!isRouteMemberKey(key ?? undefined)) continue;
-      const value = child.childForFieldName('value');
-      if (value) pushFromValue(value);
+function annotationRoutePaths(ann: Parser.SyntaxNode): SpringMethodPath[] {
+  const paths: SpringMethodPath[] = [];
+  for (const arg of ann.childForFieldName('arguments')?.namedChildren ?? []) {
+    const named = arg.type === 'element_value_pair';
+    if (named && !isRouteMemberKey(arg.childForFieldName('key') ?? undefined)) continue;
+    const value = named ? arg.childForFieldName('value') : arg;
+    if (!value) continue;
+    const arms = value.type === 'element_value_array_initializer' ? value.namedChildren : [value];
+    for (const arm of arms) {
+      if (arm.type === 'string_literal') {
+        const path = unquoteSpringLiteral(arm.text);
+        if (path !== null) paths.push({ path });
+      } else {
+        const pathOperands = parseJavaConstOperands(arm);
+        if (pathOperands) paths.push({ pathOperands });
+      }
     }
   }
-  return out;
-}
-
-function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {
-  const paths = annotationRoutePaths(ann);
-  if (paths.length > 0) return paths;
-  return annotationHasRouteMember(ann) ? [] : [''];
+  return paths.length || annotationHasRouteMember(ann) ? paths : [{ path: '' }];
 }
 
 /**
@@ -369,20 +358,17 @@ export function extractSpringTypes(
       .map((methodNode) => {
         const methodName = methodNode.childForFieldName('name')?.text;
         if (!methodName) return null;
-        const routes: Array<{ method: string; path: string }> = [];
+        const routes: SharedSpringType['methods'][number]['routes'] = [];
         for (const ann of declarationAnnotations(methodNode)) {
           const methodMethods = mappingHttpMethods(ann, bind);
           const verbs = intersectSpringHttpMethods(classMethods, methodMethods);
           for (const verb of verbs) {
-            for (const path of annotationRoutePathsOrDefault(ann))
-              routes.push({ method: verb, path });
+            for (const path of annotationRoutePaths(ann)) routes.push({ method: verb, ...path });
           }
         }
         return { name: methodName, routes };
       })
-      .filter(
-        (m): m is { name: string; routes: Array<{ method: string; path: string }> } => m !== null,
-      );
+      .filter((m): m is NonNullable<typeof m> => m !== null);
 
     out.push({
       filePath,

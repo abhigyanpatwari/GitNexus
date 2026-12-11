@@ -692,6 +692,49 @@ function scanRouteAnnotations(tree: Parser.Tree, lookup?: AnnotationLookup): Rou
   return scan;
 }
 
+type JavaRouteContext = { constants: RepoConstants; constantIndex: JavaConstantIndex };
+
+function fileRouteConstants(
+  tree: Parser.Tree,
+  fileRel: string | undefined,
+  javaCtx?: JavaRouteContext,
+) {
+  const effectiveFileRel = fileRel ?? '__local__.java';
+  let foldConstants: RepoConstants | undefined;
+  return (): RepoConstants | undefined => {
+    if (foldConstants !== undefined) return foldConstants;
+    if (!javaCtx?.constants) {
+      try {
+        const mc = extractJavaModuleConstants(tree);
+        if (mc.literals.size > 0 || mc.exprs.size > 0) {
+          foldConstants = new Map([[effectiveFileRel, mc]]);
+          return foldConstants;
+        }
+      } catch {
+        // ignore
+      }
+      return undefined;
+    }
+    foldConstants = javaCtx.constants;
+    if (!fileRel || javaCtx.constants.has(fileRel)) return foldConstants;
+    try {
+      const mc = extractJavaModuleConstants(tree);
+      // A file carrying ONLY wildcard static imports has an empty import
+      // table pre-expansion — overlay it too, then materialize the promised
+      // bindings against the repo map before it becomes a fold target.
+      if (mc.imports.size > 0 || (mc.wildcardImports?.length ?? 0) > 0) {
+        const merged = new Map(javaCtx.constants);
+        expandJavaWildcardStaticImports(mc, fileRel, merged, javaCtx.constantIndex);
+        merged.set(fileRel, mc);
+        foldConstants = merged;
+      }
+    } catch {
+      // fold falls back to the repo-wide map (imports stay unresolved)
+    }
+    return foldConstants;
+  };
+}
+
 function collectSpringTypes(
   filePath: string,
   tree: Parser.Tree,
@@ -701,19 +744,21 @@ function collectSpringTypes(
     tree,
     annotationLookup(tree, filePath, context),
   );
-  const routesByMethodId = new Map<number, Array<{ method: string; path: string }>>();
+  const getConstants = fileRouteConstants(tree, filePath, context as JavaRouteContext | undefined);
+  const routesByMethodId = new Map<number, SharedSpringType['methods'][number]['routes']>();
   for (const route of methodRoutes) {
     // The inheritance pass cannot fold a class prefix against repository constants.
     const owner = findEnclosingClass(route.methodNode);
     if (owner && mappingFor(owner).prefix?.paths.length === 0) continue;
-    // A constant-referencing route still carries `rawPath: ''` here — folding
-    // happens in scan() against the repo constant map, which this
-    // inheritance-view collector has no access to. Emitting it as an empty
-    // path would publish `POST /`-shaped noise into the shared type view;
-    // skip instead (ingestion keeps the same skip floor — R4 parity).
-    if (route.pathOperands) continue;
     const routes = routesByMethodId.get(route.methodNode.id) ?? [];
-    routes.push({ method: route.httpMethod, path: route.rawPath });
+    if (route.pathOperands) {
+      const constants = getConstants();
+      const path = constants && foldJavaOperands(filePath, route.pathOperands, constants);
+      if (path == null) routes.push({ method: route.httpMethod, pathOperands: route.pathOperands });
+      else routes.push({ method: route.httpMethod, path });
+    } else {
+      routes.push({ method: route.httpMethod, path: route.rawPath });
+    }
     routesByMethodId.set(route.methodNode.id, routes);
   }
   const out: SharedSpringType[] = [];
@@ -729,10 +774,7 @@ function collectSpringTypes(
         name: getNodeName(methodNode),
         routes: routesByMethodId.get(methodNode.id) ?? [],
       }))
-      .filter(
-        (method): method is { name: string; routes: Array<{ method: string; path: string }> } =>
-          method.name !== null,
-      );
+      .filter((method): method is typeof method & { name: string } => method.name !== null);
 
     out.push({
       filePath,
@@ -1009,9 +1051,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   },
   scan(tree, repoContext, fileRel) {
     const out: HttpDetection[] = [];
-    const javaCtx = repoContext as
-      | { constants: RepoConstants; constantIndex: JavaConstantIndex }
-      | undefined;
+    const javaCtx = repoContext as JavaRouteContext | undefined;
 
     // ─── Spring providers + OpenFeign consumers (one query pass) ────
     // `scanRouteAnnotations` resolves every route-defining annotation —
@@ -1032,39 +1072,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // parses) and overlay it for the fold. Files whose routes are all
     // literal — the overwhelming majority — never pay this cost.
     const effectiveFileRel = fileRel ?? '__local__.java';
-    let foldConstants: RepoConstants | undefined;
-    const getFoldConstants = (): RepoConstants | undefined => {
-      if (foldConstants !== undefined) return foldConstants;
-      if (!javaCtx?.constants) {
-        try {
-          const mc = extractJavaModuleConstants(tree);
-          if (mc.literals.size > 0 || mc.exprs.size > 0) {
-            foldConstants = new Map([[effectiveFileRel, mc]]);
-            return foldConstants;
-          }
-        } catch {
-          // ignore
-        }
-        return undefined;
-      }
-      foldConstants = javaCtx.constants;
-      if (!fileRel || javaCtx.constants.has(fileRel)) return foldConstants;
-      try {
-        const mc = extractJavaModuleConstants(tree);
-        // A file carrying ONLY wildcard static imports has an empty import
-        // table pre-expansion — overlay it too, then materialize the promised
-        // bindings against the repo map before it becomes a fold target.
-        if (mc.imports.size > 0 || (mc.wildcardImports?.length ?? 0) > 0) {
-          const merged = new Map(javaCtx.constants);
-          expandJavaWildcardStaticImports(mc, fileRel, merged, javaCtx.constantIndex);
-          merged.set(fileRel, mc);
-          foldConstants = merged;
-        }
-      } catch {
-        // fold falls back to the repo-wide map (imports stay unresolved)
-      }
-      return foldConstants;
-    };
+    const getFoldConstants = fileRouteConstants(tree, fileRel, javaCtx);
 
     const getPackageName = (): string | null => {
       for (const child of tree.rootNode.namedChildren) {
