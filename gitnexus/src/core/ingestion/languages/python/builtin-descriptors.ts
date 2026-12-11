@@ -383,7 +383,11 @@ function contains(outer: SyntaxNode, node: SyntaxNode): boolean {
 
 /** Can `binding` run before `use` in the same scope, including an earlier
  *  iteration of an enclosing loop? */
-function mayRunBefore(binding: SyntaxNode, use: SyntaxNode, scope: SyntaxNode | null): boolean {
+export function mayRunBefore(
+  binding: SyntaxNode,
+  use: SyntaxNode,
+  scope: SyntaxNode | null,
+): boolean {
   if (binding.startIndex < use.startIndex) return true;
   for (let loop = use.parent; loop !== null && loop.id !== scope?.id; loop = loop.parent) {
     if (

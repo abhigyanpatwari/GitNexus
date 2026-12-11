@@ -43,3 +43,24 @@ ${assignment}        return super().method()
   );
   expect(calls.map((call) => call.superOwner)).toEqual([expected]);
 });
+
+it.each([
+  ['super(Child, cls).method()\n        cls = object()', 'class'],
+  ['ｓｕｐｅｒ(Child, ｃｌｓ).method()', 'class'],
+  ['cls = object()\n        super(Child, cls).method()', undefined],
+  [
+    'for value in values:\n            super(Child, cls).method()\n            cls = value',
+    undefined,
+  ],
+])('records the class receiver visible at the super call in %s', (body, expected) => {
+  const source = `class Child:
+    @classmethod
+    def run(cls, values):
+        ${body}
+`;
+  emitPythonScopeCaptures(source, 'receivers.py');
+  const calls = Object.values(invocationFacts('receivers.py')?.calls ?? {}).filter(
+    (call) => call.constructedOwner === 'super',
+  );
+  expect(calls.map((call) => call.superOwner)).toEqual([expected]);
+});

@@ -12,6 +12,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   decoratorNames,
   isBuiltinDescriptor,
+  mayRunBefore,
   pythonValueBindingsInScope,
 } from './builtin-descriptors.js';
 import {
@@ -197,9 +198,13 @@ function frameReceiverKind(call: SyntaxNode, name: string | undefined): Argument
   const body = frame.childForFieldName('body');
   if (!body || call.startIndex < body.startIndex) return undefined;
   const receiver = classifyPythonBoundReceiver(frame);
-  if (!receiver || (name !== undefined && name !== receiver.name)) return undefined;
+  if (
+    !receiver ||
+    (name !== undefined && name.normalize('NFKC') !== receiver.name.normalize('NFKC'))
+  )
+    return undefined;
   const rebound = pythonValueBindingsInScope(frame, receiver.name).some(
-    (node) => node.startIndex >= body.startIndex,
+    (node) => node.startIndex >= body.startIndex && mayRunBefore(node, call, frame),
   );
   return rebound ? undefined : receiver.kind;
 }
@@ -212,7 +217,7 @@ function receiverEvidence(
   if (owner?.type === 'call') {
     const constructor = owner.childForFieldName('function');
     if (constructor?.type === 'identifier') {
-      if (constructor.text === 'super')
+      if (constructor.text.normalize('NFKC') === 'super')
         return { constructedOwner: 'super', superOwner: superOwnerOf(owner) };
       return { constructedOwner: constructor.text };
     }

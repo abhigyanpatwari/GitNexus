@@ -207,11 +207,8 @@ describe('Python module-qualified factory result types (#3498)', () => {
   });
 });
 
-// #3498: two shapes where the namespace's module is not the module that owns
-// the return annotation. `import pkg.b` binds `pkg` but targets `pkg/b.py`, and
-// `-> models.Order` is spelled against the producer's own `models` import, not
-// the caller's. Both fail closed (no edge, a recorded drop) instead of
-// borrowing the wrong class.
+// A dotted import binds the parent package. A qualified return annotation in
+// another module must still be interpreted in the producer's own scope.
 describe('Python namespace factory results that name another module (#3498)', () => {
   const result = useFixture('inline/namespace-factory', {
     'pkg/__init__.py': `class C1:
@@ -273,8 +270,8 @@ def local_order():
   });
 
   for (const { source, member, targets } of [
-    { source: 'submodule_import', member: 'm', targets: [] },
-    { source: 'submodule_import_inline', member: 'm', targets: [] },
+    { source: 'submodule_import', member: 'm', targets: ['Method:pkg/__init__.py:C1.m#0'] },
+    { source: 'submodule_import_inline', member: 'm', targets: ['Method:pkg/__init__.py:C1.m#0'] },
     { source: 'producer_spelled_return', member: 'save', targets: [] },
   ] as const) {
     it(`resolves ${member} called from ${source} to ${targets}`, () => {
@@ -294,7 +291,7 @@ def local_order():
         .filter((outcome) => outcome.reason === 'receiver-unresolved')
         .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}:${outcome.name}`),
     );
-    assert.deepEqual(dropped, ['billing/views.py:7:save', 'callers.py:10:m', 'callers.py:6:m']);
+    assert.deepEqual(dropped, ['billing/views.py:7:save']);
   });
 });
 

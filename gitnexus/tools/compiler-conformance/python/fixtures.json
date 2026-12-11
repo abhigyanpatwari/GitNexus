@@ -1948,22 +1948,6 @@
     "edges": 11,
     "declines": [
       {
-        "file": "callers.py",
-        "start": "6:11",
-        "end": "6:16",
-        "target": "pkg/__init__.py#2:4",
-        "reason": "A dotted import names the child module while the factory resides in its parent package. Its result has no confirmed static binding.",
-        "product": "product/receiver-types.ts#records the undecided receivers as dropped sites"
-      },
-      {
-        "file": "callers.py",
-        "start": "10:11",
-        "end": "10:25",
-        "target": "pkg/__init__.py#2:4",
-        "reason": "A dotted import names the child module while the factory resides in its parent package. Its result has no confirmed static binding.",
-        "product": "product/receiver-types.ts#records the undecided receivers as dropped sites"
-      },
-      {
         "file": "billing/views.py",
         "start": "7:11",
         "end": "7:23",
