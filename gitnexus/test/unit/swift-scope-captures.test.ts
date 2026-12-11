@@ -344,6 +344,23 @@ func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use
     expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
   });
 
+  it.each(['Optional', 'Swift.Optional', 'Swift.Optional<Guest>'])(
+    'reads the payload of %s.some from a standard optional',
+    (name) => {
+      const source = `func f(_ items: [Item], _ option: Guest?) { switch option { case ${name}.some(let items): use(items); default: break } }`;
+      expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
+    },
+  );
+
+  it('reads a qualified optional in a condition and preserves the payload of a user-declared Optional enum', () => {
+    const condition =
+      'func f(_ items: [Item], _ option: Guest?) { if case Optional.some(let items) = option { use(items) } }';
+    expect(bindingsFor(condition, 'items')).toContainEqual(['pattern', 'Guest']);
+    const shadow =
+      'func f(_ items: [Item]) { enum Optional { case some(Item) }; let option: Optional = .some(Item()); switch option { case Optional.some(let items): use(items) } }';
+    expect(bindingsFor(shadow, 'items')).toContainEqual(['pattern', 'Item']);
+  });
+
   it('types a tuple declaration from its annotation', () => {
     const source = 'func f(_ items: [Item]) { let (items, n): ([Guest], Int) = make() }';
     expect(bindingsFor(source, 'items')).toEqual([['pattern', '[Guest]']]);

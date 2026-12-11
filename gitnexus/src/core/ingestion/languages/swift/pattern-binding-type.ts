@@ -28,35 +28,36 @@ const OPTIONAL_ELEMENT_MEMBERS = new Set(['first', 'last']);
 const PLAIN_TYPE = /^[[\]\w.]+[?!]?$/;
 const LABEL = /^\w+\s*:\s*/;
 
+/** Verify the standard type name or module qualifier at the pattern's lexical site. */
+function isStandardOptionalName(name: string, root: SyntaxNode, site: SyntaxNode): boolean {
+  if (name !== 'Optional' && name !== 'Swift.Optional') return false;
+  // A local nominal or alias can hide either the type name or the module qualifier.
+  const first = name.split('.')[0];
+  return !root
+    .descendantsOfType(['class_declaration', 'typealias_declaration', 'type_parameter'])
+    .some((decl) => {
+      if ((decl.childForFieldName('name') ?? decl.firstNamedChild)?.text !== first) return false;
+      // A type in another function or local statement list cannot mask this spelling.
+      for (let owner = decl.parent; owner; owner = owner.parent) {
+        if (
+          owner.type === 'function_declaration' ||
+          owner.type === 'init_declaration' ||
+          owner.type === 'statements'
+        )
+          return contains(owner, site);
+      }
+      // A member alias can also be visible from an extension of its nominal type.
+      return true;
+    });
+}
+
 function unwrapOptional(type: string, root: SyntaxNode, site: SyntaxNode): string {
   const shorthand = stripSwiftTypePreservingDecoration(type);
   if (shorthand !== undefined) return shorthand;
   const written = type.trim();
   const open = written.indexOf('<');
   const name = written.slice(0, open).trim();
-  if (open < 0 || !written.endsWith('>') || (name !== 'Optional' && name !== 'Swift.Optional'))
-    return type;
-  // A local nominal or alias can hide either the type name or the module qualifier.
-  const first = name.split('.')[0];
-  if (
-    root
-      .descendantsOfType(['class_declaration', 'typealias_declaration', 'type_parameter'])
-      .some((decl) => {
-        if ((decl.childForFieldName('name') ?? decl.firstNamedChild)?.text !== first) return false;
-        // A type in another function or local statement list cannot mask this spelling.
-        for (let owner = decl.parent; owner; owner = owner.parent) {
-          if (
-            owner.type === 'function_declaration' ||
-            owner.type === 'init_declaration' ||
-            owner.type === 'statements'
-          )
-            return contains(owner, site);
-        }
-        // A member alias can also be visible from an extension of its nominal type.
-        return true;
-      })
-  )
-    return type;
+  if (open < 0 || !written.endsWith('>') || !isStandardOptionalName(name, root, site)) return type;
   return written.slice(open + 1, -1).trim();
 }
 
@@ -164,14 +165,20 @@ function enumPayload(
 function casePayload(
   root: SyntaxNode,
   caseName: string,
-  enumType: string | undefined,
-  qualified: boolean,
+  subject: string | undefined,
+  qualifier: string | undefined,
   site: SyntaxNode,
 ): string[] | undefined {
+  const enumType = qualifier ?? subject;
   if (enumType === undefined) return undefined;
-  if (!qualified && caseName === 'some') {
-    const payload = unwrapOptional(enumType, root, site);
-    if (payload !== enumType) return [payload];
+  if (caseName === 'some') {
+    // In Optional.some the generic argument comes from the subject. A specialization
+    // supplies its own written argument. User-declared enums use their own case below.
+    const source = qualifier && isStandardOptionalName(qualifier, root, site) ? subject : enumType;
+    if (source !== undefined) {
+      const payload = unwrapOptional(source, root, site);
+      if (payload !== source) return [payload];
+    }
   }
   return enumPayload(root, enumType, caseName, site);
 }
@@ -200,8 +207,13 @@ function projectCase(
   const qualified = parts[0].type === 'user_type';
   const name = parts[qualified ? 1 : 0];
   if (name?.type !== 'simple_identifier') return undefined;
-  const enumType = qualified ? parts[0].text : type;
-  const payload = casePayload(root, name.text, enumType, qualified, identifier);
+  const payload = casePayload(
+    root,
+    name.text,
+    type,
+    qualified ? parts[0].text : undefined,
+    identifier,
+  );
   return projectPayload(root, parts.slice(qualified ? 2 : 1), identifier, payload);
 }
 
@@ -304,7 +316,13 @@ function conditionType(
     root,
     [pattern],
     identifier,
-    casePayload(root, name.text, valueType, false, identifier),
+    casePayload(
+      root,
+      name.text,
+      valueType,
+      name.previousNamedSibling?.type === 'user_type' ? name.previousNamedSibling.text : undefined,
+      identifier,
+    ),
   );
 }
 
