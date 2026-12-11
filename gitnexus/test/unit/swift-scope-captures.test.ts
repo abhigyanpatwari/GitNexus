@@ -337,6 +337,13 @@ describe('a local that shadows an array parameter takes its own type', () => {
     expect(bindingsFor(source, 'items')).toContainEqual(['pattern', '?']);
   });
 
+  it('unwraps Optional when a same-spelled local type or generic belongs to a different function', () => {
+    const source = `func elsewhere() { typealias Optional = Int; let n: Optional = 1 }
+func another<Optional>(_ value: Optional) {}
+func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use(items) } }`;
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
+  });
+
   it('types a tuple declaration from its annotation', () => {
     const source = 'func f(_ items: [Item]) { let (items, n): ([Guest], Int) = make() }';
     expect(bindingsFor(source, 'items')).toEqual([['pattern', '[Guest]']]);
