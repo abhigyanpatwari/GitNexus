@@ -39,7 +39,7 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
 
 export const CPP_STANDARD_INDEX_CONTAINER =
-  /^(?:::)?std::(vector|deque|array|span|map|unordered_map|tuple)\s*</;
+  /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
 
 function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
   if (type === effectiveType) return undefined;

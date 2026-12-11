@@ -54,11 +54,13 @@ export function differentGoSignatures(
     return true;
   const listsDiffer = (left: readonly string[], right: readonly string[]) =>
     left.length !== right.length ||
-    left.some((text, i) =>
-      different(
-        { element: text.replace(/^\.\.\./u, ''), site: actual.site },
-        { element: right[i].replace(/^\.\.\./u, ''), site: required.site },
-      ),
+    left.some(
+      (text, i) =>
+        text.startsWith('...') !== right[i].startsWith('...') ||
+        different(
+          { element: text.replace(/^\.\.\./u, ''), site: actual.site },
+          { element: right[i].replace(/^\.\.\./u, ''), site: required.site },
+        ),
     );
   if (listsDiffer(resultTypes(a.returnType), resultTypes(b.returnType))) return true;
   return (

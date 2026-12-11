@@ -1,4 +1,4 @@
-import type { ParsedFile, Scope, ScopeId, ScopeTree } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -190,6 +190,13 @@ function qualifiedConstantValue(
   if (!value.startsWith('()') && value !== '<method>') return value;
 }
 
+function primitiveAtDeclaration(
+  def: SymbolDefinition,
+  table: ReadonlyMap<string, Record<string, string>>,
+): string | undefined {
+  return def.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+}
+
 function primitiveIndexValue(via: Route, name?: string): string | undefined {
   const ctx = via.declarationContext;
   if (!ctx) return;
@@ -200,7 +207,7 @@ function primitiveIndexValue(via: Route, name?: string): string | undefined {
     const [receiver, member] = marker.slice('<member>.'.length).split('.');
     if (!member) return;
     const def = csharpIndexMemberDeclaration(receiver, member, ctx);
-    if (def) return def.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+    if (def) return primitiveAtDeclaration(def, table);
     return qualifiedConstantValue(receiver, member, ctx);
   }
   if (name) {
@@ -210,7 +217,7 @@ function primitiveIndexValue(via: Route, name?: string): string | undefined {
     });
     if (claim.bindings.length !== 1) return;
     const { def } = claim.bindings[0];
-    return def.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+    return primitiveAtDeclaration(def, table);
   }
   const binding = ctx.operandBinding;
   const scope = binding?.declaredAtScope && ctx.indexes.scopeTree.getScope(binding.declaredAtScope);

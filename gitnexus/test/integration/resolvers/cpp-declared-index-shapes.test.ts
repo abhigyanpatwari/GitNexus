@@ -8,6 +8,9 @@ const source = `#include <map>
 #include <vector>
 struct User { int save() const { return 7; } };
 struct Key { bool operator<(const Key&) const; };
+struct Catalog { :: std :: vector<User> items; };
+int rightSpacedNamespace(Catalog& catalog) { return catalog.items[0].save(); }
+int wrongSpacedNamespace(Catalog& catalog) { return catalog.items["key"].save(); }
 struct Converts { operator int() const { return 0; } };
 struct AcceptsInt { AcceptsInt(int); bool operator<(const AcceptsInt&) const; };
 struct ConvertsToKey { operator Key() const; };
@@ -75,5 +78,6 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightKeyConversion',
     'rightOperator',
     'rightSignedByte',
+    'rightSpacedNamespace',
   ]);
 });

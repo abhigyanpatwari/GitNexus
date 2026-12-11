@@ -129,6 +129,18 @@ function capturesCppLambda(node: SyntaxNode): boolean {
   );
 }
 
+function signedCppNumberIndex(
+  subscript: SyntaxNode,
+  expression: SyntaxNode,
+): IndexOperand | undefined {
+  const operator = expression.childForFieldName('operator')?.text;
+  if (operator !== '-' && operator !== '+') return;
+  let value = expression.childForFieldName('argument');
+  while (value?.type === 'parenthesized_expression' && value.namedChildCount === 1)
+    value = value.firstNamedChild;
+  if (value?.type === 'number_literal') return cppNumberIndex(subscript, operator + value.text);
+}
+
 export function cppIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
   const operands = subscript
     .childForFieldName('indices')
@@ -142,15 +154,8 @@ export function cppIndexOperand(subscript: SyntaxNode): IndexOperand | undefined
   switch (operand.type) {
     case 'identifier':
       return { kind: 'binding', value: operand.text };
-    case 'unary_expression': {
-      const operator = operand.childForFieldName('operator')?.text;
-      if (operator !== '-' && operator !== '+') return;
-      let value = operand.childForFieldName('argument');
-      while (value?.type === 'parenthesized_expression' && value.namedChildCount === 1)
-        value = value.firstNamedChild;
-      if (value?.type === 'number_literal') return cppNumberIndex(subscript, operator + value.text);
-      return;
-    }
+    case 'unary_expression':
+      return signedCppNumberIndex(subscript, operand);
     case 'number_literal':
       return cppNumberIndex(subscript, operand.text);
     case 'null':
