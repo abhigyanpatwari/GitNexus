@@ -66,8 +66,10 @@ function onlyArithmeticConversion(node: SyntaxNode): boolean {
   const type = node.childForFieldName('type');
   const fn = node.childForFieldName('declarator');
   return (
-    type?.type === 'primitive_type' &&
-    /^(?:bool|char|short|int|long|unsigned|float|double)$/.test(type.text) &&
+    (type?.type === 'primitive_type' || type?.type === 'sized_type_specifier') &&
+    /^(?:bool|char|short|int|long|unsigned|float|double|long\s+double|double\s+long)$/.test(
+      type.text,
+    ) &&
     fn?.type === 'abstract_function_declarator' &&
     !fn.childForFieldName('declarator')
   );

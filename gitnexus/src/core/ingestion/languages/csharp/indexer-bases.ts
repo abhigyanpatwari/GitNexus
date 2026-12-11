@@ -198,7 +198,8 @@ export function collectCsharpIndexerBases(filePath: string): IndexerFacts | unde
   if (
     Object.keys(facts.indexerBases).length ||
     Object.keys(facts.genericParameters).length ||
-    facts.capturedSpanSites
+    facts.capturedSpanSites ||
+    facts.primitiveIndexValues
   )
     return facts;
 }

@@ -8,6 +8,8 @@ fun textKey() = "x"
 class Holder<K>(val field:Map<K,User>) { fun result():Map<K,User> = field }
 fun wrongClosure(xs:List<User>) = run { xs[Kind.ONE].save() }
 fun wrongShadow(outer:List<User>) = run { val xs:List<User> = outer; xs[textKey()].save() }
+fun wrongEscaped(xs:Map<Int,User>, \`n\`:Int)=xs[\`n\`.\`toLong\`()]!!.save()
+fun goodEscaped(xs:Map<Long,User>, \`n\`:Int)=xs[\`n\`.\`toLong\`()]!!.save()
 fun wrongEnum(xs:Map<Kind,User>) = xs[Key()]!!.save()
 fun <K> wrongReturn(h:Holder<K>) = h.result()[0]!!.save()
 fun goodClosure(xs:List<User>) = run { xs[0].save() }
@@ -24,7 +26,7 @@ const fixture = useFixture(
 it('checks operands through run blocks and returned maps at their declaration sites', () => {
   const graph = fixture();
   const calls = getRelationships(graph, 'CALLS').filter((edge) => edge.target === 'save');
-  for (const name of ['wrongClosure', 'wrongShadow', 'wrongEnum', 'wrongReturn']) {
+  for (const name of ['wrongEscaped', 'wrongClosure', 'wrongShadow', 'wrongEnum', 'wrongReturn']) {
     expect(
       calls.some((edge) => edge.source === name),
       name,
@@ -40,7 +42,14 @@ it('checks operands through run blocks and returned maps at their declaration si
       name,
     ).toBe(true);
   }
-  for (const name of ['goodClosure', 'goodShadow', 'goodEnum', 'goodReturn', 'goodConcreteReturn'])
+  for (const name of [
+    'goodEscaped',
+    'goodClosure',
+    'goodShadow',
+    'goodEnum',
+    'goodReturn',
+    'goodConcreteReturn',
+  ])
     expect(
       calls.some((edge) => edge.source === name),
       name,

@@ -271,7 +271,12 @@ describe('C# numeric dictionary keys', () => {
   const result = useFixture('csharp-numeric-index-operands', {
     'App.cs': `using System.Collections.Generic;
 class User { internal void Save() {} }
+class ManualKey { public int Id; public string Other => ""; }
 class App {
+  internal void BadMutable(Dictionary<byte,User> d) { int k = GetIndex(); d[k].Save(); }
+  static int GetIndex()=>1;
+  internal void GoodMember(Dictionary<int,User> d, ManualKey h) { d[h.Id].Save(); }
+  internal void BadMember(Dictionary<int,User> d, ManualKey h) { d[h.Other].Save(); }
   internal void BadFloat(Dictionary<int,User> d, float k) { d[k].Save(); }
   internal void BadLong(Dictionary<int,User> d, long k) { d[k].Save(); }
   internal void BadIntToByte(Dictionary<byte,User> d, int k) { d[k].Save(); }
@@ -287,7 +292,13 @@ class App {
       .filter((edge) => edge.rel.targetId === 'Method:App.cs:User.Save#0')
       .map((edge) => edge.source)
       .sort(compareCodeUnits);
-    expect(callers).toEqual(['GoodConstant', 'GoodFloat', 'GoodLiteral', 'GoodWiden']);
+    expect(callers).toEqual([
+      'GoodConstant',
+      'GoodFloat',
+      'GoodLiteral',
+      'GoodMember',
+      'GoodWiden',
+    ]);
   });
 });
 

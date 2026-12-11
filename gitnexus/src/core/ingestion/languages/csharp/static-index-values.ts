@@ -4,6 +4,7 @@ import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type { CsharpParsedImport } from './interpret.js';
+import { csharpIndexMemberDeclaration } from './declared-indexers.js';
 import { csharpIndexerBase } from './indexer-bases.js';
 import { numericIndexOperand } from './numeric-index.js';
 
@@ -11,11 +12,34 @@ type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Members = [string, string][];
 export interface StaticIndexFacts {
   staticIndexMembers?: Record<string, Members>;
+  primitiveIndexValues?: Record<string, string>;
 }
 const coordinate = (range: { startLine: number; startCol: number }) =>
   `${range.startLine}:${range.startCol}`;
 const modifier = (node: SyntaxNode, name: string) =>
   node.namedChildren.some((n) => n.type === 'modifier' && n.text === name);
+
+/** Key the written primitive type and constant value by the declaration name, not its spelling. */
+export function recordPrimitiveIndexValue(
+  facts: StaticIndexFacts,
+  owner: SyntaxNode,
+  name: SyntaxNode | undefined,
+): void {
+  if (!name) return;
+  const decl = owner.type === 'property_declaration' ? owner : name.parent?.parent;
+  const type = decl?.childForFieldName('type')?.text;
+  if (!type || !isCsharpReservedTypeKeyword(type)) return;
+  const initializer = name.parent?.namedChildren.find(
+    (child) => child.id !== name.id && !child.isExtra,
+  );
+  const isConstant = owner.children.some((child) => child.text === 'const');
+  const value = isConstant
+    ? initializer && numericIndexOperand(initializer)?.split(':')[1]
+    : 'runtime';
+  (facts.primitiveIndexValues ??= {})[
+    `${name.startPosition.row + 1}:${name.startPosition.column}`
+  ] = value === undefined ? type : type + ':' + value;
+}
 
 function constantMembers(field: SyntaxNode): Members {
   if (!modifier(field, 'const') || !modifier(field, 'public')) return [];
@@ -73,13 +97,16 @@ export function recordStaticIndexMembers(
 
 interface StaticValues {
   readonly owners: Map<string, Members | null>;
+  readonly primitives: Map<string, Record<string, string>>;
   readonly imports: Map<ScopeId, string[]>;
   ambiguousGlobals: boolean;
 }
 const fileValues = new WeakMap<ScopeTree, StaticValues>();
 
 function addStaticFile(data: StaticValues, file: ParsedFile): void {
-  const values = (file.captureSideChannel as StaticIndexFacts | undefined)?.staticIndexMembers;
+  const facts = file.captureSideChannel as StaticIndexFacts | undefined;
+  const values = facts?.staticIndexMembers;
+  if (facts?.primitiveIndexValues) data.primitives.set(file.filePath, facts.primitiveIndexValues);
   for (const def of file.localDefs) {
     if (def.type !== 'Class' || !def.declarationRange) continue;
     const name = [def.namespacePrefix, def.qualifiedName].filter(Boolean).join('.');
@@ -97,7 +124,12 @@ function addStaticFile(data: StaticValues, file: ParsedFile): void {
 }
 
 export function indexCsharpStaticValues(files: readonly ParsedFile[], tree: ScopeTree): void {
-  const data: StaticValues = { owners: new Map(), imports: new Map(), ambiguousGlobals: false };
+  const data: StaticValues = {
+    owners: new Map(),
+    primitives: new Map(),
+    imports: new Map(),
+    ambiguousGlobals: false,
+  };
   for (const file of files) addStaticFile(data, file);
   fileValues.set(tree, data);
 }
@@ -136,13 +168,42 @@ function importedMember(name: string, via: Route): string | undefined {
   return matches[0][1];
 }
 
+function primitiveIndexValue(via: Route, name?: string): string | undefined {
+  const ctx = via.declarationContext;
+  if (!ctx) return;
+  const table = fileValues.get(ctx.indexes.scopeTree)?.primitives;
+  if (!table) return;
+  const marker = via.operand?.value;
+  if (via.operand?.kind === 'literal' && marker?.startsWith('<member>.')) {
+    const [receiver, member] = marker.slice('<member>.'.length).split('.');
+    if (!member) return;
+    const def = csharpIndexMemberDeclaration(receiver, member, ctx);
+    return def?.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+  }
+  if (name) {
+    const claim = lookupNameClaim(ctx.useSite.inScope, name, ctx.indexes, {
+      purpose: 'value',
+      position: ctx.useSite.atRange,
+    });
+    if (claim.bindings.length !== 1) return;
+    const { def } = claim.bindings[0];
+    return def.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+  }
+  const binding = ctx.operandBinding;
+  const scope = binding?.declaredAtScope && ctx.indexes.scopeTree.getScope(binding.declaredAtScope);
+  if (binding?.source === 'annotation' && binding.lookupPosition && scope)
+    return table.get(scope.filePath)?.[coordinate(binding.lookupPosition)];
+}
+
 export function csharpStaticIndexRoute(via: Route): Route {
   const unresolved = via.untypedBinding?.();
+  const route = unresolved?.route ?? via;
+  const primitive = primitiveIndexValue(route, unresolved?.name);
+  if (primitive) return { ...route, operand: { kind: 'literal', value: primitive } };
   const marker = via.operand?.value;
   const call = marker?.startsWith('<call>.');
   const name = call ? marker.slice(7) : unresolved?.name;
   if (!name) return via;
-  const route = unresolved?.route ?? via;
   const member = importedMember(name, route);
   if (!member) return via;
   const method = member.startsWith('()');

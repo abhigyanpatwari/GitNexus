@@ -14,6 +14,8 @@ import path from 'node:path';
 /** javac attributes `save()` only at these callers; at every other site the index operand is invalid. */
 const projects = {
   'index-expressions': [
+    'goodBoundCast',
+    'goodBoxCast',
     'goodCall',
     'goodEnumField',
     'goodLength',

@@ -106,6 +106,7 @@ const vueScopeResolver: ScopeResolver = {
   indexValidationElementType: validateTsIndexElement,
   resolveReceiverMember: typescriptScopeResolver.resolveReceiverMember,
   receiverCallSite: typescriptScopeResolver.receiverCallSite,
+  callResultAssignmentApplies: typescriptScopeResolver.callResultAssignmentApplies,
   receiverMemberLookupCoversAllCalls: true,
   // T[] has a built-in number index. A generic name (even Array) can instead
   // declare an index signature whose result is unrelated to its type argument.

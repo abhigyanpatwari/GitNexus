@@ -233,8 +233,37 @@ function closedConversionOwner(
 function nominalOperand(operand: NonNullable<IndexRoute['operand']>) {
   const member = operand.kind === 'literal' && operand.value.startsWith('<member>.');
   if (operand.kind !== 'type' && !member) return;
-  const name = member ? operand.value.slice('<member>.'.length) : operand.value;
+  const name = member ? operand.value.slice('<member>.'.length).split('.', 1)[0] : operand.value;
   if (!isCsharpReservedTypeKeyword(name)) return { name, member };
+}
+
+/** Select a directly declared member of the value at the subscript. */
+export function csharpIndexMemberDeclaration(
+  receiver: string,
+  member: string,
+  ctx: Context,
+): SymbolDefinition | undefined {
+  const { inScope, atRange } = ctx.useSite;
+  const claim = lookupNameClaim(inScope, receiver, ctx.indexes, {
+    purpose: 'value',
+    position: atRange,
+  });
+  const binding = claim.typeBinding;
+  if (!binding) return;
+  const owner = typeAt(
+    binding.declaredSpelling ?? binding.rawName,
+    binding.declaredAtScope ?? inScope,
+    ctx,
+    binding.lookupPosition ?? atRange,
+  );
+  if (!owner?.declarationRange) return;
+  const body = ctx.indexes.scopeTree.getScope(
+    makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' }),
+  );
+  const fields = body?.ownedDefs.filter(
+    (def) => def.type === 'Property' && def.qualifiedName?.split('.').at(-1) === member,
+  );
+  if (fields?.length === 1) return fields[0];
 }
 
 /** A nominal source can supply a conversion operator, including through a base class. */

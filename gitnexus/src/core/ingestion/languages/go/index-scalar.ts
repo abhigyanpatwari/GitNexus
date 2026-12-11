@@ -7,6 +7,7 @@ import {
   evaluateGoArrayLength,
   goConstantInitializer,
   goDeclaredStructFields,
+  goIndexPackage,
   goParameterConstraint,
 } from './index-constant.js';
 import {
@@ -121,6 +122,7 @@ function goIndexStruct(
   return {
     kind: 'struct',
     fields: () => goDeclaredStructFields(def, indexes),
+    fieldPackage: goIndexPackage(def.filePath, indexes),
     site: { scope, position: def.nameRange },
     identity: identity ?? goTypeDeclarationKey(def),
     declaration: identity ? undefined : def,
@@ -154,6 +156,10 @@ function resolveGoIndexType(
     site = { scope, position: def.nameRange };
   }
   const type = goStructure(name, site, identity, (bound) => goArrayLength(bound, site, indexes));
+  if (type?.kind === 'struct') {
+    const file = indexes.scopeTree.getScope(site.scope)?.filePath;
+    return declaredIndexType({ ...type, fieldPackage: goIndexPackage(file, indexes) }, declaration);
+  }
   return declaredIndexType(type, declaration);
 }
 

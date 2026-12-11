@@ -57,7 +57,8 @@ function returnedMapKeys(decl: SyntaxNode): Map<string, number> {
       continue;
     const key = typeApplicationArguments(written)?.[0];
     const index = key ? parameters.indexOf(key) : -1;
-    keys.set(name, keys.has(name) ? -1 : index);
+    const methodName = canonicalName(name);
+    keys.set(methodName, keys.has(methodName) ? -1 : index);
   }
   return keys;
 }
@@ -69,7 +70,7 @@ function moduleProperty(decl: SyntaxNode): [string, Value] | undefined {
   const isConst = /(?:^|\s)const(?:\s|$)/u.test(named(decl, 'modifiers')?.text ?? '');
   const written = named(variable, 'user_type')?.text;
   return [
-    id.text,
+    canonicalName(id.text),
     { constant: isConst ? (written ?? simpleValue(decl.lastNamedChild)) : undefined },
   ];
 }
@@ -83,8 +84,12 @@ function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
       .map((n) => named(n, 'simple_identifier')?.text)
       .filter((n): n is string => !!n);
     return [
-      name,
-      { result: '<class>.' + name, entries: new Set(entries), returnedKeys: returnedMapKeys(decl) },
+      canonicalName(name),
+      {
+        result: '<class>.' + canonicalName(name),
+        entries: new Set(entries?.map(canonicalName)),
+        returnedKeys: returnedMapKeys(decl),
+      },
     ];
   }
   if (decl.type === 'function_declaration') {
@@ -209,9 +214,11 @@ function declaredExpression(
   const owner = expr.firstNamedChild,
     name = expr.lastNamedChild?.lastNamedChild;
   if (owner?.type !== 'simple_identifier' || name?.type !== 'simple_identifier') return;
-  if (invocation) return conversionResult(params.get(owner.text), name.text);
-  if (!params.has(owner.text) && values.get(owner.text)?.entries?.has(name.text))
-    return '<enum>.' + owner.text;
+  const receiver = canonicalName(owner.text),
+    member = canonicalName(name.text);
+  if (invocation) return conversionResult(params.get(receiver), member);
+  if (!params.has(receiver) && values.get(receiver)?.entries?.has(member))
+    return '<enum>.' + receiver;
 }
 
 function rememberReturnedKey(
@@ -229,10 +236,10 @@ function rememberReturnedKey(
   const receiver = navigation.firstNamedChild,
     member = navigation.lastNamedChild?.lastNamedChild;
   if (receiver?.type !== 'simple_identifier' || member?.type !== 'simple_identifier') return;
-  const type = params.get(receiver.text),
+  const type = params.get(canonicalName(receiver.text)),
     owner = type && /^(\w+)\s*</.exec(type)?.[1];
   if (!owner) return;
-  const index = values.get(owner)?.returnedKeys?.get(member.text);
+  const index = values.get(owner)?.returnedKeys?.get(canonicalName(member.text));
   if (index === undefined || index < 0) return;
   const key = typeApplicationArguments(type)?.[index];
   if (key)

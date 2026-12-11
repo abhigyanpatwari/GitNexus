@@ -11,7 +11,7 @@ import { knownGoTypesDiffer, type GoElementSpelling, type GoStructure } from './
 type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 export function goInterfaceNeedsMethod(key: GoStructure, via: Route): boolean {
   for (const layer of goInterfaceLayers(key, (type) => goElementType(type, via)))
-    if (layer?.needsMethod) return true;
+    if (layer?.needsMethod !== false) return true;
   return false;
 }
 

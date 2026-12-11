@@ -9,6 +9,8 @@ struct User { int save() { return 7; } };
 struct Base {};
 struct Derived : Base {};
 enum class Mode { first };
+struct Extended { operator long double() const { return 1; } };
+int wrongExtendedKey(std::map<int*, User> xs, Extended key) {return xs[key].save();}
 struct ModeKey { operator Mode() const { return Mode::first; } };
 struct Conversion { operator int*() const { return nullptr; } };
 using Alias = int;

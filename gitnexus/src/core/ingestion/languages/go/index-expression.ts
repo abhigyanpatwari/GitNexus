@@ -97,6 +97,6 @@ export function signedGoOperand(name: string, route: IndexRoute): IndexRoute {
   const type = goIndexType(operand.value, bound, 'operand');
   if (!type) return { ...route, operand: undefined };
   return type.kind === 'scalar' && type.base !== 'bool' && type.base !== 'string'
-    ? { ...bound, rejectOperand: route.rejectOperand }
+    ? { ...route, operand: bound.operand, declarationContext: bound.declarationContext }
     : { ...route, operand: { kind: 'literal', value: 'invalid' } };
 }

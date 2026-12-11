@@ -34,6 +34,7 @@ export interface GoStructure {
   readonly methods?: readonly GoInterfaceMethod[];
   readonly size?: string;
   readonly fields?: () => readonly GoStructField[] | undefined;
+  readonly fieldPackage?: string;
   readonly element?: string;
   readonly mapKey?: string;
   readonly signature?: GoArityMetadata;
@@ -180,6 +181,13 @@ function compatibleStructFields(
   return left.every((field, i) => {
     const other = right[i];
     if (field.name !== other.name || field.embedded !== other.embedded) return false;
+    if (
+      !/^\p{Lu}/u.test(field.name) &&
+      source.fieldPackage &&
+      target.fieldPackage &&
+      source.fieldPackage !== target.fieldPackage
+    )
+      return false;
     if (field.tag !== undefined && other.tag !== undefined && field.tag !== other.tag) return false;
     return !knownGoTypesDiffer(
       { site: source.site, element: field.type },

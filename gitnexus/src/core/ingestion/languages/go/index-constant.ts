@@ -151,6 +151,14 @@ function packagePrefix(filePath: string, data: SourceFiles): string | undefined 
   const pkg = text && inferGoPackageName(text);
   if (pkg) return goPackageDir(filePath) + '/' + pkg + ':';
 }
+/** Unexported struct field names are qualified by the package where the type is written. */
+export function goIndexPackage(
+  filePath: string | undefined,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  const data = sources.get(indexes.scopeTree);
+  return filePath && data ? packagePrefix(filePath, data) : undefined;
+}
 /** Methods on defined scalars and arrays have lexical self bindings, just like struct methods. */
 function addGoFileMethods(file: ParsedFile, prefix: string, all: PackageMethods): void {
   for (const scope of file.scopes) {
