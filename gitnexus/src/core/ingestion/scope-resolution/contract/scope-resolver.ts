@@ -1034,6 +1034,10 @@ export interface ScopeResolver {
    */
   readonly fieldFallbackOnMethodLookup?: boolean;
 
+  /** Emit property-access edges for a unique field name when receiver typing
+   * is incomplete. Defaults to fieldFallbackOnMethodLookup when unspecified. */
+  readonly uniqueNamePropertyFallback?: boolean;
+
   /**
    * Whether the unique-name property fallback skips enum members — `Property`
    * nodes owned only by an `Enum`. Default `false`. A language whose enum
@@ -2031,6 +2035,16 @@ export interface ScopeResolver {
     /** When the receiver side is known, exclude members on the opposite side. */
     excludeMember?: (member: SymbolDefinition) => boolean,
   ) => ReceiverMemberResolution | undefined;
+
+  /** A selected declaration may fail to identify an invocable target at this
+   * site. A provider can prove the arguments inapplicable or report an unknown
+   * callable identity. Omission retains the selection. */
+  readonly invocationRejection?: (
+    definition: SymbolDefinition,
+    site: ReferenceSite,
+    callerFilePath: string,
+    scopes: ScopeResolutionIndexes,
+  ) => 'inapplicable' | 'unknown' | undefined;
 
   /** Identify the binary declaration of a call with no workspace receiver
    * target. Its signature is diagnostic evidence; it has no source graph node. */

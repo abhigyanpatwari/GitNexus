@@ -105,6 +105,8 @@ export interface MethodExtractionConfig {
    *  is a method only when the file is known. Same optional-trailing-argument
    *  shape as `extractOwnerName`; every other config ignores it. */
   extractParameters: (node: SyntaxNode, filePath?: string) => readonly Readonly<ParameterInfo>[];
+  /** Distinguish declarations that share an owner, name and arity. */
+  extractGraphIdSuffix?: (node: SyntaxNode, arity: number) => string | undefined;
   extractVisibility: (node: SyntaxNode) => MethodVisibility;
   isStatic: (node: SyntaxNode, filePath?: string) => boolean;
   isAbstract: (node: SyntaxNode, ownerNode: SyntaxNode) => boolean;
