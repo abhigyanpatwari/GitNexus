@@ -36,9 +36,14 @@ public class Consumer {
     'Hierarchy.cs': `using System;
 public interface Root { void Print(ReadOnlySpan<byte> b); }
 public interface Derived : Root {}
+public interface GenericReader<T> {
+    void Print(ReadOnlySpan<byte> b);
+    void Print(string s);
+}
 public interface Other { void Print(ReadOnlySpan<byte> b); }
 public interface Both : Derived, Other {}
 public class Observe {
+    public void OnClosedInterface(GenericReader<int> v) => v.Print("x"u8);
     public void Inherited(Derived v) => v.Print("x"u8);
     public void Siblings(Both v) => v.Print("x"u8);
 }`,
@@ -71,6 +76,10 @@ namespace Sibling {
     [
       'Method:Extra.cs:Consumer.DirectImport#0',
       'Method:Extra.cs:Library.Direct#1~System.ReadOnlySpan<byte>',
+    ],
+    [
+      'Method:Hierarchy.cs:Observe.OnClosedInterface#1',
+      'Method:Hierarchy.cs:GenericReader.Print#1~ReadOnlySpan<byte>',
     ],
     ['Method:Hierarchy.cs:Observe.Inherited#1', 'Method:Hierarchy.cs:Root.Print#1'],
     ['Method:Extra.cs:Consumer.StaticSide#0', 'Method:Extra.cs:Sided.Pick#2'],

@@ -24,6 +24,10 @@ export interface ConstructorTypeContext {
     spelling: string,
     formalOwner?: SymbolDefinition,
   ) => { readonly path: string; readonly argument?: string } | undefined;
+  readonly nativeIntegerType?: (
+    name: 'nint' | 'nuint',
+    formalOwner?: SymbolDefinition,
+  ) => string | undefined;
   readonly isBuiltinType?: (
     spelling: string,
     expected?: string,
@@ -127,7 +131,10 @@ function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefi
   }
   const system = csharpSystemKeyword(name.replace(/^global::/u, ''));
   if (system) return builtin(system);
-  if (name === 'nint' || name === 'nuint') return builtin(name);
+  if (name === 'nint' || name === 'nuint') {
+    const actual = types.nativeIntegerType ? types.nativeIntegerType(name, owner) : name;
+    return actual ? builtin(actual) : { name, category: 'unknown' };
+  }
   const collection = types.collectionTypeOf?.(name, owner);
   if (!collection)
     return types.isBuiltinType?.(name, frameworkGuid, owner)

@@ -164,17 +164,20 @@ function writtenCsharpTypePath(raw: string): WrittenName {
   const segments: string[] = [];
   const argumentsBySegment = new Map<number, readonly string[]>();
   let start = qualifier?.[0].length ?? 0;
+  const appendSegment = (end: number): void => {
+    const segment = writtenSegment(name.slice(start, end).trim());
+    if (segment.args) argumentsBySegment.set(segments.length, segment.args);
+    segments.push(segment.name);
+    start = end + 1;
+  };
   let depth = 0;
-  for (let i = start; i <= name.length; i++) {
+  for (let i = start; i < name.length; i++) {
     const token = name[i];
     if (token === '<') depth++;
     else if (token === '>') depth--;
-    if (i !== name.length && (token !== '.' || depth !== 0)) continue;
-    const segment = writtenSegment(name.slice(start, i).trim());
-    if (segment.args) argumentsBySegment.set(segments.length, segment.args);
-    segments.push(segment.name);
-    start = i + 1;
+    else if (token === '.' && depth === 0) appendSegment(i);
   }
+  appendSegment(name.length);
   return {
     rooted: qualifier?.[1] === 'global',
     alias: qualifier ? canonicalName(qualifier[1]) : undefined,
@@ -801,7 +804,16 @@ class CsharpConstructorNames {
       if (parents.has(current.nodeId)) continue;
       const scope = this.typeScopes.get(current.nodeId);
       const projects = this.ownersOf(current.filePath);
-      if (!scope || scope.path.includes('`') || projects?.length !== 1) return undefined;
+      if (!scope || projects?.length !== 1) return undefined;
+      // Closed receiver constraints need substitution. An unconstrained owner can still
+      // declare a concrete overload whose parameters are independent of its type arguments.
+      if (
+        scope.path.includes('`') &&
+        (!current.typeParameters?.length ||
+          current.templateConstraints ||
+          current.valueNamespaceRestrictions?.includes('other generic constraints'))
+      )
+        return undefined;
       const project = projects[0];
       if (
         this.missingSources.has(project) ||
@@ -1907,6 +1919,14 @@ class CsharpConstructorNames {
       this.conversionLocation(name, site, construction?.bound, bindings, formalOwner);
     return {
       substitutions: construction?.substitutions ?? new Map(),
+      nativeIntegerType: (name, formalOwner) => {
+        const use = location(name, formalOwner);
+        if (!use) return undefined;
+        const alias = this.conversionType(name, use, true);
+        if (alias) return alias.predefinedType;
+        const native = this.nativeArgument(name, use);
+        return typeof native === 'string' ? undefined : native.identity;
+      },
       isBuiltinType: (name, expectedType, formalOwner) => {
         const expected = expectedType ?? name;
         if (expected !== name || expected === frameworkGuid)

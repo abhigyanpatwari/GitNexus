@@ -171,6 +171,12 @@ namespace Lib {
         }
     }
 }
+namespace AliasedNumbers {
+    using nuint = System.String;
+    public class Aliased {
+        public string NativeAlias() => new EnumValue(default(nuint)).Tag;
+    }
+}
 namespace Client {
     public struct nint {}
     public class Examples {
@@ -193,6 +199,12 @@ namespace Client {
         public string GenericArray(int[] xs) => new Multiple<int>(xs).Tag;
     }
 }`,
+  });
+
+  it('boxes default(nuint) when a lexical alias denotes string', () => {
+    expect(calls.targetsOf('Method:Specificity.cs:Aliased.NativeAlias#0')).toEqual([
+      'Constructor:Specificity.cs:EnumValue.EnumValue#1~object',
+    ]);
   });
 
   it('declines a constant outside the enum underlying range', () => {
