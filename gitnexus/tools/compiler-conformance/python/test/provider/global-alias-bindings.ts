@@ -229,3 +229,32 @@ ${later}
 `);
   });
 }
+
+for (const [label, body] of [
+  [
+    'annotated argument',
+    'def install(value: Decorated):\n    global alias\n    alias = value\ninstall(Decorated())',
+  ],
+  [
+    'alias of the decorated class',
+    'Ctor = Decorated\ndef install(value: Ctor):\n    global alias\n    alias = value\ninstall(Ctor())',
+  ],
+  [
+    'local construction',
+    'def install():\n    global alias\n    value = Decorated()\n    alias = value\ninstall()',
+  ],
+  [
+    'module construction',
+    'value = Decorated()\ndef install():\n    global alias\n    alias = value\ninstall()',
+  ],
+]) {
+  test(`withholds a decorated constructor from the global alias: ${label}`, () => {
+    assertAliasClaimMatchesCPython(`class Plain: pass
+
+def replace(cls): return int
+@replace
+class Decorated(Plain): pass
+${body}
+`);
+  });
+}

@@ -218,6 +218,24 @@ function applyInstallerDefaults(
   return values;
 }
 
+/** A decorator may replace the class object before a call through its name or a simple alias. */
+function hasDecoratedConstructor(
+  name: string,
+  bindings: ReadonlyMap<string, Store | undefined>,
+): boolean {
+  const seen = new Set<string>();
+  while (!seen.has(name)) {
+    seen.add(name);
+    const binding = bindings.get(name)?.node;
+    if (binding?.type === 'class_definition')
+      return binding.parent?.type === 'decorated_definition';
+    const value = binding?.type === 'assignment' && binding.childForFieldName('right');
+    if (!value || value.type !== 'identifier') return false;
+    name = value.text;
+  }
+  return true;
+}
+
 /** Prove the value read from a local or module name at the redirected assignment. */
 function constructedAliasSource(
   name: string,
@@ -245,6 +263,7 @@ function constructedAliasSource(
   const definition = moduleBindings.get(callee.text)?.node;
   return (
     definition?.type === 'class_definition' &&
+    definition.parent?.type !== 'decorated_definition' &&
     !(local.length && locals.some((event) => event.name === callee.text))
   );
 }
@@ -274,6 +293,7 @@ function argumentsSupportAlias(
   const rootName = annotation.split('.', 1)[0];
   const constructor = moduleBindings.get(rootName);
   if (moduleBindings.has(rootName) && !constructor) return false;
+  if (hasDecoratedConstructor(rootName, moduleBindings)) return false;
   return bindings.every((bound) => {
     const argument = bound?.get(rhs.text);
     return (
