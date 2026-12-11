@@ -361,6 +361,38 @@ func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use
     expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
   });
 
+  it.each([
+    ['class Base { typealias Optional<T> = Swift.Optional<Int> }', 'class Child: Base {', '}', '?'],
+    ['struct Other { typealias Optional = Int }', '', '', 'Guest'],
+    [
+      'struct Outer { struct Inner { typealias Optional<T> = Swift.Optional<Int> } }',
+      'extension Outer.Inner {',
+      '}',
+      '?',
+    ],
+    [
+      'struct Outer { struct Inner { typealias Optional = Int } }; struct Else { struct Inner {} }',
+      'extension Else.Inner {',
+      '}',
+      'Guest',
+    ],
+    [
+      'struct Owner {}; extension Owner { typealias Optional<T> = Swift.Optional<Int> }',
+      'extension Owner {',
+      '}',
+      '?',
+    ],
+    ['struct Owner { typealias Swift = Int }', '', '', 'Guest'],
+  ])(
+    'looks up Optional in the nominal type or extension that owns the site',
+    (declarations, open, close, expected) => {
+      const name = declarations.includes('typealias Swift') ? 'Swift.Optional' : 'Optional';
+      const source = `${declarations}
+${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = option { use(items) } } ${close}`;
+      expect(bindingsFor(source, 'items')).toContainEqual(['pattern', expected]);
+    },
+  );
+
   it.each(['Optional', 'Swift.Optional', 'Swift.Optional<Guest>'])(
     'reads the payload of %s.some from a standard optional',
     (name) => {

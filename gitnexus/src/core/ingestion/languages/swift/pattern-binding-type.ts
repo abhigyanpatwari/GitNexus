@@ -10,6 +10,7 @@
  */
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { stripSwiftTypePreservingDecoration, swiftElementType } from './interpret.js';
+import { findEnclosingTypeDeclaration } from './receiver-binding.js';
 
 /** The written type of a parameter or annotated local visible from the binder. */
 export type WrittenTypeLookup = (name: string) => string | undefined;
@@ -28,27 +29,69 @@ const OPTIONAL_ELEMENT_MEMBERS = new Set(['first', 'last']);
 const PLAIN_TYPE = /^[[\]\w.]+[?!]?$/;
 const LABEL = /^\w+\s*:\s*/;
 
+/** The lexical nominal path, including a qualified extension such as Outer.Inner. */
+function nominalPath(owner: SyntaxNode): string {
+  const names: string[] = [];
+  for (let type: SyntaxNode | null = owner; type; type = findEnclosingTypeDeclaration(type)) {
+    const name = type.childForFieldName('name')?.text;
+    if (!name) return '';
+    names.unshift(name);
+  }
+  return names.join('.');
+}
+
+function optionalMemberVisible(decl: SyntaxNode, site: SyntaxNode): boolean {
+  for (let parent = decl.parent; parent; parent = parent.parent) {
+    if (
+      (parent.type === 'function_declaration' ||
+        parent.type === 'init_declaration' ||
+        parent.type === 'statements') &&
+      !contains(parent, site)
+    )
+      return false;
+  }
+  const owner = findEnclosingTypeDeclaration(decl);
+  if (!owner || contains(owner, site)) return true;
+  const path = nominalPath(owner);
+  for (
+    let type = findEnclosingTypeDeclaration(site);
+    type;
+    type = findEnclosingTypeDeclaration(type)
+  ) {
+    const enclosing = nominalPath(type);
+    if (path && (enclosing === path || enclosing.startsWith(path + '.'))) return true;
+    // A superclass or protocol can supply its nested name to a conforming type.
+    // Leave inherited lookup unresolved when these syntax facts cannot prove its absence.
+    const kind = owner.childForFieldName('declaration_kind')?.type;
+    if (
+      kind !== 'struct' &&
+      kind !== 'enum' &&
+      kind !== 'actor' &&
+      (type.namedChildren.some((child) => child.type === 'inheritance_specifier') ||
+        type.childForFieldName('declaration_kind')?.type === 'extension')
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Verify the standard type name or module qualifier at the pattern's lexical site. */
 function isStandardOptionalName(name: string, root: SyntaxNode, site: SyntaxNode): boolean {
   if (name !== 'Optional' && name !== 'Swift.Optional') return false;
   // A local nominal or alias can hide either the type name or the module qualifier.
   const first = name.split('.')[0];
   return !root
-    .descendantsOfType(['class_declaration', 'typealias_declaration', 'type_parameter'])
-    .some((decl) => {
-      if ((decl.childForFieldName('name') ?? decl.firstNamedChild)?.text !== first) return false;
-      // A type in another function or local statement list cannot mask this spelling.
-      for (let owner = decl.parent; owner; owner = owner.parent) {
-        if (
-          owner.type === 'function_declaration' ||
-          owner.type === 'init_declaration' ||
-          owner.type === 'statements'
-        )
-          return contains(owner, site);
-      }
-      // A member alias can also be visible from an extension of its nominal type.
-      return true;
-    });
+    .descendantsOfType([
+      'class_declaration',
+      'protocol_declaration',
+      'typealias_declaration',
+      'type_parameter',
+    ])
+    .some(
+      (decl) =>
+        (decl.childForFieldName('name') ?? decl.firstNamedChild)?.text === first &&
+        optionalMemberVisible(decl, site),
+    );
 }
 
 function unwrapOptional(type: string, root: SyntaxNode, site: SyntaxNode): string {

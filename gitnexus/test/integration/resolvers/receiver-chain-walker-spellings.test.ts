@@ -801,7 +801,7 @@ func closureTyped(_ l: [User]) {
   {
     language: SupportedLanguages.Swift,
     files: {
-      'main.swift': `struct Item { func marker() -> String { "Item" } }
+      'main.swift': `struct Item { func marker() -> String { "Item" }; func reversed() -> [Item] { [] } }
 struct Guest { func marker() -> String { "Guest" } }
 extension Array { func marker() -> String { "Array" } }
 
@@ -829,6 +829,10 @@ func named(_ xs: Array<Item>, _ other: Array<Guest>) -> String {
     return nested()
 }
 print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
+func containerControl(_ xs: [Item]) -> Bool { xs.reversed().isEmpty }
+func elementControl(_ item: Item) -> Bool { item.reversed().isEmpty }
+precondition(!containerControl([Item()]))
+precondition(elementControl(Item()))
 `,
     },
     rows: [
@@ -853,7 +857,16 @@ print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
         targets: ['Function:main.swift:Item.marker#0'],
         drops: [],
       },
-      { language: 'swift', source: 'container', member: 'marker', targets: [], drops: [] },
+      // The standard library implements Array.reversed. Only the element owns the
+      // homonymous declaration in this source graph.
+      { language: 'swift', source: 'containerControl', member: 'reversed', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'elementControl',
+        member: 'reversed',
+        targets: ['Function:main.swift:Item.reversed#0'],
+        drops: [],
+      },
       {
         language: 'swift',
         source: 'nested',
