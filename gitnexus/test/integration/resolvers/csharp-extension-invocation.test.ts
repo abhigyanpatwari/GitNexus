@@ -67,6 +67,13 @@ checkInvocations(
   'arrays',
   ['Program.cs', 'Rejected.cs'],
   [
+    ['QualifiedArray', 'Qualified', 'Method:Program.cs:Ext.Qualified#2'],
+    ['ArrayReceiver', 'Kind', 'Method:Program.cs:Ext.Kind#1'],
+    ['LocalArrayReceiver', 'Kind', 'Method:Program.cs:Ext.Kind#1'],
+    ['CovariantReceiver', 'Names', 'Method:Program.cs:Ext.Names#1'],
+    ['SpecificReceiver', 'Narrow', 'Method:Program.cs:Ext.Narrow#1'],
+    ['MatrixReceiver', 'Grid', 'Method:Program.cs:Ext.Grid#1'],
+    ['ObjectReceiver', 'Kind', 'Method:Program.cs:Fallback.Kind#1'],
     ['NullableArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
     ['DelegateArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
     ['RedundantInterfaces', 'Specific', 'Method:Program.cs:InterfaceExtensions.Specific#1~IChild'],
@@ -80,6 +87,9 @@ checkInvocations(
     ['BestArray', 'Ranked', 'Method:Program.cs:Ext.Ranked#2~Receiver,Child[,]'],
   ],
   [
+    ['WrongReceiverRank', 'Grid', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['NoArrayBoxing', 'Names', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['ShadowedArray', 'Shadowed', 'overload-unknown', 'csharp-extension-method-unknown'],
     [
       'NullableValueRef',
       'RefValues',
@@ -316,6 +326,7 @@ checkInvocations(
   [
     ['cAlias', 'Alias', 'Method:Unrelated.cs:AliasReceiver.Alias#1'],
     ['cInherited', 'Nested', 'Method:Unrelated.cs:Derived.Nested#1'],
+    ['cNullableNative', 'NullableNative', 'Method:Program.cs:Service.NullableNative#1'],
     ['cNative', 'Native', 'Method:Program.cs:Ext.Native#2'],
     ['cNativeU', 'NativeU', 'Method:Program.cs:Ext.NativeU#2'],
     ['cUnrelated', 'Check', 'Method:Unrelated.cs:Proof.Check#2'],

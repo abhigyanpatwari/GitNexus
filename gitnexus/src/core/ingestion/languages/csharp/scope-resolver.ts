@@ -51,6 +51,7 @@ import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import {
   csharpConversionRank,
+  resolveCsharpArrayMember,
   resolveCsharpExtensionMember,
   selectCsharpExtensionReceiver,
 } from './extension-methods.js';
@@ -166,6 +167,7 @@ const csharpScopeResolver: ScopeResolver = {
   // `Order` declares no applicable member of that name. See
   // `extension-methods.ts` for the lookup rules.
   resolveReceiverMember: resolveCsharpExtensionMember,
+  resolveDeclaredReceiverMember: resolveCsharpArrayMember,
   selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.

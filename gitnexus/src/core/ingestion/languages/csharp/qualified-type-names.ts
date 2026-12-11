@@ -467,16 +467,22 @@ class CsharpConstructorNames {
   }
 
   isFrameworkObject(raw: string, start: NameScope): boolean {
+    return this.frameworkKeyword(raw, start) === 'object';
+  }
+
+  frameworkKeyword(raw: string, start: NameScope): string | undefined {
     const owners = this.ownersOf(start.file);
-    return (
-      !!owners?.length &&
-      owners.every(
-        (owner) =>
-          !this.incompleteSources(owner) &&
-          this.lookup(raw, start, owner, false, frameworkPrimitives)?.types ===
-            frameworkPrimitives.types.get('System.Object'),
-      )
-    );
+    if (!owners?.length || this.unknownMembership) return undefined;
+    let identity: string | undefined;
+    for (const owner of owners) {
+      if (this.incompleteSources(owner)) return undefined;
+      const bound = this.lookup(raw, start, owner, false, frameworkPrimitives);
+      if (!bound?.types || bound.types !== frameworkPrimitives.types.get(bound.path))
+        return undefined;
+      if (identity && identity !== bound.path) return undefined;
+      identity = bound.path;
+    }
+    return identity && csharpSystemKeyword(identity);
   }
 
   private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
@@ -629,6 +635,10 @@ export function createCsharpInvocationTypeNames(
     isFrameworkObject(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return !!scope && names.isFrameworkObject(name, scope);
+    },
+    frameworkKeyword(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && names.frameworkKeyword(name, scope);
     },
     predefinedKeyword(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);

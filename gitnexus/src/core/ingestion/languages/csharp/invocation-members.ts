@@ -314,16 +314,17 @@ function contextualNativeFit(
   const arg = ctx.args[0];
   if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))
     return 'unknown';
-  if (param.mode || arg.mode || param.variadic || !isCsharpNativeInteger(param.type))
-    return 'unknown';
-  if (method.typeParameters?.some((p) => canonicalName(p.name) === param.type)) return 'unknown';
+  const name = param.type.replace(/\?$/u, '');
+  if (param.mode || arg.mode || param.variadic || !isCsharpNativeInteger(name)) return 'unknown';
+  if (method.typeParameters?.some((p) => canonicalName(p.name) === name)) return 'unknown';
   if (arg.name && arg.name !== param.name) return 'no';
-  const parts = contextualTypeParts(part, param.type, ctx.scopes);
+  const parts = contextualTypeParts(part, name, ctx.scopes);
   if (parts === null) return 'unknown';
   if (parts?.length) return nativeInputFit(parts, arg.type, ctx.scopes);
-  const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(part, param.type);
+  const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(part, name);
   if (!keyword) return 'unknown';
-  return matchExtensionArguments(ctx.args, [{ ...param, type: keyword }], {
+  const type = keyword + param.type.slice(name.length);
+  return matchExtensionArguments(ctx.args, [{ ...param, type }], {
     caller: ctx.site.inScope,
     declaration: declaringScope(part) ?? ctx.site.inScope,
     scopes: ctx.scopes,

@@ -17,6 +17,7 @@ import {
   isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
+import { arrayConversion } from './array-conversions.js';
 
 import {
   extensionArguments,
@@ -200,8 +201,8 @@ function owningScopes(scopes: ScopeResolutionIndexes): ReadonlyMap<string, Scope
   return byDef;
 }
 
-/** The table entry for `def` when it is an extension method whose `this`
- *  type resolves to a workspace class, else `undefined`. */
+/** Preserve array receivers by their complete spelling. They cannot be
+ * represented by an owner key for the element type. */
 function toCandidate(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
@@ -389,6 +390,7 @@ interface RankedCandidate {
   def: SymbolDefinition;
   receiver: number;
   receiverDefinition?: SymbolDefinition;
+  arrayReceiver?: ExtensionCandidate;
   types: readonly string[];
   fit: Fit;
 }
@@ -415,6 +417,7 @@ function valueReceiverFit(formal: string, actual?: string): Fit {
 
 function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
   const { ranks, owner, spelling } = call;
+  if (!owner) return arrayReceiverMatch(candidate, call);
   if (isArrayType(candidate.spelling) && spelling && !isArrayType(spelling)) {
     return { fit: 'no', rank: Infinity };
   }
@@ -436,7 +439,7 @@ interface CallEvidence {
   args: readonly ExtensionArgument[];
   scope: ScopeId;
   path: string;
-  owner: SymbolDefinition;
+  owner?: SymbolDefinition;
   spelling?: string;
   writableReceiver: boolean;
   ranks: ReadonlyMap<string, number>;
@@ -466,6 +469,7 @@ function checkCandidate(
     types,
     receiver: receiver.rank,
     receiverDefinition: candidate.receiverDefinition,
+    arrayReceiver: call.owner ? undefined : candidate,
     fit: eligible ? 'yes' : 'unknown',
   };
 }
@@ -476,6 +480,32 @@ function insideOwner(def: SymbolDefinition, call: CallEvidence): boolean {
   const here = owner && typeKey(owner);
   const there = declaringOwner && typeKey(declaringOwner);
   return !!here && !!there && (here === there || here.startsWith(there + '.'));
+}
+
+function arrayReceiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
+  if (!call.spelling || candidate.signature.byRefReceiver)
+    return { fit: 'unknown', rank: Infinity };
+  const fit = arrayConversion(call.spelling, candidate.spelling, {
+    caller: call.scope,
+    declaration: candidate.scope,
+    scopes: call.scopes,
+  });
+  // An array may implement an external interface without a source declaration.
+  return { fit: fit ?? 'unknown', rank: isArrayType(candidate.spelling) ? 0 : 1 };
+}
+
+/** Compare the declared targets in their own scopes, including when the
+ * actual array converts by covariance to both of them. */
+function arrayTargetFit(
+  from: ExtensionCandidate,
+  to: ExtensionCandidate,
+  scopes: ScopeResolutionIndexes,
+) {
+  return arrayConversion(from.spelling, to.spelling, {
+    caller: from.scope,
+    declaration: to.scope,
+    scopes,
+  });
 }
 
 /** A better receiver cannot compensate for a worse argument, or vice versa.
@@ -489,6 +519,10 @@ function better(
   const left = a.receiverDefinition;
   const right = b.receiverDefinition;
   let improved = a.receiver < b.receiver;
+  if (a.arrayReceiver && b.arrayReceiver && a.receiver === 0 && b.receiver === 0) {
+    if (arrayTargetFit(a.arrayReceiver, b.arrayReceiver, scopes) !== 'yes') return false;
+    improved = arrayTargetFit(b.arrayReceiver, a.arrayReceiver, scopes) === 'no';
+  }
   if (left && right && left.nodeId !== right.nodeId) {
     // The better conversion target converts to the other target. A redundant
     // implements clause changes graph distance but does not change this ordering.
@@ -550,6 +584,32 @@ function lookupExtensionCandidates(
       : 'csharp-extension-method-out-of-scope',
   };
 }
+
+/** Arrays have no workspace owner. Use the declared ranks and element
+ * identity before any projection to an element class for chain lookup. */
+export const resolveCsharpArrayMember: NonNullable<
+  ScopeResolver['resolveDeclaredReceiverMember']
+> = (ref, name, site, scopes) => {
+  if (site.kind !== 'call' || site.callForm === 'constructor' || site.receiverChain)
+    return undefined;
+  const spelling = ref.declaredSpelling ?? ref.rawName;
+  if (!isArrayType(spelling)) return undefined;
+  const candidates = extensionTable(scopes).get(name);
+  if (!candidates) return undefined;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!path) return undefined;
+  const args = extensionArguments(scopes, path, site);
+  if (!args) return undefined;
+  return lookupExtensionCandidates(candidates, {
+    args: actualArguments(args, site.inScope, scopes),
+    scope: site.inScope,
+    path,
+    spelling,
+    scopes,
+    ranks: new Map(),
+    writableReceiver: false,
+  });
+};
 
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
