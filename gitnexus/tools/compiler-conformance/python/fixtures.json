@@ -650,9 +650,9 @@
     ]
   },
   "compiler-conformance/python-property-accessor-owners": {
-    "entry": "from cache import Cache, VariadicCache\nfor cache_type in (Cache, VariadicCache):\n    instance = cache_type()\n    assert instance.item == 42\n    del instance.item",
-    "sites": 4,
-    "edges": 4,
+    "entry": "from cache import Cache, VariadicCache, UnicodeCache\nfor cache_type in (Cache, VariadicCache):\n    instance = cache_type()\n    assert instance.item == 42\n    del instance.item\nu = UnicodeCache()\nassert u.café == 42\ndel u.café",
+    "sites": 6,
+    "edges": 6,
     "negativeSites": [
       {
         "file": "cache.py",
@@ -676,6 +676,18 @@
         "file": "cache.py",
         "start": "24:4",
         "end": "24:17",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "30:4",
+        "end": "30:13",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "34:4",
+        "end": "34:18",
         "status": "external"
       }
     ]

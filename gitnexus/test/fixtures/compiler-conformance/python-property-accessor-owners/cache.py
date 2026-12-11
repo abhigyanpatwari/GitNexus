@@ -24,3 +24,13 @@ class VariadicCache:
     @item.deleter
     def item(self, fallback=None, *args):
         release_value()
+
+
+class UnicodeCache:
+    @property
+    def café(self):
+        return read_value()
+
+    @café.deleter
+    def café(self):
+        release_value()

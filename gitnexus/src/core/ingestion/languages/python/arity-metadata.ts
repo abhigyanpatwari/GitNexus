@@ -33,7 +33,7 @@ interface PythonArityMetadata {
 export function pythonPropertyAccessorId(node: SyntaxNode, arity: number): string | undefined {
   const fn = node.type === 'decorated_definition' ? node.childForFieldName('definition') : node;
   if (!fn || !decoratorNames(fn).some((name) => isLocalPropertyAccessor(fn, name))) return;
-  const name = fn.childForFieldName('name')?.text;
+  const name = fn.childForFieldName('name')?.text.normalize('NFKC');
   const graphArity = computePythonArityMetadata(fn).parameterCount;
   for (
     let sibling = fn.parent?.previousNamedSibling;
@@ -43,7 +43,7 @@ export function pythonPropertyAccessorId(node: SyntaxNode, arity: number): strin
     const prior = sibling.childForFieldName('definition') ?? sibling;
     if (
       prior.type === 'function_definition' &&
-      prior.childForFieldName('name')?.text === name &&
+      prior.childForFieldName('name')?.text.normalize('NFKC') === name &&
       computePythonArityMetadata(prior).parameterCount === graphArity
     ) {
       return `#${arity}@${fn.startPosition.row + 1}:${fn.startPosition.column}`;

@@ -43,12 +43,12 @@ function classDefinitionName(classNode: SyntaxNode): string | null {
  * methods. Other intervening class-suite statements may rebind the descriptor,
  * including tuple assignment or control flow. */
 export function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolean {
-  const methodName = fnNode.childForFieldName('name')?.text;
-  if (
-    methodName === undefined ||
-    !['getter', 'setter', 'deleter'].some((kind) => expression === `${methodName}.${kind}`)
-  )
-    return false;
+  const methodName = fnNode.childForFieldName('name')?.text.normalize('NFKC');
+  const namesAccessor = (decorator: string) => {
+    const normalized = decorator.normalize('NFKC');
+    return ['getter', 'setter', 'deleter'].some((kind) => normalized === `${methodName}.${kind}`);
+  };
+  if (methodName === undefined || !namesAccessor(expression)) return false;
   const wrapper = fnNode.parent;
   const classBody = findEnclosingClassDefinition(fnNode)?.childForFieldName('body');
   if (wrapper?.type !== 'decorated_definition' || classBody === null || classBody === undefined) {
@@ -66,7 +66,7 @@ export function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string):
     const sibling = classBody.namedChild(i);
     if (
       sibling?.type === 'function_definition' &&
-      sibling.childForFieldName('name')?.text !== methodName
+      sibling.childForFieldName('name')?.text.normalize('NFKC') !== methodName
     ) {
       // A plain function definition binds only its own name in the class suite.
       continue;
@@ -77,11 +77,11 @@ export function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string):
       const child = sibling.namedChild(j);
       if (child?.type === 'function_definition') candidate = child;
     }
-    if (candidate?.childForFieldName('name')?.text !== methodName) return false;
+    if (candidate?.childForFieldName('name')?.text.normalize('NFKC') !== methodName) return false;
     const [decorator, ...rest] = decoratorNames(candidate);
     if (decorator === undefined || rest.length > 0) return false;
     if (isBuiltinDescriptor(candidate, decorator, 'property')) return true;
-    if (!['getter', 'setter', 'deleter'].some((kind) => decorator === `${methodName}.${kind}`)) {
+    if (!namesAccessor(decorator)) {
       return false;
     }
   }
