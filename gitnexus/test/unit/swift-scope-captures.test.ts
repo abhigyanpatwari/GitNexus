@@ -86,6 +86,18 @@ describe('Swift subscript declarations', () => {
         returnType: capture['@declaration.return-type']?.text,
       }));
 
+  it('binds one unlabeled operand in source order when earlier parameters have defaults', () => {
+    subscripts(`struct Payload {}
+struct Grid {
+  subscript(_ first: Int = 0, _ required: Int8) -> Payload { Payload() }
+  subscript(label first: Int = 0, _ required: Int8) -> Payload { Payload() }
+}`);
+    const captured = collectSwiftCaptureSideChannel('subscripts.swift');
+    expect(captured?.indexSignatures?.map(({ line, operand }) => [line, operand])).toEqual([
+      [4, 'Int8'],
+    ]);
+  });
+
   it('preserves the access, arity form and operand of each possible overload', () => {
     subscripts(`public struct Payload {}
 public class Base { public subscript(_ i: Int) -> Payload { Payload() } }
@@ -530,6 +542,36 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
 });
 
 describe('optional named array access within its binding region', () => {
+  it('anchors call bindings only in successful if and guard regions', () => {
+    const source = `func check(_ items: [Int]) {
+    if let items = load(), !items.isEmpty {
+        use(items)
+    } else { use(items) }
+    guard let items = load(), !items.isEmpty else { use(items); return }
+    use(items)
+}`;
+    const captures = emitSwiftScopeCaptures(source, 'conditions.swift');
+    const blocks = captures.flatMap((match) => match['@scope.block']?.range ?? []);
+    const constructors = captures.flatMap((match) =>
+      match['@type-binding.name']?.text === 'items' && match['@type-binding.type']?.text === 'load'
+        ? [match['@type-binding.constructor'].range]
+        : [],
+    );
+    expect(constructors.map((range) => [range.startLine, range.startCol])).toEqual([
+      [2, source.split('\n')[1].indexOf(',')],
+      [5, source.split('\n')[4].indexOf(',')],
+      [5, source.split('\n')[4].length],
+    ]);
+    for (const point of constructors) {
+      expect(
+        blocks.filter(
+          (range) => range.startLine === point.startLine && range.startCol === point.startCol,
+        ),
+      ).toHaveLength(1);
+      expect([point.endLine, point.endCol]).toEqual([point.startLine, point.startCol]);
+    }
+  });
+
   const markerChains = (program: string) =>
     emitSwiftScopeCaptures(program, 'optional.swift').flatMap((match) =>
       match['@reference.name']?.text === 'marker'

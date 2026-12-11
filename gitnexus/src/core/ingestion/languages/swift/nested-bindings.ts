@@ -252,7 +252,16 @@ function bindingValue(
       : undefined;
   }
   if (value) return initializerBinding(identifier, value);
-  if (conditionInitializer(identifier)) {
+  const condition = conditionInitializer(identifier);
+  if (condition) {
+    // The call capture supplies the binding in each successful region.
+    if (
+      owner.type !== 'while_statement' &&
+      !condition.annotation &&
+      condition.value &&
+      optionalBindingCallee(condition.value)
+    )
+      return undefined;
     return patternType(conditionBindingType(identifier)?.text ?? '?');
   }
   return somePayloadBinding(identifier, owner) ?? elementBinding(identifier, owner, collectionType);
@@ -280,15 +289,29 @@ function hasCapturedPropertyType(owner: SyntaxNode): boolean {
   );
 }
 
-function addLexicalBinding(
-  out: CaptureMatch[],
-  regions: Set<string>,
-  region: BindingRegion,
-  identifier: SyntaxNode,
-  owner: SyntaxNode,
-  parameter: ParameterInfo,
-  body: SyntaxNode,
-): void {
+/** Resolve an optional-binding clause VALUE node to its call callee
+ *  (`simple_identifier`), unwrapping a single `await`/`try` layer. Returns
+ *  null when the value isn't a bare-identifier call (e.g. `optionalVar`,
+ *  or `obj.method()` — which must NOT bind to `obj`). */
+export function optionalBindingCallee(value: SyntaxNode): SyntaxNode | null {
+  let call: SyntaxNode | null = null;
+  if (value.type === 'call_expression') {
+    call = value;
+  } else if (value.type === 'await_expression' || value.type === 'try_expression') {
+    for (let j = 0; j < value.namedChildCount; j++) {
+      const inner = value.namedChild(j);
+      if (inner !== null && inner.type === 'call_expression') {
+        call = inner;
+        break;
+      }
+    }
+  }
+  if (call === null) return null;
+  const callee = call.namedChild(0);
+  return callee !== null && callee.type === 'simple_identifier' ? callee : null;
+}
+
+function scopedBindingAnchor(out: CaptureMatch[], regions: Set<string>, region: BindingRegion) {
   const { start, end } = region;
   const position = region.afterStart ? start.endPosition : start.startPosition;
   const range = {
@@ -302,12 +325,42 @@ function addLexicalBinding(
     regions.add(key);
     out.push({ '@scope.block': { name: '@scope.block', text: '', range } });
   }
+  return { ...range, endLine: range.startLine, endCol: range.startCol };
+}
+
+export function optionalConstructorBindings(
+  owner: SyntaxNode,
+  identifier: SyntaxNode,
+  callee: SyntaxNode,
+  regions: Set<string>,
+): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  for (const region of visibleRegions(owner, identifier)) {
+    const range = scopedBindingAnchor(out, regions, region);
+    out.push({
+      '@type-binding.constructor': { name: '@type-binding.constructor', text: '', range },
+      '@type-binding.name': syntheticCapture('@type-binding.name', identifier, identifier.text),
+      '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
+    });
+  }
+  return out;
+}
+
+function addLexicalBinding(
+  out: CaptureMatch[],
+  regions: Set<string>,
+  region: BindingRegion,
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  parameter: ParameterInfo,
+  body: SyntaxNode,
+): void {
+  const anchor = scopedBindingAnchor(out, regions, region);
   // Its existing annotation or constructor capture lands in the continuation.
   if (hasCapturedPropertyType(owner)) return;
   const value = bindingValue(identifier, owner, parameter, body);
   if (!value) return;
   const { tag, type, spelling } = value;
-  const anchor = { ...range, endLine: range.startLine, endCol: range.startCol };
   out.push({
     [tag]: { name: tag, text: '', range: anchor },
     '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
@@ -333,6 +386,7 @@ export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
   genericNames: ReadonlySet<string>,
+  regions: Set<string>,
 ): CaptureMatch[] {
   // Named containers need these lexical bindings at subscripts. Other nominal
   // parameters keep the ordinary binding supplied by the surrounding scope.
@@ -351,7 +405,6 @@ export function nestedParameterBindings(
   );
   if (!parametersByName.size) return [];
   const out: CaptureMatch[] = [];
-  const regions = new Set<string>();
   for (const identifier of identifiers) {
     const parameter = parametersByName.get(identifier.text);
     if (!parameter || !declaredName(identifier)) continue;

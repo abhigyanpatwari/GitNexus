@@ -33,22 +33,25 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
   'protocol_function_declaration',
 ]);
 
-export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
+export function synthesizeSwiftSignatureBindings(
+  fnNode: SyntaxNode,
+  regions = new Set<string>(),
+): CaptureMatch[] {
   const returnBinding = synthesizeReturnBinding(fnNode);
   return returnBinding === undefined
-    ? synthesizeParameterBindings(fnNode)
-    : [...synthesizeParameterBindings(fnNode), returnBinding];
+    ? synthesizeParameterBindings(fnNode, regions)
+    : [...synthesizeParameterBindings(fnNode, regions), returnBinding];
 }
 
 /** Parameter bindings, anchored in the body for Function-scope landing. */
-function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
+function synthesizeParameterBindings(fnNode: SyntaxNode, regions: Set<string>): CaptureMatch[] {
   // Bodyless protocol requirements have no Function scope to bind locals into.
   const bodyNode = fnNode.childForFieldName('body');
   if (bodyNode === null) return [];
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
   if (params.length === 0) return [];
   const genericNames = enclosingTypeParameters(fnNode);
-  const out = nestedParameterBindings(bodyNode, params, genericNames);
+  const out = nestedParameterBindings(bodyNode, params, genericNames, regions);
   for (const p of params) {
     if (p.type === null || p.name === '') continue;
     const raw = p.rawType ?? p.type;

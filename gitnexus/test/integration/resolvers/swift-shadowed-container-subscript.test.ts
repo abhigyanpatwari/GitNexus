@@ -92,6 +92,56 @@ function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
 
 const CASES: readonly FixtureCase[] = [
   {
+    name: 'a conditional call shadows its parameter only where the binding succeeds',
+    files: {
+      'main.swift': `struct Outside { func save() -> String { "outer" } }
+struct Inside { func save() -> String { "inner" } }
+func load(_ enabled: Bool) -> Inside? { enabled ? Inside() : nil }
+func ifScope(_ item: Outside, _ enabled: Bool) -> String {
+  if let item = load(enabled) { return item.save() }
+  return item.save()
+}
+func guardScope(_ item: Outside, _ enabled: Bool) -> String {
+  guard let item = load(enabled) else { return item.save() }
+  return item.save()
+}`,
+    },
+    rows: ['ifScope', 'guardScope'].map((source) => ({
+      source,
+      targets: ['Function:main.swift:Inside.save#0', 'Function:main.swift:Outside.save#0'],
+      drops: [],
+      why: 'the successful binding calls Inside.save and the failure path calls Outside.save',
+    })),
+  },
+  {
+    name: 'a positional operand cannot skip a preceding unlabeled default',
+    files: {
+      'main.swift': `struct First { func save() {} }
+struct Second { func save() {} }
+struct Grid {
+    subscript(_ first: Int = 0, _ required: Int8) -> Second { Second() }
+    subscript(_ only: Int8) -> First { First() }
+}
+func useGrid(_ grid: Grid) { grid[0].save() }`,
+    },
+    rows: [requiredTarget('useGrid', 'First')],
+  },
+  {
+    name: 'the SDK import preserves the standard Array and a decomposed generic shadows a nominal',
+    files: {
+      'main.swift': `import Foundation
+struct Item { func save() {} }
+struct Cafe\u0301 { func save() {} }
+func fromFoundation(_ values: Array<Item>) { values[0].save() }
+func fromGeneric<Cafe\u0301>(_ values: Array<Cafe\u0301>) { values[0].save() }
+`,
+    },
+    rows: [
+      requiredTarget('fromFoundation', 'Item'),
+      compilerRejects('fromGeneric', 5, 'an unconstrained generic has no save member'),
+    ],
+  },
+  {
     name: 'subscript result local to another function',
     files: {
       'main.swift': `func helper() { struct Product { func save() {} } }
@@ -150,6 +200,28 @@ func check(_ table: Table) { table[0].save() }`,
       },
     ],
   })),
+  {
+    name: 'a package-access nested table in a different target of its own package',
+    files: {
+      'Package.swift': swiftPackage({ Coll: [], Use: ['Coll'] }),
+      'Sources/Coll/Model.swift': `public struct Good { public func save() {} }
+public struct Bad { public func save() {} }
+public struct Table { public subscript(_ i: Int) -> Bad { Bad() } }
+public enum Shelf { package struct Table { package subscript(_ i: Int) -> Good { Good() } } }
+`,
+      'Sources/Use/Caller.swift': `import Coll
+func check(_ value: Shelf.Table) { value[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'check',
+        targets: ['Function:Sources/Coll/Model.swift:Good.save#0'],
+        drops: [],
+        why: 'the package nested table is visible and the top-level homonym is separate',
+      },
+    ],
+  },
   {
     name: 'package subscript across targets',
     files: {

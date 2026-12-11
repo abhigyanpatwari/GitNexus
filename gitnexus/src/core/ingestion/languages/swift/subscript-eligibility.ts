@@ -101,21 +101,27 @@ export function prepareSwiftSubscriptChecks(
   const typeParameters = new Map<string, Range[]>();
   const signatures = new Map<string, SwiftIndexSignature>();
   function collectScopes(parsed: ParsedFile): void {
+    const enclosingLocal = (id: ScopeId) =>
+      indexes.scopeTree
+        .getAncestors(id)
+        .find((parent) => LOCAL_SCOPES.has(indexes.scopeTree.getScope(parent)?.kind ?? ''));
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Class') continue;
-      const local =
-        scope.parent === parsed.moduleScope
-          ? undefined
-          : indexes.scopeTree
-              .getAncestors(scope.id)
-              .find((id) => LOCAL_SCOPES.has(indexes.scopeTree.getScope(id)?.kind ?? ''));
+      const local = scope.parent === parsed.moduleScope ? undefined : enclosingLocal(scope.id);
       for (const def of scope.ownedDefs) {
         if (def.qualifiedName?.endsWith('.subscript')) memberScopes.set(def.nodeId, scope.id);
-        if (!isClassLike(def.type)) continue;
-        if (scope.parent) declaringScopes.set(def.nodeId, scope.parent);
-        if (local) localTypeScopes.set(def.nodeId, local);
+        if (isClassLike(def.type)) recordTypeScopes(def.nodeId, scope.parent, local);
       }
     }
+  }
+
+  function recordTypeScopes(
+    id: string,
+    parent: ScopeId | null | undefined,
+    local: ScopeId | undefined,
+  ): void {
+    if (parent) declaringScopes.set(id, parent);
+    if (local) localTypeScopes.set(id, local);
   }
 
   function collectDeclarations(parsed: ParsedFile, conditional: ReadonlySet<number>): void {

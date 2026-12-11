@@ -54,6 +54,7 @@ import {
   synthesizeSwiftReceiverBinding,
 } from './receiver-binding.js';
 import { synthesizeSwiftSignatureBindings } from './signature-bindings.js';
+import { optionalBindingCallee, optionalConstructorBindings } from './nested-bindings.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import { getSwiftParser, getSwiftScopeQuery } from './query.js';
 import { preprocessSwiftConditionalDirectives } from './conditional-directive-preprocess.js';
@@ -178,9 +179,9 @@ function operandParameters(parameters: readonly SyntaxNode[]): readonly SyntaxNo
   const required = parameters.filter(
     (param) => param.nextSibling?.type !== '=' && !isVariadicParameter(param),
   );
-  const possible = required.length > 0 ? required : parameters;
-  if (required.length > 1 || !possible.some(isUnlabeledParameter)) return null;
-  return possible;
+  const operand = parameters.find(isUnlabeledParameter);
+  if (!operand || required.some((parameter) => parameter.id !== operand.id)) return null;
+  return [operand];
 }
 
 function singleOperandType(possible: readonly SyntaxNode[]): string | undefined {
@@ -506,6 +507,8 @@ export function emitSwiftScopeCaptures(
 
   const rawMatches = getSwiftScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const bindingRegions = new Set<string>();
+  const optionalStatements = new Set<number>();
   const indexSignatures: SwiftIndexSignature[] = [];
   // Dedup genuine field reads by span — tree-sitter-swift can match the
   // same navigation_expression twice (stacked nodes with identical spans).
@@ -566,8 +569,9 @@ export function emitSwiftScopeCaptures(
     // the callee to its return type. ─────────────────────────────────
     if (grouped['@optional.binding'] !== undefined) {
       const stmtNode = nodeIfType(nodeMap['@optional.binding'], 'if_statement', 'guard_statement');
-      if (stmtNode !== null) {
-        for (const synth of synthesizeOptionalBindings(stmtNode)) out.push(synth);
+      if (stmtNode && !optionalStatements.has(stmtNode.id)) {
+        optionalStatements.add(stmtNode.id);
+        for (const synth of synthesizeOptionalBindings(stmtNode, bindingRegions)) out.push(synth);
       }
       continue;
     }
@@ -747,7 +751,8 @@ export function emitSwiftScopeCaptures(
       }
       const sigNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
       if (sigNode !== null) {
-        for (const synth of synthesizeSwiftSignatureBindings(sigNode)) out.push(synth);
+        for (const synth of synthesizeSwiftSignatureBindings(sigNode, bindingRegions))
+          out.push(synth);
       }
       continue;
     }
@@ -902,10 +907,10 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
  *  returns only the FIRST — so we walk the children in order instead.
  *
  *  Clauses whose value isn't a call (`if let a = optionalVar`) are skipped
- *  WITHOUT consuming the following clause's call. Single-clause output is
- *  byte-identical to the prior single-binding implementation. `if_statement`
+ *  WITHOUT consuming the following clause's call. Each constructor is visible only
+ *  in the part of the statement reached when its condition succeeds. `if_statement`
  *  and `guard_statement` share this shape and are handled identically. */
-function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
+function synthesizeOptionalBindings(stmtNode: SyntaxNode, regions: Set<string>): CaptureMatch[] {
   const out: CaptureMatch[] = [];
 
   // State machine over the flat clause list. `pendingName` is the bound
@@ -946,38 +951,12 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     // clause doesn't steal the next clause's call.
     const callee = optionalBindingCallee(child);
     if (callee !== null) {
-      out.push({
-        '@type-binding.constructor': nodeToCapture('@type-binding.constructor', stmtNode),
-        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
-      });
+      out.push(...optionalConstructorBindings(stmtNode, pendingName, callee, regions));
     }
     pendingName = null;
   }
 
   return out;
-}
-
-/** Resolve an optional-binding clause VALUE node to its call callee
- *  (`simple_identifier`), unwrapping a single `await`/`try` layer. Returns
- *  null when the value isn't a bare-identifier call (e.g. `optionalVar`,
- *  or `obj.method()` — which must NOT bind to `obj`). */
-function optionalBindingCallee(value: SyntaxNode): SyntaxNode | null {
-  let call: SyntaxNode | null = null;
-  if (value.type === 'call_expression') {
-    call = value;
-  } else if (value.type === 'await_expression' || value.type === 'try_expression') {
-    for (let j = 0; j < value.namedChildCount; j++) {
-      const inner = value.namedChild(j);
-      if (inner !== null && inner.type === 'call_expression') {
-        call = inner;
-        break;
-      }
-    }
-  }
-  if (call === null) return null;
-  const callee = call.namedChild(0);
-  return callee !== null && callee.type === 'simple_identifier' ? callee : null;
 }
 
 /** Synthesize a `@type-binding.constructor` for `let x = Type.init(...)`.

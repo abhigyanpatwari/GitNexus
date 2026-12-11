@@ -67,6 +67,6 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
 export function mentionsSwiftTypeParameter(raw: string, names: ReadonlySet<string>): boolean {
   return (
     names.size > 0 &&
-    raw.split(/[^\p{L}\p{N}_.]+/u).some((part) => names.has(part.split('.')[0] ?? ''))
+    raw.split(/[^\p{ID_Continue}.]+/u).some((part) => names.has(part.split('.')[0] ?? ''))
   );
 }

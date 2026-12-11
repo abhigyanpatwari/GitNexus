@@ -1,3 +1,4 @@
+import { isSwiftSdkModule } from './sdk-modules.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ParsedFile, ParsedImport, Range, Scope, ScopeId, TypeRef } from 'gitnexus-shared';
 import {
@@ -10,7 +11,7 @@ import { swiftConditionalLines, swiftInactiveLines } from './conditional-directi
 import { splitSwiftImport } from './import-decomposer.js';
 import { swiftArraySpelling } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
-import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
+import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
 
 /** Neither a nominal type name nor a container spelling. An index on a
  * displaced or ambiguous binding cannot fall back to a user declaration. */
@@ -345,7 +346,10 @@ function candidateVisible(
 
 function missingImport(file: ParsedFile, view: FileView, head: string): boolean {
   return [...importedModules(file, view, head)].some(
-    (module) => module !== 'Swift' && !view.filesByModule.has(module),
+    (module) =>
+      !view.filesByModule.has(module) &&
+      (!isSwiftSdkModule(module) ||
+        swiftModuleSpecs(view.resolutionConfig)?.some((spec) => spec.name === module) === true),
   );
 }
 
