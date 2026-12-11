@@ -4,6 +4,8 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
   'field_declaration',
   'function_definition',
@@ -67,9 +69,8 @@ function onlyArithmeticConversion(node: SyntaxNode): boolean {
   const fn = node.childForFieldName('declarator');
   return (
     (type?.type === 'primitive_type' || type?.type === 'sized_type_specifier') &&
-    /^(?:bool|char|short|int|long|unsigned|float|double|long\s+double|double\s+long)$/.test(
-      type.text,
-    ) &&
+    type.text !== 'void' &&
+    CPP_FUNDAMENTAL_POINTEE.test(type.text) &&
     fn?.type === 'abstract_function_declarator' &&
     !fn.childForFieldName('declarator')
   );

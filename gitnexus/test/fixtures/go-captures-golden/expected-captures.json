@@ -191,6 +191,10 @@
     "captureGroups": 22,
     "digest": "0053be4d64a85932013dd13892752cf23dcd32080b88a2d522a43f0ecc870899"
   },
+  "go-instantiated-field-key/keys.go": {
+    "captureGroups": 85,
+    "digest": "ccb6e06e01b302ccaa3ee0114f6fa151cf84b3512f81a7df3f954d59b07b974b"
+  },
   "go-interface-decorator-dispatch/repo.go": {
     "captureGroups": 114,
     "digest": "e3f7012a6b58bede5d3d736766ecac2586dd522ed58de98e06d43822e625cb37"

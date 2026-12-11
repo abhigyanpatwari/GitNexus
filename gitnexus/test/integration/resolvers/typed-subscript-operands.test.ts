@@ -272,6 +272,7 @@ describe('C# numeric dictionary keys', () => {
     'App.cs': `using System.Collections.Generic;
 class User { internal void Save() {} }
 class ManualKey { public int Id; public string Other => ""; }
+class KeyLimits { public const int Large = 300; public const int Small = 30; }
 class App {
   internal void BadMutable(Dictionary<byte,User> d) { int k = GetIndex(); d[k].Save(); }
   static int GetIndex()=>1;
@@ -281,6 +282,9 @@ class App {
   internal void BadLong(Dictionary<int,User> d, long k) { d[k].Save(); }
   internal void BadIntToByte(Dictionary<byte,User> d, int k) { d[k].Save(); }
   internal void BadFraction(Dictionary<int,User> d) { d[1.5].Save(); }
+  internal void BadQualified(Dictionary<byte,User> d) { d[KeyLimits.Large].Save(); }
+  internal void GoodQualified(Dictionary<byte,User> d) { d[KeyLimits.Small].Save(); }
+  internal void BadLocal(Dictionary<byte,User> d) { const int k = 300; d[k].Save(); }
   internal void GoodWiden(Dictionary<long,User> d, int k) { d[k].Save(); }
   internal void GoodConstant(Dictionary<byte,User> d) { const int k = 1; d[k].Save(); }
   internal void GoodLiteral(Dictionary<byte,User> d) { d[1].Save(); }
@@ -297,6 +301,7 @@ class App {
       'GoodFloat',
       'GoodLiteral',
       'GoodMember',
+      'GoodQualified',
       'GoodWiden',
     ]);
   });

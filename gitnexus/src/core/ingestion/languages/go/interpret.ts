@@ -124,7 +124,7 @@ export function normalizeGoTypeName(text: string): string {
   const dot = t.lastIndexOf('.');
   if (dot !== -1) t = t.slice(dot + 1);
   const bracket = t.indexOf('[');
-  if (bracket !== -1) t = t.slice(0, bracket);
+  if (bracket !== -1) t = t.slice(0, bracket).trimEnd();
   return t;
 }
 
@@ -152,7 +152,7 @@ export function normalizeGoReturnType(text: string): string {
   }
   // Preserve dotted qualified names for cross-package resolution.
   const bracket = t.indexOf('[');
-  if (bracket !== -1) t = t.slice(0, bracket);
+  if (bracket !== -1) t = t.slice(0, bracket).trimEnd();
   return t;
 }
 

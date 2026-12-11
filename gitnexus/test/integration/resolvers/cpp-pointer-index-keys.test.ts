@@ -11,6 +11,13 @@ struct Derived : Base {};
 enum class Mode { first };
 struct Extended { operator long double() const { return 1; } };
 int wrongExtendedKey(std::map<int*, User> xs, Extended key) {return xs[key].save();}
+struct SignedKey { operator signed int() const { return 0; } };
+struct UnsignedKey { operator unsigned long() const { return 0; } };
+struct WideKey { operator long long() const { return 0; } };
+int wrongSignedKey(std::map<int*, User> xs, SignedKey k) { return xs[k].save(); }
+int wrongUnsignedKey(std::map<int*, User> xs, UnsignedKey k) { return xs[k].save(); }
+int wrongWideKey(std::map<int*, User> xs, WideKey k) { return xs[k].save(); }
+int rightWideKey(std::map<long long, User> xs, WideKey k) { return xs[k].save(); }
 struct ModeKey { operator Mode() const { return Mode::first; } };
 struct Conversion { operator int*() const { return nullptr; } };
 using Alias = int;
@@ -40,6 +47,9 @@ int rightPointerBool(std::map<bool, User> xs, int* key) { return xs[key].save();
 int rightConversion(std::map<int*, User> xs, Conversion key) { return xs[key].save(); }
 int rightString(std::map<std::string, User> xs) { return xs["text"].save(); }
 int wrongStringNumber(std::map<std::string, User> xs) { return xs[-2].save(); }
+int wrongParenthesizedNumber(std::map<std::string, User> xs) { return xs[-(2)].save(); }
+int wrongUnaryZero(std::map<int*, User> xs) { return xs[+(0)].save(); }
+int rightUnaryNumber(std::map<int, User> xs) { return xs[-(2)].save(); }
 int wrongStringPointer(std::map<std::wstring, User> xs, int* key) { return xs[key].save(); }
 int wrongStringWidth(std::map<std::u16string, User> xs) { return xs["text"].save(); }
 int rightWideString(std::map<std::wstring, User> xs) { return xs[L"text"].save(); }

@@ -56,7 +56,7 @@ export function goInstantiatedFieldKey(
   ).declarationContext?.operandBinding;
   if (!annotation) return;
   const raw = annotation.declaredSpelling ?? annotation.rawName;
-  const match = /^\*?([\p{L}_][\p{L}\p{Nd}_]*)\[/u.exec(raw);
+  const match = /^\*?\s*([\p{L}_][\p{L}\p{Nd}_]*)\s*\[/u.exec(raw);
   if (!match || matchingGoDelimiter(raw, match[0].length - 1) !== raw.length - 1) return;
   const scope = annotation.declaredAtScope,
     where = annotation.lookupPosition;

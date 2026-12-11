@@ -344,6 +344,12 @@ it('checks structural map operands and symbolic array bounds on calls and method
 
 it.each([
   {
+    title: 'binds type arguments in a generic field receiver with optional whitespace',
+    fixture: 'go-instantiated-field-key',
+    file: 'keys.go',
+    expected: ['GoodCompact', 'GoodPointer', 'GoodSpaced'],
+  },
+  {
     title: 'checks the signatures required by a Go map interface key',
     fixture: 'go-method-map-key',
     file: 'main.go',

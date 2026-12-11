@@ -36,9 +36,9 @@ export function recordPrimitiveIndexValue(
   const value = isConstant
     ? initializer && numericIndexOperand(initializer)?.split(':')[1]
     : 'runtime';
-  (facts.primitiveIndexValues ??= {})[
-    `${name.startPosition.row + 1}:${name.startPosition.column}`
-  ] = value === undefined ? type : type + ':' + value;
+  facts.primitiveIndexValues ??= {};
+  facts.primitiveIndexValues[`${name.startPosition.row + 1}:${name.startPosition.column}`] =
+    value === undefined ? type : type + ':' + value;
 }
 
 function constantMembers(field: SyntaxNode): Members {
@@ -168,6 +168,28 @@ function importedMember(name: string, via: Route): string | undefined {
   return matches[0][1];
 }
 
+/** Only a receiver bound to a single class can name one of its public constants. */
+function qualifiedConstantValue(
+  receiver: string,
+  member: string,
+  ctx: NonNullable<Route['declarationContext']>,
+): string | undefined {
+  const { indexes, useSite } = ctx;
+  const claim = lookupNameClaim(useSite.inScope, receiver, indexes, {
+    purpose: 'value',
+    position: useSite.atRange,
+  });
+  if (claim.status !== 'resolved' || claim.typeBinding || claim.bindings.length !== 1) return;
+  const owner = claim.bindings[0].def;
+  if (owner.type !== 'Class') return;
+  const name = [owner.namespacePrefix, owner.qualifiedName].filter(Boolean).join('.');
+  const members = fileValues.get(indexes.scopeTree)?.owners.get(name);
+  const matches = members?.filter(([key]) => key === member);
+  if (matches?.length !== 1) return;
+  const value = matches[0][1];
+  if (!value.startsWith('()') && value !== '<method>') return value;
+}
+
 function primitiveIndexValue(via: Route, name?: string): string | undefined {
   const ctx = via.declarationContext;
   if (!ctx) return;
@@ -178,7 +200,8 @@ function primitiveIndexValue(via: Route, name?: string): string | undefined {
     const [receiver, member] = marker.slice('<member>.'.length).split('.');
     if (!member) return;
     const def = csharpIndexMemberDeclaration(receiver, member, ctx);
-    return def?.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+    if (def) return def.nameRange && table.get(def.filePath)?.[coordinate(def.nameRange)];
+    return qualifiedConstantValue(receiver, member, ctx);
   }
   if (name) {
     const claim = lookupNameClaim(ctx.useSite.inScope, name, ctx.indexes, {
