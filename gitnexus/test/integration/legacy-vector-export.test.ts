@@ -221,6 +221,30 @@ it('needs no export pool or artifact for an empty vector table', async () => {
   }
 });
 
+it('rejects cancellation during the count of an empty vector table', async () => {
+  const f = await fixture(0);
+  try {
+    const abort = new AbortController();
+    const reason = new Error('cancel empty migration');
+    const query = vi.fn(async (sql: string) => {
+      const rows = await f.query(sql);
+      abort.abort(reason);
+      return rows;
+    });
+    await expect(
+      exportLegacyVectors({ ...f.options, query, signal: abort.signal, bufferPoolBytes: 0 }),
+    ).rejects.toBe(reason);
+    expect(query).toHaveBeenCalledExactlyOnceWith(
+      'MATCH (e:CodeEmbedding) RETURN count(e) AS count',
+    );
+    expect(
+      (await fs.readdir(f.root)).filter((name) => name.startsWith('lbug.generation.')),
+    ).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('rejects mismatched historical dimensions before exporting', async () => {
   const f = await fixture();
   try {

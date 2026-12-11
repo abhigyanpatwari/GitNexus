@@ -85,6 +85,7 @@ export async function exportLegacyVectors(
   options.signal?.throwIfAborted();
   const root = await embeddingJobDirectory(options.metadataDirectory);
   const expected = count(await options.query(countQuery));
+  options.signal?.throwIfAborted();
   if (expected === 0) return undefined;
   if (
     !Number.isSafeInteger(options.bufferPoolBytes) ||
