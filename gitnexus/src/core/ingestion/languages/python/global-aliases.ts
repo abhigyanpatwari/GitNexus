@@ -167,6 +167,21 @@ function removeNamespaceRead(expression: SyntaxNode, calls: Map<string, SyntaxNo
   removePossibleName(calls, item ? pythonStringLiteral(item) : undefined);
 }
 
+function removeDescriptorRead(attribute: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
+  const call = attribute.parent;
+  if (call?.type !== 'call' || call.childForFieldName('function')?.id !== attribute.id) {
+    // Saving the reader lets later calls look up an arbitrary installer.
+    calls.clear();
+    return;
+  }
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type !== 'comment');
+  // Binding the descriptor supplies the receiver. Both forms take the name last.
+  const key = args?.at(-1);
+  removePossibleName(calls, key && pythonStringLiteral(key));
+}
+
 function removeNamespaceReference(identifier: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
   const name = identifier.text.normalize('NFKC');
   const parent = identifier.parent;
@@ -175,6 +190,10 @@ function removeNamespaceReference(identifier: SyntaxNode, calls: Map<string, Syn
     parent.type === 'attribute' && parent.childForFieldName('attribute')?.id === identifier.id;
   if (attribute && name === '__dict__') {
     removeNamespaceRead(parent, calls);
+    return;
+  }
+  if (attribute && name === '__getattribute__') {
+    removeDescriptorRead(parent, calls);
     return;
   }
   if (!namespaceBuiltins.has(name)) return;
