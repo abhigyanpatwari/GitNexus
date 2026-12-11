@@ -159,19 +159,44 @@ const SWIFT_SCOPE_QUERY = `
     (call_expression
       (simple_identifier) @type-binding.type))) @type-binding.constructor
 
-;; ── Optional binding anchors: if-let / guard-let. In tree-sitter-swift
-;; 0.7.1 these are if_statement / guard_statement with a flat shape — a
-;; \`bound_identifier:\` field for the name plus separate \`condition:\`
-;; children (one of which is the bound value expression). A static .scm
-;; pattern can't pair the name with the value across those sibling
-;; condition fields, so we only ANCHOR the statement here and synthesize
-;; the @type-binding.constructor in captures.ts (synthesizeOptionalBinding)
+;; \`let u = try await fetchUser()\` — unwrap both wrappers to the call.
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  value: (try_expression
+    (await_expression
+      (call_expression
+        (simple_identifier) @type-binding.type)))) @type-binding.constructor
+
+;; ── Optional binding anchors: if-let / guard-let / while-let. In
+;; tree-sitter-swift 0.7.1 these are if_statement / guard_statement /
+;; while_statement with a flat shape — a \`bound_identifier:\` field for the
+;; name plus separate \`condition:\` children (one of which is the bound value
+;; expression). A static .scm pattern can't pair the name with the value
+;; across those sibling condition fields, so we only ANCHOR the statement
+;; here and synthesize the bindings in captures.ts (synthesizeOptionalBindings)
 ;; by walking the node. (A nonexistent if_let_binding node type would throw
 ;; TSQueryErrorNodeType and break the WHOLE query — do not reintroduce it.)
-(if_statement
-  bound_identifier: (simple_identifier)) @optional.binding
-(guard_statement
-  bound_identifier: (simple_identifier)) @optional.binding
+;; Every such statement is anchored: an \`if case .some(let l) = o\` binds its
+;; names inside a \`pattern\`, not through the statement's \`bound_identifier\`.
+(if_statement) @optional.binding
+(guard_statement) @optional.binding
+(while_statement) @optional.binding
+
+;; ── Loop variable anchor: \`for u in users\`, \`for (i, u) in …\`, \`for case
+;; let u? in …\`. Like the optional bindings above, the bindings are
+;; synthesized in captures.ts (synthesizeForInBindings) and confined to the
+;; loop (#4483).
+(for_statement) @loop.binding
+
+;; ── Pattern binding anchors (#4483): a \`switch\` case, a \`catch\` clause, a
+;; closure's parameters and capture list, and a tuple \`let (a, b) = t\` each
+;; declare names over a span; captures.ts synthesizes their bindings.
+(switch_entry) @case.binding
+(catch_block) @catch.binding
+(lambda_literal) @closure.binding
+(property_declaration
+  name: (pattern (pattern))) @tuple.binding
 
 ;; NOTE: parameter-type bindings (\`func f(u: User)\`) and function
 ;; return-type bindings (\`func getUser() -> User\`) are NOT matched by

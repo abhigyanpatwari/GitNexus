@@ -726,6 +726,40 @@ export interface TypeRef {
   readonly typeArgs?: readonly TypeRef[];
 }
 
+/**
+ * A declaration that owns a name only over a span of its scope (#4483).
+ *
+ * `Scope.typeBindings` keeps one fact per name, and a parameter annotation
+ * outranks an inferred local, so `func f(_ l: Address) { let l = User(); l.save() }`
+ * typed `l.save()` as `Address.save`. Where the language puts the local in the
+ * parameter's own scope (no body or block scope), the parameter stays the
+ * name's fact in `typeBindings` and each later declaration is kept here instead,
+ * with the span of source in which it owns the name. A declaration the provider
+ * confines to a block that is not a scope (`@type-binding.extent`) is kept here
+ * too, so it never types the name outside its block. A lookup at a position
+ * inside a span reads the takeover's type; anywhere else, and for a lookup with
+ * no position, the scope's fact.
+ */
+export interface TypeBindingTakeover {
+  /** First position at which the declaration owns the name: the end of its own
+   *  declaration (its anchor, which a provider ends where the name becomes
+   *  bound, as a loop header), so its initializer still reads the parameter.
+   *  A span that resumes after a branch joins starts at the end of the
+   *  branch. */
+  readonly from: SourcePosition;
+  /** First position at which it no longer owns the name: the end of the block
+   *  that declares it, which is exclusive (just past the block). Absent when it
+   *  owns the name to the end of the scope. */
+  readonly until?: SourcePosition;
+  /** The declaration's anchor (the `bindingRange` of its fact), kept even when
+   *  `type` is cleared so a later inference can find the declaration again. */
+  readonly declaration: Range;
+  /** The declaration's own type fact. Absent when the declaration is known to
+   *  hold a value whose type could not be established: the name then has no
+   *  fact in this span, rather than the parameter's. */
+  readonly type?: TypeRef;
+}
+
 // ─── §2.2 Scope ─────────────────────────────────────────────────────────────
 
 export interface SourcePosition {
@@ -834,6 +868,11 @@ export interface Scope {
 
   /** Local type facts visible from this scope (parameter annotations, `self` binding, etc.). */
   readonly typeBindings: ReadonlyMap<string, TypeRef>;
+
+  /** Declarations that own a name only over a span of this scope, ordered by
+   *  `from` (see `TypeBindingTakeover`). Absent when no name in this
+   *  scope has one. Read through `typeBindingAt`, never directly. */
+  readonly typeBindingTakeovers?: ReadonlyMap<string, readonly TypeBindingTakeover[]>;
 
   /** Lexically bound names that may have no definition or type fact of their
    * own (for example, an untyped function parameter). Consumers use this only

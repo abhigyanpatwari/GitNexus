@@ -137,6 +137,37 @@ const GO_SCOPE_QUERY = `
       name: (identifier) @type-binding.name
       type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
 
+;; Type bindings — named results (func f() (u *User)). A named result is a
+;; variable of the function body, scoped as a parameter is (Go spec,
+;; Declarations and scope), so it is typed as one (#4483).
+(function_declaration
+  name: (identifier) @_fn_name
+  result: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+(method_declaration
+  name: (field_identifier) @_fn_name
+  result: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+;; A function literal's parameters and named results are its own variables
+;; too (\`func() (u *User) { u.Save() }\`).
+(func_literal
+  parameters: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
+(func_literal
+  result: (parameter_list
+    (parameter_declaration
+      name: (identifier) @type-binding.name
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+
 ;; Type bindings — constructor-inferred (:= T{})
 (short_var_declaration
   left: (expression_list (identifier) @type-binding.name)
@@ -160,18 +191,21 @@ const GO_SCOPE_QUERY = `
     (type_assertion_expression
       type: (_) @type-binding.type))) @type-binding.assertion
 
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    value: (expression_list
-      (type_assertion_expression
-        type: (_) @type-binding.type)))) @type-binding.assertion
+;; The var-form patterns below anchor on the var_spec, not the var_declaration:
+;; a grouped \`var ( a = ...; b = ... )\` declares each name at the end of its
+;; own spec (#4483), so each fact is anchored, and looked up from, there. A
+;; bare var_spec pattern also matches the specs of a grouped declaration,
+;; which sit under a var_spec_list.
+(var_spec
+  name: (identifier) @type-binding.name
+  value: (expression_list
+    (type_assertion_expression
+      type: (_) @type-binding.type))) @type-binding.assertion
 
 ;; Type bindings — explicit var type
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    type: (_) @type-binding.type)) @type-binding.assignment
+(var_spec
+  name: (identifier) @type-binding.name
+  type: (_) @type-binding.type) @type-binding.assignment
 
 ;; Type bindings — call-return inference (:= Func(args))
 (short_var_declaration
@@ -201,18 +235,31 @@ const GO_SCOPE_QUERY = `
   left: (expression_list (identifier) @type-binding.name)
   right: (expression_list (identifier) @type-binding.type)) @type-binding.alias
 
-;; Type bindings — variable alias var form (var x = y)
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    value: (expression_list (identifier) @type-binding.type))) @type-binding.alias
+;; Type bindings — variable alias var form (var x = y). Not when the spec
+;; writes its type (var x T = y), which the explicit var type pattern binds.
+(var_spec
+  !type
+  name: (identifier) @type-binding.name
+  value: (expression_list (identifier) @type-binding.type)) @type-binding.alias
 
-;; Type bindings — call-return var form (var x = Func())
-(var_declaration
-  (var_spec
-    name: (identifier) @type-binding.name
-    value: (expression_list (call_expression
-      function: (identifier) @type-binding.type)))) @type-binding.call-return
+;; Type bindings — call-return var form (var x = Func()). Not when the spec
+;; writes its type (var x T = Func()): the explicit var type pattern binds that,
+;; and the callee's return type must not replace it.
+(var_spec
+  !type
+  name: (identifier) @type-binding.name
+  value: (expression_list (call_expression
+    function: (identifier) @type-binding.type))) @type-binding.call-return
+
+;; Type bindings — call-return qualified var form (var x = pkg.Func()), the
+;; counterpart of the := form above. Not when the spec writes its type, which
+;; the explicit var type pattern already binds.
+(var_spec
+  !type
+  name: (identifier) @type-binding.name
+  value: (expression_list (call_expression
+    function: (selector_expression
+      field: (field_identifier) @type-binding.type)))) @type-binding.call-return
 
 ;; References — free calls
 (call_expression

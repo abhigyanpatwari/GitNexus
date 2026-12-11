@@ -1,11 +1,11 @@
 {
   "csharp-alias-imports/Models/Repo.cs": {
-    "captureGroups": 16,
-    "digest": "478fd5dc5396be1826b6f62976460443184097f7cd1d6ab388a8726477d6d8ff"
+    "captureGroups": 15,
+    "digest": "3bd9e4ed43729ca4727796bac971283ba74f5751dc185dcb0c51a7309d3b6bbc"
   },
   "csharp-alias-imports/Models/User.cs": {
-    "captureGroups": 16,
-    "digest": "a2f0c4b32a34404b8649f37a1096feb449c4a263951857283ef8d126730bdd4e"
+    "captureGroups": 15,
+    "digest": "f471a0de2ade1117a7230a68c95ad1ca9d4460ae80df566552c81af05c131a14"
   },
   "csharp-alias-imports/Services/Main.cs": {
     "captureGroups": 18,
@@ -48,8 +48,8 @@
     "digest": "c7dac983a27f3a60c090ba712e89019ca8d94bcace8d52dee979f0ebbb3448e2"
   },
   "csharp-async-binding/OrderService.cs": {
-    "captureGroups": 15,
-    "digest": "5c4a1e08a87cd1e05deaedda13eba176877846d69ba994412c0446b65af0f5e1"
+    "captureGroups": 14,
+    "digest": "5e05edb5e9382caa1e0b7b54226b3881535d4754d8bdf76955988d1269c2a8a9"
   },
   "csharp-async-binding/Program.cs": {
     "captureGroups": 38,
@@ -60,12 +60,12 @@
     "digest": "dcff06517323d51c14f74938fc0bd6992a9824a6dfedf6741fc4b2b19b94a478"
   },
   "csharp-async-binding/UserService.cs": {
-    "captureGroups": 15,
-    "digest": "1fef5a9a3ed19648c16f1339ff1379cec89729a9681a858952244e20e992f8d4"
+    "captureGroups": 14,
+    "digest": "07083dad4d61737670bf3687bbcaabab8418248a44546d3350057d6a2cb90146"
   },
   "csharp-call-result-binding/App.cs": {
-    "captureGroups": 29,
-    "digest": "90cf80e48027f116ea15c5405b5724eff6a2c30c03c0a23cf0efcd302b8516a9"
+    "captureGroups": 28,
+    "digest": "a274c86e11d54a5fe523c63f35ea4772a877103221d129b7c8a96c811c82b0ec"
   },
   "csharp-calls/Services/UserService.cs": {
     "captureGroups": 11,
@@ -260,8 +260,8 @@
     "digest": "2cd5bcda9258801d47aeffdd0cbb4883a02e4eed6ea50e12b76bc4751ff79768"
   },
   "csharp-interface-default-method/User.cs": {
-    "captureGroups": 15,
-    "digest": "35564663f82270a1f13102edea3e7c2057f4c83cf214aac5b2ad9a701fb90046"
+    "captureGroups": 14,
+    "digest": "8eef40a93772180bf5fc4823094f4fbebe8042e2a4a534f4683a67b79817764c"
   },
   "csharp-interface-default-method/Validator.cs": {
     "captureGroups": 8,
@@ -352,8 +352,8 @@
     "digest": "42f9a40a48255bb666c594fdaf66dab8d463581067140031e78f3b28d47a38d6"
   },
   "csharp-method-chain-binding/App.cs": {
-    "captureGroups": 61,
-    "digest": "7d08da704c897f0294d89709f4f3fe064c2e278bf01f5e3296f767f99b221160"
+    "captureGroups": 58,
+    "digest": "e2d93967d1bd82db4255217632f2d700df1964879a4fec30ad5266ef312a2522"
   },
   "csharp-method-enrichment/Animal.cs": {
     "captureGroups": 19,
@@ -616,8 +616,8 @@
     "digest": "db53593f36093ed8a22a90b2c090309de314dad8f36bada287ae2b97fd0662f3"
   },
   "csharp-return-type/Models/User.cs": {
-    "captureGroups": 25,
-    "digest": "4e69720a1443aae2f72f771190770046fc07265f6736ad4910be2b041add625a"
+    "captureGroups": 24,
+    "digest": "881392bc89d1173ebea1502638909943ba56c42a3122c6f94a7295c52452064f"
   },
   "csharp-return-type/Services/App.cs": {
     "captureGroups": 16,
@@ -772,7 +772,7 @@
     "digest": "f97be4b109be6bdaa583e2e7b3268b2fb90ac1ce3cfaf0291a7873f09103a2f9"
   },
   "synthetic:dao-20": {
-    "captureGroups": 283,
-    "digest": "4c0e8b8634222079ea37065fed4423b8b550bbdf9b4a933f3c3b86a883fb42b9"
+    "captureGroups": 263,
+    "digest": "d8262f64acf681e3627313090eef50a14f683f9831abad09540eb4ca2f6f21f6"
   }
 }

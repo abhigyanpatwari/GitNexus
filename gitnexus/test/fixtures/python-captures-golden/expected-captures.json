@@ -237,7 +237,7 @@
   },
   "python-dict-items-loop/app.py": {
     "captureGroups": 9,
-    "digest": "c96cf28c20ef23f72c824a46bf29e60215d9503298654a42d6b6354f933081da"
+    "digest": "a1226fa98abc4b4b0687bad2268859231ff1503625ab7d6101473a5c0ccd0361"
   },
   "python-dict-items-loop/repo.py": {
     "captureGroups": 18,
@@ -329,7 +329,7 @@
   },
   "python-enumerate-loop/app.py": {
     "captureGroups": 29,
-    "digest": "9e220a218bb41d9298d928a67c64dd774fa757d8d1a7822bff8af5456e9693cc"
+    "digest": "670d5d8134c82f0cb6e1535d06f0482772f854d1b2fd65443b394c5d92b052ea"
   },
   "python-enumerate-loop/repo.py": {
     "captureGroups": 8,
@@ -361,7 +361,7 @@
   },
   "python-for-call-expr/main.py": {
     "captureGroups": 15,
-    "digest": "1b937e43f7daac20daa819e3e488b8af2708f988f0808dc50596cc2681e7532e"
+    "digest": "3d23e19e243a11ba7ff2ce59be1a6f99370dd3168035a22dc272ebf270c2b1e5"
   },
   "python-for-call-expr/models.py": {
     "captureGroups": 45,
@@ -525,7 +525,7 @@
   },
   "python-member-access-for-loop/app.py": {
     "captureGroups": 28,
-    "digest": "b2cf809b814421441963d9c8d37fbe756f834a0e92c6229279bdc799c4909303"
+    "digest": "dee4d26939e2c9962cf82cadca8ed30d0f3285bec2b3455894e5c7bea2036665"
   },
   "python-member-access-for-loop/models/repo.py": {
     "captureGroups": 7,

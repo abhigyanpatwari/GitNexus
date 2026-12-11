@@ -320,6 +320,65 @@ function isStaticMethodThis(thisNode: SyntaxNode): boolean {
   return hasKeyword(method, 'static');
 }
 
+/**
+ * A type-binding anchor that assigns an existing variable instead of declaring
+ * one: `repo = new Value()`, `repo = make()`, `repo = other`, or a for-of/in
+ * loop with no `const`/`let`/`var`. The variable keeps its declared type
+ * (#4483).
+ */
+function isTsVariableWrite(anchor: SyntaxNode): boolean {
+  if (anchor.type === 'assignment_expression')
+    return anchor.childForFieldName('left')?.type === 'identifier';
+  return (
+    anchor.type === 'for_in_statement' &&
+    anchor.childForFieldName('kind') === null &&
+    anchor.childForFieldName('left')?.type === 'identifier'
+  );
+}
+
+/**
+ * Mark every type fact of a `var` that redeclares a parameter of its own
+ * function (`function f(x: Base) { var x = new Sub(); }`, `for (var x of xs)`)
+ * a write: `var` is function-scoped, so it names the parameter's variable,
+ * which keeps its declared type (#4483). `sites` are the declared names'
+ * ranges, decided against the parameter claims (`synthesizeTsLocalImports`).
+ */
+function markParameterRedeclarations(out: CaptureMatch[], sites: ReadonlySet<string>): void {
+  if (sites.size === 0) return;
+  for (let i = 0; i < out.length; i++) {
+    const match = out[i]!;
+    const name = match['@type-binding.name'];
+    if (name === undefined || match['@type-binding.write'] !== undefined) continue;
+    if (!sites.has(sourceRangeKey(name.range))) continue;
+    out[i] = {
+      ...match,
+      '@type-binding.write': { ...name, name: '@type-binding.write', text: '' },
+    };
+  }
+}
+
+/**
+ * Drop the type facts of every write to a parameter whose declared type is not
+ * read (`function f({ value }: { value: Base }) { value = new Sub(); }`): the
+ * variable keeps the type its pattern declares, so the assigned value must not
+ * type it, and there is no parameter fact for a write to defer to (#4483).
+ * `sites` are the written names' ranges (`synthesizeTsLocalImports`).
+ */
+function dropOpaqueParameterWrites(out: CaptureMatch[], sites: ReadonlySet<string>): void {
+  if (sites.size === 0) return;
+  let kept = 0;
+  for (const match of out) {
+    const name = match['@type-binding.name'];
+    const typeFactOnly =
+      name !== undefined &&
+      Object.keys(match).every(
+        (tag) => tag.startsWith('@type-binding.') || tag.startsWith('@type.'),
+      );
+    if (!typeFactOnly || !sites.has(sourceRangeKey(name.range))) out[kept++] = match;
+  }
+  out.length = kept;
+}
+
 /** The class-field declaration node a field `@type-binding.*` match anchors on
  *  in TypeScript/TSX. JavaScript spells the same construct `field_definition`
  *  and passes its own set in — the predicate below is shared because both
@@ -905,6 +964,14 @@ export function emitTsScopeCaptures(
       continue;
     }
 
+    // `repo = new Value()` and `for (repo of values)` write a variable that
+    // keeps its declared type, so they never take over a parameter (#4483).
+    const writeNode =
+      groupedNodes['@type-binding.constructor'] ?? groupedNodes['@type-binding.alias'];
+    if (writeNode !== undefined && isTsVariableWrite(writeNode)) {
+      grouped['@type-binding.write'] = syntheticCapture('@type-binding.write', writeNode, '');
+    }
+
     // #1876: drop @declaration.function for array higher-order-method
     // callbacks (`const x = arr.map(a => …)`). The HOC-wrapped-arrow
     // pattern matches them, but the binding holds a value, not a callable.
@@ -1327,6 +1394,8 @@ export function emitTsScopeCaptures(
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
   const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
+  dropOpaqueParameterWrites(out, localImports.opaqueParameterWrites);
+  markParameterRedeclarations(out, localImports.parameterRedeclarations);
   return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
 

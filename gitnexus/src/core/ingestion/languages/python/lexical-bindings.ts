@@ -6,12 +6,14 @@ import {
   type NameClaim,
   type Range,
   type ScopeKind,
+  type SourcePosition,
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding, PY_NAME } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
+import { parameterBranchArms } from './branch-arms.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -59,6 +61,8 @@ interface Event {
   identity?: string;
   packageRoot?: string;
   importedName?: string;
+  /** The `for` loop whose target this is: its branches are the loop's. */
+  loop?: SyntaxNode;
 }
 
 /** Attach plain-data facts only: no syntax nodes survive worker transport. */
@@ -72,6 +76,8 @@ export function applyPythonLexicalBindings(
   const environmentsByRange = new Map<string, Environment>();
   const byNode = new Map<number, Environment>();
   const byRange = new Map<string, SyntaxNode>();
+  // The outermost visited node starting at each position (the walk is pre-order).
+  const byStart = new Map<string, SyntaxNode>();
   const events: Event[] = [];
   const annotationOnly = (node: SyntaxNode): boolean =>
     node.type === 'assignment' &&
@@ -89,6 +95,8 @@ export function applyPythonLexicalBindings(
   const mark = (node: SyntaxNode, env: Environment): void => {
     byNode.set(node.id, env);
     byRange.set(key(range(node)), node);
+    const start = `${node.startPosition.row + 1}:${node.startPosition.column}`;
+    if (!byStart.has(start)) byStart.set(start, node);
   };
   // A walrus inside a comprehension binds in the enclosing environment.
   const outsideComprehension = (env: Environment): Environment => {
@@ -278,7 +286,11 @@ export function applyPythonLexicalBindings(
       if (annotationOnly(node))
         for (let i = first; i < events.length; i++) events[i]!.annotationOnly = true;
     }
-    if (node.type === 'for_statement') bind(env, node.childForFieldName('left'));
+    if (node.type === 'for_statement') {
+      const first = events.length;
+      bind(env, node.childForFieldName('left'));
+      for (let i = first; i < events.length; i++) events[i]!.loop = node;
+    }
     if (node.type === 'delete_statement') {
       const first = events.length;
       for (const child of node.namedChildren) bind(env, child, 'blocked');
@@ -342,6 +354,11 @@ export function applyPythonLexicalBindings(
     return env;
   };
   const globalWrites = new Set<string>();
+  // The loop bodies around a parameter's rebinding, by `claimKey` (later passes
+  // copy claims): a later iteration can run it after any point in them.
+  const loopBodies = new Map<string, Range[]>();
+  const claimKey = (claim: NameClaim): string =>
+    `${claim.name}@${claim.range.startLine}:${claim.range.startCol}`;
   for (const env of environments) {
     for (const [name, redirect] of env.directives)
       env.claims.push({
@@ -358,6 +375,70 @@ export function applyPythonLexicalBindings(
     if (event.annotationOnly && storedNames.get(event.env)?.has(event.name)) continue;
     const owner = ownerFor(event.env, event.name);
     const eventRange = mapRange(range(event.node));
+    const availableFrom = { startLine: eventRange.endLine, startCol: eventRange.endCol };
+    // A parameter's rebinding in one branch arm is not visible in the later
+    // arms, which never run after it; it is visible again after the branch
+    // joins (#4483), unless the arm jumps past the join: then only where the
+    // jump lands. A lambda's own binding never rebinds a parameter of the
+    // function around it.
+    const splits =
+      event.hoisted ||
+      event.annotationOnly ||
+      event.kind !== 'binding' ||
+      owner !== event.env ||
+      owner.node.type !== 'function_definition'
+        ? []
+        : parameterBranchArms(event.loop ?? event.node, event.name);
+    const end = (node: SyntaxNode) => {
+      const nodeRange = mapRange(range(node));
+      return { startLine: nodeRange.endLine, startCol: nodeRange.endCol };
+    };
+    // The same spans the rebinding's type fact owns (`confineBranchRebindings`).
+    const availableSpans = [availableFrom];
+    // Every loop body around the rebinding in its function: a later iteration
+    // runs it after any point in the body, even when its arm jumps (`break`,
+    // `return`) and so hides it from there until the jump lands.
+    const loops: Range[] = [];
+    if (splits.length > 0)
+      for (let node = event.node.parent; node && node !== owner.node; node = node.parent) {
+        const body =
+          node.type === 'for_statement' || node.type === 'while_statement'
+            ? node.childForFieldName('body')
+            : null;
+        if (
+          body &&
+          body.startIndex <= event.node.startIndex &&
+          event.node.endIndex <= body.endIndex
+        )
+          loops.push(mapRange(range(body)));
+      }
+    let visible = true;
+    for (const split of splits) {
+      // A jump out of a `try` body passes its handlers and `finally`: the
+      // rebinding is seen there, and hidden past the `try`.
+      if (split.escapes && split.tryBody !== undefined) {
+        if (!visible) availableSpans.push(end(split.arm));
+        availableSpans.push(end(split.join));
+        visible = false;
+        continue;
+      }
+      // One out of a handler or the `else` passes only the `finally`.
+      if (split.escapes && split.final !== undefined) {
+        if (visible) availableSpans.push(end(split.arm));
+        availableSpans.push(end(split.join), end(split.final));
+        visible = false;
+        continue;
+      }
+      if (visible && (split.escapes || split.followed)) {
+        availableSpans.push(end(split.arm));
+        visible = false;
+      }
+      if (!visible && !split.escapes) {
+        // A `try` body's rebinding is seen again right after the body.
+        availableSpans.push(end(split.tryBody === undefined ? split.join : split.arm));
+        visible = true;
+      }
+    }
     const claim: NameClaim = {
       name: event.name,
       // Imports under guards (including TYPE_CHECKING) still provide static
@@ -366,12 +447,15 @@ export function applyPythonLexicalBindings(
       range: eventRange,
       ...(event.hoisted || event.annotationOnly
         ? { hoisted: true }
-        : { availableFrom: { startLine: eventRange.endLine, startCol: eventRange.endCol } }),
+        : availableSpans.length > 1
+          ? { availableSpans }
+          : { availableFrom }),
       inactive: owner.kind === 'Class' ? 'module' : 'blocked',
       ...((event.deletion || event.annotationOnly) && owner.kind === 'Class'
         ? { redirect: 'module' }
         : {}),
     };
+    if (loops.length > 0) loopBodies.set(claimKey(claim), loops);
     const redirected = owner !== event.env;
     if (redirected)
       event.env.claims.push({ ...claim, redirect: event.env.directives.get(event.name) });
@@ -436,14 +520,40 @@ export function applyPythonLexicalBindings(
     }
     return index.get(name);
   };
+  const after = (position: SourcePosition, at: Range): boolean =>
+    position.startLine > at.startLine ||
+    (position.startLine === at.startLine && position.startCol > at.startCol);
+  /** Is `claim` visible at `at`? Each of its spans' boundaries toggles that,
+   *  as the shared lookup reads them (`NameClaim.availableSpans`). */
+  const availableAt = (claim: NameClaim, at: Range): boolean => {
+    const spans = claim.availableSpans;
+    if (spans === undefined)
+      return claim.availableFrom === undefined || !after(claim.availableFrom, at);
+    let visible = false;
+    for (const boundary of spans) {
+      if (after(boundary, at)) break;
+      visible = !visible;
+    }
+    return visible;
+  };
+  /** Does `claim` bind its name only after `at`? A rebinding hidden at `at`
+   *  binds it after `at` too when a loop body holds both: a later iteration
+   *  runs it, even past a `break` or `return`. Otherwise one in an arm that
+   *  excludes `at`'s, or that jumps past `at`, never runs after `at`. */
+  const availableAfter = (claim: NameClaim, at: Range): boolean => {
+    const from = claim.availableFrom ?? claim.availableSpans?.[0];
+    if (from !== undefined && after(from, at)) return true;
+    return (
+      !availableAt(claim, at) &&
+      (loopBodies.get(claimKey(claim)) ?? []).some(
+        (body) =>
+          !after({ startLine: body.startLine, startCol: body.startCol }, at) &&
+          after({ startLine: body.endLine, startCol: body.endCol }, at),
+      )
+    );
+  };
   /** Does the nearest environment that binds `name` (re)bind it after `at`?
    *  Then the value at module end can differ from the one bound at `at`. */
-  /** Does `claim` bind its name only after `at`? */
-  const availableAfter = (claim: NameClaim, at: Range): boolean =>
-    claim.availableFrom !== undefined &&
-    (claim.availableFrom.startLine > at.startLine ||
-      (claim.availableFrom.startLine === at.startLine &&
-        claim.availableFrom.startCol > at.startCol));
   const boundAfter = (from: Environment, name: string, at: Range): boolean => {
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, name);
@@ -465,7 +575,7 @@ export function applyPythonLexicalBindings(
    *  (NameError), and the enclosing binding is never read. */
   const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
-    const visible = (claim: NameClaim) => at === undefined || !availableAfter(claim, at);
+    const visible = (claim: NameClaim) => at === undefined || availableAt(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const named = claimsNamed(env, head);
       if (named === undefined) continue;
@@ -517,7 +627,11 @@ export function applyPythonLexicalBindings(
       const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];
       const typeName = match['@type-binding.name']?.text;
       if (inferred && typeName !== undefined && globalWrites.has(typeName)) {
-        const site = byRange.get(key(inferred.range));
+        // A for-loop target's anchor is the loop header (`for x in xs`), not
+        // a whole node: fall back to the loop that starts there (#4483).
+        const site =
+          byRange.get(key(inferred.range)) ??
+          byStart.get(`${inferred.range.startLine}:${inferred.range.startCol}`);
         if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
           return false;
       }
@@ -564,7 +678,12 @@ export function applyPythonLexicalBindings(
         undefined,
       );
       if (!anchor) return referenceMatch;
-      const node = byRange.get(key(anchor.range));
+      // A for-loop target's header anchor is not a whole node (#4483).
+      const node =
+        byRange.get(key(anchor.range)) ??
+        (anchor === match['@type-binding.alias']
+          ? byStart.get(`${anchor.range.startLine}:${anchor.range.startCol}`)
+          : undefined);
       if (!node) return referenceMatch;
       const env = environmentAt(node);
       const extra: Record<string, Capture> = {};

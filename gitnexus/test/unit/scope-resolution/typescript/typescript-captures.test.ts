@@ -563,6 +563,72 @@ describe('emitTsScopeCaptures — type bindings', () => {
     expect(m!['@type-binding.name'].text).toBe('u');
     expect(m!['@type-binding.type'].text).toBe('users');
   });
+
+  it('marks a `var` that redeclares its own parameter a write, with no claim of its own', () => {
+    // `var` is function-scoped: it names the parameter's variable (#4483).
+    const src = [
+      'function f(x: Base, xs: Sub[]) {',
+      '  var x = new Sub();',
+      '  for (var x of xs) {}',
+      '  var y = new Sub();',
+      '  function inner() { var x = new Sub(); }',
+      '}',
+    ].join('\n');
+    const matches = emitTsScopeCaptures(src, 'test.ts');
+    const facts = matches
+      .filter((m) => m['@type-binding.name']?.text === 'x' && !m['@type-binding.parameter'])
+      .map((m) => [m['@type-binding.name']!.range.startLine, !!m['@type-binding.write']]);
+    // The inner function's `var x` declares its own variable.
+    expect(facts).toEqual([
+      [2, true],
+      [3, true],
+      [5, false],
+    ]);
+    const y = matches.find((m) => m['@type-binding.name']?.text === 'y');
+    expect(y?.['@type-binding.write']).toBeUndefined();
+    const claims = (scope: string) => {
+      const m = matches.find((match) => match['@scope.function']?.text.startsWith(scope));
+      return JSON.parse(m?.['@scope.name-claims']?.text ?? '[]') as Array<{
+        name: string;
+        isParameter?: true;
+      }>;
+    };
+    expect(claims('function f').filter((c) => c.name === 'x')).toEqual([
+      expect.objectContaining({ isParameter: true }),
+    ]);
+    expect(claims('function inner').filter((c) => c.name === 'x')).toHaveLength(1);
+  });
+
+  it('drops the type facts of a write to a destructured parameter with a type', () => {
+    // The pattern declares a type no parameter fact reads; a write keeps it (#4483).
+    const src = [
+      'function f({ x }: { x: Base }, { y }: Props, { z }, xs: Sub[]) {',
+      '  var x = new Sub();',
+      '  x = new Sub();',
+      '  for (x of xs) {}',
+      '  if (xs) { y = new Sub(); }',
+      '  { let y = new Sub(); }',
+      '  z = new Sub();',
+      '}',
+    ].join('\n');
+    const facts = emitTsScopeCaptures(src, 'test.ts')
+      .filter((m) => ['x', 'y', 'z'].includes(m['@type-binding.name']?.text ?? ''))
+      .map((m) => [m['@type-binding.name']!.text, m['@type-binding.name']!.range.startLine]);
+    // Kept: the block's own `let y` and the write to the untyped pattern `z`.
+    expect(facts).toEqual([
+      ['y', 6],
+      ['z', 7],
+    ]);
+  });
+
+  it('drops the type facts of a write that spells the destructured parameter differently', () => {
+    // An escaped name and its plain spelling are one variable (#4483).
+    const facts = [
+      String.raw`function f({ \u0078 }: { x: Base }) { x = new Sub(); }`,
+      String.raw`function f({ x }: { x: Base }) { \u0078 = new Sub(); }`,
+    ].flatMap((src) => emitTsScopeCaptures(src, 'test.ts').filter((m) => m['@type-binding.name']));
+    expect(facts).toEqual([]);
+  });
 });
 
 describe('emitTsScopeCaptures — references', () => {

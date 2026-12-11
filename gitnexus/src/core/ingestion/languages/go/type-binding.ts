@@ -49,7 +49,8 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
         const rhsExpr = rhsExprs[i]!;
         const typeNode = extractTypeNode(rhsExpr);
         if (typeNode === null) continue;
-        const typeName = extractSimpleTypeNameText(typeNode);
+        // A `make(...)` keeps its written collection, as the single form does.
+        const typeName = makeCollectionNode(rhsExpr)?.text ?? extractSimpleTypeNameText(typeNode);
         out.push({
           '@type-binding.multi-assign': syntheticCapture(
             '@type-binding.multi-assign',
@@ -122,10 +123,13 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
                     nameNodes[0],
                     nameNodes[0].text,
                   ),
+                  // The written `map[K]V` / `[]T`: normalization reduces it to
+                  // the element, and the spelling keeps the collection kind a
+                  // range clause reads to pick key, index or element (#4483).
                   '@type-binding.type': syntheticCapture(
                     '@type-binding.type',
                     sliceOrMap,
-                    typeName,
+                    sliceOrMap.text,
                   ),
                 });
               }
@@ -136,11 +140,133 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
     }
   }
 
+  synthesizeTypeSwitchCaseBindings(rootNode, out);
+  synthesizeVariadicParameterBindings(rootNode, out);
+
   // Synthesize typeBindings for for-range loop variables and index
   // expressions (sl[0], m["key"]) so member calls on them resolve.
   synthesizeElementAccessBindings(rootNode, out);
 
   return out;
+}
+
+/** One clause of a type switch that declares `name`, and the type it lists, if exactly one. */
+interface GoTypeSwitchClause {
+  readonly clause: SyntaxNode;
+  readonly name: SyntaxNode;
+  /** The switch's guard expression: `x` in `switch l := x.(type)`. */
+  readonly guard: SyntaxNode | null;
+  /** The clause's one listed type; `undefined` for several, `nil` or `default`. */
+  readonly type: SyntaxNode | undefined;
+}
+
+function goTypeSwitchClauses(rootNode: SyntaxNode): GoTypeSwitchClause[] {
+  const out: GoTypeSwitchClause[] = [];
+  for (const node of rootNode.descendantsOfType('type_switch_statement')) {
+    const alias = node.childForFieldName('alias')?.namedChildren ?? [];
+    const name = alias.length === 1 ? alias[0] : undefined;
+    if (name?.type !== 'identifier' || name.text === '_') continue;
+    const guard = node.childForFieldName('value');
+    for (const clause of node.namedChildren) {
+      if (clause.type !== 'type_case' && clause.type !== 'default_case') continue;
+      const types = clause.type === 'type_case' ? clause.childrenForFieldName('type') : [];
+      const type = types.length === 1 && types[0]!.text !== 'nil' ? types[0] : undefined;
+      out.push({ clause, name, guard, type });
+    }
+  }
+  return out;
+}
+
+/** The clause lists no single type and its guard is not the declared name itself. */
+function takesGuardType({ name, guard, type }: GoTypeSwitchClause): boolean {
+  return type === undefined && !(guard?.type === 'identifier' && guard.text === name.text);
+}
+
+/**
+ * The names each type-switch clause declares with the guard's type, keyed by
+ * the clause node's id, for `@scope.lexical-names` on the clause's scope: the
+ * clause's `l` hides an outer `l` even when the guard's type is unknown
+ * (`switch l := h.Get().(type)`). See `synthesizeTypeSwitchCaseBindings`.
+ */
+export function goTypeSwitchClauseNames(rootNode: SyntaxNode): ReadonlyMap<number, string[]> {
+  const names = new Map<number, string[]>();
+  for (const entry of goTypeSwitchClauses(rootNode)) {
+    if (takesGuardType(entry)) names.set(entry.clause.id, [entry.name.text]);
+  }
+  return names;
+}
+
+/**
+ * `switch l := x.(type) { case T: ... }` declares `l` anew in every clause:
+ * with the clause's type when it lists exactly one, else with the type of
+ * `x` (Go spec, Type switches). Type the single-type clauses on the clause's
+ * own scope (#4483), so `l` there is `T` rather than whatever an outer `l` is;
+ * the guard `x.(type)` sits outside every clause and still reads the outer
+ * name. A clause listing several types, `nil` or `default` aliases `l` to the
+ * guard `x`, read from the clause as the guard reads it, so an outer `l` of
+ * another type does not reach it; a guard that is no plain name leaves `l`
+ * untyped there (`goTypeSwitchClauseNames`). In the common
+ * `switch l := l.(type)` form such a clause gets nothing: the outer `l` it
+ * reads is `x`.
+ *
+ * Anchored inside the clause's scope, on the case's first type or the
+ * `default` keyword; the clause node itself would hoist the fact to the switch.
+ */
+function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
+  for (const entry of goTypeSwitchClauses(rootNode)) {
+    const { clause, name, guard, type } = entry;
+    if (type !== undefined) {
+      out.push({
+        '@type-binding.assertion': syntheticCapture('@type-binding.assertion', type, type.text),
+        '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+        '@type-binding.type': syntheticCapture('@type-binding.type', type, type.text),
+      });
+      continue;
+    }
+    if (!takesGuardType(entry) || guard?.type !== 'identifier') continue;
+    const anchor =
+      clause.type === 'type_case' ? clause.childrenForFieldName('type')[0] : clause.child(0);
+    if (anchor === undefined || anchor === null) continue;
+    out.push({
+      '@type-binding.alias': syntheticCapture('@type-binding.alias', anchor, guard.text),
+      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+      '@type-binding.type': syntheticCapture('@type-binding.type', anchor, guard.text),
+    });
+  }
+}
+
+/**
+ * `func f(xs ...T)` (or a literal `func(xs ...T)`) declares `xs` with type
+ * `[]T` (Go spec, Function types).
+ * The query's parameter patterns match only a `parameter_declaration`, which
+ * left a variadic parameter with no fact on the function's scope: a range
+ * over it read a package variable of its name, and a short declaration that
+ * reuses it (`xs, n := f(), 1`), whose claim sends the name to the function's
+ * scope, found nothing there (#4483). Typed here as the patterns type the
+ * others, anchored on the function.
+ */
+function synthesizeVariadicParameterBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
+  for (const fn of rootNode.descendantsOfType([
+    'function_declaration',
+    'method_declaration',
+    'func_literal',
+  ])) {
+    for (const parameter of fn.childForFieldName('parameters')?.namedChildren ?? []) {
+      if (parameter.type !== 'variadic_parameter_declaration') continue;
+      const name = parameter.childForFieldName('name');
+      const typeNode = parameter.childForFieldName('type');
+      if (name?.type !== 'identifier' || name.text === '_' || typeNode === null) continue;
+      out.push({
+        '@type-binding.parameter': syntheticCapture('@type-binding.parameter', fn, name.text),
+        '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+        '@type-binding.type': syntheticCapture(
+          '@type-binding.type',
+          typeNode,
+          `[]${typeNode.text}`,
+        ),
+      });
+    }
+  }
 }
 
 function synthesizeElementAccessBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
@@ -190,8 +316,13 @@ function synthesizeElementAccessBindings(rootNode: SyntaxNode, out: CaptureMatch
     }
   }
 
-  // Handle for-range: for _, user := range GetUsers() / range slice / range map
+  // Handle for-range: for _, user = range GetUsers() / range slice / range map
   for (const rangeClause of rootNode.descendantsOfType('range_clause')) {
+    // `for k, v := range xs` declares its variables for the loop body only.
+    // `populateGoRangeBindings` types them there; a fact from here would land
+    // on the loop's own scope, which also covers the range expression,
+    // evaluated before the variables exist (#4483).
+    if (rangeClause.children.some((c) => c.type === ':=')) continue;
     const right = rangeClause.childForFieldName('right');
     if (right === null || right.namedChildren.length === 0) continue;
     const left = rangeClause.childForFieldName('left');
@@ -260,6 +391,16 @@ export function extractSimpleTypeNameText(node: SyntaxNode): string {
     return base === null ? node.text : extractSimpleTypeNameText(base);
   }
   return node.text;
+}
+
+/** The `[]T` or `map[K]V` node of a `make(...)` call, if `expr` is one. */
+function makeCollectionNode(expr: SyntaxNode): SyntaxNode | undefined {
+  if (expr.type !== 'call_expression') return undefined;
+  const fn = expr.childForFieldName('function');
+  if (fn?.type !== 'identifier' || fn.text !== 'make') return undefined;
+  return expr
+    .childForFieldName('arguments')
+    ?.namedChildren.find((c) => c.type === 'slice_type' || c.type === 'map_type');
 }
 
 /** Extract the type/signature node from a RHS expression. */

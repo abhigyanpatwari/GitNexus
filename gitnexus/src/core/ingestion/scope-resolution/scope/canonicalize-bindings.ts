@@ -4,7 +4,10 @@ import type {
   CallableFlowSite,
   ParsedFile,
   ParsedImport,
+  Scope,
   SymbolDefinition,
+  TypeBindingTakeover,
+  TypeRef,
 } from 'gitnexus-shared';
 import { indexExportsByName } from 'gitnexus-shared';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -28,6 +31,11 @@ export function canonicalizeBindings(
     }
     return bindings;
   };
+  const canonicalType = (type: TypeRef): TypeRef => ({
+    ...type,
+    rawName: canonicalName(type.rawName),
+    ...(type.declaredSpelling ? { declaredSpelling: canonicalName(type.declaredSpelling) } : {}),
+  });
   const operand = (value: CallableFlowOperand): CallableFlowOperand => ({
     ...value,
     // Qualified designators retain their written member identity, just like
@@ -69,6 +77,38 @@ export function canonicalizeBindings(
         };
     }
   };
+  // Two spellings of one name (`l`, `` `l` ``) can each carry takeovers: keep
+  // both lists, still ordered by `from` (#4483). The extractor gives every
+  // spelling of one variable the same spans; keep each span once.
+  const canonicalTakeovers = (
+    takeoversByName: NonNullable<Scope['typeBindingTakeovers']>,
+  ): Map<string, TypeBindingTakeover[]> => {
+    const out = new Map<string, TypeBindingTakeover[]>();
+    const seen = new Map<string, Set<string>>();
+    for (const [name, takeovers] of takeoversByName) {
+      const key = canonicalName(name);
+      const list = out.get(key) ?? [];
+      let spans = seen.get(key);
+      if (spans === undefined) seen.set(key, (spans = new Set()));
+      for (const takeover of takeovers) {
+        const { from, until, declaration: d } = takeover;
+        const span =
+          `${from.startLine}:${from.startCol}-${until?.startLine}:${until?.startCol}` +
+          `@${d.startLine}:${d.startCol}-${d.endLine}:${d.endCol}`;
+        if (spans.has(span)) continue;
+        spans.add(span);
+        list.push(
+          takeover.type === undefined
+            ? takeover
+            : { ...takeover, type: canonicalType(takeover.type) },
+        );
+      }
+      out.set(key, list);
+    }
+    for (const list of out.values())
+      list.sort((a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol);
+    return out;
+  };
   const receiverChain = (value: string): string | undefined => {
     const decoded = decodeReceiverChain(value);
     if (!decoded) return value;
@@ -96,17 +136,11 @@ export function canonicalizeBindings(
       lexicalNames: scope.lexicalNames && new Set([...scope.lexicalNames].map(canonicalName)),
       nameClaims: scope.nameClaims?.map((claim) => ({ ...claim, name: canonicalName(claim.name) })),
       typeBindings: new Map(
-        [...scope.typeBindings].map(([name, type]) => [
-          canonicalName(name),
-          {
-            ...type,
-            rawName: canonicalName(type.rawName),
-            ...(type.declaredSpelling
-              ? { declaredSpelling: canonicalName(type.declaredSpelling) }
-              : {}),
-          },
-        ]),
+        [...scope.typeBindings].map(([name, type]) => [canonicalName(name), canonicalType(type)]),
       ),
+      ...(scope.typeBindingTakeovers
+        ? { typeBindingTakeovers: canonicalTakeovers(scope.typeBindingTakeovers) }
+        : {}),
     })),
     parsedImports: parsed.parsedImports.map(canonicalImport),
     referenceSites: parsed.referenceSites.map((site) => {

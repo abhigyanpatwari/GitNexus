@@ -157,3 +157,39 @@ export function resetChain(repo: Key | Other | Value, replacement: Key | Other |
     else repo.save();
   }
 }
+// A write keeps a non-union declared type: every call below is Base.run.
+// TypeScript narrows on assignment only when the declared type is a union, so
+// after `value = new Second()` tsc still types `value` as `Base` (a
+// Second-only method is TS2339). controls.test.mjs checks this against tsc.
+export function declaredWrite(value: Base) {
+  value = new Second();
+  value.run();
+}
+function makeSecond(): Second { return new Second(); }
+export function declaredCallWrite(value: Base) {
+  value = makeSecond();
+  value.run();
+}
+export function declaredAliasWrite(value: Base, other: Second) {
+  value = other;
+  value.run();
+}
+export function declaredBranchWrite(value: Base, flag: boolean) {
+  if (flag) {
+    value = new Second();
+  }
+  value.run();
+}
+export function declaredLoopWrite(value: Base, values: Second[]) {
+  for (value of values) {}
+  value.run();
+}
+// `var` redeclares the parameter: one variable, which keeps its declared Base.
+export function declaredVarRedeclare(value: Base) {
+  var value = new Second();
+  value.run();
+}
+export function declaredForVarRedeclare(value: Base, values: Second[]) {
+  for (var value of values) {}
+  value.run();
+}

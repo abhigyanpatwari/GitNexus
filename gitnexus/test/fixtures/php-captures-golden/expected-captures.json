@@ -45,7 +45,7 @@
   },
   "php-anonymous-class/anon.php": {
     "captureGroups": 5,
-    "digest": "0628d6520b02da49ace196f582704c3ffe88aadb3ea20cff642699aa122d5f7f"
+    "digest": "938b0ee6a0d2eeb93ac02092cba0c6df0a252dfef7f2aaf433f273378548b9f6"
   },
   "php-app/app/Contracts/Loggable.php": {
     "captureGroups": 8,
@@ -149,7 +149,7 @@
   },
   "php-coverage/enum-and-anon.php": {
     "captureGroups": 9,
-    "digest": "83318a2833a16be704f15c2a32c0bbc9cfe0aacf693d1b82413a2eabf5ffed24"
+    "digest": "a93a669b4f70bfed6926bba39e3433b6b04a89ce41bcad14427f5f0d3e95124d"
   },
   "php-coverage/multi-import.php": {
     "captureGroups": 7,
@@ -197,11 +197,11 @@
   },
   "php-foreach-call-expr/main.php": {
     "captureGroups": 11,
-    "digest": "ce332b01f1bbdfaf0e03a3d77f7f708e9f7e5fd41eaa795be8fd2584ab86711a"
+    "digest": "b2b0f855d37a2df864933c57082d1e699806e2e2c082055c7e925a6ed80be360"
   },
   "php-foreach-generic/App.php": {
     "captureGroups": 18,
-    "digest": "150b1244810ad7cc2f6125e3ac2ad945f40222797905c8db3a142da813a5a200"
+    "digest": "ada385966d8e1d7dfb0627f537b611ab6bfd20ca1d5595dcd6c5122ccafb8a48"
   },
   "php-foreach-generic/Repo.php": {
     "captureGroups": 15,
@@ -213,7 +213,7 @@
   },
   "php-foreach-loop/App.php": {
     "captureGroups": 11,
-    "digest": "64409c5307bc7d29f9107867358dc1c46a8de901c31fcc67d017353903331de4"
+    "digest": "768f8f4ddccd7700ec05db8237b76ea7542f70c55d90ecc1269d9098c40a49a9"
   },
   "php-foreach-loop/Repo.php": {
     "captureGroups": 15,
@@ -225,7 +225,7 @@
   },
   "php-foreach-member-access/App.php": {
     "captureGroups": 14,
-    "digest": "44e6f810de40d566b5c909d91dcc50de5282fde2f597bf38302edbcb8d825ca3"
+    "digest": "faaeb32e02ec9cccd443b1bb55c963b5d0cfae291f80314493cefbdaec18935c"
   },
   "php-foreach-member-access/Repo.php": {
     "captureGroups": 15,
@@ -345,7 +345,7 @@
   },
   "php-nested-function/main.php": {
     "captureGroups": 13,
-    "digest": "7fab180036a0224560d1be1f980e720aed1f0ac145b31bdda2db3ff30dd2df4f"
+    "digest": "c96e9a5b486fa18a073e307c2587eb6f237bfa8fe7180869faca94618be69fab"
   },
   "php-nested-function/other.php": {
     "captureGroups": 5,

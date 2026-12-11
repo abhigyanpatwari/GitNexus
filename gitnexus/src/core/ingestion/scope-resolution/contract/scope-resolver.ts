@@ -1861,6 +1861,10 @@ export interface ScopeResolver {
     allFilePaths: ReadonlySet<string>,
     /** Written arguments when resolving an inline call; absent for stored type facts. */
     argumentsText?: string,
+    /** Where the call is read, when the site knows it, so a name bound over
+     *  only part of a scope (`Scope.typeBindingTakeovers`) is placed against
+     *  the call. Absent ⇒ the provider cannot place the call. */
+    lookupPosition?: TypeRef['lookupPosition'],
   ) => SymbolDefinition | undefined;
 
   /**

@@ -935,7 +935,11 @@ function emitReceiverBoundCallsInPass(
     options.allFilePaths,
   );
   const bindsQualifiedCallable = (typeRef: TypeRef): boolean => {
-    const definition = resolveProviderQualifiedCallee?.(typeRef.rawName, typeRef.declaredAtScope);
+    const definition = resolveProviderQualifiedCallee?.(
+      typeRef.rawName,
+      typeRef.declaredAtScope,
+      typeRef.lookupPosition,
+    );
     return definition !== undefined && CALLABLE_TYPES.has(definition.type);
   };
   // A class-like def NESTED in `owner` (`A.Item` inside `A`): its qualified

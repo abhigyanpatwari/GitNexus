@@ -27,8 +27,10 @@ export function interpretGoImport(captures: CaptureMatch): ParsedImport | null {
 
 export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBinding | null {
   const name = captures['@type-binding.name']?.text;
-  const type = captures['@type-binding.type']?.text;
-  if (name === undefined || type === undefined) return null;
+  const written = captures['@type-binding.type']?.text;
+  if (name === undefined || written === undefined) return null;
+  // Read, and kept, in gofmt's spacing; see `canonicalGoTypeSpelling`.
+  const type = canonicalGoTypeSpelling(written);
 
   let source: TypeRef['source'] = 'annotation';
   let normalizedType: string;
@@ -86,19 +88,187 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     normalizedType = normalizeGoTypeName(type);
   }
 
-  return { boundName: name, rawTypeName: normalizedType, source };
+  return {
+    boundName: name,
+    rawTypeName: normalizedType,
+    ...(type === written.trim() ? {} : { declaredSpelling: type }),
+    source,
+  };
 }
 
-/** Shallow `map[K]V` spelling match — the key is anything up to the first `]`,
- *  so a nested map key (`map[map[a]b]V`) is deliberately NOT recognised. Held
- *  in one place so the capture-side normalizers and the resolver's element-type
- *  hook cannot drift on what counts as a map spelling. */
-const GO_MAP_VALUE_RE = /^map\[[^\]]+\]\s*(.+)$/;
+// A character of an identifier. Reads go by UTF-16 unit, so half of a
+// supplementary letter (`𐐀`) counts too: outside strings, which the reads
+// skip, Go allows such a character only in an identifier.
+const GO_WORD_CHAR_RE = /[\p{L}\p{Nd}_\uD800-\uDFFF]/u;
+const GO_SPACE_RE = /\s/;
+
+/** `text` ends with the keyword `keyword`, not with a longer identifier. */
+function endsWithGoKeyword(text: string, keyword: string): boolean {
+  return (
+    text.endsWith(keyword) && !GO_WORD_CHAR_RE.test(text.charAt(text.length - keyword.length - 1))
+  );
+}
+
+/**
+ * Whether gofmt puts a space where the source has whitespace, between `before`
+ * (the last characters written) and `after` (the next ones). Never inside
+ * brackets or parentheses, after a `*` or a `]`, around a qualifier's `.`,
+ * before a `,`, between `map`, `func`, `struct` or `interface` and what opens
+ * it, or between a channel keyword and its arrow. Nor before a type's
+ * arguments (`Box [int]`); inside a signature or struct (`depth > 0`) a name
+ * may come before an array or slice type (`a []T`). One space
+ * everywhere else: between two words, after a `,`, `;` or `)`, inside a
+ * struct's braces, after a channel keyword.
+ */
+function gofmtKeepsSpace(before: string, after: string, depth: number): boolean {
+  const last = before.charAt(before.length - 1);
+  const next = after.charAt(0);
+  if (last === '' || next === '') return false;
+  if (next === '}') return !'[({'.includes(last);
+  if ('[(*.]'.includes(last) || ']),;{'.includes(next)) return false;
+  if (next === '.') return after.startsWith('...');
+  if (next === '[') {
+    if (endsWithGoKeyword(before, 'chan')) return true;
+    if (endsWithGoKeyword(before, 'map')) return false;
+    if (!GO_WORD_CHAR_RE.test(last)) return true;
+    // Inside a signature or struct a name may come before an array or slice
+    // type (`a []T`), whose element follows the `]`; type arguments end the
+    // type (`a Box [int]`, then `,` or `)`).
+    return depth > 0 && !closesTypeArguments(after);
+  }
+  if (next === '(') return !endsWithGoKeyword(before, 'func');
+  if (before.endsWith('<-') && !before.endsWith('chan<-')) {
+    return !(after.startsWith('chan') && !GO_WORD_CHAR_RE.test(after.charAt(4)));
+  }
+  return !(next === '<' && endsWithGoKeyword(before, 'chan') && !before.endsWith('<-chan'));
+}
+
+/**
+ * Whether the brackets `after` opens are a type's arguments: nothing but the
+ * end of a parameter, field or type follows their `]`.
+ */
+function closesTypeArguments(after: string): boolean {
+  let depth = 0;
+  for (let index = 0; index < after.length; index++) {
+    const char = after.charAt(index);
+    // A string or rune in an array length (`[len("]")]int`) holds no bracket.
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+      while (end < after.length && after.charAt(end) !== char)
+        end += char !== '`' && after.charAt(end) === '\\' ? 2 : 1;
+      index = end;
+      continue;
+    }
+    if (char === '[') depth++;
+    else if (char === ']' && --depth === 0) {
+      const rest = after.slice(index + 1).trimStart();
+      return rest === '' || ',)]};'.includes(rest.charAt(0));
+    }
+  }
+  return false;
+}
+
+/**
+ * `text` in gofmt's spacing (#4483). Go allows whitespace between any two
+ * tokens, but the map, slice, channel, func and qualifier matchers here and in
+ * `range-binding.ts` read the spellings gofmt writes: `map [K]V` was no map to
+ * them. So a type binding's spelling is put in that form once, where it
+ * enters: the whitespace gofmt never writes goes (`map [K] V` reads `map[K]V`,
+ * `[ ]T` reads `[]T`, `<- chan T` reads `<-chan T`, `* pkg . T` reads
+ * `*pkg.T`), any other run of whitespace becomes one space, and a channel
+ * keyword gets the space gofmt puts before its element (`chan<-T` reads
+ * `chan<- T`). A spelling gofmt wrote comes back unchanged.
+ */
+export function canonicalGoTypeSpelling(text: string): string {
+  const source = text.trim();
+  if (!/\s|chan/.test(source)) return source;
+  const out: string[] = [];
+  // The last characters written: enough to read `chan<-` and what precedes it.
+  let tail = '';
+  const write = (chunk: string): void => {
+    out.push(chunk);
+    tail = (tail + chunk).slice(-8);
+  };
+  // Open parentheses and braces: inside a signature or a struct.
+  let depth = 0;
+  for (let index = 0; index < source.length; index++) {
+    const char = source.charAt(index);
+    // A string or rune (`[len("a  b")]int`) is copied as written.
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+      while (end < source.length && source.charAt(end) !== char)
+        end += char !== '`' && source.charAt(end) === '\\' ? 2 : 1;
+      write(source.slice(index, end + 1));
+      index = end;
+      continue;
+    }
+    if (GO_SPACE_RE.test(char)) {
+      let end = index + 1;
+      while (end < source.length && GO_SPACE_RE.test(source.charAt(end))) end++;
+      if (gofmtKeepsSpace(tail, source.slice(end), depth)) write(' ');
+      index = end - 1;
+      continue;
+    }
+    if (char === '(' || char === '{') depth++;
+    else if ((char === ')' || char === '}') && depth > 0) depth--;
+    write(char);
+    const next = source.charAt(index + 1);
+    if (next === '' || GO_SPACE_RE.test(next)) continue;
+    if (
+      (tail.endsWith('chan<-') && endsWithGoKeyword(tail.slice(0, -2), 'chan')) ||
+      (endsWithGoKeyword(tail, 'chan') && '*[('.includes(next))
+    ) {
+      write(' ');
+    }
+  }
+  return out.join('');
+}
+
+/**
+ * The value of a `map[K]V` spelling: what follows the key's closing `]`. It may
+ * span lines: a raw string in an array length (`[len(\`a<newline>b\`)]T`) is
+ * kept as written.
+ */
+const GO_MAP_VALUE_RE = /^\s*([\s\S]+)$/;
+
+/**
+ * The key and value spellings of a `map[K]V` spelling, trimmed, or `undefined`
+ * when `text` is not one. The key ends at the `]` that balances `map[`, so a
+ * key that is itself bracketed (`map[Box[int]]V`, `map[[2]int]V`) keeps its
+ * brackets and the value stays `V`. Held in one place so the capture-side
+ * normalizers, the resolver's element-type hook and the range-variable typing
+ * cannot drift on what counts as a map spelling.
+ */
+export function goMapTypeParts(
+  text: string,
+): { readonly key: string; readonly value: string } | undefined {
+  if (!text.startsWith('map[')) return undefined;
+  let depth = 0;
+  for (let index = 3; index < text.length; index++) {
+    const char = text[index];
+    // A string or rune in an array length (`[len("]")]int`) holds no bracket.
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+      while (end < text.length && text[end] !== char)
+        end += char !== '`' && text[end] === '\\' ? 2 : 1;
+      if (end >= text.length) return undefined;
+      index = end;
+      continue;
+    }
+    if (char === '[') depth++;
+    else if (char === ']' && --depth === 0) {
+      const key = text.slice(4, index);
+      const value = GO_MAP_VALUE_RE.exec(text.slice(index + 1));
+      if (key.length === 0 || value === null) return undefined;
+      return { key: key.trim(), value: value[1].trim() };
+    }
+  }
+  return undefined;
+}
 
 /** `map[K]V` → `V`, trimmed. `undefined` when `text` is not a map spelling. */
 export function goMapValueType(text: string): string | undefined {
-  const match = GO_MAP_VALUE_RE.exec(text);
-  return match === null ? undefined : match[1].trim();
+  return goMapTypeParts(text)?.value;
 }
 
 export function normalizeGoTypeName(text: string): string {

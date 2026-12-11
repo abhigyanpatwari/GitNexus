@@ -59,6 +59,7 @@ import {
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
+import { parameterBranchArms, type BranchArm } from './branch-arms.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -165,6 +166,8 @@ export function emitPythonScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+
+    narrowForTargetAnchor(grouped, nodeMap['@type-binding.alias']);
 
     const bareRead = nodeMap['@reference.read.identifier'];
     if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
@@ -352,17 +355,216 @@ export function emitPythonScopeCaptures(
             !dependsCalleeSites.has(`${value.range.startLine}:${value.range.startCol}`)
           );
         });
-  const lexicalCaptures = applyPythonLexicalBindings(
-    references,
+  const lexicalCaptures = confineBranchRebindings(
+    applyPythonLexicalBindings(
+      references,
+      tree.rootNode,
+      filePath,
+      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+    ),
     tree.rootNode,
-    filePath,
-    notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
   );
   if (notebookSegments !== undefined) {
     return lexicalCaptures.map((match) => remapCaptureMatch(match, notebookSegments));
   }
   return lexicalCaptures;
 }
+
+/**
+ * Anchor a for-loop target's type binding on the loop header (`for l in xs`)
+ * instead of the whole `for_statement` (#4483). A binding that reuses a
+ * parameter's name owns it from the end of its anchor; anchored on the whole
+ * loop, the body still read the parameter. A target that rebinds a parameter
+ * is typed only in the loop body: the loop may run zero times, so it
+ * continues untyped after it (`confineBranchRebindings`). The header still
+ * holds the target, so the target's name claim keeps matching the fact.
+ */
+function narrowForTargetAnchor(grouped: Record<string, Capture>, alias: SyntaxNode | undefined) {
+  if (alias?.type !== 'for_statement') return;
+  const left = alias.childForFieldName('left');
+  const right = alias.childForFieldName('right');
+  if (left === null || right === null) return;
+  grouped['@type-binding.alias'] = {
+    name: '@type-binding.alias',
+    range: {
+      startLine: alias.startPosition.row + 1,
+      startCol: alias.startPosition.column,
+      endLine: right.endPosition.row + 1,
+      endCol: right.endPosition.column,
+    },
+    text: `for ${left.text} in ${right.text}`,
+  };
+}
+
+/** Anchors of a local's type binding; parameters, returns and receivers are not rebindings. */
+const LOCAL_BINDING_TAGS = [
+  '@type-binding.constructor',
+  '@type-binding.alias',
+  '@type-binding.annotation',
+] as const;
+const NON_LOCAL_BINDING_TAGS = [
+  '@type-binding.parameter',
+  '@type-binding.return',
+  '@type-binding.self',
+  '@type-binding.cls',
+  '@type-binding.uncertain-receiver',
+  '@type-binding.instance-field',
+] as const;
+
+/**
+ * Confine the type fact of a parameter's rebinding to the branch arm that
+ * holds it (#4483; see `branch-arms.ts`). The fact owns the name to the end
+ * of its arm (`@type-binding.extent`), so later sibling arms keep the
+ * parameter. After the statement that joins the arms
+ * (`@type-binding.resume`) the arm may not have run, so the name continues
+ * with no type (`@type-binding.untyped`): neither the parameter's nor the
+ * arm's. Only when every arm of a branch that always runs one, and reaches
+ * the join, ends by assigning the name the same way does the type continue
+ * past the join. An arm that jumps out continues only where the jump lands,
+ * and untyped in the handlers and `finally` of each `try` body it leaves and
+ * in the `finally` of each handler or `else` it leaves.
+ * A `try` body's handlers and `finally` read the name untyped; its `else`,
+ * and the code past the `try` when no handler finishes normally, keep the
+ * type. A loop body that runs again with the rebinding's value reads the
+ * name untyped from where each iteration starts (`loopsFrom`).
+ */
+function confineBranchRebindings(
+  matches: readonly CaptureMatch[],
+  root: SyntaxNode,
+): readonly CaptureMatch[] {
+  const rebindings = new Map<CaptureMatch, { declaration: SyntaxNode; splits: BranchArm[] }>();
+  // What each rebinding declaration's matches bind, to compare settling arms.
+  const boundTypes = new Map<number, Set<string>>();
+  for (const match of matches) {
+    const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
+    const name = match['@type-binding.name']?.text;
+    const anchor = tag === undefined ? undefined : match[tag];
+    if (
+      anchor === undefined ||
+      name === undefined ||
+      NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
+    )
+      continue;
+    const { range } = anchor;
+    const declaration = root.descendantForPosition(
+      { row: range.startLine - 1, column: range.startCol },
+      { row: range.endLine - 1, column: range.endCol },
+    );
+    const splits = parameterBranchArms(declaration, name);
+    if (splits.length === 0) continue;
+    rebindings.set(match, { declaration, splits });
+    let bound = boundTypes.get(declaration.id);
+    if (bound === undefined) boundTypes.set(declaration.id, (bound = new Set()));
+    bound.add(`${tag}=${match['@type-binding.type']?.text ?? ''}`);
+  }
+  if (rebindings.size === 0) return matches;
+  const typeKeys = new Map<number, string | undefined>();
+  const boundType = (declaration: SyntaxNode): string | undefined => {
+    if (typeKeys.has(declaration.id)) return typeKeys.get(declaration.id);
+    const bound = boundTypes.get(declaration.id);
+    const key = bound === undefined ? undefined : [...bound].sort().join('\n');
+    typeKeys.set(declaration.id, key);
+    return key;
+  };
+  // The same text binds the same type in every arm only while no name it
+  // reads is rebound in the branch: `p = u` after `u = A()` in one arm and
+  // `u = B()` in the other binds two types. `parameterBranchArms` sets
+  // `rebinds` with every `settledBy`; with no such check, nothing settles.
+  const settles = ({ settledBy, rebinds }: BranchArm): boolean => {
+    if (settledBy === undefined || rebinds === undefined) return false;
+    const first = boundType(settledBy[0]!);
+    if (first === undefined || !settledBy.every((node) => boundType(node) === first)) return false;
+    return !first
+      .split('\n')
+      .flatMap((entry) => entry.slice(entry.indexOf('=') + 1).match(TYPE_NAME_PATTERN) ?? [])
+      .some((name) => rebinds(name));
+  };
+
+  const out: CaptureMatch[] = [];
+  for (const match of matches) {
+    const rebinding = rebindings.get(match);
+    if (rebinding === undefined) {
+      out.push(match);
+      continue;
+    }
+    const { declaration, splits } = rebinding;
+    out.push({
+      ...match,
+      '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0]!.arm),
+    });
+    // Each continuation carries only the binding, never the match's other facts.
+    const binding: Record<string, Capture> = {};
+    for (const [key, capture] of Object.entries(match))
+      if (
+        key.startsWith('@type-binding.') ||
+        key.startsWith('@type.') ||
+        key.startsWith('@binding.')
+      )
+        binding[key] = capture;
+    /** The binding again from the end of `from` to the end of `until`. */
+    const resume = (from: SyntaxNode, typed: boolean, until: SyntaxNode | undefined): void => {
+      out.push({
+        ...binding,
+        '@type-binding.resume': nodeToCapture('@type-binding.resume', from),
+        ...(typed
+          ? {}
+          : { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', from, '') }),
+        ...(until === undefined
+          ? {}
+          : { '@type-binding.extent': nodeToCapture('@type-binding.extent', until) }),
+      });
+    };
+    // Whether the value reaching the current join is still this declaration's.
+    let typed = true;
+    for (let index = 0; index < splits.length; index++) {
+      const split = splits[index]!;
+      const outer = splits[index + 1]?.arm;
+      // A jump took the rebinding past this join. A `try` body's handlers and
+      // `finally` still follow it: something before the jump can raise.
+      if (split.escapes) {
+        if (split.tryBody !== undefined) resume(split.arm, false, split.join);
+        // One out of a handler or the `else` still runs the `finally`.
+        else if (split.final !== undefined) resume(split.join, false, split.final);
+        continue;
+      }
+      // The loop runs its body again with this value: the body before the
+      // rebinding (and a `while` condition) reads either value.
+      if (split.loopsFrom !== undefined) resume(split.loopsFrom, false, split.arm);
+      // A jump landed here: from now on the name is one of several values.
+      if (split.landed) typed = false;
+      const body = split.tryBody;
+      if (body !== undefined) {
+        if (!typed) {
+          resume(split.arm, false, outer);
+          continue;
+        }
+        // A later binding in the body leaves the value a completed body ends with.
+        if (!body.lastWrite) break;
+        // A handler can follow any part of the body; the `else` only all of it.
+        if (body.handlers !== undefined) resume(split.arm, false, body.handlers);
+        if (body.orElse !== undefined && body.handlers !== undefined)
+          resume(body.handlers, true, body.orElse);
+        if (body.final !== undefined)
+          resume(body.orElse ?? body.handlers ?? split.arm, false, body.final);
+        // The `else` or `finally` rebinds the name: its declarations decide past the `try`.
+        if (body.after === undefined) break;
+        typed = body.after === 'typed';
+        resume(split.join, typed, outer);
+        continue;
+      }
+      const settled = settles(split);
+      // The last arm's assignment carries the settled type past the join; it
+      // is the latest declaration there, so the name's claim agrees.
+      if (settled && split.settledBy![split.settledBy!.length - 1]!.id !== declaration.id) break;
+      typed = settled;
+      resume(split.join, settled, outer);
+    }
+  }
+  return out;
+}
+
+/** The names a written type reads (`models.User`, `list[User]`, `"User"`). */
+const TYPE_NAME_PATTERN = /[\p{L}_][\p{L}\p{N}_]*/gu;
 
 function resolveNotebookCaptureSource(
   sourceText: string,

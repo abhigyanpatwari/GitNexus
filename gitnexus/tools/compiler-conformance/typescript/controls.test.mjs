@@ -885,3 +885,24 @@ test('module ownership exposes conflict candidates and marks erased file depende
     assert.match(edge?.reason ?? '', /\(type-only\)/);
   }
 });
+
+test('a write to a parameter with a non-union declared type keeps the declared target', () => {
+  // Assignment narrowing applies only to union declared types: after
+  // `value = new Second()` a `value: Base` parameter is still Base, so the
+  // checker resolves `value.run()` to Base.run, not to Second's override.
+  const project = path.resolve(root, '../typescript-instanceof-boundaries');
+  const lines = readFileSync(path.join(project, 'entry.ts'), 'utf8').split('\n');
+  const line = (prefix) => {
+    const index = lines.findIndex((text) => text.startsWith(prefix));
+    assert.notEqual(index, -1, prefix);
+    return index + 1;
+  };
+  const run = (owner) => JSON.stringify([`entry.ts#${line(`class ${owner} `)}:0`, false, 'run']);
+  const { edges } = compilerReport(project).CALLS;
+  for (const name of ['declaredWrite', 'declaredCallWrite', 'declaredAliasWrite']) {
+    const from = `entry.ts#${line(`export function ${name}(`)}:7`;
+    const targets = edges.filter((edge) => edge.from === from).map(({ to }) => to);
+    assert.ok(targets.includes(run('Base')), name + ' calls Base.run');
+    assert.ok(!targets.includes(run('Second')), name + ' never calls Second.run');
+  }
+});
