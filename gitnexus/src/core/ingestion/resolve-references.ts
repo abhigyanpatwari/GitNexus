@@ -524,7 +524,7 @@ function lookupForSite(
     case 'call': {
       const opts: Parameters<MethodRegistry['lookup']>[2] = {
         ...lookupOptions,
-        ...(site.arity !== undefined ? { callsite: { arity: site.arity } } : {}),
+        ...(site.arity !== undefined ? { callsite: site } : {}),
         ...(site.explicitReceiver !== undefined ? { explicitReceiver: site.explicitReceiver } : {}),
       };
       return methodRegistry.lookup(site.name, lookupScope, opts);

@@ -749,6 +749,33 @@ function pass2AttachDeclarations(
   }
 }
 
+function parameterBindingCapture(
+  match: CaptureMatch,
+): Pick<SymbolDefinition, 'parameterNames' | 'requiredParameterNames' | 'variadicParameter'> {
+  const parameterNames = parseJsonStringArrayCapture(match['@declaration.parameter-names']);
+  const requiredParameterNames = parseJsonStringArrayCapture(
+    match['@declaration.required-parameter-names'],
+  );
+  const labels = {
+    ...(parameterNames && { parameterNames }),
+    ...(requiredParameterNames && { requiredParameterNames }),
+  };
+  const index = parseIntCapture(match['@declaration.variadic-index']);
+  const name = match['@declaration.variadic-name']?.text;
+  if (index === undefined || !name) return labels;
+  const requiredAfter = parseJsonStringArrayCapture(match['@declaration.required-after-vararg']);
+  const trailingLambdaName = match['@declaration.trailing-lambda-name']?.text;
+  return {
+    ...labels,
+    variadicParameter: {
+      index,
+      name,
+      ...(requiredAfter && { requiredAfter }),
+      ...(trailingLambdaName && { trailingLambdaName }),
+    },
+  };
+}
+
 function buildDefFromDeclarationMatch(
   match: CaptureMatch,
   anchor: { readonly name: string; readonly range: Range; readonly text: string },
@@ -826,6 +853,7 @@ function buildDefFromDeclarationMatch(
     ...(literalMemberName !== undefined ? { literalMemberName } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
+    ...parameterBindingCapture(match),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
@@ -1442,6 +1470,38 @@ function typeBindingStrength(source: TypeRef['source']): number {
 
 // ─── Pass 5: collect reference sites ───────────────────────────────────────
 
+function argumentBindingCapture(
+  match: CaptureMatch,
+): Pick<
+  ReferenceSite,
+  | 'namedArguments'
+  | 'namedArgumentPositions'
+  | 'hasTrailingLambda'
+  | 'singleScalarLiteral'
+  | 'spreadArguments'
+> {
+  const namedArguments = parseJsonStringArrayCapture(match['@reference.named-arguments']);
+  const positions = parseJsonCapture(match['@reference.named-argument-positions']);
+  const spreadCount = parseIntCapture(match['@reference.spread-count']);
+  return {
+    ...(namedArguments && { namedArguments }),
+    ...(Array.isArray(positions) &&
+      positions.length === namedArguments?.length &&
+      positions.every(Number.isSafeInteger) && { namedArgumentPositions: positions }),
+    ...(match['@reference.trailing-lambda'] && { hasTrailingLambda: true }),
+    ...(match['@reference.single-scalar-literal'] && { singleScalarLiteral: true }),
+    ...(spreadCount
+      ? {
+          spreadArguments: {
+            count: spreadCount,
+            firstPositional: parseIntCapture(match['@reference.first-positional-spread']),
+            names: parseJsonStringArrayCapture(match['@reference.named-spreads']),
+          },
+        }
+      : {}),
+  };
+}
+
 function pass5CollectReferences(
   matches: readonly CaptureMatch[],
   positionIndex: ReturnType<typeof buildPositionIndex>,
@@ -1572,6 +1632,7 @@ function pass5CollectReferences(
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...(arity !== undefined ? { arity } : {}),
+      ...argumentBindingCapture(match),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
       ...(receiverChain !== undefined ? { receiverChain } : {}),
@@ -2105,6 +2166,19 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.operator',
   '@reference.arity',
   '@reference.parameter-types',
+  '@reference.spread-count',
+  '@reference.first-positional-spread',
+  '@reference.named-spreads',
+  '@declaration.parameter-names',
+  '@declaration.required-parameter-names',
+  '@declaration.variadic-index',
+  '@declaration.variadic-name',
+  '@reference.named-arguments',
+  '@reference.named-argument-positions',
+  '@reference.trailing-lambda',
+  '@reference.single-scalar-literal',
+  '@declaration.required-after-vararg',
+  '@declaration.trailing-lambda-name',
   '@reference.parameter-type-classes',
   '@declaration.tuple-constructor-arity',
   '@declaration.value-namespace-restrictions',

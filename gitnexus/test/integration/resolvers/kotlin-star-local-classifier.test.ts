@@ -1,0 +1,291 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ParsedFile } from 'gitnexus-shared';
+import { emitKotlinScopeCaptures } from '../../../src/core/ingestion/languages/kotlin/captures.js';
+import {
+  applyKotlinCaptureSideChannel,
+  collectKotlinCaptureSideChannel,
+} from '../../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
+import {
+  getKotlinClassifierEntries,
+  setKotlinClassifierEntries,
+} from '../../../src/core/ingestion/languages/kotlin/classifier-factories.js';
+import { getRelationships, useFixture } from './helpers.js';
+
+describe('Kotlin package-star functions beside closer classifiers', () => {
+  const provider = 'src/main/kotlin/factories/Provider.kt';
+  const caller = 'src/main/kotlin/app/Caller.kt';
+  const fixture = useFixture('kotlin-star-call-local-classifier', {
+    [provider]: `package factories
+fun Rebind(x: Int, y: Int, a: Int) = x + y + a
+fun Missing(required:String, optional:Int=0) = optional
+fun Build(optional: Int) = optional
+fun BuildSecond(optional: Int) = optional
+fun Mixed(first: Int, optional: Int) = first + optional
+fun CallbackBuild(first: Int) = first
+fun SpreadBuild(vararg xs: Int) = xs.size
+fun Abstract(size: Int) = size
+fun AbstractMatch(size: Int) = size
+fun Token(size: Int): String = "token:$size"
+fun Marker(size: Int): String = "marker:$size"
+fun Named(label: String) = label
+fun Prefer(size: Int): String = "star:$size"
+fun PreferDefault(size: Int): String = "star-default:$size"
+fun shout(size: Int): String = "star shout:$size"
+fun Dual(left: Int, right: Int): String = "$left:$right"
+fun Other(size: Int): String = "other:$size"
+fun Many(left: Int, right: Int): String = "star-many"
+fun Secondary(label: String) = label
+fun Secondary(left: Int, right: Int): String = "second:$left:$right"
+fun Spread(vararg values: Int): String = "spread"
+fun Make(size: Int): String = "make:$size"
+fun Assigned(size: Int): String = "assigned:$size"
+fun NestedOnly(size: Int): String = "nested-only:$size"
+`,
+    [caller]: `package app
+import factories.*
+class Rebind(val a: Int = 0, val b: Int, val c: Int)
+fun reboundFactory(): Int = Rebind(1, 2, a = 3)
+fun inOrderConstructor(): Rebind = Rebind(a = 1, 2, 3)
+class Missing(val required:Int,val optional:Int=0)
+fun missingBoth() = Missing(optional=1)
+class Build(val required: Int, val optional: Int = 0)
+class BuildSecond { constructor(required: Int, optional: Int = 0) {} }
+class Mixed(val first: Int, val required: Int, val optional: Int = 0)
+class CallbackBuild(val first: Int = 0, val done: () -> Int)
+class SpreadBuild(vararg val xs: Int, val done: () -> Int)
+abstract class Abstract
+abstract class AbstractMatch(val size: Int)
+fun callbackFactory() = CallbackBuild(first = 1)
+fun callbackConstructor() = CallbackBuild { 1 }
+fun spreadMissingTail(xs: IntArray) = SpreadBuild(*xs, 1)
+fun spreadWithTail(xs: IntArray) = SpreadBuild(*xs) { 1 }
+fun primaryOptional() = Build(optional = 1)
+fun secondaryOptional() = BuildSecond(optional = 2)
+fun mixedOptional() = Mixed(1, optional = 2)
+fun suppliesNamed() = Build(required = 1)
+fun suppliesMixed() = Mixed(first = 1, 2)
+fun abstractFactory() = Abstract(3)
+fun invalidAbstract() = AbstractMatch(4)
+class Token
+interface Marker
+class Named(val size: Int)
+class Prefer(val size: Int)
+class PreferDefault(val size: Int = 7)
+fun shout(size: Int): String = "local:$size"
+fun tokenDefault(): Token = Token()
+fun tokenFactory(): String = Token(1)
+fun markerFactory(): String = Marker(2)
+fun preferConstructor(): Prefer = Prefer(3)
+fun preferDefault(): PreferDefault = PreferDefault(4)
+fun preferEmptyDefault(): PreferDefault = PreferDefault()
+fun localCallable(): String = shout(5)
+class Dual(val count: Int)
+class Many(vararg val counts: Int)
+class Spread(val first: Int, vararg val rest: Int)
+class Secondary { constructor(size: Int) {} }
+fun interface Make { fun evaluate(size: Int): Int }
+class Assigned { companion object { operator fun invoke(size: Int): Int = size } }
+fun twoArities(): String { val ctor = Dual(1); return Dual(ctor.count, 2) }
+fun siblingFactory() = Other(3)
+fun spreadFactory(xs: IntArray) = Spread(*xs)
+fun spreadBeforeRequired(xs: IntArray) = Spread(*xs, 1)
+fun spreadConstructor(xs: IntArray) = Spread(1, *xs)
+fun keepVararg() = Many(4, 5)
+fun secondaryFactory() = Secondary(6, 7)
+fun keepSecondary() = Secondary(8)
+fun namedFactory(): String = Named(label = "ok")
+fun namedConstructor() = Named(size = 7)
+fun secondaryNamedFactory(): String = Secondary(label = "ok")
+fun secondaryNamedConstructor() = Secondary(size = 8)
+fun samFactory(): String = Make(1)
+fun samSigned(): String = Make((-2))
+fun samNamedFactory(): String = Make(size = 2)
+fun samValue(fn: (Int) -> Int) = Make(fn)
+fun samNamedLambda() = Make(function = { it })
+fun samParenthesized() = Make({ it })
+fun keepSam() = Make { it }
+fun keepInvoke() = Assigned(9)
+class Host { fun Marker(size: Int): String = "member:$size"; fun useMember() = Marker(10) }
+class NestedHost { fun NestedOnly(size: Int): String = "member:$size" }
+fun nestedMemberDoesNotShadow() = NestedOnly(11)
+`,
+    'src/main/kotlin/app/Neighbor.kt': `package app
+interface Other
+`,
+  });
+
+  it('uses the imported function only after excluding higher-priority constructors and callables', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      (edge) => edge.sourceFilePath === caller,
+    );
+    // Each caller/file pair distinguishes the imported function from a class,
+    // its companion's invoke, and a same-named local or member function.
+    expect(
+      calls
+        .filter((edge) => edge.targetFilePath === provider)
+        .map((edge) => [edge.source, edge.target])
+        .sort(),
+    ).toEqual([
+      ['abstractFactory', 'Abstract'],
+      ['callbackFactory', 'CallbackBuild'],
+      ['markerFactory', 'Marker'],
+      ['mixedOptional', 'Mixed'],
+      ['namedFactory', 'Named'],
+      ['nestedMemberDoesNotShadow', 'NestedOnly'],
+      ['primaryOptional', 'Build'],
+      ['reboundFactory', 'Rebind'],
+      ['samFactory', 'Make'],
+      ['samNamedFactory', 'Make'],
+      ['samSigned', 'Make'],
+      ['secondaryFactory', 'Secondary'],
+      ['secondaryNamedFactory', 'Secondary'],
+      ['secondaryOptional', 'BuildSecond'],
+      ['siblingFactory', 'Other'],
+      ['spreadBeforeRequired', 'Spread'],
+      ['spreadFactory', 'Spread'],
+      ['spreadMissingTail', 'SpreadBuild'],
+      ['tokenFactory', 'Token'],
+      ['twoArities', 'Dual'],
+    ]);
+    expect(
+      calls
+        .filter(
+          (edge) =>
+            edge.targetFilePath === caller && ['localCallable', 'useMember'].includes(edge.source),
+        )
+        .map((edge) => [edge.source, edge.target])
+        .sort(),
+    ).toEqual([
+      ['localCallable', 'shout'],
+      ['useMember', 'Marker'],
+    ]);
+  });
+});
+
+describe('Kotlin package-star factories beside private constructors', () => {
+  const provider = 'src/main/kotlin/factories/Provider.kt';
+  const caller = 'src/main/kotlin/app/Caller.kt';
+  const sibling = 'src/main/kotlin/app/Sibling.kt';
+  const fixture = useFixture('kotlin-star-private-constructors', {
+    [provider]: `package factories
+fun Primary(value: Int): String = "primary factory $value"
+fun Secondary(value: Int): String = "secondary factory $value"
+fun Secondary(value: String, extra: Int): String = "$value $extra"`,
+    [caller]: `package app
+import factories.*
+class Primary private constructor(val value: Int) {
+    fun insidePrimary(): Primary = Primary(1)
+    class Nested { fun insideNested(): Primary = Primary(2) }
+}
+class Secondary {
+    private constructor(value: Int)
+    constructor(value: String, extra: Int)
+    fun insideSecondary(): Secondary = Secondary(3)
+}
+fun outsidePrimary(): String = Primary(4)
+fun outsideSecondary(): String = Secondary(5)
+fun publicSecondary(): Secondary = Secondary("six", 6)`,
+    [sibling]: `package app
+import factories.*
+fun siblingPrimary(): String = Primary(7)`,
+  });
+
+  it('uses the star factory only where every matching constructor is inaccessible', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    expect(
+      calls
+        .filter((edge) => edge.targetFilePath === provider)
+        .map((edge) => [edge.source, edge.target])
+        .sort(),
+    ).toEqual([
+      ['outsidePrimary', 'Primary'],
+      ['outsideSecondary', 'Secondary'],
+      ['siblingPrimary', 'Primary'],
+    ]);
+  });
+});
+
+describe('Kotlin package-star factory overloads', () => {
+  const first = 'src/main/kotlin/one/Factories.kt';
+  const other = 'src/main/kotlin/two/Factories.kt';
+  const caller = 'src/main/kotlin/app/Overloads.kt';
+  const fixture = useFixture('kotlin-star-classifier-overloads', {
+    [first]: `package one
+fun Factory(size: Int) = size
+fun Same(size: Int) = size
+fun Unmatched(size: Int) = size`,
+    [other]: `package two
+fun Factory(left: Int, right: Int) = left + right
+fun Same(size: Int) = size`,
+    [caller]: `package app
+import one.*
+import two.*
+interface Factory
+interface Same
+interface Unmatched
+fun pickOne() = Factory(1)
+fun pickTwo() = Factory(1, 2)
+fun ambiguous() = Same(1)
+fun noMatch() = Unmatched(1, 2)`,
+  });
+
+  it('selects each applicable star overload and refuses ambiguous or inapplicable factories', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      (edge) => edge.sourceFilePath === caller,
+    );
+    expect(calls.map((edge) => [edge.source, edge.target, edge.targetFilePath]).sort()).toEqual([
+      ['pickOne', 'Factory', first],
+      ['pickTwo', 'Factory', other],
+    ]);
+  });
+});
+
+describe('Kotlin classifier worker facts', () => {
+  const file = 'src/main/kotlin/app/ClassifierShapes.kt';
+  afterEach(() => setKotlinClassifierEntries(file, []));
+
+  it('preserves constructor alternatives across serialization and drops proof missing from an older carrier', () => {
+    const source = [
+      'interface Marker',
+      'fun interface Mapper { fun map(value: Int): String }',
+      'class Empty',
+      'class Fixed(val value: Int, val optional: String = "")',
+      'class Many(val first: String, vararg val values: Int)',
+      'class Secondary { constructor(a: Int, b: Int) {} ; constructor(a: String) {} }',
+      'class WithCompanion { companion object { operator fun invoke(value: Int): Int = value } }',
+      'abstract class Parent',
+    ].join('\n');
+    emitKotlinScopeCaptures(source, file);
+    const payload = JSON.parse(JSON.stringify(collectKotlinCaptureSideChannel(file)));
+    setKotlinClassifierEntries(file, []);
+    applyKotlinCaptureSideChannel({ filePath: file, captureSideChannel: payload } as ParsedFile);
+    const byLine = Object.fromEntries(
+      getKotlinClassifierEntries(file).map(([position, shapes]) => [
+        position.split(':')[0],
+        shapes,
+      ]),
+    );
+    expect(byLine).toEqual({
+      1: [],
+      2: [{ min: 1, max: 1, names: ['function'], sam: true }],
+      3: [{ min: 0, max: 0, names: [] }],
+      4: [{ min: 1, max: 2, names: ['value', 'optional'], requiredNames: ['value'] }],
+      5: [
+        {
+          min: 1,
+          names: ['first', 'values'],
+          requiredNames: ['first'],
+          variadic: { index: 1, name: 'values' },
+        },
+      ],
+      6: [
+        { min: 2, max: 2, names: ['a', 'b'] },
+        { min: 1, max: 1, names: ['a'] },
+      ],
+      8: [{ min: 0, max: 0, names: [] }],
+    });
+    delete payload.classifiers;
+    applyKotlinCaptureSideChannel({ filePath: file, captureSideChannel: payload } as ParsedFile);
+    expect(getKotlinClassifierEntries(file)).toEqual([]);
+  });
+});

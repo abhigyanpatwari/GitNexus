@@ -1,0 +1,287 @@
+import type { ParsedFile, Range, Scope, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { isJvmSourceVisible } from '../jvm/source-visibility.js';
+import { kotlinUnprovenInheritance } from './qualified-callee.js';
+import { kotlinLambdaType } from './arity-metadata.js';
+import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
+import {
+  declarationPosition,
+  declarationVisibility,
+  getKotlinPackageFact,
+} from './package-facts.js';
+
+type Visibility = ReturnType<typeof declarationVisibility>;
+export interface KotlinLambdaFacts {
+  readonly declarations: [string, Visibility][];
+  readonly aliases: [string, Visibility, string][];
+  readonly tails: [string, string | true][];
+}
+
+export const kotlinLambdaFacts = new Map<string, KotlinLambdaFacts>();
+export function setKotlinLambdaFacts(file: string, facts: KotlinLambdaFacts): void {
+  if (facts.declarations.length || facts.aliases.length || facts.tails.length)
+    kotlinLambdaFacts.set(file, facts);
+  else kotlinLambdaFacts.delete(file);
+}
+// Resolve nominal types only when an outside lambda reaches that declaration.
+type Tail = string | false | undefined;
+const callableTails = new WeakMap<SymbolDefinition, Tail | (() => Tail)>();
+
+export function captureLambdaType(
+  facts: KotlinLambdaFacts,
+  node: SyntaxNode | undefined,
+  name: Range | undefined,
+): void {
+  if (!node || !name || node.hasError) return;
+  const position = declarationPosition(name);
+  const visibility = declarationVisibility(node);
+  if (node.type !== 'type_alias') {
+    if (node.children.some((child) => child.type === 'fun'))
+      facts.declarations.push([position, visibility]);
+    return;
+  }
+  const target = kotlinLambdaType(node);
+  if (target === true) facts.declarations.push([position, visibility]);
+  else if (target) facts.aliases.push([position, visibility, target]);
+}
+
+export function resolvedLambdaTailName(def: SymbolDefinition): Tail {
+  const tail = callableTails.get(def);
+  if (typeof tail !== 'function') return tail;
+  const result = tail();
+  callableTails.set(def, result);
+  return result;
+}
+
+const factsOf = (file: ParsedFile) =>
+  (file.captureSideChannel as KotlinCaptureSideChannel | undefined)?.lambdaTypes;
+
+function packageSpelling(file: ParsedFile, name: string): string | undefined {
+  const pkg = getKotlinPackageFact(file.filePath);
+  if (pkg?.status === 'known') return pkg.packageName ? pkg.packageName + '.' + name : name;
+}
+
+type Aliases = Map<string, SymbolDefinition[]>;
+
+/** The package-sibling index holds classes, while top-level aliases are owned
+ * by module scopes. Index them once by their exact package-qualified name. */
+function indexAliases(files: readonly ParsedFile[]): Aliases {
+  const aliases: Aliases = new Map();
+  for (const file of files) {
+    const module = file.scopes.find((scope) => scope.id === file.moduleScope);
+    for (const def of module?.ownedDefs ?? []) {
+      if (def.type !== 'TypeAlias' || !def.qualifiedName) continue;
+      const key = packageSpelling(file, def.qualifiedName);
+      if (!key) continue;
+      const bucket = aliases.get(key);
+      if (bucket) bucket.push(def);
+      else aliases.set(key, [def]);
+    }
+  }
+  return aliases;
+}
+
+function visibleAliases(file: ParsedFile, name: string, aliases: Aliases): SymbolDefinition[] {
+  if (name.includes('.')) return aliases.get(name) ?? [];
+  const imports = file.parsedImports.filter(
+    (entry) => 'localName' in entry && entry.localName === name,
+  );
+  if (imports.length) return imports.flatMap((entry) => aliases.get(entry.targetRaw) ?? []);
+  const own = aliases.get(packageSpelling(file, name) ?? '');
+  if (own) return own;
+  return file.parsedImports.flatMap((entry) =>
+    entry.kind === 'wildcard' ? (aliases.get(entry.targetRaw.slice(0, -1) + name) ?? []) : [],
+  );
+}
+
+function protectedTypeVisible(
+  def: SymbolDefinition,
+  from: Scope,
+  scopes: ScopeResolutionIndexes,
+): boolean | undefined {
+  if (!def.ownerId) return undefined;
+  // An absent base may itself derive from the protected type's owner.
+  let complete = true;
+  for (let scope: Scope | undefined = from; scope; scope = scopes.scopeTree.getParent(scope.id)) {
+    if (scope.kind !== 'Class') continue;
+    const owner = scope.ownedDefs.find((candidate) => isClassLike(candidate.type));
+    if (!owner) {
+      complete = false;
+      continue;
+    }
+    const ancestors = scopes.methodDispatch.mroFor(owner.nodeId);
+    if (owner.nodeId === def.ownerId || ancestors.includes(def.ownerId)) return true;
+    const unproven = kotlinUnprovenInheritance(scopes);
+    if (unproven.has(owner.nodeId) || ancestors.some((id) => unproven.has(id))) complete = false;
+  }
+  return complete ? false : undefined;
+}
+
+function isVisibleLambdaType(
+  def: SymbolDefinition,
+  from: Scope,
+  index: LambdaTypeIndex,
+  visiting = new Set<string>(),
+): boolean | undefined {
+  const position = def.nameRange && declarationPosition(def.nameRange);
+  const alias = position && index.aliasTargets.get(def.filePath)?.get(position);
+  const visibility =
+    (position && index.declarations.get(def.filePath)?.get(position)) ?? alias?.visibility;
+  if (!visibility) return false;
+  let visible: boolean | undefined;
+  if (visibility === 'protected') {
+    visible =
+      isJvmSourceVisible(from.filePath, def.filePath, 'public') &&
+      protectedTypeVisible(def, from, index.scopes);
+  } else {
+    visible =
+      from.filePath === def.filePath ||
+      (visibility !== 'private' && isJvmSourceVisible(from.filePath, def.filePath, visibility));
+  }
+  if (visible !== true || !alias) return visible;
+  if (visiting.has(def.nodeId)) return undefined;
+  const file = index.files.get(def.filePath);
+  const scope = file?.scopes.find((candidate) => candidate.id === file.moduleScope);
+  if (!file || !scope) return undefined;
+  visiting.add(def.nodeId);
+  const result = acceptsNominalType(alias.target, scope, def, file, index, visiting);
+  visiting.delete(def.nodeId);
+  return result;
+}
+
+interface LambdaTypeIndex {
+  readonly scopes: ScopeResolutionIndexes;
+  readonly aliases: Aliases;
+  readonly files: ReadonlyMap<string, ParsedFile>;
+  readonly declarations: ReadonlyMap<string, Map<string, Visibility>>;
+  readonly aliasTargets: ReadonlyMap<
+    string,
+    Map<string, { readonly visibility: Visibility; readonly target: string }>
+  >;
+}
+
+// These standard types have no lambda conversion. An unindexed external
+// nominal type may still be a SAM, so absence of a declaration gives no verdict.
+const nonCallableTypes = new Set(
+  [
+    ...[
+      'Boolean',
+      'Byte',
+      'Short',
+      'Int',
+      'Long',
+      'UByte',
+      'UShort',
+      'UInt',
+      'ULong',
+      'Float',
+      'Double',
+      'Char',
+    ].flatMap((type) => [`kotlin.${type}`, `kotlin.${type}Array`]),
+    'kotlin.Array',
+    'kotlin.String',
+    'kotlin.Number',
+    'kotlin.Nothing',
+    'kotlin.Unit',
+    'kotlin.text.StringBuilder',
+    'java.lang.StringBuilder',
+    ...[
+      'Collection',
+      'List',
+      'Set',
+      'Map',
+      'MutableCollection',
+      'MutableList',
+      'MutableSet',
+      'MutableMap',
+    ].map((type) => `kotlin.collections.${type}`),
+  ].flatMap((type) => [type, type.slice(type.lastIndexOf('.') + 1)]),
+);
+
+function acceptsNominalType(
+  name: string,
+  scope: Scope,
+  def: SymbolDefinition,
+  file: ParsedFile,
+  index: LambdaTypeIndex,
+  visiting = new Set<string>(),
+): boolean | undefined {
+  // Type inference may bind an unqualified type parameter to a function type.
+  if (def.typeParameters?.some((parameter) => parameter.name === name)) return undefined;
+  const claim = lookupNameClaim(scope.id, name, index.scopes, {
+    purpose: 'type',
+    position: def.nameRange,
+  });
+  if (claim.status === 'blocked') return undefined;
+  const candidates = claim.bindings.length
+    ? claim.bindings.map((ref) => ref.def)
+    : visibleAliases(file, name, index.aliases);
+  if (!candidates.length) {
+    if (claim.status !== 'absent') return undefined;
+    // Kotlin accepts a lambda wherever Any is expected, but keep the verdict
+    // unknown so a more specific callable overload can still outrank Any.
+    if (name === 'Any' || name === 'kotlin.Any') return undefined;
+    return nonCallableTypes.has(name) ? false : undefined;
+  }
+  const first = candidates[0];
+  return (
+    candidates.every((candidate) => candidate.nodeId === first.nodeId) &&
+    isVisibleLambdaType(first, scope, index, visiting)
+  );
+}
+
+function linkFileTails(
+  file: ParsedFile,
+  tails: ReadonlyMap<string, string | true>,
+  index: LambdaTypeIndex,
+): void {
+  for (const scope of file.scopes) {
+    for (const def of scope.ownedDefs) {
+      const name = def.nameRange && tails.get(declarationPosition(def.nameRange));
+      if (!name) continue;
+      const label = def.parameterNames?.at(-1);
+      if (!label) continue;
+      if (name === true) callableTails.set(def, label);
+      else
+        callableTails.set(def, () => {
+          const accepts = acceptsNominalType(name, scope, def, file, index);
+          if (accepts === undefined) return undefined;
+          return accepts ? label : false;
+        });
+    }
+  }
+}
+
+/** Resolve named tail types from the declaring file after imports and package
+ * siblings are available. Callsite files may have entirely different imports. */
+export function linkKotlinLambdaTypes(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+): void {
+  const pending = files.filter((file) => factsOf(file)?.tails.length);
+  if (
+    !pending.length ||
+    !files.some((file) => file.referenceSites.some((site) => site.hasTrailingLambda))
+  )
+    return;
+  const aliases = indexAliases(files);
+  const fileIndex = new Map(files.map((file) => [file.filePath, file]));
+  const declarations = new Map(
+    files.map((file) => [file.filePath, new Map(factsOf(file)?.declarations)]),
+  );
+  const aliasTargets = new Map(
+    files.map((file) => [
+      file.filePath,
+      new Map(
+        factsOf(file)?.aliases?.map(([position, visibility, target]) => [
+          position,
+          { visibility, target },
+        ]),
+      ),
+    ]),
+  );
+  const index = { scopes: indexes, aliases, files: fileIndex, declarations, aliasTargets };
+  for (const file of pending) linkFileTails(file, new Map(factsOf(file)?.tails), index);
+}

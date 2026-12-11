@@ -15,6 +15,7 @@ import {
   type TypeRef,
 } from 'gitnexus-shared';
 import { createEagerImportVisibility } from 'gitnexus-shared';
+import { kotlinArityCompatibility } from '../../../src/core/ingestion/languages/kotlin/arity.js';
 import { resolveReferenceSites } from '../../../src/core/ingestion/resolve-references.js';
 import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
@@ -714,6 +715,51 @@ describe('resolveReferenceSites', () => {
     expect(result.stats).toEqual({ sitesProcessed: 1, referencesEmitted: 1, unresolved: 0 });
     expect(result.referenceIndex.bySourceScope.get('scope:call')).toHaveLength(1);
     expect(result.referenceIndex.bySourceScope.get('scope:call')?.[0]?.toDef).toBe('def:User.save');
+  });
+
+  it('forwards Kotlin argument binding metadata to the registry arity filter', () => {
+    const owner = mkDef({ nodeId: 'User', type: 'Class', qualifiedName: 'User' });
+    const method = mkDef({
+      nodeId: 'User.save',
+      type: 'Method',
+      ownerId: 'User',
+      qualifiedName: 'User.save',
+      requiredParameterCount: 1,
+      variadicParameter: {
+        index: 0,
+        name: 'xs',
+        requiredAfter: ['done'],
+        trailingLambdaName: 'done',
+      },
+    });
+    const scope = mkScope({
+      id: 'scope:call',
+      parent: null,
+      typeBindings: { user: typeRef('User', 'scope:call') },
+    });
+    const shared: ReferenceSite = {
+      name: 'save',
+      atRange: range(1, 0, 1, 4),
+      inScope: scope.id,
+      kind: 'call',
+      explicitReceiver: { name: 'user' },
+      arity: 2,
+      spreadArguments: { count: 1, firstPositional: 0 },
+    };
+    const sites: ReferenceSite[] = [
+      { ...shared, namedArguments: ['done'] },
+      { ...shared, atRange: range(2, 0, 2, 4), hasTrailingLambda: true },
+      { ...shared, atRange: range(3, 0, 3, 4) },
+    ];
+    const result = resolveReferenceSites({
+      scopes: makeIndexes([scope], [owner], sites),
+      ownedMembersByOwner: () => [method],
+      providers: { arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite) },
+    });
+    expect(result.stats).toEqual({ sitesProcessed: 3, referencesEmitted: 2, unresolved: 1 });
+    expect(
+      result.referenceIndex.bySourceScope.get(scope.id)?.map((ref) => ref.atRange.startLine),
+    ).toEqual([1, 2]);
   });
 
   it('threads providers.arityCompatibility through to filter hook-provided overloads', () => {

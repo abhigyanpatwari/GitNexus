@@ -10,7 +10,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
+import { kotlinArityCompatibility } from '../../../src/core/ingestion/languages/kotlin/arity.js';
 import { narrowOverloadCandidates } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): SymbolDefinition => ({
@@ -18,6 +19,52 @@ const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): Symbo
   filePath: overrides.filePath ?? 'x.cs',
   type: overrides.type ?? 'Method',
   ...overrides,
+});
+
+describe('Kotlin arity evidence', () => {
+  const lowerBound = mkDef({ nodeId: 'partial', requiredParameterCount: 1 });
+  it('leaves a missing maximum unresolved while retaining definite lower bounds and explicit varargs', () => {
+    expect(kotlinArityCompatibility(lowerBound, { arity: 0 })).toBe('incompatible');
+    expect(kotlinArityCompatibility(lowerBound, { arity: 3 })).toBe('unknown');
+    expect(kotlinArityCompatibility({ ...lowerBound, parameterTypes: ['Int'] }, { arity: 3 })).toBe(
+      'unknown',
+    );
+    expect(
+      kotlinArityCompatibility(
+        { ...lowerBound, variadicParameter: { index: 1, name: 'xs' } },
+        { arity: 3 },
+      ),
+    ).toBe('compatible');
+    expect(
+      kotlinArityCompatibility({ ...lowerBound, parameterTypes: ['vararg'] }, { arity: 3 }),
+    ).toBe('compatible');
+  });
+
+  it('keeps an unresolved tail after a vararg only when its argument slot is available', () => {
+    const external = mkDef({
+      nodeId: 'external',
+      requiredParameterCount: 2,
+      parameterNames: ['xs', 'label', 'done'],
+      variadicParameter: { index: 0, name: 'xs', requiredAfter: ['label', 'done'] },
+    });
+    const callsite: Callsite = {
+      arity: 3,
+      hasTrailingLambda: true,
+      namedArguments: ['label'],
+      spreadArguments: { count: 1, firstPositional: 0 },
+    };
+    expect(kotlinArityCompatibility(external, callsite)).toBe('unknown');
+    expect(kotlinArityCompatibility(external, { ...callsite, namedArguments: [] })).toBe(
+      'incompatible',
+    );
+    expect(
+      kotlinArityCompatibility(external, {
+        ...callsite,
+        arity: 4,
+        namedArguments: ['label', 'done'],
+      }),
+    ).toBe('incompatible');
+  });
 });
 
 describe('narrowOverloadCandidates — empty input', () => {
@@ -78,6 +125,51 @@ describe('narrowOverloadCandidates — arity filtering', () => {
     expect(result.map((d) => d.nodeId)).toEqual(['add:1']);
   });
 
+  it('selects the same-file Kotlin overload whose required named parameters bind', () => {
+    const common = {
+      filePath: 'Overloads.kt',
+      type: 'Function' as const,
+      requiredParameterCount: 1,
+    };
+    const ordinary = mkDef({
+      ...common,
+      nodeId: 'choose-fixed',
+      parameterCount: 1,
+      parameterNames: ['value'],
+    });
+    const variadic = mkDef({
+      ...common,
+      nodeId: 'choose-vararg',
+      parameterNames: ['xs', 'label'],
+      parameterTypes: ['Int', 'String', 'vararg'],
+      variadicParameter: { index: 0, name: 'xs', requiredAfter: ['label'] },
+    });
+    const both = [variadic, ordinary];
+    const selected = (arity: number, namedArguments?: string[]) =>
+      narrowOverloadCandidates(both, arity, undefined, {
+        providerArity: (def) => kotlinArityCompatibility(def, { arity, namedArguments }),
+      });
+    expect(selected(1)).toEqual([ordinary]);
+    expect(selected(1, ['label'])).toEqual([variadic]);
+    expect(selected(1, ['value'])).toEqual([ordinary]);
+    expect(selected(1, ['other'])).toEqual([]);
+    expect(selected(2, ['label'])).toEqual([variadic]);
+    expect(selected(2)).toEqual([]);
+  });
+
+  it('does not restore a provider-rejected candidate with unknown count bounds', () => {
+    const unknown = mkDef({ nodeId: 'unknown', parameterNames: ['value'] });
+    const fixed = mkDef({
+      nodeId: 'fixed',
+      parameterCount: 1,
+      requiredParameterCount: 1,
+    });
+    const result = narrowOverloadCandidates([unknown, fixed], 2, undefined, {
+      providerArity: (def) => (def === unknown ? 'incompatible' : 'unknown'),
+    });
+    expect(result).toEqual([]);
+  });
+
   it('accepts argCount above max when `params` variadic marker is present', () => {
     const writeLine = mkDef({
       nodeId: 'wl:1',
@@ -112,14 +204,8 @@ describe('narrowOverloadCandidates — arity filtering', () => {
     expect(result.map((d) => d.nodeId)).toEqual([]);
   });
 
-  // Note: the `anyUnknownBounds ? overloads : []` branch in
-  // narrowOverloadCandidates is structurally unreachable in this caller's
-  // shape — a candidate with both `parameterCount` and `requiredParameterCount`
-  // undefined always passes the arity filter (neither `argCount > max` nor
-  // `argCount < min` can fire), so `arityMatches.length` is always > 0
-  // whenever `anyUnknownBounds` is true. The branch is preserved in the
-  // source as a defensive guard for future refactors that might add
-  // additional rejection criteria in the filter.
+  // Provider-specific applicability can reject an unknown-bounds candidate,
+  // making the conservative fallback reachable. Such a rejection is final.
 });
 
 describe('narrowOverloadCandidates — type narrowing', () => {
