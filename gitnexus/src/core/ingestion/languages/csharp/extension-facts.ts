@@ -23,6 +23,7 @@ export interface ExtensionArgument {
   variable?: string;
   writable?: boolean;
   integer?: string;
+  nonConstant?: boolean;
 }
 
 export interface ExtensionParameter {
@@ -57,6 +58,7 @@ interface FileFacts {
   calls: Record<string, ExtensionArgument[]>;
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
+  integerDeclarations?: Record<string, Pick<ExtensionArgument, 'type' | 'integer' | 'nonConstant'>>;
   valueTypes: Record<string, 'boxable' | 'ref'>;
   restrictedParameters: Record<string, true | 'out-only' | 'readonly'>;
 }
@@ -167,6 +169,31 @@ function recordParameterRestriction(facts: FileFacts, parameter: SyntaxNode | un
       restriction.text === 'out' ? 'out-only' : 'readonly';
 }
 
+// Preserve the distinction between an unknown constant expression and mutable storage.
+function recordDeclaredInteger(
+  facts: FileFacts,
+  declaration: SyntaxNode | undefined,
+  name: SyntaxNode,
+): void {
+  if (!declaration) return;
+  const variable = declaration.namedChildren.find((child) => child.type === 'variable_declaration');
+  const type = (variable ?? declaration).childForFieldName('type')?.text;
+  if (type !== 'int' && type !== 'long') return;
+  facts.integerDeclarations ??= {};
+  if (!hasModifier(declaration, 'const')) {
+    facts.integerDeclarations[nodePosition(name)] = { type, nonConstant: true };
+    return;
+  }
+  const initializer = name.parent?.lastNamedChild;
+  if (initializer?.type !== 'integer_literal') return;
+  const raw = initializer.text.replaceAll('_', '');
+  // Accept only an unsuffixed, nonnegative literal in range for the declared type.
+  if (!/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)$/u.test(raw)) return;
+  const n = BigInt(raw);
+  if (n <= (type === 'int' ? 2147483647n : 9223372036854775807n))
+    facts.integerDeclarations[nodePosition(name)] = { type, integer: n.toString() };
+}
+
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
@@ -174,6 +201,11 @@ export function recordExtensionDeclaration(
   recordParameterRestriction(facts, nodes['@type-binding.parameter']);
   const name = nodes['@declaration.name'];
   if (!name) return;
+  recordDeclaredInteger(
+    facts,
+    nodes['@declaration.variable'] ?? nodes['@declaration.property'],
+    name,
+  );
   const invocation = captureInvocationFacts(nodes, signatureParameters);
   if (invocation) {
     facts.invocations[nodePosition(name)] = invocation;
@@ -305,6 +337,11 @@ export function signatureOf(
 ): ExtensionSignature | undefined {
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
   return def.nameRange && facts?.signatures[position(def.nameRange)];
+}
+
+export function declaredInteger(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const file = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
+  return def.nameRange && file?.integerDeclarations?.[position(def.nameRange)];
 }
 
 export function valueTypeOf(

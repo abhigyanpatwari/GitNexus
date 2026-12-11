@@ -2,20 +2,23 @@ import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   findClassBindingInScope,
+  findEnclosingClassDef,
   findReceiverTypeBinding,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
   scalarMemberOf,
+  declaredInteger,
   valueTypeOf,
   invocationFacts,
+  invocationTypeNames,
   writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
 } from './extension-facts.js';
 
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { arrayConversion } from './array-conversions.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
@@ -72,10 +75,13 @@ export function actualArguments(
   const path = scopes.scopeTree.getScope(caller)?.filePath;
   return args.map((arg) => {
     if (!arg.variable) return arg;
+    const bindings = lookupNameClaim(caller, arg.variable, scopes).bindings;
+    const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
+    if (!arg.mode && field) {
+      const integer = declaredInteger(field, scopes);
+      if (integer) return { ...arg, ...integer };
+    }
     if (arg.mode) {
-      const claim = lookupNameClaim(caller, arg.variable, scopes);
-      const bindings = claim.bindings;
-      const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
       const storage = field && scalarMemberOf(field, scopes);
       if (storage) return { ...arg, ...storage };
     }
@@ -83,6 +89,7 @@ export function actualArguments(
     return {
       ...arg,
       type: binding?.declaredSpelling ?? binding?.rawName ?? '',
+      nonConstant: binding?.source === 'parameter-annotation',
       writable: !!arg.mode && !!path && writableParameter(binding, path, scopes, arg.mode),
     };
   });
@@ -102,8 +109,12 @@ const MAX_CONSTANT = new Map<string, bigint>([
 
 function integerFits(arg: ExtensionArgument, target: string): Fit {
   const max = MAX_CONSTANT.get(target);
-  if (arg.type === 'long' && target === 'ulong') return arg.integer ? 'yes' : 'unknown';
+  if (arg.type === 'long' && target === 'ulong') {
+    if (arg.nonConstant) return 'no';
+    return arg.integer ? 'yes' : 'unknown';
+  }
   if (arg.type !== 'int' || max === undefined) return 'yes';
+  if (arg.nonConstant) return 'no';
   if (!arg.integer) return 'unknown';
   const n = BigInt(arg.integer.replaceAll('_', ''));
   return n <= max ? 'yes' : 'no';
@@ -139,7 +150,8 @@ function derivesFrom(actual: SymbolDefinition, base: SymbolDefinition, ctx: Call
 }
 
 function nullFit(target: SymbolDefinition, scopes: ScopeResolutionIndexes): Fit {
-  if (target.type === 'Class' || target.type === 'Interface') return 'yes';
+  if (target.type === 'Class' || target.type === 'Interface' || target.type === 'Delegate')
+    return 'yes';
   if (target.type !== 'Record') return 'no';
   const kind = invocationFacts(target, scopes)?.recordKind;
   if (!kind) return 'unknown';
@@ -154,22 +166,42 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
     value === 'boxable' ||
     actual.type === 'Class' ||
     actual.type === 'Interface' ||
+    actual.type === 'Delegate' ||
     actual.type === 'Record'
   )
     return 'yes';
   return 'unknown';
 }
 
+// Delegate declarations also take part in C# lexical type lookup.
+function conversionType(scope: ScopeId, spelling: string, scopes: ScopeResolutionIndexes) {
+  const name = canonicalName(spelling);
+  if (!name) return undefined;
+  const owner = findEnclosingClassDef(scope, scopes);
+  const names = owner && invocationTypeNames(scopes);
+  if (owner && names) {
+    const shadowed =
+      names.typeParameter(owner, name) ||
+      [scope, ...scopes.scopeTree.getAncestors(scope)].some((id) =>
+        scopes.scopeTree.getScope(id)?.typeParameters?.some((p) => canonicalName(p.name) === name),
+      );
+    if (shadowed) return undefined;
+    const matches = names.lookup(owner, spelling);
+    if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
+  }
+  return findClassBindingInScope(scope, spelling, scopes);
+}
+
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
-  const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
+  const actual = conversionType(ctx.caller, arg.type, ctx.scopes);
   // Any non-ref-like type converts to object, and a trailing `?` is an annotation
   // on a reference type or Nullable<T> boxing on a value type.
   if (type === 'object' || type === 'object?')
     return objectFit(
-      actual ?? findClassBindingInScope(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes),
+      actual ?? conversionType(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes),
       ctx.scopes,
     );
-  const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
+  const target = conversionType(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
   if (!target) return 'unknown';
   if (arg.type === 'null') return nullFit(target, ctx.scopes);
   if (target.type === 'Enum' && arg.integer && arg.type === 'int') {
