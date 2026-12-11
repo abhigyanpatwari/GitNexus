@@ -571,6 +571,14 @@ const STD_QUALIFIED_CALL = /^(?:::)?std\s*::/u;
 
 /** Promote the calls evaluated by one file's macro invocations. The result is
  * undefined when the file's reference sites stay as they are. */
+function macroPreludeAvailability(
+  disabled: boolean,
+  implicitPrelude: boolean,
+): MacroLookup['implicitPrelude'] {
+  if (disabled) return 'disabled';
+  return implicitPrelude ? 'available' : 'unknown';
+}
+
 function resolveFileMacroArguments(
   file: ParsedFile,
   { implicitPrelude, standard }: { implicitPrelude: boolean; standard: CrateStandard },
@@ -621,8 +629,10 @@ function resolveFileMacroArguments(
   // module's items or the block's own, and the index cannot tell which.
   const filled: RustBlockMacro['block'][] = [];
   for (const site of ordinary) {
-    const input = site.kind === 'macro' ? inputs?.[key(site.atRange)] : undefined;
-    const statement = site.kind === 'macro' ? blockMacros?.[key(site.atRange)] : undefined;
+    if (site.kind !== 'macro') continue;
+    const location = key(site.atRange);
+    const input = inputs?.[location];
+    const statement = blockMacros?.[location];
     if (!input && !statement) continue;
     const visible = importsAt(site.inScope);
     const context: MacroLookup = {
@@ -631,11 +641,7 @@ function resolveFileMacroArguments(
       indexes,
       imports: visible.imports,
       importsNamed: visible.named,
-      implicitPrelude: preludeDisabled(site)
-        ? 'disabled'
-        : implicitPrelude
-          ? 'available'
-          : 'unknown',
+      implicitPrelude: macroPreludeAvailability(preludeDisabled(site), implicitPrelude),
       stdCrate,
       standardRoot: (crate) => rootIs(site, crate),
       exportable: env.exportable,

@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
@@ -720,6 +723,32 @@ describe('Rust macro argument evaluation', () => {
     },
     60000,
   );
+
+  it('executes the standard macro fixture assertions in debug and release', (context) => {
+    const source = fileURLToPath(
+      new URL('../fixtures/rust-macro-evaluation/std-macros/', import.meta.url),
+    );
+    const cwd = mkdtempSync(join(tmpdir(), 'gitnexus-rust-macro-'));
+    try {
+      copyFileSync(join(source, 'Cargo.toml'), join(cwd, 'Cargo.toml'));
+      cpSync(join(source, 'src'), join(cwd, 'src'), { recursive: true });
+      for (const profile of [[], ['--release']]) {
+        const run = spawnSync('cargo', ['run', '--offline', '--quiet', ...profile], {
+          cwd,
+          encoding: 'utf8',
+          timeout: 60000,
+        });
+        if (run.error) {
+          if (!process.env.CI && (run.error as NodeJS.ErrnoException).code === 'ENOENT')
+            context.skip('Cargo is required to run this native fixture');
+          throw run.error;
+        }
+        expect(run.status, run.stderr).toBe(0);
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 125000);
 
   // The table is the specification: what it says rustc runs is what the fixture's comment says (its
   // `main` asserts the counts), and a row where the index differs from rustc says why.
