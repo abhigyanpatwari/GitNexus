@@ -59,7 +59,16 @@ mod inner_attribute {
 #[no_implicit_prelude]
 mod via_file;
 
+mod extras { pub struct Extra; }
+#[no_implicit_prelude]
+mod local_macro {
+    use crate::extras::*;
+    macro_rules! println { ($e:expr) => { $e } }
+    pub fn via_local_macro_with_glob() -> i32 { println!(crate::helper()) }
+}
+
 fn main() {
+    assert_eq!(local_macro::via_local_macro_with_glob(), 7);
     assert_eq!(
         [
             via_use::via_use_std(),

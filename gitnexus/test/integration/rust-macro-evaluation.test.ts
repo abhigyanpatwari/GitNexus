@@ -662,6 +662,12 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
+  it('resolves a local standard-named macro beside a known glob with the prelude disabled', async () => {
+    expect(await calleesIn('no-prelude', 'via_local_macro_with_glob')).toContain(
+      'Function:src/main.rs:helper',
+    );
+  }, 60000);
+
   // rustc: under `#[no_implicit_prelude]` a bare `std` needs a binding of its own in the module.
   it.each([
     'via_use_std',

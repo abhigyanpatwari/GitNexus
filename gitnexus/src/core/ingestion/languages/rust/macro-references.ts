@@ -95,7 +95,7 @@ interface MacroLookup {
   readonly imports: ParsedFile['parsedImports'];
   readonly importsNamed: VisibleImports['named'];
   readonly indexes: ScopeResolutionIndexes;
-  readonly implicitPrelude: boolean;
+  readonly implicitPrelude: 'available' | 'disabled' | 'unknown';
   /** `::std`, `::core` and `::alloc` name the standard crates: no `extern crate other as std`
    * renames them in the crate. */
   readonly stdCrate: (crate: StandardCrate) => boolean;
@@ -141,7 +141,7 @@ function importedStandard(name: string, context: MacroLookup): MacroEvaluation |
       ? standardFromPath(sources[0].targetRaw, context)
       : undefined;
   }
-  if (context.implicitPrelude && !globsMayExport(name, context.imports, context))
+  if (context.implicitPrelude === 'available' && !globsMayExport(name, context.imports, context))
     return standardMacro(name);
 }
 
@@ -283,7 +283,16 @@ function wildcardsKeepNameUnambiguous(name: string, context: MacroLookup): boole
   for (const imp of context.imports) {
     if (imp.kind !== 'wildcard') continue;
     const at = imp.atRange;
-    if (!at || !imp.declaredAtScope || standardMacro(name)) return false;
+    if (standardMacro(name)) {
+      if (
+        context.implicitPrelude !== 'disabled' ||
+        context.exportable.standard(imp) ||
+        context.exportable.exports(imp, name)
+      )
+        return false;
+      continue;
+    }
+    if (!at || !imp.declaredAtScope) return false;
     if (!hasResolvedEdgeAt(imp.declaredAtScope, at, context)) return false;
   }
   return true;
@@ -581,13 +590,13 @@ function resolveFileMacroArguments(
   const stdCrate = (crate: StandardCrate) => !standard.rebound.has(crate);
   // The extern prelude gives a bare `std` unless an attribute removes it; an import or an
   // `extern crate` of the standard crate binds it whatever the prelude holds.
+  const preludeDisabled = (site: ReferenceSite) =>
+    standard.noImplicitPrelude ||
+    standard.inheritsNoPrelude ||
+    !!facts.noImplicitPrelude ||
+    (facts.noImplicitPreludeScopes ?? []).some((range) => withinRange(site.atRange, range));
   const externPrelude = (site: ReferenceSite, crate: StandardCrate) =>
-    stdCrate(crate) &&
-    !standard.noImplicitPrelude &&
-    !standard.inheritsNoPrelude &&
-    !facts.noImplicitPrelude &&
-    !(facts.noImplicitPreludeScopes ?? []).some((range) => withinRange(site.atRange, range)) &&
-    !(crate === 'std' && standard.noStd);
+    stdCrate(crate) && !preludeDisabled(site) && !(crate === 'std' && standard.noStd);
   const rootIs = (site: ReferenceSite, crate: StandardCrate) => {
     const binding = rootBinding(site, importsAt(site.inScope), env, file, crate);
     if (binding === 'explicit') return stdCrate(crate);
@@ -622,7 +631,11 @@ function resolveFileMacroArguments(
       indexes,
       imports: visible.imports,
       importsNamed: visible.named,
-      implicitPrelude,
+      implicitPrelude: preludeDisabled(site)
+        ? 'disabled'
+        : implicitPrelude
+          ? 'available'
+          : 'unknown',
       stdCrate,
       standardRoot: (crate) => rootIs(site, crate),
       exportable: env.exportable,
