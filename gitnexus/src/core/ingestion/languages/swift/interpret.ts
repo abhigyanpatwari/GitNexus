@@ -144,7 +144,8 @@ function stripQualifier(text: string): string {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '[' || ch === '<' || ch === '(') depth++;
-    else if (ch === ']' || ch === '>' || ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ']' || (ch === '>' && text[i - 1] !== '-') || ch === ')')
+      depth = Math.max(0, depth - 1);
     else if (ch === '.' && depth === 0) lastDot = i;
   }
   if (lastDot === -1) return text;

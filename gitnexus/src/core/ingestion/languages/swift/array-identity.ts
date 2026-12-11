@@ -157,7 +157,7 @@ function collectArrayWorkspace(
   packageRoots: ReadonlySet<string>,
 ) {
   const candidates: Candidate[] = [];
-  let incomplete = false;
+  const incompleteModuleKeys = new Set<string>();
   const filesByModule = new Map<string, ParsedFile[]>();
   for (const file of parsedFiles) {
     const keys = swiftModuleKeysOf(file.filePath, resolutionConfig);
@@ -172,8 +172,9 @@ function collectArrayWorkspace(
     const payload = file.captureSideChannel as
       | { arrayDeclarations?: ArrayDeclaration[] }
       | undefined;
-    if (!Array.isArray(payload?.arrayDeclarations)) incomplete = true;
-    if (payload?.arrayDeclarations) {
+    if (!Array.isArray(payload?.arrayDeclarations)) {
+      for (const key of keys) incompleteModuleKeys.add(key);
+    } else {
       candidates.push(
         ...fileCandidates(
           file,
@@ -185,7 +186,7 @@ function collectArrayWorkspace(
       );
     }
   }
-  return { candidates, filesByModule, incomplete };
+  return { candidates, filesByModule, incompleteModuleKeys };
 }
 
 /** What one file sees of the workspace while its array spellings are resolved. */
@@ -272,6 +273,21 @@ function candidateVisible(
   return moduleKeys.some((key) => importedThroughKey(file, view, candidate, key));
 }
 
+/** Missing declaration facts can hide a public name in any module that file belongs to. */
+function incompleteModuleVisible(
+  file: ParsedFile,
+  view: FileView,
+  keys: ReadonlySet<string>,
+  names: readonly string[],
+): boolean {
+  for (const key of keys) {
+    if (view.ownKeySet.has(key)) return true;
+    const module = swiftModuleSpecOf(key, view.resolutionConfig)?.name;
+    if (module && names.some((name) => importedModules(file, view, name).has(module))) return true;
+  }
+  return false;
+}
+
 function missingImport(file: ParsedFile, view: FileView, head: string): boolean {
   return [...importedModules(file, view, head)].some(
     (module) => module !== 'Swift' && !view.filesByModule.has(module),
@@ -327,7 +343,7 @@ export function qualifySwiftArrayBindings(
   fileContents: ReadonlyMap<string, string>,
 ): void {
   const packageRoots = swiftPackageRoots(fileContents.keys());
-  const { candidates, filesByModule, incomplete } = collectArrayWorkspace(
+  const { candidates, filesByModule, incompleteModuleKeys } = collectArrayWorkspace(
     parsedFiles,
     resolutionConfig,
     fileContents,
@@ -360,7 +376,13 @@ export function qualifySwiftArrayBindings(
       const array = swiftArraySpelling(projection ? written.slice(0, -'.Element'.length) : written);
       if (!array || (!array.arrayHead && !array.optionalHead)) return ref;
       const wrapper = array.optionalHead;
-      if (incomplete || wrapperDisplaced(file, view, candidates, wrapper, ref)) {
+      const names = [array.arrayHead, array.arrayHead && 'Array', wrapper].filter(
+        (name): name is 'Array' | 'Swift' | 'Optional' => !!name,
+      );
+      if (
+        incompleteModuleVisible(file, view, incompleteModuleKeys, names) ||
+        wrapperDisplaced(file, view, candidates, wrapper, ref)
+      ) {
         return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
       }
       const head = array.arrayHead;
