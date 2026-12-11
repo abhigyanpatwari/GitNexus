@@ -830,9 +830,44 @@ function collectSpringTypes(
 // The interface-based-controller inheritance algorithm is shared with kotlin.ts
 // (`scanSpringInheritanceProject`); this collects the `SharedSpringType` view and
 // delegates so Java and Kotlin emit byte-identical provider contracts.
-const JAVA_PROJECT_SCAN: HttpProjectScan<SharedSpringType[]> = {
-  collect: ({ filePath, tree }, context) => collectSpringTypes(filePath, tree, context),
-  resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
+interface JavaInheritanceFacts {
+  filePath: string;
+  types: SharedSpringType[];
+  module?: ReturnType<typeof extractJavaModuleConstants>;
+}
+
+const JAVA_PROJECT_SCAN: HttpProjectScan<JavaInheritanceFacts> = {
+  collect({ filePath, tree }, context) {
+    const types = collectSpringTypes(filePath, tree, context);
+    const deferred = types.some((type) =>
+      type.methods.some((method) => method.routes.some((route) => route.pathOperands)),
+    );
+    // Import-only interfaces are absent from prepareRepo's constant-definition index.
+    // Keep their imports while the tree is live so resolution can fold in the declaring scope.
+    return deferred
+      ? { filePath, types, module: extractJavaModuleConstants(tree) }
+      : { filePath, types };
+  },
+  resolve(facts, context) {
+    const repo = context as JavaRouteContext | undefined;
+    const types = facts.flatMap((file) => file.types);
+    if (!repo?.constants) return scanSpringInheritanceProject(types);
+    const deferred = facts.filter((file) => file.module && !repo.constants.has(file.filePath));
+    if (!deferred.length)
+      return scanSpringInheritanceProject(types, (file, operands) =>
+        foldJavaOperands(file, operands, repo.constants),
+      );
+    const constants = new Map(repo.constants);
+    for (const { filePath, module } of deferred) {
+      if (!module) continue;
+      const local = { ...module, imports: new Map(module.imports) };
+      expandJavaWildcardStaticImports(local, filePath, constants, repo.constantIndex);
+      constants.set(filePath, local);
+    }
+    return scanSpringInheritanceProject(types, (file, operands) =>
+      foldJavaOperands(file, operands, constants),
+    );
+  },
 };
 
 /** Whether the type `owner` can be a handler: a class always, a record and an enum by `nonClassOwnerServes`. */

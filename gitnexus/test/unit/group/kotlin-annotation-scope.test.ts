@@ -546,6 +546,16 @@ typealias ParentAgain = Parent`,
     member: () => 'class org',
     binds: () => 'spring',
   },
+  {
+    label: 'a complete lexical classifier chain with the same spelling as the Spring package',
+    imports: none,
+    before: none,
+    spell: (kind) => `${WEB}.${kind.name}`,
+    wrap: { open: 'class Outer {\nMEMBER', probe: 'Outer$' },
+    member: (kind) =>
+      `class org { class springframework { class web { class bind { class annotation { ${local(kind)} } } } } }`,
+    binds: () => 'other',
+  },
   // A typealias that another file declares is invisible to a reader of this file: an import of it
   // gives a name whose class the file cannot name, so it is read as another class's (no route),
   // and a typealias of the package that is not imported leaves the name to the import on demand.

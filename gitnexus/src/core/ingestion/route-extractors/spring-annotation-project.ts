@@ -13,6 +13,8 @@ export interface AnnotationDefinition {
   targets?: string[][];
   /** Package allowed to import this classifier, or null when only the declaring type can see it. */
   importPackage?: string | null;
+  /** A classifier whose source proves it cannot supply a composed request mapping. */
+  nonMapping?: true;
   filePrivate?: boolean;
 }
 
@@ -95,6 +97,11 @@ export class AnnotationLookup {
 
   valueOnly(name: string): boolean {
     return this.names.get(name)?.kind === 'value';
+  }
+
+  isNonMapping(name: string): boolean {
+    // has() also records this cross-file dependency during the first pass.
+    return this.has(name) && this.names.get(name)?.nonMapping === true;
   }
 
   /** A Java wildcard imports accessible classifiers. Values and Kotlin aliases cannot bind a Java type name. */

@@ -140,9 +140,12 @@ export function parseRequestLine(raw: string): { method: string; path: string } 
  * emit byte-identical provider contracts; the ingestion route extractor calls
  * the same underlying algorithm so all three stay in parity.
  */
-export function scanSpringInheritanceProject(types: SharedSpringType[]): HttpFileDetections[] {
+export function scanSpringInheritanceProject(
+  types: SharedSpringType[],
+  foldPath?: Parameters<typeof resolveInheritedSpringRoutes>[1],
+): HttpFileDetections[] {
   const detectionsByFile = new Map<string, HttpDetection[]>();
-  for (const route of resolveInheritedSpringRoutes(types)) {
+  for (const route of resolveInheritedSpringRoutes(types, foldPath)) {
     const detections = detectionsByFile.get(route.filePath) ?? [];
     detections.push({
       role: 'provider',

@@ -384,6 +384,7 @@ function collectAnnotationMembers(
   prefix: string,
   packageName: string,
   out: AnnotationFileFacts['definitions'],
+  scope: AnnotationScope,
   containerAccess?: string | null,
 ): void {
   const name = declaredName(owner);
@@ -394,6 +395,8 @@ function collectAnnotationMembers(
     out.push({
       name: ownerName,
       kind: 'type',
+      ...(resolveSpringAnnotationAlias(name) &&
+        scope.declarationCannotMap(owner) && { nonMapping: true as const }),
       ...(importPackage !== undefined && { importPackage }),
     });
   const body = owner.childForFieldName('body');
@@ -409,7 +412,7 @@ function collectAnnotationMembers(
     }
   }
   for (const member of types)
-    collectAnnotationMembers(member, ownerName, packageName, out, importPackage);
+    collectAnnotationMembers(member, ownerName, packageName, out, scope, importPackage);
 }
 
 export function javaAnnotationFacts(
@@ -436,9 +439,10 @@ export function javaAnnotationFacts(
   const packageName = javaAnnotationPackage(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
   const qualified = (name: string) => (packageName ? packageName + '.' + name : name);
+  const scope = new AnnotationScope(root);
   for (const owner of root.namedChildren) {
     if (!namedTypes.has(owner.type)) continue;
-    collectAnnotationMembers(owner, packageName, packageName, definitions);
+    collectAnnotationMembers(owner, packageName, packageName, definitions, scope);
   }
   const imports = readImports(root);
   const requests = new Set(
@@ -627,7 +631,16 @@ class AnnotationScope {
     if (this.isJdkMetadata(annotation, path)) return true;
     const types = this.typesNamed(annotation, path, new Set());
     const decl = types[0];
-    if (types.length !== 1 || decl.type !== 'annotation_type_declaration') return false;
+    return (
+      types.length === 1 &&
+      decl.type === 'annotation_type_declaration' &&
+      this.declarationCannotMap(decl)
+    );
+  }
+
+  declarationCannotMap(decl: Parser.SyntaxNode): boolean {
+    if (this.root.hasError) return false;
+    if (decl.type !== 'annotation_type_declaration') return true;
     const modifiers = decl.namedChildren.find((child) => child.type === 'modifiers');
     const annotations =
       modifiers?.namedChildren.filter(
@@ -738,7 +751,7 @@ class AnnotationScope {
     const homes = springAnnotationHomes(name);
     const single = imports.single.get(name);
     if (single !== undefined) {
-      if (!homes) return 'unproven';
+      if (!homes) return this.project?.isNonMapping(single) ? 'foreign' : 'unproven';
       return homes.includes(single.slice(0, single.lastIndexOf('.'))) ? 'spring' : 'foreign';
     }
     const importedType = this.staticImportNamesType(imports, name);

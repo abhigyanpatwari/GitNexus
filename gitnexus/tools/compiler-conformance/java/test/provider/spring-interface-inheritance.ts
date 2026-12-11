@@ -58,6 +58,34 @@ function groupInheritedKeys(files: Array<{ path: string; src: string }>): Set<st
 }
 
 describe('Spring interface-inheritance resolution (ingestion, #2288)', () => {
+  it('folds deferred interface method operands in the declaring file at project resolution', async () => {
+    const files: Record<string, string> = {
+      'src/main/java/example/Api.java':
+        'package example; import static example.Paths.PATH; import org.springframework.web.bind.annotation.*; interface Api { @GetMapping(PATH) String get(); }',
+      'src/main/java/example/Paths.java':
+        'package example; public class Paths { public static final String PATH = "/from-interface"; }',
+      'src/main/java/example/C.java':
+        'package example; import org.springframework.web.bind.annotation.*; @RestController class C implements Api { public String get() { return ""; } }',
+    };
+    const scan = JAVA_HTTP_PLUGIN.projectScan!;
+    const facts = Object.entries(files).map(([filePath, src]) =>
+      scan.collect({ filePath, tree: parse(src) }),
+    );
+    assert.deepEqual(scan.resolve(facts), []);
+    const context = await JAVA_HTTP_PLUGIN.prepareRepo!({
+      repoPath: '/repo',
+      files: Object.keys(files),
+      parser: new Parser(),
+      readFile: (file) => files[file] ?? null,
+      parseSource: (_parser, source) => parse(source),
+    });
+    const results = scan.resolve(structuredClone(facts), context);
+    assert.deepEqual(
+      results.flatMap((file) => file.detections.map((d) => [file.filePath, d.method, d.path])),
+      [['src/main/java/example/C.java', 'GET', '/from-interface']],
+    );
+  });
+
   it('attributes an interface-declared route to the implementing controller', () => {
     const iface = {
       path: 'OrderApi.java',

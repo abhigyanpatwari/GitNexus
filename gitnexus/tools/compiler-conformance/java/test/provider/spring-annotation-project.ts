@@ -22,6 +22,11 @@ const web = 'org.springframework.web.bind.annotation';
 const java = 'app/src/main/java/';
 const kt = 'app/src/main/kotlin/';
 const files: Record<string, string> = {
+  [java + 'custom/WinGetMapping.java']:
+    'package custom; import java.lang.annotation.Retention; import java.lang.annotation.RetentionPolicy; @Retention(RetentionPolicy.RUNTIME) public @interface WinGetMapping { String value(); }',
+  [java + 'uses/Vendor.java']:
+    `package uses; import org.springframework.web.bind.annotation.RestController; import custom.WinGetMapping; @RestController class Vendor { @WinGetMapping("/foreign-vendor") public String run() { return ""; } }`,
+
   [java + 'p/Paths.java']:
     'package p; public class Paths { public static final int /* before */ GetMapping /* after */ = 1; }',
   [java + 'p/Types.java']:
