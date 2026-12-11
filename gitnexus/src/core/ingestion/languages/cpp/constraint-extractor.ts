@@ -52,6 +52,47 @@ export interface CppConstraintPayload {
   readonly emptyPackNeedsSelection?: boolean;
 }
 
+/** Accept a qualified type name only when its scope is independent of template arguments. */
+function independentQualifiedType(type: SyntaxNode): boolean {
+  const firstScope = type.childForFieldName('scope');
+  for (let name: SyntaxNode | null = type; name?.type === 'qualified_identifier'; ) {
+    const scope = name.childForFieldName('scope');
+    if (scope && scope.type !== 'namespace_identifier') return false;
+    name = name.childForFieldName('name');
+    if (name?.type === 'type_identifier') break;
+    if (name?.type !== 'qualified_identifier') return false;
+  }
+  if (!firstScope) return true; // Explicit global qualification.
+  for (let owner = type.parent; owner; owner = owner.parent) {
+    if (owner.type !== 'template_declaration') continue;
+    const parameters = owner.childForFieldName('parameters')?.namedChildren ?? [];
+    if (
+      parameters.some((p) => {
+        const id =
+          p.childForFieldName('name') ??
+          p.childForFieldName('declarator') ??
+          p.namedChildren.find((c) => c.type === 'type_identifier');
+        return id?.text === firstScope.text;
+      })
+    )
+      return false;
+  }
+  return true;
+}
+
+function integerDefaultFits(value: SyntaxNode, unsigned: boolean): boolean {
+  let spelling = value.text;
+  if (value.type === 'unary_expression') {
+    const operand = value.childForFieldName('argument');
+    const sign = value.childForFieldName('operator')?.text;
+    if ((sign !== '-' && sign !== '+') || operand?.type !== 'number_literal') return false;
+    spelling = sign + operand.text;
+  } else if (value.type !== 'number_literal') return false;
+  if (!/^[+-]?(?:0|[1-9]\d*)$/.test(spelling)) return false;
+  const n = Number(spelling);
+  return unsigned ? n >= 0 && n <= 4_294_967_295 : n >= -2_147_483_648 && n <= 2_147_483_647;
+}
+
 /** These defaults need no substitution or deduction from a call argument. */
 function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
   if (param.type === 'comment') return true;
@@ -59,8 +100,12 @@ function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
     return param.firstChild?.type === 'class' || param.firstChild?.type === 'typename';
   }
   if (param.type === 'optional_type_parameter_declaration') {
-    const type = param.childForFieldName('default_type')?.type;
-    return type === 'primitive_type' || type === 'type_identifier';
+    const type = param.childForFieldName('default_type');
+    return (
+      type?.type === 'primitive_type' ||
+      type?.type === 'type_identifier' ||
+      (type?.type === 'qualified_identifier' && independentQualifiedType(type))
+    );
   }
   if (param.type !== 'optional_parameter_declaration') return false;
   const type = param.childForFieldName('type')?.text;
@@ -68,8 +113,7 @@ function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
   if (type === 'bool') return value?.type === 'true' || value?.type === 'false';
   const unsigned = type === 'unsigned' || type === 'unsigned int';
   if (!unsigned && type !== 'int') return false;
-  if (value?.type !== 'number_literal' || !/^(?:0|[1-9]\d*)$/.test(value.text)) return false;
-  return Number(value.text) <= (unsigned ? 4_294_967_295 : 2_147_483_647);
+  return value !== null && integerDefaultFits(value, unsigned);
 }
 
 /**

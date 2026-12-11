@@ -947,6 +947,22 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
       )
       .map((m) => JSON.parse(m['@reference.parameter-type-classes']?.text ?? '[]'));
 
+  it('keeps locals and parameters ahead of names introduced by a using-directive', () => {
+    const classes = argClasses(
+      `
+      namespace N { double x; double only; }
+      void take(int);
+      void f(int x) {
+        using namespace N;
+        take(x);
+        { char x; { using namespace N; take(x); } }
+        take(only);
+      }`,
+      'take',
+    );
+    expect(classes).toMatchObject([[{ base: 'int' }], [{ base: 'char' }], [{ base: 'unknown' }]]);
+  });
+
   it('marks literals and class temporaries as rvalues and named variables as lvalues', () => {
     const classes = argClasses(
       `

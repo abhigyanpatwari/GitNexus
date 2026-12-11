@@ -284,6 +284,79 @@ function receiverFixture() {
   return { ...f, owners, implementations, run };
 }
 
+it.each([false, true])(
+  'withholds a receiver edge for an unresolved rank in either declaration order (%s)',
+  (reverse) => {
+    const other: SymbolDefinition = {
+      nodeId: 'def:alternative',
+      qualifiedName: 'Owner.choose',
+      type: 'Method',
+      filePath: 'owner.ts',
+      ownerId: 'def:owner',
+      parameterCount: 1,
+      parameterTypes: ['other'],
+    };
+    const f = fixture([other]);
+    const scope: Scope = {
+      ...f.scope,
+      bindings: new Map([['Owner', [{ def: f.owner, origin: 'local' }]]]),
+      typeBindings: new Map([
+        [
+          'service',
+          { rawName: 'Owner', declaredAtScope: f.scope.id, source: 'parameter-annotation' },
+        ],
+      ]),
+    };
+    const mkSite = (arg: string, line: number): ReferenceSite => ({
+      ...f.site,
+      callForm: 'member',
+      explicitReceiver: { name: 'service' },
+      argumentTypes: [arg],
+      atRange: { ...f.site.atRange, startLine: line, endLine: line },
+    });
+    const sites = [mkSite('undeduced', 3), mkSite('int', 4)];
+    const parsed = { ...f.parsed, scopes: [f.moduleScope, scope], referenceSites: sites };
+    const scopes = {
+      ...f.context.scopes,
+      scopeTree: buildScopeTree(parsed.scopes),
+      referenceSites: sites,
+    };
+    const { graph, model, nodeLookup } = f.context;
+    for (const def of reverse ? [other, f.member] : [f.member, other])
+      model.methods.register(f.owner.nodeId, 'choose', def);
+    const outcomes: ResolutionOutcome[] = [];
+    const selected: string[] = [];
+    emitReceiverBoundCalls(
+      graph,
+      scopes,
+      [parsed],
+      nodeLookup,
+      new Set(),
+      {
+        isSuperReceiver: () => false,
+        arityCompatibility: () => 'compatible',
+        conversionRankFn: (_, param) => (param === 'other' ? Number.NaN : Infinity),
+      },
+      buildWorkspaceResolutionIndex([parsed]),
+      model,
+      {
+        onSelectedCall: (_site, def) => {
+          if (def) selected.push(def.nodeId);
+        },
+        recordResolutionOutcome: (outcome) => outcomes.push(outcome),
+      },
+    );
+    expect(selected).toEqual([f.member.nodeId]);
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        reason: 'overload-unknown',
+        candidateIds: expect.arrayContaining([other.nodeId, f.member.nodeId]),
+      }),
+    );
+  },
+);
+
 describe('provider call outcomes', () => {
   it.each(['recordSourceBinding', 'onSelectedCall'] as const)(
     'observes receiver binding changes made by %s between sites',

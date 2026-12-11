@@ -1,5 +1,8 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ParameterTypeClass } from 'gitnexus-shared';
+import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { getTreeSitterBufferSize } from '../../constants.js';
+import { getCppParser } from './query.js';
 import { canonicalArrayExtent } from './integer-literal.js';
 
 export interface CppArityInfo {
@@ -248,6 +251,32 @@ function classifyParameterIndirection(
   return /&/.test(source) ? 'lvalue-ref' : 'value';
 }
 
+/** Grouped declarators need their grammar layers: a star in a function parameter or
+ * return type is not a pointer level on the function itself. */
+function classifyGroupedParameter(source: string): ParameterTypeClass {
+  const probe = 'void probe(' + source + ');';
+  try {
+    const root = parseSourceSafe(getCppParser(), probe, undefined, {
+      bufferSize: getTreeSitterBufferSize(probe),
+    }).rootNode;
+    const params = root.firstNamedChild
+      ?.childForFieldName('declarator')
+      ?.childForFieldName('parameters');
+    const param = params?.firstNamedChild;
+    if (
+      !root.hasError &&
+      params?.namedChildCount === 1 &&
+      param?.type === 'parameter_declaration' &&
+      param.text === source.trim()
+    ) {
+      return classifyCppDeclaredType(param);
+    }
+  } catch (error) {
+    if (!(error instanceof ParseTimeoutError)) throw error;
+  }
+  return unknownTypeClass('unknown');
+}
+
 export function classifyCppParameterType(
   rawType: string,
   declaratorText?: string,
@@ -255,6 +284,7 @@ export function classifyCppParameterType(
 ): ParameterTypeClass {
   if (rawType === 'unknown') return unknownTypeClass('unknown');
   const source = fullParameterText?.split('=', 1)[0] ?? `${rawType} ${declaratorText ?? ''}`;
+  if (source.includes('(')) return classifyGroupedParameter(source);
   // This string entry point also accepts a conversion operator's written return type.
   let outerType = source;
   while (/<[^<>]*>/.test(outerType)) outerType = outerType.replace(/<[^<>]*>/g, '');

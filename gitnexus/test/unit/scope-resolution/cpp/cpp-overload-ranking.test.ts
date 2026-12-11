@@ -125,6 +125,18 @@ describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
     expect(cppConversionRank('int', 'short')).toBe(2);
   });
 
+  it.each([
+    ['int (*)(int*)', 1],
+    ['int (**)(const int&)', 2],
+    ['int *(*)(int (*)(short*))', 1],
+  ] as const)('counts outer pointer levels on %s', (spelling, pointerDepth) => {
+    expect(classifyCppParameterType(spelling)).toMatchObject({
+      indirection: 'pointer',
+      pointeeKind: 'function',
+      pointerDepth,
+    });
+  });
+
   it('allows pointer initialization and rejects implicit bool initialization from nullptr', () => {
     expect(cppConversionRank('null', 'int', value('null'), pointer('int'))).toBe(2);
     expect(cppConversionRank('null', 'bool', value('null'), value('bool'))).toBe(Infinity);
@@ -147,6 +159,13 @@ describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
 
 describe('cppConversionRank user-defined conversion ranks (#1631)', () => {
   it.each([
+    ['template<int N=-1, class... Ts> Box(int, Ts...) {}', true],
+    ['template<int N=- 2147483648, class... Ts> Box(int, Ts...) {}', true],
+    ['template<int N=-2147483649, class... Ts> Box(int, Ts...) {}', false],
+    ['template<unsigned N=-1, class... Ts> Box(int, Ts...) {}', false],
+    ['template<class U=std::string, class... Ts> Box(int, Ts...) {}', true],
+    ['template<class U=::N::Outer::Item, class... Ts> Box(int, Ts...) {}', true],
+    ['template<class T=int, class U=T::Missing, class... Ts> Box(int, Ts...) {}', false],
     ['template<class... Ts> Box(int, Ts...) {}', true],
     ['template<class T, class... Ts> Box(int, Ts...) {}', false],
     ['template<class... Ts> requires (sizeof...(Ts) > 0) Box(int, Ts...) {}', false],

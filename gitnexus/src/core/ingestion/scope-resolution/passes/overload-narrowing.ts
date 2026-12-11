@@ -131,146 +131,11 @@ export function narrowOverloadCandidatesOrUnknown(
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
 ): readonly SymbolDefinition[] | undefined {
-  if (overloads.length === 0) return [];
-
-  const arityMatches: readonly SymbolDefinition[] =
-    argCount === undefined
-      ? overloads
-      : overloads.filter((d) => {
-          const max = d.parameterCount;
-          const min = d.requiredParameterCount;
-          if (max !== undefined && argCount > max) {
-            // Variadic marker check is C#-specific (the 'params' keyword).
-            // Other languages use their own marker — PHP uses '...' (see
-            // `languages/php/arity-metadata.ts:46`), Python uses '*args'-
-            // shaped metadata that lives outside `parameterTypes` entirely.
-            // This branch is dead code for those languages because they
-            // set `parameterCount = undefined` for variadic functions,
-            // which keeps `max` undefined and skips this check entirely.
-            // Adding new variadic markers here changes behavior for those
-            // other languages too — don't extend without auditing each
-            // adapter's `arity-metadata.ts`. Finding 9 of PR #1497.
-            const variadic =
-              d.parameterTypes !== undefined &&
-              d.parameterTypes.some((t) => t === 'params' || t.startsWith('params '));
-            if (!variadic) return false;
-          }
-          if (min !== undefined && argCount < min) return false;
-          return true;
-        });
-
-  // When the arity filter empties the set, only fall back to the full
-  // overload list if some candidate had unknown bounds — otherwise the
-  // empty result is authoritative (every candidate definitively failed
-  // arity, e.g., PHP variadic with required-prefix called with too few
-  // args).
-  const anyUnknownBounds = overloads.some(
-    (d) => d.parameterCount === undefined && d.requiredParameterCount === undefined,
-  );
-  const candidates: readonly SymbolDefinition[] =
-    arityMatches.length > 0 ? arityMatches : anyUnknownBounds ? overloads : [];
-
-  let result: readonly SymbolDefinition[] = candidates;
-  if (argTypes !== undefined && argTypes.length > 0) {
-    const typed = candidates.filter((d) => {
-      const params = d.parameterTypes;
-      if (params === undefined) return false;
-      for (let i = 0; i < argTypes.length && i < params.length; i++) {
-        if (argTypes[i] === '') continue;
-        if (
-          !exactTypeSlotMatches(
-            argTypes[i],
-            params[i],
-            hookCtx?.argumentTypeClasses?.[i],
-            d.parameterTypeClasses?.[i],
-          )
-        ) {
-          return false;
-        }
-      }
-      return true;
-    });
-    if (typed.length > 0) {
-      result = typed;
-    } else if (hookCtx?.conversionRankFn !== undefined) {
-      // ── Conversion-rank scoring (step 4b) ──────────────────────────
-      // The exact-type filter rejected every candidate. Rank via
-      // pairwise dominance: F1 beats F2 only when F1 is not worse for
-      // every arg and better for at least one. Non-dominated candidates
-      // are returned; multiple survivors are genuinely ambiguous. When
-      // ranking also yields empty, retain the legacy arity fallback unless
-      // the caller requires a definitive conversion verdict with known slots.
-      const ranked = rankByConversion(
-        candidates,
-        argTypes,
-        hookCtx.conversionRankFn,
-        hookCtx.argumentTypeClasses,
-      );
-      // A sole winner whose conversion is unresolved cannot authorize an edge.
-      if (ranked === undefined) return undefined;
-      if (ranked.length > 0) result = ranked;
-      else if (
-        (hookCtx.incompatibleConversionsAreFinal === true ||
-          singleCandidateHasTypeEvidence(candidates, argTypes, hookCtx)) &&
-        argTypes.every((type) => type !== '') &&
-        candidates.every((candidate) => {
-          const params = candidate.parameterTypes;
-          return (
-            params !== undefined &&
-            argTypes.every((_, index) => {
-              const type = parameterTypeAt(params, index);
-              return type !== undefined && type !== '';
-            })
-          );
-        })
-      ) {
-        result = [];
-      } else if (
-        candidates.length > 1 &&
-        hasConversionOnlyArgType(argTypes, hookCtx.conversionOnlyArgTypePrefixes)
-      ) {
-        result = [];
-      }
-    }
-
-    // Missing parameter slots remain possible, but cannot establish an exact
-    // match and bypass conversion ranking for other viable overloads.
-    const unknownParameterMatches = candidates.filter((candidate) => {
-      const params = candidate.parameterTypes;
-      if (params === undefined || !params.slice(0, argTypes.length).includes('')) return false;
-      for (let i = 0; i < argTypes.length && i < params.length; i++) {
-        if (argTypes[i] === '' || params[i] === '') continue;
-        if (
-          exactTypeSlotMatches(
-            argTypes[i],
-            params[i],
-            hookCtx?.argumentTypeClasses?.[i],
-            candidate.parameterTypeClasses?.[i],
-          )
-        )
-          continue;
-        if (typed.length > 0) return false;
-        const rank = hookCtx?.conversionRankFn;
-        if (!rank) return false;
-        // A missing parameter elsewhere cannot rule out this overload. Only
-        // a known incompatible conversion in a remaining slot can do that.
-        const slot = conversionSlotRank(
-          rank,
-          argTypes[i],
-          params[i],
-          hookCtx.argumentTypeClasses?.[i],
-          candidate.parameterTypeClasses?.[i],
-        );
-        if (slot === Infinity) return false;
-      }
-      return true;
-    });
-    if (unknownParameterMatches.length > 0 && result.length > 0) {
-      result = candidates.filter(
-        (candidate) => result.includes(candidate) || unknownParameterMatches.includes(candidate),
-      );
-    }
-  }
+  const candidates = candidatesByArity(overloads, argCount);
+  let result = argTypes?.length
+    ? candidatesByArgumentTypes(candidates, argTypes, hookCtx)
+    : candidates;
+  if (result === undefined) return undefined;
 
   // Constraint filter (step 4c; Tier-A — SFINAE / `requires` clauses).
   // Runs after arity, exact-type, and conversion-rank filters so the
@@ -313,6 +178,144 @@ export function narrowOverloadCandidatesOrUnknown(
   }
 
   return result;
+}
+
+function candidatesByArity(
+  overloads: readonly SymbolDefinition[],
+  argCount: number | undefined,
+): readonly SymbolDefinition[] {
+  const arityMatches: readonly SymbolDefinition[] =
+    argCount === undefined
+      ? overloads
+      : overloads.filter((d) => {
+          const max = d.parameterCount;
+          const min = d.requiredParameterCount;
+          if (max !== undefined && argCount > max) {
+            // Variadic marker check is C#-specific (the 'params' keyword).
+            // Other languages use their own marker — PHP uses '...' (see
+            // `languages/php/arity-metadata.ts:46`), Python uses '*args'-
+            // shaped metadata that lives outside `parameterTypes` entirely.
+            // This branch is dead code for those languages because they
+            // set `parameterCount = undefined` for variadic functions,
+            // which keeps `max` undefined and skips this check entirely.
+            // Adding new variadic markers here changes behavior for those
+            // other languages too — don't extend without auditing each
+            // adapter's `arity-metadata.ts`. Finding 9 of PR #1497.
+            const variadic =
+              d.parameterTypes !== undefined &&
+              d.parameterTypes.some((t) => t === 'params' || t.startsWith('params '));
+            if (!variadic) return false;
+          }
+          if (min !== undefined && argCount < min) return false;
+          return true;
+        });
+
+  // When the arity filter empties the set, only fall back to the full
+  // overload list if some candidate had unknown bounds — otherwise the
+  // empty result is authoritative (every candidate definitively failed
+  // arity, e.g., PHP variadic with required-prefix called with too few
+  // args).
+  const anyUnknownBounds = overloads.some(
+    (d) => d.parameterCount === undefined && d.requiredParameterCount === undefined,
+  );
+  if (arityMatches.length > 0) return arityMatches;
+  return anyUnknownBounds ? overloads : [];
+}
+
+function allArgumentSlotsKnown(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+): boolean {
+  return (
+    argTypes.every((type) => type !== '') &&
+    candidates.every((candidate) => {
+      const params = candidate.parameterTypes;
+      return (
+        params !== undefined &&
+        argTypes.every((_, index) => Boolean(parameterTypeAt(params, index)))
+      );
+    })
+  );
+}
+
+function candidatesByConversion(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+  hookCtx?: OverloadNarrowingHookCtx,
+): readonly SymbolDefinition[] | undefined {
+  if (!hookCtx?.conversionRankFn) return candidates;
+  const ranked = rankByConversion(
+    candidates,
+    argTypes,
+    hookCtx.conversionRankFn,
+    hookCtx.argumentTypeClasses,
+  );
+  if (ranked === undefined || ranked.length > 0) return ranked;
+  if (
+    (hookCtx.incompatibleConversionsAreFinal ||
+      singleCandidateHasTypeEvidence(candidates, argTypes, hookCtx)) &&
+    allArgumentSlotsKnown(candidates, argTypes)
+  )
+    return [];
+  if (
+    candidates.length > 1 &&
+    hasConversionOnlyArgType(argTypes, hookCtx.conversionOnlyArgTypePrefixes)
+  )
+    return [];
+  return candidates;
+}
+
+/** Missing parameter slots cannot prove an exact match or exclude a candidate.
+ * Known slots must still satisfy the current exact or conversion stage. */
+function partialParameterMatch(
+  candidate: SymbolDefinition,
+  argTypes: readonly string[],
+  exact: boolean,
+  hookCtx?: OverloadNarrowingHookCtx,
+): boolean {
+  const params = candidate.parameterTypes?.slice(0, argTypes.length);
+  if (!params?.includes('')) return false;
+  return params.every((param, i) => {
+    const arg = argTypes[i];
+    if (!arg || !param) return true;
+    const argumentClass = hookCtx?.argumentTypeClasses?.[i];
+    const parameterClass = candidate.parameterTypeClasses?.[i];
+    if (exactTypeSlotMatches(arg, param, argumentClass, parameterClass)) return true;
+    if (exact || !hookCtx?.conversionRankFn) return false;
+    return (
+      conversionSlotRank(hookCtx.conversionRankFn, arg, param, argumentClass, parameterClass) !==
+      Infinity
+    );
+  });
+}
+
+function candidatesByArgumentTypes(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+  hookCtx?: OverloadNarrowingHookCtx,
+): readonly SymbolDefinition[] | undefined {
+  const typed = candidates.filter((candidate) =>
+    candidate.parameterTypes
+      ?.slice(0, argTypes.length)
+      .every(
+        (param, i) =>
+          argTypes[i] === '' ||
+          exactTypeSlotMatches(
+            argTypes[i],
+            param,
+            hookCtx?.argumentTypeClasses?.[i],
+            candidate.parameterTypeClasses?.[i],
+          ),
+      ),
+  );
+  const exact = typed.length > 0;
+  const matches = exact ? typed : candidatesByConversion(candidates, argTypes, hookCtx);
+  if (!matches?.length || matches === candidates) return matches;
+  const survivors = new Set(matches);
+  return candidates.filter(
+    (candidate) =>
+      survivors.has(candidate) || partialParameterMatch(candidate, argTypes, exact, hookCtx),
+  );
 }
 
 function hasConversionOnlyArgType(

@@ -1978,8 +1978,13 @@ interface ScopeVerdict {
   readonly declarator: SyntaxNode | undefined;
 }
 
-/** A block scope decides when it declares the name before the use, or a using-directive precedes it. */
-function lookupInBlockScope(scope: SyntaxNode, identifier: SyntaxNode): ScopeVerdict | undefined {
+const USING_DIRECTIVE = Symbol('using-directive');
+
+/** A using-directive introduces names at namespace scope, after local lookup. */
+function lookupInBlockScope(
+  scope: SyntaxNode,
+  identifier: SyntaxNode,
+): ScopeVerdict | typeof USING_DIRECTIVE | undefined {
   const declarations = scopeDeclarationsFor(scope);
   const declarator = declarations.get(identifier.text);
   const wildcard = declarations.get('*');
@@ -1995,7 +2000,7 @@ function lookupInBlockScope(scope: SyntaxNode, identifier: SyntaxNode): ScopeVer
     }
     return { declarator };
   }
-  if ((wildcard?.endIndex ?? Infinity) <= identifier.startIndex) return { declarator: undefined };
+  if ((wildcard?.endIndex ?? Infinity) <= identifier.startIndex) return USING_DIRECTIVE;
   return undefined;
 }
 
@@ -2014,13 +2019,19 @@ function lookupInFunctionScope(
 }
 
 function lookupCppVariableDeclarator(identifier: SyntaxNode): SyntaxNode | undefined {
+  let hasUsingDirective = false;
   for (let scope = identifier.parent; scope !== null; scope = scope.parent) {
     if (scope.type === 'field_declaration_list') return undefined;
-    let verdict: ScopeVerdict | undefined;
+    const namespaceScope = scope.type === 'translation_unit' || scope.type === 'declaration_list';
+    if (hasUsingDirective && namespaceScope) return undefined;
+    let verdict: ScopeVerdict | typeof USING_DIRECTIVE | undefined;
     if (BLOCK_SCOPE_TYPES.has(scope.type)) verdict = lookupInBlockScope(scope, identifier);
     else if (FUNCTION_SCOPE_TYPES.has(scope.type))
       verdict = lookupInFunctionScope(scope, identifier);
-    if (verdict) return verdict.declarator;
+    if (verdict === USING_DIRECTIVE) {
+      if (namespaceScope) return undefined;
+      hasUsingDirective = true;
+    } else if (verdict) return verdict.declarator;
   }
   return undefined;
 }
