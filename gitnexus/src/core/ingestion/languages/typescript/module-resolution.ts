@@ -40,7 +40,7 @@ import {
   substituteStar,
 } from './workspace-packages.js';
 import { resolveFile } from './file-candidates.js';
-import { tsconfigFor, type TsconfigIndex, type TsPathMapping } from './tsconfig.js';
+import { projectTsconfigFor, type TsconfigIndex, type TsPathMapping } from './tsconfig.js';
 
 export interface TsModuleResolutionContext {
   readonly fromFile: string;
@@ -72,7 +72,7 @@ export function resolveTsModule(specifier: string, ctx: TsModuleResolutionContex
     return resolveSubpathImport(specifier, ctx);
   }
 
-  const config = tsconfigFor(ctx.tsconfigs, ctx.fromFile);
+  const config = projectTsconfigFor(ctx.tsconfigs, ctx.fromFile);
 
   // 3. `paths`, longest matching pattern first.
   if (config !== null && config.paths.length > 0) {

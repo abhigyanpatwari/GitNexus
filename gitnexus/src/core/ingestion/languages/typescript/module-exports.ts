@@ -4,7 +4,7 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
 import type { ConditionalEsmExports } from '../../ts-js-export-marker.js';
-import { tsconfigFor, type TsconfigIndex } from './tsconfig.js';
+import { projectTsconfigFor, type TsconfigIndex } from './tsconfig.js';
 import { nodePackageIsEsm, type NodeWorkspacePackages } from './workspace-packages.js';
 
 /** The export name ECMAScript gives a module's default export. */
@@ -57,7 +57,7 @@ function projectModuleFormat(
   hasModuleSyntax?: boolean,
 ): NativeModule['format'] | undefined {
   const isJs = /\.jsx?$/i.test(filePath);
-  const mode = isJs ? undefined : tsconfigFor(configs, filePath)?.module;
+  const mode = isJs ? undefined : projectTsconfigFor(configs, filePath)?.module;
   const nodeMode = /^node(?:16|18|20|next)$/.test(mode ?? '');
   const esmEmit = /^(?:es6|es2015|es2020|es2022|esnext)$/.test(mode ?? '');
   const usesPackageFormat = !mode || nodeMode || esmEmit || mode === 'preserve';
