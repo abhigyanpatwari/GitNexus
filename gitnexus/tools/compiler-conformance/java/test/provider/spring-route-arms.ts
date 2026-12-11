@@ -412,6 +412,28 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     });
   }
 
+  it('uses the single import for a simple mapping in a recovered controller header', async () => {
+    const web = 'org.springframework.web.bind.annotation';
+    const escapedController = String.raw`org.springframework.web.bind.annotat\u0069on.RestController`;
+    for (const [controller, mapping, imported, prefix] of [
+      [web + '.RestController', String.raw`RequestM\u0061pping`, web, '/api'],
+      [escapedController, 'RequestMapping', web, '/api'],
+      [web + '.RestController', String.raw`RequestM\u0061pping`, 'foreign', ''],
+      [escapedController, 'RequestMapping', 'foreign', ''],
+    ]) {
+      const source = `import ${imported}.RequestMapping; @${controller} @${mapping}("/api") public class A { @${web}.GetMapping({"/one", "/two"}) public void routes() {} }`;
+      const paths = [prefix + '/one', prefix + '/two'];
+      assert.deepEqual(
+        ingestion(source),
+        paths.map((path) => `GET ${path}`),
+      );
+      assert.deepEqual(
+        await scan({ [SRC_A]: source }),
+        paths.map((path) => `provider spring GET ${path}`),
+      );
+    }
+  });
+
   // The grammar loses a class annotation whose qualifier holds an escape: javac binds
   // `@fo\\u0072eign.RequestMapping` to the package `foreign` and
   // `@org.springframework...R\\u0065questMapping` to the framework's type, but the file can no longer
@@ -633,15 +655,38 @@ describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => 
     const SVC = 'import org.springframework.web.service.annotation.*;\n';
     assert.deepEqual(
       await consumers(
-        `${SVC}@HttpExchange("/h") interface A { @GetExchange("/g") Object g(); @GetExchange(accept = "x") Object n(); }`,
+        `${SVC}@HttpExchange("/h") interface A { @GetExchange("/g") Object g(); @GetExchange(accept = "text/plain") Object n(); }`,
       ),
-      ['spring-http-interface GET /h/g'],
+      ['spring-http-interface GET /h', 'spring-http-interface GET /h/g'],
     );
     assert.deepEqual(
       await consumers(
-        `${SVC}@HttpExchange(accept = "x") interface A { @GetExchange(url = "/g") Object g(); @PostExchange(contentType = "x") Object n(); }`,
+        `${SVC}@HttpExchange(accept = "text/plain") interface A { @GetExchange(url = "/g") Object g(); @PostExchange(contentType = "text/plain") Object n(); }`,
       ),
-      ['spring-http-interface GET /g'],
+      ['spring-http-interface GET /g', 'spring-http-interface POST /'],
+    );
+  });
+
+  it('publishes the interface root only when the exchange leaves the URL at its default', async () => {
+    const service = 'import org.springframework.web.service.annotation.*;\n';
+    assert.deepEqual(
+      await consumers(`${service}@HttpExchange("/h/") interface A {
+      @GetExchange void explicitDefault();
+      @PostExchange(url = Paths.UNKNOWN) void unknown();
+    }`),
+      ['spring-http-interface GET /h/'],
+    );
+    assert.deepEqual(
+      await consumers(
+        `${service}@HttpExchange(url = Paths.UNKNOWN) interface A { @GetExchange void unknown(); }`,
+      ),
+      [],
+    );
+    assert.deepEqual(
+      await consumers(
+        `@interface PostExchange { String contentType(); } interface A { @PostExchange(contentType = "text/plain") void x(); }`,
+      ),
+      [],
     );
   });
 });

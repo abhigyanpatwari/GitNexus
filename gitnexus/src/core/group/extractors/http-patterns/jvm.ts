@@ -18,6 +18,7 @@ import {
   declaredName,
   javaAnnotationFacts,
   javaAnnotationPackage,
+  memberKeyName,
   mayDefineJavaAnnotationMember,
   springAnnotationBinder,
 } from '../../../ingestion/languages/java/spring-annotation-scope.js';
@@ -33,6 +34,7 @@ export const springRouteSyntax = {
   annotationHasRouteMember,
   annotationName,
   controllerAnnotations: CONTROLLER_ANNOTATIONS,
+  memberKeyName,
   declarationAnnotations,
   declaredName,
   directMethods,

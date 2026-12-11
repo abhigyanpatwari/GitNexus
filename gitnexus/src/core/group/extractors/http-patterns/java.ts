@@ -75,6 +75,7 @@ const {
   hasSpringAnnotation,
   implementedInterfaceNames: collectImplementedInterfaces,
   isRouteMemberKey,
+  memberKeyName,
   mappingHttpMethods,
   nonClassOwnerServes,
   annotationHasRouteMember,
@@ -609,9 +610,48 @@ function collectRouteAnnotation(
   collectClientAnnotation(captures, node, annotationName(annotation), scan);
 }
 
+/** HTTP exchanges use `url` and `value` as aliases. An explicit expression is never the default. */
+function hasDefaultExchangePath(annotation: Parser.SyntaxNode): boolean {
+  if (annotation.hasError) return false;
+  const args = annotation.childForFieldName('arguments');
+  return !args?.namedChildren.some((arg) => {
+    if (arg.isExtra) return false;
+    const key = arg.childForFieldName('key');
+    return !key || ['url', 'value'].includes(memberKeyName(key));
+  });
+}
+
+function collectDefaultExchange(
+  method: Parser.SyntaxNode,
+  annotation: Parser.SyntaxNode,
+  type: Parser.SyntaxNode,
+  scan: RouteAnnotationScan,
+): void {
+  const name = annotationName(annotation);
+  if (
+    !Object.hasOwn(EXCHANGE_ANNOTATION_TO_HTTP, name) ||
+    scan.bind(annotation) !== 'spring' ||
+    !hasDefaultExchangePath(annotation)
+  )
+    return;
+  const prefix = declarationAnnotations(type).find(
+    (candidate) =>
+      annotationName(candidate) === 'HttpExchange' && scan.bind(candidate) !== 'foreign',
+  );
+  if (prefix && !hasDefaultExchangePath(prefix) && !scan.httpExchangePrefixByTypeId.has(type.id))
+    return;
+  scan.exchangeRoutes.push({
+    methodNode: method,
+    methodName: getNodeName(method),
+    httpMethod: EXCHANGE_ANNOTATION_TO_HTTP[name],
+    rawPath: '',
+  });
+}
+
 function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotationScan): void {
   for (const method of collectDirectMethods(type)) {
     for (const annotation of declarationAnnotations(method)) {
+      collectDefaultExchange(method, annotation, type, scan);
       if (annotationHasRouteMember(annotation)) continue;
       const verbs = mappingHttpMethods(annotation, scan.bind);
       if (!verbs.length) continue;
@@ -1234,7 +1274,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'consumer',
           framework: HTTP_INTERFACE_FRAMEWORK,
           method: route.httpMethod,
-          path: joinPath(prefix, route.rawPath),
+          path: springProviderPath(prefix, route.rawPath),
           name: route.methodName,
           line: route.methodNode.startPosition.row + 1,
           confidence: EXCHANGE_CONFIDENCE,

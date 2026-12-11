@@ -452,7 +452,6 @@ function detachedHeader(diagnostic: Parser.SyntaxNode): DetachedHeader | undefin
   }
   if (!headers.has(diagnostic.id)) {
     const recovered = readDetachedHeader(diagnostic);
-    for (const annotation of recovered?.standard ?? []) recoveredSpringAnnotations.add(annotation);
     headers.set(diagnostic.id, recovered);
   }
   return headers.get(diagnostic.id);
@@ -476,8 +475,42 @@ function readDetachedHeader(diagnostic: Parser.SyntaxNode): DetachedHeader | und
   const argumentsNode = next?.type === 'expression_statement' ? next : undefined;
   const declaration = argumentsNode ? argumentsNode.nextNamedSibling : next;
   if (declaration?.type !== 'class_declaration') return undefined;
-  const source =
-    javaIdentifier(diagnostic.text + (argumentsNode?.text ?? '')) + ' class RouteOwner {}';
+  const standard = parseSpringModifiers(
+    diagnostic.text + (argumentsNode?.text ?? ''),
+    diagnostic.tree.rootNode,
+  );
+  return standard && { owner: declaration.id, standard };
+}
+
+/** A qualifier escape can also leave annotations in a malformed modifier list on the class. */
+export function attachedSpringAnnotations(
+  declaration: Parser.SyntaxNode,
+  modifiers: Parser.SyntaxNode | undefined,
+): readonly Parser.SyntaxNode[] | undefined {
+  if (
+    !declaration.hasError ||
+    !modifiers ||
+    declaration.type !== 'class_declaration' ||
+    declaration.parent?.type !== 'program'
+  )
+    return undefined;
+  const keyword = declaration.children.find((child) => child.type === 'class');
+  if (!keyword) return undefined;
+  // The grammar can stop the modifiers at the first fragment of the escaped qualifier and put
+  // the remainder in an adjacent ERROR. Only inspect the prefix before the actual class token.
+  const errors = declaration.namedChildren.filter(
+    (child) => child.endIndex <= keyword.startIndex && child.hasError,
+  );
+  if (!errors.some((child) => child.text.includes(String.raw`\u`))) return undefined;
+  const header = declaration.text.slice(0, keyword.startIndex - declaration.startIndex);
+  return parseSpringModifiers(header, declaration.tree.rootNode);
+}
+
+function parseSpringModifiers(
+  text: string,
+  original: Parser.SyntaxNode,
+): Parser.SyntaxNode[] | undefined {
+  const source = javaIdentifier(text) + ' class RouteOwner {}';
   let root: Parser.SyntaxNode;
   try {
     root = parseSourceSafe(getJavaParser(), source).rootNode;
@@ -488,22 +521,33 @@ function readDetachedHeader(diagnostic: Parser.SyntaxNode): DetachedHeader | und
   const [owner, extra] = root.namedChildren;
   if (root.hasError || extra || owner?.childForFieldName('name')?.text !== 'RouteOwner')
     return undefined;
+  const standard = detachedSpringMappings(owner, original);
+  for (const annotation of standard ?? []) recoveredSpringAnnotations.add(annotation);
+  return standard;
+}
+
+/** A recovered header proves the prefix only if each annotation is classified. */
+function detachedSpringMappings(
+  owner: Parser.SyntaxNode,
+  original: Parser.SyntaxNode,
+): Parser.SyntaxNode[] | undefined {
   const annotations =
     owner.namedChildren.find((node) => node.type === 'modifiers')?.namedChildren ?? [];
   const home = springAnnotationHomes('RequestMapping')?.[0];
-  const mapping = home + '.RequestMapping';
-  let hasMapping = false;
+  const singleImports = readImports(original).single;
   const standard: Parser.SyntaxNode[] = [];
+  let hasMapping = false;
   for (const annotation of annotations) {
-    const name = annotation.childForFieldName('name')?.text;
+    const written = annotation.childForFieldName('name')?.text;
+    if (!written) return undefined;
+    const name = written.includes('.') ? written : singleImports.get(written);
     if (name === home + '.RestController') standard.push(annotation);
     else if (name?.endsWith('.RequestMapping')) {
       hasMapping = true;
-      if (name === mapping) standard.push(annotation);
+      if (name === home + '.RequestMapping') standard.push(annotation);
     } else return undefined;
   }
-  if (!hasMapping) return undefined;
-  return { owner: declaration.id, standard };
+  return hasMapping ? standard : undefined;
 }
 
 /**

@@ -8,6 +8,7 @@ import {
 import {
   annotationWrittenName,
   collectTypeNames,
+  attachedSpringAnnotations,
   detachedSpringAnnotations,
   headerHasError,
   headerSupertypes,
@@ -42,6 +43,8 @@ export function nonClassOwnerServes(owner: Parser.SyntaxNode, mapping: SpringTyp
 
 export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
+  const repaired = attachedSpringAnnotations(node, modifiers);
+  if (repaired) return [...repaired];
   const attached =
     modifiers?.namedChildren.filter(
       (child) => child.type === 'annotation' || child.type === 'marker_annotation',
