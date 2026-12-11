@@ -263,9 +263,11 @@ and every field in it are identical.
 - `loadMeta` reads `gitnexus.json` first and falls back to `meta.json` when
   the primary file is absent, so a repo indexed by an older version works
   without re-analysis.
-- Each `analyze` run also reconciles the two files (the fresher `indexedAt`
-  wins and is written to both), so even a repo written by a mix of old and
-  new versions converges. Nothing is ever deleted.
+- Each `analyze` run also reconciles the two files in the locked analysis
+  slot. A valid `gitnexus.json` is authoritative; `meta.json` is used only
+  when the primary is absent. Other branch slots reconcile on their own
+  analysis runs, so an unrelated analyze cannot overwrite a concurrent
+  writer's metadata. Reconciliation never deletes either file.
 
 ### What happens on re-index?
 

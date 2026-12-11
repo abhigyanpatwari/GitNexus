@@ -16,9 +16,13 @@ import {
 } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
-import { resolveGraphPath } from '../storage/shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
-import { deferredFailure, selectVectorGeneration } from '../storage/vector-generation.js';
+import {
+  deferredFailure,
+  metadataMatchesGraph,
+  selectVectorGeneration,
+} from '../storage/vector-generation.js';
 import { getExactScanLimit } from '../core/platform/capabilities.js';
 import { readIndexCapabilities } from '../storage/index-capabilities.js';
 import {
@@ -1538,10 +1542,17 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           ? undefined
           : validateBranchName(assertString(rawBranch, 'branch'), 'branch');
       const scoped = branch ? await backend.resolveRepo(entry.path, branch) : undefined;
-      const flatGraph = resolveGraphPath(entry.storagePath);
-      const lbugPath = scoped?.lbugPath ?? flatGraph;
-      // Even when the flat graph file is shared, vector receipts belong to this checkout.
-      const metadataDirectory = lbugPath === flatGraph ? entry.storagePath : path.dirname(lbugPath);
+      const storagePath = scoped?.storagePath ?? entry.storagePath;
+      const lbugPath = scoped?.lbugPath ?? resolveGraphPath(storagePath);
+      const graphDirectory = path.dirname(lbugPath);
+      const storeRoot = storeRootOfCheckoutSlot(storagePath);
+      // A scoped handle may already reference an immutable graph while the
+      // flat checkout moves. Identify shared graphs by their store layout,
+      // not by comparing against a second resolution of the checkout pointer.
+      const sharedGraph =
+        !!storeRoot &&
+        path.relative(path.join(storeRoot, 'commits'), path.dirname(graphDirectory)) === '';
+      const metadataDirectory = sharedGraph ? storagePath : graphDirectory;
       const parsedLimit = Number(req.body.limit ?? 10);
       const { ftsDisabledReason, skipFts } = await loadFtsSession(metadataDirectory);
       const limit = Number.isFinite(parsedLimit)
@@ -1561,12 +1572,15 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           // Legacy graphs also need the vector-space gate: omitting the
           // snapshot would let old unchecked GPU vectors bypass validation.
           const snapshot = { metadataDirectory, metadata, graphPath: lbugPath };
-          const selection = selectVectorGeneration(
-            metadataDirectory,
-            metadata,
-            lbugPath,
-            getExactScanLimit(),
-          );
+          // The immutable graph may outlive the checkout receipt that selected
+          // it. Never fall back to legacy vectors when that receipt moved or
+          // disappeared, even if the shared graph still exists.
+          const checkoutReceiptUnverified =
+            sharedGraph &&
+            (!metadata || !metadataMatchesGraph(metadataDirectory, metadata, lbugPath));
+          const selection = checkoutReceiptUnverified
+            ? ({ kind: 'unavailable', reason: 'graph-generation-unverified' } as const)
+            : selectVectorGeneration(metadataDirectory, metadata, lbugPath, getExactScanLimit());
           const status: {
             vectorStatus?: 'pending' | 'failed' | 'skipped';
             vectorError?: string;
@@ -1584,10 +1598,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           const semanticReady =
             mode !== 'bm25' &&
             !status.vectorStatus &&
+            !checkoutReceiptUnverified &&
             (await import('../core/embeddings/embedder.js')).isEmbedderReady();
           const semanticWarning =
             mode !== 'bm25' && !status.vectorStatus && !semanticReady
-              ? 'Semantic search unavailable: the embedder is not ready.'
+              ? checkoutReceiptUnverified
+                ? 'Semantic search unavailable: the checkout vector receipt is unverified.'
+                : 'Semantic search unavailable: the embedder is not ready.'
               : undefined;
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
