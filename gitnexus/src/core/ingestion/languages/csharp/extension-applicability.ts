@@ -2,12 +2,14 @@ import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   findClassBindingInScope,
+  findEnclosingClassDef,
   findReceiverTypeBinding,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
   bindingStorage,
   scalarMemberOf,
+  declaredInteger,
   invocationTypeNames,
   valueTypeOf,
   invocationFacts,
@@ -18,6 +20,7 @@ import {
 
 import { invocationHierarchy } from './invocation-hierarchy.js';
 import { integerConstantValue } from './argument-evidence.js';
+import { canonicalName } from './identifiers.js';
 import { arrayConversion } from './array-conversions.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
@@ -81,10 +84,13 @@ export function actualArguments(
     if (!arg.variable) return arg;
     // The declaration seen from this argument takes precedence over outer fields.
     if (arg.mode && arg.storage) return arg;
+    const bindings = lookupNameClaim(caller, arg.variable, scopes).bindings;
+    const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
+    if (!arg.mode && field) {
+      const integer = declaredInteger(field, scopes);
+      if (integer) return { ...arg, ...integer };
+    }
     if (arg.mode) {
-      const claim = lookupNameClaim(caller, arg.variable, scopes);
-      const bindings = claim.bindings;
-      const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
       const storage = field && scalarMemberOf(field, scopes);
       if (storage)
         return {
@@ -98,6 +104,7 @@ export function actualArguments(
       ...arg,
       type: binding?.declaredSpelling ?? binding?.rawName ?? arg.type,
       storage: arg.mode && path ? bindingStorage(binding, arg.variable, path, scopes) : undefined,
+      nonConstant: arg.nonConstant || binding?.source === 'parameter-annotation',
     };
   });
 }
@@ -117,6 +124,7 @@ const CONSTANT_RANGE = new Map<string, readonly [bigint, bigint]>([
 export function integerFits(arg: ExtensionArgument, target: string): Fit {
   const range = CONSTANT_RANGE.get(target);
   if (!range || (arg.type !== 'int' && !(arg.type === 'long' && target === 'ulong'))) return 'yes';
+  if (arg.nonConstant) return 'no';
   if (!arg.integer) return 'unknown';
   const value = integerConstantValue(arg.integer);
   if (value === undefined) return 'unknown';
@@ -159,7 +167,8 @@ function derivesFrom(actual: SymbolDefinition, base: SymbolDefinition, ctx: Call
 }
 
 function nullFit(target: SymbolDefinition, scopes: ScopeResolutionIndexes): Fit {
-  if (target.type === 'Class' || target.type === 'Interface') return 'yes';
+  if (target.type === 'Class' || target.type === 'Interface' || target.type === 'Delegate')
+    return 'yes';
   if (target.type !== 'Record') return 'no';
   const kind = invocationFacts(target, scopes)?.recordKind;
   if (!kind) return 'unknown';
@@ -174,22 +183,42 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
     value === 'boxable' ||
     actual.type === 'Class' ||
     actual.type === 'Interface' ||
+    actual.type === 'Delegate' ||
     actual.type === 'Record'
   )
     return 'yes';
   return 'unknown';
 }
 
+// Delegate declarations also take part in C# lexical type lookup.
+function conversionType(scope: ScopeId, spelling: string, scopes: ScopeResolutionIndexes) {
+  const name = canonicalName(spelling);
+  if (!name) return undefined;
+  const owner = findEnclosingClassDef(scope, scopes);
+  const names = owner && invocationTypeNames(scopes);
+  if (owner && names) {
+    const shadowed =
+      names.typeParameter(owner, name) ||
+      [scope, ...scopes.scopeTree.getAncestors(scope)].some((id) =>
+        scopes.scopeTree.getScope(id)?.typeParameters?.some((p) => canonicalName(p.name) === name),
+      );
+    if (shadowed) return undefined;
+    const matches = names.lookup(owner, spelling);
+    if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
+  }
+  return findClassBindingInScope(scope, spelling, scopes);
+}
+
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
-  const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
+  const actual = conversionType(ctx.caller, arg.type, ctx.scopes);
   // Any non-ref-like type converts to object, and a trailing `?` is an annotation
   // on a reference type or Nullable<T> boxing on a value type.
   if (type === 'object' || type === 'object?')
     return objectFit(
-      actual ?? findClassBindingInScope(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes),
+      actual ?? conversionType(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes),
       ctx.scopes,
     );
-  const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
+  const target = conversionType(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
   if (!target) {
     const callerFile = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
     const declarationFile = ctx.scopes.scopeTree.getScope(ctx.declaration)?.filePath;
@@ -220,9 +249,14 @@ function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit
   return derivesFrom(target, actual, ctx) ? 'no' : 'unknown';
 }
 
-function knownRefType(type: string): boolean {
+/** Nullable annotations on references preserve storage identity. Nullable value elements do not. */
+function knownRefType(type: string): string | undefined {
   const element = type.split('[', 1)[0].replace(/\?$/u, '');
-  return PREDEFINED.has(element) || element === 'object';
+  if (!PREDEFINED.has(element) && element !== 'object') return undefined;
+  const array = type.replaceAll(']?', ']');
+  return element === 'string' || element === 'object'
+    ? array.replace(/^(string|object)\?/u, '$1')
+    : array;
 }
 
 function referenceArgumentFit(
@@ -240,8 +274,10 @@ function referenceArgumentFit(
     return 'unknown';
   if (arg.type === 'var') return 'yes';
   // Equal simple names need not identify the same type in two files.
-  if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
-  return arg.type === type ? 'yes' : 'no';
+  const actual = knownRefType(arg.type);
+  const formal = knownRefType(type);
+  if (!actual || !formal) return 'unknown';
+  return actual === formal ? 'yes' : 'no';
 }
 
 function visibleTypeOperand(

@@ -61,18 +61,39 @@ function checkInvocations(
 }
 
 checkInvocations(
+  'conversion-arguments',
+  ['Program.cs', 'StaticExtensions.cs'],
+  [
+    ['FromFileScoped', 'Visible', 'Method:StaticExtensions.cs:StaticExtensions.Visible'],
+    ['FromNull', 'Take', 'Method:Program.cs:Ext.Take#2'],
+    ['FromDelegate', 'Boxed', 'Method:Program.cs:Ext.Boxed#2'],
+    ['FromVariable', 'Narrow', 'Method:Program.cs:Ext.Narrow#2'],
+    ['FromLocal', 'Narrow', 'Method:Program.cs:Ext.Narrow#2'],
+    ['FromConstant', 'Narrow', 'Method:Program.cs:R.Narrow#1'],
+  ],
+);
+
+checkInvocations(
   'arrays',
   ['Program.cs', 'Rejected.cs'],
   [
     ['NullableArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
     ['NullableStrings', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
     ['OutForward', 'Forward', 'Method:Program.cs:Ext.Forward#2'],
+    ['NullableRef', 'RefText', 'Method:Program.cs:Ext.RefText#2'],
+    ['NullableArrayRef', 'RefTexts', 'Method:Program.cs:Ext.RefTexts#2'],
     ['ExactArray', 'Exact', 'Method:Program.cs:Ext.Exact#2'],
     ['NormalParams', 'Covariant', 'Method:Program.cs:Ext.Covariant'],
     ['ExpandedParams', 'Covariant', 'Method:Program.cs:Ext.Covariant'],
     ['BestArray', 'Ranked', 'Method:Program.cs:Ext.Ranked#2~Receiver,Child[,]'],
   ],
   [
+    [
+      'NullableValueRef',
+      'RefValues',
+      'overload-inapplicable',
+      'csharp-extension-method-inapplicable',
+    ],
     [
       'NullableValueArray',
       'NullableElements',

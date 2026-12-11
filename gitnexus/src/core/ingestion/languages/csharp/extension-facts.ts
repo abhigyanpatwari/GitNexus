@@ -33,6 +33,7 @@ export interface ExtensionArgument {
   variable?: string;
   storage?: ReferenceStorage;
   integer?: string;
+  nonConstant?: boolean;
 }
 
 export type ReferenceStorage = 'writable' | 'readonly' | 'out-only' | 'invalid' | 'unknown';
@@ -72,6 +73,7 @@ interface FileFacts extends ExplicitInvocationFacts {
   calls: Record<string, ExtensionArgument[]>;
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
+  integerDeclarations?: Record<string, Pick<ExtensionArgument, 'type' | 'integer' | 'nonConstant'>>;
   valueTypes: Record<string, 'boxable' | 'ref'>;
   restrictedParameters: Record<string, 'readonly' | 'out-only' | true>;
   writableLocals?: Record<string, true>;
@@ -194,13 +196,7 @@ function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): v
 }
 
 function recordBindingStorage(facts: FileFacts, nodes: Record<string, SyntaxNode>): void {
-  const parameter = nodes['@type-binding.parameter'];
-  if (parameter) {
-    if (hasModifier(parameter, 'out'))
-      facts.restrictedParameters[nodePosition(parameter)] = 'out-only';
-    else if (hasModifier(parameter, 'in') || hasModifier(parameter, 'readonly'))
-      facts.restrictedParameters[nodePosition(parameter)] = 'readonly';
-  }
+  recordParameterRestriction(facts, nodes['@type-binding.parameter']);
   const local =
     nodes['@type-binding.annotation'] ??
     nodes['@type-binding.constructor'] ??
@@ -216,6 +212,43 @@ function recordBindingStorage(facts: FileFacts, nodes: Record<string, SyntaxNode
   }
 }
 
+const RESTRICTED_PARAMETER_MODIFIERS = new Set(['in', 'out', 'readonly']);
+
+function recordParameterRestriction(facts: FileFacts, parameter: SyntaxNode | undefined): void {
+  if (!parameter) return;
+  const restriction = parameter.namedChildren.find(
+    (child) => child.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(child.text),
+  );
+  if (restriction)
+    facts.restrictedParameters[nodePosition(parameter)] =
+      restriction.text === 'out' ? 'out-only' : 'readonly';
+}
+
+// Preserve the distinction between an unknown constant expression and mutable storage.
+function recordDeclaredInteger(
+  facts: FileFacts,
+  declaration: SyntaxNode | undefined,
+  name: SyntaxNode,
+): void {
+  if (!declaration) return;
+  const variable = declaration.namedChildren.find((child) => child.type === 'variable_declaration');
+  const type = (variable ?? declaration).childForFieldName('type')?.text;
+  if (type !== 'int' && type !== 'long') return;
+  facts.integerDeclarations ??= {};
+  if (!hasModifier(declaration, 'const')) {
+    facts.integerDeclarations[nodePosition(name)] = { type, nonConstant: true };
+    return;
+  }
+  const initializer = name.parent?.lastNamedChild;
+  if (initializer?.type !== 'integer_literal') return;
+  const raw = initializer.text.replaceAll('_', '');
+  // Accept only an unsuffixed, nonnegative literal in range for the declared type.
+  if (!/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)$/u.test(raw)) return;
+  const n = BigInt(raw);
+  if (n <= (type === 'int' ? 2147483647n : 9223372036854775807n))
+    facts.integerDeclarations[nodePosition(name)] = { type, integer: n.toString() };
+}
+
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
@@ -223,6 +256,11 @@ export function recordExtensionDeclaration(
   recordBindingStorage(facts, nodes);
   const name = nodes['@declaration.name'];
   if (!name) return;
+  recordDeclaredInteger(
+    facts,
+    nodes['@declaration.variable'] ?? nodes['@declaration.property'],
+    name,
+  );
   const invocation = captureInvocationFacts(nodes, signatureParameters);
   if (invocation) {
     facts.invocations[nodePosition(name)] = invocation;
@@ -503,6 +541,11 @@ export function isPrivateInstanceCandidate(
 ): boolean {
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
   return !!def.nameRange && facts?.privateMethods?.[position(def.nameRange)] === true;
+}
+
+export function declaredInteger(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const file = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
+  return def.nameRange && file?.integerDeclarations?.[position(def.nameRange)];
 }
 
 export function valueTypeOf(
