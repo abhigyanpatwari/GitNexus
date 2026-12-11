@@ -587,6 +587,12 @@ describe('Rust macro argument evaluation', () => {
     return edgesByCaller;
   };
 
+  it('records the const function in an evaluated standard macro argument', async () => {
+    expect((await standardMacroEdges()).get('m_const_dbg')).toEqual([
+      'Function:src/main.rs:const_payload',
+    ]);
+  });
+
   it.each([
     ...STANDARD_MACRO_ROWS.flatMap((row) =>
       row.cases.map(({ fn, linked }) => [row.name, fn, linked] as const),

@@ -86,7 +86,11 @@ fn p_alloc_format() { let _ = alloc::format!("{}", counted()); } // 1
 fn p_std_vec() { let _ = std::vec![counted()]; } // 1
 fn p_abs_alloc_format() { let _ = ::alloc::format!("{}", counted()); } // 1
 
+const fn const_payload() -> u32 { 42 }
+fn m_const_dbg() -> u32 { std::dbg!(const { const_payload() }) }
+
 fn main() {
+    assert_eq!(m_const_dbg(), 42);
     let debug = usize::from(cfg!(debug_assertions));
     assert_eq!([runs(m_print), runs(m_println), runs(m_eprint), runs(m_eprintln), runs(m_format), runs(m_format_args), runs(m_write), runs(m_writeln)], [1; 8]);
     assert_eq!([runs(m_vec), runs(m_vec_repeat), runs(m_dbg), runs(|| { m_try(); }), runs(|| { m_ready(); }), runs(m_pin)], [1; 6]);

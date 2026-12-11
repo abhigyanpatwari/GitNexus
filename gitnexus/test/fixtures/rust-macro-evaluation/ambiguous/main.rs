@@ -56,3 +56,10 @@ mod shadowing {
     }
 }
 fn main() {}
+
+mod raw_first { pub(crate) use crate::names::dbg as r#dbg; }
+mod raw_second { pub(crate) use crate::raw_first::*; }
+mod raw_consumer {
+    use crate::raw_second::*;
+    pub fn raw_glob() -> i32 { dbg!(crate::helper()) }
+}

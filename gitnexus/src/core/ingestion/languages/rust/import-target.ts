@@ -864,6 +864,7 @@ function moduleBindsName(
   const workspace = workspaceFor(context);
   const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
   if (scope === undefined) return true;
+  const named = workspace.importsByScope.get(scope.id);
   const visible = (restriction: string | undefined) =>
     rustRestrictionAdmits(
       restriction,
@@ -882,13 +883,15 @@ function moduleBindsName(
           NAMESPACE_SHARING_DEFS.has(binding.def.type) &&
           visible(binding.def.restrictedVisibility),
       ) === true ||
-    workspace.importsByScope
-      .get(scope.id)
-      ?.get(name)
-      ?.some(
-        (source) =>
-          visible(source.restrictedVisibility) && importMayBindMacroName(source, at.file, context),
-      ) === true ||
+    [name, 'r#' + name].some((spelling) =>
+      named
+        ?.get(spelling)
+        ?.some(
+          (source) =>
+            visible(source.restrictedVisibility) &&
+            importMayBindMacroName(source, at.file, context),
+        ),
+    ) ||
     (at.module === '' && exportedMacrosOf(at.file, name, context).length > 0)
   );
 }

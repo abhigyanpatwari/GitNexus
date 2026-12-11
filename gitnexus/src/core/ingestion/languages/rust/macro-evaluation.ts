@@ -515,6 +515,7 @@ function evaluatesChild(parent: SyntaxNode, child: SyntaxNode, resolve: ResolveM
     }
     case 'match_pattern':
       return child.id === parent.childForFieldName('condition')?.id;
+    case 'const_block':
     case 'else_clause':
     case 'return_expression':
       return true;
