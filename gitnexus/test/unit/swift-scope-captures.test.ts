@@ -220,10 +220,12 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     const binding = m['@type-binding.pattern'];
     return binding ? [[m['@type-binding.name']?.text, binding.range.startLine]] : [];
   });
-  // Each pair gives a binder's first and last line. Inner shadowing, typed
-  // locals and the capture that retains xs get their own ordinary lookup.
+  // The nested if reads maybe, independently of the local inferred from pair.0.
+  const inner = matches.find((m) => m['@type-binding.pattern']?.range.startLine === 6);
+  expect(inner?.['@type-binding.type']?.text).toBe('Item');
   expect(blocks).toEqual([
     [4, 8],
+    [6, 6],
     [10, 14],
     [16, 18],
     [20, 23],
@@ -235,6 +237,7 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
   ]);
   expect(patterns).toEqual([
     ['xs', 4],
+    ['xs', 6],
     ['xs', 10],
     ['xs', 16],
     ['xs', 20],

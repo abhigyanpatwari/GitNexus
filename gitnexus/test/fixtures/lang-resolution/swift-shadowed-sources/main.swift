@@ -51,6 +51,24 @@ func beforeDeclaration(_ items: [Item], _ guests: [Guest]) { items[0].marker(); 
 func ifLetBodyAndAfter(_ items: [Item], _ guests: [Guest]) { if let items = guests.first { items.marker() }; items[0].marker() }
 func varShadow(_ items: [Item], _ guests: [Guest]) { var items = guests; items[0].marker(); items.removeAll() }
 
+// A member call leaves the first local untyped. The next pattern takes
+// its own source, which may be independent of that local.
+struct Factory { func make() -> [Guest] { [Guest()] } }
+func nestedOptional(_ items: [Item], _ helper: Factory, _ maybe: Guest?) {
+    let items = helper.make()
+    if let items = maybe { items.marker() }
+    _ = items
+}
+func nestedLoop(_ items: [Item], _ helper: Factory, _ guests: [Guest]) {
+    let items = helper.make()
+    for items in guests { items.marker() }
+    _ = items
+}
+func nestedUnknown(_ items: [Item], _ helper: Factory) {
+    let items = helper.make()
+    if let items = items.first { items.marker() }
+}
+
 // Enum payloads: the subject's own enum decides the payload type, never another
 // enum that has a case of the same name.
 struct Address { func marker() { print("Address") } }
@@ -99,3 +117,6 @@ enumSameName([], .wrapped(Guest())); enumNested([], .w(Guest())); enumExtension(
 enumFirst([], .pair(first: Guest(), second: Item())); enumSecond([], .pair(first: Guest(), second: Item()))
 enumIndirect([], .node(Guest())); enumSeveral([], .some1(Guest())); Wrapper().inside([], .wrapped(Address()))
 initSeesParameter([Item()], [Guest()]); beforeDeclaration([Item()], [Guest()]); ifLetBodyAndAfter([Item()], [Guest()]); varShadow([], [Guest()])
+nestedOptional([], Factory(), Guest())
+nestedLoop([], Factory(), [Guest()])
+nestedUnknown([], Factory())

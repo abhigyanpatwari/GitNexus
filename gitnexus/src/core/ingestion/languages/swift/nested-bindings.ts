@@ -389,7 +389,9 @@ export function nestedParameterBindings(
     const owner = boundRegion(identifier);
     if (!owner) continue;
     const shadow = shadowOf(owner, body, parameter.name);
-    if (shadow && !annotatedLocalType(shadow, owner, parameter.name, scope)) continue;
+    // A local hides the parameter, but a later pattern may read a different
+    // source. writtenTypeOf checks the local only if that source names it.
+    if (shadow && shadow.type !== 'property_declaration') continue;
     for (const region of visibleRegions(owner, identifier)) {
       addLexicalBinding(out, regions, region, identifier, owner, parameter, scope);
     }
