@@ -779,6 +779,46 @@ class CsharpConstructorNames {
     return [];
   }
 
+  private literalCall(site: ReferenceSite, scopes: ScopeResolutionIndexes): ConstructorCallSite {
+    return {
+      site,
+      scopes,
+      constructorsOf: (type) =>
+        this.files
+          .get(type.filePath)
+          ?.localDefs.filter((def) => def.type === 'Constructor' && def.ownerId === type.nodeId) ??
+        [],
+    };
+  }
+
+  /** Resolve base names in each interface header's declaring compilation. */
+  interfaceHierarchy(owner: SymbolDefinition, site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+    const call = this.literalCall(site, scopes);
+    const parents = new Map<string, readonly SymbolDefinition[]>();
+    const pending = [owner];
+    while (pending.length) {
+      const current = pending.pop()!;
+      if (parents.has(current.nodeId)) continue;
+      const scope = this.typeScopes.get(current.nodeId);
+      const projects = this.ownersOf(current.filePath);
+      if (!scope || scope.path.includes('`') || projects?.length !== 1) return undefined;
+      const project = projects[0];
+      if (
+        this.missingSources.has(project) ||
+        (project !== undefined && this.projects?.inputsUnknown(project))
+      )
+        return undefined;
+      const parts = this.compilations.get(project)?.types.get(scope.path);
+      if (parts?.length !== 1 || parts[0].nodeId !== current.nodeId) return undefined;
+      const bases = this.partBases(current, project, call);
+      if (!bases.complete || bases.types.some((base) => base.type !== 'Interface'))
+        return undefined;
+      parents.set(current.nodeId, bases.types);
+      pending.push(...bases.types);
+    }
+    return parents;
+  }
+
   /** Compare the same call in each compilation that includes its source file. */
   literalMethod(
     candidates: readonly SymbolDefinition[],
@@ -792,15 +832,7 @@ class CsharpConstructorNames {
     if (!start) return unknown;
     const owners = this.ownersOf(start.file);
     if (!owners?.length || owners.some((p) => p && this.projects?.inputsUnknown(p))) return unknown;
-    const call: ConstructorCallSite = {
-      site,
-      scopes,
-      constructorsOf: (type) =>
-        this.files
-          .get(type.filePath)
-          ?.localDefs.filter((def) => def.type === 'Constructor' && def.ownerId === type.nodeId) ??
-        [],
-    };
+    const call = this.literalCall(site, scopes);
     const results = owners.map((owner) => {
       const access = this.accessAt(start, owner, call);
       const location = { start, owner, access, insideDirective: false };
@@ -1753,6 +1785,18 @@ class CsharpConstructorNames {
     return this.lookup(raw, start.parent ?? start, owner, false, access);
   }
 
+  private hasOnlyImplicitBase(start: NameScope, owner: Project, access: AccessSite): boolean {
+    const parts = access.compilation?.types.get(start.path);
+    return (
+      !!parts?.length &&
+      parts.every(
+        (part) =>
+          (part.type === 'Class' || part.type === 'Record') &&
+          this.baseBindings(part, owner, access.call).length === 0,
+      )
+    );
+  }
+
   private missingConstructor(
     raw: string,
     start: NameScope,
@@ -1816,16 +1860,17 @@ class CsharpConstructorNames {
     const access = this.accessAt(start, owner, call);
     const bound = this.constructionName(raw, start, owner, access);
     if (bound === null) return constructorRefusal('ambiguous imported type', [], 'ambiguous');
-    if (!bound?.types) return this.missingConstructor(raw, start, owner, call);
     if (
       call.site.constructorInitializer === 'base' &&
-      bound.types.every((part) => part.type === 'Interface')
+      (bound?.types?.every((part) => part.type === 'Interface') ||
+        (raw === 'base' && this.hasOnlyImplicitBase(start, owner, access)))
     ) {
       // An interface-only class base list leaves the direct base as System.Object.
       return call.site.arity
         ? constructorRefusal('constructor argument count')
         : constructorRefusal('implicit base constructor has no source definition', [], 'unknown');
     }
+    if (!bound?.types) return this.missingConstructor(raw, start, owner, call);
     const parent = bound.space.local?.types.get(parentName(bound.path));
     // Inside the imported type's own declaration, lexical lookup finds it before the directive.
     if (!operandDepth && !call.site.constructorInitializer && !parent && !bound.viaStaticImport)

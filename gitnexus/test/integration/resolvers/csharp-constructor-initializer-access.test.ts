@@ -96,6 +96,9 @@ public class Positional(int x) : BaseWithOverload(x);
 public record RBase(int z);
 public record RChild(int z) : RBase(z);
 public class DefaultOnly {}`,
+      'App/Implicit.cs': `namespace Plain;
+public class Implicit { public Implicit() : base() {} }
+public class WrongImplicit { public WrongImplicit() : base(1) {} }`,
       'App/BadPrimary.cs': `namespace Plain;
 public class BadPrimary(int x) : DefaultOnly(x);`,
       'App/SplitBase.cs': `using static Lib.Shelf;
@@ -169,6 +172,11 @@ public partial class GenericSplit { public GenericSplit(int value) : base(value)
     ['Constructor:App/Bad.cs:BadCrossInternal.BadCrossInternal#0', 'inaccessible constructor'],
     ['Constructor:App/Bad.cs:WrongValue.WrongValue#0', 'constructor argument types'],
     ['Method:App/Bad.cs:Stranger.NewInternal#0', 'inaccessible constructor'],
+    [
+      'Constructor:App/Implicit.cs:Implicit.Implicit#0',
+      'implicit base constructor has no source definition',
+    ],
+    ['Constructor:App/Implicit.cs:WrongImplicit.WrongImplicit#0', 'constructor argument count'],
   ])('records why %s cannot call the constructor', (callerId, detail) => {
     expect(calls.targetsOf(callerId)).toEqual([]);
     expect(calls.outcomes).toContainEqual(expect.objectContaining({ callerId, detail }));

@@ -95,7 +95,10 @@ function parameterSlot(
   count: number,
   expanded: boolean,
 ): number {
-  if (arg.name) return def.parameterNames?.indexOf(canonicalName(arg.name)) ?? -1;
+  if (arg.name) {
+    const name = canonicalName(arg.name);
+    return def.parameterNames?.findIndex((parameter) => canonicalName(parameter) === name) ?? -1;
+  }
   return expanded ? Math.min(index, count - 1) : index;
 }
 

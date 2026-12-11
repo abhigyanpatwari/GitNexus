@@ -33,6 +33,15 @@ public class Consumer {
     public string Reordered(Sided value) => value.Named(count: 1, label: "a");
     public int Ambiguous() => Tie("s"u8, 1, 1);
 }`,
+    'Hierarchy.cs': `using System;
+public interface Root { void Print(ReadOnlySpan<byte> b); }
+public interface Derived : Root {}
+public interface Other { void Print(ReadOnlySpan<byte> b); }
+public interface Both : Derived, Other {}
+public class Observe {
+    public void Inherited(Derived v) => v.Print("x"u8);
+    public void Siblings(Both v) => v.Print("x"u8);
+}`,
     'Local.cs': `using static Library;
 public class LocalShadow {
     public string Check() { int Pick = 42; return Pick("x"u8); }
@@ -63,6 +72,7 @@ namespace Sibling {
       'Method:Extra.cs:Consumer.DirectImport#0',
       'Method:Extra.cs:Library.Direct#1~System.ReadOnlySpan<byte>',
     ],
+    ['Method:Hierarchy.cs:Observe.Inherited#1', 'Method:Hierarchy.cs:Root.Print#1'],
     ['Method:Extra.cs:Consumer.StaticSide#0', 'Method:Extra.cs:Sided.Pick#2'],
     ['Method:Extra.cs:Consumer.InstanceSide#1', 'Method:Extra.cs:Sided.Other#2'],
     ['Method:Extra.cs:Consumer.Reordered#1', 'Method:Extra.cs:Sided.Named#2~string,int'],
@@ -71,6 +81,7 @@ namespace Sibling {
     expect(calls.targetsOf(caller)).toEqual([target]);
   });
   it.each([
+    ['Method:Hierarchy.cs:Observe.Siblings#1', 'Print', 'member-lookup-ambiguous'],
     ['Method:Extra.cs:Consumer.Ambiguous#0', 'Tie', 'member-lookup-ambiguous'],
     ['Method:Scoped.cs:No.Check#0', 'Read', 'overload-inapplicable'],
   ])('records the compiler refusal for %s', (callerId, name, reason) => {

@@ -189,7 +189,7 @@ function constantConversion(from: Operand, to: Operand, constant?: string | null
   if (constant === undefined) return 'inapplicable';
   if (to.parts?.[0].type === 'Enum') {
     // The implicit enumeration conversion accepts numeric zero, including floating constants.
-    if (!numericEnumSources.has(from.name)) return 'inapplicable';
+    if (from.identity !== from.name || !numericEnumSources.has(from.name)) return 'inapplicable';
     if (constant === null) return 'unknown';
     return constant === '0' ? 'applicable' : 'inapplicable';
   }

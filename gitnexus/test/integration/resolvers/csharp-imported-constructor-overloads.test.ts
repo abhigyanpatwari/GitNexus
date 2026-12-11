@@ -26,7 +26,7 @@ public static class Shelf {
     public class Variadic { public Variadic(params int[] xs) {} }
     public class Compete { public Compete(int x) {} public Compete(params int[] xs) {} }
     public class NullParams { public NullParams(object x) {} public NullParams(params string[] xs) {} }
-    public class Label { public Label(int a, string b = "s") {} public Label(string a, int b = 0) {} }
+    public class Label { public Label(int @a, string b = "s") {} public Label(string a, int b = 0) {} }
     public class Modes { public Modes(in int x) {} public Modes(int x) {} }
     public class Ties { public Ties(long a, int b = 0) {} public Ties(ulong a) {} }
     public struct DefaultStruct { public DefaultStruct(int i = 1) {} }
@@ -172,7 +172,9 @@ namespace Lib {
     }
 }
 namespace Client {
+    public struct nint {}
     public class Examples {
+        public string ShadowDefault() => new EnumValue(default(nint)).Tag;
         public string ExplicitOne() => new EnumValue((E)1).Tag;
         public string ExplicitLimit() => new EnumValue((E)255).Tag;
         public string ExplicitOverflow() => new EnumValue((E)256).Tag;
@@ -201,6 +203,7 @@ namespace Client {
     ['ExplicitOne', 0, 'EnumValue.EnumValue#1~E'],
     ['ExplicitLimit', 0, 'EnumValue.EnumValue#1~E'],
     ['ExplicitVariable', 1, 'EnumValue.EnumValue#1~E'],
+    ['ShadowDefault', 0, 'EnumValue.EnumValue#1~object'],
     ['Signed', 0, 'EnumValue.EnumValue#1~E'],
     ['Unsigned', 0, 'EnumValue.EnumValue#1~E'],
     ['Long', 0, 'EnumValue.EnumValue#1~E'],

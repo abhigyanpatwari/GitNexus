@@ -112,6 +112,33 @@ export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMe
   const chain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
   let result: ReceiverMemberResolution = { kind: 'inapplicable', candidateIds: [] };
   const side = receiverSide(site, scopes);
+  if (owner.type === 'Interface') {
+    // An applicable declaration on a derived interface hides its ancestors.
+    // Unrelated bases participate in the same overload selection.
+    const parents = names.interfaceHierarchy(owner, site, scopes);
+    if (!parents) return { kind: 'unknown', candidateIds: [] };
+    const groups = new Map<string, readonly SymbolDefinition[]>();
+    for (const id of parents.keys()) {
+      const methods = model.methods
+        .lookupAllByOwner(id, name)
+        .filter((def) => checkReceiver(def, side, exclude));
+      if (methods.length && names.literalMethod(methods, site, scopes).kind !== 'inapplicable')
+        groups.set(id, methods);
+    }
+    const hidden = new Set<string>();
+    const ancestors = [...groups.keys()].flatMap((id) => parents.get(id) ?? []);
+    while (ancestors.length) {
+      const ancestor = ancestors.pop()!;
+      if (hidden.has(ancestor.nodeId)) continue;
+      hidden.add(ancestor.nodeId);
+      ancestors.push(...(parents.get(ancestor.nodeId) ?? []));
+    }
+    const candidates = [...groups].flatMap(([id, methods]) => (hidden.has(id) ? [] : [...methods]));
+    const selected = names.literalMethod(candidates, site, scopes);
+    if (selected.kind === 'resolved' && !side)
+      return { kind: 'unknown', candidateIds: [selected.definition.nodeId] };
+    return selected;
+  }
   for (const id of new Set(chain)) {
     if (id !== owner.nodeId && scopes.defs.get(id)?.type === 'Interface') continue;
     const methods = model.methods.lookupAllByOwner(id, name);
