@@ -494,6 +494,7 @@ describe('Rust macro argument evaluation', () => {
     'via_crate_from_child',
     'via_super_from_child',
     'via_child_real_std',
+    'via_inner_standard_import',
   ])(
     '%s evaluates the source call to helper next to a module called std',
     async (caller) => {
@@ -502,7 +503,7 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  it.each(['via_bare_root_dropped', 'via_crate_dropped'])(
+  it.each(['via_bare_root_dropped', 'via_crate_dropped', 'via_inner_replacement_import'])(
     '%s drops its argument with the module called std',
     async (caller) => {
       expect(await calleesIn('local-std', caller)).toEqual([]);

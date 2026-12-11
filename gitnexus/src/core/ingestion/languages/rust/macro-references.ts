@@ -442,18 +442,25 @@ type RootBinding = 'shadowed' | 'explicit' | 'free';
 
 function rootBinding(
   site: ReferenceSite,
-  imports: ParsedFile['parsedImports'],
+  visible: VisibleImports,
   context: Pick<MacroLookup, 'indexes' | 'exportable'>,
   file: ParsedFile,
   crate: StandardCrate,
 ): RootBinding {
   const { indexes } = context;
-  const named = imports.filter((imp) => ('localName' in imp ? imp.localName === crate : false));
-  if (named.length > 0 && named.every((imp) => importsCrate(imp, crate))) return 'explicit';
   const claim = lookupNameClaim(site.inScope, crate, indexes, {
     position: site.atRange,
     purpose: 'type',
   });
+  const { sources, nearerGlobs } = visible.named(crate);
+  const named = sources[0];
+  if (named) {
+    const importScope = named.declaredAtScope ?? file.moduleScope;
+    const nearerItem =
+      claim.scope && indexes.scopeTree.getAncestors(claim.scope.id).includes(importScope);
+    if (nearerItem || globsMayExport(crate, nearerGlobs, context)) return 'shadowed';
+    return sources.every((imp) => importsCrate(imp, crate)) ? 'explicit' : 'shadowed';
+  }
   const own = moduleScopeOf(site.inScope, indexes);
   if (
     claim.status !== 'absent' &&
@@ -461,12 +468,11 @@ function rootBinding(
     moduleScopeOf(claim.scope.id, indexes) === own
   )
     return 'shadowed';
-  if (named.length > 0) return 'shadowed';
   const items = (rustMacroFactsOf(file).externCrates ?? []).filter(
     (item) => (item.alias ?? item.name) === crate && externItemReaches(item, site, own, file),
   );
   if (items.length > 0) return items.every((item) => item.name === crate) ? 'explicit' : 'shadowed';
-  return globsMayExport(crate, imports, context) ? 'shadowed' : 'free';
+  return globsMayExport(crate, visible.imports, context) ? 'shadowed' : 'free';
 }
 
 /** An `extern crate` item binds its name in the module it stands in: the top level of the file, or
@@ -583,7 +589,7 @@ function resolveFileMacroArguments(
     !(facts.noImplicitPreludeScopes ?? []).some((range) => withinRange(site.atRange, range)) &&
     !(crate === 'std' && standard.noStd);
   const rootIs = (site: ReferenceSite, crate: StandardCrate) => {
-    const binding = rootBinding(site, importsAt(site.inScope).imports, env, file, crate);
+    const binding = rootBinding(site, importsAt(site.inScope), env, file, crate);
     if (binding === 'explicit') return stdCrate(crate);
     return binding === 'free' && externPrelude(site, crate);
   };

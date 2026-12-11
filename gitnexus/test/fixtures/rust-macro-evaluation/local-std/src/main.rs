@@ -19,7 +19,27 @@ mod child {
     pub fn via_crate_dropped() -> i32 { crate::std::dropm!(crate::helper()) } // 0
     pub fn via_child_real_std() -> String { std::format!("{}", crate::helper()) } // "7"
 }
+mod imports {
+    mod replacement {
+        macro_rules! discard { ($($t:tt)*) => { "replaced" }; }
+        pub(crate) use discard as format;
+    }
+    use self::replacement as std;
+    pub fn via_inner_standard_import() -> String {
+        use ::std;
+        std::format!("{}", crate::helper())
+    }
+    pub fn via_inner_replacement_import() -> &'static str {
+        use ::std;
+        {
+            use self::replacement as std;
+            std::format!("{}", crate::helper())
+        }
+    }
+}
 fn main() {
+    assert_eq!(imports::via_inner_standard_import(), "7");
+    assert_eq!(imports::via_inner_replacement_import(), "replaced");
     assert_eq!([via_bare_root(), via_self_root(), via_crate_root()], [7; 3]);
     assert_eq!([child::via_crate_from_child(), child::via_super_from_child()], [7; 2]);
     assert_eq!([via_bare_root_dropped(), child::via_crate_dropped()], [0; 2]);
