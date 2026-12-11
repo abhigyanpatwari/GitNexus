@@ -66,6 +66,7 @@ import {
 import {
   isOverloadAmbiguousAfterNormalization,
   narrowOverloadCandidates,
+  narrowOverloadCandidatesOrUnknown,
   type ConversionRankFn,
 } from './overload-narrowing.js';
 
@@ -855,14 +856,21 @@ export function emitFreeCallFallback(
             fnDef = ordinary[0];
             sourceCandidates = ordinary;
           } else {
-            const narrowed = narrowOverloadCandidates(lookup, site.arity, site.argumentTypes, {
-              argumentTypeClasses: site.argumentTypeClasses,
-              conversionRankFn: options.conversionRankFn,
-              incompatibleConversionsAreFinal: !hasAdl && blockScopeDeclFound,
-              conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-              constraintCompatibility: options.constraintCompatibility,
-            });
-            if (narrowed.length !== 1) {
+            const narrowed = narrowOverloadCandidatesOrUnknown(
+              lookup,
+              site.arity,
+              site.argumentTypes,
+              {
+                argumentTypeClasses: site.argumentTypeClasses,
+                conversionRankFn: options.conversionRankFn,
+                incompatibleConversionsAreFinal: !hasAdl && blockScopeDeclFound,
+                conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
+                constraintCompatibility: options.constraintCompatibility,
+              },
+            );
+            if (narrowed?.length !== 1) {
+              const emptyReason =
+                narrowed === undefined ? 'overload-unknown' : 'overload-inapplicable';
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -870,13 +878,13 @@ export function emitFreeCallFallback(
                 filePath: parsed.filePath,
                 name: site.name,
                 range: site.atRange,
-                reason: narrowed.length
+                reason: narrowed?.length
                   ? suppressionReasonForOverload(narrowed, site.arity, {
                       conversionRankFn: options.conversionRankFn,
                       argumentTypes: site.argumentTypes,
                     })
-                  : 'overload-inapplicable',
-                candidates: narrowed.length ? narrowed : lookup,
+                  : emptyReason,
+                candidates: narrowed?.length ? narrowed : lookup,
               });
               handledSites.add(key);
               continue;

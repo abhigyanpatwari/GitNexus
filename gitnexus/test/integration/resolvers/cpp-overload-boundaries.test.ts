@@ -18,6 +18,13 @@ struct UnsignedPack { template<class... Ts, unsigned N=3> UnsignedPack(int,Ts...
 int unsignedDest(UnsignedPack) {return 7;}
 int unsignedDest(...) {return 8;}
 int unsignedProbe(){return unsignedDest(7);}
+struct DefaultClass {};
+struct ClassPack { template<class T=DefaultClass, class... Ts> ClassPack(int,Ts...){} };
+int classDest(ClassPack) {return 9;}
+int classDest(...) {return 10;}
+int classProbe(){return classDest(7);}
+int inheritedOnly(const Derived&) { return 11; }
+int inheritedProbe() { return inheritedOnly(7); }
 int globalPick(int&) { return 1; }
 int globalPick(const int&) { return 2; }
 int globalSite() { return globalPick(globalNumber); }
@@ -235,6 +242,7 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 
 const selected = [
   ['mutableProbe', 'mutableDest', 'int mutableDest(...)'],
+  ['classProbe', 'classDest', 'int classDest(ClassPack)'],
   ['boolProbe', 'booleanDest', 'int booleanDest(BoolPack)'],
   ['unsignedProbe', 'unsignedDest', 'int unsignedDest(UnsignedPack)'],
   ['exactExtent', 'pick_exactExtent', 'int pick_exactExtent(const char (&)[5])'],
@@ -300,6 +308,22 @@ describe('C++ overload conversion boundaries', () => {
     },
     { skipGraphPhases: true },
   );
+
+  it('records an unresolved inherited constructor conversion for the sole candidate', () => {
+    const result = fixture();
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'inheritedProbe' && edge.target === 'inheritedOnly',
+      ),
+    ).toEqual([]);
+    expect(getResolutionOutcomes(result)).toContainEqual(
+      expect.objectContaining({
+        name: 'inheritedOnly',
+        kind: 'suppressed',
+        reason: 'overload-unknown',
+      }),
+    );
+  });
 
   it.each(selected)(
     '%s calls the declaration %s selected by the compiler',

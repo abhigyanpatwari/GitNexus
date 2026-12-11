@@ -59,7 +59,8 @@ function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
     return param.firstChild?.type === 'class' || param.firstChild?.type === 'typename';
   }
   if (param.type === 'optional_type_parameter_declaration') {
-    return param.childForFieldName('default_type')?.type === 'primitive_type';
+    const type = param.childForFieldName('default_type')?.type;
+    return type === 'primitive_type' || type === 'type_identifier';
   }
   if (param.type !== 'optional_parameter_declaration') return false;
   const type = param.childForFieldName('type')?.text;

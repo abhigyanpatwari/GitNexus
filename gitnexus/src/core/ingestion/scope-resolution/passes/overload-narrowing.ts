@@ -121,6 +121,16 @@ export function narrowOverloadCandidates(
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
 ): readonly SymbolDefinition[] {
+  return narrowOverloadCandidatesOrUnknown(overloads, argCount, argTypes, hookCtx) ?? [];
+}
+
+/** An unresolved conversion cannot authorize a call or prove the candidates inapplicable. */
+export function narrowOverloadCandidatesOrUnknown(
+  overloads: readonly SymbolDefinition[],
+  argCount: number | undefined,
+  argTypes: readonly string[] | undefined,
+  hookCtx?: OverloadNarrowingHookCtx,
+): readonly SymbolDefinition[] | undefined {
   if (overloads.length === 0) return [];
 
   const arityMatches: readonly SymbolDefinition[] =
@@ -197,7 +207,7 @@ export function narrowOverloadCandidates(
         hookCtx.argumentTypeClasses,
       );
       // A sole winner whose conversion is unresolved cannot authorize an edge.
-      if (ranked === undefined) return [];
+      if (ranked === undefined) return undefined;
       if (ranked.length > 0) result = ranked;
       else if (
         (hookCtx.incompatibleConversionsAreFinal === true ||

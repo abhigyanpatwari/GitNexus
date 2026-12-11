@@ -776,9 +776,8 @@ function computeNamespaceQName(
   let current:
     | { readonly parent: ScopeId | null; readonly ownedDefs: readonly SymbolDefinition[] }
     | undefined = nsScope;
-  // Outer guard against pathological cycles in malformed scope trees.
-  let safety = 64;
-  while (current !== undefined && safety-- > 0) {
+  const visited = new Set<ScopeId>();
+  while (current !== undefined) {
     const nsDef = findNamespaceDefInScope(current);
     if (nsDef === undefined) {
       // No name found — bail out. Returning a partial QName would risk
@@ -791,6 +790,8 @@ function computeNamespaceQName(
     let nextId: ScopeId | null = currentId;
     let nextNs: typeof current | undefined;
     while (nextId !== null) {
+      if (visited.has(nextId)) return '';
+      visited.add(nextId);
       const nx = scopesById.get(nextId);
       if (nx === undefined) break;
       if (nx.kind === 'Namespace') {

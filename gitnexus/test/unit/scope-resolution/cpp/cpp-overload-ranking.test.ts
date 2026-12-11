@@ -3,6 +3,11 @@ import { parse } from '@babel/parser';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
+import { cppInlineNamespaceNames } from '../../../../src/core/ingestion/languages/cpp/adl.js';
+import {
+  clearCppInlineNamespaces,
+  populateCppInlineNamespaceScopes,
+} from '../../../../src/core/ingestion/languages/cpp/inline-namespaces.js';
 import { cppMethodObject } from '../../../../src/core/ingestion/languages/cpp/implicit-object.js';
 import {
   CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
@@ -551,6 +556,22 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
 });
 
 describe('conversion operator UDC registration (#1893 A3)', () => {
+  it('preserves every qualifier of a deeply nested inline namespace', () => {
+    const outer = Array.from({ length: 68 }, (_, i) => `level${i}`);
+    const source =
+      outer.map((name) => `namespace ${name} {`).join('\n') +
+      '\ninline namespace v1 { struct Item {}; }\n' +
+      '}'.repeat(outer.length);
+    const parsed = extractParsedFile(cppProvider, source, 'deep-inline.cpp');
+    if (!parsed) throw new Error('expected parsed namespaces');
+    try {
+      populateCppInlineNamespaceScopes(parsed);
+      expect([...cppInlineNamespaceNames([parsed])]).toEqual([[...outer, 'v1'].join('.')]);
+    } finally {
+      clearCppInlineNamespaces();
+    }
+  });
+
   it('registers implicit operator T() conversions and skips explicit or deleted ones', () => {
     const parsed = extractParsedFile(
       cppProvider,
