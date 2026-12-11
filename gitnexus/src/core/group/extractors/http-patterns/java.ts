@@ -735,32 +735,44 @@ function fileRouteConstants(
   };
 }
 
+function inheritedMethodRoute(
+  filePath: string,
+  route: MethodRouteAnnotation,
+  getConstants: () => RepoConstants | undefined,
+): SharedSpringType['methods'][number]['routes'][number] {
+  const method = route.httpMethod;
+  if (!route.pathOperands) return { method, path: route.rawPath };
+  const constants = getConstants();
+  const path = constants && foldJavaOperands(filePath, route.pathOperands, constants);
+  return path == null ? { method, pathOperands: route.pathOperands } : { method, path };
+}
+
+function routesForInheritance(
+  filePath: string,
+  scan: RouteAnnotationScan,
+  getConstants: () => RepoConstants | undefined,
+) {
+  const routesByMethodId = new Map<number, SharedSpringType['methods'][number]['routes']>();
+  for (const route of scan.methodRoutes) {
+    // The inheritance pass cannot fold a class prefix against repository constants.
+    const owner = findEnclosingClass(route.methodNode);
+    if (owner && scan.mappingFor(owner).prefix?.paths.length === 0) continue;
+    const routes = routesByMethodId.get(route.methodNode.id) ?? [];
+    routes.push(inheritedMethodRoute(filePath, route, getConstants));
+    routesByMethodId.set(route.methodNode.id, routes);
+  }
+  return routesByMethodId;
+}
+
 function collectSpringTypes(
   filePath: string,
   tree: Parser.Tree,
   context?: unknown,
 ): SharedSpringType[] {
-  const { bind, mappingFor, methodRoutes } = scanRouteAnnotations(
-    tree,
-    annotationLookup(tree, filePath, context),
-  );
+  const scan = scanRouteAnnotations(tree, annotationLookup(tree, filePath, context));
   const getConstants = fileRouteConstants(tree, filePath, context as JavaRouteContext | undefined);
-  const routesByMethodId = new Map<number, SharedSpringType['methods'][number]['routes']>();
-  for (const route of methodRoutes) {
-    // The inheritance pass cannot fold a class prefix against repository constants.
-    const owner = findEnclosingClass(route.methodNode);
-    if (owner && mappingFor(owner).prefix?.paths.length === 0) continue;
-    const routes = routesByMethodId.get(route.methodNode.id) ?? [];
-    if (route.pathOperands) {
-      const constants = getConstants();
-      const path = constants && foldJavaOperands(filePath, route.pathOperands, constants);
-      if (path == null) routes.push({ method: route.httpMethod, pathOperands: route.pathOperands });
-      else routes.push({ method: route.httpMethod, path });
-    } else {
-      routes.push({ method: route.httpMethod, path: route.rawPath });
-    }
-    routesByMethodId.set(route.methodNode.id, routes);
-  }
+  const { bind, mappingFor } = scan;
+  const routesByMethodId = routesForInheritance(filePath, scan, getConstants);
   const out: SharedSpringType[] = [];
 
   for (const match of runCompiledPatterns(SPRING_TYPE_DECLARATION_PATTERNS, tree)) {

@@ -294,6 +294,23 @@ function getTypeDeclarationQuery(): Parser.Query {
   return typeDeclarationQuery;
 }
 
+function annotationPathArm(arm: Parser.SyntaxNode): SpringMethodPath | undefined {
+  if (arm.type === 'string_literal') {
+    const path = unquoteSpringLiteral(arm.text);
+    return path === null ? undefined : { path };
+  }
+  const pathOperands = parseJavaConstOperands(arm);
+  return pathOperands ? { pathOperands } : undefined;
+}
+
+function routeArgumentValues(arg: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  const named = arg.type === 'element_value_pair';
+  if (named && !isRouteMemberKey(arg.childForFieldName('key') ?? undefined)) return [];
+  const value = named ? arg.childForFieldName('value') : arg;
+  if (!value) return [];
+  return value.type === 'element_value_array_initializer' ? value.namedChildren : [value];
+}
+
 /**
  * Collect the route path(s) carried by an annotation's argument list, honoring
  * both positional and `path =`/`value =` named arguments and both the bare
@@ -301,23 +318,11 @@ function getTypeDeclarationQuery(): Parser.Query {
  * dropped via `isRouteMemberKey`. Constant operands retain the interface's declaring file for the project-wide fold.
  */
 function annotationRoutePaths(ann: Parser.SyntaxNode): SpringMethodPath[] {
-  const paths: SpringMethodPath[] = [];
-  for (const arg of ann.childForFieldName('arguments')?.namedChildren ?? []) {
-    const named = arg.type === 'element_value_pair';
-    if (named && !isRouteMemberKey(arg.childForFieldName('key') ?? undefined)) continue;
-    const value = named ? arg.childForFieldName('value') : arg;
-    if (!value) continue;
-    const arms = value.type === 'element_value_array_initializer' ? value.namedChildren : [value];
-    for (const arm of arms) {
-      if (arm.type === 'string_literal') {
-        const path = unquoteSpringLiteral(arm.text);
-        if (path !== null) paths.push({ path });
-      } else {
-        const pathOperands = parseJavaConstOperands(arm);
-        if (pathOperands) paths.push({ pathOperands });
-      }
-    }
-  }
+  const args = ann.childForFieldName('arguments')?.namedChildren ?? [];
+  const paths = args
+    .flatMap(routeArgumentValues)
+    .map(annotationPathArm)
+    .filter((path) => path !== undefined);
   return paths.length || annotationHasRouteMember(ann) ? paths : [{ path: '' }];
 }
 

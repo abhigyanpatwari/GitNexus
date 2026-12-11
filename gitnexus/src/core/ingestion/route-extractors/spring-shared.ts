@@ -421,6 +421,95 @@ function noReadablePrefix(type: SharedSpringType): boolean {
   return type.prefixUnreadable === true && type.classPrefixes.length === 0;
 }
 
+type FoldInheritedPath = (declaringFile: string, operands: readonly Operand[]) => string | null;
+
+function routesByInterfaceMethod(type: SharedSpringType, foldPath?: FoldInheritedPath) {
+  const prefixes = type.classPrefixes.length ? type.classPrefixes : [''];
+  const methodMap = new Map<string, IntermediateRoute[]>();
+  for (const method of type.methods) {
+    // Cross-product the interface's class prefixes with each method route, so a
+    // multi-element `@RequestMapping(["/a","/b"])` interface yields N bindings.
+    const routes = method.routes.flatMap((route) => {
+      const path = route.pathOperands ? foldPath?.(type.filePath, route.pathOperands) : route.path;
+      if (path == null) return [];
+      return prefixes.map((ownerPrefix) => ({ method: route.method, path, ownerPrefix }));
+    });
+    if (routes.length > 0) methodMap.set(method.name, routes);
+  }
+  return methodMap;
+}
+
+function indexInterfaceRoutes(types: readonly SharedSpringType[], foldPath?: FoldInheritedPath) {
+  // interface name → (method name → routes). `null` marks an ambiguous
+  // (duplicated) interface name. `IntermediateRoute` is declared at module scope.
+  const interfaceRoutes = new Map<string, Map<string, IntermediateRoute[]> | null>();
+  for (const type of types) {
+    if (type.kind !== 'interface') continue;
+    if (interfaceRoutes.has(type.name)) {
+      interfaceRoutes.set(type.name, null);
+      continue;
+    }
+    if (noReadablePrefix(type)) {
+      interfaceRoutes.set(type.name, new Map());
+      continue;
+    }
+    interfaceRoutes.set(type.name, routesByInterfaceMethod(type, foldPath));
+  }
+  return interfaceRoutes;
+}
+
+function inheritedRoutesForMethod(
+  interfaces: readonly string[],
+  methodName: string,
+  controllerPrefixes: readonly string[],
+  interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
+) {
+  return interfaces.flatMap((iface) => {
+    const routeMap = interfaceRoutes.get(iface);
+    if (!routeMap) return [];
+    const routes = routeMap.get(methodName) ?? [];
+    return routes.flatMap((route) =>
+      controllerPrefixes.map((controllerPrefix) => ({
+        method: route.method,
+        path: joinInheritedSpringPath(controllerPrefix, route.path, route.ownerPrefix),
+      })),
+    );
+  });
+}
+
+function inheritedControllerRoutes(
+  type: SharedSpringType,
+  interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
+) {
+  const out: InheritedSpringRoute[] = [];
+  // Cross-product the controller's own class prefixes with each inherited
+  // route; `['']` keeps the common no-prefix controller emitting the
+  // interface path unchanged.
+  const controllerPrefixes = type.classPrefixes.length ? type.classPrefixes : [''];
+  for (const method of type.methods) {
+    if (method.routes.length > 0) continue; // own @*Mapping → already a provider
+    const inherited = inheritedRoutesForMethod(
+      type.implementedInterfaces,
+      method.name,
+      controllerPrefixes,
+      interfaceRoutes,
+    );
+    const seen = new Set<string>();
+    for (const route of inherited) {
+      const key = `${route.method} ${route.path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        filePath: type.filePath,
+        methodName: method.name,
+        method: route.method,
+        path: route.path,
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Resolve interface-based-controller provider routes (#1743): a concrete
  * `@RestController`/`@Controller` class inherits the `@(Get|...)Mapping` routes
@@ -436,72 +525,10 @@ function noReadablePrefix(type: SharedSpringType): boolean {
  */
 export function resolveInheritedSpringRoutes(
   types: SharedSpringType[],
-  foldPath?: (declaringFile: string, operands: readonly Operand[]) => string | null,
+  foldPath?: FoldInheritedPath,
 ): InheritedSpringRoute[] {
-  // interface name → (method name → routes). `null` marks an ambiguous
-  // (duplicated) interface name. `IntermediateRoute` is declared at module scope.
-  const interfaceRoutes = new Map<string, Map<string, IntermediateRoute[]> | null>();
-  for (const type of types) {
-    if (type.kind !== 'interface') continue;
-    if (interfaceRoutes.has(type.name)) {
-      interfaceRoutes.set(type.name, null);
-      continue;
-    }
-    if (noReadablePrefix(type)) {
-      interfaceRoutes.set(type.name, new Map());
-      continue;
-    }
-    const prefixes = type.classPrefixes.length ? type.classPrefixes : [''];
-    const methodMap = new Map<string, IntermediateRoute[]>();
-    for (const method of type.methods) {
-      // Cross-product the interface's class prefixes with each method route, so a
-      // multi-element `@RequestMapping(["/a","/b"])` interface yields N bindings.
-      const routes = method.routes.flatMap((route) => {
-        const path = route.pathOperands
-          ? foldPath?.(type.filePath, route.pathOperands)
-          : route.path;
-        if (path == null) return [];
-        return prefixes.map((ownerPrefix) => ({ method: route.method, path, ownerPrefix }));
-      });
-      if (routes.length > 0) methodMap.set(method.name, routes);
-    }
-    interfaceRoutes.set(type.name, methodMap);
-  }
-
-  const out: InheritedSpringRoute[] = [];
-  for (const type of types) {
-    if (type.kind !== 'class' || !type.isController || noReadablePrefix(type)) continue;
-    // Cross-product the controller's own class prefixes with each inherited
-    // route; `['']` keeps the common no-prefix controller emitting the
-    // interface path unchanged.
-    const controllerPrefixes = type.classPrefixes.length ? type.classPrefixes : [''];
-    for (const method of type.methods) {
-      if (method.routes.length > 0) continue; // own @*Mapping → already a provider
-      const inherited = type.implementedInterfaces.flatMap((iface) => {
-        const routeMap = interfaceRoutes.get(iface);
-        if (!routeMap) return [];
-        const routes = routeMap.get(method.name) ?? [];
-        return routes.flatMap((route) =>
-          controllerPrefixes.map((controllerPrefix) => ({
-            method: route.method,
-            path: joinInheritedSpringPath(controllerPrefix, route.path, route.ownerPrefix),
-          })),
-        );
-      });
-      const seen = new Set<string>();
-      for (const route of inherited) {
-        const key = `${route.method} ${route.path}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          filePath: type.filePath,
-          methodName: method.name,
-          method: route.method,
-          path: route.path,
-        });
-      }
-    }
-  }
-
-  return out;
+  const interfaceRoutes = indexInterfaceRoutes(types, foldPath);
+  return types
+    .filter((type) => type.kind === 'class' && type.isController && !noReadablePrefix(type))
+    .flatMap((type) => inheritedControllerRoutes(type, interfaceRoutes));
 }
