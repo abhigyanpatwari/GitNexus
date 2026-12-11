@@ -64,6 +64,10 @@ export interface ParameterTypeClass {
    * rvalue reference may bind must not apply that restriction to it.
    */
   forwardingReference?: true;
+  /** On a parameter, its single unconstrained generic type can be deduced from this slot.
+   * On an argument, the unary call supplies a typed expression without explicit type arguments.
+   * Both facts are needed to authorize deduction from this argument alone. */
+  singleArgumentDeduction?: true;
 }
 
 /**

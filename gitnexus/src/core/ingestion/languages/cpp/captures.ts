@@ -1524,12 +1524,26 @@ function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | un
   const argList = node.childForFieldName('arguments');
   if (argList === null) return undefined;
 
+  const callee = node.childForFieldName('function');
+  let calledName = callee;
+  if (callee?.type === 'qualified_identifier') calledName = callee.childForFieldName('name');
+  if (callee?.type === 'field_expression') calledName = callee.childForFieldName('field');
+  const implicitUnary =
+    argList.namedChildCount === 1 &&
+    (calledName?.type === 'identifier' || calledName?.type === 'field_identifier');
   const classes: ParameterTypeClass[] = [];
   for (let i = 0; i < argList.childCount; i++) {
     const child = argList.child(i);
     if (child === null) continue;
     if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    classes.push(inferCppExpressionTypeClass(child));
+    const shape = inferCppExpressionTypeClass(child);
+    classes.push(
+      implicitUnary &&
+        (child.type === 'identifier' || child.type === 'number_literal') &&
+        shape.valueCategory
+        ? { ...shape, singleArgumentDeduction: true }
+        : shape,
+    );
   }
   return classes.length > 0 ? classes : undefined;
 }
@@ -2010,7 +2024,8 @@ function lookupInFunctionScope(
   identifier: SyntaxNode,
 ): ScopeVerdict | undefined {
   const parameter = enclosingFunctionParametersFor(scope)?.get(identifier.text);
-  if (parameter) return { declarator: parameter.childForFieldName('declarator') ?? undefined };
+  const declarator = parameter?.childForFieldName('declarator');
+  if (declarator && declarator.endIndex <= identifier.startIndex) return { declarator };
   // A detached member can see class members outside this syntax subtree.
   if (scope.type === 'function_definition' && findCppOutOfLineQualifiedDeclarator(scope)) {
     return { declarator: undefined };

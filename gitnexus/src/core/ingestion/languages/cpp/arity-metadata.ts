@@ -690,9 +690,30 @@ export function classifyCppParameterDeclaration(
     typeClass.indirection === 'rvalue-ref' &&
     typeClass.cv === 'none' &&
     typeClass.pointerDepth === 0;
-  return mayForward && isDeducedTypeName(param, rawType)
-    ? { ...typeClass, forwardingReference: true }
-    : typeClass;
+  if (!mayForward || !isDeducedTypeName(param, rawType)) return typeClass;
+  typeClass.forwardingReference = true;
+  if (simpleForwardingTemplate(param)) typeClass.singleArgumentDeduction = true;
+  return typeClass;
+}
+
+/** The sole plain type parameter supplies the entire signature's deduction.
+ * Constraints, dependent return types, and other template parameters need more evidence. */
+function simpleForwardingTemplate(param: SyntaxNode): boolean {
+  const args = param.parent;
+  const fn = args?.parent;
+  const declaration = fn?.parent;
+  const template = declaration?.parent;
+  if (args?.namedChildCount !== 1 || template?.type !== 'template_declaration') return false;
+  const parameters = template.childForFieldName('parameters')?.namedChildren;
+  if (parameters?.length !== 1 || parameters[0].type !== 'type_parameter_declaration') return false;
+  return (
+    declaration?.childForFieldName('type')?.type === 'primitive_type' &&
+    fn?.childForFieldName('declarator')?.type === 'identifier' &&
+    fn.namedChildren.every(
+      (child) => child.type === 'identifier' || child.type === 'parameter_list',
+    ) &&
+    !template.namedChildren.some((child) => child.type === 'requires_clause')
+  );
 }
 
 function isDeducedTypeName(param: SyntaxNode, name: string): boolean {

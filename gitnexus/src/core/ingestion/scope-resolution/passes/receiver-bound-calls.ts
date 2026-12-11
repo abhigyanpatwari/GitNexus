@@ -4561,14 +4561,14 @@ function recordReceiverOverloadSuppression(
     constraintCompatibility: provider.constraintCompatibility,
   });
   const candidates = narrowed ?? overloads;
-  const reason: ResolutionSuppressionReason =
-    narrowed === undefined
-      ? 'overload-unknown'
-      : isOverloadAmbiguousAfterNormalization(candidates, site.arity)
-        ? 'overload-ambiguous-normalization'
-        : hasConversionRankingSignal(site, provider)
-          ? 'conversion-rank-tied'
-          : 'overload-ambiguous';
+  let reason: ResolutionSuppressionReason;
+  if (narrowed === undefined) reason = 'overload-unknown';
+  else if (isOverloadAmbiguousAfterNormalization(candidates, site.arity))
+    reason = 'overload-ambiguous-normalization';
+  else
+    reason = hasConversionRankingSignal(site, provider)
+      ? 'conversion-rank-tied'
+      : 'overload-ambiguous';
   recordSourceBinding?.(site, {
     status: narrowed === undefined ? 'unresolved' : 'ambiguous',
     targetDefIds: candidates.map((candidate) => candidate.nodeId),

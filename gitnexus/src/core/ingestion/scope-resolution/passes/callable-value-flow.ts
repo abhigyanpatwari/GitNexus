@@ -1857,6 +1857,7 @@ function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeCl
     (left.typeIdentity ?? left.base) === (right.typeIdentity ?? right.base) &&
     left.referenceKind === right.referenceKind &&
     left.forwardingReference === right.forwardingReference &&
+    left.singleArgumentDeduction === right.singleArgumentDeduction &&
     (left.pointerCv ?? 'none') === (right.pointerCv ?? 'none') &&
     left.pointeeKind === right.pointeeKind &&
     sameOptionalArray(left.templateArguments, right.templateArguments) &&

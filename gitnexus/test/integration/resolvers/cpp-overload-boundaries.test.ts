@@ -117,6 +117,11 @@ namespace outer {
 int fallback(...) { return 2; }
 template<class U> int fallback(U&&) { return 1; }
 int dependentConversion(int x) { return fallback(x); }
+int forwardRank(double) { return 2; }
+template<class T> int forwardRank(T&&) { return 1; }
+int forwardLiteral() { return forwardRank(1); }
+int forwardNamed(int n) { return forwardRank(n); }
+
 struct Upper {};
 struct Lower : Upper {};
 int takeBase(Upper&) { return 1; }
@@ -241,6 +246,9 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 `;
 
 const selected = [
+  ['dependentConversion', 'fallback', 'template<class U> int fallback(U&&)'],
+  ['forwardLiteral', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
+  ['forwardNamed', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
   ['mutableProbe', 'mutableDest', 'int mutableDest(...)'],
   ['classProbe', 'classDest', 'int classDest(ClassPack)'],
   ['boolProbe', 'booleanDest', 'int booleanDest(BoolPack)'],
@@ -340,12 +348,11 @@ describe('C++ overload conversion boundaries', () => {
     },
   );
 
-  // g++ selects fallback(U&&) (dependentConversion), numeric(int) (dependentExplicit, its
+  // g++ selects numeric(int) (dependentExplicit, its
   // condition is a template argument) and numeric(...) (shadowedExplicit, the nearer
   // `shadowed` is true). The index cannot prove those, so it records no edge.
   it.each([
     ['constProbe', 'constDest'],
-    ['dependentConversion', 'fallback'],
     ['dependentExplicit', 'numeric'],
     ['shadowedExplicit', 'numeric'],
   ])('declines %s when applicability is unresolved', (caller, name) => {

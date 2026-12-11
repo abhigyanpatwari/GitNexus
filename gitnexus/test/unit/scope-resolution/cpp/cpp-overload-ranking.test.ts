@@ -907,6 +907,21 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
     expect(pick([rvalueRef('int', 'const'), constRef('int')], arg('lvalue'))).toEqual(['f:1']);
   });
 
+  it.each([
+    ['template<class T> int f(T&&);', true],
+    ['template<class T> int f(T&&, T&&);', false],
+    ['template<class T, class U> int f(T&&);', false],
+    ['template<class T> requires false int f(T&&);', false],
+    ['template<class T> int f(T&&) requires false;', false],
+    ['template<class T> typename T::missing f(T&&);', false],
+  ] as const)('checks independent forwarding deduction for %s', (source, supported) => {
+    const file = extractParsedFile(cppProvider, source, 'deduction.cpp');
+    const parameter = file?.localDefs.find((d) => d.qualifiedName === 'f')
+      ?.parameterTypeClasses?.[0];
+    expect(parameter?.forwardingReference).toBe(true);
+    expect(Boolean(parameter?.singleArgumentDeduction)).toBe(supported);
+  });
+
   it('does not guess when the category is unknown', () => {
     expect(pick([lvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
     expect(pick([rvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);

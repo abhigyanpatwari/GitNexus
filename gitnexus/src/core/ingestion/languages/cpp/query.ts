@@ -177,7 +177,7 @@ const CPP_SCOPE_QUERY = `
   (function_definition
     declarator: (operator_cast) @declaration.name) @declaration.method)
 
-;; Conversion operator prototype in class body: operator double() const;
+;; tree-sitter-cpp wraps an operator_cast prototype in declaration, including inside a class.
 (field_declaration_list
   (declaration
     declarator: (operator_cast) @declaration.name) @declaration.method)

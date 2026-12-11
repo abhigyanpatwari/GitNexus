@@ -196,6 +196,48 @@ function fixture(
   };
 }
 
+it('records unresolved free-call conversion evidence without reporting a tie', () => {
+  const f = fixture();
+  const candidates = [
+    { ...f.first, parameterCount: 1, parameterTypes: ['other'] },
+    { ...f.second, parameterCount: 1, parameterTypes: ['unknown-rank'] },
+  ];
+  const site = { ...f.site, argumentTypes: ['input'] };
+  const parsed = { ...f.parsed, referenceSites: [site] };
+  const bindings: unknown[] = [];
+  emitFreeCallFallback(
+    f.context.graph,
+    f.context.scopes,
+    [parsed],
+    f.context.nodeLookup,
+    { bySourceScope: new Map() },
+    f.handled,
+    f.context.model,
+    buildWorkspaceResolutionIndex([parsed]),
+    {
+      resolveOrdinaryCallables: () => ({
+        callables: candidates,
+        nonCallableFound: false,
+        blockScopeDeclFound: false,
+      }),
+      resolveAdlCandidates: () => [],
+      conversionRankFn: (_, param) => (param === 'other' ? Infinity : Number.NaN),
+      recordSourceBinding: (_, binding) => bindings.push(binding),
+      recordResolutionOutcome: (outcome) => f.outcomes.push(outcome),
+    },
+  );
+  expect(bindings).toContainEqual(
+    expect.objectContaining({
+      status: 'unresolved',
+      basis: 'overload-unknown',
+      targetDefIds: candidates.map((c) => c.nodeId),
+    }),
+  );
+  expect(f.outcomes).toContainEqual(
+    expect.objectContaining({ kind: 'suppressed', reason: 'overload-unknown' }),
+  );
+});
+
 function receiverFixture() {
   const owners: SymbolDefinition[] = ['First', 'Second'].map((name) => ({
     nodeId: `def:${name}`,

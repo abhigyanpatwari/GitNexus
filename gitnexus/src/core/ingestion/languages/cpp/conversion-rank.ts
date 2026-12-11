@@ -143,7 +143,16 @@ function rankConversion(
   // The lexical binding may retain the namespace that the receiver name omitted.
   const from = qualifiedConversionName(argType, argTypeClass);
   const to = qualifiedConversionName(paramType, paramTypeClass);
-  if (paramTypeClass?.forwardingReference && from !== to) return Number.NaN;
+  if (paramTypeClass?.forwardingReference && from !== to) {
+    // A concrete scalar lvalue or prvalue deduces T& or T respectively. Both bind exactly.
+    return paramTypeClass.singleArgumentDeduction &&
+      argTypeClass?.singleArgumentDeduction &&
+      argTypeClass.valueCategory &&
+      argTypeClass.indirection === 'value' &&
+      isArithmeticType(from)
+      ? 0
+      : Number.NaN;
+  }
   const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
   return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);

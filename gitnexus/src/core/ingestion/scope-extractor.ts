@@ -957,7 +957,8 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
   return (
     attachTrueFlag(shape, o, 'nullPointerConstant') &&
     attachTrueFlag(shape, o, 'maybeNullPointerConstant') &&
-    attachTrueFlag(shape, o, 'forwardingReference')
+    attachTrueFlag(shape, o, 'forwardingReference') &&
+    attachTrueFlag(shape, o, 'singleArgumentDeduction')
   );
 }
 
@@ -965,7 +966,11 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
 function attachTrueFlag(
   shape: ParameterTypeClass,
   o: Record<string, unknown>,
-  key: 'nullPointerConstant' | 'maybeNullPointerConstant' | 'forwardingReference',
+  key:
+    | 'nullPointerConstant'
+    | 'maybeNullPointerConstant'
+    | 'forwardingReference'
+    | 'singleArgumentDeduction',
 ): boolean {
   if (o[key] === undefined) return true;
   if (o[key] !== true) return false;

@@ -219,6 +219,7 @@ int pick(void*) { return 2; }
 int caller() { int x = 2 * 3; return pick(x); }`,
   },
   {
+    // g++ and clang++ report ambiguity for int (&)[2] versus int* on this mutable array.
     label: 'a local array can bind an array reference or decay to a pointer',
     caller: 'choose',
     callee: 'pick',

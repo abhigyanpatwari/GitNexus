@@ -947,6 +947,21 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
       )
       .map((m) => JSON.parse(m['@reference.parameter-type-classes']?.text ?? '[]'));
 
+  it('preserves the distinction between ordinary unary calls and explicit template arguments', () => {
+    const classes = argClasses('void probe(int x) { forward(x); forward<long>(x); }', 'forward');
+    expect(classes[0]).toMatchObject([{ base: 'int', singleArgumentDeduction: true }]);
+    expect(classes[1]).toHaveLength(1);
+    expect(classes[1][0]).not.toHaveProperty('singleArgumentDeduction');
+  });
+
+  it('uses the outer declaration in a default argument before a later parameter', () => {
+    const classes = argClasses(
+      'long y; int target(int); int target(long); void probe(int x = target(y), int y = 0);',
+      'target',
+    );
+    expect(classes).toMatchObject([[{ base: 'int', typeIdentity: 'long' }]]);
+  });
+
   it('keeps locals and parameters ahead of names introduced by a using-directive', () => {
     const classes = argClasses(
       `
