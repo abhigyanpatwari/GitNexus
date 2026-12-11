@@ -51,7 +51,11 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   let source: TypeRef['source'] = 'parameter-annotation';
   if (captures['@type-binding.self'] !== undefined) source = 'self';
   else if (captures['@type-binding.constructor'] !== undefined) source = 'constructor-inferred';
-  else if (captures['@type-binding.annotation'] !== undefined) source = 'annotation';
+  else if (
+    captures['@type-binding.annotation'] !== undefined ||
+    captures['@type-binding.pattern'] !== undefined
+  )
+    source = 'annotation';
   else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 

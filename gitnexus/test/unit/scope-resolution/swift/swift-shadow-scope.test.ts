@@ -16,12 +16,12 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
   'Swift shadow binding scope',
   () => {
     it.each([
-      ['let items = guests', '[Guest]'],
-      ['var items = guests', '[Guest]'],
-      ['let items: [Guest] = guests', '[Guest]'],
-      ['let items = Box()', 'Box'],
-      ['let items = { () -> [Guest] in guests }()', ''],
-    ])('%s binds items only after the declaration', (declaration, shadowType) => {
+      ['let items = guests', '[Guest]', 'parameter-annotation'],
+      ['var items = guests', '[Guest]', 'parameter-annotation'],
+      ['let items: [Guest] = guests', '[Guest]', 'annotation'],
+      ['let items = Box()', 'Box', 'constructor-inferred'],
+      ['let items = { () -> [Guest] in guests }()', '', 'annotation'],
+    ])('%s binds items only after the declaration', (declaration, shadowType, sourceKind) => {
       const source = `func f(_ items: [Item], _ guests: [Guest]) {\n    ${declaration}\n    items[0].marker()\n}\n`;
       const parsed = extractParsedFile(swiftProvider, source, 'shadow.swift', () => {});
       expect(parsed).toBeDefined();
@@ -34,8 +34,10 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       const fn = bindings.find((b) => b.kind === 'Function');
       const block = bindings.find((b) => b.kind === 'Block');
       expect(fn?.type?.rawName).toBe('[Item]');
+      expect(fn?.type?.source).toBe('parameter-annotation');
       expect(block?.range).toMatchObject({ startLine: 2, startCol: declarationEnd });
       expect(block?.type?.rawName).toBe(shadowType);
+      expect(block?.type?.source).toBe(sourceKind);
       expect(bindings).toHaveLength(2);
     });
   },
