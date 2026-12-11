@@ -308,6 +308,69 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     },
   );
 
+  it.each(['pending', 'skipped', 'completed'] as const)(
+    'does not reserve a local model for a %s over-limit generation',
+    async (state) => {
+      const { dir, metaPath } = await store();
+      const generation = 'a'.repeat(32);
+      const skipped = { reason: 'node-limit', nodeLimit: 1, nodeCount: 10 };
+      const meta = {
+        ...BASE_META,
+        stats: { nodes: 10, embeddings: 0 },
+        graphGeneration: { version: 1, id: generation, coveredContent: 'b'.repeat(64) },
+        ...(state === 'pending'
+          ? { embeddingDeferred: true }
+          : state === 'skipped'
+            ? { embeddingSkipped: skipped }
+            : { vectorGeneration: { graphGeneration: generation } }),
+      };
+      await writeFile(metaPath, JSON.stringify(meta));
+      loadMetaMock.mockImplementation(async () => JSON.parse(await readFile(metaPath, 'utf8')));
+      saveMetaMock.mockImplementation(async (directory, metadata) => {
+        expect(directory).toBe(dir);
+        await writeFile(metaPath, JSON.stringify(metadata));
+      });
+      // The running heap and local model cannot fit the mocked 8 GiB host.
+      heap.bytes = 2096 * 1024 ** 2;
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await embeddingsSyncCommand('/tmp/emb-sync-repo', { generation, nodeLimit: '1' });
+      expect(saveMetaMock).toHaveBeenCalledTimes(state === 'pending' ? 1 : 0);
+      const published = JSON.parse(await readFile(metaPath, 'utf8'));
+      if (state !== 'completed') {
+        expect(published.embeddingSkipped).toEqual(skipped);
+        expect(published.embeddingDeferred).toBeUndefined();
+      } else {
+        expect(published).toEqual(meta);
+      }
+      expect(resolveEmbeddingIdentityMock).not.toHaveBeenCalled();
+      expect(installEmbeddingRuntimeMock).not.toHaveBeenCalled();
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['0', '10'])(
+    'still admits embedding resources for a pinned generation within limit %s',
+    async (nodeLimit) => {
+      await store();
+      const generation = 'a'.repeat(32);
+      loadMetaMock.mockResolvedValue({
+        ...BASE_META,
+        stats: { nodes: 10, embeddings: 0 },
+        graphGeneration: { version: 1, id: generation, coveredContent: 'b'.repeat(64) },
+        embeddingDeferred: true,
+      });
+      heap.bytes = 2096 * 1024 ** 2;
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await expect(
+        embeddingsSyncCommand('/tmp/emb-sync-repo', { generation, nodeLimit }),
+      ).rejects.toThrow('cannot admit');
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+      expect(saveMetaMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('acquires the index lock before re-reading metadata and releases it in finally', async () => {
     const { dir } = await store();
     const order: string[] = [];

@@ -72,11 +72,16 @@ export const embeddingsSyncCommand = async (
   const metaDir = path.dirname(metaPath);
   // Writes go to the slot's own graph. A shared-store checkout that reads an
   // immutable commit graph (#3352) takes a private copy first.
-  const resources = resolveHostAnalysisResources({
-    mainHeapMb: Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
-    includeParsing: false,
-    includeEmbeddings: true,
-  });
+  const reserveEmbeddingResources = () =>
+    resolveHostAnalysisResources({
+      mainHeapMb: Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
+      includeParsing: false,
+      includeEmbeddings: true,
+    });
+  // Preserve the early preflight for ordinary sync. A pinned node-limit run
+  // can instead be a metadata-only skip or an already completed generation;
+  // decide that under slot ownership before reserving a model.
+  const preflightResources = nodeLimit === undefined ? reserveEmbeddingResources() : undefined;
   const lock = await acquireAnalysisSlotLock(metaDir, { sweep: false });
   try {
     requireExclusiveIndexLock(
@@ -162,6 +167,7 @@ export const embeddingsSyncCommand = async (
       }
     }
 
+    const resources = preflightResources ?? reserveEmbeddingResources();
     const { resolveEmbeddingIdentity } = await import('../core/embeddings/embedding-identity.js');
     const identity = resolveEmbeddingIdentity();
     if (meta.embeddingCheckpoint) {
