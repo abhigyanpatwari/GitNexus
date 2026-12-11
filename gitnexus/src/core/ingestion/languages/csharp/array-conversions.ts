@@ -20,12 +20,31 @@ function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes)
   );
 }
 
+function arrayElementIdentity(
+  type: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): string {
+  if (!type.endsWith('?')) return type;
+  const name = type.slice(0, -1);
+  if (name === 'object' || name === 'string') return name;
+  if (isCsharpReservedTypeKeyword(name)) return type;
+  const definition = findClassBindingInScope(scope, name, scopes, undefined, {
+    uniqueQualifiedNameFallback: false,
+  });
+  return definition && referenceElement(definition, scopes) ? name : type;
+}
+
 /** Array covariance uses reference conversion between elements. Boxing and
  * user-defined element conversions do not convert the enclosing array. */
 function elementFit(from: string, to: string, ctx: TypeContext): Fit {
-  if (isCsharpReservedTypeKeyword(from)) {
+  // Nullable reference annotations are erased; a nullable value element is
+  // a distinct type and still cannot be boxed through array covariance.
+  from = arrayElementIdentity(from, ctx.caller, ctx.scopes);
+  to = arrayElementIdentity(to, ctx.declaration, ctx.scopes);
+  if (isCsharpReservedTypeKeyword(from.replace(/\?$/u, ''))) {
     if (from === to || (from === 'string' && to === 'object')) return 'yes';
-    return isCsharpReservedTypeKeyword(to) ? 'no' : 'unknown';
+    return isCsharpReservedTypeKeyword(to.replace(/\?$/u, '')) ? 'no' : 'unknown';
   }
   const opts = { uniqueQualifiedNameFallback: false };
   const actual = findClassBindingInScope(ctx.caller, from, ctx.scopes, undefined, opts);
@@ -50,7 +69,7 @@ export function arrayConversion(from: string, to: string, ctx: TypeContext): Fit
     if (actual.ranks[i] !== rank) return 'no';
   }
   if (actual.ranks.length > formal.ranks.length) {
-    return formal.element === 'object' ? 'yes' : 'unknown';
+    return formal.element === 'object' || formal.element === 'object?' ? 'yes' : 'unknown';
   }
   return elementFit(actual.element, formal.element, ctx);
 }

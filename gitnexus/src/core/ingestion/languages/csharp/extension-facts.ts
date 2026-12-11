@@ -58,7 +58,7 @@ interface FileFacts {
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
   valueTypes: Record<string, 'boxable' | 'ref'>;
-  restrictedParameters: Record<string, true>;
+  restrictedParameters: Record<string, true | 'out-only' | 'readonly'>;
 }
 
 function position(range: Pick<Range, 'startLine' | 'startCol'>): string {
@@ -162,13 +162,12 @@ export function recordExtensionDeclaration(
   nodes: Record<string, SyntaxNode>,
 ): void {
   const parameter = nodes['@type-binding.parameter'];
-  if (
-    parameter?.namedChildren.some(
-      (c) => c.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(c.text),
-    )
-  ) {
-    facts.restrictedParameters[nodePosition(parameter)] = true;
-  }
+  const restriction = parameter?.namedChildren.find(
+    (child) => child.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(child.text),
+  );
+  if (parameter && restriction)
+    facts.restrictedParameters[nodePosition(parameter)] =
+      restriction.text === 'out' ? 'out-only' : 'readonly';
   const name = nodes['@declaration.name'];
   if (!name) return;
   const invocation = captureInvocationFacts(nodes, signatureParameters);
@@ -252,7 +251,7 @@ export function installExtensionFacts(
       if (!names)
         names = createCsharpInvocationTypeNames(
           files.filter((file) => byFile.has(file.filePath)),
-          config?.constructorProjects,
+          config,
         );
       return names;
     },
@@ -281,17 +280,19 @@ export function extensionLookupTiers(
   return workspaces.get(scopes.scopeTree)?.tiers;
 }
 
-// A by-value or ref parameter is writable storage. An in, ref readonly or
-// possibly unassigned out parameter cannot supply that proof.
+// Forwarding out storage as out does not read it before assignment.
 export function writableParameter(
   ref: TypeRef | undefined,
   path: string,
   scopes: ScopeResolutionIndexes,
+  mode = 'ref',
 ): boolean {
   if (ref?.source !== 'parameter-annotation' || !ref.bindingRange) return false;
   if (scopes.scopeTree.getScope(ref.declaredAtScope)?.filePath !== path) return false;
   const restricted = workspaces.get(scopes.scopeTree)?.files.get(path)?.restrictedParameters;
-  return !!restricted && !restricted[position(ref.bindingRange)];
+  if (!restricted) return false;
+  const restriction = restricted[position(ref.bindingRange)];
+  return !restriction || (restriction === 'out-only' && mode === 'out');
 }
 
 export function signatureOf(

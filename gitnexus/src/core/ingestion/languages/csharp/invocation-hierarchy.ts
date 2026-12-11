@@ -10,11 +10,6 @@ export interface InvocationHierarchy {
   readonly incomplete: boolean;
 }
 
-/** `object` has no workspace declaration. System.Object, global::System.Object and
- * Object (under `using System`) name the same root class; the workspace lookup comes
- * first because a source type can declare its own Object. */
-const FRAMEWORK_OBJECT = /^(?:(?:global::)?System\.)?Object$/u;
-
 const hierarchies = new WeakMap<ScopeResolutionIndexes, Map<string, InvocationHierarchy>>();
 
 function buildHierarchy(
@@ -52,7 +47,7 @@ function buildHierarchy(
     for (const base of facts?.bases ?? []) {
       if (base === 'object') continue;
       const declarations = names?.lookup(part, base);
-      if (!declarations?.length && FRAMEWORK_OBJECT.test(base)) continue;
+      if (!declarations?.length && names?.isFrameworkObject(part, base)) continue;
       enqueue(declarations, depth + 1);
     }
   }

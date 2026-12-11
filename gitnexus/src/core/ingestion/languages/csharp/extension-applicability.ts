@@ -83,7 +83,7 @@ export function actualArguments(
     return {
       ...arg,
       type: binding?.declaredSpelling ?? binding?.rawName ?? '',
-      writable: !!arg.mode && !!path && writableParameter(binding, path, scopes),
+      writable: !!arg.mode && !!path && writableParameter(binding, path, scopes, arg.mode),
     };
   });
 }

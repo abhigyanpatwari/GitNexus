@@ -512,9 +512,11 @@ function captureCallArguments(
   if (!call || !['invocation_expression', 'object_creation_expression'].includes(call.type)) return;
   const args =
     call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type === 'argument') ?? [];
-  const values = args.map((arg) =>
-    arg.namedChildren.filter((node) => node.type !== 'comment').at(-1),
-  );
+  const values = args.map((arg) => {
+    let value = arg.lastNamedChild;
+    while (value?.type === 'comment') value = value.previousNamedSibling;
+    return value ?? undefined;
+  });
   const types = values.map((value) => (value ? inferArgType(value) : ''));
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   grouped['@reference.parameter-types'] = syntheticCapture(
