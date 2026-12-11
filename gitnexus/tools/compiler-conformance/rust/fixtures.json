@@ -1,0 +1,42 @@
+{
+  "rust-associated-new": {
+    "path": "compiler-conformance/rust-associated-new",
+    "edges": 2,
+    "declarations": 3
+  },
+  "rust-calls": {
+    "path": "lang-resolution/rust-calls",
+    "edges": 1,
+    "declarations": 2
+  },
+  "rust-field-chain": {
+    "path": "compiler-conformance/rust-field-chain",
+    "edges": 2,
+    "declarations": 3
+  },
+  "rust-method-chain": {
+    "path": "compiler-conformance/rust-method-chain",
+    "edges": 2,
+    "declarations": 3
+  },
+  "rust-pub-use-reexport": {
+    "path": "compiler-conformance/rust-pub-use-reexport",
+    "edges": 1,
+    "declarations": 2
+  },
+  "rust-super-self-paths": {
+    "path": "compiler-conformance/rust-super-self-paths",
+    "edges": 3,
+    "declarations": 4
+  },
+  "rust-trait-default-method": {
+    "path": "compiler-conformance/rust-trait-default-method",
+    "edges": 2,
+    "declarations": 3
+  },
+  "rust-trait-impl": {
+    "path": "compiler-conformance/rust-trait-impl",
+    "edges": 1,
+    "declarations": 2
+  }
+}
