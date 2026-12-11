@@ -98,6 +98,37 @@ function checkReceiver(
   return !exclude?.(def) && (!side || isStatic === (side === 'type'));
 }
 
+/** Overloads on unrelated interfaces compete. An applicable declaration hides its ancestors. */
+function visibleInterfaceMethods(
+  parents: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  methodsForOwner: (id: string) => readonly SymbolDefinition[],
+  applicable: (methods: readonly SymbolDefinition[]) => boolean,
+): SymbolDefinition[] {
+  const groups = new Map<string, readonly SymbolDefinition[]>();
+  for (const id of parents.keys()) {
+    const methods = methodsForOwner(id);
+    if (methods.length && applicable(methods)) groups.set(id, methods);
+  }
+  const hidden = new Set<string>();
+  const ancestors = [...groups.keys()].flatMap((id) => parents.get(id) ?? []);
+  while (ancestors.length) {
+    const ancestor = ancestors.pop()!;
+    if (hidden.has(ancestor.nodeId)) continue;
+    hidden.add(ancestor.nodeId);
+    ancestors.push(...(parents.get(ancestor.nodeId) ?? []));
+  }
+  return [...groups].flatMap(([id, methods]) => (hidden.has(id) ? [] : [...methods]));
+}
+
+function selectedOnReceiver(
+  side: ReturnType<typeof receiverSide>,
+  result: ReceiverMemberResolution,
+): ReceiverMemberResolution {
+  if (result.kind === 'resolved' && !side)
+    return { kind: 'unknown', candidateIds: [result.definition.nodeId] };
+  return result;
+}
+
 export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMember']> = (
   owner,
   name,
@@ -113,31 +144,15 @@ export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMe
   let result: ReceiverMemberResolution = { kind: 'inapplicable', candidateIds: [] };
   const side = receiverSide(site, scopes);
   if (owner.type === 'Interface') {
-    // An applicable declaration on a derived interface hides its ancestors.
-    // Unrelated bases participate in the same overload selection.
     const parents = names.interfaceHierarchy(owner, site, scopes);
     if (!parents) return { kind: 'unknown', candidateIds: [] };
-    const groups = new Map<string, readonly SymbolDefinition[]>();
-    for (const id of parents.keys()) {
-      const methods = model.methods
-        .lookupAllByOwner(id, name)
-        .filter((def) => checkReceiver(def, side, exclude));
-      if (methods.length && names.literalMethod(methods, site, scopes).kind !== 'inapplicable')
-        groups.set(id, methods);
-    }
-    const hidden = new Set<string>();
-    const ancestors = [...groups.keys()].flatMap((id) => parents.get(id) ?? []);
-    while (ancestors.length) {
-      const ancestor = ancestors.pop()!;
-      if (hidden.has(ancestor.nodeId)) continue;
-      hidden.add(ancestor.nodeId);
-      ancestors.push(...(parents.get(ancestor.nodeId) ?? []));
-    }
-    const candidates = [...groups].flatMap(([id, methods]) => (hidden.has(id) ? [] : [...methods]));
-    const selected = names.literalMethod(candidates, site, scopes);
-    if (selected.kind === 'resolved' && !side)
-      return { kind: 'unknown', candidateIds: [selected.definition.nodeId] };
-    return selected;
+    const candidates = visibleInterfaceMethods(
+      parents,
+      (id) =>
+        model.methods.lookupAllByOwner(id, name).filter((def) => checkReceiver(def, side, exclude)),
+      (methods) => names.literalMethod(methods, site, scopes).kind !== 'inapplicable',
+    );
+    return selectedOnReceiver(side, names.literalMethod(candidates, site, scopes));
   }
   for (const id of new Set(chain)) {
     if (id !== owner.nodeId && scopes.defs.get(id)?.type === 'Interface') continue;
@@ -145,9 +160,7 @@ export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMe
     if (!methods.length) continue;
     const eligible = methods.filter((method) => checkReceiver(method, side, exclude));
     result = names.literalMethod(eligible, site, scopes);
-    if (result.kind === 'resolved' && !side)
-      return { kind: 'unknown', candidateIds: [result.definition.nodeId] };
-    if (result.kind !== 'inapplicable') return result;
+    if (result.kind !== 'inapplicable') return selectedOnReceiver(side, result);
   }
   return result;
 };
