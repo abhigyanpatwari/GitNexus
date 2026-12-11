@@ -807,6 +807,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }
@@ -826,6 +827,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }

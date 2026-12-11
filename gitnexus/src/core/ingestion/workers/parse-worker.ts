@@ -3,6 +3,7 @@ import {
   type FetchWrapperFacts,
   type FetchWrapperReexport,
 } from '../route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from '../route-extractors/fetch-url-base.js';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 import {
   boundCallableStartPosition,
@@ -306,7 +307,40 @@ export interface FetchMountEvidence {
   httpMethod?: string;
 }
 
-export interface ExtractedFetchCall extends FetchMountEvidence {
+/** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
+export interface FetchHttpFacts extends FetchMountEvidence {
+  /**
+   * What the leading `${name}` of a template URL names, when it may hold a
+   * path. The routes phase reads the URL under that path as well as written,
+   * where the leading `${…}` is an origin.
+   */
+  urlBase?: FetchUrlBase;
+}
+
+/** The fields of `FetchHttpFacts`: a field added to the interface fails to compile until listed. */
+const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
+  hasOmittedBase: true,
+  mountedFetchURL: true,
+  httpMethod: true,
+  urlBase: true,
+};
+const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
+
+/** The HTTP facts of one request site, as the hooks returned them: defined fields only. */
+function httpFactsOf(...sources: (FetchHttpFacts | undefined)[]): FetchHttpFacts {
+  const facts: Record<string, unknown> = {};
+  for (const source of sources)
+    for (const field of HTTP_FACT_FIELDS)
+      if (source?.[field] !== undefined) facts[field] = source[field];
+  return facts as FetchHttpFacts;
+}
+
+/** Remove every HTTP fact from a request site, which stays recorded as written. */
+function withdrawHttpFacts(call: FetchHttpFacts): void {
+  for (const field of HTTP_FACT_FIELDS) delete call[field];
+}
+
+export interface ExtractedFetchCall extends FetchHttpFacts {
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -316,6 +350,22 @@ export interface ExtractedFetchCall extends FetchMountEvidence {
    * (text scans or callable forms the identity walk cannot name) (#3644).
    */
   enclosingId?: string | null;
+  /**
+   * Set by the routes phase on the readings of one request, the URL as written
+   * and the URL under its base path: a number no other request of the run
+   * has. `fetches:` counts a site once per route its readings link, so two
+   * readings that link one route are one request.
+   */
+  site?: number;
+  /**
+   * Set by the routes phase on the reading under a base path:
+   * `<name>=<path>`, the name the URL opens with and the path it holds. The
+   * edge that reading links carries it, so a reader of the edge can find the
+   * request in the client file.
+   */
+  underBase?: string;
+  /** 1-based line and 0-based column of the captured request, for group attribution. */
+  requestSite?: string;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -521,6 +571,8 @@ export interface ParseWorkerResult {
   /** URL-bearing candidates, kept separate from confirmed outward-call sinks. */
   fetchWrapperCalls?: FetchWrapperCall[];
   fetchWrapperReexports?: FetchWrapperReexport[];
+  /** Exported URL bases that carry a path, for the calls that import one. */
+  fetchUrlConstants?: FetchUrlConstant[];
   decoratorRoutes: ExtractedDecoratorRoute[];
   /** JSON-safe per-file provider facts; relationships are resolved on every run. */
   routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
@@ -1901,6 +1953,7 @@ const processFileGroupFiles = (
     // group; it drops only this file's HTTP facts.
     const wrapperDefs: FetchWrapperDef[] = [];
     const wrapperFunctions: { name: string; node: SyntaxNode }[] = [];
+    const firstFetchCall = result.fetchCalls.length;
     let httpFailed = false;
     const httpFailure = (err: unknown) => {
       if (!httpFailed)
@@ -2020,12 +2073,21 @@ const processFileGroupFiles = (
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
         const fetchURL = urlNode?.text ?? '';
+        let urlBase: FetchUrlBase | undefined;
+        if (urlNode && parsedFile && !httpFailed) {
+          try {
+            urlBase = provider.extractFetchUrlBase?.(urlNode, parsedFile, lineOffset);
+          } catch (err) {
+            httpFailure(err);
+          }
+        }
         result.fetchCalls.push({
           filePath: file.path,
           fetchURL,
-          ...fetchMountEvidence(captureMap['route.fetch'], urlNode),
-          lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
+          ...httpFactsOf(fetchMountEvidence(captureMap['route.fetch'], urlNode), { urlBase }),
+          lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
+          requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
         });
         continue;
       }
@@ -2040,7 +2102,7 @@ const processFileGroupFiles = (
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
-            lineNumber: captureMap['http_client'].startPosition.row + lineOffset,
+            lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
           });
         }
@@ -3193,6 +3255,9 @@ const processFileGroupFiles = (
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
         const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset);
+        // Every hook runs before anything is recorded: one that throws leaves
+        // none of the file's facts behind.
+        const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);
         for (const call of calls ?? []) {
           // The wrapper call is a request site too (#3644): record the callable
           // that holds it, as the direct fetch sites do.
@@ -3202,6 +3267,11 @@ const processFileGroupFiles = (
         }
         for (const reexport of reexports ?? [])
           (result.fetchWrapperReexports ??= []).push(reexport);
+        if (urlConstants?.length) {
+          result.fetchUrlConstants ??= [];
+          // A loop, not spread arguments: a generated file may export thousands.
+          for (const constant of urlConstants) result.fetchUrlConstants.push(constant);
+        }
         if (routeFacts)
           (result.routeFacts ??= []).push({
             filePath: file.path,
@@ -3213,7 +3283,11 @@ const processFileGroupFiles = (
       }
     }
     if (parsedFile && !httpFailed) for (const def of wrapperDefs) result.fetchWrapperDefs.push(def);
-    else
+    else {
+      // A request site is a capture and stays; the base its URL opens with and the mount
+      // evidence are HTTP facts, withdrawn together, including the ones recorded before the failure.
+      for (let i = firstFetchCall; i < result.fetchCalls.length; i++)
+        withdrawHttpFacts(result.fetchCalls[i]);
       // These records stand for unknown facts. With `seed` false and nothing
       // forwarded they never prove a wrapper; they only make a name-only
       // match, a barrel or an import that may reach this file decline.
@@ -3228,6 +3302,7 @@ const processFileGroupFiles = (
           forwardsUrl: false,
           forwardsTo: [],
         });
+    }
 
     // Language-specific decorator route extraction via provider hook.
     // The provider's extractDecoratorRoutes walks the AST for framework-specific

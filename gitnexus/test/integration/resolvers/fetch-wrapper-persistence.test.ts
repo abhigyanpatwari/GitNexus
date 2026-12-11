@@ -15,6 +15,7 @@ import {
 import { clearParsedFileStore } from '../../../src/storage/parsedfile-store.js';
 import { loadFileResultStore } from '../../../src/storage/file-result-store.js';
 import { runtimeParseIdentity } from '../../helpers/runtime-parse-identity.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { runPipelineFromRepo, writeFixtureRepo, type PipelineResult } from './helpers.js';
 
 const realWorker = new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url);
@@ -221,6 +222,169 @@ await import(${JSON.stringify(realWorker.href)});
         }),
       ]);
       expect(results.flatMap((result) => result.fetchWrapperCalls ?? [])).toEqual([]);
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
+  it('keeps the requests of a file whose base cannot be read, and none of its HTTP facts', async () => {
+    const directory = tempDirectory();
+    const workerPath = path.join(directory, 'failed-base-worker.mjs');
+    fs.writeFileSync(
+      workerPath,
+      `
+const { typescriptProvider } = await import(${JSON.stringify(providerModule.href)});
+typescriptProvider.extractFetchUrlBase = () => { throw new Error('deliberate URL base failure'); };
+await import(${JSON.stringify(realWorker.href)});
+`,
+    );
+    const pool = createWorkerPool(pathToFileURL(workerPath), 1);
+    try {
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        {
+          path: 'failed.ts',
+          content: [
+            "export const API = '/api';",
+            'export function request(url) { return fetch(url); }',
+            'fetch(`${API}/health`);',
+            'fetch(`${API}/ready`);',
+            'request(`${API}/items`);',
+          ].join('\n'),
+        },
+      ]);
+      // Both requests are recorded as written, the one after the failure too.
+      const direct = results
+        .flatMap((result) => result.fetchCalls)
+        .filter((call) => call.fetchURL.includes('${API}'));
+      expect(direct.map((call) => call.fetchURL).sort()).toEqual([
+        '`${API}/health`',
+        '`${API}/ready`',
+      ]);
+      expect(direct.every((call) => call.urlBase === undefined)).toBe(true);
+      // The file's HTTP analysis failed: the hooks that follow record nothing.
+      expect(results.flatMap((result) => result.fetchWrapperCalls ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchUrlConstants ?? [])).toEqual([]);
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
+  it('withdraws the mount evidence of earlier requests when a later base cannot be read', async () => {
+    const directory = tempDirectory();
+    const workerPath = path.join(directory, 'failed-after-mount-worker.mjs');
+    fs.writeFileSync(
+      workerPath,
+      `
+const { typescriptProvider } = await import(${JSON.stringify(providerModule.href)});
+typescriptProvider.fetchMountEvidence = () => ({
+  hasOmittedBase: true,
+  mountedFetchURL: '/mounted/path',
+  httpMethod: 'GET',
+});
+let seen = 0;
+typescriptProvider.extractFetchUrlBase = () => {
+  if (++seen > 1) throw new Error('deliberate URL base failure');
+  return { kind: 'path', path: '/base' };
+};
+await import(${JSON.stringify(realWorker.href)});
+`,
+    );
+    const pool = createWorkerPool(pathToFileURL(workerPath), 1);
+    try {
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        {
+          path: 'failed-late.ts',
+          content: [
+            'fetch(`${API}/first`);',
+            'fetch(`${API}/second`);',
+            'fetch(`${API}/third`);',
+          ].join('\n'),
+        },
+      ]);
+      const calls = results.flatMap((result) => result.fetchCalls);
+      expect(calls).toHaveLength(3);
+      // A file whose extraction failed carries the same request sites as one with no HTTP facts.
+      for (const call of calls) {
+        expect(Object.keys(call).sort(compareCodeUnits)).toEqual(
+          ['enclosingId', 'fetchURL', 'filePath', 'lineNumber', 'requestSite'].sort(
+            compareCodeUnits,
+          ),
+        );
+      }
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
+  it('records the requests of a component with two script blocks at the lines of the file', async () => {
+    const pool = createWorkerPool(realWorker, 1);
+    try {
+      const content = [
+        '<script>',
+        'export const first = 1;',
+        '</script>',
+        '<template><div /></template>',
+        '<script setup lang="ts">',
+        'const second = 1;',
+        '',
+        "fetch('/api/items');",
+        "fetch('/api/more');",
+        '</script>',
+      ].join('\n');
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        { path: 'multi.vue', content },
+      ]);
+      const calls = results.flatMap((result) => result.fetchCalls);
+      const lines = content.split('\n');
+      // The line number is 0-based, the site 1-based, both in the coordinates of the component.
+      expect(calls.map((call) => [call.fetchURL, lines[call.lineNumber]])).toEqual([
+        ['/api/items', "fetch('/api/items');"],
+        ['/api/more', "fetch('/api/more');"],
+      ]);
+      expect(calls.map((call) => call.requestSite)).toEqual(['8:0', '9:0']);
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
+  it('records none of the HTTP facts of a file whose last hook fails', async () => {
+    const directory = tempDirectory();
+    const workerPath = path.join(directory, 'failed-constants-worker.mjs');
+    fs.writeFileSync(
+      workerPath,
+      `
+const { typescriptProvider } = await import(${JSON.stringify(providerModule.href)});
+typescriptProvider.extractFetchUrlConstants = () => { throw new Error('deliberate URL constant failure'); };
+await import(${JSON.stringify(realWorker.href)});
+`,
+    );
+    const pool = createWorkerPool(pathToFileURL(workerPath), 1);
+    try {
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        {
+          path: 'failed.ts',
+          content: [
+            "export const API = '/api';",
+            "export { helper } from './helper';",
+            'export function request(url) { return fetch(url); }',
+            'request(`${API}/items`);',
+            'fetch(`${API}/health`);',
+          ].join('\n'),
+        },
+      ]);
+      // A request site is a capture and stays, without the base read for it.
+      const direct = results
+        .flatMap((result) => result.fetchCalls)
+        .filter((call) => call.fetchURL.includes('/health'));
+      expect(direct).toHaveLength(1);
+      expect(direct[0].urlBase).toBeUndefined();
+      // The hooks that ran before the failing one leave nothing behind either.
+      expect(results.flatMap((result) => result.fetchWrapperCalls ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchWrapperReexports ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchUrlConstants ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchWrapperDefs)).toEqual([
+        expect.objectContaining({ functionName: 'request', seed: false, forwardsUrl: false }),
+      ]);
     } finally {
       await pool.terminate();
     }
