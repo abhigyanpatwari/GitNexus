@@ -61,10 +61,12 @@ test('recognizes the former embedded project ID through a local fixture writer',
 test('catches a registered inline ID in any suite and permits an unrelated directory of the same name', () => {
   const issues = pythonFixtureUses(`import { useFixture } from './helpers';
     useFixture('inline/ctor-field', {});
+    useFixture('inline/ctor-field/../ordinary.json', {});
+    useFixture('inline/other/../ctor-field', {});
     useFixture('some-other-provider/ctor-field', {});`);
   assert.deepEqual(
     issues.map((issue) => issue.path),
-    ['inline/ctor-field'],
+    ['inline/ctor-field', 'inline/other/../ctor-field'],
   );
 });
 

@@ -160,8 +160,13 @@ function bindingOf(identifier: SyntaxNode): Omit<NameBinding, 'redirect'> | null
  * Reuse the descriptor classifier so constructor ownership observes the same
  * imports, pattern captures, and nested-scope boundaries as decorator lookup. */
 export function pythonValueBindingsInScope(scope: SyntaxNode, name: string): SyntaxNode[] {
+  const normalized = name.normalize('NFKC');
   return scope.descendantsOfType('identifier').filter((node) => {
-    if (node.text !== name || scopeOf(node)?.id !== scope.id || bindingOf(node) === null) {
+    if (
+      node.text.normalize('NFKC') !== normalized ||
+      scopeOf(node)?.id !== scope.id ||
+      bindingOf(node) === null
+    ) {
       return false;
     }
     // A bare annotation does not replace the current value.

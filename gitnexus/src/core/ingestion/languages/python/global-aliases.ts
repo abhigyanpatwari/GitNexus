@@ -142,9 +142,10 @@ function directCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
     if (call?.type !== 'call') continue;
     const target = call.childForFieldName('function');
     if (target?.type !== 'identifier') continue;
-    const prior = calls.get(target.text) ?? [];
+    const name = target.text.normalize('NFKC');
+    const prior = calls.get(name) ?? [];
     prior.push(call);
-    calls.set(target.text, prior);
+    calls.set(name, prior);
   }
   return calls;
 }
@@ -159,14 +160,15 @@ function unescapedModuleCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
     }
   }
   for (const identifier of root.descendantsOfType('identifier')) {
-    if (!calls.has(identifier.text) || knownUses.has(identifier.id)) continue;
+    const name = identifier.text.normalize('NFKC');
+    if (!calls.has(name) || knownUses.has(identifier.id)) continue;
     const owner = identifier.parent;
     if (
       owner?.type !== 'function_definition' ||
       owner.childForFieldName('name')?.id !== identifier.id
     ) {
       // An indirect reference can call the installer with another value.
-      calls.delete(identifier.text);
+      calls.delete(name);
     }
   }
   return calls;
@@ -180,8 +182,9 @@ const fixedParameters = new Set([
 ]);
 
 function parameterName(node: SyntaxNode): string | undefined {
-  if (node.type === 'identifier') return node.text;
-  return (node.childForFieldName('name') ?? node.firstNamedChild)?.text;
+  const name =
+    node.type === 'identifier' ? node : (node.childForFieldName('name') ?? node.firstNamedChild);
+  return name?.text.normalize('NFKC');
 }
 
 /** Bind the simple fixed signature before using any argument as type evidence.
@@ -199,7 +202,7 @@ function bindInstallerArguments(
     if (arg.type === 'comment') continue;
     if (arg.type === 'list_splat' || arg.type === 'dictionary_splat') return undefined;
     const named = arg.type === 'keyword_argument';
-    const name = named ? arg.childForFieldName('name')?.text : names[position++];
+    const name = named ? arg.childForFieldName('name')?.text.normalize('NFKC') : names[position++];
     const value = named ? arg.childForFieldName('value') : arg;
     if (!name || !value || !names.includes(name) || values.has(name)) return undefined;
     values.set(name, value);
@@ -233,7 +236,7 @@ function resolvesToClass(name: string, bindings: ReadonlyMap<string, Store | und
       return binding.parent?.type !== 'decorated_definition';
     const value = binding?.type === 'assignment' ? binding.childForFieldName('right') : null;
     if (value?.type !== 'identifier') return false;
-    name = value.text;
+    name = value.text.normalize('NFKC');
   }
   return false;
 }
@@ -246,13 +249,17 @@ function constructedAliasSource(
   moduleBindings: ReadonlyMap<string, Store | undefined>,
   calls: readonly SyntaxNode[],
 ): boolean {
-  const local = locals.filter((event) => event.name === name && !event.annotationOnly);
+  const local = locals.filter((event) => sameIdentifier(event.name, name) && !event.annotationOnly);
   const available = local.filter((event) => event.node.startIndex < store.node.startIndex);
   const source = local.length ? available.length === 1 && available[0] : moduleBindings.get(name);
   if (!source) return false;
   const assignment = source.node;
   const target = assignment.childForFieldName('left');
-  if (assignment.type !== 'assignment' || target?.type !== 'identifier' || target.text !== name)
+  if (
+    assignment.type !== 'assignment' ||
+    target?.type !== 'identifier' ||
+    !sameIdentifier(target.text, name)
+  )
     return false;
   const statement = assignment.parent;
   const frame = local.length ? store.env.node.childForFieldName('body') : source.env.node;
@@ -262,11 +269,11 @@ function constructedAliasSource(
   const value = assignment.childForFieldName('right');
   const callee = value?.type === 'call' ? value.childForFieldName('function') : null;
   if (callee?.type !== 'identifier') return false;
-  const definition = moduleBindings.get(callee.text)?.node;
+  const definition = moduleBindings.get(callee.text.normalize('NFKC'))?.node;
   return (
     definition?.type === 'class_definition' &&
     definition.parent?.type !== 'decorated_definition' &&
-    !(local.length && locals.some((event) => event.name === callee.text))
+    !(local.length && locals.some((event) => sameIdentifier(event.name, callee.text)))
   );
 }
 
@@ -287,18 +294,19 @@ function argumentsSupportAlias(
   if (!parameters.every((param) => fixedParameters.has(param.type))) return false;
   const bindings = calls.map((call) => bindInstallerArguments(call, parameters));
   if (bindings.some((bound) => !bound)) return false;
-  const parameter = parameters.find((param) => parameterName(param) === rhs.text);
-  if (!parameter) return constructedAliasSource(rhs.text, store, locals, moduleBindings, calls);
-  const annotation = parameter.childForFieldName('type')?.text;
+  const sourceName = rhs.text.normalize('NFKC');
+  const parameter = parameters.find((param) => parameterName(param) === sourceName);
+  if (!parameter) return constructedAliasSource(sourceName, store, locals, moduleBindings, calls);
+  const annotation = parameter.childForFieldName('type')?.text.normalize('NFKC');
   if (!annotation) return false;
   // The same spelling can denote a different constructor by the time the installer runs.
   const constructor = moduleBindings.get(annotation);
   if (!constructor || !resolvesToClass(annotation, moduleBindings)) return false;
   return bindings.every((bound) => {
-    const argument = bound?.get(rhs.text);
+    const argument = bound?.get(sourceName);
     return (
       argument?.type === 'call' &&
-      argument.childForFieldName('function')?.text === annotation &&
+      sameIdentifier(argument.childForFieldName('function')?.text, annotation) &&
       constructor.node.endIndex <= argument.startIndex
     );
   });
@@ -313,7 +321,8 @@ function indexAliasStores<T extends Store>(
   for (const event of events) {
     if (event.annotationOnly) continue;
     if (writesModule(event)) {
-      unique.set(event.name, unique.has(event.name) ? undefined : event);
+      const name = event.name.normalize('NFKC');
+      unique.set(name, unique.has(name) ? undefined : event);
     } else if (event.env.node.type === 'function_definition') {
       const id = event.env.node.id;
       const frame = locals.get(id);
@@ -336,7 +345,7 @@ export function globalAliasActivations<T extends Store>(
   for (const store of unique.values()) {
     if (store?.env.directives.get(store.name) !== 'module') continue;
     const fn = globalInstaller(store);
-    const name = fn?.childForFieldName('name')?.text;
+    const name = fn?.childForFieldName('name')?.text.normalize('NFKC');
     if (!fn || !name || unique.get(name)?.node.id !== fn.id) continue;
     const installations = (calls.get(name) ?? []).filter((site) => site.startIndex > fn.endIndex);
     const [first] = installations;

@@ -274,3 +274,18 @@ install(${constructor}())
 `);
   });
 }
+
+for (const [label, invocation] of [
+  ['installer name', 'ｉｎｓｔａｌｌ(Plain())'],
+  ['constructor name', 'install(Ｐlain())'],
+  ['keyword name', 'install(ｓource=Plain())'],
+]) {
+  test(`matches CPython for a compatibility-spelled ${label}`, () => {
+    assertAliasClaimMatchesCPython(`class Plain: pass
+def install(source: Plain):
+    global alias
+    alias = source
+${invocation}
+`);
+  });
+}

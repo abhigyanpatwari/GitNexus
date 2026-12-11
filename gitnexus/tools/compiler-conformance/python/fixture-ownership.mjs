@@ -19,9 +19,11 @@ function registeredProjects() {
 
 let projects;
 function ownsProject(candidate) {
-  if (/(?:^|\/)(?:lang-resolution|compiler-conformance)\/python-[^/]+/.test(candidate)) return true;
+  const normalized = path.posix.normalize(candidate.replaceAll('\\', '/'));
+  if (/(?:^|\/)(?:lang-resolution|compiler-conformance)\/python-[^/]+/.test(normalized))
+    return true;
   projects ??= registeredProjects();
-  const parts = candidate.split('/');
+  const parts = normalized.split('/');
   return parts.some(
     (name, index) =>
       projects.names.has(name) || (parts[index - 1] === 'inline' && projects.inlineNames.has(name)),

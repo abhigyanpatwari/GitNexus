@@ -26,3 +26,20 @@ describe('Python special methods under NFKC-equivalent spellings', () => {
     ]);
   });
 });
+
+it.each([
+  ['', 'instance'],
+  ['        ｓelf = object()\n', undefined],
+])('records receiver evidence for super() after %j', (assignment, expected) => {
+  const source = `class Base:
+    def method(self): pass
+class Child(Base):
+    def f(self):
+${assignment}        return super().method()
+`;
+  emitPythonScopeCaptures(source, 'receivers.py');
+  const calls = Object.values(invocationFacts('receivers.py')?.calls ?? {}).filter(
+    (call) => call.constructedOwner === 'super',
+  );
+  expect(calls.map((call) => call.superOwner)).toEqual([expected]);
+});
