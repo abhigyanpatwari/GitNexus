@@ -157,17 +157,21 @@ function scalarMember(property: SyntaxNode): ScalarMember | undefined {
 
 const RESTRICTED_PARAMETER_MODIFIERS = new Set(['in', 'out', 'readonly']);
 
+function recordParameterRestriction(facts: FileFacts, parameter: SyntaxNode | undefined): void {
+  if (!parameter) return;
+  const restriction = parameter.namedChildren.find(
+    (child) => child.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(child.text),
+  );
+  if (restriction)
+    facts.restrictedParameters[nodePosition(parameter)] =
+      restriction.text === 'out' ? 'out-only' : 'readonly';
+}
+
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
 ): void {
-  const parameter = nodes['@type-binding.parameter'];
-  const restriction = parameter?.namedChildren.find(
-    (child) => child.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(child.text),
-  );
-  if (parameter && restriction)
-    facts.restrictedParameters[nodePosition(parameter)] =
-      restriction.text === 'out' ? 'out-only' : 'readonly';
+  recordParameterRestriction(facts, nodes['@type-binding.parameter']);
   const name = nodes['@declaration.name'];
   if (!name) return;
   const invocation = captureInvocationFacts(nodes, signatureParameters);

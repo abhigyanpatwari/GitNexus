@@ -181,9 +181,14 @@ function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit
   return derivesFrom(target, actual, ctx) ? 'no' : 'unknown';
 }
 
-function knownRefType(type: string): boolean {
+/** Nullable annotations on references preserve storage identity. Nullable value elements do not. */
+function knownRefType(type: string): string | undefined {
   const element = type.split('[', 1)[0].replace(/\?$/u, '');
-  return PREDEFINED.has(element) || element === 'object';
+  if (!PREDEFINED.has(element) && element !== 'object') return undefined;
+  const array = type.replaceAll(']?', ']');
+  return element === 'string' || element === 'object'
+    ? array.replace(/^(string|object)\?/u, '$1')
+    : array;
 }
 
 function argumentFit(
@@ -196,8 +201,10 @@ function argumentFit(
     if (arg.mode !== param.mode || !arg.variable) return 'no';
     if (!arg.writable) return 'unknown';
     // Equal simple names need not identify the same type in two files.
-    if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
-    return arg.type === type ? 'yes' : 'no';
+    const actual = knownRefType(arg.type);
+    const formal = knownRefType(type);
+    if (!actual || !formal) return 'unknown';
+    return actual === formal ? 'yes' : 'no';
   }
   return (
     arrayConversion(arg.type, type, ctx) ?? builtinFit(arg, type) ?? nominalFit(arg, type, ctx)
