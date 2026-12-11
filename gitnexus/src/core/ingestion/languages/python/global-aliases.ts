@@ -151,9 +151,42 @@ function directCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
   return calls;
 }
 
+const namespaceBuiltins = new Set(['globals', 'locals', 'vars']);
+
+function removeNamespaceRead(expression: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
+  const parent = expression.parent;
+  const item =
+    parent?.type === 'subscript' && parent.childForFieldName('value')?.id === expression.id
+      ? parent.childForFieldName('subscript')
+      : null;
+  const name = item ? pythonStringLiteral(item) : undefined;
+  if (name === undefined) calls.clear();
+  else calls.delete(name);
+}
+
 /** Reflective attribute reads can return the installer without naming it as an
  * identifier. Literal keys narrow the uncertainty to that exact runtime name. */
 function removeReflectiveCalls(root: SyntaxNode, calls: Map<string, SyntaxNode[]>): void {
+  for (const identifier of root.descendantsOfType('identifier')) {
+    if (calls.size === 0) return;
+    const name = identifier.text.normalize('NFKC');
+    const parent = identifier.parent;
+    if (!parent) continue;
+    const attribute =
+      parent.type === 'attribute' && parent.childForFieldName('attribute')?.id === identifier.id;
+    if (name === '__dict__' && attribute) {
+      removeNamespaceRead(parent, calls);
+    } else if (namespaceBuiltins.has(name)) {
+      const callee = attribute ? parent : identifier;
+      const call = callee.parent;
+      if (call?.type === 'call' && call.childForFieldName('function')?.id === callee.id) {
+        removeNamespaceRead(call, calls);
+      } else {
+        // A saved namespace builtin may be called through another name later.
+        calls.clear();
+      }
+    }
+  }
   for (const call of root.descendantsOfType('call')) {
     if (calls.size === 0) return;
     const target = call.childForFieldName('function');

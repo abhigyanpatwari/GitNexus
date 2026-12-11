@@ -295,6 +295,14 @@ for (const [label, invocation] of [
   ['escaped literal', 'getattr(module, "inst\\x61ll")(Other())'],
   ['computed key', 'name = "install"\ngetattr(module, name)(Other())'],
   ['unrelated key', 'getattr(module, "Plain")()'],
+  ['global namespace', 'globals()["install"](Other())'],
+  ['local namespace at module scope', 'locals()["install"](Other())'],
+  ['module dictionary', 'module.__dict__["install"](Other())'],
+  ['vars dictionary', 'vars(module)["install"](Other())'],
+  ['escaped dictionary', 'ns = globals()\nns["install"](Other())'],
+  ['saved namespace builtin', 'get_ns = globals\nget_ns()["install"](Other())'],
+  ['computed dictionary key', 'name = "install"\nglobals()[name](Other())'],
+  ['unrelated dictionary key', 'globals()["Plain"]()'],
   ['distinct runtime spelling', 'getattr(module, "ｉｎｓｔａｌｌ", Plain)()'],
 ]) {
   test(`compares reflective installer access with CPython: ${label}`, () => {
