@@ -12,6 +12,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { createMethodExtractor } from '../../../../src/core/ingestion/method-extractors/generic.js';
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
+import { splitIntegerLiteral } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -36,6 +37,15 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 }
 
 // ── Scopes ──────────────────────────────────────────────────────────────────
+
+describe('C++ integer literal suffixes', () => {
+  it.each(['lL', 'Ll', 'uLl', 'lLU'])('rejects %s', (suffix) => {
+    expect(splitIntegerLiteral('1' + suffix)).toBeUndefined();
+  });
+  it.each(['ll', 'LL', 'ull', 'LLU', 'uL', 'Lu'])('preserves %s', (suffix) => {
+    expect(splitIntegerLiteral('1' + suffix)).toEqual({ digits: '1', suffix });
+  });
+});
 
 describe('emitCppScopeCaptures — scopes', () => {
   it('captures translation_unit as @scope.module', () => {
@@ -833,6 +843,32 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
       .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
 
     expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion'], ['']]);
+  });
+
+  it('distinguishes qualified temporaries from qualified free calls with the same leaf name', () => {
+    const source = `namespace types { struct Widget { Widget(); }; }
+namespace other { struct Widget { Widget(); }; }
+namespace factory { int Widget(); }
+void consume(...);
+void run() {
+  consume(types::Widget());
+  consume(factory::Widget());
+}`;
+    const calls = emitCppScopeCaptures(source, 'qualified.cpp').filter(
+      (m) =>
+        m['@reference.name']?.text === 'Widget' &&
+        (m['@reference.call.constructor'] || m['@reference.call.qualified']),
+    );
+    expect(calls[0]?.['@reference.qualified-name']?.text).toBe('types.Widget');
+    expect(
+      calls.map((m) => [
+        m['@reference.call.constructor']?.text,
+        m['@reference.call.qualified']?.text,
+      ]),
+    ).toEqual([
+      ['types::Widget()', undefined],
+      [undefined, 'factory::Widget()'],
+    ]);
   });
 
   it('uses the nearest visible declaration when typing a parenthesized temporary', () => {

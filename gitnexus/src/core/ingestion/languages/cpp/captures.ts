@@ -441,7 +441,13 @@ export function emitCppScopeCaptures(
           grouped['@declaration.parameter-type-classes'] = syntheticCapture(
             '@declaration.parameter-type-classes',
             fnNode,
-            JSON.stringify(arity.parameterTypeClasses),
+            JSON.stringify(
+              arity.parameterTypeClasses.map((shape) => {
+                if (shape.base !== 'string' || shape.typeIdentity) return shape;
+                const identity = visibleClassSpelling(fnNode, 'string');
+                return identity ? { ...shape, typeIdentity: identity } : shape;
+              }),
+            ),
           );
         }
         const returnType = extractCppDeclarationReturnType(fnNode);
@@ -790,7 +796,10 @@ export function emitCppScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    markCppTemporaryConstructor(grouped, nodeMap['@reference.call.free']);
+    markCppTemporaryConstructor(
+      grouped,
+      nodeMap['@reference.call.free'] ?? nodeMap['@reference.call.qualified'],
+    );
     synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
@@ -1585,10 +1594,26 @@ function inferCppCallTemporaryType(node: SyntaxNode): string {
 /** Record the same constructor on the inner call that supplied the outer argument type. */
 function markCppTemporaryConstructor(grouped: Record<string, Capture>, call?: SyntaxNode): void {
   if (call?.type !== 'call_expression' || call.parent?.type !== 'argument_list') return;
-  if (call.childForFieldName('function')?.type !== 'identifier' || !inferCppCallTemporaryType(call))
+  const target = call.childForFieldName('function');
+  if (
+    !target ||
+    !['identifier', 'qualified_identifier'].includes(target.type) ||
+    !inferCppCallTemporaryType(call)
+  )
     return;
   grouped['@reference.call.constructor'] = nodeToCapture('@reference.call.constructor', call);
   delete grouped['@reference.call.free'];
+  delete grouped['@reference.call.qualified'];
+  if (target.type === 'qualified_identifier') {
+    const owner = visibleClassSpelling(call, normalizeCppParamType(target.text));
+    if (owner)
+      grouped['@reference.qualified-name'] = syntheticCapture(
+        '@reference.qualified-name',
+        target,
+        owner.slice(2).replaceAll('::', '.'),
+      );
+    delete grouped['@reference.receiver'];
+  }
 }
 
 function inferCppTemporaryConstructedType(node: SyntaxNode): string {
@@ -2251,9 +2276,13 @@ function classAtScope(names: CppTypeNames, key: string, at: number): boolean | u
 }
 
 function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boolean {
+  return visibleClassSpelling(node, qualifiedName) !== undefined;
+}
+
+function visibleClassSpelling(node: SyntaxNode, qualifiedName: string): string | undefined {
   const names = ensureTypeNamesIndexed(node);
   const leaf = qualifiedName.split('::').at(-1) ?? '';
-  if (!names.classNames.has(leaf)) return false;
+  if (!names.classNames.has(leaf)) return undefined;
   const positions = cppScopeVisibility(node);
   const absolute = qualifiedName.startsWith('::');
   const name = absolute ? qualifiedName.slice(2) : qualifiedName;
@@ -2263,9 +2292,9 @@ function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boo
     const key = prefix + name;
     const owner = key.slice(0, -leaf.length);
     const found = classAtScope(names, key, positions.get(owner) ?? node.startIndex);
-    if (found !== undefined) return found;
+    if (found !== undefined) return found ? '::' + key : undefined;
   }
-  return false;
+  return undefined;
 }
 
 /**

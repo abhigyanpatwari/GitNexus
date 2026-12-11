@@ -265,7 +265,16 @@ export function classifyCppParameterType(
   const referenceKind = reference === '&&' ? 'rvalue-ref' : 'lvalue-ref';
   const pointerCv = cvLevelOf(outerPointer);
   const base = normalizeCppParamType(rawType);
-  const bareType = rawType.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ').trim();
+  const stripIndirection = (spelling: string) =>
+    spelling.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ');
+  const open = rawType.indexOf('<');
+  const close = rawType.lastIndexOf('>');
+  const bareType =
+    open >= 0 && close > open
+      ? stripIndirection(rawType.slice(0, open)) +
+        rawType.slice(open, close + 1) +
+        stripIndirection(rawType.slice(close + 1))
+      : stripIndirection(rawType);
   const typeIdentity = scalarIdentity(bareType, base);
 
   return {

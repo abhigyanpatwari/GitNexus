@@ -294,6 +294,25 @@ int withPointer(int* p) { return narrow(p); }`;
     }
   });
 
+  it('preserves uncertainty between an incomplete normalized parameter and pointer-to-bool', () => {
+    const incomplete = {
+      ...mkDef('f:incomplete', ['int'], [value('int')]),
+      parameterTypeClasses: undefined,
+    };
+    const byBool = mkDef('f:bool', ['bool'], [value('bool')]);
+    for (const candidates of [
+      [incomplete, byBool],
+      [byBool, incomplete],
+    ]) {
+      expect(
+        narrowOverloadCandidates(candidates, 1, ['int'], {
+          argumentTypeClasses: [pointer('int')],
+          conversionRankFn: cppConversionRank,
+        }),
+      ).toEqual(candidates);
+    }
+  });
+
   it('keeps a possible pointer overload when a different parameter slot lost its type', () => {
     const parsed = extractParsedFile(
       cppProvider,

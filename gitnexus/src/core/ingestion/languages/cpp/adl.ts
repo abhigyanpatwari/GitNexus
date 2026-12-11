@@ -734,6 +734,26 @@ function computeEnclosingNamespaceQName(
   return '';
 }
 
+/**
+ * Record the qualified namespace components that a class conversion can omit.
+ * For example, an inline audit::v1 exposes audit::v1::Event as audit::Event.
+ */
+export function cppInlineNamespaceNames(files: readonly ParsedFile[]): Set<string> {
+  const names = new Set<string>();
+  for (const file of files) {
+    const inline = file.scopes.filter(
+      (scope) => scope.kind === 'Namespace' && isCppInlineNamespaceScope(scope.id),
+    );
+    if (!inline.length) continue;
+    const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+    for (const scope of inline) {
+      const qualified = computeNamespaceQName(scope, scopes);
+      if (qualified) names.add(qualified);
+    }
+  }
+  return names;
+}
+
 /** Walk upward from a Namespace scope collecting each enclosing
  *  Namespace's simple name (innermost last). Returns the dot-joined
  *  qualified name (e.g., `outer.inner`). The namespace's own def lives

@@ -68,7 +68,7 @@ function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
     type === 'int' &&
     value?.type === 'number_literal' &&
     /^(?:0|[1-9]\d*)$/.test(value.text) &&
-    Number(value.text) <= 32767
+    Number(value.text) <= 2_147_483_647
   );
 }
 

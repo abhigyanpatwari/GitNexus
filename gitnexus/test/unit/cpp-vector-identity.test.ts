@@ -23,8 +23,8 @@ describe('std::vector element identity', () => {
     ['const std::vector<int>&', 'std::vector<int>'],
     ['std::vector<int>*', 'std::vector<int>'],
     ['std::vector<std::string>', undefined],
-    // The pointer is stripped from the written type before its spelling is read.
-    ['std::vector<int*>', 'std::vector<int>'],
+    ['std::vector<int*>', undefined],
+    ['const std::vector<int*>&', undefined],
     ['std::vector<int, Alloc>', undefined],
     ['std::vector<std::vector<int>>', undefined],
     ['std::vector<>', undefined],

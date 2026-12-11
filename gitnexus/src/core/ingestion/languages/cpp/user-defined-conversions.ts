@@ -228,6 +228,8 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
     const className = normalizedSimpleName(classDef);
     if (className === '') continue;
 
+    const qualified = qualifiedConstructorOwner(classScope, scopesById, className);
+    const ownerNames = qualified ? [className, qualified] : [className];
     const methodDefs = collectClassMethodDefs(classScope.id, parsed, scopesById, className);
     for (const def of methodDefs) {
       if (def.isExplicit === true) continue;
@@ -240,8 +242,7 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
         def.parameterTypes?.[0] &&
         (def.requiredParameterCount ?? def.parameterTypes.length) <= 1
       ) {
-        const qualified = qualifiedConstructorOwner(classScope, scopesById, className);
-        for (const target of qualified ? [className, qualified] : [className]) {
+        for (const target of ownerNames) {
           registerPendingCppUserDefinedConversion(def.parameterTypes[0], target, target, {
             targetTypeClass: classifyCppParameterType(target),
             constructorParameter: def.parameterTypeClasses?.[0],
@@ -255,11 +256,13 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
       }
       const convTarget = conversionOperatorTarget(def);
       if (convTarget !== undefined) {
-        registerPendingCppUserDefinedConversion(className, convTarget.targetType, className, {
-          targetTypeClass: convTarget.targetTypeClass,
-          receiver: object,
-          requiresSelection,
-        });
+        for (const owner of ownerNames) {
+          registerPendingCppUserDefinedConversion(owner, convTarget.targetType, owner, {
+            targetTypeClass: convTarget.targetTypeClass,
+            receiver: object,
+            requiresSelection,
+          });
+        }
       }
     }
   }

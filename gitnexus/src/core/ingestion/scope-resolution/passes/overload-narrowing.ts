@@ -241,19 +241,17 @@ export function narrowOverloadCandidates(
           continue;
         if (typed.length > 0) return false;
         const rank = hookCtx?.conversionRankFn;
-        if (
-          !rank ||
-          !Number.isFinite(
-            conversionSlotRank(
-              rank,
-              argTypes[i],
-              params[i],
-              hookCtx.argumentTypeClasses?.[i],
-              candidate.parameterTypeClasses?.[i],
-            ),
-          )
-        )
-          return false;
+        if (!rank) return false;
+        // A missing parameter elsewhere cannot rule out this overload. Only
+        // a known incompatible conversion in a remaining slot can do that.
+        const slot = conversionSlotRank(
+          rank,
+          argTypes[i],
+          params[i],
+          hookCtx.argumentTypeClasses?.[i],
+          candidate.parameterTypeClasses?.[i],
+        );
+        if (slot === Infinity) return false;
       }
       return true;
     });
@@ -349,13 +347,10 @@ function conversionSlotRank(
   argumentClass?: ParameterTypeClass,
   parameterClass?: ParameterTypeClass,
 ): number {
-  // A missing shape can still be an exact match for this spelling. Compare it
-  // alongside candidates with complete evidence, including the other slots.
-  if (
-    argument === parameter &&
-    (!hasConcreteShape(argumentClass) || !hasConcreteShape(parameterClass))
-  )
-    return 0;
+  if (argument === parameter) {
+    if (!hasConcreteShape(argumentClass)) return 0;
+    if (!hasConcreteShape(parameterClass)) return Number.NaN;
+  }
   return rank(argument, parameter, argumentClass, parameterClass);
 }
 

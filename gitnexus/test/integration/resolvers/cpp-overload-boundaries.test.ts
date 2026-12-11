@@ -132,6 +132,9 @@ int conversionResult(Number n) { return floating(n); }
 int pick_exactExtent(const char (&)[5]) { return 1; }
 int pick_exactExtent(...) { return 2; }
 int exactExtent() { return pick_exactExtent("text"); }
+int cvExtent(const char (&)[5]) { return 1; }
+int cvExtent(const volatile char (&)[5]) { return 2; }
+int preferredLiteralRef() { return cvExtent("text"); }
 int pick_wrongExtent(const char (&)[4]) { return 1; }
 int pick_wrongExtent(...) { return 2; }
 int wrongExtent() { return pick_wrongExtent("text"); }
@@ -216,6 +219,7 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 
 const selected = [
   ['exactExtent', 'pick_exactExtent', 'int pick_exactExtent(const char (&)[5])'],
+  ['preferredLiteralRef', 'cvExtent', 'int cvExtent(const char (&)[5])'],
   ['wrongExtent', 'pick_wrongExtent', 'int pick_wrongExtent(...)'],
   ['exactWide', 'pick_exactWide', 'int pick_exactWide(const wchar_t (&)[5])'],
   ['pointerLvalue', 'pick_pointerLvalue', 'int pick_pointerLvalue(...)'],
@@ -368,6 +372,7 @@ describe('C++ overload conversion boundaries', () => {
   });
 
   it.each([
+    ['customString', 'shadow', 'int shadow(...)'],
     ['ordinaryString', 'narrow', 'int narrow(std::string)'],
     ['narrowToWide', 'wide', 'int wide(...)'],
     ['wideToWide', 'wide', 'int wide(std::wstring)'],
@@ -398,14 +403,6 @@ describe('C++ overload conversion boundaries', () => {
       );
     },
   );
-
-  it('declines conversion to an unqualified string type with unknown library identity', () => {
-    expect(
-      getRelationships(fixture(), 'CALLS').filter(
-        (edge) => edge.source === 'customString' && edge.target === 'shadow',
-      ),
-    ).toEqual([]);
-  });
 
   it('records why a temporary cannot call a const volatile lvalue-qualified member', () => {
     const result = fixture();

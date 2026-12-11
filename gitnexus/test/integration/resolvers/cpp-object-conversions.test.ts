@@ -109,6 +109,16 @@ struct DefaultPack { template<class... Ts, int N = 0> DefaultPack(int, Ts...) {}
 int packCall(DefaultPack) { return 1; }
 int packCall(...) { return 2; }
 int zeroPackDefault() { return packCall(1); }
+struct LargeDefault { template<class... Ts, int N = 40000> LargeDefault(int, Ts...) {} };
+int largePack(LargeDefault) { return 1; }
+int largePack(...) { return 2; }
+int largeDefaultCall() { return largePack(1); }
+namespace first { struct Choice { operator int() const { return 1; } }; }
+namespace second { struct Choice {}; }
+int qualifiedOp(int) { return 1; }
+int qualifiedOp(...) { return 2; }
+int fromFirst(first::Choice x) { return qualifiedOp(x); }
+int fromSecond(second::Choice x) { return qualifiedOp(x); }
 `;
 
 const afterConversionTargets = [
@@ -119,6 +129,9 @@ const afterConversionTargets = [
   ['qualifiedConstructor', 'qualifiedBuild', 'int qualifiedBuild(app::Box)'],
   ['inheritedNamespace', 'qualifiedBase', 'int qualifiedBase(alpha::Base const&)'],
   ['zeroPackDefault', 'packCall', 'int packCall(DefaultPack)'],
+  ['largeDefaultCall', 'largePack', 'int largePack(LargeDefault)'],
+  ['fromFirst', 'qualifiedOp', 'int qualifiedOp(int)'],
+  ['fromSecond', 'qualifiedOp', 'int qualifiedOp(...)'],
 ];
 
 // GraphNode.startLine is the zero-based Tree-sitter row of the declaration.

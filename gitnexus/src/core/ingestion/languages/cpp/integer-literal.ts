@@ -1,5 +1,5 @@
 const INTEGER_DIGIT_FORMS = [/^0x[0-9a-f]+$/i, /^0b[01]+$/i, /^0[0-7]*$/, /^[1-9]\d*$/];
-const INTEGER_SUFFIX = /^(?:u(?:ll?)?|ll?u?)?$/i;
+const INTEGER_SUFFIX = /^(?:[uU](?:ll?|LL?)?|(?:ll?|LL?)[uU]?)?$/;
 
 /**
  * Split an integer literal into its digits and `u`/`l` suffix. No digit form

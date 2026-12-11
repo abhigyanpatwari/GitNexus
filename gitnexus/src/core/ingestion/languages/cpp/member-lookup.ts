@@ -18,6 +18,7 @@ import {
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
+import { cppInlineNamespaceNames } from './adl.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import {
   clearCppImplicitObjects,
@@ -78,6 +79,14 @@ export function cppConversionBaseNames(
 ): ReadonlySet<string> | undefined {
   if (constructors && !inheritedConstructorOwners.has(type)) return undefined;
   return possibleBaseNames.get(type);
+}
+
+/** An unqualified class spelling is usable here only when the workspace index
+ * maps it and the qualified spelling to the same unambiguous declaration. */
+export function sameCppConversionClass(left: string, right: string): boolean {
+  if (left === right || !(left.includes('::') || right.includes('::'))) return false;
+  const id = conversionClassIds.get(left);
+  return !!id && id === conversionClassIds.get(right);
 }
 
 export function cppMayDeriveFrom(derived: string, base: string): boolean {
@@ -586,12 +595,25 @@ function conversionSpellings(def: SymbolDefinition): Set<string> {
   return new Set([simpleName(def), definitionQualifiedName(def).replaceAll('.', '::')]);
 }
 
-function indexConversionClasses(definitions: Iterable<SymbolDefinition>): void {
+function indexConversionClasses(
+  definitions: Iterable<SymbolDefinition>,
+  inlineNamespaces: ReadonlySet<string>,
+): void {
   conversionClassIds.clear();
   conversionParents.clear();
   accessibleBaseCache.clear();
   for (const def of definitions) {
-    for (const name of conversionSpellings(def)) {
+    const names = conversionSpellings(def);
+    if (inlineNamespaces.size) {
+      const parts = definitionQualifiedName(def).split('.');
+      let prefix = '';
+      const visible = parts.filter((part, index) => {
+        prefix = prefix ? prefix + '.' + part : part;
+        return index === parts.length - 1 || !inlineNamespaces.has(prefix);
+      });
+      if (visible.length !== parts.length) names.add(visible.join('::'));
+    }
+    for (const name of names) {
       const prior = conversionClassIds.get(name);
       conversionClassIds.set(name, prior === undefined || prior === def.nodeId ? def.nodeId : '');
     }
@@ -638,7 +660,7 @@ function populateResolvedHierarchy(
   }
   directParentsByDefId = parents;
   ancestorsByDefId = buildAncestorClosure(parents);
-  indexConversionClasses(defById.values());
+  indexConversionClasses(defById.values(), cppInlineNamespaceNames(parsedFiles));
   inheritedConstructorOwners.clear();
   possibleBaseNames.clear();
   for (const [id, ancestors] of ancestorsByDefId) {

@@ -1,5 +1,9 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
-import { cppBaseConversionRank, cppMayDeriveFrom } from './member-lookup.js';
+import {
+  cppBaseConversionRank,
+  cppMayDeriveFrom,
+  sameCppConversionClass,
+} from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass } from './arity-metadata.js';
 import { canonicalArrayExtent } from './integer-literal.js';
 
@@ -160,7 +164,7 @@ function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefine
   )
     return Number.NaN;
   if (arg.sourceArrayType !== `const ${param.base}[${bound}]`) return Infinity;
-  return param.cv === 'const' ? 0 : Number.NaN;
+  return 0;
 }
 
 /** Array extents and the top-level cv of the element, including a pointer element. */
@@ -332,7 +336,8 @@ export function cppStandardConversionRank(
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
   const from = arg?.typeIdentity ?? argType;
-  const to = param?.typeIdentity ?? paramType;
+  const target = param?.typeIdentity ?? paramType;
+  const to = sameCppConversionClass(from, target) ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);
   }
