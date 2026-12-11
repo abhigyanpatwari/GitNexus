@@ -189,13 +189,58 @@ function writtenTypeOf(name: string, owner: SyntaxNode, scope: BindingScope): st
     const parameter = scope.parameters.find((p) => p.name === name);
     return parameter?.rawType ?? parameter?.type ?? undefined;
   }
-  return annotatedLocalType(shadow, owner, name);
+  return annotatedLocalType(shadow, owner, name, scope);
+}
+
+/** An immutable local initialized by a direct call to a single file-level factory
+ * can use the return type written on that declaration. */
+function factoryResult(local: SyntaxNode, scope: BindingScope): string | undefined {
+  const value = local.childForFieldName('value');
+  const callable = value?.firstNamedChild;
+  if (
+    local.firstNamedChild?.text !== 'let' ||
+    value?.type !== 'call_expression' ||
+    callable?.type !== 'simple_identifier' ||
+    value.namedChildCount !== 2 ||
+    value.lastNamedChild?.text !== '()'
+  )
+    return undefined;
+  const name = callable.text;
+  const root = scope.body.parent?.parent;
+  if (
+    root?.type !== 'source_file' ||
+    scope.parameters.some((p) => p.name === name) ||
+    shadowOf(local, scope.body, name)
+  )
+    return undefined;
+  // A local function can be referenced before its declaration.
+  if (
+    scope.body
+      .descendantsOfType('function_declaration')
+      .some((fn) => fn.childForFieldName('name')?.text === name)
+  )
+    return undefined;
+  const matches = root.namedChildren.filter(
+    (decl) => decl.childForFieldName('name')?.text === name,
+  );
+  if (matches.length !== 1) return undefined;
+  const fn = matches[0];
+  const id = fn.childForFieldName('name');
+  if (
+    fn.type !== 'function_declaration' ||
+    id?.nextSibling?.type !== '(' ||
+    id.nextSibling.nextSibling?.type !== ')'
+  )
+    return undefined;
+  const arrow = id.nextSibling.nextSibling.nextSibling;
+  return arrow?.type === '->' ? arrow.nextNamedSibling?.text : undefined;
 }
 
 function annotatedLocalType(
   shadow: SyntaxNode,
   owner: SyntaxNode,
   name: string,
+  scope: BindingScope,
 ): string | undefined {
   if (shadow.type !== 'property_declaration' || shadow.endIndex > owner.startIndex)
     return undefined;
@@ -203,8 +248,10 @@ function annotatedLocalType(
     (child) => child.type === 'type_annotation',
   )?.firstNamedChild;
   const pattern = shadow.childForFieldName('name');
-  if (!annotation || !pattern) return undefined;
-  if (pattern.childForFieldName('bound_identifier')?.text === name) return annotation.text;
+  if (!pattern) return undefined;
+  if (pattern.childForFieldName('bound_identifier')?.text === name)
+    return annotation?.text ?? factoryResult(shadow, scope);
+  if (!annotation) return undefined;
   const bound = pattern
     .descendantsOfType('simple_identifier')
     .find((id) => id.text === name && declaredName(id));
@@ -342,7 +389,7 @@ export function nestedParameterBindings(
     const owner = boundRegion(identifier);
     if (!owner) continue;
     const shadow = shadowOf(owner, body, parameter.name);
-    if (shadow && !annotatedLocalType(shadow, owner, parameter.name)) continue;
+    if (shadow && !annotatedLocalType(shadow, owner, parameter.name, scope)) continue;
     for (const region of visibleRegions(owner, identifier)) {
       addLexicalBinding(out, regions, region, identifier, owner, parameter, scope);
     }

@@ -28,8 +28,23 @@ const OPTIONAL_ELEMENT_MEMBERS = new Set(['first', 'last']);
 const PLAIN_TYPE = /^[[\]\w.]+[?!]?$/;
 const LABEL = /^\w+\s*:\s*/;
 
-function unwrapOptional(type: string): string {
-  return stripSwiftTypePreservingDecoration(type) ?? type;
+function unwrapOptional(type: string, root: SyntaxNode): string {
+  const shorthand = stripSwiftTypePreservingDecoration(type);
+  if (shorthand !== undefined) return shorthand;
+  const written = type.trim();
+  const open = written.indexOf('<');
+  const name = written.slice(0, open).trim();
+  if (open < 0 || !written.endsWith('>') || (name !== 'Optional' && name !== 'Swift.Optional'))
+    return type;
+  // A local nominal or alias can hide either the type name or the module qualifier.
+  const first = name.split('.')[0];
+  if (
+    root
+      .descendantsOfType(['class_declaration', 'typealias_declaration', 'type_parameter'])
+      .some((decl) => (decl.childForFieldName('name') ?? decl.firstNamedChild)?.text === first)
+  )
+    return type;
+  return written.slice(open + 1, -1).trim();
 }
 
 function elementOf(type: string | undefined): string | undefined {
@@ -93,7 +108,7 @@ function enumDeclared(
   enumType: string,
   site: SyntaxNode,
 ): SyntaxNode | undefined {
-  const written = unwrapOptional(enumType).split('.');
+  const written = unwrapOptional(enumType, root).split('.');
   const name = written.at(-1);
   const qualifier = written.slice(0, -1).join('.');
   const matches = root
@@ -142,7 +157,7 @@ function casePayload(
 ): string[] | undefined {
   if (enumType === undefined) return undefined;
   if (!qualified && caseName === 'some') {
-    const payload = unwrapOptional(enumType);
+    const payload = unwrapOptional(enumType, root);
     if (payload !== enumType) return [payload];
   }
   return enumPayload(root, enumType, caseName, site);
@@ -202,7 +217,7 @@ function projectPattern(
   if (first === undefined) return undefined;
   if (parts.length === 1 && first.type === 'simple_identifier') {
     if (first.id !== identifier.id || type === undefined) return undefined;
-    return pattern.text.endsWith('?') ? unwrapOptional(type) : type;
+    return pattern.text.endsWith('?') ? unwrapOptional(type, root) : type;
   }
   if (first.type === 'simple_identifier' || first.type === 'user_type') {
     return projectCase(root, parts, identifier, type);
@@ -262,7 +277,7 @@ function conditionType(
   if (identifier.parent?.id === owner.id) {
     const value = identifier.nextNamedSibling;
     const type = value ? expressionType(value, lookup) : undefined;
-    return type === undefined ? undefined : unwrapOptional(type);
+    return type === undefined ? undefined : unwrapOptional(type, root);
   }
   const pattern = topPattern(identifier, (parent) => parent.id === owner.id);
   if (!pattern) return undefined;

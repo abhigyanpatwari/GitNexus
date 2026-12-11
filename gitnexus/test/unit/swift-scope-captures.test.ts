@@ -320,6 +320,23 @@ describe('a local that shadows an array parameter takes its own type', () => {
     expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
   });
 
+  it.each([
+    ['func make() -> [Guest] { [] }', '', 'Guest'],
+    ['func make() -> [Guest] { [] }', 'let make = { [Item]() };', '?'],
+    ['func make() -> [Guest] { [] }', 'func make() -> [Item] { [] };', '?'],
+    ['func make() -> [Guest] { [] }; func make(_ n: Int = 0) -> [Item] { [] }', '', '?'],
+  ])('looks up the unshadowed result of a local factory call', (factory, local, expected) => {
+    const source = `${factory}
+      func f(_ items: [Item]) { ${local} let guests = make(); for items in guests { use(items) } }`;
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', expected]);
+  });
+
+  it('keeps a locally redefined Optional unresolved', () => {
+    const source =
+      'typealias Optional<T> = Swift.Optional<Int>; func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use(items) } }';
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', '?']);
+  });
+
   it('types a tuple declaration from its annotation', () => {
     const source = 'func f(_ items: [Item]) { let (items, n): ([Guest], Int) = make() }';
     expect(bindingsFor(source, 'items')).toEqual([['pattern', '[Guest]']]);
