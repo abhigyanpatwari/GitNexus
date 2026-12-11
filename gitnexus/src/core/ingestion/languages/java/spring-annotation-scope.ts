@@ -1,7 +1,7 @@
 import type Parser from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getJavaParser } from './query.js';
-import { JAVA_IDENTIFIER } from './type-spelling.js';
+import { JAVA_IDENTIFIER, javaTypeText } from './type-spelling.js';
 import {
   annotationFileFacts,
   trackAnnotationReads,
@@ -204,23 +204,29 @@ function textAfterKeyword(text: string, keyword: string): string | undefined {
  * declaration, so it is read from the source text, unicode escapes translated.
  */
 function readImportDeclaration(node: Parser.SyntaxNode): ImportDeclaration | undefined {
+  let declaration = node;
   if (node.hasError) {
-    const body = textAfterKeyword(javaIdentifier(node.text), 'import');
-    if (body === undefined) return undefined;
-    const [first = '', ...rest] = body.trim().split(/\s+/);
-    const isStatic = first === 'static' && rest.length > 0;
-    const target = (isStatic ? rest : [first, ...rest]).join('');
-    const onDemand = target.endsWith('.*');
-    return { target: onDemand ? target.slice(0, -2) : target, isStatic, onDemand };
+    const source = javaIdentifier(node.text);
+    if (source === node.text) return undefined;
+    try {
+      const root = parseSourceSafe(getJavaParser(), source).rootNode;
+      const recovered = root.firstNamedChild;
+      if (root.hasError || root.namedChildCount !== 1 || recovered?.type !== 'import_declaration')
+        return undefined;
+      declaration = recovered;
+    } catch (error) {
+      if (error instanceof ParseTimeoutError) return undefined;
+      throw error;
+    }
   }
-  const target = node.namedChildren.find(
+  const target = declaration.namedChildren.find(
     (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
-  )?.text;
+  );
   if (!target) return undefined;
   return {
-    target,
-    isStatic: node.children.some((child) => child.type === 'static'),
-    onDemand: node.namedChildren.some((child) => child.type === 'asterisk'),
+    target: javaTypeText(target),
+    isStatic: declaration.children.some((child) => child.type === 'static'),
+    onDemand: declaration.namedChildren.some((child) => child.type === 'asterisk'),
   };
 }
 

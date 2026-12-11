@@ -367,10 +367,18 @@ class KotlinAnnotationScope {
 
   /** The typealias of the file that a qualified name through the file's own package names. */
   private aliasOfOwnPackage(path: string[]): Parser.SyntaxNode | undefined {
-    const rest = this.afterOwnPackage(path);
-    const declaration =
-      rest?.length === 1 ? this.topLevelDeclaration(rest[0], SUPERTYPE) : undefined;
-    return declaration?.type === 'type_alias' ? declaration : undefined;
+    const [first, ...members] = this.afterOwnPackage(path) ?? [];
+    if (!first) return undefined;
+    const top = this.topLevelDeclaration(first, SUPERTYPE);
+    if (!top) return undefined;
+    const last = members.pop();
+    // Expand aliases on the qualifier, retaining the final declaration for bindAlias.
+    const candidates =
+      last === undefined
+        ? [top]
+        : this.memberChain([top], members).flatMap((owner) => this.memberTypesNamed(owner, last));
+    const [alias] = candidates;
+    return candidates.length === 1 && alias.type === 'type_alias' ? alias : undefined;
   }
 
   private bindQualified(

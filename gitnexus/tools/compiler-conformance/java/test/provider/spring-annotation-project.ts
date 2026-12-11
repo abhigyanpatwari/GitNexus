@@ -30,6 +30,28 @@ const files: Record<string, string> = {
   [java + 'uses/Vendor.java']:
     `package uses; import org.springframework.web.bind.annotation.RestController; import custom.WinGetMapping; @RestController class Vendor { @WinGetMapping("/foreign-vendor") public String run() { return ""; } }`,
 
+  [java + 'escaped/ImportComment.java']: String.raw`package escaped;
+import sibling./* embedded ; static ignored */Get\u004dapping;
+import ${web}.RestController;
+@RestController class ImportComment {
+  @GetMapping("/foreign-import-comment") void ignore() {}
+  @${web}.GetMapping("/import-control") void keep() {}
+}`,
+  [java + 'escaped/ImportLine.java']: String.raw`package escaped;
+import ${web}.// embedded ; ignored
+Get\u004dapping;
+import ${web}.RestController;
+@RestController class ImportLine { @GetMapping("/import-line") void keep() {} }`,
+  [kt + 'nested/NestedAlias.kt']: `package nested
+import ${web}.RestController
+class Outer {
+  class Layer { typealias GetMapping = ${web}.GetMapping }
+  class Local { typealias GetMapping = standin.Fake }
+}
+@RestController class NestedAlias {
+  @nested.Outer.Layer.GetMapping("/qualified-alias") fun keep() {}
+  @nested.Outer.Local.GetMapping("/foreign-qualified-alias") fun ignore() {}
+}`,
   [java + 'p/Paths.java']:
     'package p; public class Paths { public static final int /* before */ GetMapping /* after */ = 1; }',
   [java + 'p/Types.java']:
@@ -210,6 +232,8 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/currency-control',
     '/explicit',
     '/field',
+    '/import-control',
+    '/import-line',
     '/independent',
     '/inherited',
     '/isolated',
@@ -225,6 +249,7 @@ if (KOTLIN_HTTP_PLUGIN)
     assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), [
       '/alias',
       '/nested-real',
+      '/qualified-alias',
       '/visible',
       '/wildcard',
     ]);
@@ -246,6 +271,8 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/comment', java + 'comment/ChildC.java'],
       ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
       ['/currency-control', java + 'escaped/Currency.java'],
+      ['/import-control', java + 'escaped/ImportComment.java'],
+      ['/import-line', java + 'escaped/ImportLine.java'],
       ['/wild-explicit', java + 'wild/Explicit.java'],
       ['/wild-field', java + 'wild/Values.java'],
       ['/wild-independent', java + 'wild/Foreign.java'],
@@ -258,6 +285,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
     if (KOTLIN_HTTP_PLUGIN)
       expected.push(
         ['/nested-real', kt + 'app/MemberApi.kt'],
+        ['/qualified-alias', kt + 'nested/NestedAlias.kt'],
         ['/alias', kt + 'app/KotlinApi.kt'],
         ['/wildcard', kt + 'app/Wildcard.kt'],
         ['/visible', kt + 'visibility/Public.kt'],
