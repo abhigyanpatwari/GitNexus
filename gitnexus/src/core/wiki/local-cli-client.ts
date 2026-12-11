@@ -15,7 +15,7 @@ import type { LLMResponse, CallLLMOptions } from './llm-client.js';
 
 import { logger } from '../logger.js';
 
-export type LocalAgentProvider = 'claude' | 'codex' | 'opencode';
+export type LocalAgentProvider = 'claude' | 'codex' | 'opencode' | 'copilot';
 
 export interface LocalCLIConfig {
   model?: string;
@@ -27,6 +27,7 @@ const COMMANDS: Record<LocalAgentProvider, string> = {
   claude: 'claude',
   codex: 'codex',
   opencode: 'opencode',
+  copilot: 'copilot',
 };
 
 export interface ResolvedCliCommand {
@@ -67,6 +68,10 @@ const cachedCommands = new Map<LocalAgentProvider, LocalCommand | null>();
 export function detectLocalCLI(provider: LocalAgentProvider): string | null {
   if (cachedCommands.has(provider)) return cachedCommands.get(provider)?.displayName ?? null;
   const commandInfo = resolveLocalCommand(provider);
+  if (!commandInfo) {
+    cachedCommands.set(provider, null);
+    return null;
+  }
   try {
     execFileSync(commandInfo.command, [...commandInfo.argsPrefix, '--version'], {
       stdio: 'ignore',
@@ -263,6 +268,50 @@ export async function callOpenCodeLLM(
   return { content: parseOpenCodeEventStream(response.content) };
 }
 
+export async function callCopilotLLM(
+  prompt: string,
+  config: LocalCLIConfig,
+  systemPrompt?: string,
+  options?: CallLLMOptions,
+): Promise<LLMResponse> {
+  const commandInfo = getDetectedCommand('copilot');
+  if (!commandInfo) {
+    throw new Error('GitHub Copilot CLI not found. Install it and ensure `copilot` is on PATH.');
+  }
+
+  // The prompt already contains the source excerpts. Allow only ask_user, then
+  // disable it, and run outside the repo to avoid loading its local settings.
+  const args = [
+    '--silent',
+    '--available-tools=ask_user',
+    '--no-ask-user',
+    '--no-custom-instructions',
+    '--disable-builtin-mcps',
+  ];
+  if (config.model) {
+    args.push(`--model=${config.model}`);
+  }
+  const fullPrompt = systemPrompt ? `${systemPrompt}\n\n---\n\n${prompt}` : prompt;
+  const workingDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-wiki-copilot-'));
+
+  try {
+    const response = await runLocalCLI(
+      'copilot',
+      commandInfo,
+      args,
+      { ...config, workingDirectory },
+      fullPrompt,
+      options,
+    );
+    if (!response.content) {
+      throw new Error('GitHub Copilot CLI returned empty output');
+    }
+    return response;
+  } finally {
+    await fs.rm(workingDirectory, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 function runLocalCLI(
   provider: LocalAgentProvider,
   commandInfo: LocalCommand,
@@ -418,10 +467,14 @@ export function resolveWindowsCliCommand(displayName: string): ResolvedCliComman
   };
 }
 
-function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand {
+function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand | null {
   const displayName = COMMANDS[provider];
   if (process.platform !== 'win32') {
     return resolveWindowsCliCommand(displayName);
+  }
+
+  if (provider === 'copilot') {
+    return resolveCopilotWindowsCommand();
   }
 
   const npmBin = findWindowsCommand(`${displayName}.cmd`) || findWindowsCommand(displayName);
@@ -450,6 +503,28 @@ function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand {
   }
 
   return resolveWindowsCliCommand(displayName);
+}
+
+function resolveCopilotWindowsCommand(): LocalCommand | null {
+  const displayName = COMMANDS.copilot;
+  const executable = findWindowsCommand('$PATH:copilot.exe');
+  if (executable) {
+    return { displayName, command: executable, argsPrefix: [] };
+  }
+
+  const shim = findWindowsCommand('$PATH:copilot.cmd');
+  if (!shim) return null;
+
+  // Run the npm loader directly so cmd.exe never interprets model arguments.
+  const loader = path.join(
+    path.dirname(shim),
+    'node_modules',
+    '@github',
+    'copilot',
+    'npm-loader.js',
+  );
+  if (!existsSync(loader)) return null;
+  return { displayName, command: process.execPath, argsPrefix: [loader] };
 }
 
 function findWindowsCommand(command: string): string | null {

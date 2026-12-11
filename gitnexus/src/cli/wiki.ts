@@ -58,23 +58,25 @@ export interface WikiCommandOptions {
   contextWindow?: string;
 }
 
-function isLocalProvider(
-  provider: LLMProvider | undefined,
-): provider is 'cursor' | 'claude' | 'codex' | 'opencode' | 'grok' {
+type LocalWikiProvider = 'cursor' | 'claude' | 'codex' | 'opencode' | 'copilot' | 'grok';
+
+function isLocalProvider(provider: LLMProvider | undefined): provider is LocalWikiProvider {
   return (
     provider === 'cursor' ||
     provider === 'claude' ||
     provider === 'codex' ||
     provider === 'opencode' ||
+    provider === 'copilot' ||
     provider === 'grok'
   );
 }
 
-function localModelConfigKey(provider: 'cursor' | 'claude' | 'codex' | 'opencode' | 'grok') {
+function localModelConfigKey(provider: LocalWikiProvider) {
   if (provider === 'cursor') return 'cursorModel';
   if (provider === 'claude') return 'claudeModel';
   if (provider === 'codex') return 'codexModel';
   if (provider === 'opencode') return 'opencodeModel';
+  if (provider === 'copilot') return 'copilotModel';
   if (provider === 'grok') return 'grokModel';
   throw new Error(`Unsupported local provider: ${provider satisfies never}`);
 }
@@ -404,7 +406,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
           '  Set MINIMAX_API_KEY, ANTHROPIC_API_KEY, GITNEXUS_API_KEY, or OPENAI_API_KEY,',
         );
         console.log(
-          '  or pass --api-key <key>, or use --provider cursor|claude|codex|opencode|grok.\n',
+          '  or pass --api-key <key>, or use --provider cursor|claude|codex|opencode|copilot|grok.\n',
         );
         process.exitCode = 1;
         return;
@@ -420,9 +422,10 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       const hasCodex = detectLocalCLI('codex');
       const hasOpenCode = detectLocalCLI('opencode');
       const hasGrok = detectGrokCLI();
+      const hasCopilot = detectLocalCLI('copilot');
       const localChoices: Array<{
         choice: string;
-        provider: 'cursor' | 'claude' | 'codex' | 'opencode' | 'grok';
+        provider: LocalWikiProvider;
       }> = [];
 
       // Provider selection
@@ -474,6 +477,11 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         });
         console.log(`  [${choice}] Grok CLI (local, uses your Grok Build login)`);
       }
+      if (hasCopilot) {
+        const choice = String(nextChoice++);
+        localChoices.push({ choice, provider: 'copilot' });
+        console.log(`  [${choice}] GitHub Copilot CLI (local, uses your Copilot login)`);
+      }
       console.log('');
 
       const maxChoice = String(nextChoice - 1);
@@ -493,9 +501,11 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         const modelInput = await prompt('  Model (leave empty for CLI default): ');
         const model = modelInput || '';
 
-        const localConfig = { ...savedConfig, provider };
-        if (model) (localConfig as Record<string, unknown>)[localModelConfigKey(provider)] = model;
-        await saveCLIConfig(localConfig);
+        await saveCLIConfig({
+          ...savedConfig,
+          provider,
+          [localModelConfigKey(provider)]: model || undefined,
+        });
         console.log('  Config saved to ~/.gitnexus/config.json\n');
 
         llmConfig = { ...llmConfig, provider, model, apiKey: '', baseUrl: '' };

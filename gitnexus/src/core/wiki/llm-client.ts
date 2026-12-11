@@ -20,6 +20,7 @@ export type LLMProvider =
   | 'claude'
   | 'codex'
   | 'opencode'
+  | 'copilot'
   | 'grok'
   | 'minimax'
   | 'anthropic';
@@ -116,24 +117,15 @@ export async function resolveLLMConfig(overrides?: Partial<LLMConfig>): Promise<
     overrides?.provider ?? savedConfig.provider ?? (hasLegacyHttpConfig ? 'openai' : 'minimax');
   const reuseSavedHttpConfig =
     savedConfig.provider === savedProvider || (hasLegacyHttpConfig && savedProvider === 'openai');
-  const savedLocalModel =
-    savedProvider === 'cursor'
-      ? savedConfig.cursorModel
-      : savedProvider === 'claude'
-        ? savedConfig.claudeModel
-        : savedProvider === 'codex'
-          ? savedConfig.codexModel
-          : savedProvider === 'opencode'
-            ? savedConfig.opencodeModel
-            : savedProvider === 'grok'
-              ? savedConfig.grokModel
-              : undefined;
-  const localProvider =
-    savedProvider === 'cursor' ||
-    savedProvider === 'claude' ||
-    savedProvider === 'codex' ||
-    savedProvider === 'opencode' ||
-    savedProvider === 'grok';
+  const localModels = new Map<LLMProvider, string | undefined>([
+    ['cursor', savedConfig.cursorModel],
+    ['claude', savedConfig.claudeModel],
+    ['codex', savedConfig.codexModel],
+    ['opencode', savedConfig.opencodeModel],
+    ['copilot', savedConfig.copilotModel],
+    ['grok', savedConfig.grokModel],
+  ]);
+  const localProvider = localModels.has(savedProvider);
 
   const apiKey =
     overrides?.apiKey ||
@@ -178,7 +170,7 @@ export async function resolveLLMConfig(overrides?: Partial<LLMConfig>): Promise<
     model:
       overrides?.model ||
       (localProvider ? undefined : process.env.GITNEXUS_MODEL) ||
-      savedLocalModel ||
+      localModels.get(savedProvider) ||
       (localProvider
         ? ''
         : (reuseSavedHttpConfig ? savedConfig.model : undefined) ||

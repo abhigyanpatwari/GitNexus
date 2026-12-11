@@ -215,6 +215,27 @@ describe('resolveLLMConfig', () => {
     expect(config.model).toBe('openai/gpt-5.4-mini');
   });
 
+  it('uses the saved Copilot model unless the caller overrides it', async () => {
+    vi.doMock('../../src/storage/repo-manager.js', () => ({
+      loadCLIConfig: vi.fn().mockResolvedValue({
+        provider: 'copilot',
+        copilotModel: 'saved-copilot-model',
+        model: 'legacy-http-model',
+      }),
+    }));
+
+    const { resolveLLMConfig } = await import('../../src/core/wiki/llm-client.js');
+
+    await expect(resolveLLMConfig()).resolves.toMatchObject({
+      provider: 'copilot',
+      model: 'saved-copilot-model',
+    });
+    await expect(resolveLLMConfig({ model: 'explicit-model' })).resolves.toMatchObject({
+      provider: 'copilot',
+      model: 'explicit-model',
+    });
+  });
+
   it('does not inherit HTTP model defaults for OpenCode local provider', async () => {
     vi.doMock('../../src/storage/repo-manager.js', () => ({
       loadCLIConfig: vi.fn().mockResolvedValue({
@@ -954,6 +975,53 @@ describe('wikiCommand option mapping and validation', () => {
     expect(harness.getCapturedConfig()?.requestTimeoutMs).toBeUndefined();
   });
 
+  it('clears a saved Copilot model when interactive setup selects the CLI default', async () => {
+    const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+    const answers = ['8', ''];
+    vi.doMock('readline', () => ({
+      default: {
+        createInterface: () => ({
+          question: (_question: string, respond: (answer: string) => void) => {
+            respond(answers.shift() ?? '');
+          },
+          close: vi.fn(),
+        }),
+      },
+    }));
+    vi.doMock('../../src/core/wiki/cursor-client.js', () => ({ detectCursorCLI: () => null }));
+    vi.doMock('../../src/core/wiki/grok-client.js', () => ({ detectGrokCLI: () => null }));
+    vi.doMock('../../src/core/wiki/local-cli-client.js', () => ({
+      detectLocalCLI: (provider: string) => (provider === 'copilot' ? 'copilot' : null),
+    }));
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+
+    try {
+      const harness = await loadWikiCommandHarness();
+      const { loadCLIConfig, saveCLIConfig } = await import('../../src/storage/repo-manager.js');
+      vi.mocked(loadCLIConfig).mockResolvedValue({
+        copilotModel: 'old-copilot-model',
+        claudeModel: 'saved-claude-model',
+      });
+
+      await harness.wikiCommand('/tmp/repo');
+
+      expect(answers).toEqual([]);
+      expect(saveCLIConfig).toHaveBeenCalledWith({
+        provider: 'copilot',
+        copilotModel: undefined,
+        claudeModel: 'saved-claude-model',
+      });
+      expect(harness.getCapturedConfig()).toMatchObject({ provider: 'copilot', model: '' });
+    } finally {
+      if (stdinTTY) Object.defineProperty(process.stdin, 'isTTY', stdinTTY);
+      else Reflect.deleteProperty(process.stdin, 'isTTY');
+      vi.doUnmock('readline');
+      vi.doUnmock('../../src/core/wiki/cursor-client.js');
+      vi.doUnmock('../../src/core/wiki/grok-client.js');
+      vi.doUnmock('../../src/core/wiki/local-cli-client.js');
+    }
+  });
+
   it('maps --retries to maxAttempts before constructing WikiGenerator', async () => {
     const harness = await loadWikiCommandHarness();
 
@@ -1466,6 +1534,34 @@ describe('WikiGenerator invokeLLM routing', () => {
     expect(result.content).toBe('opencode response');
   });
 
+  it('routes the Copilot provider through the local CLI', async () => {
+    const localClient = await import('../../src/core/wiki/local-cli-client.js');
+    const copilotSpy = vi
+      .spyOn(localClient, 'callCopilotLLM')
+      .mockResolvedValue({ content: 'copilot response' });
+    const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
+    const storagePath = path.join(tmpDir, 'storage');
+    const generator = new WikiGenerator(tmpDir, storagePath, path.join(storagePath, 'lbug'), {
+      apiKey: '',
+      baseUrl: '',
+      model: 'copilot-model',
+      maxTokens: 1000,
+      temperature: 0,
+      provider: 'copilot',
+      requestTimeoutMs: 15_000,
+    });
+
+    const result = await generator['invokeLLM']('prompt', 'system prompt');
+
+    expect(copilotSpy).toHaveBeenCalledWith(
+      'prompt',
+      { model: 'copilot-model', workingDirectory: tmpDir, requestTimeoutMs: 15_000 },
+      'system prompt',
+      undefined,
+    );
+    expect(result.content).toBe('copilot response');
+  });
+
   it('routes to callGrokLLM when provider is grok', async () => {
     vi.doMock('../../src/core/logger.js', () => ({
       logger: { info: vi.fn(), warn: vi.fn() },
@@ -1626,6 +1722,109 @@ describe('local agent CLI calls', () => {
 
     await expect(callCodexLLM('hello', {})).rejects.toThrow('Codex CLI not found');
   });
+
+  it('reports when GitHub Copilot CLI is missing', async () => {
+    vi.doMock('child_process', () => ({
+      execFileSync: vi.fn().mockImplementation(() => {
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      }),
+      spawn: vi.fn(),
+    }));
+
+    const { callCopilotLLM } = await import('../../src/core/wiki/local-cli-client.js');
+
+    await expect(callCopilotLLM('hello', {})).rejects.toThrow('GitHub Copilot CLI not found');
+  });
+
+  it('detects the Copilot npm loader on Windows without invoking the cmd shim', async () => {
+    const binDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-copilot-bin-'));
+    const platform = process.platform;
+    try {
+      const loader = path.join(binDir, 'node_modules', '@github', 'copilot', 'npm-loader.js');
+      await fs.mkdir(path.dirname(loader), { recursive: true });
+      await fs.writeFile(loader, '');
+      const execFileSync = vi.fn((command: string, args: string[]) => {
+        if (command === 'where.exe') {
+          if (args[0] === '$PATH:copilot.cmd') {
+            return path.join(binDir, 'copilot.cmd') + '\r\n';
+          }
+          throw new Error('No native binary on PATH');
+        }
+        return '';
+      });
+      vi.doMock('child_process', () => ({ execFileSync, spawn: vi.fn() }));
+      const { detectLocalCLI } = await import('../../src/core/wiki/local-cli-client.js');
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+
+      expect(detectLocalCLI('copilot')).toBe('copilot');
+      expect(execFileSync).toHaveBeenCalledWith(
+        'where.exe',
+        ['$PATH:copilot.exe'],
+        expect.anything(),
+      );
+      expect(execFileSync).toHaveBeenCalledWith(process.execPath, [loader, '--version'], {
+        stdio: 'ignore',
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+      await fs.rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { model: 'copilot-model', output: 'wiki page' },
+    { model: undefined, output: '' },
+  ])(
+    'pipes the Copilot prompt and cleans up its working directory ($output)',
+    async ({ model, output }) => {
+      const stdin = Object.assign(new EventEmitter(), {
+        end: vi.fn(() => {
+          queueMicrotask(() => {
+            child.stdout.emit('data', Buffer.from(output));
+            child.emit('close', 0);
+          });
+        }),
+      });
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      });
+      const spawnSpy = vi.fn<
+        (command: string, args: string[], options: { cwd: string }) => typeof child
+      >(() => child);
+      vi.doMock('child_process', () => ({
+        execFileSync: vi.fn().mockReturnValue('copilot'),
+        spawn: spawnSpy,
+      }));
+      const { callCopilotLLM } = await import('../../src/core/wiki/local-cli-client.js');
+
+      const result = callCopilotLLM(
+        'repository excerpts',
+        { model, workingDirectory: process.cwd() },
+        'system prompt',
+      );
+      if (output) {
+        await expect(result).resolves.toEqual({ content: output });
+      } else {
+        await expect(result).rejects.toThrow('GitHub Copilot CLI returned empty output');
+      }
+
+      expect(stdin.end).toHaveBeenCalledWith('system prompt\n\n---\n\nrepository excerpts');
+      const [, args, spawnOptions] = spawnSpy.mock.calls[0];
+      expect(args).toEqual([
+        '--silent',
+        '--available-tools=ask_user',
+        '--no-ask-user',
+        '--no-custom-instructions',
+        '--disable-builtin-mcps',
+        ...(model ? [`--model=${model}`] : []),
+      ]);
+      const { cwd } = spawnOptions;
+      expect(cwd).not.toBe(process.cwd());
+      await expect(fs.stat(cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
 
   it('throws when OpenCode CLI is not in PATH', async () => {
     vi.doMock('child_process', () => ({
