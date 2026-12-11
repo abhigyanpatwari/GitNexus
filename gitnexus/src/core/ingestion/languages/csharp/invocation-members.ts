@@ -266,6 +266,30 @@ function otherArgumentRuledOut(
   );
 }
 
+/** Resolve each native spelling at the declaration before ordinary argument-slot matching. */
+function builtinNativeParameters(
+  method: SymbolDefinition,
+  params: readonly ExtensionParameter[],
+  owner: SymbolDefinition,
+  ctx: Lookup,
+): ExtensionParameter[] | undefined {
+  const resolved: ExtensionParameter[] = [];
+  for (const param of params) {
+    const name = param.type.replace(/\?$/u, '');
+    if (!isCsharpNativeInteger(name)) {
+      resolved.push(param);
+      continue;
+    }
+    if (method.typeParameters?.some((p) => canonicalName(p.name) === name)) return undefined;
+    const parts = contextualTypeParts(owner, name, ctx.scopes);
+    if (parts === null || parts?.length) return undefined;
+    const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(owner, name);
+    if (!keyword) return undefined;
+    resolved.push({ ...param, type: keyword + param.type.slice(name.length) });
+  }
+  return resolved;
+}
+
 function contextualNativeFit(
   method: SymbolDefinition,
   params: readonly ExtensionParameter[],
@@ -279,6 +303,15 @@ function contextualNativeFit(
   )
     return 'no';
   if (otherArgumentRuledOut(params, part, ctx)) return 'no';
+  if (params.length > 1) {
+    const resolved = builtinNativeParameters(method, params, part, ctx);
+    if (!resolved) return 'unknown';
+    return matchExtensionArguments(ctx.args, resolved, {
+      caller: ctx.site.inScope,
+      declaration: declaringScope(part) ?? ctx.site.inScope,
+      scopes: ctx.scopes,
+    }).fit;
+  }
   const param = params[0];
   const arg = ctx.args[0];
   if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))

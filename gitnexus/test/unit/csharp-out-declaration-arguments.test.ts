@@ -30,6 +30,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
         name,
         args,
         [''],
+        args.map((arg) => arg.lastNamedChild ?? undefined),
         () => '',
         () => undefined,
       );

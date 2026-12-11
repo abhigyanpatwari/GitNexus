@@ -535,7 +535,8 @@ function captureCallArguments(
   if (!['invocation_expression', 'object_creation_expression'].includes(call.type)) return;
   const args =
     call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type === 'argument') ?? [];
-  const types = callArgumentTypes(args, grouped[tag].range, facts);
+  const values = args.map(argumentExpression);
+  const types = callArgumentTypes(args, values, grouped[tag].range, facts);
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   grouped['@reference.parameter-types'] = syntheticCapture(
     '@reference.parameter-types',
@@ -551,6 +552,7 @@ function captureCallArguments(
       nodes['@reference.name'],
       args,
       types,
+      values,
       (expr) => {
         const value = inferExpressionType(expr);
         return typeof value === 'string' ? value : '';
@@ -558,18 +560,16 @@ function captureCallArguments(
       localReferenceArgument,
     );
   }
-  captureNumericLiteralShapes(grouped, call, args, types);
+  captureNumericLiteralShapes(grouped, call, values, types);
 }
 
 function callArgumentTypes(
   args: readonly SyntaxNode[],
+  expressions: readonly (SyntaxNode | undefined)[],
   range: Capture['range'],
   facts: ReturnType<typeof beginExtensionFacts>,
 ): string[] {
-  // A named argument can move every following slot. Extension applicability
-  // maps its written names separately, using the original argument list.
-  const named = args.some((arg) => arg.childForFieldName('name'));
-  const values = args.map((arg) => (named ? '' : inferArgType(arg)));
+  const values = args.map((arg, index) => inferArgType(arg, 0, expressions[index]));
   const types = values.map((value) => (typeof value === 'string' ? value : ''));
   if (values.some((value) => typeof value !== 'string')) {
     const key = positionKey(range);
@@ -583,11 +583,10 @@ function callArgumentTypes(
 function captureNumericLiteralShapes(
   grouped: Record<string, Capture>,
   call: SyntaxNode,
-  args: readonly SyntaxNode[],
+  values: readonly (SyntaxNode | undefined)[],
   types: readonly string[],
 ): void {
-  const changed = args.map((arg, i) => {
-    const node = arg.firstNamedChild;
+  const changed = values.map((node, i) => {
     if (node?.type === 'real_literal') return types[i] !== 'double';
     if (node?.type === 'object_creation_expression' || node?.type === 'identifier')
       return types[i] === 'int' || types[i] === 'long';
@@ -597,8 +596,7 @@ function captureNumericLiteralShapes(
   const shapes = types.map((type, i) => ({
     base: type,
     cv:
-      args[i].firstNamedChild?.type === 'object_creation_expression' ||
-      args[i].firstNamedChild?.type === 'identifier'
+      values[i]?.type === 'object_creation_expression' || values[i]?.type === 'identifier'
         ? 'none'
         : 'unknown',
     pointerDepth: 0,
@@ -673,12 +671,19 @@ function integerLiteralType(text: string): string {
 
 /** Return the static spelling, a member expression for workspace lookup,
  * or an empty spelling when the argument is opaque to overload ranking. */
-function inferArgType(argNode: SyntaxNode, depth = 0): ArgumentValue {
+function argumentExpression(arg: SyntaxNode): SyntaxNode | undefined {
+  return arg.namedChildren.filter((child) => child.type !== 'comment').at(-1);
+}
+
+function inferArgType(
+  argNode: SyntaxNode,
+  depth = 0,
+  expr = argumentExpression(argNode),
+): ArgumentValue {
   // A `ref`/`out`/`in` argument matches a mode-prefixed parameter spelling.
   if (argNode.children.some((c) => !c.isNamed && ARGUMENT_MODES.has(c.type))) return '';
   // `argument > expression` — tree-sitter-c-sharp wraps the value.
-  const expr = argNode.namedChild(0);
-  if (expr === null) return '';
+  if (!expr) return '';
   return inferExpressionType(expr, depth);
 }
 

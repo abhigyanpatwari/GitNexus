@@ -34,15 +34,18 @@ function nativeConversionInput(
   op: SyntaxNode,
   name: string,
   parametersOf: ParametersOf,
-): string | null {
+): string | null | undefined {
   const target = canonicalName(op.childForFieldName('type')?.text ?? '');
+  const source = parametersOf(op)[0]?.type;
+  // A conversion from the enclosing type cannot also be a conversion into it.
+  if (target && target !== name && source && canonicalName(source) === name) return undefined;
   if (
     target !== name ||
     !csharpConfig.isStatic(op) ||
     csharpConfig.extractVisibility(op) !== 'public'
   )
     return null;
-  return parametersOf(op)[0]?.type || null;
+  return source || null;
 }
 
 function implicitNativeInputs(
@@ -58,7 +61,8 @@ function implicitNativeInputs(
         op.type === 'conversion_operator_declaration' &&
         op.children.some((c) => c.text === 'implicit'),
     )
-    .map((op) => nativeConversionInput(op, name, parametersOf));
+    .map((op) => nativeConversionInput(op, name, parametersOf))
+    .filter((input) => input !== undefined);
 }
 
 /** A complete class or struct without an instance constructor accepts no arguments. */

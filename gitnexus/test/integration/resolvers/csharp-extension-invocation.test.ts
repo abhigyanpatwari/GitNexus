@@ -101,6 +101,7 @@ checkInvocations(
       'Null',
       'NullableReference',
       'NullableValue',
+      'NullableInt',
     ].map((caller): Binding => [caller, 'Box', 'Method:Types.cs:Methods.Box#2']),
   ],
   [
@@ -132,6 +133,9 @@ checkInvocations(
   'native-multi',
   ['Program.cs'],
   [
+    ['AInst', 'A', 'Method:Program.cs:R.A#2'],
+    ['CInst', 'C', 'Method:Program.cs:R.C#2'],
+    ['EInst', 'E', 'Method:Program.cs:R.E#2'],
     ['AExt', 'A', 'Method:Program.cs:Ext.A#3'],
     ['DExt', 'D', 'Method:Program.cs:Ext.D#4'],
     ['EExt', 'E', 'Method:Program.cs:Ext.E#3'],
@@ -139,7 +143,6 @@ checkInvocations(
   [
     ['CBad', 'C', 'overload-inapplicable', 'incompatible-argument'],
     ['AArity', 'A', 'overload-inapplicable', 'incompatible-argument'],
-    ['AInst', 'A', 'overload-unknown'],
   ],
 );
 
@@ -306,7 +309,11 @@ checkInvocations(
 checkInvocations(
   'no-conversion',
   ['Program.cs'],
-  [['NoConversion', 'Native', 'Method:Program.cs:Extensions.Native#2']],
+  [
+    ['NoConversion', 'Native', 'Method:Program.cs:Extensions.Native#2'],
+    ['NamedText', 'Named', 'Method:Program.cs:Extensions.Named#2'],
+    ['NamedNumber', 'Named', 'Method:Program.cs:Receiver.Named#1'],
+  ],
   [],
   'csharp-native-arguments',
 );

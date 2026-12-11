@@ -214,3 +214,15 @@ describe('emitCsharpScopeCaptures — identifier argument types', () => {
     expect(argTypes(wrap('Take(v); LogA v = new LogA();'), 'Take')).toEqual([['']]);
   });
 });
+
+it('captures named argument values and their numeric literal shapes in written order', () => {
+  const captured = emitCsharpScopeCaptures(
+    wrap('this.Call(second: "text", first: 3u);'),
+    'C.cs',
+  ).find((match) => match['@reference.call.member'] && match['@reference.name']?.text === 'Call');
+  expect(JSON.parse(captured!['@reference.parameter-types'].text)).toEqual(['string', 'uint']);
+  expect(JSON.parse(captured!['@reference.parameter-type-classes'].text)[1]).toMatchObject({
+    base: 'uint',
+    indirection: 'value',
+  });
+});

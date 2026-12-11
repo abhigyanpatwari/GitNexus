@@ -76,6 +76,8 @@ interface FileFacts extends ExplicitInvocationFacts {
   restrictedParameters: Record<string, 'readonly' | 'out-only' | true>;
   writableLocals?: Record<string, true>;
   privateMethods: Record<string, true>;
+  /** An instance constructor supplies this in its body, after the base or this initializer. */
+  constructorBodies?: Record<string, Pick<Range, 'startLine' | 'startCol'>>;
   methodAccess?: Record<string, { isPublic: boolean; isStatic: boolean }>;
 }
 
@@ -228,6 +230,15 @@ export function recordExtensionDeclaration(
   }
   const method = nodes['@declaration.method'];
   if (method) recordMethod(facts, method, name);
+  const ctor = nodes['@declaration.constructor'];
+  const body = ctor?.childForFieldName('body');
+  if (body && !hasModifier(ctor, 'static')) {
+    facts.constructorBodies ??= {};
+    facts.constructorBodies[nodePosition(name)] = {
+      startLine: body.startPosition.row + 1,
+      startCol: body.startPosition.column,
+    };
+  }
   const local = nodes['@declaration.function'];
   if (local?.type === 'local_function_statement') {
     facts.methodAccess ??= {};
@@ -305,13 +316,14 @@ export function recordExtensionCall(
   name: SyntaxNode,
   args: readonly SyntaxNode[],
   types: readonly string[],
+  expressions: readonly (SyntaxNode | undefined)[],
   typeOf: (expr: SyntaxNode) => string,
   localReference: LocalArgumentLookup,
 ): void {
   if (!args.length) return;
   const named = args.some((arg) => arg.childForFieldName('name'));
   const values = args.map((arg, i) => {
-    const expr = arg.lastNamedChild;
+    const expr = expressions[i];
     const label = arg.childForFieldName('name');
     const value: ExtensionArgument = { type: named && expr ? typeOf(expr) : types[i] };
     if (!value.type && expr) value.evidence = expressionEvidence(expr);
@@ -460,8 +472,17 @@ export function hasEnclosingInstance(site: ReferenceSite, scopes: ScopeResolutio
     if (scope?.kind === 'Class') return false;
     if (scope?.kind !== 'Function') continue;
     const callable = scope.ownedDefs.find(
-      (def) => def.type === 'Method' || def.type === 'Function',
+      (def) => def.type === 'Method' || def.type === 'Function' || def.type === 'Constructor',
     );
+    if (callable?.type === 'Constructor') {
+      const file = workspaces.get(tree)?.files.get(callable.filePath);
+      const body = callable.nameRange && file?.constructorBodies?.[position(callable.nameRange)];
+      return (
+        !!body &&
+        (site.atRange.startLine > body.startLine ||
+          (site.atRange.startLine === body.startLine && site.atRange.startCol >= body.startCol))
+      );
+    }
     if (!callable || methodAccessOf(callable, scopes)?.isStatic !== false) return false;
     if (callable.type === 'Method') return true;
     // A non-static local function inherits the instance availability of its enclosing callable.

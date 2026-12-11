@@ -236,6 +236,18 @@ function dollarToken(line: string, at: number, frames: ScanFrame[]): number {
   return quotes;
 }
 
+function verbatimToken(line: string, at: number, frames: ScanFrame[]): number {
+  if (line.startsWith('"', at + 1)) {
+    frames.push({ kind: 'verbatim' });
+    return at + 2;
+  }
+  if (line.startsWith('$"', at + 1)) {
+    frames.push({ kind: 'text', verbatim: true });
+    return at + 3;
+  }
+  return at + 1;
+}
+
 /** Consumes the token starting at `at`. A candidate character that starts no token is
  * left for the caller to skip, which reports it by returning `at + 1`. */
 function codeTokenAt(line: string, at: number, frames: ScanFrame[]): number {
@@ -247,15 +259,7 @@ function codeTokenAt(line: string, at: number, frames: ScanFrame[]): number {
       if (line.startsWith('/*', at)) frames.push({ kind: 'block' });
       return at + 2;
     case '@':
-      if (line.startsWith('"', at + 1)) {
-        frames.push({ kind: 'verbatim' });
-        return at + 2;
-      }
-      if (line.startsWith('$"', at + 1)) {
-        frames.push({ kind: 'text', verbatim: true });
-        return at + 3;
-      }
-      return at + 1;
+      return verbatimToken(line, at, frames);
     case '$':
       return dollarToken(line, at, frames);
     case '"': {

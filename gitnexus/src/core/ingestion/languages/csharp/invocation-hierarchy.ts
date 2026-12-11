@@ -46,17 +46,18 @@ function buildHierarchy(
     }
   }
   enqueue(names?.parts(owner), 0);
-  for (const { parts, depth } of queue) {
-    for (const part of parts) {
-      const facts = invocationFacts(part, scopes);
-      if (!facts) incomplete = true;
-      for (const base of facts?.bases ?? []) {
-        if (base === 'object') continue;
-        const parts = names?.lookup(part, base);
-        if (!parts?.length && FRAMEWORK_OBJECT.test(base)) continue;
-        enqueue(parts, depth + 1);
-      }
+  function enqueueBases(part: SymbolDefinition, depth: number): void {
+    const facts = invocationFacts(part, scopes);
+    if (!facts) incomplete = true;
+    for (const base of facts?.bases ?? []) {
+      if (base === 'object') continue;
+      const declarations = names?.lookup(part, base);
+      if (!declarations?.length && FRAMEWORK_OBJECT.test(base)) continue;
+      enqueue(declarations, depth + 1);
     }
+  }
+  for (const { parts, depth } of queue) {
+    for (const part of parts) enqueueBases(part, depth);
   }
   return { levels: levels.filter(Boolean), owners, incomplete };
 }
