@@ -15,7 +15,7 @@
  */
 import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { CfgNestingDepthError } from './cfg-builder.js';
-import type { CfgVisitor, FunctionCfg, SiteRecord } from './types.js';
+import type { BlockWithCallRanges, CfgVisitor, FunctionCfg, SiteRecord } from './types.js';
 
 /**
  * Default per-function source-line cap used by the worker when the `--pdg` run
@@ -66,21 +66,9 @@ export interface CollectedCfgs {
  * non-embedded languages byte-identical. Synthetic bindings keep `declLine` 0.
  */
 function shiftCfgLines(cfg: FunctionCfg, offset: number): FunctionCfg {
-  if (offset === 0) return cfg;
-  return {
-    ...cfg,
-    functionStartLine: cfg.functionStartLine + offset,
-    functionEndLine: cfg.functionEndLine + offset,
-    blocks: cfg.blocks.map((b) => ({
-      ...b,
-      startLine: b.startLine + offset,
-      endLine: b.endLine + offset,
-      statements: b.statements?.map((s) => ({ ...s, line: s.line + offset })),
-    })),
-    bindings: cfg.bindings?.map((bd) =>
-      bd.declLine > 0 ? { ...bd, declLine: bd.declLine + offset } : bd,
-    ),
-  };
+  // One mapping for every coordinate the CFG carries (function and block lines, statement lines,
+  // call-site anchors, the ranges of calls inside macro arguments, binding declarations).
+  return offset === 0 ? cfg : remapCfgLines(cfg, (row) => row + offset, 'source');
 }
 
 function remapCfgLines(
@@ -98,16 +86,24 @@ function remapCfgLines(
     ...cfg,
     functionStartLine: map1(cfg.functionStartLine),
     functionEndLine: map1(cfg.functionEndLine),
-    blocks: cfg.blocks.map((b) => ({
-      ...b,
-      startLine: map1(b.startLine),
-      endLine: map1(b.endLine),
-      statements: b.statements?.map((s) => ({
-        ...s,
-        line: map1(s.line),
-        sites: s.sites?.map(mapSite),
-      })),
-    })),
+    blocks: cfg.blocks.map(
+      (b: BlockWithCallRanges): BlockWithCallRanges => ({
+        ...b,
+        ...(b.resolvedCallRanges &&
+          siteCoordinates === 'source' && {
+            resolvedCallRanges: b.resolvedCallRanges.map(
+              ([sl, sc, el, ec]) => [map1(sl), sc, map1(el), ec] as const,
+            ),
+          }),
+        startLine: map1(b.startLine),
+        endLine: map1(b.endLine),
+        statements: b.statements?.map((s) => ({
+          ...s,
+          line: map1(s.line),
+          sites: s.sites?.map(mapSite),
+        })),
+      }),
+    ),
     bindings: cfg.bindings?.map((bd) =>
       bd.declLine > 0 ? { ...bd, declLine: map1(bd.declLine) } : bd,
     ),

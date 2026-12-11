@@ -94,6 +94,13 @@ export function prepareRustQualifiedCalls(
   });
 }
 
+/** The inputs of import resolution the pipeline gave the provider for this workspace. */
+export function rustImportWorkspaceOf(
+  scopes: ScopeResolutionIndexes,
+): ImportResolutionWorkspace | undefined {
+  return qualifiedFacts.get(scopes.defs)?.workspace;
+}
+
 /** A claim in the type namespace (including a declared module) excludes an
  * unrelated function selected by its bare name. */
 export function rustQualifiedPathClaimsType(

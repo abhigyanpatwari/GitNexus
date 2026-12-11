@@ -927,6 +927,15 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Resolve references whose existence depends on a declaration selected by
+   * finalized imports and namespace bindings. Return replacement site lists
+   * only for affected files, preserving the cached extraction snapshots. */
+  readonly resolveDependentReferences?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    workspaceIndex: WorkspaceResolutionIndex,
+    allFilePaths: ReadonlySet<string>,
+  ) => ReadonlyMap<string, readonly ReferenceSite[]>;
   /** Bind selected type references after workspace scopes and imports are finalized.
    * Other sites continue through the ordinary type registry. */
   readonly bindTypeReferences?: (

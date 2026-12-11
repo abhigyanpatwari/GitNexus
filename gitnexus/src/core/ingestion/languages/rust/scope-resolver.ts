@@ -16,6 +16,7 @@ import {
   rustWildcardNames,
 } from './index.js';
 import { populateRustOwners, populateRustWorkspaceOwners } from './method-owners.js';
+import { resolveRustMacroArguments } from './macro-references.js';
 import { populateRustMacroScopes } from './macro-scope.js';
 import {
   prepareRustQualifiedCalls,
@@ -244,6 +245,7 @@ export const rustScopeResolver: ScopeResolver = {
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
   populateWorkspaceOwners: populateRustWorkspaceOwners,
+  resolveDependentReferences: resolveRustMacroArguments,
 
   isSuperReceiver: () => false,
 

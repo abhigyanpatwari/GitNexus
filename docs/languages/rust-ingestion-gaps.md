@@ -34,6 +34,7 @@ Every applicable shape resolves, including the bounded Box/Rc/Arc field case and
 | ------- | ------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | RUST-01 | Documented boundary | A conservative dispatch guard can suppress otherwise useful pointer-field resolution in another file.              | Measure recall on a fixed crate and identify the exact missing proof before narrowing the guard. Preserve pointer-owned and local-trait method negatives. |
 | RUST-02 | Documented boundary | Qualified pointees, projections and opaque/macro-generated dispatch are outside the proven field-unwrapping slice. | Take one owner-provable form at a time with exact targets; do not infer full Rust autoderef or macro expansion from the passing decoratedFieldType cell.  |
+| RUST-03 | Documented boundary | Macro argument calls require a known standard macro or a resolved workspace rule that evaluates the matched expression (#1388). Unexpanded item macros can introduce competing bindings and make macro identity uncertain across a crate. CFG block callee IDs cover ordinary source calls. | Extend supported matcher and transcriber forms with compiler-checked positive and negative examples. |
 
 ## Code and regression entry points
 

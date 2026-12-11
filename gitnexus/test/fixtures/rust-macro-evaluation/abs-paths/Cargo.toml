@@ -1,0 +1,8 @@
+[package]
+name = "abs_paths"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+shared = { path = "shared" }
+outside = { path = "../abs-paths-outside" }

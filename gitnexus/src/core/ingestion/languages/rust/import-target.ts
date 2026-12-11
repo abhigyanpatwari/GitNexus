@@ -295,20 +295,60 @@ export function rustCrateMacros(
   });
 }
 
+/** The modules a macro path names (everything before its last segment). */
+export function rustMacroPathModules(
+  file: string,
+  read: ParsedImport & { importedName: string },
+  context: ImportResolutionWorkspace,
+): readonly RustImportModule[] | undefined {
+  // A leading `::` marks the path absolute (`importModules` reads that from `read`); it is no segment.
+  return importModules(
+    read.targetRaw.replace(/^::/u, '').split('::').slice(0, -1).map(canonicalRustIdent),
+    read,
+    file,
+    context,
+  );
+}
+
+/** The `#[macro_export]` macros called `name` of the crates whose root module a macro path names
+ * (`shared::m!`, `::shared::m!`): every one is an item of its crate's root, wherever it is defined.
+ * A path that names a module below the root, or no indexed crate, finds none. */
+export function rustRootMacros(
+  modules: readonly RustImportModule[] | undefined,
+  name: string,
+  context: ImportResolutionWorkspace,
+): readonly SymbolDefinition[] {
+  if (!modules?.length || modules.some((at) => at.module !== '')) return [];
+  const defs = new Map<string, SymbolDefinition>();
+  for (const at of modules)
+    for (const def of exportedMacrosOf(at.file, name, context)) defs.set(def.nodeId, def);
+  return [...defs.values()];
+}
+
+/** Whether the modules a macro path names are the root module of the caller's crate, where
+ * `#[macro_export]` macros are items (`self::m!` there, `super::m!` from a child). */
+export function rustMacroPathIsCrateRoot(
+  file: string,
+  modules: readonly RustImportModule[] | undefined,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const roots = macroRootsOf(file, context);
+  return (
+    modules !== undefined &&
+    modules.length > 0 &&
+    modules.every((at) => at.module === '' && roots.has(at.file))
+  );
+}
+
 /** Visible imports of the requested macro in the module named by its path. */
 export function rustMacroPathImports(
   file: string,
   read: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
+  modules = rustMacroPathModules(file, read, context),
 ): readonly { scope: Scope; source: ParsedImport }[] {
   const workspace = workspaceFor(context);
   const name = canonicalRustIdent(read.importedName);
-  const modules = importModules(
-    read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
-    read,
-    file,
-    context,
-  );
   return (modules ?? []).flatMap((at) => {
     const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
     if (scope === undefined) return [];
@@ -721,6 +761,178 @@ function publishesOpaqueModule(
       const imports = moduleGlobs(child, workspace);
       stack.push(...imports.map((source) => ({ at: child, source })));
     }
+  }
+  return false;
+}
+
+/** What a glob in the walk of `rustGlobIsOpaque` can export: `closed` nothing foreign, `opaque`
+ * anything, or (an object) whatever the module it names publishes. `target` is the file the index
+ * resolved the glob to, for when its module cannot be found by path. */
+export type RustGlobExports = 'closed' | 'opaque' | { readonly target: string | undefined };
+
+/** The published globs `source`, written in `viewer`, may see. */
+function visiblePublished(
+  published: readonly PublishedGlobs[],
+  viewer: string,
+  source: ParsedImport,
+  context: ImportResolutionWorkspace,
+  named: boolean,
+): { glob: ParsedImport; from: string }[] {
+  return published.flatMap(({ file, globs }) =>
+    globs
+      .filter((glob) =>
+        rustRestrictionAdmits(
+          glob.restrictedVisibility,
+          file,
+          viewer,
+          context,
+          source.declaredAtScope,
+          named ? source : undefined,
+        ),
+      )
+      .map((glob) => ({ glob, from: file })),
+  );
+}
+
+interface PublishedGlobs {
+  readonly file: string;
+  readonly module: string;
+  readonly globs: readonly ParsedImport[];
+}
+
+/** The globs published by the modules a glob names, or, when no module was found by path, by the
+ * root module of the file it resolved to (a glob of a crate names its root): a `pub use` inside a
+ * module of that file is an item of that module, not of the root; undefined when neither tells. */
+function publishedGlobs(
+  modules: readonly RustImportModule[] | undefined,
+  target: string | undefined,
+  workspace: ImportWorkspace,
+): readonly PublishedGlobs[] | undefined {
+  if (modules?.length) return modules.map((at) => ({ ...at, globs: moduleGlobs(at, workspace) }));
+  return target === undefined
+    ? undefined
+    : [{ file: target, module: '', globs: moduleGlobs({ file: target, module: '' }, workspace) }];
+}
+
+// The definitions whose names a glob can bring in under a macro or a crate name: a function, a
+// constant or a field of that name lives in another namespace and shadows no macro.
+const NAMESPACE_SHARING_DEFS = new Set([
+  'Macro',
+  'Namespace',
+  'Struct',
+  'Enum',
+  'Trait',
+  'TypeAlias',
+  'Union',
+  'Class',
+  'Interface',
+]);
+
+/** A named import is harmless when its target declares only a value of that
+ * name and has no import or re-export that could also introduce a macro. */
+function importMayBindMacroName(
+  source: ParsedImport,
+  file: string,
+  context: ImportResolutionWorkspace,
+): boolean {
+  if (!('importedName' in source)) return true;
+  const path = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  path.pop();
+  const targets = importModules(path, source, file, context);
+  if (targets?.length !== 1) return true;
+  const at = targets[0];
+  const workspace = workspaceFor(context);
+  const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+  if (!scope) return true;
+  const name = canonicalRustIdent(source.importedName);
+  const named = workspace.importsByScope.get(scope.id);
+  if (named?.has(name) || named?.has('r#' + name) || moduleGlobs(at, workspace).length) return true;
+  if (!at.module && exportedMacrosOf(at.file, name, context).length) return true;
+  const local = scope.bindings.get(name)?.filter((entry) => entry.origin === 'local');
+  return !local?.length || local.some((entry) => NAMESPACE_SHARING_DEFS.has(entry.def.type));
+}
+
+/** Whether the module declares, imports or (at a crate root) exports a macro under `name`; a module
+ * the index cannot find may. */
+function moduleBindsName(
+  at: PublishedGlobs,
+  name: string,
+  viewer: string,
+  imported: ParsedImport,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const workspace = workspaceFor(context);
+  const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+  if (scope === undefined) return true;
+  const named = workspace.importsByScope.get(scope.id);
+  const visible = (restriction: string | undefined) =>
+    rustRestrictionAdmits(
+      restriction,
+      at.file,
+      viewer,
+      context,
+      imported.declaredAtScope,
+      imported,
+    );
+  return (
+    scope.bindings
+      .get(name)
+      ?.some(
+        (binding) =>
+          binding.origin === 'local' &&
+          NAMESPACE_SHARING_DEFS.has(binding.def.type) &&
+          visible(binding.def.restrictedVisibility),
+      ) === true ||
+    [name, 'r#' + name].some((spelling) =>
+      named
+        ?.get(spelling)
+        ?.some(
+          (source) =>
+            visible(source.restrictedVisibility) &&
+            importMayBindMacroName(source, at.file, context),
+        ),
+    ) ||
+    (at.module === '' && exportedMacrosOf(at.file, name, context).length > 0)
+  );
+}
+
+/**
+ * Whether the glob `source`, written in `from`, can export names this index does not declare:
+ * `classify` calls it opaque, or the module it names republishes (`pub use m::*`, transitively,
+ * as far as the module that wrote each glob can see them) a glob that is opaque. With `name`, also
+ * whether a module it reaches declares or imports that name. A glob of an enum exports its
+ * variants only. A module found by path is read as such; one that is not (a crate of the
+ * workspace) is read as the root module of the file the index resolved the glob to, and a glob
+ * with no such file is opaque. A glob reached twice (a cycle of re-exports) is read once.
+ */
+export function rustGlobIsOpaque(
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+  classify: (glob: ParsedImport) => RustGlobExports,
+  name?: string,
+): boolean {
+  const workspace = workspaceFor(context);
+  const stack = [{ glob: source, from }];
+  const seen = new Set<ParsedImport>();
+  for (let next = stack.pop(); next; next = stack.pop()) {
+    if (seen.has(next.glob) || workspace.inlineGlobs.get(next.glob)?.variants) continue;
+    seen.add(next.glob);
+    const exports = classify(next.glob);
+    if (exports === 'closed') continue;
+    if (exports === 'opaque') return true;
+    const path = next.glob.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+    const modules = importModules(path, next.glob, next.from, context);
+    const published = publishedGlobs(modules, exports.target, workspace);
+    if (!published) return true;
+    if (
+      name !== undefined &&
+      published.some((at) => moduleBindsName(at, name, from, source, context))
+    )
+      return true;
+    // The importer sees a published glob by the glob's own boundary; the path that picks the
+    // declaring module is the importer's own only for the globs of the module it names.
+    stack.push(...visiblePublished(published, from, source, context, next.glob === source));
   }
   return false;
 }

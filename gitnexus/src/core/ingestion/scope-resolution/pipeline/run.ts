@@ -939,6 +939,13 @@ interface RunScopeResolutionStats {
   readonly callSummaries: readonly CallSummary[];
 }
 
+/** What a reference site is recorded as until a pass binds it. */
+const unresolvedBinding = (): SourceBindingResolution => ({
+  status: 'unresolved',
+  targetDefIds: [],
+  basis: 'unresolved',
+});
+
 /** Leave room for call indexes and PDG rows after the last bulk scope read.
  * The rc.247 reproduction entered emission with over 75% of its 2 GiB heap in use. */
 function scopeEmitNeedsHeapHeadroom(): boolean {
@@ -1287,12 +1294,7 @@ export function runScopeResolution(
   // that reads one (inheritance resolution below).
   provider.populateImportNamespaces?.(parsedFiles, finalized);
   if (referenceBindings !== undefined) {
-    for (const site of finalized.referenceSites)
-      referenceBindings.set(site, {
-        status: 'unresolved',
-        targetDefIds: [],
-        basis: 'unresolved',
-      });
+    for (const site of finalized.referenceSites) referenceBindings.set(site, unresolvedBinding());
   }
   logHeapProbe('sr-post-finalize', `lang=${provider.language}`);
   // `export *` collisions the shared finalize refused to bind (WS1 C2). Recorded
@@ -1420,7 +1422,7 @@ export function runScopeResolution(
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
   const sourceResolverForFile = input.sourceResolverForFile;
-  const indexes: ScopeResolutionIndexes = {
+  let indexes: ScopeResolutionIndexes = {
     ...finalized,
     // Keep all files available through lexical and import bindings. Name-only
     // guesses see the same file universe as the pass's own language.
@@ -1446,6 +1448,27 @@ export function runScopeResolution(
       treeCache,
       resolutionConfig,
     });
+  }
+
+  const providerFiles = indexes.nameFallbackFiles;
+  const dependentSites = provider.resolveDependentReferences?.(
+    providerFiles ? parsedFiles.filter((file) => providerFiles.has(file.filePath)) : parsedFiles,
+    indexes,
+    workspaceIndex,
+    allFilePaths,
+  );
+  if (dependentSites?.size) {
+    for (const [i, file] of parsedFiles.entries()) {
+      const referenceSites = dependentSites.get(file.filePath);
+      if (!referenceSites) continue;
+      parsedFiles[i] = { ...file, referenceSites };
+      // A site the hook added is no finalized site: record it as every other site
+      // starts, so that a pass which leaves it unbound still leaves a record.
+      if (referenceBindings === undefined) continue;
+      for (const site of referenceSites)
+        if (!referenceBindings.has(site)) referenceBindings.set(site, unresolvedBinding());
+    }
+    indexes = { ...indexes, referenceSites: parsedFiles.flatMap((file) => file.referenceSites) };
   }
 
   const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;
