@@ -84,6 +84,9 @@ install(Plain())
 // Whatever the installer binds to the global last decides its value. The rows rebind the
 // parameter before the assignment, or the global after it, in every way CPython allows.
 const rebindingRows: readonly (readonly [string, string, string])[] = [
+  ['NFKC assignment target', '    ſource = None\n', ''],
+  ['NFKC walrus target', '    (ſource := None)\n', ''],
+  ['NFKC unpacking target', '    (ſource,) = (None,)\n', ''],
   ['named expression', '    (source := None)\n', ''],
   ['named expression nested in a call', '    str(source := None)\n', ''],
   [
@@ -255,6 +258,19 @@ def replace(cls): return int
 @replace
 class Decorated(Plain): pass
 ${body}
+`);
+  });
+}
+
+for (const constructor of ['factory', 'Alias']) {
+  test(`withholds a factory call as constructor evidence: ${constructor}`, () => {
+    assertAliasClaimMatchesCPython(`class Plain: pass
+def factory(): return 1
+Alias = factory
+def install(source: ${constructor}):
+    global alias
+    alias = source
+install(${constructor}())
 `);
   });
 }

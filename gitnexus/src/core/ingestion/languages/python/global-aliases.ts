@@ -66,9 +66,14 @@ const targetLists = new Set([
   'list_splat_pattern',
 ]);
 
+/** CPython compares identifiers after Unicode compatibility normalization. */
+function sameIdentifier(spelling: string | undefined, name: string): boolean {
+  return spelling?.normalize('NFKC') === name.normalize('NFKC');
+}
+
 function targetBinds(target: SyntaxNode | null, name: string): boolean {
   if (!target) return false;
-  if (target.type === 'identifier') return target.text === name;
+  if (target.type === 'identifier') return sameIdentifier(target.text, name);
   return targetLists.has(target.type) && target.namedChildren.some((c) => targetBinds(c, name));
 }
 
@@ -76,7 +81,7 @@ function targetBinds(target: SyntaxNode | null, name: string): boolean {
 function bindsName(node: SyntaxNode, name: string): boolean {
   switch (node.type) {
     case 'named_expression':
-      return node.childForFieldName('name')?.text === name;
+      return sameIdentifier(node.childForFieldName('name')?.text, name);
     case 'assignment':
       return (
         node.childForFieldName('right') !== null &&
@@ -101,7 +106,7 @@ function aliasSource(node: SyntaxNode): SyntaxNode | undefined {
 
 function isParameter(fn: SyntaxNode, name: string): boolean {
   const parameters = fn.childForFieldName('parameters')?.namedChildren ?? [];
-  return parameters.some((parameter) => parameterName(parameter) === name);
+  return parameters.some((parameter) => sameIdentifier(parameterName(parameter), name));
 }
 
 function globalInstaller(store: Store): SyntaxNode | undefined {
@@ -218,22 +223,19 @@ function applyInstallerDefaults(
   return values;
 }
 
-/** A decorator may replace the class object before a call through its name or a simple alias. */
-function hasDecoratedConstructor(
-  name: string,
-  bindings: ReadonlyMap<string, Store | undefined>,
-): boolean {
+/** A local constructor name must lead to a visible, undecorated class declaration. */
+function resolvesToClass(name: string, bindings: ReadonlyMap<string, Store | undefined>): boolean {
   const seen = new Set<string>();
   while (!seen.has(name)) {
     seen.add(name);
     const binding = bindings.get(name)?.node;
     if (binding?.type === 'class_definition')
-      return binding.parent?.type === 'decorated_definition';
-    const value = binding?.type === 'assignment' && binding.childForFieldName('right');
-    if (!value || value.type !== 'identifier') return false;
+      return binding.parent?.type !== 'decorated_definition';
+    const value = binding?.type === 'assignment' ? binding.childForFieldName('right') : null;
+    if (value?.type !== 'identifier') return false;
     name = value.text;
   }
-  return true;
+  return false;
 }
 
 /** Prove the value read from a local or module name at the redirected assignment. */
@@ -290,16 +292,14 @@ function argumentsSupportAlias(
   const annotation = parameter.childForFieldName('type')?.text;
   if (!annotation) return false;
   // The same spelling can denote a different constructor by the time the installer runs.
-  const rootName = annotation.split('.', 1)[0];
-  const constructor = moduleBindings.get(rootName);
-  if (moduleBindings.has(rootName) && !constructor) return false;
-  if (hasDecoratedConstructor(rootName, moduleBindings)) return false;
+  const constructor = moduleBindings.get(annotation);
+  if (!constructor || !resolvesToClass(annotation, moduleBindings)) return false;
   return bindings.every((bound) => {
     const argument = bound?.get(rhs.text);
     return (
       argument?.type === 'call' &&
       argument.childForFieldName('function')?.text === annotation &&
-      (!constructor || constructor.node.endIndex <= argument.startIndex)
+      constructor.node.endIndex <= argument.startIndex
     );
   });
 }
