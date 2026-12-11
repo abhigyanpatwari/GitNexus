@@ -140,13 +140,14 @@ export function tsconfigFor(index: TsconfigIndex | null, filePath: string): Tsco
  * project that includes it. When the referenced projects sit in the solution's
  * own directory, the nearest-config rule would otherwise hand every file to the
  * solution, which declares no `baseUrl` or `paths`. Several including projects
- * must agree on the options module resolution reads; when they do not, the
- * solution stays in charge, as it does when no referenced project includes the
- * file.
+ * must agree on the options the caller reads (`agree`, e.g.
+ * {@link sameResolutionOptions}); when they do not, the solution stays in
+ * charge, as it does when no referenced project includes the file.
  */
 export function projectTsconfigFor(
   index: TsconfigIndex | null,
   filePath: string,
+  agree: (a: TsconfigScope, b: TsconfigScope) => boolean,
 ): TsconfigScope | null {
   const scope = tsconfigFor(index, filePath);
   const members = scope && index ? solutionMembersByIndex.get(index)?.get(scope) : undefined;
@@ -154,7 +155,7 @@ export function projectTsconfigFor(
   const including = members.filter((member) => selectionOf(member)(filePath));
   if (including.length === 0) return scope;
   const [first, ...rest] = including;
-  return rest.every((other) => sameModuleOptions(first, other)) ? first : scope;
+  return rest.every((other) => agree(first, other)) ? first : scope;
 }
 
 function selectionOf(scope: TsconfigScope): (file: string) => boolean {
@@ -166,11 +167,10 @@ function selectionOf(scope: TsconfigScope): (file: string) => boolean {
   return selected;
 }
 
-function sameModuleOptions(a: TsconfigScope, b: TsconfigScope): boolean {
+/** Whether two projects resolve a bare specifier alike: same `baseUrl` and `paths`, in order. */
+export function sameResolutionOptions(a: TsconfigScope, b: TsconfigScope): boolean {
   return (
     a.baseUrl === b.baseUrl &&
-    a.module === b.module &&
-    a.moduleResolution === b.moduleResolution &&
     a.paths.length === b.paths.length &&
     a.paths.every(
       (mapping, i) =>
@@ -179,6 +179,11 @@ function sameModuleOptions(a: TsconfigScope, b: TsconfigScope): boolean {
         mapping.targets.every((target, j) => target === b.paths[i].targets[j]),
     )
   );
+}
+
+/** Whether two projects compile a file to the same `module` kind. */
+export function sameModuleKind(a: TsconfigScope, b: TsconfigScope): boolean {
+  return a.module === b.module;
 }
 
 /** Whether a repo-relative path is one of the files a config's `files`/`include`/`exclude` select. */

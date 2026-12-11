@@ -13,6 +13,8 @@ import path from 'node:path';
 import {
   loadTsconfigIndex,
   projectTsconfigFor,
+  sameModuleKind,
+  sameResolutionOptions,
   tsconfigFor,
 } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
 
@@ -309,16 +311,18 @@ describe('solution-style configs (#4613)', () => {
   it('governs a file by the same-directory referenced project that includes it', async () => {
     const index = await loadTsconfigIndex(repo(viteLayout));
 
-    const app = projectTsconfigFor(index, 'src/components/Panel.tsx');
+    const app = projectTsconfigFor(index, 'src/components/Panel.tsx', sameResolutionOptions);
     expect(app?.paths.map((mapping) => mapping.pattern)).toEqual(['@/*']);
     expect(app?.module).toBe('esnext');
-    expect(projectTsconfigFor(index, 'vite.config.ts')?.module).toBe('nodenext');
+    expect(projectTsconfigFor(index, 'vite.config.ts', sameResolutionOptions)?.module).toBe(
+      'nodenext',
+    );
   });
 
   it('keeps the solution config for a file no referenced project includes', async () => {
     const index = await loadTsconfigIndex(repo(viteLayout));
 
-    const scope = projectTsconfigFor(index, 'scripts/release.ts');
+    const scope = projectTsconfigFor(index, 'scripts/release.ts', sameResolutionOptions);
     expect(scope?.files).toEqual([]);
     expect(scope?.paths).toEqual([]);
   });
@@ -336,9 +340,9 @@ describe('solution-style configs (#4613)', () => {
       }),
     );
 
-    expect(projectTsconfigFor(index, 'src/main.ts')?.paths.map((m) => m.pattern)).toEqual([
-      '@lib/*',
-    ]);
+    expect(
+      projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@lib/*']);
   });
 
   it('declines when the projects that include a file disagree', async () => {
@@ -361,9 +365,68 @@ describe('solution-style configs (#4613)', () => {
 
     // Two programs map `@lib/*` differently: picking either one would publish
     // an edge the other program contradicts, so the file keeps the solution.
-    const scope = projectTsconfigFor(index, 'src/main.ts');
+    const scope = projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions);
     expect(scope?.files).toEqual([]);
     expect(scope?.paths).toEqual([]);
+  });
+
+  it('compares only the options each caller reads', async () => {
+    const shared = { '@/*': ['./shared/*'] };
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }],
+        }),
+        'tsconfig.app.json': JSON.stringify({
+          compilerOptions: { module: 'esnext', paths: shared },
+          include: ['src', 'shared'],
+        }),
+        'tsconfig.node.json': JSON.stringify({
+          compilerOptions: { module: 'nodenext', paths: shared },
+          include: ['vite.config.ts', 'shared'],
+        }),
+      }),
+    );
+
+    // Both programs map `@/*` alike, so the alias resolves although their
+    // `module` kinds differ; the module kind itself stays undecided.
+    const resolution = projectTsconfigFor(index, 'shared/util.ts', sameResolutionOptions);
+    expect(resolution?.paths.map((m) => m.pattern)).toEqual(['@/*']);
+    expect(projectTsconfigFor(index, 'shared/util.ts', sameModuleKind)?.module).toBeUndefined();
+  });
+
+  it('reads the module kind when the including projects share it but not their aliases', async () => {
+    const index = await loadTsconfigIndex(
+      repo({
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './a.project.json' }, { path: './b.project.json' }],
+        }),
+        'a.project.json': JSON.stringify({
+          compilerOptions: { module: 'nodenext', paths: { '@lib/*': ['libA/*'] } },
+          include: ['src'],
+        }),
+        'b.project.json': JSON.stringify({
+          compilerOptions: { module: 'nodenext', paths: { '@lib/*': ['libB/*'] } },
+          include: ['src'],
+        }),
+      }),
+    );
+
+    expect(projectTsconfigFor(index, 'src/main.ts', sameModuleKind)?.module).toBe('nodenext');
+    expect(projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths).toEqual([]);
+  });
+
+  it('leaves a dot-prefixed directory out of an include wildcard, as tsc does', async () => {
+    const index = await loadTsconfigIndex(repo(viteLayout));
+
+    // tsc's `include` wildcards skip names that start with a dot:
+    // `tsc -p tsconfig.app.json --listFilesOnly` does not list `src/.gen/g.ts`.
+    expect(projectTsconfigFor(index, 'src/.gen/g.ts', sameResolutionOptions)?.files).toEqual([]);
+    expect(
+      projectTsconfigFor(index, 'src/gen/g.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@/*']);
   });
 
   it('leaves a tsconfig.json that selects files itself in charge', async () => {
@@ -381,9 +444,9 @@ describe('solution-style configs (#4613)', () => {
       }),
     );
 
-    expect(projectTsconfigFor(index, 'src/main.ts')?.paths.map((m) => m.pattern)).toEqual([
-      '@root/*',
-    ]);
+    expect(
+      projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@root/*']);
   });
 
   it('leaves tsconfigFor, which global declarations use for ownership, on the nearest config', async () => {
@@ -405,6 +468,8 @@ describe('solution-style configs (#4613)', () => {
       }),
     );
 
-    expect(projectTsconfigFor(index, 'src/main.ts')?.paths.map((m) => m.pattern)).toEqual(['@/*']);
+    expect(
+      projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
+    ).toEqual(['@/*']);
   });
 });
