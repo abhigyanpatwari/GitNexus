@@ -142,6 +142,7 @@ interface MacroArm {
   readonly invokes?: readonly string[];
   /** What the transcriber evaluates when none of `assumed` ends a sequence or leaves a loop. */
   readonly cautious?: FragmentUses;
+  readonly cautiousBreaks?: boolean;
 }
 
 /**
@@ -333,12 +334,15 @@ function rulesMayBreak(
   if (rules.length === 0 || rules.includes(null)) return true;
   return (
     !nested &&
-    rules.some(
-      (arm) =>
-        arm !== null &&
-        (arm.breaks !== false ||
-          arm.uses.forwards.some((forward) => macroMayBreak(forward, undefined, false, context))),
-    )
+    rules.some((arm) => {
+      if (!arm) return true;
+      const uses = usesAt(arm, context.resolve);
+      const breaks = uses === arm.cautious ? (arm.cautiousBreaks ?? arm.breaks) : arm.breaks;
+      return (
+        breaks !== false ||
+        uses.forwards.some((forward) => macroMayBreak(forward, undefined, false, context))
+      );
+    })
   );
 }
 
@@ -634,6 +638,17 @@ function statementItems(block: SyntaxNode): { items: boolean; invokes: string[] 
   return { items, invokes: [...invokes] };
 }
 
+/** A reachable unlabeled break with no intervening loop leaves the invocation's loop. */
+function transcriberBreaks(block: SyntaxNode, resolve: ResolveMacro): boolean {
+  return block.descendantsOfType('break_expression').some((statement) => {
+    if (labelOf(statement) !== undefined) return false;
+    for (let parent = statement.parent; parent && parent.id !== block.id; parent = parent.parent) {
+      if (LOOPS.has(parent.type) || BREAK_BARRIERS.has(parent.type)) return false;
+    }
+    return isEvaluatedIn(statement, block, resolve);
+  });
+}
+
 function readTranscriber(transcriber: SyntaxNode): {
   uses: FragmentUses;
   breaks: boolean;
@@ -641,6 +656,7 @@ function readTranscriber(transcriber: SyntaxNode): {
   invokes?: readonly string[];
   assumed?: readonly string[];
   cautious?: FragmentUses;
+  cautiousBreaks?: boolean;
 } {
   const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
   const block = body.firstNamedChild?.childForFieldName('body');
@@ -650,18 +666,25 @@ function readTranscriber(transcriber: SyntaxNode): {
   const written = { items, ...(invokes.length > 0 && { invokes }) };
   if (body.descendantsOfType(UNFOLLOWED).length > 0) return { uses, breaks: true, ...written };
   const assumed = new Set<string>();
-  evaluatedFragments(block, uses, (path) => {
+  const resolveStandard: ResolveMacro = (path) => {
     const standard = STANDARD_BY_NAME(path);
     if (standard) assumed.add(path);
     return standard;
-  });
-  // A nested invocation is asked for its own breaks when the macro is used, through `uses.forwards`.
-  const breaks = breaksOutOf(block, undefined, false, () => false);
+  };
+  evaluatedFragments(block, uses, resolveStandard);
+  // Forwarded macros are evaluated at the invocation with its own name bindings.
+  const breaks = transcriberBreaks(block, resolveStandard);
   const read = { uses, breaks, ...written };
   if (assumed.size === 0) return read;
   const cautious: FragmentUses = { names: [], forwards: [] };
   evaluatedFragments(block, cautious, () => undefined);
-  return { ...read, assumed: [...assumed], cautious };
+  const cautiousBreaks = transcriberBreaks(block, () => undefined);
+  return {
+    ...read,
+    assumed: [...assumed],
+    cautious,
+    ...(breaks !== cautiousBreaks && { cautiousBreaks }),
+  };
 }
 
 function macroArm(rule: SyntaxNode): MacroArm | null {

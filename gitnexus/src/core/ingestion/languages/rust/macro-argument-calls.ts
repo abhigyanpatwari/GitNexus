@@ -212,15 +212,14 @@ export function rustMatchesGuard(
   const first = firstExpression(input);
   const at = input.guards?.find((guard) => guard > (first?.comma ?? Infinity));
   if (!first || at === undefined) return;
-  // A trailing comma is a direct comma after the guard's first token, and no part of the guard.
-  const trailing = Math.max(-1, ...(input.commas ?? []));
-  const end = trailing > at ? trailing : -1;
-  const guard = input.tokens.slice(at + 2, end);
-  // The text before the guard becomes blanks, so the guard stays where it was written.
+  // Parentheses parse a single guard as an expression, or as a one-element tuple
+  // when the invocation has a trailing comma. Commas within the guard belong to Rust.
+  const guard = input.tokens.slice(at + 2, -1);
   const root = parseMacroSource(blank(input.tokens.slice(0, at + 1)) + '(' + guard + ');');
-  const expression = root.hasError
-    ? undefined
-    : root.firstNamedChild?.firstNamedChild?.firstNamedChild;
+  const enclosed = root.firstNamedChild?.firstNamedChild?.namedChildren.filter(
+    (child) => !child.type.endsWith('_comment'),
+  );
+  const expression = !root.hasError && enclosed?.length === 1 ? enclosed[0] : undefined;
   const bindings = patternBindings(input.tokens.slice(first.comma + 1, at));
   if (!expression || !bindings) return;
   return { expression, bindings };

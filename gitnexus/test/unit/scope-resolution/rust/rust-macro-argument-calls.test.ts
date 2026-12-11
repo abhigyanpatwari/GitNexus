@@ -39,6 +39,7 @@ macro_rules! g_printerr { ($($t:tt)*) => { std::eprintln!($($t)*) } }
 macro_rules! outer { ($a:expr, $b:expr) => { ($a, $b) } }
 macro_rules! inner { ($a:expr, $b:expr) => { ($a, $b) } }
 macro_rules! halt { () => { break } }
+macro_rules! halt_then_break { () => {{ panic!("halt"); break; }} }
 macro_rules! chain_halt { () => { halt!() } }
 macro_rules! noop { () => { 0 } }
 macro_rules! spin_once { () => { loop { break; } } }
@@ -249,6 +250,11 @@ describe('Rust calls in macro arguments', () => {
     // what the pattern does not bind.
     ['let hit = matches!(first(), Shape::Circle(..));', ['first()']],
     ['let hit = matches!(first(), Some(v) if second(v));', ['first()', 'second(v)']],
+    ['let hit = matches!(x, _ if accept::<A, B>(first(), second()));', ['first()', 'second()']],
+    [
+      'let hit = matches!(x, _ if accept::<A, B>(first(), second()), /* trailing */);',
+      ['first()', 'second()'],
+    ],
     ['let hit = matches!(first(), Some(v) if v > limit());', ['first()', 'limit()']],
     ['let hit = matches!(x, f if f());', []],
     // A path segment, a constant, the name of a tuple struct or a struct bind nothing; a field
@@ -459,6 +465,7 @@ describe('Rust calls in macro arguments', () => {
     ],
   ])('reads the transcriber panic! as %s', (_label, resolve, expected) => {
     expect(calls('halting!(1, helper());', resolve)).toEqual(expected);
+    expect(calls('wrap!({ loop { halt_then_break!(); } helper() });', resolve)).toEqual(expected);
   });
 
   // A statement of a transcriber that is written with a standard name binds the macro visible where
