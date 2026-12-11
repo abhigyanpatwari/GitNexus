@@ -38,6 +38,10 @@ export const mergeResult = (target: ParseWorkerResult, src: ParseWorkerResult): 
   if (src.fetchWrapperCalls) appendAll((target.fetchWrapperCalls ??= []), src.fetchWrapperCalls);
   if (src.fetchWrapperReexports)
     appendAll((target.fetchWrapperReexports ??= []), src.fetchWrapperReexports);
+  if (src.fetchUrlConstants) {
+    target.fetchUrlConstants ??= [];
+    appendAll(target.fetchUrlConstants, src.fetchUrlConstants);
+  }
   for (const file of src.routeFacts ?? [])
     (target.routeFacts ??= []).push({
       ...file,
