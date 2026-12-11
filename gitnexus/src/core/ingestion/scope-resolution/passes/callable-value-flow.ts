@@ -1841,14 +1841,13 @@ function sameOptionalArray<T>(
   return left.length === right.length && left.every((item, index) => same(item, right[index]));
 }
 
-/** A qualifier's level is part of a multilevel pointer's type. */
+/** The aggregate cv cannot locate qualifiers on a multilevel pointer or on
+ * a reference to a qualified pointer. Require level evidence for those types. */
 function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeClass): boolean {
-  if (
-    left.pointerDepth > 1 &&
-    left.cv !== 'none' &&
-    (left.cvLevels === undefined || right.cvLevels === undefined)
-  )
-    return false;
+  const qualifiedPointerReference =
+    left.referenceKind !== undefined && (left.pointerCv ?? 'none') !== 'none';
+  const needsLevels = (left.pointerDepth > 1 && left.cv !== 'none') || qualifiedPointerReference;
+  if (needsLevels && (left.cvLevels === undefined || right.cvLevels === undefined)) return false;
   return (
     left.base === right.base &&
     left.cv === right.cv &&

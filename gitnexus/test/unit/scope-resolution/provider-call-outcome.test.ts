@@ -216,7 +216,7 @@ it('records unresolved free-call conversion evidence without reporting a tie', (
     buildWorkspaceResolutionIndex([parsed]),
     {
       resolveOrdinaryCallables: () => ({
-        callables: candidates,
+        callables: [...candidates, { ...f.first, nodeId: 'def:zero', parameterCount: 0 }],
         nonCallableFound: false,
         blockScopeDeclFound: false,
       }),
@@ -338,7 +338,8 @@ it.each([false, true])(
       parameterCount: 1,
       parameterTypes: ['other'],
     };
-    const f = fixture([other]);
+    const zero = { ...other, nodeId: 'def:zero', parameterCount: 0, parameterTypes: [] };
+    const f = fixture([other, zero]);
     const scope: Scope = {
       ...f.scope,
       bindings: new Map([['Owner', [{ def: f.owner, origin: 'local' }]]]),
@@ -364,7 +365,7 @@ it.each([false, true])(
       referenceSites: sites,
     };
     const { graph, model, nodeLookup } = f.context;
-    for (const def of reverse ? [other, f.member] : [f.member, other])
+    for (const def of reverse ? [other, zero, f.member] : [f.member, zero, other])
       model.methods.register(f.owner.nodeId, 'choose', def);
     const outcomes: ResolutionOutcome[] = [];
     const selected: string[] = [];
@@ -393,7 +394,7 @@ it.each([false, true])(
       expect.objectContaining({
         kind: 'suppressed',
         reason: 'overload-unknown',
-        candidateIds: expect.arrayContaining([other.nodeId, f.member.nodeId]),
+        candidateIds: reverse ? [other.nodeId, f.member.nodeId] : [f.member.nodeId, other.nodeId],
       }),
     );
   },

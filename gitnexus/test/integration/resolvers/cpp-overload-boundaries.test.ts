@@ -74,6 +74,13 @@ int takeConverted(...) { return 2; }
 int hiddenBaseOperator(ConvChild d) { return takeConverted(d); }
 int hiddenOnTemporary() { return takeConverted(ConvLvalue{}); }
 int differentBaseOperator(ConvOther d) { return takeConverted(d); }
+struct WideBase { operator unsigned long int() const { return 1; } };
+struct WideChild : WideBase { operator long unsigned() const { return 2; } };
+struct WideRestricted : WideBase { operator long unsigned() & { return 3; } };
+int takeWide(unsigned long n) { return n; }
+int takeWide(...) { return 4; }
+int reorderedType() { return takeWide(WideChild{}); }
+int reorderedLvalue() { return takeWide(WideRestricted{}); }
 struct Switch { explicit(false) operator int() const { return 1; } };
 int operatorSite() { return numeric(Switch{}); }
 struct ZeroExplicit { explicit(0) ZeroExplicit(int) {} };
@@ -257,6 +264,8 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 const selected = [
   ['hiddenBaseOperator', 'takeConverted', 'int takeConverted(int)'],
   ['hiddenOnTemporary', 'takeConverted', 'int takeConverted(...)'],
+  ['reorderedType', 'takeWide', 'int takeWide(unsigned long n)'],
+  ['reorderedLvalue', 'takeWide', 'int takeWide(...)'],
   ['dependentConversion', 'fallback', 'template<class U> int fallback(U&&)'],
   ['forwardLiteral', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
   ['forwardNamed', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
@@ -510,6 +519,8 @@ describe('named array reference binding', () => {
     ['arrayImplicitExtent', 'const char a[]="hi"', ['const char (&)[3]', '...'], 1],
     ['arrayWrongOnly', 'int a[2]{}', ['const int (&)[3]'], null],
     ['arrayOctalExtent', 'int a[02]{}', ['const int (&)[2]', '...'], 1],
+    ['arrayPaddedOctal', `int a[${'0'.repeat(100)}10]{}`, ['const int (&)[8]', '...'], 1],
+    ['arrayPaddedHex', 'int a[2]{}', [`const int (&)[0x${'0'.repeat(100)}2]`, '...'], 1],
     ['arrayOctalDifferent', 'int a[010]{}', ['const int (&)[10]', '...'], 2],
     ['arrayHexExtent', 'int a[0x2]{}', ['int (&)[2]', '...'], 1],
     ['arrayBinaryExtent', 'int a[0b10]{}', ['const int (&)[2]', '...'], 1],

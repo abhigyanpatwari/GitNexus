@@ -1,7 +1,7 @@
 import type { ParameterTypeClass, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
-import { classifyCppParameterType, normalizeCppParamType } from './arity-metadata.js';
+import { classifyCppParameterType, normalizeCppParamType, typeSpelling } from './arity-metadata.js';
 import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
 import { cppConversionBaseNames } from './member-lookup.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
@@ -349,12 +349,21 @@ function addUserDefinedConversionEntry(
   userDefinedConversions.set(key, bucket);
 }
 
-/** Keyword-only type-ids have the same meaning in both class scopes. Keep each
- * pointer, reference, and qualifier in place and never equate typedefs by spelling. */
+/** Only builtin names can be compared across scopes. Specifiers commute within
+ * the base type, while each qualifier belongs to a particular pointer level. */
 function builtinConversionTypeId(target: string): string | undefined {
   const tokens = target.match(/\w+|[^\s\w]/g);
   if (!tokens?.length || !tokens.every((token) => BUILTIN_TYPE_TOKENS.has(token))) return undefined;
-  return tokens.join(' ');
+  const base: string[] = [];
+  const modifiers: string[] = [];
+  for (const token of tokens) {
+    if (token === '*' || token === '&' || token === 'const' || token === 'volatile')
+      modifiers.push(token);
+    else base.push(token);
+  }
+  base.sort();
+  const scalar = typeSpelling(base.join(' '));
+  return [scalar, ...modifiers].join(' ').replaceAll('volatile const', 'const volatile');
 }
 
 const BUILTIN_TYPE_TOKENS = new Set([

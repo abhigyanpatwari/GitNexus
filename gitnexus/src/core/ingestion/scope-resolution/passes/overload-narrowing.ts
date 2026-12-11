@@ -195,7 +195,7 @@ function narrowOverloads(
   return result;
 }
 
-function candidatesByArity(
+export function candidatesByArity(
   overloads: readonly SymbolDefinition[],
   argCount: number | undefined,
 ): readonly SymbolDefinition[] {

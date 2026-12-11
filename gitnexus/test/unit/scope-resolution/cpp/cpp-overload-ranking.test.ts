@@ -721,12 +721,21 @@ int probe() { return pick(Tokens{}); }`;
   });
 
   it('keeps a literal operator outside conversion-function registration', () => {
-    const source = `constexpr int operator""_x(unsigned long long) { return 7; }
+    const source = `struct Token { constexpr operator bool() const { return true; } };
+constexpr int operator""_x(unsigned long long) { return 7; }
 int probe() { return 1_x; }`;
     const parsed = extractParsedFile(cppProvider, source, 'literal.cpp')!;
-    const literal = parsed.localDefs.find((def) => def.qualifiedName?.includes('operator'));
-    expect(literal).toBeDefined();
-    expect(cppMethodObject(literal!)?.isConversionFunction).toBeUndefined();
+    const literal = parsed.localDefs.find((def) => def.qualifiedName === 'operator""_x');
+    const conversion = parsed.localDefs.find(
+      (def) => def.qualifiedName === 'operator bool() const',
+    );
+    if (!literal?.declarationRange || !conversion)
+      throw new Error('expected both operator declarations');
+    expect(cppMethodObject(conversion)).toMatchObject({ isConversionFunction: true });
+    expect(cppMethodObject(literal)).toBeUndefined();
+    populateCppUserDefinedConversions(parsed);
+    expect(hasCppUserDefinedConversion('Token', 'bool')).toBe(true);
+    expect(hasCppUserDefinedConversion('Token', 'int')).toBe(false);
   });
 
   it('accepts a qualified conversion-type-id without whitespace after operator', () => {

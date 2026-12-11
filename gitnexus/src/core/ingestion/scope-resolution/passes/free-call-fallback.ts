@@ -66,6 +66,7 @@ import {
   type CallableBindingCandidate,
 } from '../scope/walkers.js';
 import {
+  candidatesByArity,
   isOverloadAmbiguousAfterNormalization,
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
@@ -865,6 +866,7 @@ export function emitFreeCallFallback(
             if (narrowed?.length !== 1) {
               const emptyReason =
                 narrowed === undefined ? 'overload-unknown' : 'overload-inapplicable';
+              const candidates = narrowed ?? candidatesByArity(lookup, site.arity);
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -878,7 +880,7 @@ export function emitFreeCallFallback(
                       argumentTypes: site.argumentTypes,
                     })
                   : emptyReason,
-                candidates: narrowed?.length ? narrowed : lookup,
+                candidates: candidates.length ? candidates : lookup,
               });
               handledSites.add(key);
               continue;
@@ -1756,71 +1758,34 @@ export function pickImplicitThisOverload(
   // on a nearer ancestor fail-closes — do not fall through to a farther
   // override. Falling through to the global name lookup makes inherited
   // defaults depend on file order.
-  const own = model.methods.lookupAllByOwner(classDefId, site.name);
-  const ownPicked = pickUniqueImplicitThisCandidate(own, site, hookCtx, workspaceIndex);
-  if (ownPicked !== undefined) return ownPicked;
-  if (own.length > 0) {
-    const ownCompatible = narrowOverloadCandidates(own, site.arity, site.argumentTypes, {
-      argumentTypeClasses: site.argumentTypeClasses,
-      conversionRankFn: hookCtx?.conversionRankFn,
-      conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-      constraintCompatibility: hookCtx?.constraintCompatibility,
-    });
-    if (ownCompatible.length > 0) return undefined;
-  }
-  if (hookCtx?.implicitThisWalksMro !== true) return undefined;
-
-  for (const ownerId of scopes.methodDispatch?.mroFor(classDefId) ?? []) {
-    const inherited = model.methods.lookupAllByOwner(ownerId, site.name);
-    const inheritedPicked = pickUniqueImplicitThisCandidate(
-      inherited,
-      site,
-      hookCtx,
-      workspaceIndex,
+  const candidatesOn = (ownerId: string) =>
+    narrowOverloadCandidatesOrUnknown(
+      model.methods.lookupAllByOwner(ownerId, site.name),
+      site.arity,
+      site.argumentTypes,
+      {
+        argumentTypeClasses: site.argumentTypeClasses,
+        conversionRankFn: hookCtx?.conversionRankFn,
+        conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
+        constraintCompatibility: hookCtx?.constraintCompatibility,
+      },
     );
-    if (inheritedPicked !== undefined) return inheritedPicked;
-    if (inherited.length > 0) {
-      const inheritedCompatible = narrowOverloadCandidates(
-        inherited,
-        site.arity,
-        site.argumentTypes,
-        {
-          argumentTypeClasses: site.argumentTypeClasses,
-          conversionRankFn: hookCtx?.conversionRankFn,
-          conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-          constraintCompatibility: hookCtx?.constraintCompatibility,
-        },
-      );
-      if (inheritedCompatible.length > 0) return undefined;
+  let candidates = candidatesOn(classDefId);
+  // Only a proven empty set permits lookup on the next owner.
+  if (candidates?.length === 0 && hookCtx?.implicitThisWalksMro) {
+    for (const ownerId of scopes.methodDispatch?.mroFor(classDefId) ?? []) {
+      candidates = candidatesOn(ownerId);
+      if (candidates?.length !== 0) break;
     }
   }
-  return undefined;
+  return pickUniqueImplicitThisCandidate(candidates, workspaceIndex);
 }
 
 function pickUniqueImplicitThisCandidate(
-  overloads: readonly SymbolDefinition[],
-  site: {
-    readonly arity?: number;
-    readonly argumentTypes?: readonly string[];
-    readonly argumentTypeClasses?: readonly import('gitnexus-shared').ParameterTypeClass[];
-  },
-  hookCtx:
-    | {
-        readonly conversionRankFn?: ConversionRankFn;
-        readonly conversionOnlyArgTypePrefixes?: readonly string[];
-        readonly constraintCompatibility?: ScopeResolver['constraintCompatibility'];
-      }
-    | undefined,
+  candidates: readonly SymbolDefinition[] | undefined,
   workspaceIndex: WorkspaceResolutionIndex,
 ): SymbolDefinition | undefined {
-  if (overloads.length === 0) return undefined;
-  const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: hookCtx?.conversionRankFn,
-    conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-    constraintCompatibility: hookCtx?.constraintCompatibility,
-  });
-  if (candidates.length === 0) return undefined;
+  if (!candidates?.length) return undefined;
   if (candidates.length === 1) return candidates[0];
   const witnesses = preferExtensionWitnesses(candidates, workspaceIndex);
   return witnesses.length === 1 ? witnesses[0] : undefined;

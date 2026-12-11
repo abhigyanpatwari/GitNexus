@@ -342,7 +342,7 @@ function declaredCv(node: SyntaxNode): CvLevel {
   return qualifiers === '' ? 'none' : cvLevelOf(qualifiers);
 }
 
-function typeSpelling(rawType: string): string {
+export function typeSpelling(rawType: string): string {
   const spelling = rawType.trim().replace(/\s+/g, ' ');
   if (!/^(?:(?:long|short|unsigned|signed|int)(?: |$))+$/.test(spelling)) return spelling;
   const words = spelling.split(' ');

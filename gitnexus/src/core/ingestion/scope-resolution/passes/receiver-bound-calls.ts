@@ -133,6 +133,7 @@ import { inferredMethodResultsForFile } from './inferred-method-results.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 import {
+  candidatesByArity,
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
   isOverloadAmbiguousAfterNormalization,
@@ -4460,7 +4461,7 @@ function recordReceiverOverloadSuppression(
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
     constraintCompatibility: provider.constraintCompatibility,
   });
-  const candidates = narrowed ?? overloads;
+  const candidates = narrowed ?? candidatesByArity(overloads, site.arity);
   let reason: ResolutionSuppressionReason;
   if (narrowed === undefined) reason = 'overload-unknown';
   else if (isOverloadAmbiguousAfterNormalization(candidates, site.arity))

@@ -24,7 +24,8 @@ export function splitIntegerLiteral(text: string): { digits: string; suffix: str
 }
 
 export function integerLiteralValue(digits: string): bigint | undefined {
-  // Bound bigint parsing on unusually long input.
+  // Bound bigint work by significant digits. Keep the radix prefix and at least one digit.
+  if (digits.length > 66) digits = digits.replace(/^(0[xb]?)0+(?=.)/i, '$1');
   if (digits.length > 66) return undefined;
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
