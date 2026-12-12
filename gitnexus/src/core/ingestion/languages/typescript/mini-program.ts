@@ -13,9 +13,10 @@ interface NamedSite {
   /** Zero-based, matching EnclosingCallableIndex and the graph's callable spans. */
   line: number;
 }
+type CallSite = NamedSite & { column: number };
 export interface MiniProgramFacts {
   appMethods: NamedSite[];
-  calls: NamedSite[];
+  calls: CallSite[];
 }
 
 function globalCall(call: SyntaxNode | undefined | null, name: string, bindings: LexicalBindings) {
@@ -61,7 +62,7 @@ export function miniProgramFacts(
   lineOffset: number,
 ): MiniProgramFacts | undefined {
   const appMethods: NamedSite[] = [];
-  const references: NamedSite[] = [];
+  const references: CallSite[] = [];
   let registered = false;
   for (const call of calls) {
     const fn = call.childForFieldName('function');
@@ -78,6 +79,7 @@ export function miniProgramFacts(
       references.push({
         name: decodeIdentifierEscapes(name.text),
         line: call.startPosition.row + lineOffset,
+        column: call.startPosition.column,
       });
   }
   return registered || references.length ? { appMethods, calls: references } : undefined;
@@ -87,7 +89,7 @@ type AppMethods = Map<string, { file: string; line: number } | null>;
 
 function indexMiniPrograms(files: readonly { filePath: string; facts: unknown }[]) {
   const apps = new Map<string, AppMethods>();
-  const consumers = new Map<string, NamedSite[]>();
+  const consumers = new Map<string, CallSite[]>();
   const siteFiles = new Set<string>();
   for (const { filePath, facts } of files) {
     const mini = (facts as { mini?: MiniProgramFacts }).mini;
@@ -132,7 +134,7 @@ export function linkMiniProgramCalls(
       if (!targetId || !sourceId || graph.getNode(targetId)?.properties.name !== call.name)
         continue;
       graph.addRelationship({
-        id: generateId('CALLS', sourceId + '->' + targetId + '@' + call.line),
+        id: generateId('CALLS', `${sourceId}->${targetId}@${call.line}:${call.column}`),
         sourceId,
         targetId,
         type: 'CALLS',

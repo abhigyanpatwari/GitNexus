@@ -37,3 +37,7 @@ func ReadFromCall(next func() unit.Box[int]) int {
 	var item = next().Item
 	return item
 }
+
+func Label() string { return unit.Name.Text() }
+func Active() bool  { return unit.Active.Enabled() }
+func Half() float64 { return unit.Half.Read() }

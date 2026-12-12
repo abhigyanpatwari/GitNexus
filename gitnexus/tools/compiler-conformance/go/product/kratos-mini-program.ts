@@ -33,6 +33,12 @@ it('joins a typed Kratos registration to an imported request wrapper and its app
   const calls = [...graph.iterRelationshipsByType('CALLS')].filter(
     (e) => e.reason === 'mini-program-app',
   );
+  const repeated = calls.filter(
+    (edge) => graph.getNode(edge.sourceId)?.properties.name === 'onRepeat',
+  );
+  assert.equal(repeated.length, 2);
+  assert.equal(repeated[0].targetId, repeated[1].targetId);
+  assert.notEqual(repeated[0].id, repeated[1].id);
   for (const [page, method] of [
     ['onLoad', 'refresh'],
     ['onRetry', 'retry'],

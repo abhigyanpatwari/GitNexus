@@ -6,4 +6,7 @@ Page({
   onRetry() {
     app.retry();
   },
+  onRepeat() {
+    return [app.refresh(), app.refresh()];
+  },
 });

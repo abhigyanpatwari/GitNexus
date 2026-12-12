@@ -407,9 +407,11 @@ function emitGoEmbedInheritance(
   const nameNode = goEmbedBaseNameNode(baseNode);
   if (nameNode === null) return;
   const qualified = nameNode.type === 'qualified_type';
+  const identifier = qualified ? nameNode.childForFieldName('name') : nameNode;
+  if (!identifier) return;
   out.push({
     '@reference.inherits': nodeToCapture('@reference.inherits', baseNode),
-    '@reference.name': nodeToCapture('@reference.name', nameNode),
+    '@reference.name': nodeToCapture('@reference.name', identifier),
     ...(qualified
       ? { '@reference.qualified-name': nodeToCapture('@reference.qualified-name', nameNode) }
       : {}),

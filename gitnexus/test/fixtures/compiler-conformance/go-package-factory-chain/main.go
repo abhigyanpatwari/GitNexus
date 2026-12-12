@@ -21,3 +21,6 @@ func indirect(key string) {
 func local(pkg struct{ Local map[string]func() }, key string) {
 	pkg.Local[key]()
 }
+
+func pointer() { pkg.Make[*int]().Do() }
+func slice()   { pkg.Make[[]int]().Do() }

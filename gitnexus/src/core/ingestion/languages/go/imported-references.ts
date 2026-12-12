@@ -98,6 +98,25 @@ function indexedPackageRead(
   };
 }
 
+/** Preserve the simple name for heritage consumers, but anchor a qualified
+ * embed in the imported package. A same-named local type cannot satisfy it. */
+function qualifiedEmbed(
+  site: ReferenceSite,
+  targets: ReadonlyMap<string, ReadonlySet<string>>,
+  modules: Modules,
+  indexes: ScopeResolutionIndexes,
+): ReferenceSite | undefined {
+  if (site.kind !== 'inherits' || !site.rawQualifiedName) return undefined;
+  const qualifier = site.rawQualifiedName.split('.', 1)[0].trim();
+  const files = targets.get(qualifier);
+  const base =
+    files && goNamespaceFilesAreUnique(indexes, files) && isExportedGoName(site.name)
+      ? findGoPackageDeclaration(site.name, files, modules)
+      : undefined;
+  const scope = base && modules.get(base.filePath);
+  return scope ? { ...site, lookupScope: scope.id } : { ...site, unresolvedInheritanceBase: true };
+}
+
 /** A package selector can denote a constant, a conversion type, or a function.
  * Classify it after import linking so local variables and other packages cannot supply its meaning. */
 export function refineGoImportedReferences(
@@ -127,12 +146,13 @@ export function refineGoImportedReferences(
   const offset = createOffsetLookup();
   for (const file of parsedFiles) {
     const targets = evidence.get(file.filePath)?.namespaces;
-    if (!targets?.size) continue;
+    if (!targets) continue;
     const source = { content: fileContents.get(file.filePath) ?? '' };
     for (const site of file.referenceSites) {
       // Preserve the conversion pass's exact ReferenceSite and its associated type evidence.
       if (replacements.has(site)) continue;
       const typed =
+        qualifiedEmbed(site, targets, modules, indexes) ??
         indexedPackageRead(site, source, offset, targets, modules, indexes) ??
         constantReceiver(site, targets, modules, indexes);
       if (typed) replacements.set(site, typed);

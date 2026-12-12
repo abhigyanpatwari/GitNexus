@@ -40,7 +40,7 @@ test('distinguishes generic factories, indexed package variables and local recei
       }
     },
   });
-  assert.ok(calls.includes('Make'));
+  assert.equal(calls.filter((name) => name === 'Make').length, 3);
   assert.ok(calls.includes('Local'));
   assert.ok(!calls.includes('Handlers'));
 });

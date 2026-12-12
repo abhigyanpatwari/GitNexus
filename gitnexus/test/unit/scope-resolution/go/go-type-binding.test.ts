@@ -11,6 +11,23 @@ import { getGoParser } from '../../../../src/core/ingestion/languages/go/query.j
 import { goQualifiedTypeLookupSpelling } from '../../../../src/core/ingestion/languages/go/interpret.js';
 
 describe('Go receiver binding', () => {
+  it('keeps the declared field type and its package as an explicit annotation', () => {
+    const field = emitGoScopeCaptures(
+      'package p\ntype S struct { Item other.T }',
+      'fields.go',
+    ).find((m) => m['@type-binding.field']);
+    expect(field && interpretGoTypeBinding(field)).toEqual({
+      boundName: 'Item',
+      rawTypeName: 'other.T',
+      source: 'annotation',
+    });
+  });
+
+  it('does not infer a member access for an unfinished selector', () => {
+    const captures = emitGoScopeCaptures('package p\nfunc f(){ value := data. }', 'editing.go');
+    expect(captures.some((m) => m['@type-binding.member-access'])).toBe(false);
+  });
+
   it('synthesizes receiver type binding for method', () => {
     const src = 'package main\ntype User struct{}\nfunc (u *User) Save() {}';
     const tree = getGoParser().parse(src);

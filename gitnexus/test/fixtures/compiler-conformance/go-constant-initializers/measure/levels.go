@@ -26,3 +26,15 @@ func (Box[T]) Count() int { return 1 }
 const small Level = 0
 
 const Pick = 1
+
+type Label string
+type Flag bool
+type Rate float64
+
+func (Label) Text() string { return "label" }
+func (Flag) Enabled() bool { return true }
+func (Rate) Read() float64 { return 1 }
+
+const Name = Label("x")
+const Active = Flag(true)
+const Half = Rate(0.5)

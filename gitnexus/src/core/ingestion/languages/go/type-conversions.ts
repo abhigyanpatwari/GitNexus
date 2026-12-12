@@ -152,18 +152,20 @@ function conversionOwner(
   return member === null || areRedeclaredTypes(member) ? member : nominal(member);
 }
 
+function predeclared(name: string, scope: ScopeId, ctx: ConversionContext): boolean {
+  const file = ctx.indexes.scopeTree.getScope(scope)?.filePath;
+  const files = file && ctx.packages.filesFor(file);
+  if (!files || packageSelection(name, files, ctx.modules) !== undefined) return false;
+  return lookupNameClaim(scope, name, ctx.indexes).status === 'absent';
+}
+
 function unshadowedInteger(
   name: string,
   scope: ScopeId,
   ctx: ConversionContext,
 ): number | undefined {
   const bits = integerWidth.get(name);
-  if (bits === undefined) return undefined;
-  const file = ctx.indexes.scopeTree.getScope(scope)?.filePath;
-  const files = file && ctx.packages.filesFor(file);
-  if (!files || packageSelection(name, files, ctx.modules) !== undefined) return undefined;
-  const claim = lookupNameClaim(scope, name, ctx.indexes, { purpose: 'type' });
-  return claim.status === 'absent' ? bits : undefined;
+  return bits && predeclared(name, scope, ctx) ? bits : undefined;
 }
 
 function representableInteger(argument: string, type: string, bits: number): boolean | undefined {
@@ -178,25 +180,32 @@ function representableInteger(argument: string, type: string, bits: number): boo
   return (unsigned ? BigInt.asUintN(bits, value) : BigInt.asIntN(bits, value)) === value;
 }
 
+/** A call result is a runtime value. Its integer width need not fit the
+ * target, unlike a constant. Require a unique, visible zero-argument function. */
+function returnsInteger(site: ReferenceSite, name: string, ctx: ConversionContext): boolean {
+  const claim = lookupNameClaim(site.inScope, name, ctx.indexes, {
+    purpose: 'value',
+    position: site.atRange,
+    callee: true,
+  });
+  if (claim.status !== 'resolved' || claim.scope?.kind !== 'Module') return false;
+  const fn = uniqueDeclaration(claim.bindings.map(({ def }) => def));
+  if (fn?.type !== 'Function' || fn.parameterCount !== 0 || !fn.returnType) return false;
+  const scope = ctx.modules.get(fn.filePath);
+  return !!scope && unshadowedInteger(fn.returnType, scope.id, ctx) !== undefined;
+}
+
 function provesIntegerConversion(
   site: ReferenceSite,
-  owner: SymbolDefinition,
-  callText: string,
+  type: string,
+  bits: number,
+  arg: string,
   ctx: ConversionContext,
 ): boolean {
-  if (!owner.declaredType || site.arity !== 1) return false;
-  const declaration = ctx.modules.get(owner.filePath);
-  const bits = unshadowedInteger(owner.declaredType, declaration.id, ctx);
-  if (!bits) return false;
-  const open = callText.indexOf('(');
-  if (open < 0 || !callText.endsWith(')')) return false;
-  const arg = callText
-    .slice(open + 1, -1)
-    .trim()
-    .replace(/,$/u, '')
-    .trimEnd();
-  const literal = representableInteger(arg, owner.declaredType, bits);
+  const literal = representableInteger(arg, type, bits);
   if (literal !== undefined) return literal;
+  const call = /^([_\p{L}][_\p{L}\p{Nd}]*)\s*\(\s*\)$/u.exec(arg);
+  if (call) return returnsInteger(site, call[1], ctx);
   if (!/^[_\p{L}][_\p{L}\p{Nd}]*$/u.test(arg)) return false;
   const fact = lookupNameClaim(site.inScope, arg, ctx.indexes, {
     position: site.atRange,
@@ -206,6 +215,32 @@ function provesIntegerConversion(
     unshadowedInteger(fact.declaredSpelling ?? fact.rawName, fact.declaredAtScope, ctx) !==
       undefined
   );
+}
+
+function provesScalarConversion(
+  site: ReferenceSite,
+  owner: SymbolDefinition,
+  callText: string,
+  ctx: ConversionContext,
+): boolean {
+  const type = owner.declaredType;
+  if (!type || site.arity !== 1) return false;
+  const declaration = ctx.modules.get(owner.filePath);
+  if (!declaration || !predeclared(type, declaration.id, ctx)) return false;
+  const open = callText.indexOf('(');
+  if (open < 0 || !callText.endsWith(')')) return false;
+  const arg = callText
+    .slice(open + 1, -1)
+    .trim()
+    .replace(/,$/u, '')
+    .trimEnd();
+  const bits = integerWidth.get(type);
+  if (bits) return provesIntegerConversion(site, type, bits, arg, ctx);
+  if (type === 'bool')
+    return (arg === 'true' || arg === 'false') && predeclared(arg, site.inScope, ctx);
+  if (type === 'string') return /^(?:"(?:[^"\\\n]|\\.)*"|\x60[^\x60]*\x60)$/u.test(arg);
+  // Keep the proven decimal subset within range of both float widths.
+  return (type === 'float32' || type === 'float64') && /^[+-]?\d{1,38}(?:\.\d*)?$/u.test(arg);
 }
 
 function bareConversionOwner(
@@ -303,7 +338,7 @@ function conversionAt(
   );
   return {
     reference: typeReference(site, owner, file, ctx.modules),
-    value: provesIntegerConversion(site, owner, expression, ctx) ? owner : null,
+    value: provesScalarConversion(site, owner, expression, ctx) ? owner : null,
   };
 }
 
@@ -380,7 +415,8 @@ function typedSelectorReceiver(
 }
 
 /** Go parses T(x) as a call until the name binds to a type. Each file keeps
- * its own conversion ranges so an outer selector uses the exact converted type. */
+ * its own conversion ranges so an outer selector uses the exact converted type.
+ * A rejected operand must not fall through to a same-named factory or method. */
 export function createGoTypeConversionRefiner(
   indexes: ScopeResolutionIndexes,
   modules: ModuleScopes,

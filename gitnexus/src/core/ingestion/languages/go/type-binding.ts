@@ -294,9 +294,11 @@ function extractSelectorChainText(node: SyntaxNode): string | null {
   const parts: string[] = [];
   let cursor = node;
   while (cursor.type === 'selector_expression') {
-    // Both fields are required by the Go selector grammar.
-    parts.push(cursor.childForFieldName('field').text);
-    cursor = cursor.childForFieldName('operand');
+    const field = cursor.childForFieldName('field');
+    const operand = cursor.childForFieldName('operand');
+    if (!field?.text || !operand) return null;
+    parts.push(field.text);
+    cursor = operand;
   }
   if (cursor.type !== 'identifier') return null;
   parts.push(cursor.text);

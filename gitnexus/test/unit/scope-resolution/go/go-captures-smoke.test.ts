@@ -5,6 +5,17 @@ const tagNames = (matches: readonly Record<string, unknown>[]) =>
   matches.flatMap((m) => Object.keys(m));
 
 describe('Go scope captures — smoke', () => {
+  it('retains the qualified path separately from the embedded type name', () => {
+    const matches = emitGoScopeCaptures(
+      'package p\ntype Holder struct { *other.Box[int] }',
+      'embed.go',
+    );
+    const base = matches.find((match) => match['@reference.inherits']);
+    expect(base?.['@reference.name']?.text).toBe('Box');
+    expect(base?.['@reference.qualified-name']?.text).toBe('other.Box');
+    expect(base?.['@reference.embedded-pointer']).toBeDefined();
+  });
+
   it('only gives a new method owner to a defined type in a mixed type block', () => {
     const matches = emitGoScopeCaptures(
       'package p\ntype (\n Defined int\n Alias = Defined\n Imported = pkg.T\n)\n',

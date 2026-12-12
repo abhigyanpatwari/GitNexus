@@ -244,7 +244,12 @@ function buildDetectionIndexes(
 
       const structId = structIdByScopeId.get(site.inScope);
       if (structId === undefined) continue;
-      const parent = resolveInheritanceBaseInScope(site.inScope, site.name, indexes);
+      if (site.unresolvedInheritanceBase) continue;
+      const parent = resolveInheritanceBaseInScope(
+        site.lookupScope ?? site.inScope,
+        site.name,
+        indexes,
+      );
       if (parent === undefined || parent.type !== 'Struct') continue;
       // `embeddedAsPointer` is the capture-layer record of `*T` vs `T`; the two
       // promote different method sets (go.dev/ref/spec#Struct_types).
@@ -1045,8 +1050,14 @@ function resolveEmbeddedInterface(
   site: ReferenceSite,
   indexes: DetectionIndexes,
 ): SymbolDefinition | undefined {
-  const bound = resolveInheritanceBaseInScope(site.inScope, site.name, indexes.scopeIndexes);
+  if (site.unresolvedInheritanceBase) return undefined;
+  const bound = resolveInheritanceBaseInScope(
+    site.lookupScope ?? site.inScope,
+    site.name,
+    indexes.scopeIndexes,
+  );
   if (bound !== undefined) return bound.type === 'Interface' ? bound : undefined;
+  if (site.rawQualifiedName) return undefined;
   return uniqueInterfaceNamed(site.name, indexes.interfacesByQualifiedName);
 }
 

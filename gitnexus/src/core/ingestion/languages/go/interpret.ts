@@ -52,7 +52,8 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   } else if (captures['@type-binding.new']) {
     source = 'constructor-inferred';
   } else if (captures['@type-binding.field']) {
-    // A qualified field type names a package in the declaring file.
+    // Struct fields carry an explicit type in the declaring file.
+    source = 'annotation';
     normalize = normalizeGoReturnType;
   } else if (
     captures['@type-binding.range'] ||

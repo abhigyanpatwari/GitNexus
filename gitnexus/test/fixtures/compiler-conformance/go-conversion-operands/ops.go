@@ -29,3 +29,6 @@ func GenericKeep[T ~string](x uint8) int { return numeric.Byte(x).Value() }
 type Pair[A, B any] struct{}
 
 func (*Pair[A, B]) UseUint(x uint8) int { return numeric.Byte(x).Value() }
+
+func input() int16      { return 42 }
+func FromFunction() int { return Count(input()).Value() }

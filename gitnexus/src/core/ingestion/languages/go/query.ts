@@ -241,7 +241,8 @@ const GO_SCOPE_QUERY = `
     operand: (_) @reference.receiver
     field: (field_identifier) @reference.name)) @reference.call.member
 
-;; Provisional only: pkg.Make[T]() and pkg.Handlers[key]() share this syntax.
+;; pkg.Make[T]() and pkg.Make[*T]() share index syntax with pkg.Handlers[key]().
+;; Unambiguous type arguments such as []int use the ordinary selector call above.
 ;; refineGoImportedReferences checks the package declaration before emitting calls.
 ;; Keep the whole range so a chained call can find its producer.
 (call_expression
@@ -249,7 +250,7 @@ const GO_SCOPE_QUERY = `
     operand: (selector_expression
       operand: (identifier) @reference.receiver
       field: (field_identifier) @reference.name)
-    index: (identifier))) @reference.call.member
+    index: (_))) @reference.call.member
 
 ;; References — constructor calls (T{})
 (composite_literal
