@@ -17,3 +17,7 @@ func indirect(key string) {
 	pkg.Handlers[key]()
 	pkg.Handlers /* indexed */ [key]()
 }
+
+func local(pkg struct{ Local map[string]func() }, key string) {
+	pkg.Local[key]()
+}

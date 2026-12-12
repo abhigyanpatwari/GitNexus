@@ -15,7 +15,7 @@ const platformChecks = [
 ];
 const selected = process.argv.includes('--platform')
   ? platformChecks
-  : globSync('product/*.{mjs,ts}', { cwd: directory });
+  : globSync(['product/*.mjs', 'product/*.ts'], { cwd: directory });
 if (selected.length === 0) throw new Error('No Go product checks found');
 function runProducts(names, env) {
   const orderedNames = [...names];

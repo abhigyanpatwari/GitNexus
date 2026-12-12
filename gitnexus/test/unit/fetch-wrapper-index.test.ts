@@ -46,6 +46,28 @@ describe('fetch wrapper target classification', () => {
     expect(buildFetchWrapperIndex([stringWrapper]).urlsForCall(member)).toEqual([]);
   });
 
+  it('requires all member candidates to agree on the effective options verb', () => {
+    const member = {
+      ...call({ kind: 'member' }, 'api.send'),
+      optionsCall: 'wrapper' as const,
+      httpMethod: 'GET',
+    };
+    const fixed = definition('send', {
+      functionName: 'api.send',
+      forwardsOptions: true,
+      optionsMethod: 'POST',
+    });
+    const other = { ...fixed, definitionId: 'other' };
+    const index = buildFetchWrapperIndex([fixed, other]);
+    expect(index.urlsForCall(member)).toEqual(['/api/items']);
+    expect(index.methodForCall(member)).toBe('POST');
+    for (const optionsMethod of ['PUT', undefined]) {
+      const mixed = buildFetchWrapperIndex([fixed, { ...other, optionsMethod }]);
+      expect(mixed.urlsForCall(member)).toEqual([]);
+      expect(mixed.methodForCall(member)).toBeUndefined();
+    }
+  });
+
   it('preserves configured opaque clients when their bodies have no proven HTTP sink', () => {
     const index = buildFetchWrapperIndex(
       [

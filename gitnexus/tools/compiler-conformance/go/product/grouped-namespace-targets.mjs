@@ -29,7 +29,7 @@ const project = fileURLToPath(
   ),
 );
 
-test('only a generic factory produces a package call through bracket syntax', async () => {
+test('distinguishes generic factories, indexed package variables and local receivers', async () => {
   const root = path.resolve(project, '../go-package-factory-chain');
   const calls = [];
   await runPipelineFromRepo(root, () => {}, {
@@ -41,6 +41,7 @@ test('only a generic factory produces a package call through bracket syntax', as
     },
   });
   assert.ok(calls.includes('Make'));
+  assert.ok(calls.includes('Local'));
   assert.ok(!calls.includes('Handlers'));
 });
 

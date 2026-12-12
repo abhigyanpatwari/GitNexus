@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { compareCodeUnits, compareReports } from '../compare.mjs';
-import { goCallReport, runGoOracle } from './go-report.mjs';
+import { ensureGoOracleBinary, goCallReport, runGoOracle } from './go-report.mjs';
 import { compareGoSnapshot, readGoSnapshot } from './check.mjs';
 
 const GO_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -933,14 +933,30 @@ test('fails on extra direct sites and published edges in a compiler-rejected fil
   );
 });
 
-test('go-report.mjs CLI outputs compare.mjs-compatible JSON on stdout', (t) => {
+test('the compiled oracle stays private to one process', () => {
+  const binary = ensureGoOracleBinary();
+  assert.equal(ensureGoOracleBinary(), binary);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(path.dirname(binary)).mode & 0o077, 0);
+  }
+});
+
+test('go-report.mjs CLI outputs compare.mjs-compatible JSON and cleans up its oracle', (t) => {
   const dir = makeTempProject({
     'go.mod': 'module example.com/cli\n\ngo 1.21\n',
     'main.go': 'package main\nfunc a() {}\nfunc main() { a() }\n',
   });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const raw = execFileSync(process.execPath, [GO_REPORT_MJS, dir], { encoding: 'utf8' });
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-oracle-test-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  // A pre-existing entry at the legacy shared location must never be used.
+  writeFileSync(path.join(temp, 'gitnexus-go-conformance'), 'unrelated');
+  const raw = execFileSync(process.execPath, [GO_REPORT_MJS, dir], {
+    encoding: 'utf8',
+    env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp },
+  });
+  assert.deepEqual(readdirSync(temp), ['gitnexus-go-conformance']);
   const parsed = JSON.parse(raw);
   assert.ok(parsed.producer.startsWith('Go compiler'));
   assert.equal(parsed.sites.length, 1);

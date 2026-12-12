@@ -1,13 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const GO_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ORACLE_DIR = path.join(GO_DIR, 'oracle');
-const ORACLE_SOURCES = ['go.mod', 'main.go', 'module-packages.go'];
 
 let cachedBinaryPath = null;
 
@@ -16,26 +14,17 @@ function resolveGoBinary() {
 }
 
 function goEnv() {
-  const env = {
+  return {
     ...process.env,
     GOPROXY: 'off',
     GONOPROXY: 'none',
     GOSUMDB: 'off',
     GOTOOLCHAIN: 'local',
   };
-  if (!env.GOCACHE) {
-    env.GOCACHE = path.join(os.tmpdir(), 'gitnexus-go-build-cache');
-  }
-  if (!env.GOPATH) {
-    env.GOPATH = path.join(os.tmpdir(), 'gitnexus-go-path');
-  }
-  return env;
 }
 
 export function ensureGoOracleBinary() {
-  if (cachedBinaryPath && existsSync(cachedBinaryPath)) {
-    return cachedBinaryPath;
-  }
+  if (cachedBinaryPath) return cachedBinaryPath;
 
   const goBin = resolveGoBinary();
   const env = goEnv();
@@ -47,24 +36,18 @@ export function ensureGoOracleBinary() {
     );
   }
 
-  const versionTag = (probe.stdout || 'unknown').trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
-  const hash = createHash('sha256');
-  for (const name of ORACLE_SOURCES)
-    hash.update(readFileSync(path.join(ORACLE_DIR, name))).update('\0');
-  const srcHash = hash.digest('hex').slice(0, 16);
+  // Go can reuse its own build cache. Only execute a binary this process built
+  // in a newly created private directory, including when several runners overlap.
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-go-oracle-'));
+  process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
   const ext = process.platform === 'win32' ? '.exe' : '';
-  const cacheDir = path.join(os.tmpdir(), 'gitnexus-go-conformance');
-  mkdirSync(cacheDir, { recursive: true });
-  const binPath = path.join(cacheDir, `go-oracle-${versionTag}-${srcHash}${ext}`);
-
-  if (!existsSync(binPath)) {
-    execFileSync(goBin, ['build', '-o', binPath, '.'], {
-      cwd: ORACLE_DIR,
-      env,
-      stdio: 'pipe',
-      encoding: 'utf8',
-    });
-  }
+  const binPath = path.join(directory, 'go-oracle' + ext);
+  execFileSync(goBin, ['build', '-o', binPath, '.'], {
+    cwd: ORACLE_DIR,
+    env,
+    stdio: 'pipe',
+    encoding: 'utf8',
+  });
 
   cachedBinaryPath = binPath;
   return binPath;

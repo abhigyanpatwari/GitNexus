@@ -3032,14 +3032,19 @@ function emitReceiverBoundCallsInPass(
         // With the chain walk the dotted type is resolved as a whole
         // (`x: mod.Outer.Inner`, `t: hub.sub.Thing`); the candidate list then
         // has one entry or none. Without it: the historical one-hop split.
-        const chainDef3 = walkChains
-          ? resolveNamespaceQualifiedClass(
-              typeRef.rawName,
-              typeRef.declaredAtScope,
-              bindingNamespaces,
-              typeRef.lookupPosition,
-            )
-          : undefined;
+        // A shadowed root must not be revived by a longer dotted handle.
+        // A missing root may still be a class binding or a provider-specific prefix.
+        const shadowedRoot =
+          bindingNamespaces.has(chainHead) && bindingNamespaceFiles === undefined;
+        const chainDef3 =
+          walkChains && !shadowedRoot
+            ? resolveNamespaceQualifiedClass(
+                typeRef.rawName,
+                typeRef.declaredAtScope,
+                bindingNamespaces,
+                typeRef.lookupPosition,
+              )
+            : undefined;
         const targetFiles3 = walkChains
           ? chainDef3 === undefined
             ? undefined

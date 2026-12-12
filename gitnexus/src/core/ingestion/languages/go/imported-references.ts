@@ -81,8 +81,10 @@ function indexedPackageRead(
   const after = offset(source, endLine, endCol);
   const start = skipGoTypeTrivia(source.content, after);
   if (start === undefined || source.content[start] !== '[') return undefined;
+  // A local value with the same name is outside this package-level refinement.
+  if (isNamespaceNameShadowed(qualifier, site.inScope, indexes, false, site.atRange))
+    return undefined;
   if (
-    !isNamespaceNameShadowed(qualifier, site.inScope, indexes, false, site.atRange) &&
     goNamespaceFilesAreUnique(indexes, files) &&
     findGoPackageDeclaration(site.name, files, modules)?.type === 'Function'
   )
@@ -124,8 +126,8 @@ export function refineGoImportedReferences(
   prepareGoConstantBindings(parsedFiles, modules, indexes, fileContents, evidence);
   const offset = createOffsetLookup();
   for (const file of parsedFiles) {
-    const targets = evidence.get(file.filePath).namespaces;
-    if (targets.size === 0) continue;
+    const targets = evidence.get(file.filePath)?.namespaces;
+    if (!targets?.size) continue;
     const source = { content: fileContents.get(file.filePath) ?? '' };
     for (const site of file.referenceSites) {
       // Preserve the conversion pass's exact ReferenceSite and its associated type evidence.

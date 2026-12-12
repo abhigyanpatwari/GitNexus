@@ -107,7 +107,8 @@ export function prepareGoConstantBindings(
   const packages = indexGoDeclarationPackages(indexes, modules, contents);
   const graph: ConstantGraph = { typed: new Map(), aliases: new Map() };
   for (const file of files) {
-    bindFileConstants(file, modules, evidenceByFile.get(file.filePath), packages, graph);
+    const evidence = evidenceByFile.get(file.filePath);
+    if (evidence) bindFileConstants(file, modules, evidence, packages, graph);
   }
   // Map iteration includes additions. Propagate only from proven types, so
   // cycles and aliases to untyped values never seed a result.
