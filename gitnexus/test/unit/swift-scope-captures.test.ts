@@ -539,6 +539,22 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
     expect(bound).toEqual([['pattern', type]]);
   });
 
+  it.each([
+    ['[Guest]?', 'if let items = xs?.first { use(items) }', 'Guest'],
+    ['Optional<[Guest]>', 'if let items = xs?.last { use(items) }', 'Guest'],
+    ['[Guest?]?', 'if let items = xs?.first { use(items) }', 'Guest?'],
+    ['[Guest]?', 'guard let items = xs!.last else { return }; use(items)', 'Guest'],
+    ['[Guest]?', 'xs?.forEach { items in use(items) }', 'Guest'],
+    ['[Guest]?', 'if let items = xs.first { use(items) }', '?'],
+    ['[Guest]?', 'for items in xs { use(items) }', '?'],
+    ['[Guest]??', 'if let items = xs?.first { use(items) }', '?'],
+  ])('respects collection unwrapping for %s in %s', (type, statement, expected) => {
+    const source = `func f(_ items: [Item], _ xs: ${type}) { ${statement} }`;
+    expect(bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern')).toEqual([
+      ['pattern', expected],
+    ]);
+  });
+
   // The payload comes from the enum the subject's written type names, not from another
   // enum that has a case of the same name (swiftc 6.4 runs `Guest.marker` in each row
   // that binds Guest).

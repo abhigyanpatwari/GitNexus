@@ -305,16 +305,26 @@ function projectPattern(
   return undefined;
 }
 
+/** Read exactly one layer for `xs?.member` or `xs!.member`. Direct access and
+ * iteration still require a usable collection, and the element can itself be optional. */
+function collectionReceiver(expr: SyntaxNode, lookup: WrittenTypeLookup): string | undefined {
+  const target = expr.childForFieldName('target');
+  const forced = target?.childForFieldName('operation')?.type === 'bang';
+  const name = forced ? target?.childForFieldName('target') : target;
+  if (name?.type !== 'simple_identifier') return undefined;
+  const type = lookup(name.text);
+  if (!type || (!forced && !expr.children.some((child) => child.type === '?'))) return type;
+  const wrapped = unwrapOptional(type, rootOf(expr), expr);
+  return wrapped === type ? undefined : wrapped;
+}
+
 /** `name`, `name.first` and `name.last` where `name` has a written type. */
 function expressionType(expr: SyntaxNode, lookup: WrittenTypeLookup): string | undefined {
   if (expr.type === 'simple_identifier') return lookup(expr.text);
   if (expr.type !== 'navigation_expression') return undefined;
-  const target = expr.childForFieldName('target');
   const member = expr.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
-  if (target?.type !== 'simple_identifier' || !OPTIONAL_ELEMENT_MEMBERS.has(member ?? '')) {
-    return undefined;
-  }
-  const element = elementOf(lookup(target.text));
+  if (!OPTIONAL_ELEMENT_MEMBERS.has(member ?? '')) return undefined;
+  const element = elementOf(collectionReceiver(expr, lookup));
   return element === undefined ? undefined : `${element}?`;
 }
 
@@ -417,10 +427,9 @@ function closureType(owner: SyntaxNode, lookup: WrittenTypeLookup): string | und
   const call = owner.parent?.type === 'call_suffix' ? owner.parent.parent : undefined;
   const callee = call?.firstNamedChild;
   if (parameters?.length !== 1 || callee?.type !== 'navigation_expression') return undefined;
-  const target = callee.childForFieldName('target');
   const method = callee.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
-  if (target?.type !== 'simple_identifier' || !ELEMENT_CLOSURES.has(method ?? '')) return undefined;
-  return elementOf(lookup(target.text));
+  if (!ELEMENT_CLOSURES.has(method ?? '')) return undefined;
+  return elementOf(collectionReceiver(callee, lookup));
 }
 
 function rootOf(node: SyntaxNode): SyntaxNode {

@@ -2784,11 +2784,10 @@ function collectIndexFacts(
 ): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
   try {
     if (
-      unknown &&
-      (root.hasError ||
-        unknown === 'unknown-node' ||
-        unknown === 'failure' ||
-        unknown === 'aliases-lost')
+      root.hasError ||
+      unknown === 'unknown-node' ||
+      unknown === 'failure' ||
+      unknown === 'aliases-lost'
     )
       return {};
     const arrayDeclarations = swiftArrayDeclarations(root);

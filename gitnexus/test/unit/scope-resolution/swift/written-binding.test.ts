@@ -45,6 +45,18 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
     });
 
+    it('withholds array facts after a parse error even when names were recovered', () => {
+      const source = 'struct Item {}\nfunc read() { _ = 1 + }\nstruct Valid {}';
+      const file = 'Client/Incomplete.swift';
+      expect(getSwiftParser().parse(source).rootNode.hasError).toBe(true);
+      const provider = getProvider(SupportedLanguages.Swift);
+      extractParsedFile(provider, source, file);
+      const facts = provider.collectCaptureSideChannel?.(file);
+      expect(facts).toHaveProperty('nameFacts.declares');
+      expect(facts).not.toHaveProperty('nameFacts.unknown');
+      expect(facts).not.toHaveProperty('arrayDeclarations');
+    });
+
     it.each([
       ['', 'Other'],
       ['import Other\n', 'Other'],
