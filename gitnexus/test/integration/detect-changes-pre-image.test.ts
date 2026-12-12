@@ -165,6 +165,29 @@ withTestLbugDB(
       expect(result.changed_symbols.map((s) => s.name)).toEqual(['wide']);
     });
 
+    it('maps unstaged edits made on top of staged ones onto the analyzed HEAD symbols', async () => {
+      // analyze, stage the removal of `first`, then edit `third` without
+      // staging it. The unstaged diff's old side is the staged blob, which
+      // the index never held; the index holds HEAD. Only `third` is unstaged.
+      execFileSync('git', ['checkout', '-q', 'HEAD', '--', 'util.ts'], { cwd: repoDir });
+      const staged = UTIL.split('\n').filter((l) => !l.includes('first'));
+      writeFileSync(path.join(repoDir, 'util.ts'), staged.join('\n'));
+      execFileSync('git', ['add', 'util.ts'], { cwd: repoDir });
+      writeFileSync(
+        path.join(repoDir, 'util.ts'),
+        staged.map((l) => l.replace('helper(3)', 'helper(33)')).join('\n'),
+      );
+      const result = (await backend.callTool('detect_changes', {
+        scope: 'unstaged',
+      })) as DetectChangesResult;
+      execFileSync('git', ['reset', '-q'], { cwd: repoDir });
+      execFileSync('git', ['checkout', '-q', 'HEAD', '--', 'util.ts'], { cwd: repoDir });
+      expect(result.error).toBeUndefined();
+      expect(result.partial).toBeUndefined();
+      expect(result.unmapped_files).toBeUndefined();
+      expect(result.changed_symbols.map((s) => s.name)).toEqual(['third']);
+    });
+
     // Last: it commits, so HEAD no longer holds the analyzed bytes afterwards.
     it('maps no symbol of a file whose index holds neither side, and still maps the others', async () => {
       // analyze, commit an edit, edit again and stage: the staged diff's old
