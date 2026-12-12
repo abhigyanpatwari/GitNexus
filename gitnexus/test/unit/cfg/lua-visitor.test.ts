@@ -148,4 +148,32 @@ describe.skipIf(luaGate.skip)('Lua CFG visitor & LuaHarvester (Workstream D)', (
     expect(staticDofile).toBeDefined();
     expect(dynDofile?.at).toEqual([4, 2]);
   });
+
+  it('records variable uses for bracketed identifier keys {[key] = value} but not bare {key = value}', () => {
+    const src = [
+      'function f(dynKey, labelKey, val)',
+      '  local a = { [dynKey] = val }',
+      '  local b = { labelKey = val }',
+      '  return a, b',
+      'end',
+    ].join('\n');
+
+    const [cfg] = harness.cfgsOf(src);
+    const bindings = cfg.bindings!;
+    const dynKeyIdx = bindings.findIndex((b) => b.name === 'dynKey');
+    const labelKeyIdx = bindings.findIndex((b) => b.name === 'labelKey');
+    const valIdx = bindings.findIndex((b) => b.name === 'val');
+    expect(dynKeyIdx).toBeGreaterThanOrEqual(0);
+    expect(labelKeyIdx).toBeGreaterThanOrEqual(0);
+    expect(valIdx).toBeGreaterThanOrEqual(0);
+
+    const stmts = cfg.blocks.flatMap((b) => b.statements ?? []);
+    const bracketStmt = stmts.find((s) => s.line === 2)!;
+    const bareStmt = stmts.find((s) => s.line === 3)!;
+
+    expect(bracketStmt.uses).toContain(dynKeyIdx);
+    expect(bracketStmt.uses).toContain(valIdx);
+    expect(bareStmt.uses).not.toContain(labelKeyIdx);
+    expect(bareStmt.uses).toContain(valIdx);
+  });
 });

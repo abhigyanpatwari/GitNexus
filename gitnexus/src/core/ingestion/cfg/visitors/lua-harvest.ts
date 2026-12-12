@@ -451,9 +451,21 @@ export class LuaHarvester extends ScopeTreeHarvester {
           if (field.type !== 'field') continue;
           const fname = field.childForFieldName('name');
           const fval = field.childForFieldName('value');
-          // Bracketed dynamic key `[expr] = val` evaluates `expr`; bare identifier key `k = val` is a label.
-          if (fname && fname.type !== 'identifier') {
-            this.walkExpr(fname, acc);
+          // Bracketed dynamic key `[expr] = val` evaluates `expr` (including `[ident]`);
+          // bare identifier key `k = val` is a literal label.
+          if (fname) {
+            let isBracketed = false;
+            for (let i = 0; i < field.childCount; i++) {
+              const c = field.child(i);
+              if (!c || c.id === fname.id) break;
+              if (c.type === '[') {
+                isBracketed = true;
+                break;
+              }
+            }
+            if (isBracketed || fname.type !== 'identifier') {
+              this.walkExpr(fname, acc);
+            }
           }
           if (fval) this.walkExpr(fval, acc);
         }
