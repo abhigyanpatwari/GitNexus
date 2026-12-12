@@ -427,14 +427,6 @@ function compareParameterShapes(
   left: Shape,
   right: Shape,
 ): number | undefined {
-  // Overloads differing only in a normalized by-value scalar still share a symbol key.
-  if (
-    left.indirection === 'value' &&
-    right.indirection === 'value' &&
-    left.base === right.base &&
-    left.typeIdentity !== right.typeIdentity
-  )
-    return 0;
   const voidOrder = voidPointerOrder(leftRank, rightRank, arg, left, right);
   if (voidOrder !== undefined) return voidOrder;
   const lp = isCppPointerTypeClass(left);

@@ -74,6 +74,18 @@ int takeConverted(...) { return 2; }
 int hiddenBaseOperator(ConvChild d) { return takeConverted(d); }
 int hiddenOnTemporary() { return takeConverted(ConvLvalue{}); }
 int differentBaseOperator(ConvOther d) { return takeConverted(d); }
+struct ClassTarget {};
+struct ClassBase { operator ClassTarget() const { return {}; } };
+struct ClassChild : ClassBase { operator ClassTarget() const { return {}; } };
+struct ClassLvalue : ClassBase { operator ClassTarget() & { return {}; } };
+int takeClass(ClassTarget) { return 1; }
+int takeClass(...) { return 2; }
+int hiddenClassOperator(ClassChild d) { return takeClass(d); }
+int hiddenClassTemporary() { return takeClass(ClassLvalue{}); }
+int selectWidth(int) { return 1; }
+int selectWidth(long) { return 2; }
+int narrowWidth() { return selectWidth(1); }
+int wideWidth() { return selectWidth(1L); }
 struct WideBase { operator unsigned long int() const { return 1; } };
 struct WideChild : WideBase { operator long unsigned() const { return 2; } };
 struct WideRestricted : WideBase { operator long unsigned() & { return 3; } };
@@ -277,6 +289,10 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 const selected = [
   ['hiddenBaseOperator', 'takeConverted', 'int takeConverted(int)'],
   ['hiddenOnTemporary', 'takeConverted', 'int takeConverted(...)'],
+  ['hiddenClassOperator', 'takeClass', 'int takeClass(ClassTarget)'],
+  ['hiddenClassTemporary', 'takeClass', 'int takeClass(...)'],
+  ['narrowWidth', 'selectWidth', 'int selectWidth(int)'],
+  ['wideWidth', 'selectWidth', 'int selectWidth(long)'],
   ['reorderedType', 'takeWide', 'int takeWide(unsigned long n)'],
   ['reorderedLvalue', 'takeWide', 'int takeWide(...)'],
   ['dependentConversion', 'fallback', 'template<class U> int fallback(U&&)'],

@@ -8,6 +8,8 @@ int pointerOnly(int*) { return 1; }
 int refOnly(int&) { return 1; }
 int integerOnly(int) { return 1; }
 int explicitOnly(Explicit) { return 1; }
+// bool b(nullptr) is direct-initialization. A function argument needs an
+// implicit conversion, which g++ and clang++ both reject for nullptr_t here.
 int nullToBool() { return booleanOnly(nullptr); }
 int dropsConst(const int* p) { return pointerOnly(p); }
 int temporaryToLvalue() { return refOnly(1); }

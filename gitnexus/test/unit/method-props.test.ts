@@ -307,6 +307,27 @@ describe('parameterShapeIdTag', () => {
     }
   });
 
+  it('preserves distinct value identities in concrete scalar and mixed signatures', () => {
+    const scalar: ParameterTypeClass = { ...refClass, indirection: 'value' };
+    const wide = { ...scalar, typeIdentity: 'long' };
+    expect(parameterShapeIdTag(['int'], [wide])).toBe('');
+    expect(parameterShapeIdTag(['long'], [wide], true)).toBe(
+      parameterShapeIdTag(['int'], [wide], true),
+    );
+    for (const suffix of [[], [refClass]]) {
+      const tag = (first: ParameterTypeClass) => {
+        const signature = [first, ...suffix];
+        return parameterShapeIdTag(
+          signature.map((c) => c.base),
+          signature,
+          true,
+        );
+      };
+      expect(tag(wide)).not.toBe(tag(scalar));
+      expect(tag({ ...wide, cv: 'const' })).toBe(tag(wide));
+    }
+  });
+
   it('keeps concrete non-template shapes empty by default and emits distinct tags when includeConcreteShapes is enabled', () => {
     expect(parameterShapeIdTag(['int'], [refClass])).toBe('');
     expect(parameterShapeIdTag(['int'], [refClass], true)).toBe('~shape:int:none:lvalue-ref:0');

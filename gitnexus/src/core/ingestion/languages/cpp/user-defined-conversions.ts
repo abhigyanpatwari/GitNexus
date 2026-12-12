@@ -9,10 +9,13 @@ import { compareCppConversions, cppStandardConversionRank } from './standard-con
 const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
 const classIdentitiesBySimpleName = new Map<string, Set<string>>();
+const conversionAliases = new Set<string>();
 
 interface CppConversion {
   /** A conversion-type-id whose meaning is independent of the declaring class's scope. */
   readonly builtinTarget?: string;
+  /** Keep the written class name until all files' declarations are registered. */
+  readonly classTarget?: string;
   readonly targetTypeClass?: ParameterTypeClass;
   readonly receiver?: CppImplicitObject;
   readonly requiresSelection?: boolean;
@@ -29,6 +32,7 @@ export function clearCppUserDefinedConversions(): void {
   userDefinedConversions.clear();
   pendingUserDefinedConversions.length = 0;
   classIdentitiesBySimpleName.clear();
+  conversionAliases.clear();
 }
 
 function lookupConversionTargets(argType: string, paramType: string): CppConversion[] | undefined {
@@ -94,6 +98,16 @@ export function hasCppUserDefinedConversion(
   );
 }
 
+/** Conversion functions hide by conversion-type-id, irrespective of the receiver
+ * qualifiers. A shared class spelling alone is insufficient in different scopes. */
+function hidesConversion(local: CppConversion, inherited: CppConversion): boolean {
+  if (inherited.builtinTarget) return local.builtinTarget === inherited.builtinTarget;
+  const target = inherited.classTarget;
+  if (!target || target !== local.classTarget) return false;
+  const name = target.split('::').at(-1)!;
+  return !conversionAliases.has(name) && hasUniqueCppConversionClass(target);
+}
+
 /** Inherited members may be hidden, inaccessible, or reached through multiple subobjects. */
 function inheritedConversionMayApply(
   argType: string,
@@ -106,9 +120,7 @@ function inheritedConversionMayApply(
     const operators = lookupConversionTargets(base, '*');
     if (
       operators?.some((op) => {
-        // A derived declaration hides the same conversion-type-id regardless of its receiver qualifiers.
-        if (op.builtinTarget && declared?.some((local) => local.builtinTarget === op.builtinTarget))
-          return false;
+        if (declared?.some((local) => hidesConversion(local, op))) return false;
         return conversionTargetMatchesParam(op, arg, param);
       })
     )
@@ -233,11 +245,7 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
   const scopesById = new Map<ScopeId, (typeof parsed.scopes)[number]>();
   for (const scope of parsed.scopes) scopesById.set(scope.id, scope);
 
-  for (const classScope of parsed.scopes) {
-    if (classScope.kind !== 'Class') continue;
-    const classDef = classScope.ownedDefs.find(isClassLike);
-    if (classDef !== undefined) recordClassIdentity(classDef);
-  }
+  recordConversionNames(parsed);
 
   for (const classScope of parsed.scopes) {
     if (classScope.kind !== 'Class') continue;
@@ -278,6 +286,7 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
           registerPendingCppUserDefinedConversion(owner, convTarget.targetType, owner, {
             targetTypeClass: convTarget.targetTypeClass,
             builtinTarget: convTarget.builtinTarget,
+            classTarget: convTarget.classTarget,
             receiver: object,
             requiresSelection,
           });
@@ -387,9 +396,14 @@ const BUILTIN_TYPE_TOKENS = new Set([
   '&',
 ]);
 
-function conversionOperatorTarget(
-  def: SymbolDefinition,
-): { targetType: string; targetTypeClass: ParameterTypeClass; builtinTarget?: string } | undefined {
+function conversionOperatorTarget(def: SymbolDefinition):
+  | {
+      targetType: string;
+      targetTypeClass: ParameterTypeClass;
+      builtinTarget?: string;
+      classTarget?: string;
+    }
+  | undefined {
   if (!cppMethodObject(def)?.isConversionFunction) return undefined;
   if (def.parameterCount !== undefined && def.parameterCount !== 0) return undefined;
   const rawReturnType = def.returnType?.trim();
@@ -400,6 +414,8 @@ function conversionOperatorTarget(
     targetType,
     targetTypeClass: classifyCppParameterType(rawReturnType),
     builtinTarget: builtinConversionTypeId(rawReturnType),
+    // Do not erase references, pointers or template arguments for hiding.
+    classTarget: /^(?:::)?\w+(?:::\w+)*$/.test(rawReturnType) ? rawReturnType : undefined,
   };
 }
 
@@ -411,6 +427,18 @@ function rebuildCppUserDefinedConversions(): void {
     if (conversion.constructorParameter)
       addUserDefinedConversionEntry('*', conversion.paramType, conversion);
     if (conversion.receiver) addUserDefinedConversionEntry(conversion.argType, '*', conversion);
+  }
+}
+
+function recordConversionNames(parsed: ParsedFile): void {
+  for (const scope of parsed.scopes) {
+    for (const def of scope.ownedDefs) {
+      if (def.type === 'TypeAlias' || def.type === 'Typedef')
+        conversionAliases.add(simpleNameOf(def));
+    }
+    if (scope.kind !== 'Class') continue;
+    const classDef = scope.ownedDefs.find(isClassLike);
+    if (classDef !== undefined) recordClassIdentity(classDef);
   }
 }
 

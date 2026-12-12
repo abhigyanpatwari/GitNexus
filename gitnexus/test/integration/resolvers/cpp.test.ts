@@ -2136,33 +2136,33 @@ describe('C++ anonymous namespace symbols visible in same TU', () => {
 });
 
 // ---------------------------------------------------------------------------
-// U2: integer-width overload ambiguity suppresses CALLS edge entirely
-// (PR #1520 review follow-up plan U2; Claude review Finding 5)
+// A concrete argument distinguishes integer widths. The untyped member
+// read on its own still cannot choose between the two declarations.
 // ---------------------------------------------------------------------------
 
-describe('C++ ambiguous integer-width overloads', () => {
+describe('C++ integer-width overloads', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'cpp-overload-int-long'), () => {});
   }, 60000);
 
-  it('emits zero CALLS edges when process(int)/process(long) collide after normalization', () => {
+  it('selects only process(int) for the int literal', () => {
     const calls = getRelationships(result, 'CALLS');
     const processCalls = calls.filter((c) => c.source === 'run' && c.target === 'process');
-    // Exact .toBe(0): any non-zero count is a regression. count=1 = arbitrary
-    // pick (the bug U2 fixes); count=2+ would require an ambiguous-edge model
-    // GitNexus does not have. The resolver must suppress entirely.
-    expect(processCalls.length).toBe(0);
+    expect(processCalls.map(({ rel }) => rel.targetId)).toEqual([
+      'Method:service.h:Service.process#1~int',
+    ]);
   });
 
-  it('records a structured suppression reason for normalization ambiguity', () => {
+  it('keeps the separate member read ambiguous without call argument evidence', () => {
     const outcomes = getResolutionOutcomes(result)
       .filter((o) => o.kind === 'suppressed')
       .filter(
         (o) =>
           o.name === 'process' &&
           o.phase === 'receiver-bound-calls' &&
+          o.siteKind === 'read' &&
           o.filePath.endsWith('caller.cpp') &&
           o.reason === 'overload-ambiguous-normalization',
       );
@@ -2213,12 +2213,14 @@ describe('C++ overload resolution — conversion-rank disambiguation (#1578)', (
     expect(fIntEdges.length).toBe(1);
   });
 
-  it('g(42) emits zero CALLS edges — int/long normalize to same type, ambiguous', () => {
+  it('selects distinct g(int) and g(long) declarations even with the same normalized base', () => {
     const calls = getRelationships(result, 'CALLS');
     const gCalls = calls.filter((c) => c.source === 'run' && c.target === 'g');
-    // g(int) and g(long) both normalize to parameterTypes=['int'],
-    // so isOverloadAmbiguousAfterNormalization triggers suppression.
-    expect(gCalls.length).toBe(0);
+    expect(
+      gCalls
+        .map(({ rel }) => result.graph.getNode(rel.targetId)?.properties.parameterTypes?.[0])
+        .sort(),
+    ).toEqual(['int', 'long']);
   });
 
   it("p('a') resolves to p(int) — char promotion (rank 1) beats char→double conversion (rank 2)", () => {
@@ -3181,26 +3183,19 @@ describe('C++ ADL — template specialization args contribute associated namespa
   });
 });
 
-describe('C++ ADL — int/long-collision overloads suppress via OVERLOAD_AMBIGUOUS', () => {
+describe('C++ ADL — integer-width overloads', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'cpp-adl-ambiguous'), () => {});
   }, 60000);
 
-  it('process(t, 42) emits zero CALLS edges when ADL surfaces process(Token,int)/process(Token,long) (collide after C++ int normalization)', () => {
+  it('selects process(Token, int) over process(Token, long) for process(t, 42)', () => {
     const calls = getRelationships(result, 'CALLS');
     const processCalls = calls.filter((c) => c.source === 'run' && c.target === 'process');
-    // Exact .toBe(0): both alpha::process(Token, int) and
-    // alpha::process(Token, long) are surfaced via ADL (alpha::Token's
-    // associated namespace). C++ arity-metadata normalizes int/long to
-    // 'int', so both candidates have parameterTypes ['Token', 'int'].
-    // narrowOverloadCandidates can't disambiguate (arg-types are
-    // ['', 'int']), and isOverloadAmbiguousAfterNormalization detects
-    // the collision in merged ordinary+ADL narrowing, so fallback suppresses.
-    // count=1 is the bug (arbitrary first-pick); count=2 would require
-    // an ambiguous-target edge model GitNexus does not have.
-    expect(processCalls.length).toBe(0);
+    expect(processCalls.map(({ rel }) => rel.targetId)).toEqual([
+      'Function:alpha.h:process#2~Token,int',
+    ]);
   });
 });
 
