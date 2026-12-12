@@ -27,6 +27,39 @@
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding } from 'gitnexus-shared';
 import { interpretTsImport, interpretTsTypeBinding } from '../typescript/interpret.js';
+import { JS_UNION_ARM_RE, stripOuterBalancedParens } from './union-receiver.js';
+
+const NULLISH_UNION_ARMS = new Set(['null', 'undefined']);
+
+function stripArmQualifier(arm: string): string {
+  const dot = arm.lastIndexOf('.');
+  return dot === -1 ? arm : arm.slice(dot + 1);
+}
+
+/**
+ * Normalize JSDoc union spellings before delegating to `interpretTsTypeBinding`:
+ * - Unwraps balanced outer `(User | Admin)` / `(User | null)`.
+ * - Drops `null` / `undefined` arms when mixed into a multi-arm union.
+ * - Strips qualifiers per arm (`ns.User | ns.Admin` -> `User|Admin`) so
+ *   `interpretTsTypeBinding`'s whole-string `stripQualifier` does not discard
+ *   all arms before the last dot.
+ */
+function normalizeJsUnionTypeText(rawText: string): string | null {
+  const unwrapped = stripOuterBalancedParens(rawText);
+  if (/[<>{}:]|(\[\])$/.test(unwrapped)) return null;
+  if (!unwrapped.includes('|')) {
+    return unwrapped === rawText.trim() ? null : unwrapped;
+  }
+  const arms = unwrapped
+    .split('|')
+    .map((arm) => stripOuterBalancedParens(arm.trim()))
+    .filter((arm) => arm.length > 0);
+  if (!arms.every((arm) => JS_UNION_ARM_RE.test(arm))) return null;
+  const nonNull = arms.filter((arm) => !NULLISH_UNION_ARMS.has(arm));
+  if (nonNull.length === 0) return null;
+  if (nonNull.length === 1) return nonNull[0];
+  return nonNull.map(stripArmQualifier).join('|');
+}
 
 export function interpretJsImport(captures: CaptureMatch): ParsedImport | null {
   return interpretTsImport(captures);
@@ -42,7 +75,15 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     const { '@type-binding.class-field': classField, ...rest } = captures;
     tags = { ...rest, '@type-binding.annotation': classField };
   }
-  const binding = interpretTsTypeBinding(tags);
+
+  const typeCap = tags['@type-binding.type'];
+  const unionText = typeCap === undefined ? null : normalizeJsUnionTypeText(typeCap.text);
+  const resolvedTags =
+    unionText === null || typeCap === undefined
+      ? tags
+      : { ...tags, '@type-binding.type': { ...typeCap, text: unionText } };
+
+  const binding = interpretTsTypeBinding(resolvedTags);
   // Preserve ordinary type lookup while withholding the spelling used as index evidence.
   return binding && captures['@jsdoc.shadowed-array']
     ? { ...binding, declaredSpelling: binding.rawTypeName }

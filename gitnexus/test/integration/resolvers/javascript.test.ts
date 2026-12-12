@@ -1394,3 +1394,189 @@ console.log(localArray(new Array(new T())), templateArray([new Actual()]), array
     expect(suppressionReasonsAt(result(), site)).toEqual(['receiver-unresolved']);
   });
 });
+
+// #1646: multi-member JSDoc unions (`{User|Admin}`) on bound parameters and
+// locals resolve when every non-nullish arm shares the same declaring member,
+// and suppress cleanly when any arm diverges, lacks the member, or is unknown.
+describe('jsdoc union receivers', () => {
+  const result = useFixture('js-jsdoc-union-receivers', {
+    'base.js': `export class Base {
+  save(item) {
+    return item;
+  }
+}
+
+export class User extends Base {
+  onlyUserProp = 1;
+  onlyUser() {}
+}
+
+export class Admin extends Base {
+  onlyAdmin() {}
+}
+
+export class SeparateA {
+  ping() {}
+}
+
+export class SeparateB {
+  ping() {}
+}
+
+export class ShadowUser extends Base {
+  save = 1;
+}
+
+export class StaticOnlyAdmin extends Base {
+  static save(item) {
+    return item;
+  }
+}
+
+export class DuplicateMethod {
+  ping() {}
+  ping() {}
+}
+`,
+    'decoy.js': `export class User {
+  save(item) {
+    return item;
+  }
+}
+
+export class Admin {
+  save(item) {
+    return item;
+  }
+}
+`,
+    'use.js': `import {
+  Base,
+  User,
+  Admin,
+  SeparateA,
+  SeparateB,
+  ShadowUser,
+  StaticOnlyAdmin,
+  DuplicateMethod,
+} from './base.js';
+
+/** @param {User|Admin} actor */
+export function paramUnion(actor) {
+  return actor.save('x');
+}
+
+/** @param {User | Admin | null} actor */
+export function paramNullableUnion(actor) {
+  return actor.save('x');
+}
+
+/** @param {(User|Admin)} actor */
+export function paramParenUnion(actor) {
+  return actor.save('x');
+}
+
+/** @param {Base|Admin} actor */
+export function paramBaseAndSub(actor) {
+  return actor.save('x');
+}
+
+export function localTypedUnion(x) {
+  /** @type {User|Admin} */
+  const actor = x;
+  return actor.save('x');
+}
+
+/** @param {User|StaticOnlyAdmin} actor */
+export function paramStaticShadowInherits(actor) {
+  return actor.save('x');
+}
+
+/** @param {User|Admin} actor */
+export function missingArmMember(actor) {
+  return actor.onlyUser();
+}
+
+/** @param {SeparateA|SeparateB} target */
+export function separateDeclarations(target) {
+  return target.ping();
+}
+
+/** @param {User|ShadowUser} actor */
+export function fieldShadowedArm(actor) {
+  return actor.save('x');
+}
+
+/** @param {SeparateA|DuplicateMethod} target */
+export function duplicateMethodArm(target) {
+  return target.ping();
+}
+
+/** @param {User|Admin} actor */
+export function arityMismatch(actor) {
+  return actor.save('a', 'b');
+}
+
+/** @param {User|UnknownClass} actor */
+export function unknownArm(actor) {
+  return actor.save('x');
+}
+
+/** @param {User|Admin} actor */
+export function nonCallMemberRead(actor) {
+  return actor.onlyUserProp;
+}
+`,
+    'ns-use.js': `import * as models from './base.js';
+
+/** @param {models.User|models.Admin} actor */
+export function paramQualifiedUnion(actor) {
+  return actor.save('x');
+}
+
+/** @param {unknownNs.User|models.Admin} actor */
+export function unknownQualifiedUnion(actor) {
+  return actor.save('x');
+}
+`,
+  });
+
+  const callTargetIds = (source: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((e) => e.source === source)
+      .map((e) => e.rel.targetId);
+
+  it.each([
+    'paramUnion',
+    'paramNullableUnion',
+    'paramParenUnion',
+    'paramBaseAndSub',
+    'localTypedUnion',
+    'paramQualifiedUnion',
+    'paramStaticShadowInherits',
+  ])('links %s to the shared Base.save declaration', (source) => {
+    expect(callTargetIds(source)).toEqual(['Method:base.js:Base.save#1']);
+  });
+
+  it.each([
+    'missingArmMember',
+    'separateDeclarations',
+    'fieldShadowedArm',
+    'duplicateMethodArm',
+    'arityMismatch',
+    'unknownArm',
+    'unknownQualifiedUnion',
+  ])(
+    'suppresses %s when arms diverge, lack the member, mismatch arity, or are unknown',
+    (source) => {
+      expect(callTargetIds(source)).toEqual([]);
+    },
+  );
+
+  it('suppresses property reads on a multi-member union rather than guessing by unique name', () => {
+    const accesses = getRelationships(result(), 'ACCESSES').filter(
+      (e) => e.source === 'nonCallMemberRead',
+    );
+    expect(accesses).toEqual([]);
+  });
+});
