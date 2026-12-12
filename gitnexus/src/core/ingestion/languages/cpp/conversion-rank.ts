@@ -142,10 +142,12 @@ function rankConversion(
   }
   // The lexical binding may retain the namespace that the receiver name omitted.
   const from = qualifiedConversionName(argType, argTypeClass);
-  const to = qualifiedConversionName(paramType, paramTypeClass);
-  if (paramTypeClass?.forwardingReference && from !== to) {
+  // A caller's class T and the template parameter T can have the same spelling.
+  // Even then an exact match requires a deducible forwarding reference.
+  if (paramTypeClass?.forwardingReference) {
     return forwardingReferenceRank(from, paramTypeClass, argTypeClass);
   }
+  const to = qualifiedConversionName(paramType, paramTypeClass);
   const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
   return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);
@@ -165,8 +167,17 @@ function forwardingReferenceRank(
   // Deduction binds the object directly, including pointers and class objects
   // declared outside this file. It does not need a conversion registration.
   if (argument.indirection === 'pointer' && argument.pointerDepth > 0) return 0;
-  if (argument.indirection !== 'value' || !from || from === '?') return Number.NaN;
-  return 0;
+  // A named T& or T&& is an lvalue expression. Its declaration retains the
+  // reference, but deduction uses the expression's recorded category.
+  if (!from || from === '?') return Number.NaN;
+  switch (argument.indirection) {
+    case 'value':
+    case 'lvalue-ref':
+    case 'rvalue-ref':
+      return 0;
+    default:
+      return Number.NaN;
+  }
 }
 
 function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {

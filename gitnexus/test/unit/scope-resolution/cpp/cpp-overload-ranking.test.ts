@@ -917,12 +917,6 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
     expect(cppConversionRank('int', 'int', arg('lvalue'), rvalueRef('int'))).toBe(Infinity);
     expect(cppConversionRank('int', 'int', arg('rvalue'), rvalueRef('int'))).toBe(0);
     expect(cppConversionRank('int', 'int', arg(), rvalueRef('int'))).toBe(0.25);
-    expect(
-      cppConversionRank('int', 'int', arg('lvalue'), {
-        ...rvalueRef('int'),
-        forwardingReference: true,
-      }),
-    ).toBe(0);
     // a named lvalue reference and a call returning one are lvalues
     expect(cppConversionRank('int', 'int', lvalueRef('int'), lvalueRef('int'))).toBe(0);
   });
@@ -954,6 +948,22 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
   it('does not guess when the category is unknown', () => {
     expect(pick([lvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
     expect(pick([rvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
+  });
+
+  it('requires deduction evidence even when a class and a template parameter are both named T', () => {
+    const source = { ...value('T'), valueCategory: 'lvalue' as const };
+    const target: ParameterTypeClass = { ...rvalueRef('T'), forwardingReference: true };
+    const argument = { ...source, singleArgumentDeduction: true as const };
+    const parameter = { ...target, singleArgumentDeduction: true as const };
+    expect(cppConversionRank('T', 'T', source, target)).toBeNaN();
+    expect(cppConversionRank('T', 'T', argument, target)).toBeNaN();
+    expect(cppConversionRank('T', 'T', source, parameter)).toBeNaN();
+    expect(cppConversionRank('T', 'T', argument, parameter)).toBe(0);
+    for (const indirection of ['lvalue-ref', 'rvalue-ref'] as const) {
+      const namedReference = { ...argument, indirection };
+      expect(cppConversionRank('T', 'T', namedReference, parameter)).toBe(0);
+      expect(cppConversionRank('T', 'T', namedReference, target)).toBeNaN();
+    }
   });
 
   it('forwards an external class without requiring a conversion registration', () => {
