@@ -26,6 +26,11 @@ const ROUTE = 'Route:POST /api/v1/admin/seasons/:seasonId/rounds/:roundId/unfina
 
 const SEED = [
   "CREATE (:File {id:'File:client.js', name:'client.js', filePath:'client.js'})",
+  "CREATE (:Function {id:'Function:client.js:request', name:'request', filePath:'client.js'})",
+  "CREATE (:Function {id:'Function:page.js:load', name:'load', filePath:'page.js'})",
+  "CREATE (:Function {id:'Function:other.js:guess', name:'guess', filePath:'other.js'})",
+  "MATCH (p:Function {name:'load'}), (r:Function {name:'request'}) CREATE (p)-[:CodeRelation {type:'CALLS', confidence:1.0, step:0}]->(r)",
+  "MATCH (p:Function {name:'guess'}), (r:Function {name:'request'}) CREATE (p)-[:CodeRelation {type:'CALLS', reason:'global-name-fallback', confidence:0.3, step:0}]->(r)",
   `CREATE (m:Method {id:'${SERVICE}', name:'UnfinalizeRound', filePath:'service/match.go', startLine:4, endLine:6, isExported:true, content:'', description:''})`,
   `CREATE (m:Method {id:'${HANDLER}', name:'UnfinalizeRoundHandle', filePath:'router/match_handler.go', startLine:4, endLine:7, isExported:true, content:'', description:''})`,
   `CREATE (r:Route {id:'${ROUTE}', name:'/api/v1/admin/seasons/:seasonId/rounds/:roundId/unfinalize', filePath:'router/router.go', method:'POST', handlerSymbolId:'${HANDLER}'})`,
@@ -40,6 +45,14 @@ withTestLbugDB(
     let backend: LocalBackend;
     beforeAll(() => {
       backend = (handle as unknown as { _backend: LocalBackend })._backend;
+    });
+
+    it('excludes name-only guesses from indirect HTTP callers and keeps untagged edges', async () => {
+      const result = await backend.callTool('api_impact', {
+        route: '/api/v1/admin/seasons/:seasonId/rounds/:roundId/unfinalize',
+        method: 'POST',
+      });
+      expect(result.indirectConsumers).toEqual([{ name: 'load', file: 'page.js', via: 'request' }]);
     });
 
     it('reads HTTP consumers for a changed handler and a changed callee', async () => {

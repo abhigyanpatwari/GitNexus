@@ -58,7 +58,9 @@ test('range declarations have the Go type of each iteration value in the loop bl
   const result = await runPipelineFromRepo(root, () => {}, {
     onScopeResolved(value) {
       observation = value;
-      for (const file of value.parsedFiles.filter((file) => !file.filePath.includes('/'))) {
+      // The pipeline root is the fixture module. Nested packages test rejection and shadowing.
+      for (const file of value.parsedFiles) {
+        if (file.filePath !== 'ranges.go' && file.filePath !== 'iterators.go') continue;
         for (const scope of file.scopes) {
           for (const [name, type] of scope.typeBindings) {
             if (!Object.hasOwn(expected, name)) continue;

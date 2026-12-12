@@ -7,24 +7,23 @@ import path from 'node:path';
 import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 
-describe('Go imported package identities', () => {
+describe('Go imported package identities', { timeout: 300_000 }, () => {
   let repo: string;
   let result: PipelineResult;
 
-  before(
-    async () => {
-      repo = await mkdtemp(path.join(os.tmpdir(), 'gitnexus-go-package-names-'));
-      const files: Record<string, string> = {
-        'go.mod': 'module example.com/app\n\ngo 1.24\n',
-        'api/v2/handlers.go':
-          'package v2\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
-        'storage/handlers.go':
-          'package endpoints\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
-        'endpoints/handlers.go':
-          'package competing\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
-        'aliased/handlers.go':
-          'package original\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
-        'routes.go': `package app
+  before(async () => {
+    repo = await mkdtemp(path.join(os.tmpdir(), 'gitnexus-go-package-names-'));
+    const files: Record<string, string> = {
+      'go.mod': 'module example.com/app\n\ngo 1.24\n',
+      'api/v2/handlers.go':
+        'package v2\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
+      'storage/handlers.go':
+        'package endpoints\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
+      'endpoints/handlers.go':
+        'package competing\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
+      'aliased/handlers.go':
+        'package original\nimport "github.com/gin-gonic/gin"\nfunc Handle(*gin.Context) {}\n',
+      'routes.go': `package app
 import (
   "github.com/gin-gonic/gin"
   "example.com/app/api/v2"
@@ -43,12 +42,10 @@ func CallDeclared() { endpoints.Handle(nil) }
 func CallCompeting() { competing.Handle(nil) }
 func CallAlias() { renamed.Handle(nil) }
 `,
-      };
-      writeFixtureRepo(repo, files);
-      result = await runPipelineFromRepo(repo, () => {}, {});
-    },
-    { timeout: 300_000 },
-  );
+    };
+    writeFixtureRepo(repo, files);
+    result = await runPipelineFromRepo(repo, () => {}, {});
+  });
 
   after(async () => {
     if (repo) await rm(repo, { recursive: true, force: true });

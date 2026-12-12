@@ -10980,10 +10980,11 @@ export class LocalBackend {
         `
         MATCH (caller)-[r:CodeRelation]->(via)
         WHERE r.type = 'CALLS' AND list_contains($viaIds, via.id)
+          AND (r.reason IS NULL OR r.reason <> $fallback)
         RETURN DISTINCT via.id AS viaId, via.name AS viaName,
                caller.name AS callerName, caller.filePath AS callerFile
       `,
-        { viaIds },
+        { viaIds, fallback: GLOBAL_NAME_FALLBACK_REASON },
       );
       for (const row of rows) {
         const viaId = row.viaId ?? row[0];

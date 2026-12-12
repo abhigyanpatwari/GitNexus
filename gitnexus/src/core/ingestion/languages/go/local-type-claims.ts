@@ -70,7 +70,8 @@ function localTypeName(spec: SyntaxNode): SyntaxNode | null {
   return spec.childForFieldName('name');
 }
 
-/** Both local definitions and aliases claim their spelling from the identifier on.
+/** Go spec, Declarations and scope, rule 8: a local type begins at the
+ * identifier in its TypeSpec, so its own RHS may recursively name it.
  * Neither lets a package namesake supply the receiver's method set. */
 function localGoTypeNameClaims(scope: SyntaxNode): Capture | undefined {
   const statements = scope.namedChildren.find((child) => child.type === 'statement_list');

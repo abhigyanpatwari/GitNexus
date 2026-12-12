@@ -25,7 +25,10 @@ export function recordGoReceiverCalls(
   for (const call of root.descendantsOfType('call_expression')) {
     const inner = call.childForFieldName('function')?.childForFieldName('operand');
     if (inner?.type !== 'call_expression') continue;
-    const callee = inner.childForFieldName('function');
+    // A single type argument in Make[T]() parses as indexing the package selector.
+    const fn = inner.childForFieldName('function');
+    const callee = fn?.type === 'index_expression' ? fn.childForFieldName('operand') : fn;
+    if (callee?.type !== 'selector_expression') continue;
     const ns = callee?.childForFieldName('operand');
     const member = callee?.childForFieldName('field');
     if (ns?.type !== 'identifier' || !namespaces.has(ns.text) || !member) continue;

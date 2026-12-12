@@ -37,6 +37,15 @@ function call(target: CalleeTarget, functionName = 'request'): FetchWrapperCall 
 }
 
 describe('fetch wrapper target classification', () => {
+  it('only uses member name evidence when an options forwarder is unambiguous', () => {
+    const member = { ...call({ kind: 'member' }, 'api.request'), optionsCall: 'wrapper' as const };
+    const forward = definition('send', { functionName: 'api.request', forwardsOptions: true });
+    expect(buildFetchWrapperIndex([forward]).urlsForCall(member)).toEqual(['/api/items']);
+    const stringWrapper = definition('fetch', { functionName: 'api.request', seed: true });
+    expect(buildFetchWrapperIndex([forward, stringWrapper]).urlsForCall(member)).toEqual([]);
+    expect(buildFetchWrapperIndex([stringWrapper]).urlsForCall(member)).toEqual([]);
+  });
+
   it('preserves configured opaque clients when their bodies have no proven HTTP sink', () => {
     const index = buildFetchWrapperIndex(
       [

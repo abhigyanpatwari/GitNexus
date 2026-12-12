@@ -8,6 +8,7 @@ import { EnclosingCallableIndex } from '../../enclosing-callable.js';
 
 interface NamedSite {
   name: string;
+  /** Zero-based, matching EnclosingCallableIndex and the graph's callable spans. */
   line: number;
 }
 export interface MiniProgramFacts {
@@ -85,7 +86,11 @@ export function linkMiniProgramCalls(
   const spans = new EnclosingCallableIndex(graph, siteFiles);
   for (const [file, calls] of consumers) {
     let dir = path.posix.dirname(file);
-    while (!apps.has(dir) && dir !== '.') dir = path.posix.dirname(dir);
+    while (!apps.has(dir)) {
+      const parent = path.posix.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
     const app = apps.get(dir);
     if (!app) continue;
     for (const call of calls) {

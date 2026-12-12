@@ -47,26 +47,23 @@ const routeView = (result: PipelineResult): string[] => {
   return out;
 };
 
-describe('wrapper-package gin route ingestion', () => {
+describe('wrapper-package gin route ingestion', { timeout: 300_000 }, () => {
   let configured: PipelineResult;
   let unconfigured: PipelineResult;
 
-  before(
-    async () => {
-      [configured, unconfigured] = await Promise.all([
-        runPipelineFromRepo(FIXTURE, () => {}, {
-          routeHookConfig: {
-            routeFrameworkAliases: [
-              { importPath: 'example.com/infra/pkg', type: 'Engine', framework: 'gin' },
-            ],
-            routeHandlerWrappers: ['common.Wrapper', 'common.WrapperWithSuccessCode'],
-          },
-        }),
-        runPipelineFromRepo(FIXTURE, () => {}, {}),
-      ]);
-    },
-    { timeout: 300_000 },
-  );
+  before(async () => {
+    [configured, unconfigured] = await Promise.all([
+      runPipelineFromRepo(FIXTURE, () => {}, {
+        routeHookConfig: {
+          routeFrameworkAliases: [
+            { importPath: 'example.com/infra/pkg', type: 'Engine', framework: 'gin' },
+          ],
+          routeHandlerWrappers: ['common.Wrapper', 'common.WrapperWithSuccessCode'],
+        },
+      }),
+      runPipelineFromRepo(FIXTURE, () => {}, {}),
+    ]);
+  });
 
   it('emits prefixed routes and resolves wrapped handlers when configured', () => {
     assert.deepEqual(routeView(configured), [

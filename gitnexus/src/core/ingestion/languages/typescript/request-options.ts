@@ -1,5 +1,18 @@
 import type { SyntaxNode } from 'tree-sitter';
 import type { LexicalBindings } from '../../route-extractors/lexical-bindings.js';
+import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+
+/** Compare the runtime property name, including escaped and shorthand overrides. */
+function optionKey(field: SyntaxNode): string | undefined {
+  const key =
+    field.type === 'shorthand_property_identifier'
+      ? field
+      : (field.childForFieldName('key') ?? field.childForFieldName('name'));
+  if (!key || key.type === 'computed_property_name') return undefined;
+  return key.type === 'string'
+    ? (decodeStringLiteral(key.text) ?? undefined)
+    : decodeIdentifierEscapes(key.text);
+}
 
 export function isPlatformRequest(callee: SyntaxNode | null, bindings: LexicalBindings) {
   const owner = callee?.childForFieldName('object');
@@ -16,11 +29,10 @@ export function optionValue(options: SyntaxNode, name: string): SyntaxNode | und
   for (let i = options.namedChildCount - 1; i >= 0; i--) {
     const field = options.namedChild(i);
     if (!field) continue;
-    const key = field.childForFieldName('key') ?? field.childForFieldName('name');
-    if (field.type === 'spread_element' || key?.type === 'computed_property_name') break;
-    if (key?.text.replace(/^['"]|['"]$/g, '') === name)
-      return field.childForFieldName('value') ?? undefined;
-    if (field.type === 'shorthand_property_identifier' && field.text === name) break;
+    if (field.type === 'comment') continue;
+    const key = optionKey(field);
+    if (key === undefined) break;
+    if (key === name) return field.childForFieldName('value') ?? undefined;
   }
   return undefined;
 }
@@ -46,10 +58,10 @@ export function forwardedOptions(options: SyntaxNode | undefined): SyntaxNode | 
   for (const field of options.namedChildren.reverse()) {
     if (field.type === 'spread_element')
       return field.namedChild(0)?.text === receiver.text ? receiver : undefined;
-    const key = field.childForFieldName('key') ?? field.childForFieldName('name');
-    if (key?.type === 'computed_property_name') return undefined;
-    if (field.type === 'shorthand_property_identifier' && field.text === 'method') return undefined;
-    if (key?.text.replace(/^['"]|['"]$/g, '') === 'method')
+    if (field.type === 'comment') continue;
+    const key = optionKey(field);
+    if (key === undefined) return undefined;
+    if (key === 'method')
       return field.childForFieldName('value')?.text === receiver.text + '.method'
         ? receiver
         : undefined;

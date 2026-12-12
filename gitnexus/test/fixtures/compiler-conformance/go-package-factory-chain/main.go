@@ -4,6 +4,7 @@ import "example.com/factory/pkg"
 
 func fresh() {
 	pkg.New().Do()
+	pkg.Make[int]().Do()
 }
 
 func shadowedByMethod() {

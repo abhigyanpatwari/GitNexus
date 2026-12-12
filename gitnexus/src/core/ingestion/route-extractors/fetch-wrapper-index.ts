@@ -14,6 +14,7 @@ import {
 interface NameGroup {
   remainingCarriers: number;
   hasWrapper: boolean;
+  allForwardOptions: boolean;
   dependents: number[];
 }
 
@@ -77,10 +78,12 @@ export function buildFetchWrapperIndex(
     if (group) {
       group.remainingCarriers++;
       group.hasWrapper ||= definition.seed;
+      group.allForwardOptions &&= definition.forwardsOptions === true;
     } else {
       names.set(definition.functionName, {
         remainingCarriers: 1,
         hasWrapper: definition.seed,
+        allForwardOptions: definition.forwardsOptions === true,
         dependents: [],
       });
     }
@@ -292,6 +295,8 @@ export function buildFetchWrapperIndex(
     if (call.optionsCall === 'platform') return literal;
     if (call.optionsCall === 'wrapper') {
       if (configured.has(call.functionName)) return literal;
+      if (call.target.kind === 'member')
+        return names.get(call.functionName)?.allForwardOptions ? literal : [];
       if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import') return [];
       const bound = targetDefinition(call.filePath, call.functionName, call.target);
       return bound != null && defs[bound].forwardsOptions ? literal : [];

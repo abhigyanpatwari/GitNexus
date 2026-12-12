@@ -51,6 +51,24 @@ for (const [name, grammar, provider] of grammars) {
   describe(`${name} fetch wrapper calls`, () => {
     const { context, extract } = harness(grammar, provider);
 
+    it('uses the effective URL and verb when later option keys contain escapes', () => {
+      const source = String.raw`wx.request({url:'/old', u\u0072l:'/new', method:'GET', 'meth\x6fd':'POST'})`;
+      expect(extract(source)).toMatchObject([{ fetchURL: '/new', httpMethod: 'POST' }]);
+    });
+
+    it.each([
+      'options.url = "/other"',
+      'options["method"] = "POST"',
+      'delete options.url',
+      'Object.assign(options, {url:"/other"})',
+      'const alias = options; alias.url = "/other"',
+    ])('refuses to forward mutated options through %s', (write) => {
+      const { root, context: ctx } = context(
+        `function send(options) { ${write}; wx.request(options); }`,
+      );
+      expect(ctx.facts(root.firstNamedChild!)?.forwardsOptions).not.toBe(true);
+    });
+
     it.each([
       {
         shape: 'a parameter-independent refresh alongside a URL fetch',

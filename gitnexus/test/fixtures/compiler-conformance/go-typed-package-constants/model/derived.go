@@ -5,8 +5,8 @@ const (
 	Next, Last
 )
 
-const Converted = T(4)
-const Alias = Last
+const Converted = (T(4))
+const Alias = (( /* keep the type */ Last))
 
 const (
 	UntypedFirst = iota

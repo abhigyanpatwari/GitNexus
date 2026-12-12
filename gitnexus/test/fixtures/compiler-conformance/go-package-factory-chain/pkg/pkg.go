@@ -6,6 +6,8 @@ func (t *Thing) Do() int { return 1 }
 
 func New() *Thing { return &Thing{} }
 
+func Make[T any]() *Thing { return &Thing{} }
+
 type Gadget struct{}
 
 func (g *Gadget) Spin() {}

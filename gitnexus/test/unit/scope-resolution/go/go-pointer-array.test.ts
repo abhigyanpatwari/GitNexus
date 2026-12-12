@@ -1,5 +1,14 @@
 import { expect, it } from 'vitest';
+import { splitTopLevelGoList } from '../../../../src/core/ingestion/languages/go/generic-type-parameters.js';
 import { goScopeResolver } from '../../../../src/core/ingestion/languages/go/scope-resolver.js';
+
+it('ignores commas and brackets in comments and literals inside a Go type list', () => {
+  expect(splitTopLevelGoList('T /* ] [ , */ any, U [len("],")]int, V // ,\n any')).toEqual([
+    'T /* ] [ , */ any',
+    'U [len("],")]int',
+    'V // ,\n any',
+  ]);
+});
 
 it('does not treat pointers to slices or maps as directly indexable', () => {
   const element = (type: string) => goScopeResolver.elementTypeOf?.(type, { kind: 'index' });

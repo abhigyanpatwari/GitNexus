@@ -144,7 +144,7 @@ export function splitTopLevelGoList(text: string): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
-  for (let i = 0; i < text.length; i += 1) {
+  for (const i of goDelimiters(text, 0)) {
     const ch = text[i];
     if (ch === '[' || ch === '{' || ch === '(') depth += 1;
     else if (ch === ']' || ch === '}' || ch === ')') depth -= 1;

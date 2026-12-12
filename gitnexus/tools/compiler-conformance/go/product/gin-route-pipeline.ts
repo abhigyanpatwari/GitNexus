@@ -31,15 +31,12 @@ interface RouteView {
   readonly handlerFile: string;
 }
 
-describe('gin / echo route ingestion pipeline', () => {
+describe('gin / echo route ingestion pipeline', { timeout: 300_000 }, () => {
   let result: PipelineResult;
 
-  before(
-    async () => {
-      result = await runPipelineFromRepo(FIXTURE, () => {}, {});
-    },
-    { timeout: 300_000 },
-  );
+  before(async () => {
+    result = await runPipelineFromRepo(FIXTURE, () => {}, {});
+  });
 
   /**
    * Unresolved fields are stringified rather than branched on, so a route that

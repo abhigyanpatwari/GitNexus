@@ -191,22 +191,15 @@ async function runBenchmark(
 
   const heapSampler = startHeapSampler();
 
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   try {
     const start = Date.now();
-    const result = await Promise.race([
-      runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true }),
-      new Promise<never>((_, reject) => {
-        // Hold the handle so the winning (pipeline) path can cancel it in the
-        // finally — otherwise the timer lingers for up to budgetMs and its
-        // late rejection surfaces as an unhandled promise rejection.
-        timeoutHandle = setTimeout(
-          () => reject(new Error(`Pipeline exceeded ${budgetMs}ms at ${fileCount} files`)),
-          budgetMs,
-        );
-      }),
-    ]);
+    // Await shutdown before removing the fixture, even when the budget expires.
+    const result = await runPipelineFromRepo(dir, () => {}, {
+      skipGraphPhases: true,
+      signal: AbortSignal.timeout(budgetMs),
+    });
     const elapsedMs = Date.now() - start;
+    assert.ok(elapsedMs <= budgetMs, `Pipeline exceeded ${budgetMs}ms at ${fileCount} files`);
 
     return {
       fileCount,
@@ -218,7 +211,6 @@ async function runBenchmark(
       edgeCount: result.graph.relationshipCount,
     };
   } finally {
-    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
     clearInterval(heapSampler.timer);
     fs.rmSync(dir, { recursive: true, force: true });
   }

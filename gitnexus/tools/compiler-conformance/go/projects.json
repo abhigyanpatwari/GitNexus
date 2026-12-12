@@ -44,7 +44,7 @@
     "go-namespace-visibility": 11,
     "go-new-builtin": 2,
     "go-nullable-receiver": 6,
-    "go-package-factory-chain": 7,
+    "go-package-factory-chain": 10,
     "go-package-variable-alias": 4,
     "go-parent-resolution": 0,
     "go-pkg": 7,

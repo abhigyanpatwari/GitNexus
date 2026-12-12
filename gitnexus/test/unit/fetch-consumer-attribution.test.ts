@@ -10,10 +10,29 @@ import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import type { KnowledgeGraph } from '../../src/core/graph/types.js';
 import { processNextjsFetchRoutes } from '../../src/core/ingestion/call-processor.js';
+import { linkMiniProgramCalls } from '../../src/core/ingestion/languages/typescript/mini-program.js';
 import type { ExtractedFetchCall } from '../../src/core/ingestion/workers/parse-worker.js';
 
 const FILE = 'src/client.ts';
 const REPOS = new Map([['/api/repos', ['GET /api/repos']]]);
+
+it('joins zero-based app methods and stops at the root for unrelated absolute paths', () => {
+  const graph = createKnowledgeGraph();
+  addCallable(graph, 'Method:app:refresh', 0, 0, 'Method', '/project/app.js');
+  addCallable(graph, 'Method:page:onLoad', 1, 1, 'Method', '/project/pages/list.js');
+  const calls = [{ name: 'refresh', line: 1 }];
+  linkMiniProgramCalls(graph, [
+    {
+      filePath: '/project/app.js',
+      facts: { mini: { appMethods: [{ name: 'refresh', line: 0 }], calls: [] } },
+    },
+    { filePath: '/project/pages/list.js', facts: { mini: { appMethods: [], calls } } },
+    { filePath: '/elsewhere/page.js', facts: { mini: { appMethods: [], calls } } },
+  ]);
+  expect([...graph.iterRelationshipsByType('CALLS')]).toMatchObject([
+    { sourceId: 'Method:page:onLoad', targetId: 'Method:app:refresh' },
+  ]);
+});
 
 function addCallable(
   graph: KnowledgeGraph,

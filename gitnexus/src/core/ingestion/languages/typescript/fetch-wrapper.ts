@@ -206,6 +206,7 @@ const MEMBER_WRITERS: ReadonlySet<string> = new Set([
   'Object.defineProperties',
   'Reflect.set',
   'Reflect.defineProperty',
+  'Reflect.deleteProperty',
 ]);
 const SKIPPED_TYPES: ReadonlySet<string> = new Set([
   'comment',
@@ -225,6 +226,7 @@ const INSPECTED_TYPES: ReadonlySet<string> = new Set([
   'assignment_expression',
   'augmented_assignment_expression',
   'update_expression',
+  'unary_expression',
   'for_in_statement',
   'export_statement',
   'export_specifier',
@@ -697,6 +699,7 @@ export function createFetchWrapperContext(
   // `Object.assign(globalThis, { … })`. What such a name holds is partly the
   // file's own writing, a path as well as an origin.
   const writtenRoots = new Map<string, number>();
+  const mutatedOptions = new Set<string>();
   const firstWrite = (map: Map<string, number>, key: string, at: number) => {
     map.set(key, Math.min(at, map.get(key) ?? Infinity));
   };
@@ -770,6 +773,10 @@ export function createFetchWrapperContext(
       object = unwrap(object.childForFieldName('object'));
     }
     if (object?.type === 'identifier') {
+      if (key === '*' || key === 'url' || key === 'method') {
+        const id = stableBinding(object, false);
+        if (id) mutatedOptions.add(id);
+      }
       recordNamedWrite(object.text, key, at);
       return;
     }
@@ -1207,6 +1214,10 @@ export function createFetchWrapperContext(
       case 'update_expression':
         visitWrite(node, frame.region === rootRegion);
         break;
+      case 'unary_expression':
+        if (node.childForFieldName('operator')?.text === 'delete')
+          writtenThrough(node.childForFieldName('argument'), frame.region === rootRegion);
+        break;
       case 'import_alias':
         visitImportAlias(node);
         break;
@@ -1387,6 +1398,14 @@ export function createFetchWrapperContext(
   }
   const directSeeds = new Set<Region>();
   const optionSinks = new Map<string, Region[]>();
+  // Propagate writes through direct aliases by lexical identity. Iterating the
+  // growing set visits each binding once, including aliases of aliases.
+  for (const id of mutatedOptions) {
+    const value = unwrap(bindingValues.get(id) ?? null);
+    if (value?.type !== 'identifier') continue;
+    const origin = stableBinding(value, false);
+    if (origin) mutatedOptions.add(origin);
+  }
   const parameterCalls = new Map<string, CallEvidence[]>();
   const indexRegionCall = (owner: Region, call: Node) => {
     const callee = unwrap(call.childForFieldName('function'));
@@ -1399,7 +1418,7 @@ export function createFetchWrapperContext(
     if (isPlatformRequest(callee, bindings)) {
       const options = forwardedOptions(argument);
       const binding = options && stableBinding(options);
-      if (binding && !invalid.has(binding)) {
+      if (binding && !invalid.has(binding) && !mutatedOptions.has(binding)) {
         const sinks = optionSinks.get(binding) ?? [];
         sinks.push(owner);
         optionSinks.set(binding, sinks);

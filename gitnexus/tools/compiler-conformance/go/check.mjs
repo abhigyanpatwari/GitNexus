@@ -230,7 +230,6 @@ export function extractGitNexusGoSnapshot(result, observation) {
   }
   registerFallbackDeclarations(result.graph, state);
 
-  const callsSites = collectCallSites(observation, state.defCanonicalById);
   const fileIdToRel = collectFileIds(result.graph);
   const relOut = {
     callEdges: [],
@@ -259,7 +258,7 @@ export function extractGitNexusGoSnapshot(result, observation) {
     methodOwners: relOut.methodOwners,
     callReport: {
       producer: 'GitNexus Go analysis',
-      sites: callsSites,
+      sites: collectCallSites(observation, state.defCanonicalById),
       edges: relOut.callEdges,
     },
     publishedSites: relOut.publishedSites,

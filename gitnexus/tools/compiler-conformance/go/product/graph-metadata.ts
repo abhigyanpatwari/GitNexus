@@ -32,6 +32,10 @@ describe('Go call resolution with arity filtering', () => {
   it('resolves main → WriteAudit to internal/onearg/log.go via arity narrowing', () => {
     const calls = getRelationships(result, 'CALLS');
     assert.equal(calls.length, 1);
+    assert.equal(calls[0].source, 'main');
+    assert.equal(calls[0].sourceFilePath, 'cmd/main.go');
+    assert.equal(calls[0].target, 'WriteAudit');
+    assert.equal(calls[0].targetFilePath, 'internal/onearg/log.go');
     assert.equal(calls[0].rel.reason, 'import-resolved');
   });
 });

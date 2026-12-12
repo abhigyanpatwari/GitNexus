@@ -67,6 +67,7 @@ const GO_SCOPE_QUERY = `
 
 ;; A package type defined from a named type has its own method set. Its
 ;; type_spec declares the owner without opening a class-body scope.
+;; The Go grammar gives aliases (type A = B) a separate type_alias node.
 (source_file (type_declaration
   (type_spec name: (type_identifier) @declaration.name
     type: [(type_identifier) (qualified_type)] @declaration.field-type) @declaration.class))
@@ -235,6 +236,15 @@ const GO_SCOPE_QUERY = `
   function: (selector_expression
     operand: (_) @reference.receiver
     field: (field_identifier) @reference.name)) @reference.call.member
+
+;; A single named type argument in pkg.Make[T]() can parse as an index.
+;; Preserve the whole call range so a chained call can find its producer.
+(call_expression
+  function: (index_expression
+    operand: (selector_expression
+      operand: (identifier) @reference.receiver
+      field: (field_identifier) @reference.name)
+    index: (identifier))) @reference.call.member
 
 ;; References — constructor calls (T{})
 (composite_literal

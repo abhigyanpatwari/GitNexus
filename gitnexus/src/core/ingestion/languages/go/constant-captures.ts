@@ -33,6 +33,11 @@ function constantName(node: SyntaxNode, kind: 'type' | 'alias'): ConstantInitial
 }
 
 function constantInitializer(node: SyntaxNode): ConstantInitializer | undefined {
+  while (node.type === 'parenthesized_expression') {
+    const inner = node.namedChildren.find((child) => child.type !== 'comment');
+    if (!inner) return undefined;
+    node = inner;
+  }
   if (node.type !== 'call_expression') return constantName(node, 'alias');
   // The conversion refiner proves the callee, arity and operand at this exact range.
   return { kind: 'conversion', range: sourceRangeKey(syntheticCapture('', node, '').range) };

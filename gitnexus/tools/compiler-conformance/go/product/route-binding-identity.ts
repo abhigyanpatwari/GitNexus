@@ -6,24 +6,23 @@ import path from 'node:path';
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 
-describe('Go route declaration identity through ingestion', () => {
+describe('Go route declaration identity through ingestion', { timeout: 300_000 }, () => {
   let repo: string;
   let result: PipelineResult;
-  before(
-    async () => {
-      repo = await mkdtemp(path.join(os.tmpdir(), 'gitnexus-go-binding-'));
-      await mkdir(path.join(repo, 'handlers'));
-      await writeFile(path.join(repo, 'go.mod'), 'module example.com/bindings\n\ngo 1.24\n');
-      await writeFile(
-        path.join(repo, 'handlers', 'handler.go'),
-        `package handlers
+  before(async () => {
+    repo = await mkdtemp(path.join(os.tmpdir(), 'gitnexus-go-binding-'));
+    await mkdir(path.join(repo, 'handlers'));
+    await writeFile(path.join(repo, 'go.mod'), 'module example.com/bindings\n\ngo 1.24\n');
+    await writeFile(
+      path.join(repo, 'handlers', 'handler.go'),
+      `package handlers
 import "github.com/gin-gonic/gin"
 func Do(*gin.Context) {}
 `,
-      );
-      await writeFile(
-        path.join(repo, 'routes.go'),
-        `package routes
+    );
+    await writeFile(
+      path.join(repo, 'routes.go'),
+      `package routes
 import (
   "github.com/gin-gonic/gin"
   "example.com/bindings/handlers"
@@ -66,11 +65,9 @@ func Independent(r *gin.Engine) {
   r.GET("/independent", h.Do)
 }
 `,
-      );
-      result = await runPipelineFromRepo(repo, () => {}, {});
-    },
-    { timeout: 300_000 },
-  );
+    );
+    result = await runPipelineFromRepo(repo, () => {}, {});
+  });
   after(async () => {
     if (repo) await rm(repo, { recursive: true, force: true });
   });

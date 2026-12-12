@@ -5,6 +5,17 @@ const tagNames = (matches: readonly Record<string, unknown>[]) =>
   matches.flatMap((m) => Object.keys(m));
 
 describe('Go scope captures — smoke', () => {
+  it('only gives a new method owner to a defined type in a mixed type block', () => {
+    const matches = emitGoScopeCaptures(
+      'package p\ntype (\n Defined int\n Alias = Defined\n Imported = pkg.T\n)\n',
+      'owners.go',
+    );
+    expect(
+      matches.filter((m) => m['@declaration.class']).map((m) => m['@declaration.name']?.text),
+    ).toEqual(['Defined']);
+    expect(tagNames(matches)).not.toContain('@scope.class');
+  });
+
   it('emits grouped imports once per import spec', () => {
     const src = `
 package main
