@@ -85,6 +85,10 @@ class MemberResults {
       const name = canonicalSimpleName(def.qualifiedName);
       this.typeCounts.set(name, (this.typeCounts.get(name) ?? 0) + 1);
     }
+    this.indexMembers(file);
+  }
+
+  private indexMembers(file: ParsedFile): void {
     for (const scope of file.scopes) {
       for (const def of scope.ownedDefs) {
         this.add(def, { file, scope: scope.id });
@@ -126,21 +130,29 @@ class MemberResults {
     return this.typeParts.get(key);
   }
 
+  private directBases(part: SymbolDefinition, multipart: boolean) {
+    const location = this.declaredTypes.get(part.nodeId);
+    const facts = location && typeFactsAt(part, location);
+    if (!location || !facts || (multipart && !facts.partial)) return undefined;
+    const groups: (readonly SymbolDefinition[])[] = [];
+    for (const base of facts.bases ?? []) {
+      if (base === 'object') continue;
+      const group = this.parts(base, location);
+      if (!group?.length) return undefined;
+      if (part.type !== 'Interface' && group[0].type === 'Interface') continue;
+      groups.push(group);
+    }
+    return groups;
+  }
+
   /** Follow one proven class base, looking up each spelling where that part was declared.
    * A nearer declaration hides deeper members, including when its value is inaccessible. */
   private baseParts(parts: readonly SymbolDefinition[]): readonly SymbolDefinition[] | undefined {
     const parents = new Map<string, readonly SymbolDefinition[]>();
     for (const part of parts) {
-      const location = this.declaredTypes.get(part.nodeId);
-      const facts = location && typeFactsAt(part, location);
-      if (!location || !facts || (parts.length > 1 && !facts.partial)) return undefined;
-      for (const base of facts.bases ?? []) {
-        if (base === 'object') continue;
-        const group = this.parts(base, location);
-        if (!group?.length) return undefined;
-        if (part.type !== 'Interface' && group[0].type === 'Interface') continue;
-        parents.set(group[0].nodeId, group);
-      }
+      const groups = this.directBases(part, parts.length > 1);
+      if (!groups) return undefined;
+      for (const group of groups) parents.set(group[0].nodeId, group);
     }
     if (parents.size > 1) return undefined;
     return parents.values().next().value ?? [];

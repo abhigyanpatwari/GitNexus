@@ -11,6 +11,7 @@ import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
   invocationFacts,
+  invocationTypeArguments,
   invocationTypeNames,
   scalarMemberOf,
   type ExtensionArgument,
@@ -346,6 +347,13 @@ function methodFit(method: SymbolDefinition, part: SymbolDefinition, ctx: Lookup
   }).fit;
 }
 
+function invocationMethods(part: SymbolDefinition, ctx: Lookup) {
+  const methods = ctx.model.methods.lookupAllByOwner(part.nodeId, ctx.site.name);
+  const explicit = invocationTypeArguments(ctx.scopes, ctx.site);
+  if (!explicit) return methods;
+  return methods.filter((method) => method.typeParameters?.length === explicit.length);
+}
+
 function methodsAtLevel(
   parts: readonly SymbolDefinition[],
   ctx: Lookup,
@@ -354,7 +362,7 @@ function methodsAtLevel(
   let foundMethods = false;
   let proven = false;
   for (const part of parts) {
-    for (const method of ctx.model.methods.lookupAllByOwner(part.nodeId, ctx.site.name)) {
+    for (const method of invocationMethods(part, ctx)) {
       const access = accessible(method, part, ctx);
       if (access === undefined)
         return {
@@ -430,7 +438,7 @@ function hasReceiverEvent(ctx: Lookup): boolean {
  * of its signatures accepts these arguments. */
 export function lookupInvocationMember(ctx: Lookup): Decision {
   if (ctx.onlyEvents && !hasReceiverEvent(ctx)) return undefined;
-  let hideFields = false;
+  let hideFields = invocationTypeArguments(ctx.scopes, ctx.site) !== undefined;
   for (const level of ctx.hierarchy.levels) {
     const field = !hideFields && fieldsAtLevel(level, ctx);
     if (field) return field;

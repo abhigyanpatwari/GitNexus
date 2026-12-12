@@ -704,6 +704,18 @@ function staticImportClass(path: string, buckets: ReadonlyMap<string, NamespaceB
     ?.classDefs.find((def) => simpleTypeOrMemberName(def) === name);
 }
 
+function staticImportName(
+  member: SymbolDefinition,
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  if (member.ownerId !== owner.nodeId) return undefined;
+  if (member.type !== 'Method' && member.type !== 'Function') return undefined;
+  // Extension methods imported with using static are only visible in receiver lookup.
+  if (signatureOf(member, indexes)) return undefined;
+  return simpleTypeOrMemberName(member);
+}
+
 /** Per-import, append only to the mutable augmentation channel. Seed each
  * name's de-duplication set once, even across repeated imports. */
 function importStaticMethods(
@@ -719,12 +731,7 @@ function importStaticMethods(
     const owner = staticImportClass(path, buckets);
     if (!owner) continue;
     for (const member of fileByPath.get(owner.filePath)?.localDefs ?? []) {
-      if ((member as { ownerId?: string }).ownerId !== owner.nodeId) continue;
-      if (member.type !== 'Method' && member.type !== 'Function') continue;
-      // A using static directive introduces extension methods for receiver
-      // lookup only. They cannot be invoked by their bare name.
-      if (signatureOf(member, indexes)) continue;
-      const name = simpleTypeOrMemberName(member);
+      const name = staticImportName(member, owner, indexes);
       if (!name) continue;
       const bindings = getAugmentationBucket(augmentations, scopeId, name);
       appendBindingOnce(seenByName, name, bindings, {

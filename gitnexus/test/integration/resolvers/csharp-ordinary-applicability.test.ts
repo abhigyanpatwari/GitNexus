@@ -185,23 +185,43 @@ describe('C# ordinary method applicability', () => {
   });
 });
 
-describe.each([
-  ['ExplicitValid', ['Bare', 'Self', 'Base', 'Peer', 'Conditional', 'Qualified']],
-  ['ExplicitInvalid', ['Constraint', 'Arity', 'NonGeneric']],
-] as const)('C# explicit method type arguments in %s', (source, callers) => {
-  const result = useFixture('csharp-' + source, { 'Generic.cs': fixture(source) });
-  it.each([...callers])('%s retains a reason for unproven type arguments', (caller) => {
+describe('C# explicit method type arguments', () => {
+  const valid = useFixture('csharp-ExplicitValid', { 'Generic.cs': fixture('ExplicitValid') });
+  const invalid = useFixture('csharp-ExplicitInvalid', {
+    'Generic.cs': fixture('ExplicitInvalid'),
+  });
+
+  it.each([
+    ['Self', 'BaseGeneric.Mark'],
+    ['Peer', 'BaseGeneric.Mark'],
+    ['Conditional', 'BaseGeneric.Mark'],
+    ['Qualified', 'GenericCalls.Static'],
+  ])('%s resolves a receiver with proven type arguments', (caller, target) => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([`Method:Generic.cs:${target}#1`]);
+    expect(
+      valid().resolutionOutcomes?.filter(
+        (outcome) =>
+          outcome.kind === 'suppressed' && outcome.callerId?.includes('.' + caller + '#'),
+      ),
+    ).toEqual([]);
+  });
+
+  // Bare and base-qualified calls remain unproven, even though Roslyn
+  // accepts them. The other three calls fail overload resolution.
+  it.each([
+    ['Bare', valid, 'csharp-explicit-type-arguments'],
+    ['Base', valid, 'csharp-argument-conversion-unproven'],
+    ['Constraint', invalid, 'csharp-explicit-type-arguments'],
+    ['Arity', invalid, 'csharp-explicit-method-type-arguments'],
+    ['NonGeneric', invalid, 'csharp-explicit-method-type-arguments'],
+  ] as const)('%s retains its refusal reason', (caller, result, detail) => {
     const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.source === caller);
     expect(calls).toEqual([]);
     const outcomes = result().resolutionOutcomes?.filter(
       (outcome) => outcome.kind === 'suppressed' && outcome.callerId?.includes('.' + caller + '#'),
     );
-    expect(outcomes).toEqual([
-      expect.objectContaining({
-        reason: 'overload-unknown',
-        detail: 'csharp-explicit-type-arguments',
-      }),
-    ]);
+    expect(outcomes).toEqual([expect.objectContaining({ reason: 'overload-unknown', detail })]);
   });
 });
 

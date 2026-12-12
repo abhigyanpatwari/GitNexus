@@ -30,6 +30,7 @@ import {
   hasInvocationEvent,
   invocationFacts,
   invocationTypeNames,
+  invocationTypeArguments,
   signatureOf,
   valueTypeOf,
   type ExtensionArgument,
@@ -796,6 +797,7 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
 interface CallEvidence {
   args: readonly ExtensionArgument[];
   argumentShapes: ReferenceSite['argumentTypeClasses'];
+  typeArguments?: readonly string[];
   scope: ScopeId;
   path: string;
   owner?: SymbolDefinition;
@@ -814,7 +816,7 @@ function checkCandidate(
   if (signature.privateMember && !insideOwner(def, call.scope, call.scopes)) return undefined;
   const receiver = receiverMatch(candidate, call);
   if (receiver.fit === 'no') return undefined;
-  const generic = genericArguments(def, signature, call.args);
+  const generic = genericArguments(def, signature, call.args, call.typeArguments);
   if (generic.fit === 'no') return undefined;
   const { fit, types } = matchExtensionArguments(call.args, generic.params, {
     caller: call.scope,
@@ -1024,7 +1026,8 @@ export const resolveCsharpArrayMember: NonNullable<
   if (!path) return undefined;
   const args = site.arity === 0 ? [] : extensionArguments(scopes, path, site);
   if (!args) return undefined;
-  if (arrayInstanceMember(name, args))
+  const typeArguments = invocationTypeArguments(scopes, site);
+  if (!typeArguments && arrayInstanceMember(name, args))
     return {
       kind: 'unknown',
       detail: 'csharp-array-instance-member',
@@ -1034,6 +1037,7 @@ export const resolveCsharpArrayMember: NonNullable<
   return lookupExtensionCandidates(candidates, {
     args: actualArguments(args, site.inScope, scopes),
     argumentShapes: site.argumentTypeClasses,
+    typeArguments,
     scope: site.inScope,
     path,
     spelling,
@@ -1058,6 +1062,27 @@ function hasNullOverload(
   );
 }
 
+function unrankedInvocation(
+  typeArguments?: readonly string[],
+): ReceiverMemberResolution | undefined {
+  // The shared ranker cannot distinguish method type arities.
+  if (!typeArguments) return undefined;
+  return {
+    kind: 'unknown',
+    detail: 'csharp-explicit-method-type-arguments',
+    candidateIds: [],
+    candidateSetComplete: false,
+  };
+}
+
+function missingInstance(
+  receiver: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  return (receiver === 'this' || receiver === 'base') && !hasEnclosingInstance(site, scopes);
+}
+
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -1067,17 +1092,19 @@ export function resolveCsharpExtensionMember(
 ): ReceiverMemberResolution | undefined {
   const receiver = site.explicitReceiver;
   if (!receiver) return undefined;
-  if ((receiver.name === 'this' || receiver.name === 'base') && !hasEnclosingInstance(site, scopes))
+  if (missingInstance(receiver.name, site, scopes))
     return { kind: 'inapplicable', candidateIds: [], detail: 'csharp-instance-unavailable' };
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   const args = path ? extensionArguments(scopes, path, site) : undefined;
-  const nullOverload = hasNullOverload(args, ownerDef, memberName, model);
-  if (!candidates && !nullOverload && !hasInvocationEvent(scopes, memberName))
+  const typeArguments = invocationTypeArguments(scopes, site);
+  const onlyEvents =
+    !candidates && !typeArguments && !hasNullOverload(args, ownerDef, memberName, model);
+  if (onlyEvents && !hasInvocationEvent(scopes, memberName))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
-  if (!path || !args) return undefined;
+  if (!path || !args) return unrankedInvocation(typeArguments);
   const hierarchy = invocationHierarchy(ownerDef, scopes);
   const actual = actualArguments(args, site.inScope, scopes);
   const ordinary = lookupInvocationMember({
@@ -1086,19 +1113,22 @@ export function resolveCsharpExtensionMember(
     model,
     hierarchy,
     args: actual,
-    onlyEvents: !candidates && !nullOverload,
+    onlyEvents,
     acceptsMethod: (member) => acceptsInstanceCall(member, site, args, scopes),
   });
-  if (ordinary === 'method-group')
-    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
-  if (ordinary) return ordinary;
-  if (!candidates) return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
+  if (ordinary && ordinary !== 'method-group') return ordinary;
+  if (ordinary === 'method-group' || !candidates)
+    return (
+      unrankedInvocation(typeArguments) ??
+      ordinaryMemberCall(ownerDef, memberName, site, scopes, model)
+    );
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   if (isProjectedCollectionReceiver(site, ownerDef, ref?.declaredSpelling)) return undefined;
   const call: CallEvidence = {
     args: actual,
     argumentShapes: site.argumentTypeClasses,
+    typeArguments,
     scope: site.inScope,
     path,
     owner: ownerDef,
@@ -1110,7 +1140,7 @@ export function resolveCsharpExtensionMember(
     scopes,
   };
   const extension = lookupExtensionCandidates(candidates, call);
-  if (extension.kind === 'inapplicable')
+  if (extension.kind === 'inapplicable' && !typeArguments)
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model) ?? extension;
   return extension;
 }

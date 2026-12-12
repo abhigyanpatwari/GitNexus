@@ -743,6 +743,7 @@ const CANDIDATES = `namespace Model {
     public class Marker { }
     public class Parent { }
     public class Ticket : Parent {
+        public string Plain() => "instance";
         public string Small(byte n) => "instance-byte";
         public Marker Caption { get; } = new Marker();
         public Stamp TicketStamp;
@@ -793,6 +794,8 @@ namespace Imported {
         private static string Access(this Ticket x) => "private";
         public static string Closed(this Box<int> x) => "int-box";
         public static string Infer<T>(this Ticket x) => "generic";
+        public static T Identity<T>(this Ticket x) => default;
+        public static string Plain<T>(this Ticket x) => "explicit";
         public static string Fit(this Ticket x, byte n) => "byte";
         public static string Color(this Ticket x, Flag f) => "flag";
         public static string Value(this Ticket x, Ticket v) => "ticket";
@@ -861,6 +864,12 @@ namespace Client {
         public static string FileCall(Ticket x) => x.FileOnly();
         public static string BoxCall(Box<string> x) => x.Closed();
         public static string GenericCall(Ticket x) => x.Infer();
+        public static string ExplicitCall(Ticket x) => x.Infer<int>();
+        public static int ReturnOnly(Ticket x) => x.Identity<int>();
+        public static string Conditional(Ticket x) => x?.Infer</* type */ string>();
+        public static string ExplicitBound(Ticket x) => x.Bound<string>("value");
+        public static string ExplicitMember(Ticket x) => x.Plain<int>();
+        public static string InstanceMember(Ticket x) => x.Plain();
         public static string RangeCall(Ticket x) => x.Fit(256);
         public static string EnumCall(Ticket x) => x.Color(1);
         public static string ObjectCall(Ticket x) => x.Value(new Parent());
@@ -900,6 +909,12 @@ public class Rejected {
     public string Sibling(Ticket x) => x.Invisible();
     public string Dynamic(Ticket x, dynamic v) => x.Dynamic(v);
     public string Constrained(Ticket x) => x.Bound(1);
+    public string BadConstraint(Ticket x) => x.Bound<int>(1);
+    public string BadExplicitValue(Ticket x) => x.Bound<string>(1);
+    public string BadArity(Ticket x) => x.Infer<int, string>();
+    public string BadMemberArity(Ticket x) => x.Plain<int, string>();
+    public string NoGenericMember(Ticket x) => x.Widen<int>(3);
+    public int MissingType(Ticket x) => x.Identity();
     public string BadName(Ticket x) => x.Label(other: 4);
     public string IntegerOverflow(Ticket x) => x.Sized(18446744073709551616);
     public string FloatOverflow(Ticket x) => x.Real(3.5e38F);
@@ -937,6 +952,12 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['FileCall', 'FileOnly', 'Method:Candidates.cs:Safe.FileOnly#1'],
   ['BoxCall', 'Closed', 'Method:Candidates.cs:Safe.Closed#1'],
   ['GenericCall', 'Infer', 'Method:Candidates.cs:Safe.Infer#1'],
+  ['ExplicitCall', 'Infer', 'Method:Candidates.cs:Candidates.Infer#1'],
+  ['ReturnOnly', 'Identity', 'Method:Candidates.cs:Candidates.Identity#1'],
+  ['Conditional', 'Infer', 'Method:Candidates.cs:Candidates.Infer#1'],
+  ['ExplicitBound', 'Bound', 'Method:Candidates.cs:Candidates.Bound#2'],
+  ['ExplicitMember', 'Plain', 'Method:Candidates.cs:Candidates.Plain#1'],
+  ['InstanceMember', 'Plain', 'Method:Candidates.cs:Ticket.Plain#0'],
   ['RangeCall', 'Fit', 'Method:Candidates.cs:Safe.Fit#2'],
   ['EnumCall', 'Color', 'Method:Candidates.cs:Safe.Color#2'],
   ['ObjectCall', 'Value', 'Method:Candidates.cs:Safe.Value#2'],
@@ -978,6 +999,12 @@ const REJECTED_ROWS: readonly ExpectedCall[] = [
   ['Sibling', 'Invisible', undefined],
   ['Dynamic', 'Dynamic', undefined],
   ['Constrained', 'Bound', undefined],
+  ['BadConstraint', 'Bound', undefined],
+  ['BadExplicitValue', 'Bound', undefined],
+  ['BadArity', 'Infer', undefined],
+  ['BadMemberArity', 'Plain', undefined],
+  ['NoGenericMember', 'Widen', undefined],
+  ['MissingType', 'Identity', undefined],
   ['BadName', 'Label', undefined],
   ['IntegerOverflow', 'Sized', undefined],
   ['FloatOverflow', 'Real', undefined],

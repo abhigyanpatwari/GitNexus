@@ -71,6 +71,7 @@ interface FileFacts extends ExplicitInvocationFacts {
   invocations: Record<string, InvocationFacts>;
   events: string[];
   calls: Record<string, ExtensionArgument[]>;
+  typeArguments?: Record<string, string[]>;
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
   integerDeclarations?: Record<string, Pick<ExtensionArgument, 'type' | 'integer' | 'nonConstant'>>;
@@ -352,6 +353,13 @@ export function recordExtensionCall(
   typeOf: (expr: SyntaxNode) => string,
   localReference: LocalArgumentLookup,
 ): void {
+  const generic = name.parent;
+  if (generic?.type === 'generic_name') {
+    const list = generic.namedChildren.find((node) => node.type === 'type_argument_list');
+    const argumentsList = list?.namedChildren.filter((node) => node.type !== 'comment') ?? [];
+    facts.typeArguments ??= {};
+    facts.typeArguments[nodePosition(name)] = argumentsList.map((node) => node.text);
+  }
   if (!args.length) return;
   const named = args.some((arg) => arg.childForFieldName('name'));
   const values = args.map((arg, i) => {
@@ -586,6 +594,17 @@ export function recordedCallArguments(
   site: ReferenceSite,
 ): readonly ExtensionArgument[] | undefined {
   return site.nameRange && file?.calls[position(site.nameRange)];
+}
+
+export function invocationTypeArguments(
+  scopes: ScopeResolutionIndexes,
+  site: ReferenceSite,
+): readonly string[] | undefined {
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!path || !site.nameRange) return undefined;
+  return workspaces.get(scopes.scopeTree)?.files.get(path)?.typeArguments?.[
+    position(site.nameRange)
+  ];
 }
 
 export function extensionArguments(

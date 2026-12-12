@@ -20,6 +20,7 @@ import {
 import { invocationHierarchy } from './invocation-hierarchy.js';
 import { integerConstantValue } from './argument-evidence.js';
 import { conversionType } from './conversion-type.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { arrayConversion } from './array-conversions.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
@@ -414,13 +415,48 @@ interface ArgumentMatch {
   types: string[];
 }
 
+function explicitConstraintFit(
+  constraints: readonly string[],
+  substitutions: ReadonlyMap<string, string>,
+): Fit {
+  for (const clause of constraints) {
+    const match = /^where(\p{ID_Continue}+):(class|struct)$/u.exec(clause);
+    if (!match) return 'unknown';
+    const actual = substitutions.get(match[1]);
+    if (!actual) return 'unknown';
+    const reference = actual === 'string' || actual === 'object';
+    if (reference !== (match[2] === 'class')) return 'no';
+  }
+  return 'yes';
+}
+
+function explicitArguments(
+  formals: NonNullable<SymbolDefinition['typeParameters']>,
+  types: readonly string[],
+  signature: ExtensionSignature,
+): { fit: Fit; params: ExtensionParameter[] } {
+  const params = signature.parameters.slice(1);
+  if (!types.length || types.length !== formals.length || types.includes('void'))
+    return { fit: 'no', params };
+  // Substitution across declaration scopes requires a stable type identity.
+  if (!types.every(isCsharpReservedTypeKeyword)) return { fit: 'unknown', params };
+  const substitutions = new Map(formals.map((p, i) => [p.name, types[i]]));
+  const fit = explicitConstraintFit(signature.constraints, substitutions);
+  return {
+    fit,
+    params: params.map((p) => ({ ...p, type: substitutions.get(p.type) ?? p.type })),
+  };
+}
+
 /** Infer one type parameter directly from its single, by-value input. More
  * complicated inference or constraints keep the candidate undecided. */
 export function genericArguments(
   def: SymbolDefinition,
   signature: ExtensionSignature,
   args: readonly ExtensionArgument[],
+  explicit?: readonly string[],
 ): { fit: Fit; params: ExtensionParameter[] } {
+  if (explicit) return explicitArguments(def.typeParameters ?? [], explicit, signature);
   const params = signature.parameters.slice(1);
   const formals = def.typeParameters;
   if (!formals?.length) return { fit: 'yes', params };
