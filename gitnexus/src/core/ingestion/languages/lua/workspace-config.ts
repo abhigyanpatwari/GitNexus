@@ -171,7 +171,7 @@ function parseRockspec(
     const relTarget = m[3];
     if (!modName || !relTarget) continue;
     const norm = normalizeRelPath(baseDirRel ? `${baseDirRel}/${relTarget}` : relTarget);
-    if (norm && !norm.startsWith('..') && !(modName in rockspecModules)) {
+    if (norm && !norm.startsWith('..') && !Object.hasOwn(rockspecModules, modName)) {
       rockspecModules[modName] = norm;
     }
   }
@@ -214,7 +214,7 @@ function discoverConfigFilesSync(repoPath: string): string[] {
 export function loadLuaWorkspaceConfigUncached(repoPath: string): LuaWorkspaceConfig {
   const libraryRoots = new Set<string>();
   const runtimePathTemplates = new Set<string>();
-  const rockspecModules: Record<string, string> = {};
+  const rockspecModules: Record<string, string> = Object.create(null);
 
   for (const relPath of discoverConfigFilesSync(repoPath)) {
     const absPath = path.join(repoPath, relPath);

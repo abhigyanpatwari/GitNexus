@@ -83,4 +83,20 @@ build = {
     );
     expect(resolveLuaImportTarget('helper', 'main.lua', files, cfg)).toBe('lib/helper.lua');
   });
+
+  it('ignores inherited Object.prototype keys in rockspecModules without throwing', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lua-ws-proto-'));
+    roots.push(root);
+    const cfg = loadLuaWorkspaceConfigUncached(root);
+    expect(Object.getPrototypeOf(cfg.rockspecModules)).toBeNull();
+
+    // Also test a plain-object config (e.g. after structuredClone across worker threads).
+    const clonedCfg = structuredClone(cfg);
+    const files = new Set(['main.lua', 'lib/util.lua']);
+
+    for (const key of ['toString', 'constructor', 'valueOf', '__proto__']) {
+      expect(resolveLuaImportTarget(key, 'main.lua', files, cfg)).toBeNull();
+      expect(resolveLuaImportTarget(key, 'main.lua', files, clonedCfg)).toBeNull();
+    }
+  });
 });

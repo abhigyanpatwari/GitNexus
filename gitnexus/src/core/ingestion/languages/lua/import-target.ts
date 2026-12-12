@@ -139,8 +139,12 @@ export function resolveLuaImportTarget(
 ): string | null {
   const index = getLuaFileIndex(allFilePaths);
 
-  const rockHit = resolutionConfig?.rockspecModules[targetRaw];
-  if (rockHit) {
+  const rockspecModules = resolutionConfig?.rockspecModules;
+  const rockHit =
+    rockspecModules && Object.hasOwn(rockspecModules, targetRaw)
+      ? rockspecModules[targetRaw]
+      : undefined;
+  if (typeof rockHit === 'string' && rockHit.length > 0) {
     const hit = index.byNorm.get(normalizePath(rockHit));
     if (hit !== undefined) return hit;
   }
