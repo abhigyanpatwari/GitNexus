@@ -46,12 +46,15 @@ import {
 } from '../../utils/ast-helpers.js';
 import { splitSwiftImport } from './import-decomposer.js';
 import { swiftQualifiedBaseTail } from './base-type.js';
+import { canonicalName } from './identifiers.js';
+import { swiftDeclaredAccess } from './declared-access.js';
 import { computeSwiftArityMetadata } from './arity-metadata.js';
 import {
   findEnclosingTypeDeclaration,
   synthesizeSwiftReceiverBinding,
 } from './receiver-binding.js';
 import { synthesizeSwiftSignatureBindings } from './signature-bindings.js';
+import { optionalBindingCallee, optionalConstructorBindings } from './nested-bindings.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import { getSwiftParser, getSwiftScopeQuery } from './query.js';
 import { preprocessSwiftConditionalDirectives } from './conditional-directive-preprocess.js';
@@ -60,8 +63,15 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { recordSwiftNameFacts, type SwiftIndexSignature } from './name-facts.js';
+import {
+  swiftOptionalIndexAllowed,
+  swiftRepeatedIndexBase,
+  swiftRepeatedElementSubscript,
+  type SwiftNamedOptionalIndex,
+} from './optional-index.js';
+import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { collectSwiftWrapperFacts } from './wrapper-facts.js';
-import { recordSwiftNameFacts } from './name-facts.js';
 
 const SWIFT_INTEGER_LITERALS = new Set([
   'integer_literal',
@@ -77,12 +87,18 @@ const SWIFT_INTEGER_LITERALS = new Set([
  * user-defined subscript) or any other operand may select a slice or call an
  * overload, so it is left unresolved.
  */
-function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+function swiftSubscriptSelectsElement(
+  subscript: SyntaxNode,
+  record?: (site: SwiftNamedOptionalIndex) => void,
+): boolean {
   const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
   if (operands.length !== 1) return false;
   const [operand] = operands;
   if (operand.childForFieldName('name') !== null) return false;
-  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+  return (
+    SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type) &&
+    swiftOptionalIndexAllowed(subscript, record)
+  );
 }
 
 /**
@@ -95,8 +111,30 @@ function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
 function synthesizeSwiftReceiverChain(
   grouped: Record<string, Capture>,
   receiverNode: SyntaxNode | undefined,
+  nominalIndices: SwiftNamedOptionalIndex[],
 ): void {
-  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, (subscript) =>
+    swiftSubscriptSelectsElement(
+      subscript,
+      subscript.id === receiverNode?.id ? (site) => nominalIndices.push(site) : undefined,
+    ),
+  );
+  if (
+    receiverNode?.type !== 'array_literal' ||
+    !grouped['@reference.call.member'] ||
+    grouped['@reference.receiver-chain']
+  )
+    return;
+  const elements = receiverNode.childrenForFieldName('element');
+  if (elements.length !== 1 || !SWIFT_INTEGER_LITERALS.has(elements[0].type)) return;
+  const name = swiftRepeatedIndexBase(receiverNode);
+  const chain = name && encodeReceiverChain(name, [{ kind: 'index' }]);
+  if (chain)
+    grouped['@reference.receiver-chain'] = syntheticCapture(
+      '@reference.receiver-chain',
+      receiverNode,
+      chain,
+    );
 }
 
 /**
@@ -134,6 +172,302 @@ function swiftEnclosingTypeName(node: SyntaxNode): string | null {
   if (nameNode === null) return null;
   const tail = swiftBaseTypeIdentifier(nameNode)?.text.trim() ?? '';
   return tail.length > 0 ? tail : null;
+}
+
+/** The member name a Swift subscript is recorded under (`ScopeResolver.subscriptMemberName`). */
+export const SWIFT_SUBSCRIPT_MEMBER = 'subscript';
+
+/** Capture each declaration callable with one unlabeled operand. A declaration
+ *  whose signature or access cannot establish a concrete result still competes
+ *  with other subscripts on the same type. */
+/** The type body whose subscript `node` is, or null when the declaration is not a
+ *  non-static member of a class, struct, enum, actor or extension. */
+function subscriptTypeDeclaration(node: SyntaxNode): SyntaxNode | null {
+  const typeDecl = findEnclosingTypeDeclaration(node);
+  if (
+    typeDecl === null ||
+    !SUBSCRIPT_OWNER_KINDS.has(swiftDeclarationKind(typeDecl) ?? '') ||
+    node.parent?.parent?.id !== typeDecl.id ||
+    isStaticSwiftSubscript(node)
+  ) {
+    return null;
+  }
+  return typeDecl;
+}
+
+function isUnlabeledParameter(parameter: SyntaxNode): boolean {
+  const label = parameter.childForFieldName('external_name');
+  return label === null || label.text === '_';
+}
+
+function isVariadicParameter(parameter: SyntaxNode): boolean {
+  return parameter.children.some((c) => c.type === '...');
+}
+
+/** The parameters one unlabeled operand could be passed to, or null when the
+ *  call shape cannot be a single unlabeled index. */
+function operandParameters(parameters: readonly SyntaxNode[]): readonly SyntaxNode[] | null {
+  const required = parameters.filter(
+    (param) => param.nextSibling?.type !== '=' && !isVariadicParameter(param),
+  );
+  const operand = parameters.find(isUnlabeledParameter);
+  if (!operand || required.some((parameter) => parameter.id !== operand.id)) return null;
+  return [operand];
+}
+
+function singleOperandType(possible: readonly SyntaxNode[]): string | undefined {
+  const operandTypes = new Set(
+    possible
+      .filter(isUnlabeledParameter)
+      .map(
+        (parameter) => parameter.namedChildren.find((child) => child.type === 'user_type')?.text,
+      ),
+  );
+  return operandTypes.size === 1 ? [...operandTypes][0] : undefined;
+}
+
+function subscriptForm(parameters: readonly SyntaxNode[]): SwiftIndexSignature['form'] {
+  if (parameters.some(isVariadicParameter)) return 'variadic';
+  return parameters.length > 1 ? 'defaulted' : 'ordinary';
+}
+
+function synthesizeSwiftSubscript(
+  node: SyntaxNode,
+  signatures: SwiftIndexSignature[],
+): CaptureMatch | null {
+  const typeDecl = subscriptTypeDeclaration(node);
+  if (typeDecl === null) return null;
+
+  const parameters = node.namedChildren.filter((child) => child.type === 'parameter');
+  const possible = operandParameters(parameters);
+  if (possible === null) return null;
+  const owner = swiftEnclosingTypeName(node);
+  if (owner === null) return null;
+
+  const match: Record<string, Capture> = {
+    '@declaration.method': nodeToCapture('@declaration.method', node),
+    '@declaration.name': syntheticCapture('@declaration.name', node, SWIFT_SUBSCRIPT_MEMBER),
+    '@declaration.qualified_name': syntheticCapture(
+      '@declaration.qualified_name',
+      node,
+      `${canonicalName(owner)}.${SWIFT_SUBSCRIPT_MEMBER}`,
+    ),
+  };
+  attachArityMetadata(match, node);
+  const operand = singleOperandType(possible);
+  const modifiers =
+    node.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
+  const extensionResult =
+    swiftDeclarationKind(typeDecl) === 'extension' ? subscriptReturnType(node)?.text : undefined;
+  signatures.push({
+    line: node.startPosition.row + 1,
+    column: node.startPosition.column,
+    operand,
+    form: subscriptForm(parameters),
+    access: subscriptAccess(node, typeDecl),
+    contextual: subscriptNeedsContext(node, typeDecl, modifiers),
+    ...(extensionResult && { extensionResult }),
+    overrides: modifiers.some((m) => m.text === 'override'),
+  });
+  const element = swiftSubscriptElementType(node, typeDecl);
+  if (element !== undefined) {
+    match['@declaration.return-type'] = syntheticCapture('@declaration.return-type', node, element);
+  }
+  return match;
+}
+
+/** What an enclosing declaration's access does to a member's access so far. */
+function accessUnder(access: string, node: SyntaxNode, decl: SyntaxNode): string {
+  const enclosing = swiftDeclaredAccess(decl);
+  if (swiftDeclarationKind(decl) === 'extension') {
+    // An extension supplies a default, not an upper bound on its members.
+    const explicit = node.namedChildren
+      .find((child) => child.type === 'modifiers')
+      ?.namedChildren.some((modifier) => modifier.type === 'visibility_modifier');
+    return explicit ? access : enclosing;
+  }
+  if (enclosing === 'private' || enclosing === 'fileprivate') {
+    return access !== 'private' ? 'fileprivate' : access;
+  }
+  if (enclosing === 'internal' && (access === 'package' || access === 'public')) return 'internal';
+  if (enclosing === 'package' && access === 'public') return 'package';
+  return access;
+}
+
+function subscriptAccess(node: SyntaxNode, typeDecl: SyntaxNode): SwiftIndexSignature['access'] {
+  const declared = swiftDeclaredAccess(node);
+  let access = declared === 'open' ? 'public' : declared;
+  for (
+    let decl: SyntaxNode | null = typeDecl;
+    decl !== null;
+    decl = findEnclosingTypeDeclaration(decl)
+  ) {
+    access = accessUnder(access, node, decl);
+  }
+  return access === 'public' ||
+    access === 'package' ||
+    access === 'private' ||
+    access === 'fileprivate'
+    ? access
+    : 'internal';
+}
+
+function isStaticSwiftSubscript(node: SyntaxNode): boolean {
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'modifiers' &&
+      child.namedChildren.some(
+        (modifier) =>
+          modifier.type === 'property_modifier' &&
+          (modifier.text === 'static' || modifier.text === 'class'),
+      ),
+  );
+}
+
+/**
+ * The declaration kinds whose subscripts an index on the type can select. The
+ * Swift grammar parses `class`, `struct`, `enum`, `actor` and `extension` all as
+ * a `class_declaration`, told apart by its `declaration_kind` field. A protocol
+ * is a separate `protocol_declaration`: its subscripts are requirements, not
+ * implementations, so they are never recorded.
+ *
+ * Extension subscripts are recorded without a return type (see
+ * `swiftSubscriptElementType`). The Swift resolver's workspace-owner pass
+ * stamps them onto the extended type, so they count as overloads there and
+ * make the index step decline rather than pick the type body's subscript.
+ */
+const SUBSCRIPT_OWNER_KINDS: ReadonlySet<string> = new Set([
+  'class',
+  'struct',
+  'enum',
+  'actor',
+  'extension',
+]);
+
+function swiftDeclarationKind(typeDecl: SyntaxNode): string | undefined {
+  return typeDecl.childForFieldName('declaration_kind')?.text;
+}
+
+function extendsNongenericFileType(extension: SyntaxNode): boolean {
+  const name = extension.childForFieldName('name')?.text;
+  if (!name || extension.parent?.type !== 'source_file') return false;
+  const types = extension.parent.namedChildren.filter(
+    (n) =>
+      n.type === 'class_declaration' &&
+      swiftDeclarationKind(n) !== 'extension' &&
+      n.childForFieldName('name')?.text === name,
+  );
+  return types.length === 1 && !types[0].namedChildren.some((c) => c.type === 'type_parameters');
+}
+
+function declaresGenericOperand(node: SyntaxNode): boolean {
+  const names = enclosingGenericNames(node);
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'type_parameters' || (child.type === 'parameter' && mentionsAny(child, names)),
+  );
+}
+
+function enclosedByContext(node: SyntaxNode, typeDecl: SyntaxNode): boolean {
+  for (let cur: SyntaxNode | null = node; cur !== null; cur = cur.parent) {
+    if (cur.type === 'function_declaration' || cur.type === 'lambda_literal') return true;
+    if (
+      cur !== node &&
+      cur !== typeDecl &&
+      swiftDeclarationKind(cur) === 'extension' &&
+      !extendsNongenericFileType(cur)
+    )
+      return true;
+    if (
+      cur.namedChildren.some(
+        (child) =>
+          child.type === 'type_constraints' ||
+          (child.type === 'modifiers' && child.namedChildren.some((m) => m.type === 'attribute')),
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+function getterNeedsContext(node: SyntaxNode): boolean {
+  const getter = node.namedChildren
+    .find((child) => child.type === 'computed_property')
+    ?.namedChildren.find((child) => child.type === 'computed_getter');
+  return (
+    getter?.namedChildren.some(
+      (child) =>
+        child.type === 'attribute' ||
+        child.type === 'modifiers' ||
+        (child.type === 'getter_specifier' &&
+          child.children.some((c) => c.type === 'async' || c.type === 'throws')),
+    ) === true
+  );
+}
+
+/** Could an isolation, availability, generic or accessor requirement decide this access? */
+function subscriptNeedsContext(
+  node: SyntaxNode,
+  typeDecl: SyntaxNode,
+  modifiers: readonly SyntaxNode[],
+): boolean {
+  if (
+    swiftDeclarationKind(typeDecl) === 'actor' &&
+    !modifiers.some((m) => m.text === 'nonisolated')
+  )
+    return true;
+  if (declaresGenericOperand(node)) return true;
+  if (enclosedByContext(node, typeDecl)) return true;
+  return getterNeedsContext(node);
+}
+
+/** Preserve a concrete return spelling separately from the evidence that a
+ * particular use may select this member. */
+function swiftSubscriptElementType(node: SyntaxNode, typeDecl: SyntaxNode): string | undefined {
+  if (swiftDeclarationKind(typeDecl) === 'extension') return undefined;
+  if (node.namedChildren.some((child) => child.type === 'type_parameters')) return undefined;
+  const returnType = subscriptReturnType(node);
+  if (returnType === null || mentionsAny(returnType, enclosingGenericNames(node))) return undefined;
+  const text = returnType.text.trim();
+  return text === '' ? undefined : text;
+}
+
+/** The type node after a subscript's `->`, or null. */
+function subscriptReturnType(node: SyntaxNode): SyntaxNode | null {
+  let afterArrow = false;
+  for (const child of node.children) {
+    if (child === null) continue;
+    if (afterArrow && child.isNamed) return child;
+    if (child.type === '->') afterArrow = true;
+  }
+  return null;
+}
+
+/** `Self` plus the generic parameter names declared by every declaration enclosing `node`. */
+function enclosingGenericNames(node: SyntaxNode): Set<string> {
+  const names = new Set<string>(['Self']);
+  for (let cur: SyntaxNode | null = node.parent; cur !== null; cur = cur.parent) {
+    for (const child of cur.namedChildren) {
+      if (child.type === 'type_parameters') addTypeParameterNames(child, names);
+    }
+  }
+  return names;
+}
+
+function addTypeParameterNames(typeParameters: SyntaxNode, into: Set<string>): void {
+  for (const parameter of typeParameters.namedChildren) {
+    const name = parameter.namedChildren.find((part) => part.type === 'type_identifier');
+    if (name !== undefined) into.add(name.text);
+  }
+}
+
+/** Whether any type name inside `typeNode` is one of `names`. */
+function mentionsAny(typeNode: SyntaxNode, names: ReadonlySet<string>): boolean {
+  let found = false;
+  walkNamedTree(typeNode, (child) => {
+    if (child.type === 'type_identifier' && names.has(child.text)) found = true;
+  });
+  return found;
 }
 
 /** Declaration anchors that carry function-like arity metadata. */
@@ -179,6 +513,48 @@ const RECEIVER_NODE_TYPES = [
   'deinit_declaration',
 ] as const;
 
+function prepareSwiftCall(
+  grouped: Record<string, Capture>,
+  nodeMap: Record<string, SyntaxNode>,
+  sourceText: string,
+): boolean {
+  // The grammar gives an additive RHS call the whole binary-expression
+  // anchor. Start at its own callee so it cannot share the LHS call identity.
+  const additiveCall = grouped['@reference.additive-call'];
+  const additiveName = nodeMap['@reference.name'];
+  if (additiveCall !== undefined && additiveName !== undefined) {
+    const callNode = nodeMap['@reference.additive-call'];
+    grouped['@reference.call.free'] = {
+      ...additiveCall,
+      name: '@reference.call.free',
+      text: sourceText.slice(additiveName.startIndex, callNode.endIndex),
+      range: {
+        ...additiveCall.range,
+        startLine: additiveName.startPosition.row + 1,
+        startCol: additiveName.startPosition.column,
+      },
+    };
+    nodeMap['@reference.call.free'] = callNode;
+    delete grouped['@reference.additive-call'];
+  }
+  const call = nodeMap['@reference.repeated-element'];
+  if (!call) return true;
+  const receiver = swiftRepeatedElementSubscript(call);
+  if (!receiver || !swiftSubscriptSelectsElement(receiver)) return false;
+  const start = nodeToCapture('@reference.receiver', receiver);
+  const member = nodeToCapture('@reference.call.member', call);
+  grouped['@reference.receiver'] = start;
+  grouped['@reference.call.member'] = {
+    ...member,
+    text: sourceText.slice(receiver.startIndex, call.endIndex),
+    range: { ...member.range, startLine: start.range.startLine, startCol: start.range.startCol },
+  };
+  nodeMap['@reference.receiver'] = receiver;
+  nodeMap['@reference.call.member'] = call;
+  delete grouped['@reference.repeated-element'];
+  return true;
+}
+
 export function emitSwiftScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -204,6 +580,10 @@ export function emitSwiftScopeCaptures(
 
   const rawMatches = getSwiftScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const bindingRegions = new Set<string>();
+  const optionalStatements = new Set<number>();
+  const indexSignatures: SwiftIndexSignature[] = [];
+  const nominalIndices: SwiftNamedOptionalIndex[] = [];
   // Dedup genuine field reads by span — tree-sitter-swift can match the
   // same navigation_expression twice (stacked nodes with identical spans).
   const seenReadSpans = new Set<string>();
@@ -223,25 +603,7 @@ export function emitSwiftScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
-    // The grammar gives an additive RHS call the whole binary-expression
-    // anchor. Start at its own callee so it cannot share the LHS call identity.
-    const additiveCall = grouped['@reference.additive-call'];
-    const additiveName = nodeMap['@reference.name'];
-    if (additiveCall !== undefined && additiveName !== undefined) {
-      const callNode = nodeMap['@reference.additive-call'];
-      grouped['@reference.call.free'] = {
-        ...additiveCall,
-        name: '@reference.call.free',
-        text: sourceText.slice(additiveName.startIndex, callNode.endIndex),
-        range: {
-          ...additiveCall.range,
-          startLine: additiveName.startPosition.row + 1,
-          startCol: additiveName.startPosition.column,
-        },
-      };
-      nodeMap['@reference.call.free'] = callNode;
-      delete grouped['@reference.additive-call'];
-    }
+    if (!prepareSwiftCall(grouped, nodeMap, sourceText)) continue;
 
     // ── Imports ──────────────────────────────────────────────────────
     if (grouped['@import.statement'] !== undefined) {
@@ -253,7 +615,7 @@ export function emitSwiftScopeCaptures(
           continue;
         }
       }
-      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -263,8 +625,9 @@ export function emitSwiftScopeCaptures(
     // the callee to its return type. ─────────────────────────────────
     if (grouped['@optional.binding'] !== undefined) {
       const stmtNode = nodeIfType(nodeMap['@optional.binding'], 'if_statement', 'guard_statement');
-      if (stmtNode !== null) {
-        for (const synth of synthesizeOptionalBindings(stmtNode)) out.push(synth);
+      if (stmtNode && !optionalStatements.has(stmtNode.id)) {
+        optionalStatements.add(stmtNode.id);
+        for (const synth of synthesizeOptionalBindings(stmtNode, bindingRegions)) out.push(synth);
       }
       continue;
     }
@@ -287,6 +650,21 @@ export function emitSwiftScopeCaptures(
       }
       out.push(grouped);
       continue;
+    }
+
+    if (grouped['@type-binding.annotation'] !== undefined) {
+      const annotation = nodeMap['@type-binding.annotation']?.namedChildren.find(
+        (child) => child.type === 'type_annotation',
+      );
+      const spelling = annotation?.namedChildren.find(
+        (child) => child.type === 'user_type' || child.type === 'optional_type',
+      );
+      if (spelling !== undefined && spelling.text !== grouped['@type-binding.type']?.text) {
+        grouped['@type-binding.declared-spelling'] = nodeToCapture(
+          '@type-binding.declared-spelling',
+          spelling,
+        );
+      }
     }
 
     // ── Field accesses: a `navigation_expression` (`obj.field`) is one of
@@ -319,8 +697,17 @@ export function emitSwiftScopeCaptures(
       const span = `${navNode.startIndex}-${navNode.endIndex}`;
       if (seenReadSpans.has(span)) continue;
       seenReadSpans.add(span);
-      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
       out.push(grouped);
+      continue;
+    }
+
+    // ── Subscripts (#4461): a `subscript` method def, or nothing. ─────
+    if (grouped['@declaration.subscript'] !== undefined) {
+      const subscriptNode = nodeIfType(nodeMap['@declaration.subscript'], 'subscript_declaration');
+      const synth =
+        subscriptNode === null ? null : synthesizeSwiftSubscript(subscriptNode, indexSignatures);
+      if (synth !== null) out.push(synth);
       continue;
     }
 
@@ -411,7 +798,7 @@ export function emitSwiftScopeCaptures(
           );
         }
       }
-      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -420,7 +807,8 @@ export function emitSwiftScopeCaptures(
       }
       const sigNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
       if (sigNode !== null) {
-        for (const synth of synthesizeSwiftSignatureBindings(sigNode)) out.push(synth);
+        for (const synth of synthesizeSwiftSignatureBindings(sigNode, bindingRegions))
+          out.push(synth);
       }
       continue;
     }
@@ -482,7 +870,7 @@ export function emitSwiftScopeCaptures(
       }
     }
 
-    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
+    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver'], nominalIndices);
     out.push(grouped);
   }
 
@@ -504,7 +892,7 @@ export function emitSwiftScopeCaptures(
   // What this file declares and uses, for narrowing persisted `import` edges.
   // A side effect read back by `collectSwiftCaptureSideChannel`; captures
   // unchanged.
-  recordSwiftNameFacts(filePath, tree.rootNode, wrappers);
+  recordSwiftNameFacts(filePath, tree.rootNode, indexSignatures, wrappers, nominalIndices);
 
   return out;
 }
@@ -575,10 +963,10 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
  *  returns only the FIRST — so we walk the children in order instead.
  *
  *  Clauses whose value isn't a call (`if let a = optionalVar`) are skipped
- *  WITHOUT consuming the following clause's call. Single-clause output is
- *  byte-identical to the prior single-binding implementation. `if_statement`
+ *  WITHOUT consuming the following clause's call. Each constructor is visible only
+ *  in the part of the statement reached when its condition succeeds. `if_statement`
  *  and `guard_statement` share this shape and are handled identically. */
-function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
+function synthesizeOptionalBindings(stmtNode: SyntaxNode, regions: Set<string>): CaptureMatch[] {
   const out: CaptureMatch[] = [];
 
   // State machine over the flat clause list. `pendingName` is the bound
@@ -588,10 +976,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   let pendingName: SyntaxNode | null = null;
   let awaitingName = false;
 
-  for (let i = 0; i < stmtNode.childCount; i++) {
-    const child = stmtNode.child(i);
-    if (child === null) continue;
-
+  for (const child of stmtNode.children) {
     // The clause list ends at the body / else / statements.
     if (child.type === 'statements' || child.type === '{' || child.text === 'else') break;
 
@@ -603,54 +988,25 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       continue;
     }
 
-    if (awaitingName) {
-      if (child.type === 'simple_identifier') {
-        pendingName = child;
-        awaitingName = false;
-      }
+    if (awaitingName && child.type === 'simple_identifier') {
+      pendingName = child;
+      awaitingName = false;
       continue;
     }
 
-    if (pendingName === null) continue;
-    if (child.text === '=' || child.text === ',') continue;
+    if (pendingName === null || child.text === '=' || child.text === ',') continue;
 
     // First non-`=` node after the name is the clause value. Take a binding
     // only when it's a call; clear pendingName either way so a non-call
     // clause doesn't steal the next clause's call.
     const callee = optionalBindingCallee(child);
     if (callee !== null) {
-      out.push({
-        '@type-binding.constructor': nodeToCapture('@type-binding.constructor', stmtNode),
-        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
-      });
+      out.push(...optionalConstructorBindings(stmtNode, pendingName, callee, regions));
     }
     pendingName = null;
   }
 
   return out;
-}
-
-/** Resolve an optional-binding clause VALUE node to its call callee
- *  (`simple_identifier`), unwrapping a single `await`/`try` layer. Returns
- *  null when the value isn't a bare-identifier call (e.g. `optionalVar`,
- *  or `obj.method()` — which must NOT bind to `obj`). */
-function optionalBindingCallee(value: SyntaxNode): SyntaxNode | null {
-  let call: SyntaxNode | null = null;
-  if (value.type === 'call_expression') {
-    call = value;
-  } else if (value.type === 'await_expression' || value.type === 'try_expression') {
-    for (let j = 0; j < value.namedChildCount; j++) {
-      const inner = value.namedChild(j);
-      if (inner !== null && inner.type === 'call_expression') {
-        call = inner;
-        break;
-      }
-    }
-  }
-  if (call === null) return null;
-  const callee = call.namedChild(0);
-  return callee !== null && callee.type === 'simple_identifier' ? callee : null;
 }
 
 /** Synthesize a `@type-binding.constructor` for `let x = Type.init(...)`.

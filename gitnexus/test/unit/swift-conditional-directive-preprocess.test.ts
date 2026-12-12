@@ -214,6 +214,35 @@ describe('Swift conditional-directive preprocessing', () => {
     expectBlanked(source, [1, 3, 5, 7]);
   });
 
+  it('blanks a nested #if/#elseif/#else group and no directive-looking text in a string or comment', () => {
+    // The compiler selects a branch according to the flags. The directive-like
+    // lines inside the string and comment remain ordinary text.
+    const source = [
+      'struct Box {',
+      '    let text = """',
+      '    #if A',
+      '    inside string',
+      '    #endif',
+      '    """',
+      '    /*',
+      '    #if B',
+      '    */',
+      '    #if A',
+      '    func which() -> String { "A" }',
+      '    #if B',
+      '    func extra() -> String { "A+B" }',
+      '    #endif',
+      '    #elseif C',
+      '    func which() -> String { "C" }',
+      '    #else',
+      '    func which() -> String { "none" }',
+      '    #endif',
+      '}',
+    ].join('\n');
+
+    expectBlanked(source, [9, 11, 13, 14, 16, 18]);
+  });
+
   it('lets an unbalanced nested group also block its enclosing group', () => {
     const source = [
       'class Outer {',

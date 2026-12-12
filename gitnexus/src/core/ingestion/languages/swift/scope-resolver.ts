@@ -41,16 +41,30 @@
  *      index minus well-known SDK module names (#2964). With workspace
  *      modules, `import X` resolves to the modules named X. Same-module
  *      visibility (the common case) is module membership, not imports.
- *   3. **Operator / subscript overloads** dispatch by name only.
+ *   3. **Indexed receivers** narrow visible instance subscripts by operand,
+ *      arity and override family. Contextual requirements can leave the
+ *      result unresolved. Operator dispatch uses the written name.
  *   4. **`@_exported import`** is `ParsedImport` `kind: 'reexport'` and
  *      in-repo modules are closed transitively at resolve time. `public
  *      import` is not a re-export.
  */
 
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { bindSwiftWrapperReferences } from './wrapper-bindings.js';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
+import {
+  swiftTypeVisibility,
+  swiftWrittenOwner,
+  type SwiftWrittenOwner,
+  type TypePlacement,
+} from './extension-owner-visibility.js';
+import {
+  prepareSwiftArrayExtensionMethods,
+  swiftExternalArrayMember,
+} from './array-extension-members.js';
+import { prepareSwiftNestedTypeOrigins, swiftQualifiedTypeOrigin } from './nested-type-origins.js';
+import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
@@ -73,9 +87,19 @@ import {
   mirrorSwiftSiblingTypeBindings,
   type SwiftResolveContext,
 } from './index.js';
-import { stripSwiftTypePreservingDecoration, swiftElementType } from './interpret.js';
+import {
+  stripSwiftTypePreservingDecoration,
+  swiftElementType,
+  swiftIndexedTypeName,
+} from './interpret.js';
+import { SWIFT_SUBSCRIPT_MEMBER } from './captures.js';
+import {
+  prepareSwiftSubscriptChecks,
+  resolveSwiftSubscriptMember,
+} from './subscript-eligibility.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
+import { qualifySwiftArrayBindings, prepareSwiftArrayOrigins } from './array-identity.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
@@ -83,12 +107,21 @@ const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const
 
 const swiftScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
-  populateWorkspaceReferences: (parsedFiles) =>
-    canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
+  populateWorkspaceReferences: (parsedFiles, ctx) => {
+    canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
+    qualifySwiftArrayBindings(parsedFiles, ctx.resolutionConfig, ctx.fileContents);
+  },
   language: SupportedLanguages.Swift,
   bindTypeReferences: bindSwiftWrapperReferences,
   languageProvider: swiftProvider,
   elementTypeOf: swiftElementType,
+  // An index on a type the program declares (its own `Array<T>`) reads that
+  // type's `subscript`, never the spelling's type arguments (#4461).
+  indexedTypeName: swiftIndexedTypeName,
+  qualifiedTypeLookupSpelling: swiftQualifiedTypeOrigin,
+  subscriptMemberName: SWIFT_SUBSCRIPT_MEMBER,
+  resolveReceiverMember: resolveSwiftSubscriptMember,
+  resolveExternalReceiverMember: swiftExternalArrayMember,
   importEdgeReason: 'swift-scope: import',
 
   // `import X` binds no name per file: it makes every file of module X
@@ -156,7 +189,19 @@ const swiftScopeResolver: ScopeResolver = {
   isSuperReceiver: (text) => text.trim() === 'super',
 
   // Whole-module same-target visibility without `import`.
-  populateNamespaceSiblings: populateSwiftTargetSiblings,
+  populateNamespaceSiblings: (parsedFiles, indexes, ctx) => {
+    populateSwiftTargetSiblings(parsedFiles, indexes, ctx);
+    prepareSwiftArrayOrigins(parsedFiles, indexes);
+    prepareSwiftNestedTypeOrigins(
+      parsedFiles,
+      indexes,
+      ctx.fileContents,
+      typePlacements(parsedFiles, ctx.fileContents),
+      ctx.resolutionConfig,
+    );
+    prepareSwiftArrayExtensionMethods(parsedFiles, indexes, ctx);
+    prepareSwiftSubscriptChecks(parsedFiles, indexes, ctx);
+  },
 
   // Same-target File→File IMPORTS edges (no syntactic `import`). The
   // generic finalized-ImportEdge pipeline has nothing to emit here, so
@@ -279,69 +324,246 @@ function populateSwiftExtensionOwners(
     ctx?.resolutionConfig,
     { allMemberships: true },
   );
+  const writtenOwner = swiftWrittenOwner(
+    ctx?.fileContents,
+    ctx?.resolutionConfig,
+    typePlacements(parsedFiles, ctx?.fileContents),
+  );
   for (const files of filesByTarget.values()) {
-    stampSwiftExtensionOwnersInTarget(files);
+    stampSwiftExtensionOwnersInTarget(files, { writtenOwner });
   }
+  stampSwiftExtensionSubscriptsFromImports(parsedFiles, ctx?.resolutionConfig, writtenOwner);
 }
 
-function stampSwiftExtensionOwnersInTarget(parsedFiles: readonly ParsedFile[]): void {
-  const ownersByName = new Map<string, SymbolDefinition[]>();
-  for (const parsed of parsedFiles) {
-    for (const def of parsed.localDefs) {
-      if (!isClassLike(def.type) || def.qualifiedName === undefined) continue;
-      const bucket = ownersByName.get(def.qualifiedName);
-      if (bucket === undefined) ownersByName.set(def.qualifiedName, [def]);
-      else bucket.push(def);
-    }
-  }
+type OwnersByName = ReadonlyMap<string, readonly SymbolDefinition[]>;
 
-  // Extension members are Function-owned defs whose parent Class minted no
-  // type def. Nested locals are Function-owned defs whose parent is another
-  // Function — leave those ownerless so they cannot enter implicit-self CALLS.
+interface StampOptions {
+  /** Only extension subscripts, not extension methods. */
+  readonly subscriptsOnly?: boolean;
+  /** The owner table for one file; default one table for all `parsedFiles`. */
+  readonly visibleOwners?: (parsed: ParsedFile) => OwnersByName;
+  /** Narrows a subscript's owner by the extension's written name. */
+  readonly writtenOwner?: SwiftWrittenOwner;
+}
+
+function stampSwiftExtensionOwnersInTarget(
+  parsedFiles: readonly ParsedFile[],
+  options: StampOptions = {},
+): void {
+  const { visibleOwners, writtenOwner } = options;
+  const ownersByName =
+    visibleOwners === undefined ? classLikeDefsByQualifiedName(parsedFiles) : null;
   for (const parsed of parsedFiles) {
     const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
+    let owners: OwnersByName | null = ownersByName;
     for (const scope of parsed.scopes) {
-      if (scope.kind !== 'Function') continue;
-      const parent = scope.parent === null ? undefined : byId.get(scope.parent);
-      if (parent?.kind !== 'Class') continue;
-      // A type-decl Class owns the type that opened it (same start line).
-      // Nested types inside an `extension` are also class-like and live on
-      // that Class scope — they are not the extended type, so they must
-      // not suppress stamping `func added` onto `Foo`.
-      if (parent.ownedDefs.some((d) => isClassLike(d.type) && defDeclaresThisClassScope(parent, d)))
-        continue;
-      for (const def of scope.ownedDefs) {
-        if (def.ownerId !== undefined || def.qualifiedName === undefined) continue;
-        const dot = def.qualifiedName.lastIndexOf('.');
-        if (dot <= 0) continue;
-        const owner = uniqueOwnerForExtensionPrefix(ownersByName, def.qualifiedName.slice(0, dot));
-        if (owner !== undefined) {
-          (def as { ownerId?: string }).ownerId = owner.nodeId;
-        }
-      }
+      const members = extensionMembersOf(scope, byId, options.subscriptsOnly === true).filter(
+        (def) => def.ownerId === undefined,
+      );
+      if (members.length === 0) continue;
+      owners ??= visibleOwners?.(parsed) ?? new Map();
+      const accepts = writtenOwnerFilter(writtenOwner, parsed, scope, owners);
+      for (const def of members) stampExtensionOwner(def, owners, accepts);
     }
   }
 }
 
-function defDeclaresThisClassScope(
-  parent: { readonly range: { readonly startLine: number } },
+/**
+ * The candidates an extension's written name can mean, for the members of
+ * its own Class scope (its subscripts); undefined keeps every candidate.
+ */
+function writtenOwnerFilter(
+  writtenOwner: SwiftWrittenOwner | undefined,
+  parsed: ParsedFile,
+  scope: Scope,
+  owners: OwnersByName,
+): ((candidate: SymbolDefinition) => boolean) | undefined {
+  if (writtenOwner === undefined || scope.kind !== 'Class') return undefined;
+  const written = writtenOwner.of(parsed, scope);
+  if (written === undefined) return undefined;
+  return (candidate) => writtenOwner.names(candidate, written, owners);
+}
+
+/**
+ * Where each type def is declared, read from the scope tree: under an
+ * `extension` at any depth, nested in a type, or at the top level. A type
+ * under an extension has a qualified name without the extended type's path
+ * (`Inner.Deep` for `extension Foo { struct Inner { struct Deep {} } }`).
+ */
+function typePlacements(
+  parsedFiles: readonly ParsedFile[],
+  contents?: ReadonlyMap<string, string>,
+): (def: SymbolDefinition) => TypePlacement {
+  const placements = new Map<string, TypePlacement>();
+  for (const parsed of parsedFiles) {
+    const source = contents?.get(parsed.filePath);
+    const extensionOwner = source === undefined ? undefined : swiftExtensionOwnerReader(source);
+    recordTypePlacements(parsed, placements, extensionOwner);
+  }
+  return (def) => placements.get(def.nodeId) ?? 'top-level';
+}
+
+function recordTypePlacements(
+  parsed: ParsedFile,
+  placements: Map<string, TypePlacement>,
+  extensionOwner?: (scope: Scope) => string | undefined,
+): void {
+  const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
+  for (const scope of parsed.scopes) {
+    for (const def of scope.ownedDefs) {
+      if (!isClassLike(def.type)) continue;
+      // A type's own Class scope is not an enclosing one.
+      const opensScope = scope.kind === 'Class' && defDeclaresThisClassScope(scope, def);
+      placements.set(
+        def.nodeId,
+        placementFrom(opensScope ? scope.parent : scope.id, byId, extensionOwner),
+      );
+    }
+  }
+}
+
+function placementFrom(
+  start: ScopeId | null,
+  byId: ReadonlyMap<ScopeId, Scope>,
+  extensionOwner?: (scope: Scope) => string | undefined,
+): TypePlacement {
+  let placement: TypePlacement = 'top-level';
+  for (let scope = start === null ? undefined : byId.get(start); scope !== undefined; ) {
+    if (scope.kind === 'Class') {
+      if (isExtensionClassScope(scope)) return { extension: extensionOwner?.(scope) };
+      placement = 'nested';
+    }
+    scope = scope.parent === null ? undefined : byId.get(scope.parent);
+  }
+  return placement;
+}
+
+/**
+ * An extension subscript overloads its type's own wherever the extension is
+ * written, including a target that only imports the type's target (#4461).
+ * Left ownerless it would let the type's body subscript answer an index the
+ * extension's subscript selects. Its owner is the unique type of that name
+ * the extension's file can see (`swiftTypeVisibility`): its own module, which
+ * the per-target pass already tried, and the modules it imports. A type in a
+ * module the file does not import is no candidate, so it neither takes the
+ * extension nor makes the owner ambiguous. Two visible types decline.
+ */
+function stampSwiftExtensionSubscriptsFromImports(
+  parsedFiles: readonly ParsedFile[],
+  resolutionConfig: unknown,
+  writtenOwner: SwiftWrittenOwner,
+): void {
+  const typeDefs = parsedFiles.flatMap((parsed) =>
+    parsed.localDefs.filter((def) => isClassLike(def.type) && def.qualifiedName !== undefined),
+  );
+  if (typeDefs.length === 0) return;
+  const canSee = swiftTypeVisibility(parsedFiles, resolutionConfig);
+  stampSwiftExtensionOwnersInTarget(parsedFiles, {
+    subscriptsOnly: true,
+    visibleOwners: (parsed) => groupByQualifiedName(typeDefs.filter((def) => canSee(parsed, def))),
+    writtenOwner,
+  });
+}
+
+function classLikeDefsByQualifiedName(
+  parsedFiles: readonly ParsedFile[],
+): Map<string, SymbolDefinition[]> {
+  return groupByQualifiedName(
+    parsedFiles.flatMap((parsed) => parsed.localDefs.filter((def) => isClassLike(def.type))),
+  );
+}
+
+function groupByQualifiedName(defs: readonly SymbolDefinition[]): Map<string, SymbolDefinition[]> {
+  const ownersByName = new Map<string, SymbolDefinition[]>();
+  for (const def of defs) {
+    if (def.qualifiedName === undefined) continue;
+    const name = def.qualifiedName.split('.').map(canonicalName).join('.');
+    const bucket = ownersByName.get(name);
+    if (bucket === undefined) ownersByName.set(name, [def]);
+    else bucket.push(def);
+  }
+  return ownersByName;
+}
+
+/**
+ * Give an ownerless extension member the unique type its qualified-name prefix
+ * names, among the candidates `accepts` keeps.
+ */
+function stampExtensionOwner(
   def: SymbolDefinition,
-): boolean {
-  const line = /#(\d+):/.exec(def.nodeId);
-  if (line === null) return true;
-  return Number(line[1]) === parent.range.startLine;
+  ownersByName: OwnersByName,
+  accepts?: (candidate: SymbolDefinition) => boolean,
+): void {
+  if (def.ownerId !== undefined || def.qualifiedName === undefined) return;
+  const dot = def.qualifiedName.lastIndexOf('.');
+  if (dot <= 0) return;
+  const owner = uniqueOwnerForExtensionPrefix(
+    ownersByName,
+    def.qualifiedName.slice(0, dot).split('.').map(canonicalName).join('.'),
+    accepts,
+  );
+  if (owner !== undefined) {
+    (def as { ownerId?: string }).ownerId = owner.nodeId;
+  }
+}
+
+/**
+ * The defs `scope` adds to an extended type. Extension methods are
+ * Function-owned defs whose parent Class minted no type def. Nested locals are
+ * Function-owned defs whose parent is another Function; they stay ownerless so
+ * they cannot enter implicit-self CALLS. An extension subscript (#4461) is not a
+ * function scope: its def sits on the extension's Class scope itself, and it
+ * must reach the extended type so an index on that type sees every subscript
+ * overload, not only those in the type body.
+ */
+function extensionMembersOf(
+  scope: Scope,
+  byId: ReadonlyMap<ScopeId, Scope>,
+  subscriptsOnly: boolean,
+): readonly SymbolDefinition[] {
+  if (scope.kind === 'Class') {
+    if (!isExtensionClassScope(scope)) return [];
+    return scope.ownedDefs.filter(
+      (def) =>
+        def.type === 'Method' && def.qualifiedName?.endsWith(`.${SWIFT_SUBSCRIPT_MEMBER}`) === true,
+    );
+  }
+  if (subscriptsOnly || scope.kind !== 'Function') return [];
+  const parent = scope.parent === null ? undefined : byId.get(scope.parent);
+  return parent?.kind === 'Class' && isExtensionClassScope(parent) ? scope.ownedDefs : [];
+}
+
+/**
+ * A type-decl Class owns the type that opened it (the same start line and column). Nested
+ * types inside an `extension` are also class-like and live on that Class
+ * scope; they are not the extended type, so they must not suppress stamping
+ * `func added` onto `Foo`.
+ */
+function isExtensionClassScope(scope: Scope): boolean {
+  return !scope.ownedDefs.some((d) => isClassLike(d.type) && defDeclaresThisClassScope(scope, d));
+}
+
+function defDeclaresThisClassScope(parent: Pick<Scope, 'range'>, def: SymbolDefinition): boolean {
+  const pos = def.declarationRange;
+  if (pos)
+    return pos.startLine === parent.range.startLine && pos.startCol === parent.range.startCol;
+  const at = /#(\d+):(\d+):/.exec(def.nodeId);
+  return (
+    !at || (Number(at[1]) === parent.range.startLine && Number(at[2]) === parent.range.startCol)
+  );
 }
 
 function uniqueOwnerForExtensionPrefix(
-  ownersByName: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  ownersByName: OwnersByName,
   prefix: string,
+  accepts?: (candidate: SymbolDefinition) => boolean,
 ): SymbolDefinition | undefined {
   const seen = new Set<string>();
   const matches: SymbolDefinition[] = [];
   const consider = (defs: readonly SymbolDefinition[] | undefined): void => {
     if (defs === undefined) return;
     for (const def of defs) {
-      if (seen.has(def.nodeId)) continue;
+      if (seen.has(def.nodeId) || accepts?.(def) === false) continue;
       seen.add(def.nodeId);
       matches.push(def);
     }
