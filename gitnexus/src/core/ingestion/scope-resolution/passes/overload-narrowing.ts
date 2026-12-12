@@ -80,6 +80,8 @@ export type ConversionRankFn = (
  * undefined preserves the legacy arity + exact-type behavior.
  */
 export interface OverloadNarrowingHookCtx {
+  /** External argument labels at the call site (e.g. ['id', '_']). */
+  readonly argumentLabels?: readonly string[];
   /** Shape-preserving per-argument sidecar aligned with `argTypes`. */
   readonly argumentTypeClasses?: ConstraintContext['argumentTypeClasses'];
   /** Conversion-rank scoring fallback (step 4b). Engages when the
@@ -149,6 +151,10 @@ export function narrowOverloadCandidates(
     arityMatches.length > 0 ? arityMatches : anyUnknownBounds ? overloads : [];
 
   let result: readonly SymbolDefinition[] = candidates;
+  if (hookCtx?.argumentLabels !== undefined && hookCtx.argumentLabels.length > 0) {
+    const labelMatched = result.filter((d) => labelsCompatible(hookCtx.argumentLabels!, d));
+    if (labelMatched.length > 0) result = labelMatched;
+  }
   if (argTypes !== undefined && argTypes.length > 0) {
     const typed = candidates.filter((d) => {
       const params = d.parameterTypes;
@@ -283,6 +289,43 @@ export function narrowOverloadCandidates(
   }
 
   return result;
+}
+
+function labelsCompatible(callLabels: readonly string[], def: SymbolDefinition): boolean {
+  const paramLabels = def.parameterLabels;
+  if (paramLabels === undefined) return true;
+  const hasVariadic = def.parameterTypes?.some((t) => t === 'variadic') === true;
+  if (!hasVariadic && callLabels.length === paramLabels.length) {
+    return callLabels.every((label, i) => label === paramLabels[i]);
+  }
+  const maxSkips =
+    def.requiredParameterCount !== undefined
+      ? Math.max(0, paramLabels.length - def.requiredParameterCount)
+      : paramLabels.length;
+  const variadicSlot = hasVariadic ? paramLabels.length - 1 : -1;
+  const memo = new Map<string, boolean>();
+  const match = (ci: number, pi: number, skips: number): boolean => {
+    if (ci === callLabels.length) {
+      const remaining = paramLabels.length - pi;
+      return skips + remaining <= maxSkips || (hasVariadic && pi === variadicSlot);
+    }
+    if (pi >= paramLabels.length) return false;
+    const key = `${ci}:${pi}:${skips}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+    let ok = false;
+    if (callLabels[ci] === paramLabels[pi]) {
+      ok = match(ci + 1, pi + 1, skips) || (pi === variadicSlot && match(ci + 1, pi, skips));
+    } else if (pi === variadicSlot && callLabels[ci] === '_') {
+      ok = match(ci + 1, pi, skips) || match(ci + 1, pi + 1, skips);
+    }
+    if (!ok && skips < maxSkips) {
+      ok = match(ci, pi + 1, skips + 1);
+    }
+    memo.set(key, ok);
+    return ok;
+  };
+  return match(0, 0, 0);
 }
 
 function hasConversionOnlyArgType(

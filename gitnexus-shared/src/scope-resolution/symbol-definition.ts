@@ -91,6 +91,8 @@ export interface SymbolDefinition {
   /** Per-parameter type names for overload disambiguation (e.g. ['int', 'String']).
    *  Populated when parameter types are resolvable from AST (any typed language). */
   parameterTypes?: string[];
+  /** Per-parameter external argument labels for overload disambiguation (e.g. ['id', '_']). */
+  parameterLabels?: string[];
   /** Positional overload types, preserving annotations and any provider-inferred implicit types. */
   declaredParameterTypes?: string[];
   /** Additive per-parameter type shape sidecar for languages that need cv/ref/pointer distinctions.

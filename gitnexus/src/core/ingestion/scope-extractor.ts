@@ -776,6 +776,7 @@ function buildDefFromDeclarationMatch(
   const parameterCount = parseIntCapture(match['@declaration.parameter-count']);
   const requiredParameterCount = parseIntCapture(match['@declaration.required-parameter-count']);
   const parameterTypes = parseJsonStringArrayCapture(match['@declaration.parameter-types']);
+  const parameterLabels = parseJsonStringArrayCapture(match['@declaration.parameter-labels']);
   const isOverloadSignature = match['@declaration.overload-signature'] !== undefined;
   // A signature can share the coarse types unless its provider normalized an
   // annotation or inserted a marker (such as a trailing variadic sentinel).
@@ -827,6 +828,7 @@ function buildDefFromDeclarationMatch(
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
+    ...(parameterLabels !== undefined ? { parameterLabels } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
     ...(declaredType !== undefined ? { declaredType } : {}),
@@ -1484,6 +1486,7 @@ function pass5CollectReferences(
     const explicitReceiver = extractExplicitReceiver(match);
     const arity = extractArity(match);
     const argumentTypes = extractArgumentTypes(match);
+    const argumentLabels = parseJsonStringArrayCapture(match['@reference.argument-labels']);
     const argumentTypeClasses = parseJsonParameterTypeClassesCapture(
       match['@reference.parameter-type-classes'],
     );
@@ -1573,6 +1576,7 @@ function pass5CollectReferences(
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...(arity !== undefined ? { arity } : {}),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
+      ...(argumentLabels !== undefined ? { argumentLabels } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
       ...(receiverChain !== undefined ? { receiverChain } : {}),
       ...(inCalleePosition ? { inCalleePosition: true } : {}),
@@ -2105,6 +2109,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.operator',
   '@reference.arity',
   '@reference.parameter-types',
+  '@reference.argument-labels',
   '@reference.parameter-type-classes',
   '@declaration.tuple-constructor-arity',
   '@declaration.value-namespace-restrictions',
@@ -2112,6 +2117,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.parameter-count',
   '@declaration.required-parameter-count',
   '@declaration.parameter-types',
+  '@declaration.parameter-labels',
   '@declaration.declared-parameter-types',
   '@declaration.parameter-type-classes',
   '@declaration.return-type',

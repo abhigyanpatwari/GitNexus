@@ -170,6 +170,11 @@ export interface ReferenceSite {
    */
   readonly argumentTypes?: readonly string[];
   /**
+   * External argument labels at the call site, one per argument (e.g. ['id', '_']).
+   * Used for overload narrowing in languages with labeled arguments.
+   */
+  readonly argumentLabels?: readonly string[];
+  /**
    * Optional per-argument type-shape sidecar for languages that need
    * cv/ref/pointer distinctions during constraint filtering. This is
    * intentionally separate from `argumentTypes`, which stays normalized
