@@ -448,11 +448,16 @@ function incompatiblePointerKey(key: string, value: string, via: CppIndexRoute):
 }
 
 type KeyFact = ReturnType<typeof cppIndexDeclaration>;
+
+function unavailableImplicitConversion(fact: KeyFact): boolean {
+  return fact?.explicitConversionsOnly === true || fact?.conversionAccess !== undefined;
+}
+
 function incompatibleClassPointerSource(fact: KeyFact): boolean {
   return (
     nonConvertingClassOrEnum(fact) ||
     fact?.arithmeticConversion === true ||
-    fact?.explicitConversionsOnly === true
+    unavailableImplicitConversion(fact)
   );
 }
 
@@ -487,7 +492,7 @@ function incompatibleArithmeticKey(
   if (
     value === '<std-string>' ||
     sourceFact?.plain ||
-    sourceFact?.explicitConversionsOnly ||
+    unavailableImplicitConversion(sourceFact) ||
     sourceFact?.kind === 'scoped-enum'
   )
     return true;
@@ -570,7 +575,7 @@ function cppRejectsTypedOperand(
       NON_ARITHMETIC_EXPRESSIONS.has(type) ||
       fact?.plain === true ||
       fact?.pointerConversionsOnly === true ||
-      fact?.explicitConversionsOnly === true ||
+      unavailableImplicitConversion(fact) ||
       fact?.kind === 'scoped-enum' ||
       (written.endsWith('*') && FLOATING.test(stripCppSpecifiers(type)))
     );

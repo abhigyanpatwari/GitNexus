@@ -7,9 +7,15 @@
   },
   {
     "project": "csharp-array-extensions",
-    "families": ["Visit", "Collect"],
-    "sites": 4,
-    "edges": 4
+    "families": ["Visit", "Collect", "GetLength", "GetLongLength", "GetValue"],
+    "sites": 12,
+    "edges": 12
+  },
+  {
+    "project": "csharp-initializers",
+    "families": ["Super"],
+    "sites": 2,
+    "edges": 2
   },
   {
     "project": "csharp-constructors",
@@ -210,9 +216,9 @@
   },
   {
     "project": "csharp-argument-sources",
-    "families": ["Pick", "TakeList", "TakeCollection", "TakeRows", "Inspect"],
-    "sites": 12,
-    "edges": 9,
+    "families": ["Pick", "TakeList", "TakeCollection", "TakeRows", "Inspect", "Read", "View"],
+    "sites": 14,
+    "edges": 11,
     "diagnostics": ["CS1503", "CS1503", "CS1503"]
   },
   {

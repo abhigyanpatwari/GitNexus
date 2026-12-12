@@ -56,6 +56,17 @@ function callSites(file, site, binding, definitions, publications, graph) {
   }));
 }
 
+// An explicit base initializer spells a keyword. Select its family by
+// the bound type, including when the class base comes from another file.
+function initializerName(site, binding, definitions) {
+  if (site.constructorInitializer !== 'base' || binding?.basis !== 'construction') return site.name;
+  const names = new Set(
+    binding.targetDefIds.map((id) => definitions.get(id)?.qualifiedName?.split('.').at(-1)),
+  );
+  if (names.size !== 1) return site.name;
+  return names.values().next().value ?? site.name;
+}
+
 function sourceBindings(observation, names, publications, graph) {
   const { parsedFiles, referenceBindings } = observation;
   const definitions = new Map(
@@ -64,16 +75,12 @@ function sourceBindings(observation, names, publications, graph) {
   const sites = [];
   for (const file of parsedFiles) {
     for (const site of file.referenceSites) {
-      if (site.kind !== 'call' || !names.has(site.name)) continue;
+      if (site.kind !== 'call') continue;
+      const binding = referenceBindings.get(site);
+      const name = initializerName(site, binding, definitions);
+      if (!names.has(name)) continue;
       sites.push(
-        ...callSites(
-          file.filePath,
-          site,
-          referenceBindings.get(site),
-          definitions,
-          publications,
-          graph,
-        ),
+        ...callSites(file.filePath, { ...site, name }, binding, definitions, publications, graph),
       );
     }
   }

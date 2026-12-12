@@ -42,6 +42,26 @@ type Runner struct{}
 
 func (Runner) Apply(func([]int) map[string][]int) {}
 
+type Stream interface{ Send(Queue) }
+type Pipe struct{}
+type Named struct{}
+
+func (Pipe) Send(chan int)   {}
+func (Named) Send(chanCount) {}
+
+type Channel interface{ Read(Receive) }
+type Receiver struct{}
+type DifferentTag struct{}
+
+func (Receiver) Read(func(<-chan int) map[string]struct {
+	Count []uint8 `json:"batch Count"`
+}) {}
+func (DifferentTag) Read(func(<-chan int) map[string]struct {
+	Count []uint8 `json:"batchCount"`
+}) {}
+
+var _ Stream = Pipe{}
+var _ Channel = Receiver{}
 var _ Service = Consumer{}
 var _ Handler = Worker{}
 var _ MapStore = Store{}

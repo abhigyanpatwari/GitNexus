@@ -30,6 +30,16 @@ int wrongSpacedNamespace(Catalog& catalog) { return catalog.items["key"].save();
 struct Converts { operator int() const { return 0; } };
 struct PointerOnly { operator int*() const; };
 struct MixedConversions { operator int*() const; operator int() const; };
+class PrivateIndex {
+  operator int() const;
+public:
+  int rightPrivateMember(std::vector<User> xs, PrivateIndex key) { return xs[key].save(); }
+  int rightOutsideMember(std::vector<User> xs, PrivateIndex key);
+};
+int PrivateIndex::rightOutsideMember(std::vector<User> xs, PrivateIndex key) { return xs[key].save(); }
+struct ProtectedIndex { protected: operator int() const; };
+struct DeletedIndex { operator int() const = delete; };
+class MixedIndex { operator char() const; public: operator int() const; };
 struct ExplicitKey { explicit operator int() const { return 0; } };
 struct AlwaysExplicit { explicit(true) operator int() const; };
 struct SumExplicit { explicit(1 + 0) operator int() const; };
@@ -96,6 +106,11 @@ int wrongPointerOnly(std::vector<User> xs, PointerOnly key) { return xs[key].sav
 int wrongRawPointerOnly(User* xs, PointerOnly key) { return xs[key].save(); }
 int rightPointerMap(std::map<int*, User> xs, PointerOnly key) { return xs[key].save(); }
 int rightMixedConversions(std::vector<User> xs, MixedConversions key) { return xs[key].save(); }
+int wrongPrivateIndex(std::map<int,User> xs, PrivateIndex key) { return xs[key].save(); }
+int wrongPrivateVector(std::vector<User> xs, PrivateIndex key) { return xs[key].save(); }
+int wrongProtectedIndex(std::vector<User> xs, ProtectedIndex key) { return xs[key].save(); }
+int wrongDeletedIndex(std::vector<User> xs, DeletedIndex key) { return xs[key].save(); }
+int rightPublicCast(std::map<int,User> xs, MixedIndex key) { return xs[key].save(); }
 int wrongExplicit(std::vector<User> xs, ExplicitKey key) { return xs[key].save(); }
 int wrongAlwaysExplicit(std::vector<User> xs, AlwaysExplicit key) { return xs[key].save(); }
 int wrongSumExplicit(std::vector<User> xs, SumExplicit key) { return xs[key].save(); }
@@ -151,8 +166,11 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightMutable',
     'rightNestedKey',
     'rightOperator',
+    'rightOutsideMember',
     'rightPointerMap',
     'rightPrecise',
+    'rightPrivateMember',
+    'rightPublicCast',
     'rightQualifiedKey',
     'rightReadOnly',
     'rightSignedByte',

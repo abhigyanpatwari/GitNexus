@@ -216,7 +216,9 @@ it('expands composite aliases in the declaring file and keeps defined types dist
   assert.deepEqual(edgeSet(relationships), [
     'Clock → Timer',
     'Consumer → Service',
+    'Pipe → Stream',
     'Raw → ByteStore',
+    'Receiver → Channel',
     'Runner → Callable',
     'Store → MapStore',
     'Worker → Handler',

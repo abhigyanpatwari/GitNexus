@@ -1,6 +1,10 @@
 package item
 
-import times "time"
+import (
+	times "time"
+
+	data "example.com/alias/ext"
+)
 
 type Numbers = []int
 type Buffer = Numbers
@@ -10,3 +14,10 @@ type AliasMap = map[string]Buffer
 type Times = []times.Time
 type Bytes = []byte
 type Mapper = func(x Numbers) AliasMap
+type Count = int
+type Queue = chan Count
+type chanCount int
+type Packet = struct {
+	Count data.Payload `json:"batch Count"`
+}
+type Receive = func(<-chan Count) map[string] /* payload */ Packet

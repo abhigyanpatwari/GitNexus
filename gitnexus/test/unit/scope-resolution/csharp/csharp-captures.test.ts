@@ -148,19 +148,14 @@ describe('emitCsharpScopeCaptures — qualified constructor names (F35)', () => 
 });
 
 describe('emitCsharpScopeCaptures — constructor initializers (F38)', () => {
-  it('captures `: base(...)` as a ref to the base type with arity', () => {
+  it('anchors the call to `base` and keeps the lookup spelling and arity', () => {
     const refs = ctorRefs('class Child : Base { public Child() : base(1, 2) {} }');
-    const baseRef = refs.find((r) => r.name === 'Base');
-    expect(baseRef).toBeDefined();
-    expect(baseRef!.arity).toBe('2');
+    expect(refs).toMatchObject([{ name: 'base', qualifiedName: 'Base', arity: '2' }]);
   });
 
-  it('reduces a generic / qualified base `: base(...)` target to the bare name', () => {
-    expect(
-      ctorRefs('class Child : Pkg.Base<int> { public Child() : base() {} }').some(
-        (r) => r.name === 'Base' && r.arity === '0',
-      ),
-    ).toBe(true);
+  it('keeps qualification and type arguments on the base lookup', () => {
+    const refs = ctorRefs('class Child : Pkg.Base<int> { public Child() : base() {} }');
+    expect(refs).toMatchObject([{ name: 'base', qualifiedName: 'Pkg.Base<int>', arity: '0' }]);
   });
 
   it('captures `: this(...)` as a ref to the enclosing type', () => {
@@ -178,16 +173,16 @@ describe('emitCsharpScopeCaptures — constructor initializers (F38)', () => {
     expect(refs.some((r) => r.name === 'R' && r.arity === '0')).toBe(true);
   });
 
-  it('targets the base CLASS (always first per C# rules) in a mixed base list', () => {
-    // `class C : Base, IFoo` — C# requires the base class first, before any
-    // interfaces, so the first base-list entry is the correct `base(...)` target.
-    const refs = ctorRefs('class C : Base, IFoo { public C() : base() {} }');
-    expect(refs.some((r) => r.name === 'Base' && r.arity === '0')).toBe(true);
-    expect(refs.some((r) => r.name === 'IFoo')).toBe(false);
+  it.each([
+    [' : Base, IFoo', 'Base'],
+    [' : IFoo', 'IFoo'],
+    ['', undefined],
+  ])('defers class lookup for `class C%s` until resolution', (list, qualifiedName) => {
+    const refs = ctorRefs(`class C${list} { public C() : base() {} }`);
+    expect(refs).toMatchObject([{ name: 'base', qualifiedName, arity: '0' }]);
   });
 
-  it('does NOT synthesize a base ref when the class has no base list', () => {
-    // (Not valid C#, but the synth must be defensive: no base_list → no target.)
+  it('emits no reference when the initializer is implicit', () => {
     expect(ctorRefs('class C { public C() {} }').length).toBe(0);
   });
 });

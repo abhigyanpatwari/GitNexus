@@ -13,9 +13,9 @@ export interface SpanCaptureFacts {
 function spanParameters(method: SyntaxNode): Map<string, string> {
   const names = new Map<string, string>();
   for (const parameter of method.childForFieldName('parameters')?.namedChildren ?? []) {
-    const type = parameter.childForFieldName('type')?.text;
+    const type = parameter.childForFieldName('type')?.text.replace(/\s+/gu, '');
     const name = parameter.childForFieldName('name')?.text;
-    if (name && type && /^(?:(?:global::)?System\.)?(?:ReadOnly)?Span\s*</u.test(type))
+    if (name && type && /^(?:(?:global::)?System\.)?(?:ReadOnly)?Span</u.test(type))
       names.set(name, type);
   }
   return names;

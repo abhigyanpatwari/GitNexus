@@ -207,6 +207,16 @@ class Options {
 struct RecordKey {}
 struct Converted { public static implicit operator Choice(Converted v) => Choice.Other; }
 class Keys {
+  private int key = 0;
+  private long amount = 0;
+  private int Current { get; set; }
+  private const int Code = 2;
+  public int RowPrivateField(Dictionary<uint, User> d) => d[key].Save();
+  public int RowPrivateProperty(Dictionary<uint, User> d) => d[Current].Save();
+  public int RowPrivateLong(Dictionary<ulong, User> d) => d[amount].Save();
+  public int RowPrivateThis(Dictionary<uint, User> d) => d[this.key].Save();
+  public int RowPrivateConstant(Dictionary<uint, User> d) => d[Code].Save();
+  public int RowPrivateExact(Dictionary<int, User> d) => d[key].Save();
   public static int RowEnumField(Dictionary<Choice, User> d, Options x) => d[x.Field].Save();
   public static int RowEnumProperty(Dictionary<Choice, User> d, Options x) => d[x.Property].Save();
   public static int RowWrongField(Dictionary<Choice, User> d, Options x) => d[x.OtherField].Save();
@@ -236,6 +246,8 @@ class Keys {
       'RowEnumZero',
       'RowEnumZeroFloat',
       'RowEnumZeroSuffix',
+      'RowPrivateConstant',
+      'RowPrivateExact',
       'RowSliceThenIndex',
       'RowStructCorrect',
     ]);

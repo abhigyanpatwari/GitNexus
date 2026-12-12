@@ -4,6 +4,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import {
   bindsTypeParameter,
+  findEnclosingClassDef,
   lookupNameClaim,
   resolveQualifiedClassSpelling,
 } from '../../scope-resolution/scope/walkers.js';
@@ -236,25 +237,30 @@ function nominalOperand(operand: NonNullable<IndexRoute['operand']>) {
   if (!isCsharpReservedTypeKeyword(name)) return { name, member };
 }
 
-/** Select a directly declared member of the value at the subscript. */
-export function csharpIndexMemberDeclaration(
-  receiver: string,
-  member: string,
-  ctx: Context,
-): { definition: SymbolDefinition; body: Scope } | undefined {
+function csharpIndexOwner(receiver: string, ctx: Context) {
   const { inScope, atRange } = ctx.useSite;
+  if (receiver === '<this>') return findEnclosingClassDef(inScope, ctx.indexes);
   const claim = lookupNameClaim(inScope, receiver, ctx.indexes, {
     purpose: 'value',
     position: atRange,
   });
   const binding = claim.typeBinding;
   if (!binding) return;
-  const owner = typeAt(
+  return typeAt(
     binding.declaredSpelling ?? binding.rawName,
     binding.declaredAtScope ?? inScope,
     ctx,
     binding.lookupPosition ?? atRange,
   );
+}
+
+/** Select a directly declared member of the value at the subscript. */
+export function csharpIndexMemberDeclaration(
+  receiver: string,
+  member: string,
+  ctx: Context,
+): { definition: SymbolDefinition; body: Scope } | undefined {
+  const owner = csharpIndexOwner(receiver, ctx);
   if (!owner?.declarationRange) return;
   const body = ctx.indexes.scopeTree.getScope(
     makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' }),

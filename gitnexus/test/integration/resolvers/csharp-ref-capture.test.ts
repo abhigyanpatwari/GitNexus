@@ -9,6 +9,9 @@ public class Holder {
     public int RowVarOut(Span<User> a) { Func<int> run = () => { Fill(out var a); return a[0].Save(); }; return run(); }
     public int RowNestedOut(Span<User> a) { Func<int> run = () => { Action nested = () => Fill(out var a); return a[0].Save(); }; return run(); }
     public int RowCapture(Span<User> a) { Func<int> run = () => a[0].Save(); return run(); }
+    public int RowSpaced(System . ReadOnlySpan<User> a) { Func<int> run = () => a[0].Save(); return run(); }
+    public int RowQualified(global :: System . Span<User> a) { Func<int> run = () => a[0].Save(); return run(); }
+    public int RowSpacedDirect(System . ReadOnlySpan<User> a) => a[0].Save();
     public int RowRead(ReadOnlySpan<User> a) { Func<int> run = () => a[0].Marker; return run(); }
     public int RowSibling(Span<User> a) { Func<int> other = () => { User[] a = new User[1]; return 0; }; Func<int> run = () => a[0].Save(); return run(); }
     public int RowParameter(Span<User> a, User[] items) { Func<User[], int> run = a => a[0].Save(); return run(items); }
@@ -26,7 +29,14 @@ it('separates a captured ref-like parameter from a span created inside a closure
   const g = fixture();
   for (const kind of ['CALLS', 'ACCESSES'] as const) {
     const edges = getRelationships(g, kind);
-    for (const name of ['RowCapture', 'RowRead', 'RowSibling', 'RowNestedOut'])
+    for (const name of [
+      'RowCapture',
+      'RowRead',
+      'RowSibling',
+      'RowNestedOut',
+      'RowSpaced',
+      'RowQualified',
+    ])
       expect(
         edges.some((e) => e.source === name && (e.target === 'Marker' || e.target === 'Save')),
         name,
@@ -35,6 +45,7 @@ it('separates a captured ref-like parameter from a span created inside a closure
   for (const name of [
     'RowArray',
     'RowDirect',
+    'RowSpacedDirect',
     'RowInner',
     'RowParameter',
     'RowTypedOut',

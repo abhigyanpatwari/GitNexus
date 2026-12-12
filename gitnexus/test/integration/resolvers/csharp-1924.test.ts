@@ -69,12 +69,26 @@ describe('C# explicit constructor initializer resolution (F38, mirror of Java #1
 
 describe('C# interface-only `: base()` must not target an interface (#2046)', () => {
   let result: PipelineResult;
+  const initializerNames: string[] = [];
 
   beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'csharp-interface-only-base'), () => {});
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'csharp-interface-only-base'),
+      () => {},
+      {
+        onScopeResolved({ parsedFiles }) {
+          for (const file of parsedFiles) {
+            for (const site of file.referenceSites) {
+              if (site.constructorInitializer === 'base') initializerNames.push(site.name);
+            }
+          }
+        },
+      },
+    );
   }, 60000);
 
   it('emits no CALLS edge to IFoo from `: base()` on `class C : IFoo`', () => {
+    expect(initializerNames).toEqual(['base']);
     const calls = getRelationships(result, 'CALLS');
     expect(calls.some((c) => c.target === 'IFoo')).toBe(false);
     expect(calls.some((c) => c.targetLabel === 'Interface')).toBe(false);

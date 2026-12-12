@@ -785,14 +785,13 @@ function substituteMethodSet(
  * normalized. NUL-delimited — the same separator `methodSetKey` already uses,
  * and for the same reason: it cannot occur in Go source.
  *
- * Both halves of that choice are load-bearing. `qualifyGoSignatureTypes` rewrites
- * only tokens matching `[A-Za-z_][A-Za-z0-9_]*`, which can start with neither NUL
- * nor a digit, so the placeholder survives normalization untouched; and
- * `normalizeSignatureType` strips `\s+` FIRST, so a whitespace-delimited
- * placeholder would lose its delimiters and become indistinguishable from an
- * array length (`[5]int`).
+ * This keeps the index separate from identifiers and array lengths even
+ * when the normalized type contains no whitespace.
  */
 const TYPE_PARAMETER_PLACEHOLDER = /\u0000(\d+)\u0000/g;
+// Keep qualified names and field labels whole. Neither p.T nor a field
+// named T should be replaced by a type parameter or alias called T.
+const signatureToken = /[\p{L}_][\p{L}\p{Nd}_]*(?:\.[\p{L}_][\p{L}\p{Nd}_]*|:)?/gu;
 
 /**
  * Substitute type arguments into one signature type, preserving Go's type
@@ -816,15 +815,10 @@ function substituteSignatureType(
   // The internal substitution placeholders contain NULs.
   const spelling = signatureSpelling(typeName);
   if (spelling === undefined) return undefined;
-  const placeheld = spelling.replace(
-    /[A-Za-z_][A-Za-z0-9_]*/g,
-    (token, offset: number, source: string) => {
-      // `pkg.T` names `T` in package `pkg`, never the type parameter `T`.
-      if (hasPackageQualifierDot(source, offset)) return token;
-      const index = indexByName.get(token);
-      return index === undefined ? token : `\u0000${index}\u0000`;
-    },
-  );
+  const placeheld = spelling.replace(/\s+/gu, '').replace(signatureToken, (token) => {
+    const index = indexByName.get(token);
+    return index === undefined ? token : `\u0000${index}\u0000`;
+  });
   const normalized = qualifySpelling(placeheld, context);
   if (normalized === undefined) return undefined;
   return normalized.replace(TYPE_PARAMETER_PLACEHOLDER, (_match, digits: string) => {
@@ -1360,6 +1354,12 @@ function parameterListSpelling(list: SyntaxNode, depth: number): string | undefi
 function signatureSyntax(node: SyntaxNode, depth: number): string | undefined {
   if (depth > 64) return undefined;
   if (node.type === 'parameter_list') return parameterListSpelling(node, depth);
+  // Make the token boundary survive compaction. A channel of T is distinct
+  // from the named type chanT. Field names are labels, never alias uses.
+  if (node.type === 'chan' || node.type === 'field_identifier') return node.text + ':';
+  // Keep struct tags opaque to whitespace removal and type substitution.
+  if (node.type === 'raw_string_literal' || node.type === 'interpreted_string_literal')
+    return '"' + Array.from(node.text, (c) => c.codePointAt(0)).join(',') + '"';
   if (!node.childCount) return node.text;
   let spelling = '';
   for (const child of node.children) {
@@ -1374,7 +1374,7 @@ function signatureSyntax(node: SyntaxNode, depth: number): string | undefined {
 function signatureSpelling(typeName: string): string | undefined {
   // Parse the entire type once, before whitespace removal can turn x int
   // into xint. Nested signatures can occur inside containers and results.
-  if (!/\bfunc\b/u.test(typeName)) return typeName;
+  if (!/\b(?:func|chan|struct|interface)\b|\//u.test(typeName)) return typeName;
   // A result may be a list of types. Keep the outer variadic marker
   // separate because it is valid on a parameter, never on a type.
   const prefix = typeName.startsWith('...') ? '...' : '';
@@ -1387,7 +1387,12 @@ function signatureSpelling(typeName: string): string | undefined {
 
 function qualifySpelling(spelling: string, context?: SignatureContext): string | undefined {
   const compact = spelling.replace(/\s+/g, '');
-  return context === undefined ? compact : qualifyGoSignatureTypes(compact, context);
+  return context === undefined
+    ? compact
+    : qualifyGoSignatureTypes(compact, context, {
+        active: new Set(),
+        remaining: 65536,
+      });
 }
 
 function normalizeSignatureType(typeName: string, context?: SignatureContext): string | undefined {
@@ -1471,29 +1476,53 @@ function signatureName(
   return context.packageQualifier === undefined ? name : `${context.packageQualifier}.${name}`;
 }
 
+/** Resolve a selected alias in the package that declared it. External
+ * packages and distinct named types keep their qualified identity. */
+function qualifiedSignatureName(
+  token: string,
+  context: SignatureContext,
+  expansion: AliasExpansion,
+): string | undefined {
+  const [prefix, name] = token.split('.');
+  if (!isExportedGoIdentifier(name)) return undefined;
+  const qualifier = context.importQualifiers.get(prefix);
+  if (qualifier === undefined) return undefined;
+  const identity = qualifier + '.' + name;
+  if (qualifier.startsWith('extern:')) return identity;
+  const target = context.indexes.imports
+    ?.edgesAt(context.file.moduleScope)
+    .find((edge) => edge.kind === 'namespace' && edge.localName === prefix)?.targetFile;
+  const owner = target && context.byFile.get(target);
+  if (!owner) return identity;
+  const alias = goSignatureAlias(owner.file, name);
+  if (alias === null) return undefined;
+  return alias ? aliasSignature(alias, owner, expansion) : identity;
+}
+
+function signatureWord(
+  token: string,
+  context: SignatureContext,
+  expansion: AliasExpansion,
+): string | undefined {
+  if (token.includes('.')) return qualifiedSignatureName(token, context, expansion);
+  if (!token.endsWith(':')) return signatureName(token, context, expansion);
+  if (token === 'chan:' || isExportedGoIdentifier(token) || !context.packageQualifier) return token;
+  return context.packageQualifier + '.' + token;
+}
+
 function qualifyGoSignatureTypes(
   typeName: string,
   context: SignatureContext,
-  expansion: AliasExpansion = { active: new Set(), remaining: 65536 },
+  expansion: AliasExpansion,
 ): string | undefined {
   let unresolvedQualifier = false;
-  const qualified = typeName.replace(/[\p{L}_][\p{L}\p{Nd}_]*/gu, (token, offset, source) => {
-    if (unresolvedQualifier || hasPackageQualifierDot(source, offset)) return token;
-    if (source[offset + token.length] === '.') {
-      const qualifier = context.importQualifiers.get(token);
-      if (qualifier !== undefined) return qualifier;
-      unresolvedQualifier = true;
-      return token;
-    }
-    const local = signatureName(token, context, expansion);
+  const qualified = typeName.replace(signatureToken, (token) => {
+    if (unresolvedQualifier) return token;
+    const local = signatureWord(token, context, expansion);
     if (local === undefined) unresolvedQualifier = true;
     return local ?? token;
   });
   return unresolvedQualifier ? undefined : qualified;
-}
-
-function hasPackageQualifierDot(source: string, offset: number): boolean {
-  return source[offset - 1] === '.' && source[offset - 2] !== '.';
 }
 
 function signatureContextForFile(

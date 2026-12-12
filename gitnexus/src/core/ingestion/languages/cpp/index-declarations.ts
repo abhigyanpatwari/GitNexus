@@ -1,4 +1,4 @@
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -31,6 +31,7 @@ export interface CppIndexDeclaration {
   readonly arithmeticConversion?: true;
   readonly pointerConversionsOnly?: true;
   readonly explicitConversionsOnly?: true;
+  readonly conversionAccess?: 'member' | 'deleted';
   readonly key?: string | number;
   readonly subscripts?: readonly Subscript[];
 }
@@ -123,11 +124,40 @@ function collectSubscript(
   if (result) results.push(result);
 }
 
+type Conversion = { cast: SyntaxNode; accessible: boolean };
+
+function implicitConversionFacts(conversions: readonly Conversion[]) {
+  const implicit = conversions.filter(
+    ({ cast }) => cast.parent && hasExplicitSpecifier(cast.parent) === false,
+  );
+  const usable = implicit.filter(
+    ({ cast }) =>
+      !cast.parent?.namedChildren.some(
+        (child) => child.type === 'delete_method_clause' || child.type === 'delete_expression',
+      ),
+  );
+  const external = usable.filter((entry) => entry.accessible);
+  const candidates = external.length ? external : usable;
+  let conversionAccess: CppIndexDeclaration['conversionAccess'];
+  if (implicit.length && !external.length) conversionAccess = usable.length ? 'member' : 'deleted';
+  return {
+    conversionAccess,
+    arithmeticConversion:
+      candidates.length > 0 && candidates.every(({ cast }) => onlyArithmeticConversion(cast)),
+    pointerConversionsOnly:
+      candidates.length > 0 &&
+      candidates.every(
+        ({ cast }) => cast.childForFieldName('declarator')?.type === 'abstract_pointer_declarator',
+      ),
+    explicitConversionsOnly: conversions.length > 0 && implicit.length === 0,
+  };
+}
+
 function indexableMembers(members: SyntaxNode, plain: boolean) {
   const keys: string[] = [];
   const subscripts: Subscript[] = [];
   let accessible = members.parent?.type === 'struct_specifier';
-  const conversions: SyntaxNode[] = [];
+  const conversions: Conversion[] = [];
   for (const member of members.namedChildren) {
     if (member.isExtra) continue;
     if (member.type === 'access_specifier') {
@@ -136,25 +166,15 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
     }
     if (!INDEXABLE_MEMBER_DECLARATIONS.has(member.type)) return;
     const cast = member.descendantsOfType('operator_cast');
-    conversions.push(...cast);
+    for (const operator of cast) conversions.push({ cast: operator, accessible });
     if (!member.childForFieldName('type') || cast.length) plain = false;
     collectSubscript(member, accessible, keys, subscripts);
   }
-  // Only a proven implicit operator can authorize an index conversion.
-  const implicit = conversions.filter(
-    (cast) => cast.parent && hasExplicitSpecifier(cast.parent) === false,
-  );
   return {
     plain,
     keys,
     subscripts: plain && keys.length && keys.length === subscripts.length ? subscripts : undefined,
-    arithmeticConversion: implicit.length > 0 && implicit.every(onlyArithmeticConversion),
-    pointerConversionsOnly:
-      implicit.length > 0 &&
-      implicit.every(
-        (cast) => cast.childForFieldName('declarator')?.type === 'abstract_pointer_declarator',
-      ),
-    explicitConversionsOnly: conversions.length > 0 && implicit.length === 0,
+    ...implicitConversionFacts(conversions),
   };
 }
 
@@ -169,6 +189,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
     facts.arithmeticConversion ||
     facts.pointerConversionsOnly ||
     facts.explicitConversionsOnly ||
+    facts.conversionAccess ||
     key !== undefined
   )
     return {
@@ -178,6 +199,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
       arithmeticConversion: facts.arithmeticConversion || undefined,
       pointerConversionsOnly: facts.pointerConversionsOnly || undefined,
       explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
+      conversionAccess: facts.conversionAccess,
       subscripts: facts.subscripts,
       key,
     };
@@ -238,6 +260,38 @@ export function registerCppIndexDeclarations(
   byWorkspace.set(indexes, names);
 }
 
+// In-class bodies have a class scope. Out-of-line definitions carry the
+// owner on the method instead. Friend declarations already make the member
+// scan inconclusive, so those classes keep the conservative fallback.
+function hasConversionAccess(name: string, via: Route): boolean {
+  const ctx = via.declarationContext;
+  if (!ctx) return false;
+  const tree = ctx.indexes.scopeTree;
+  let scope = tree.getScope(ctx.useSite.inScope);
+  const visited = new Set<ScopeId>();
+  while (scope && scope.kind !== 'Module' && !visited.has(scope.id)) {
+    visited.add(scope.id);
+    if (
+      scope.kind === 'Class' &&
+      scope.ownedDefs.some(
+        (def) =>
+          (def.type === 'Class' || def.type === 'Struct') &&
+          def.qualifiedName?.split('.').at(-1) === name,
+      )
+    )
+      return true;
+    if (
+      scope.kind === 'Function' &&
+      scope.ownedDefs.some(
+        (def) => def.type === 'Method' && def.qualifiedName?.split('.').at(-2) === name,
+      )
+    )
+      return true;
+    scope = scope.parent ? tree.getScope(scope.parent) : undefined;
+  }
+  return false;
+}
+
 export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclaration | undefined {
   const indexes = via.declarationContext?.indexes;
   const sites =
@@ -259,7 +313,10 @@ export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclarati
           def.qualifiedName?.split('.').at(-1) === name,
       ),
   );
-  return visible ? fact : undefined;
+  if (!visible) return;
+  return fact.conversionAccess === 'member' && hasConversionAccess(name, via)
+    ? { ...fact, conversionAccess: undefined }
+    : fact;
 }
 
 export function cppDeclaredIndexKey(container: string, via: Route): string | undefined {

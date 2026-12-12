@@ -1204,13 +1204,34 @@ const parameterlessArrayMembers = new Set([
   'Initialize',
 ]);
 
-function arrayIndexArgument(arg: ExtensionArgument): boolean {
-  return !literalRulesOut(arg, 'int') || !literalRulesOut(arg, 'long');
+function arrayIndexArgument(
+  arg: ExtensionArgument,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  dimension = false,
+): boolean {
+  // A boxed object or an array has no implicit conversion to a scalar
+  // index. GetValue and SetValue consider params arrays separately.
+  if (arg.type === 'object' || isArrayType(arg.type)) return false;
+  if (arg.type.endsWith('?') && isLiftedValueType(arg.type.slice(0, -1))) return false;
+  if (isClosedPredefined(arg.type) && !isNativeInteger(arg.type))
+    return (
+      arg.type === 'int' ||
+      canConvertNumeric(arg.type, 'int', false) ||
+      (!dimension && (arg.type === 'long' || canConvertNumeric(arg.type, 'long', false)))
+    );
+  if (arg.type === 'null') return false;
+  return possibleUserConversion(arg.type.replace(/\?$/u, ''), caller, scopes);
 }
 
 /** GetValue and SetValue take one to three scalar indices or a params
  * array of indices. Named calls may put the value after the indices. */
-function arrayValueMember(args: readonly ExtensionArgument[], set: boolean): boolean {
+function arrayValueMember(
+  args: readonly ExtensionArgument[],
+  set: boolean,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
   if (args.some((arg) => arg.mode) || (set && !args.length)) return false;
   const namedValue = args.findIndex((arg) => arg.name === 'value');
   const value = Math.max(0, namedValue);
@@ -1224,12 +1245,14 @@ function arrayValueMember(args: readonly ExtensionArgument[], set: boolean): boo
     const array = ['int[]', 'long[]', 'null', 'default', ''].includes(arg.type);
     if (arg.name === 'indices') return array;
     if (!arg.name && array) return true;
-    return (!arg.name || arg.name === 'index') && arrayIndexArgument(arg);
+    return (!arg.name || arg.name === 'index') && arrayIndexArgument(arg, caller, scopes);
   }
   const names = new Set(['index1', 'index2']);
   if (indices.length === 3) names.add('index3');
   return indices.every(
-    (arg) => (!arg.name || (indices.length <= 3 && names.has(arg.name))) && arrayIndexArgument(arg),
+    (arg) =>
+      (!arg.name || (indices.length <= 3 && names.has(arg.name))) &&
+      arrayIndexArgument(arg, caller, scopes),
   );
 }
 
@@ -1245,8 +1268,17 @@ function possibleCopyDestination(
   if (isCsharpReservedTypeKeyword(name)) return false;
   const framework = arrayBaseRank(name, caller, scopes);
   if (framework !== undefined) return framework === 1;
+  return possibleUserConversion(name, caller, scopes);
+}
+
+function possibleUserConversion(
+  name: string,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
   const def = conversionType(caller, name, scopes, false);
   if (!def) return true;
+  if (def.type === 'Enum') return false;
   const hierarchy = invocationHierarchy(def, scopes);
   return (
     hierarchy.incomplete ||
@@ -1265,7 +1297,9 @@ function arrayCopyMember(
   const [array, index] = args[0].name === 'index' ? [args[1], args[0]] : args;
   if ((array.name && array.name !== 'array') || (index.name && index.name !== 'index'))
     return false;
-  return arrayIndexArgument(index) && possibleCopyDestination(array.type, caller, scopes);
+  return (
+    arrayIndexArgument(index, caller, scopes) && possibleCopyDestination(array.type, caller, scopes)
+  );
 }
 
 /** These framework members are applicable before extension lookup. Preserve
@@ -1277,7 +1311,7 @@ function arrayInstanceMember(
   scopes: ScopeResolutionIndexes,
 ): boolean {
   if (name === 'GetValue' || name === 'SetValue')
-    return arrayValueMember(args, name === 'SetValue');
+    return arrayValueMember(args, name === 'SetValue', caller, scopes);
   if (name === 'CopyTo') return arrayCopyMember(args, caller, scopes);
   if (args.length === 0) return parameterlessArrayMembers.has(name);
   if (args.length !== 1 || args[0].mode) return false;
@@ -1286,7 +1320,7 @@ function arrayInstanceMember(
   if (argument.name && argument.name !== 'dimension') return false;
   return (
     ['GetLength', 'GetLongLength', 'GetLowerBound', 'GetUpperBound'].includes(name) &&
-    !literalRulesOut(argument, 'int')
+    arrayIndexArgument(argument, caller, scopes, true)
   );
 }
 

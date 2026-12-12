@@ -25,7 +25,7 @@ import {
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
 import { argumentConversionType, conversionType } from './conversion-type.js';
-import { arrayConversion } from './array-conversions.js';
+import { arrayConversion, arrayTypeName } from './array-conversions.js';
 import { utf8StringLiteral } from './constructor-collections.js';
 import {
   canConvertNumeric,
@@ -105,6 +105,7 @@ function fieldArgument(
 /** Erase an annotation only after proving the named argument type is a reference.
  * A nullable value type has different overload and boxing behavior. */
 function argumentType(type: string, caller: ScopeId, scopes: ScopeResolutionIndexes): string {
+  type = arrayTypeName(type, caller, scopes);
   if (!type.endsWith('?')) return type;
   const name = type.slice(0, -1);
   if (name === 'string' || name === 'object') return name;
@@ -335,7 +336,8 @@ function spanArgumentFit(
   ctx: CallContext,
 ): Fit | undefined {
   const literal = arg.type === utf8StringLiteral;
-  if (!literal && !(param.variadic && type === param.type && type.includes('Span'))) return;
+  const collection = param.variadic || arg.type === 'null';
+  if (!literal && !(collection && type === param.type && type.includes('Span'))) return;
   const span = spanTypeAt(type, ctx.declaration, ctx.scopes);
   if (!span) return literal ? 'no' : undefined;
   if (normalSpanArgument(arg.type, span, (t) => spanTypeAt(t, ctx.caller, ctx.scopes)))

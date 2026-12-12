@@ -11,6 +11,10 @@ public class Target {
 public record class TextRow;
 public record struct NumberRow;
 public class Arrays {
+  public void Read(System.ReadOnlySpan<int> values) {}
+  public void View(global::System.Span<int> values) {}
+  public void NullRead() => Read(null);
+  public void NullView() => View(null);
   public void Inspect(object[] rows) {}
   public void Inspect(object rows) {}
   public void References(TextRow[] rows) => Inspect(rows);

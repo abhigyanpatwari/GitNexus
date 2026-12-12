@@ -23,7 +23,11 @@ function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes)
 }
 
 /** A qualified primitive can be shadowed by a source type or namespace. */
-function arrayTypeName(type: string, scope?: ScopeId, scopes?: ScopeResolutionIndexes): string {
+export function arrayTypeName(
+  type: string,
+  scope?: ScopeId,
+  scopes?: ScopeResolutionIndexes,
+): string {
   const name = type.replace(/\?$/u, '');
   if (!scope || !scopes || !name.includes('.')) return type;
   const owner = findEnclosingClassDef(scope, scopes);

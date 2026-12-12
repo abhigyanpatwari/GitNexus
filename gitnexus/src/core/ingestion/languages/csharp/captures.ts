@@ -130,7 +130,9 @@ function specialIndexType(operand: SyntaxNode): string | undefined {
   if (operand.type === 'prefix_unary_expression' && operand.firstChild?.text === '^')
     return '<from-end>';
   if (operand.type === 'member_access_expression') {
-    const owner = indexValueName(operand.childForFieldName('expression'), '<member>.');
+    const receiver = operand.childForFieldName('expression');
+    const owner =
+      receiver?.text === 'this' ? '<member>.<this>' : indexValueName(receiver, '<member>.');
     return owner && indexValueName(operand.childForFieldName('name'), owner + '.');
   }
   if (
@@ -504,8 +506,8 @@ export function emitCsharpScopeCaptures(
     if (
       primitiveOwner &&
       (primitiveOwner.type === 'local_declaration_statement' ||
-        (primitiveOwner.type === 'field_declaration' && hasModifier(primitiveOwner, 'public')) ||
-        (primitiveOwner.type === 'property_declaration' && publicGetter(primitiveOwner)))
+        primitiveOwner.type === 'field_declaration' ||
+        primitiveOwner.type === 'property_declaration')
     )
       recordPrimitiveIndexValue(indexerBases, primitiveOwner, nodeMap['@declaration.name']);
     captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
@@ -729,8 +731,9 @@ function initializerReference(
   form: 'base' | 'self',
   argList: SyntaxNode,
   constructors: CsharpConstructorArguments,
+  baseKeyword?: SyntaxNode,
 ): CaptureMatch | undefined {
-  const name = target?.type === 'base' ? target : target && terminalTypeNameNode(target);
+  const name = baseKeyword ?? (target && terminalTypeNameNode(target));
   if (!target || !name || isCsharpReservedTypeKeyword(name.text)) return undefined;
   const match: Record<string, Capture> = {
     '@reference.call.constructor': nodeToCapture('@reference.call.constructor', node),
@@ -761,11 +764,18 @@ function explicitInitializer(
   const keyword = node.children.find((child) => child.type === 'this' || child.type === 'base');
   if (!type || !argList || !keyword) return undefined;
   const self = keyword.type === 'this';
-  // Another part may declare the base of a partial type.
-  const target = self
-    ? type.childForFieldName('name')
-    : (firstBaseType(findNamedChild(type, 'base_list')) ?? keyword);
-  return initializerReference(node, target, self ? 'self' : 'base', argList, constructors);
+  if (self)
+    return initializerReference(
+      node,
+      type.childForFieldName('name'),
+      'self',
+      argList,
+      constructors,
+    );
+  // The first entry is a lookup hint only. It can be an interface, with
+  // the class base implicit or declared on another part of the type.
+  const written = firstBaseType(findNamedChild(type, 'base_list'));
+  return initializerReference(node, written ?? keyword, 'base', argList, constructors, keyword);
 }
 
 function primaryBaseInitializer(

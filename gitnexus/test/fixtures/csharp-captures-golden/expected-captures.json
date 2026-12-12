@@ -145,7 +145,7 @@
   },
   "csharp-explicit-ctor-init/Models/Child.cs": {
     "captureGroups": 18,
-    "digest": "b2cf842aff37127ae3a8ac444f9d284bbc5485a5698484707fa555bb54f65bec"
+    "digest": "6fadf66e41b4ded0289a917206a347695d0566b81ae40c6c01050ba2091ed7f0"
   },
   "csharp-field-types/Models.cs": {
     "captureGroups": 17,
@@ -301,7 +301,7 @@
   },
   "csharp-interface-only-base/C.cs": {
     "captureGroups": 11,
-    "digest": "489bfada31a9687db4d1903640b0fe54cb6d820a0935e422b317084a7dbbad95"
+    "digest": "3a663357238d4c48b84139a16afc2a83b49eaa336a2984eb7a0bff9a2dba4c9e"
   },
   "csharp-interface-receiver-static/src/ILogger.cs": {
     "captureGroups": 9,
