@@ -263,6 +263,10 @@ export function recordExtensionCall(
     const expr = expressions[i];
     const label = arg.childForFieldName('name');
     const value: ExtensionArgument = { type: types[i] };
+    if (expr?.type === 'array_creation_expression') {
+      const array = expr.childForFieldName('type');
+      if (array?.childForFieldName('rank')?.text === '[]') value.type = array.text;
+    }
     if (label) value.name = label.text;
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;

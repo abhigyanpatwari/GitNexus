@@ -945,6 +945,8 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['ArrayCall', 'Pack', 'Method:Candidates.cs:Ticket.Pack'],
   ['PointerCall', 'Op', 'Property:Candidates.cs:Pointer.Op'],
   ['PointerArguments', 'Fill2', 'Property:Candidates.cs:Pointer.Fill2'],
+  // Roslyn chooses Shift because Shift also converts to long. Without comparing
+  // those user-defined conversions, linking Widen(long) would be a false edge.
   ['Conversion', 'Widen', undefined],
   ['TierCall', 'Tier', 'Method:Calls.cs:Local.Tier#1'],
   ['AccessCall', 'Access', 'Method:Candidates.cs:Safe.Access#1'],

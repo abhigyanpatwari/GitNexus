@@ -15,6 +15,7 @@ import {
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
+import { csharpArraySuffix } from './heritage-type-shape.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
@@ -132,6 +133,7 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (!arg.type) return 'unknown';
   if (arg.type === 'default') return 'yes';
   if (arg.type === 'null' && (nullable || type.endsWith(']'))) return 'yes';
+  if (PREDEFINED.has(arg.type) && target.endsWith(']')) return 'no';
   if (
     target === 'object' &&
     (PREDEFINED.has(arg.type) ||
@@ -249,8 +251,8 @@ function slotType(
   normalArity: boolean,
   ctx: CallContext,
 ): string {
-  if (!p.variadic || arg.name) return p.type;
-  if (normalArity) {
+  if (!p.variadic) return p.type;
+  if (normalArity || arg.name) {
     const conversion = arrayConversion(arg.type, p.type, ctx);
     if (
       arg.type === 'null' ||
@@ -261,11 +263,12 @@ function slotType(
     )
       return p.type;
   }
-  return p.type.replace(/\[\]$/u, '');
+  const array = csharpArraySuffix(p.type);
+  return array?.ranks[0] === '[]' ? array.element + array.ranks.slice(1).join('') : p.type;
 }
 
 // Map written arguments before testing conversions. Multiple positional arguments
-// may consume the expanded params element. A named argument consumes its array.
+// may consume the expanded params element. A name can supply the array or one element.
 function argumentSlots(
   args: readonly ExtensionArgument[],
   params: readonly ExtensionParameter[],

@@ -54,6 +54,12 @@ checkInvocations(
   ['Program.cs', 'StaticExtensions.cs'],
   [
     ['FromNamed', 'Select', 'Method:Program.cs:Ext.Select#3~R,int,string'],
+    ['NamedText', 'Pack', 'Method:Program.cs:Ext.Pack#2'],
+    ['NamedElement', 'Pack', 'Method:Program.cs:R.Pack'],
+    ['NamedNull', 'Pack', 'Method:Program.cs:R.Pack'],
+    ['NamedArray', 'Pack', 'Method:Program.cs:R.Pack'],
+    ['ScalarForArray', 'Only', 'Method:Program.cs:Ext.Only#2'],
+    ['NullForArray', 'Only', 'Method:Program.cs:R.Only#1'],
     ['FromFileScoped', 'Visible', 'Method:StaticExtensions.cs:StaticExtensions.Visible'],
     ['FromNull', 'Take', 'Method:Program.cs:Ext.Take#2'],
     ['FromDelegate', 'Boxed', 'Method:Program.cs:Ext.Boxed#2'],
