@@ -2094,6 +2094,28 @@ describe('C++ MethodExtractor', () => {
       expect(result!.methods.find((method) => method.name === 'doWork')?.isDeleted).toBeUndefined();
     });
 
+    it('marks deleted member templates and deleted conversion functions as unavailable', () => {
+      const tree = parseCPP(`
+        struct Guarded {
+          template <class T> void accept(T) = delete;
+          void accept(int);
+          explicit operator bool() const = delete;
+          operator int() const;
+          static void make(double) = delete;
+        };
+      `);
+      const classNode = tree.rootNode.child(0)!;
+      const result = extractor.extract(classNode, cppCtx);
+
+      expect(result!.methods.map((method) => [method.name, method.isDeleted === true])).toEqual([
+        ['accept', true],
+        ['accept', false],
+        ['operator bool() const', true],
+        ['operator int() const', false],
+        ['make', true],
+      ]);
+    });
+
     it('retains = default special members as callable', () => {
       const tree = parseCPP(`
         class Widget {

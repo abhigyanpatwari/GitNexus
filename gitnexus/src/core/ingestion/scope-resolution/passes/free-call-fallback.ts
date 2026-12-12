@@ -67,7 +67,8 @@ import {
 } from '../scope/walkers.js';
 import {
   isOverloadAmbiguousAfterNormalization,
-  narrowOverloadCandidates,
+  narrowOverloads,
+  narrowOverloadCandidatesOrUnknown,
   type ConversionRankFn,
 } from './overload-narrowing.js';
 
@@ -747,7 +748,7 @@ export function emitFreeCallFallback(
                 ? findAllCallableBindingsInScope(site.inScope, site.name, scopes, lookupOptions)
                 : eligibleBindingCandidates.map((candidate) => candidate.def);
             if (allCallables.length > 1) {
-              const narrowed = narrowOverloadCandidates(
+              const { candidates: narrowed, unresolved } = narrowOverloads(
                 allCallables,
                 site.arity,
                 site.argumentTypes,
@@ -758,32 +759,30 @@ export function emitFreeCallFallback(
                   constraintCompatibility: options.constraintCompatibility,
                 },
               );
-              if (narrowed.length === 1) {
+              if (!unresolved && narrowed.length === 1) {
                 fnDef = narrowed[0];
                 sourceCandidates = narrowed;
-              } else if (narrowed.length > 1) {
-                // Multiple survivors after conversion-rank scoring.
-                // Suppress when all candidates share the same file (true
-                // overloads) — mirrors ADL merged-candidate path behavior.
-                // Cross-file candidates are shadowing; keep first-match.
-                const sameFile = narrowed.every((d) => d.filePath === narrowed[0]!.filePath);
-                if (sameFile) {
-                  recordSuppressed({
-                    recordSourceBinding: options.recordSourceBinding,
-                    site,
-                    phase: 'free-call-fallback',
-                    filePath: parsed.filePath,
-                    name: site.name,
-                    range: site.atRange,
-                    reason: suppressionReasonForOverload(narrowed, site.arity, {
-                      conversionRankFn: options.conversionRankFn,
-                      argumentTypes: site.argumentTypes,
-                    }),
-                    candidates: narrowed,
-                  });
-                  handledSites.add(siteKey(parsed.filePath, site));
-                  continue;
-                }
+              } else if (
+                unresolved ||
+                (narrowed.length > 1 && narrowed.every((d) => d.filePath === narrowed[0]!.filePath))
+              ) {
+                // Cross-file shadowing keeps the first match only for known ranks.
+                recordSuppressed({
+                  recordSourceBinding: options.recordSourceBinding,
+                  site,
+                  phase: 'free-call-fallback',
+                  filePath: parsed.filePath,
+                  name: site.name,
+                  range: site.atRange,
+                  reason: suppressionReasonForOverload(narrowed, site.arity, {
+                    unresolved,
+                    conversionRankFn: options.conversionRankFn,
+                    argumentTypes: site.argumentTypes,
+                  }),
+                  candidates: narrowed,
+                });
+                handledSites.add(siteKey(parsed.filePath, site));
+                continue;
               }
               // narrowed.length === 0: keep the first-match fnDef —
               // preserves local-shadows-import.
@@ -831,81 +830,37 @@ export function emitFreeCallFallback(
             handledSites.add(key);
             continue;
           }
-          if (adl === undefined || adl.length === 0) {
-            // No ADL contribution. Default behavior: `ordinary[0]` —
-            // scope-chain walk preserves local-shadows-import precedence.
-            //
-            // Narrowing kicks in when either disambiguation signal is
-            // present: any candidate carries `templateConstraints`
-            // (SFINAE / `requires`-clause guarded templates, #1579), OR
-            // a conversion-rank function is provided (#1606 / #1578).
-            // Both hooks are threaded into `narrowOverloadCandidates`
-            // via the unified `OverloadNarrowingHookCtx`.
-            const hasConstraints = ordinary.some((d) => d.templateConstraints !== undefined);
-            const canNarrow = hasConstraints || options.conversionRankFn !== undefined;
-            if (ordinary.length === 0 || !canNarrow) {
-              fnDef = ordinary[0];
-              sourceCandidates = ordinary;
-            } else {
-              const narrowed = narrowOverloadCandidates(ordinary, site.arity, site.argumentTypes, {
+          const hasAdl = adl !== undefined && adl.length > 0;
+          let lookup = ordinary;
+          if (hasAdl) {
+            const seenIds = new Set<string>();
+            lookup = [...ordinary, ...adl].filter((def) => {
+              if (seenIds.has(def.nodeId)) return false;
+              seenIds.add(def.nodeId);
+              return true;
+            });
+          }
+          const canNarrow =
+            hasAdl ||
+            options.conversionRankFn !== undefined ||
+            ordinary.some((def) => def.templateConstraints !== undefined);
+          if (!canNarrow || lookup.length === 0) {
+            fnDef = ordinary[0];
+            sourceCandidates = ordinary;
+          } else {
+            const { candidates: narrowed, unresolved } = narrowOverloads(
+              lookup,
+              site.arity,
+              site.argumentTypes,
+              {
                 argumentTypeClasses: site.argumentTypeClasses,
                 conversionRankFn: options.conversionRankFn,
-                incompatibleConversionsAreFinal: blockScopeDeclFound,
+                incompatibleConversionsAreFinal: !hasAdl && blockScopeDeclFound,
                 conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
                 constraintCompatibility: options.constraintCompatibility,
-              });
-              if (narrowed.length === 1) {
-                fnDef = narrowed[0];
-                sourceCandidates = narrowed;
-              } else if (narrowed.length === 0) {
-                handledSites.add(key);
-                continue;
-              } else {
-                // These candidates share the selected lexical tier. Different
-                // files do not establish precedence between imported overloads.
-                recordSuppressed({
-                  recordSourceBinding: options.recordSourceBinding,
-                  site,
-                  phase: 'free-call-fallback',
-                  filePath: parsed.filePath,
-                  name: site.name,
-                  range: site.atRange,
-                  reason: suppressionReasonForOverload(narrowed, site.arity, {
-                    conversionRankFn: options.conversionRankFn,
-                    argumentTypes: site.argumentTypes,
-                  }),
-                  candidates: narrowed,
-                });
-                handledSites.add(key);
-                continue;
-              }
-            }
-          } else {
-            const merged: SymbolDefinition[] = [];
-            const seenMerge = new Set<string>();
-            const push = (defs: readonly SymbolDefinition[]): void => {
-              for (const d of defs) {
-                if (seenMerge.has(d.nodeId)) continue;
-                seenMerge.add(d.nodeId);
-                merged.push(d);
-              }
-            };
-            push(ordinary);
-            push(adl);
-
-            const narrowed = narrowOverloadCandidates(merged, site.arity, site.argumentTypes, {
-              argumentTypeClasses: site.argumentTypeClasses,
-              conversionRankFn: options.conversionRankFn,
-              conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-              constraintCompatibility: options.constraintCompatibility,
-            });
-            if (narrowed.length === 1) {
-              fnDef = narrowed[0];
-              sourceCandidates = narrowed;
-            } else if (narrowed.length === 0) {
-              handledSites.add(key);
-              continue;
-            } else if (narrowed.length > 1) {
+              },
+            );
+            if (unresolved || narrowed.length !== 1) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -914,20 +869,17 @@ export function emitFreeCallFallback(
                 name: site.name,
                 range: site.atRange,
                 reason: suppressionReasonForOverload(narrowed, site.arity, {
+                  unresolved,
                   conversionRankFn: options.conversionRankFn,
                   argumentTypes: site.argumentTypes,
                 }),
-                candidates: narrowed,
+                candidates: narrowed.length ? narrowed : lookup,
               });
-              if (isOverloadAmbiguousAfterNormalization(narrowed, site.arity)) {
-                handledSites.add(key);
-                continue;
-              }
-              // Multiple survivors remain after conversion-rank scoring;
-              // suppress instead of picking arbitrarily.
               handledSites.add(key);
               continue;
             }
+            fnDef = narrowed[0];
+            sourceCandidates = narrowed;
           }
         }
       }
@@ -1325,10 +1277,13 @@ function suppressionReasonForOverload(
   candidates: readonly SymbolDefinition[],
   arity: number | undefined,
   ctx: {
+    readonly unresolved: boolean;
     readonly conversionRankFn?: ConversionRankFn;
     readonly argumentTypes?: readonly string[];
   },
 ): ResolutionSuppressionReason {
+  if (ctx.unresolved) return 'overload-unknown';
+  if (!candidates.length) return 'overload-inapplicable';
   if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
     return 'overload-ambiguous-normalization';
   }
@@ -1361,9 +1316,16 @@ function recordSuppressedOutcome(
     readonly identityContext?: CallOutcomeContext;
   },
 ): void {
+  // Candidates that all failed narrowing were rejected, not tied: the call is
+  // blocked, as the member-call passes record the same reason.
+  const tied =
+    input.reason !== 'overload-inapplicable' &&
+    input.reason !== 'overload-unknown' &&
+    input.candidates.length > 1;
+  const unselected = input.reason === 'overload-unknown' ? 'unresolved' : 'blocked';
   if (input.site !== undefined)
     input.recordSourceBinding?.(input.site, {
-      status: input.candidates.length > 1 ? 'ambiguous' : 'blocked',
+      status: tied ? 'ambiguous' : unselected,
       targetDefIds: input.candidates.map((candidate) => candidate.nodeId),
       basis: input.reason,
     });
@@ -1527,28 +1489,23 @@ export function pickUniqueGlobalCallable(
     scopeDefs = built;
     if (cacheKey !== undefined) scopeDefsCache!.set(cacheKey, built);
   }
-  if (scopeDefs.length === 1) return scopeDefs[0];
-
-  // When multiple scope-index candidates exist, attempt arity narrowing
-  // before falling back to the semantic-model lookup. This handles
-  // registry-primary languages where the model is not populated for the
-  // migrated language's files (call-processor skips them).
-  if (scopeDefs.length > 1 && callArity !== undefined) {
-    const arityMatch = narrowByArity(scopeDefs, callArity);
-    if (arityMatch !== undefined) return arityMatch;
-  }
-  // When arity narrowing left >1 candidate, try overload narrowing with
-  // argument types + conversion ranking (#1578). This picks the unique
-  // best-rank candidate when exact-type or conversion-rank scoring can
-  // disambiguate (e.g., `f(int)` vs `f(double)` called with `f(2.5)`).
-  if (scopeDefs.length > 1) {
-    const narrowed = narrowOverloadCandidates(scopeDefs, callArity, callArgTypes, {
+  // A sole arity match still needs a resolved conversion. Apply the same
+  // rule to both indexes so a second lookup cannot revive an unknown call.
+  const narrowGlobal = (pool: readonly SymbolDefinition[]) => {
+    if (!conversionRankFn || !callArgTypes?.length) {
+      if (pool.length <= 1) return pool;
+      const match = callArity === undefined ? undefined : narrowByArity(pool, callArity);
+      if (match) return [match];
+    }
+    return narrowOverloadCandidatesOrUnknown(pool, callArity, callArgTypes, {
       argumentTypeClasses: callArgTypeClasses,
       conversionRankFn,
       conversionOnlyArgTypePrefixes,
     });
-    if (narrowed.length === 1) return narrowed[0];
-  }
+  };
+  const scopeMatches = narrowGlobal(scopeDefs);
+  if (scopeMatches === undefined) return undefined;
+  if (scopeMatches.length === 1) return scopeMatches[0];
 
   const defs: SymbolDefinition[] = [];
   const seen = new Set<string>();
@@ -1575,25 +1532,8 @@ export function pickUniqueGlobalCallable(
   push(model.symbols.lookupCallableByName(name));
   push(model.methods.lookupMethodByName(name));
 
-  if (defs.length === 1) return defs[0];
-
-  // When multiple candidates exist and the call site has a known arity,
-  // narrow by parameter count.
-  if (defs.length > 1 && callArity !== undefined) {
-    const arityMatch = narrowByArity(defs, callArity);
-    if (arityMatch !== undefined) return arityMatch;
-  }
-  // Same argument-type + conversion-rank narrowing for the model pool.
-  if (defs.length > 1) {
-    const narrowed = narrowOverloadCandidates(defs, callArity, callArgTypes, {
-      argumentTypeClasses: callArgTypeClasses,
-      conversionRankFn,
-      conversionOnlyArgTypePrefixes,
-    });
-    if (narrowed.length === 1) return narrowed[0];
-  }
-
-  return undefined;
+  const modelMatches = narrowGlobal(defs);
+  return modelMatches?.length === 1 ? modelMatches[0] : undefined;
 }
 
 /**
@@ -1792,71 +1732,34 @@ export function pickImplicitThisOverload(
   // on a nearer ancestor fail-closes — do not fall through to a farther
   // override. Falling through to the global name lookup makes inherited
   // defaults depend on file order.
-  const own = model.methods.lookupAllByOwner(classDefId, site.name);
-  const ownPicked = pickUniqueImplicitThisCandidate(own, site, hookCtx, workspaceIndex);
-  if (ownPicked !== undefined) return ownPicked;
-  if (own.length > 0) {
-    const ownCompatible = narrowOverloadCandidates(own, site.arity, site.argumentTypes, {
-      argumentTypeClasses: site.argumentTypeClasses,
-      conversionRankFn: hookCtx?.conversionRankFn,
-      conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-      constraintCompatibility: hookCtx?.constraintCompatibility,
-    });
-    if (ownCompatible.length > 0) return undefined;
-  }
-  if (hookCtx?.implicitThisWalksMro !== true) return undefined;
-
-  for (const ownerId of scopes.methodDispatch?.mroFor(classDefId) ?? []) {
-    const inherited = model.methods.lookupAllByOwner(ownerId, site.name);
-    const inheritedPicked = pickUniqueImplicitThisCandidate(
-      inherited,
-      site,
-      hookCtx,
-      workspaceIndex,
+  const candidatesOn = (ownerId: string) =>
+    narrowOverloadCandidatesOrUnknown(
+      model.methods.lookupAllByOwner(ownerId, site.name),
+      site.arity,
+      site.argumentTypes,
+      {
+        argumentTypeClasses: site.argumentTypeClasses,
+        conversionRankFn: hookCtx?.conversionRankFn,
+        conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
+        constraintCompatibility: hookCtx?.constraintCompatibility,
+      },
     );
-    if (inheritedPicked !== undefined) return inheritedPicked;
-    if (inherited.length > 0) {
-      const inheritedCompatible = narrowOverloadCandidates(
-        inherited,
-        site.arity,
-        site.argumentTypes,
-        {
-          argumentTypeClasses: site.argumentTypeClasses,
-          conversionRankFn: hookCtx?.conversionRankFn,
-          conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-          constraintCompatibility: hookCtx?.constraintCompatibility,
-        },
-      );
-      if (inheritedCompatible.length > 0) return undefined;
+  let candidates = candidatesOn(classDefId);
+  // Only a proven empty set permits lookup on the next owner.
+  if (candidates?.length === 0 && hookCtx?.implicitThisWalksMro) {
+    for (const ownerId of scopes.methodDispatch?.mroFor(classDefId) ?? []) {
+      candidates = candidatesOn(ownerId);
+      if (candidates?.length !== 0) break;
     }
   }
-  return undefined;
+  return pickUniqueImplicitThisCandidate(candidates, workspaceIndex);
 }
 
 function pickUniqueImplicitThisCandidate(
-  overloads: readonly SymbolDefinition[],
-  site: {
-    readonly arity?: number;
-    readonly argumentTypes?: readonly string[];
-    readonly argumentTypeClasses?: readonly import('gitnexus-shared').ParameterTypeClass[];
-  },
-  hookCtx:
-    | {
-        readonly conversionRankFn?: ConversionRankFn;
-        readonly conversionOnlyArgTypePrefixes?: readonly string[];
-        readonly constraintCompatibility?: ScopeResolver['constraintCompatibility'];
-      }
-    | undefined,
+  candidates: readonly SymbolDefinition[] | undefined,
   workspaceIndex: WorkspaceResolutionIndex,
 ): SymbolDefinition | undefined {
-  if (overloads.length === 0) return undefined;
-  const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: hookCtx?.conversionRankFn,
-    conversionOnlyArgTypePrefixes: hookCtx?.conversionOnlyArgTypePrefixes,
-    constraintCompatibility: hookCtx?.constraintCompatibility,
-  });
-  if (candidates.length === 0) return undefined;
+  if (!candidates?.length) return undefined;
   if (candidates.length === 1) return candidates[0];
   const witnesses = preferExtensionWitnesses(candidates, workspaceIndex);
   return witnesses.length === 1 ? witnesses[0] : undefined;

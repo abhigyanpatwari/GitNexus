@@ -95,7 +95,11 @@ export function attachCppUsingClaims(captures: CaptureMatch[], filePath: string)
     const claims = byOwner.get(owner.match) ?? [];
     // A namespace using-declaration extends the existing overload set, while a
     // block using-declaration still hides functions declared in outer scopes.
-    if (callable && !claims.some((existing) => existing.name === claim.name && existing.merge))
+    if (
+      callable &&
+      owner.capture.name !== '@scope.namespace' &&
+      !claims.some((existing) => existing.name === claim.name && existing.merge)
+    )
       return;
     claims.push(claim);
     byOwner.set(owner.match, claims);
@@ -155,14 +159,24 @@ interface NamespaceNode {
   readonly inlineChildren: NamespaceNode[];
 }
 
-function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
+function validUsingDeclaration(declaration: CppUsingDeclaration): boolean {
+  const range = declaration?.range;
+  if (typeof declaration?.namespace !== 'string' || !range) return false;
+  const names = [declaration.name, declaration.alias];
+  const coordinates = [range.startLine, range.startCol, range.endLine, range.endCol];
   return (
-    (
-      parsed.captureSideChannel as
-        | { usingDeclarations?: readonly CppUsingDeclaration[] }
-        | undefined
-    )?.usingDeclarations ?? collectCppUsingDeclarations(parsed.filePath)
+    names.every((name) => name === undefined || typeof name === 'string') &&
+    coordinates.every((n) => Number.isSafeInteger(n) && n >= 0) &&
+    range.startLine > 0 &&
+    compare(range, end(range)) <= 0
   );
+}
+
+function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
+  const raw = (parsed.captureSideChannel as { usingDeclarations?: unknown } | undefined)
+    ?.usingDeclarations;
+  if (raw === undefined) return collectCppUsingDeclarations(parsed.filePath);
+  return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
 function createNamespaceLookup(
