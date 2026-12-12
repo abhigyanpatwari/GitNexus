@@ -47,9 +47,14 @@ for (const cli of CLIS) {
       timeout: 20_000,
     });
     console.log(`[doctor] ${cli.name}: ${version.trim()}`);
-  } catch {
-    console.log(
-      `[doctor] ${cli.name}: not installed; run node .devcontainer/agent-clis.cjs, or the vendor installer: ${manualCommand(cli)}`,
-    );
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      console.log(
+        `[doctor] ${cli.name}: launcher not found; run node .devcontainer/agent-clis.cjs, or the vendor installer: ${manualCommand(cli)}`,
+      );
+      continue;
+    }
+    const reason = error.code ?? error.signal ?? `exit ${error.status}`;
+    console.log(`[doctor] ${cli.name}: ${cli.launcher} --version failed (${reason})`);
   }
 }

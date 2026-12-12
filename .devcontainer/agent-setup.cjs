@@ -362,7 +362,7 @@ function setUpSidePanels(home) {
 function setUpCodexPlugins(home) {
   if (!run('codex', ['--version'], 20_000).ok)
     return log(
-      'codex plugins: codex is not installed (install it with: node .devcontainer/agent-clis.cjs), then re-run this script',
+      'codex plugins: codex --version failed. Run node .devcontainer/doctor.cjs for details, then retry setup.',
     );
   // The seeded config names Git marketplaces whose snapshots were not copied with
   // it. Until they are fetched again `codex plugin list` fails and no plugin loads.

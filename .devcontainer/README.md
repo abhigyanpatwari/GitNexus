@@ -205,7 +205,7 @@ A failed install never fails container creation. It prints one warning per CLI a
 [agent-clis] WARNING: could not install Codex (download failed: curl: (6) Could not resolve host: chatgpt.com). The container works without it. Install it later with: node .devcontainer/agent-clis.cjs (applies the host CA bundle, if one was passed in). Or run the vendor installer directly: curl --proto =https --proto-redir =https -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh (behind a TLS-intercepting proxy, first point CURL_CA_BUNDLE and SSL_CERT_FILE at a PEM bundle that includes your CA).
 ```
 
-Run `node .devcontainer/agent-clis.cjs` to retry all three (it skips what is installed), then `node .devcontainer/agent-setup.cjs` to configure what was missing. `node .devcontainer/doctor.cjs` lists each CLI's version or how to install it.
+Run `node .devcontainer/doctor.cjs` to see each CLI's version, installation instructions for a missing launcher, or the error code from a failed version check. Run `node .devcontainer/agent-clis.cjs` to retry installation for any CLI that fails its version check, then `node .devcontainer/agent-setup.cjs` to configure it.
 
 ### Behind a TLS-intercepting proxy
 

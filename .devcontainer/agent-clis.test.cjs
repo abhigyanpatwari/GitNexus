@@ -5,10 +5,32 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { CLIS, installAgentClis, manualCommand } = require('./agent-clis.cjs');
 
 const HOME = '/home/fake';
 const launcherOf = (name) => path.join(HOME, '.local', 'bin', name);
+
+test(
+  'doctor distinguishes a missing launcher from a broken one and keeps checking',
+  {
+    skip: process.platform === 'win32' && 'uses executable shell scripts in a private PATH',
+  },
+  (t) => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-doctor-'));
+    t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nexit 7\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'cursor-agent'), '#!/bin/sh\necho v1.2.3\n', { mode: 0o755 });
+    const output = execFileSync(process.execPath, [path.join(__dirname, 'doctor.cjs'), bin], {
+      env: { ...process.env, PATH: bin },
+      encoding: 'utf8',
+    });
+    assert.match(output, /Claude Code: launcher not found.*agent-clis\.cjs/);
+    assert.match(output, /Codex: codex --version failed \(exit 7\)/);
+    assert.doesNotMatch(output, /Codex: .*install/);
+    assert.match(output, /Cursor: v1\.2\.3/);
+  },
+);
 
 /**
  * A fake `run`: `have` lists the launchers that already work, `fail` maps a CLI's
