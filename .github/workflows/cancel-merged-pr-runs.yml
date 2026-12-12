@@ -1,0 +1,125 @@
+name: Cancel merged PR checks
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.event.deleted == false && github.event.forced == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Cancel unfinished pre-merge checks
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pushed = new Set([context.payload.after, ...context.payload.commits.map(c => c.id)]);
+            if (context.payload.size > context.payload.commits.length || context.payload.commits.length >= 2048) {
+              core.setFailed('The push commit list may be truncated; cleanup coverage is incomplete.');
+            }
+
+            // Only automatic pre-merge checks. Label-requested work has a separate lifecycle.
+            const checks = new Set([
+              'build-tree-sitter-prebuilds', 'ci', 'ci-devcontainer', 'codeql',
+              'dependency-review', 'docker', 'gitleaks', 'mutation-runner-validation',
+              'pr-autofix', 'pr-description-check', 'pr-labeler', 'skill-sync',
+              'tree-sitter-upgrade-readiness', 'trivy', 'workflow-lint',
+            ].map(name => '.github/workflows/' + name + '.yml'));
+            const active = ['requested', 'waiting', 'pending', 'queued', 'in_progress'];
+            const actions = github.rest.actions;
+            const candidates = new Map();
+            // A status-filtered list can shrink between pages. Read each time window in one
+            // request; bisect only when more active runs exist than fit on the first page.
+            async function collect(status, from, to) {
+              const iso = seconds => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
+              const created = iso(from) + '..' + iso(to);
+              const { data } = await actions.listWorkflowRunsForRepo({
+                ...context.repo, status, created, per_page: 100,
+              });
+              for (const run of data.workflow_runs) {
+                if (checks.has(run.path) && (run.event === 'pull_request' ||
+                    (run.event === 'pull_request_target' && run.path === '.github/workflows/pr-labeler.yml'))) {
+                  candidates.set(run.id, run);
+                }
+              }
+              if (data.total_count > data.workflow_runs.length) {
+                if (from < to) {
+                  const middle = Math.floor((from + to) / 2);
+                  await collect(status, from, middle);
+                  await collect(status, middle + 1, to);
+                  return;
+                }
+                core.setFailed('More than one page of ' + status + ' runs created at ' + iso(from));
+              }
+            }
+            const until = Math.floor(Date.now() / 1000);
+            for (const status of active) await collect(status, 0, until);
+
+            const histories = new Map();
+            async function belongsToMergedPR(run) {
+              if (!run.head_repository || !run.head_branch || !Array.isArray(run.pull_requests)) return false;
+              const key = run.head_repository.id + ':' + run.head_branch;
+              if (!histories.has(key)) {
+                const pulls = await github.paginate(github.rest.pulls.list, {
+                  ...context.repo, head: run.head_repository.owner.login + ':' + run.head_branch,
+                  state: 'all', per_page: 100,
+                });
+                histories.set(key, pulls);
+              }
+              // GitHub omits fork associations. Include every base branch and closed PR
+              // when finding which PR owned the source branch at the time of this run.
+              const owners = histories.get(key).filter(p =>
+                p.head.ref === run.head_branch && (!p.head.repo || p.head.repo.id === run.head_repository.id) &&
+                p.created_at <= run.created_at && (!p.closed_at || run.created_at <= p.closed_at));
+              const links = run.pull_requests;
+              if (links.length > 1) return false;
+              const matches = links.length ? owners.filter(p => p.number === links[0].number) : owners;
+              if (matches.length !== 1) return false;
+              const pr = matches[0];
+              return pr.head.repo?.id === run.head_repository.id && pr.base.ref === 'main' &&
+                pr.base.repo.id === context.payload.repository.id && pr.merged_at &&
+                pushed.has(pr.merge_commit_sha) && run.created_at < pr.merged_at &&
+                (run.run_attempt === 1 || (run.run_started_at && run.run_started_at < pr.merged_at));
+            }
+
+            const pending = new Map();
+            for (const run of candidates.values()) {
+              if (!(await belongsToMergedPR(run))) continue;
+              const request = { ...context.repo, run_id: run.id };
+              const { data: current } = await actions.getWorkflowRun(request);
+              if (!active.includes(current.status) || current.run_attempt !== run.run_attempt) continue;
+              try {
+                await actions.cancelWorkflowRun(request);
+                core.info('Requested cancellation of ' + run.html_url);
+                pending.set(run.id, current.run_attempt);
+              } catch (error) {
+                if (error.status === 409 && (await actions.getWorkflowRun(request)).data.status === 'completed') continue;
+                core.setFailed('Could not cancel run ' + run.id + ': ' + error.message);
+              }
+            }
+
+            const deadline = Date.now() + 5 * 60_000;
+            while (pending.size && Date.now() < deadline) {
+              for (const [run_id, attempt] of pending) {
+                const { data: run } = await actions.getWorkflowRun({ ...context.repo, run_id });
+                if (run.run_attempt !== attempt) {
+                  core.warning('Attempt changed during cancellation of ' + run_id + '; outcome unconfirmed.');
+                  pending.delete(run_id);
+                } else if (run.status === 'completed') {
+                  core.info('Run ' + run_id + ': ' + run.conclusion);
+                  pending.delete(run_id);
+                }
+              }
+              if (pending.size) await new Promise(resolve => setTimeout(resolve, 5000));
+            }
+            if (pending.size) core.setFailed('Cancellation still pending for ' + [...pending.keys()].join(', '));
