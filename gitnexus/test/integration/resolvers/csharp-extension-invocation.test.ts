@@ -225,6 +225,7 @@ checkInvocations(
     ['Assign', 'SetValue', 'overload-unknown', 'csharp-array-instance-member'],
     ['Copy', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['ToArray', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
+    ['ToLong', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['ToConvertible', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['Shadow', 'LocalOnly', 'overload-unknown', 'csharp-extension-method-unknown'],
   ],
