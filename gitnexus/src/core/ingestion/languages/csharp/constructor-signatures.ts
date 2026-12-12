@@ -1,0 +1,94 @@
+import type { MethodExtractor, MethodExtractorContext, MethodInfo } from '../../method-types.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { methodInfoKey } from '../../utils/method-props.js';
+
+type ConstructorIds = Map<string, string>;
+
+function constructorGroups(ownerName: string, methods: readonly MethodInfo[]) {
+  const groups = new Map<string, MethodInfo[]>();
+  for (const method of methods) {
+    if (method.name !== ownerName) continue;
+    // The usual method id omits the arity for params declarations and uses the
+    // raw type without its passing mode for fixed same-arity overloads.
+    const key = method.parameters.some((p) => p.isVariadic)
+      ? 'params'
+      : JSON.stringify(method.parameters.map((p) => p.rawType ?? p.type));
+    const group = groups.get(key);
+    if (group) group.push(method);
+    else groups.set(key, [method]);
+  }
+  return groups;
+}
+
+function collidingSuffix(method: MethodInfo, variadic: boolean): string | undefined {
+  if (method.isStatic) return '#0~static';
+  const byRef = method.parameters.some((p) => /^(?:in|out|ref)\s/u.test(p.type ?? ''));
+  if (!variadic && !byRef) return undefined;
+  const types = method.parameters.map((p) => {
+    const mode = /^(?:in|out|ref)\s+/u.exec(p.type ?? '')?.[0] ?? '';
+    return mode + (p.rawType ?? p.type ?? '');
+  });
+  return '#' + types.length + '~' + types.join(',');
+}
+
+function collidingConstructorIds(
+  ownerName: string,
+  methods: readonly MethodInfo[],
+): ConstructorIds {
+  const ids: ConstructorIds = new Map();
+  for (const [key, group] of constructorGroups(ownerName, methods)) {
+    if (group.length < 2) continue;
+    for (const method of group) {
+      const suffix = collidingSuffix(method, key === 'params');
+      if (suffix) ids.set(methodInfoKey(method.name, method.line, method.column), suffix);
+    }
+  }
+  return ids;
+}
+
+/** Give source-distinct constructors their own graph endpoints when the normal
+ * raw-type-based id collides. The enclosing callable and its declaration use
+ * the same id whether extracted from the type or from the constructor node. */
+export function withCsharpConstructorIds(extractor: MethodExtractor): MethodExtractor {
+  const byTree = new WeakMap<SyntaxNode['tree'], Map<number, ConstructorIds>>();
+  function idsFor(
+    owner: SyntaxNode,
+    context: MethodExtractorContext,
+    extracted?: ReturnType<MethodExtractor['extract']>,
+  ): ConstructorIds {
+    let byOwner = byTree.get(owner.tree);
+    if (!byOwner) {
+      byOwner = new Map();
+      byTree.set(owner.tree, byOwner);
+    }
+    let ids = byOwner.get(owner.id);
+    if (!ids) {
+      const result = extracted ?? extractor.extract(owner, context);
+      ids = result ? collidingConstructorIds(result.ownerName, result.methods) : new Map();
+      byOwner.set(owner.id, ids);
+    }
+    return ids;
+  }
+  function applyId(method: MethodInfo, ids: ConstructorIds): void {
+    const suffix = ids.get(methodInfoKey(method.name, method.line, method.column));
+    if (suffix) method.graphIdSuffix = suffix;
+  }
+  return {
+    ...extractor,
+    extract(node, context) {
+      const result = extractor.extract(node, context);
+      if (result) {
+        const ids = idsFor(node, context, result);
+        if (ids.size) for (const method of result.methods) applyId(method, ids);
+      }
+      return result;
+    },
+    extractFromNode(node, context) {
+      const method = extractor.extractFromNode?.(node, context) ?? null;
+      const owner = node.parent?.parent;
+      if (method && owner && node.type === 'constructor_declaration')
+        applyId(method, idsFor(owner, context));
+      return method;
+    },
+  };
+}

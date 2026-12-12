@@ -776,6 +776,9 @@ function buildDefFromDeclarationMatch(
   const parameterCount = parseIntCapture(match['@declaration.parameter-count']);
   const requiredParameterCount = parseIntCapture(match['@declaration.required-parameter-count']);
   const parameterTypes = parseJsonStringArrayCapture(match['@declaration.parameter-types']);
+  const parameterNames = parseJsonStringArrayCapture(
+    match[constructionEvidenceTags.parameterNames],
+  );
   const isOverloadSignature = match['@declaration.overload-signature'] !== undefined;
   // A signature can share the coarse types unless its provider normalized an
   // annotation or inserted a marker (such as a trailing variadic sentinel).
@@ -786,6 +789,8 @@ function buildDefFromDeclarationMatch(
     match['@declaration.parameter-type-classes'],
   );
   const declaredType = match['@declaration.field-type']?.text;
+  const constantValue = match[constructionEvidenceTags.constantValue]?.text;
+  const enumMembers = parseJsonStringArrayCapture(match[constructionEvidenceTags.enumMembers]);
   const returnType = match['@declaration.return-type']?.text;
   const templateConstraints = parseJsonCapture(match['@declaration.template-constraints']);
   // The DECLARED parameters, a different axis from `templateArguments` above:
@@ -827,9 +832,12 @@ function buildDefFromDeclarationMatch(
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
+    ...(parameterNames !== undefined ? { parameterNames } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
     ...(declaredType !== undefined ? { declaredType } : {}),
+    ...(constantValue !== undefined && /^-?\d+$/u.test(constantValue) ? { constantValue } : {}),
+    ...(enumMembers !== undefined ? { enumMembers } : {}),
     ...(returnType !== undefined ? { returnType } : {}),
     ...(templateArguments !== undefined ? { templateArguments } : {}),
     ...(typeParameters !== undefined ? { typeParameters } : {}),
@@ -1579,6 +1587,10 @@ function pass5CollectReferences(
     const explicitReceiver = extractExplicitReceiver(match);
     const arity = extractArity(match);
     const argumentTypes = extractArgumentTypes(match);
+    const argumentDetails = parseArgumentDetails(
+      match[constructionEvidenceTags.argumentDetails],
+      argumentTypes?.length,
+    );
     const argumentTypeClasses = parseJsonParameterTypeClassesCapture(
       match['@reference.parameter-type-classes'],
     );
@@ -1666,8 +1678,10 @@ function pass5CollectReferences(
         : {}),
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
+      ...constructorInitializerEvidence(match),
       ...(arity !== undefined ? { arity } : {}),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
+      ...(argumentDetails !== undefined ? { argumentDetails } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
       ...(receiverChain !== undefined ? { receiverChain } : {}),
       ...(inCalleePosition ? { inCalleePosition: true } : {}),
@@ -1811,6 +1825,13 @@ function extractReceiverChain(match: CaptureMatch): string | undefined {
   return isValidReceiverChain(cap.text) ? cap.text : undefined;
 }
 
+function constructorInitializerEvidence(
+  match: CaptureMatch,
+): Pick<ReferenceSite, 'constructorInitializer'> {
+  const form = match[constructionEvidenceTags.initializer]?.text;
+  return form === 'base' || form === 'self' ? { constructorInitializer: form } : {};
+}
+
 function extractArity(match: CaptureMatch): number | undefined {
   const cap = match['@reference.arity'];
   if (cap === undefined) return undefined;
@@ -1828,6 +1849,86 @@ function extractArgumentTypes(match: CaptureMatch): readonly string[] | undefine
     /* malformed — fall through */
   }
   return undefined;
+}
+
+function validArgumentSourcePosition(value: unknown): boolean {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'startLine' in value &&
+    Number.isSafeInteger(value.startLine) &&
+    'startCol' in value &&
+    Number.isSafeInteger(value.startCol)
+  );
+}
+
+function validArgumentConversion(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('source' in value) ||
+    typeof value.source !== 'string'
+  )
+    return false;
+  return (
+    (!('sourceInteger' in value) ||
+      (typeof value.sourceInteger === 'string' && /^-?\d{1,20}$/u.test(value.sourceInteger))) &&
+    (!('sourceUnchecked' in value) || value.sourceUnchecked === true) &&
+    (!('sourceVariable' in value) || value.sourceVariable === true) &&
+    (!('sourceCall' in value) || validArgumentSourcePosition(value.sourceCall)) &&
+    'steps' in value &&
+    Array.isArray(value.steps) &&
+    value.steps.length > 0 &&
+    value.steps.every(
+      (step) =>
+        typeof step?.target === 'string' &&
+        (step.conditional === undefined || step.conditional === true),
+    )
+  );
+}
+
+function validConstantBranches(value: unknown): boolean {
+  if (value === undefined) return true;
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    value.every((v) => typeof v === 'string' && /^-?\d+$/u.test(v))
+  );
+}
+
+function parseArgumentDetails(
+  cap: Capture | undefined,
+  count: number | undefined,
+): ReferenceSite['argumentDetails'] {
+  const items = parseJsonCapture(cap);
+  if (!Array.isArray(items) || items.length !== count) return undefined;
+  return items.every(
+    (item) =>
+      item !== null &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      (item.name === undefined || typeof item.name === 'string') &&
+      (item.mode === undefined || typeof item.mode === 'string') &&
+      (item.invalidReason === undefined || typeof item.invalidReason === 'string') &&
+      (item.stackAllocated === undefined || item.stackAllocated === true) &&
+      validConstantBranches(item.constantBranches) &&
+      (item.requiredBuiltin === undefined || typeof item.requiredBuiltin === 'string') &&
+      validArgumentConversion(item.conversion) &&
+      (item.lookup === undefined ||
+        (item.lookup !== null &&
+          typeof item.lookup === 'object' &&
+          ['value', 'call', 'sequence'].includes(item.lookup.kind) &&
+          typeof item.lookup.name === 'string' &&
+          (item.lookup.inputType === undefined || typeof item.lookup.inputType === 'string') &&
+          (item.lookup.qualifier === undefined || typeof item.lookup.qualifier === 'string') &&
+          (item.lookup.fallbackType === undefined ||
+            typeof item.lookup.fallbackType === 'string'))) &&
+      (item.constantValue === undefined ||
+        (typeof item.constantValue === 'string' && /^-?\d+$/u.test(item.constantValue))),
+  )
+    ? items
+    : undefined;
 }
 
 // ─── Pass 6: collect callable-value-flow facts ─────────────────────────────
@@ -2139,6 +2240,15 @@ function rangesEqual(a: Range, b: Range): boolean {
   );
 }
 
+const constructionEvidenceTags = {
+  argumentDetails: '@reference.argument-details',
+  initializer: '@reference.constructor-initializer',
+  parameterNames: '@declaration.parameter-names',
+  constantValue: '@declaration.constant-value',
+  enumMembers: '@declaration.enum-members',
+} as const;
+const constructionSubtags: ReadonlySet<string> = new Set(Object.values(constructionEvidenceTags));
+
 /**
  * Capture names that are never anchors — they are sub-tags nested inside a
  * larger anchor (e.g., the receiver expression inside a `@reference.call`
@@ -2247,7 +2357,7 @@ function anchorCaptureFor(
   let bestSpan = -1;
   for (const name of Object.keys(match)) {
     if (!name.startsWith(prefix)) continue;
-    if (KNOWN_SUB_TAGS.has(name)) continue;
+    if (KNOWN_SUB_TAGS.has(name) || constructionSubtags.has(name)) continue;
     const cap = match[name]!;
     const span =
       (cap.range.endLine - cap.range.startLine) * 1_000_000 +

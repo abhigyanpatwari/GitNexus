@@ -90,7 +90,7 @@ import {
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
 import { storedDefinitionRange } from './definition-range.js';
-import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
+import { isOverloadableCallable, isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
 import type { ConstructorBinding } from '../type-env.js';
@@ -1664,14 +1664,12 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
+    const provider = getProvider(language);
     const originalContent = parseContent;
-    parseContent =
-      getProvider(language).preprocessSource?.(parseContent, file.path) ?? parseContent;
+    parseContent = provider.preprocessSource?.(parseContent, file.path) ?? parseContent;
 
     const embeddedGrammar =
-      scriptLanguage !== undefined
-        ? getProvider(language).selectEmbeddedGrammar?.(scriptLanguage)
-        : undefined;
+      scriptLanguage !== undefined ? provider.selectEmbeddedGrammar?.(scriptLanguage) : undefined;
     if (embeddedGrammar && parser.getLanguage() !== embeddedGrammar) {
       parser.setLanguage(embeddedGrammar);
       let queries = compiledQueries.get(embeddedGrammar);
@@ -1697,6 +1695,7 @@ const processFileGroupFiles = (
         },
         file.path,
       );
+      tree = provider.recoverParseTree?.(tree, parseContent) ?? tree;
     } catch (err) {
       reportWarning(
         `Failed to parse file ${file.path}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1717,7 +1716,6 @@ const processFileGroupFiles = (
       );
       continue;
     }
-    const provider = getProvider(language);
 
     // Owner map for provider.synthesizeStructureMembers: type-declaration AST
     // node id → graph node id for classes THIS file's capture loop materialized.
@@ -3027,9 +3025,7 @@ const processFileGroupFiles = (
           name: nodeName,
           filePath: file.path,
           startLine,
-          ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
-            ? { startColumn }
-            : {}),
+          ...(isOverloadableCallable(nodeLabel) || nodeLabel === 'Property' ? { startColumn } : {}),
           ...storedDefinitionRange(provider, definitionNode, nodeLabel, startLine, mapRow),
           language: language,
           isExported,

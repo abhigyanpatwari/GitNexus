@@ -1,0 +1,167 @@
+import type { Match, Operand } from './constructor-conversions.js';
+
+// Only these framework declarations participate in the modeled array, collection and span conversions.
+const array = 'System.Array';
+const span = 'System.Span`1';
+export const readSpan = 'System.ReadOnlySpan`1';
+
+// A literal denotes the framework type even when a source declaration shadows its spelling.
+export const utf8StringLiteral = 'utf8-string-literal';
+const legacy = 'System.Collections.';
+const enumerable = legacy + 'IEnumerable';
+const collection = legacy + 'ICollection';
+const list = legacy + 'IList';
+const generic = legacy + 'Generic.';
+const sequence = generic + 'IEnumerable`1';
+const mutableCollection = generic + 'ICollection`1';
+const mutableList = generic + 'IList`1';
+const readCollection = generic + 'IReadOnlyCollection`1';
+const readList = generic + 'IReadOnlyList`1';
+const concreteList = generic + 'List`1';
+const genericInterfaces = new Set([
+  sequence,
+  mutableCollection,
+  mutableList,
+  readCollection,
+  readList,
+]);
+const nongenericInterfaces = [enumerable, collection, list];
+const collectionTypes = new Set([
+  array,
+  span,
+  readSpan,
+  concreteList,
+  ...genericInterfaces,
+  ...nongenericInterfaces,
+]);
+const namespaces = new Set(['System', 'System.Collections', 'System.Collections.Generic']);
+const covariant = new Set([sequence, readCollection, readList]);
+const implemented: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  [array, new Set(nongenericInterfaces)],
+  [concreteList, new Set([...genericInterfaces, ...nongenericInterfaces])],
+  [list, new Set([collection, enumerable])],
+  [collection, new Set([enumerable])],
+  [sequence, new Set([enumerable])],
+  [mutableCollection, new Set([sequence, enumerable])],
+  [mutableList, new Set([mutableCollection, sequence, enumerable])],
+  [readCollection, new Set([sequence, enumerable])],
+  [readList, new Set([readCollection, sequence, enumerable])],
+]);
+
+/** Use these public metadata names only after ordinary lexical lookup reaches their namespace. */
+export function frameworkCollectionMember(path: string): 'type' | 'namespace' | undefined {
+  if (collectionTypes.has(path)) return 'type';
+  return namespaces.has(path) ? 'namespace' : undefined;
+}
+
+export interface CollectionType {
+  readonly path: string;
+  readonly item?: Operand;
+}
+
+export function isSpanType(operand: Operand): boolean {
+  const path = operand.collection?.path;
+  return path === span || path === readSpan;
+}
+
+export function collectionOperand(name: string, collection: CollectionType): Operand {
+  const { path, item } = collection;
+  if (item && !item.identity) return { name, category: 'unknown' };
+  const category = path === span || path === readSpan ? 'ref-like' : 'reference';
+  const identity = item ? item.identity && path + '<' + item.identity + '>' : path;
+  return { name, category, identity, collection };
+}
+
+type Convert = (from: Operand, to: Operand) => Match;
+
+/** Covariant element conversions require identity or an implicit reference conversion.
+ * In particular, boxing an int as object never converts an int[] to IEnumerable<object>. */
+function elementConversion(from: Operand, to: Operand, variance: boolean, convert: Convert): Match {
+  if (from.identity !== undefined && from.identity === to.identity) return 'applicable';
+  if (!from.identity || !to.identity) return 'unknown';
+  if (!variance || from.category !== 'reference' || to.category !== 'reference')
+    return 'inapplicable';
+  return convert(from, to);
+}
+
+function spanConversion(from: Operand, target: CollectionType, convert: Convert): Match {
+  const readonly = target.path === readSpan;
+  if (!target.item) return 'unknown';
+  if (from.name === 'string') {
+    return readonly && target.item.identity === 'char' ? 'applicable' : 'inapplicable';
+  }
+  const source = from.collection;
+  const item = from.element ?? source?.item;
+  if (!item) return 'inapplicable';
+  if (from.rank !== '[]' && !(readonly && (source?.path === span || source?.path === readSpan)))
+    return 'inapplicable';
+  return elementConversion(item, target.item, readonly, convert);
+}
+
+function arrayInterface(
+  from: Operand,
+  item: Operand,
+  target: CollectionType,
+  convert: Convert,
+): Match {
+  if (target.path === array || implemented.get(array)?.has(target.path)) return 'applicable';
+  if (from.rank !== '[]' || !genericInterfaces.has(target.path)) return 'inapplicable';
+  return target.item ? elementConversion(item, target.item, true, convert) : 'unknown';
+}
+
+function declaredCollection(from: CollectionType, to: CollectionType, convert: Convert): Match {
+  if (from.path !== to.path && !implemented.get(from.path)?.has(to.path)) return 'inapplicable';
+  if (!to.item) return 'applicable';
+  if (!from.item) return 'unknown';
+  return elementConversion(from.item, to.item, covariant.has(to.path), convert);
+}
+
+function stringCollection(target: CollectionType): Match {
+  if (target.path === enumerable) return 'applicable';
+  return target.path === sequence && target.item?.identity === 'char'
+    ? 'applicable'
+    : 'inapplicable';
+}
+
+export function collectionConversion(
+  from: Operand,
+  to: Operand,
+  convert: Convert,
+): Match | undefined {
+  const target = to.collection;
+  if (!target) {
+    // An array never implements an interface newly declared in the indexed program.
+    if (from.element && to.parts?.[0]?.type === 'Interface') return 'inapplicable';
+    return undefined;
+  }
+  if (target.path === span || target.path === readSpan)
+    return spanConversion(from, target, convert);
+  if (from.element) return arrayInterface(from, from.element, target, convert);
+  if (from.collection) return declaredCollection(from.collection, target, convert);
+  if (from.name === 'string') return stringCollection(target);
+  if (from.underlying) return convert(from.underlying, to);
+  if (from.category === 'ref-like') return 'inapplicable';
+  // A source type may inherit framework interfaces through unindexed metadata.
+  return from.parts ? 'unknown' : 'inapplicable';
+}
+
+/** An array or string can prefer a span over an interface without a conversion
+ * from the ref struct itself to that interface. Exact expression types win first. */
+export function spanConversionPreference(
+  actual: Operand,
+  left: Operand,
+  right: Operand,
+): number | undefined {
+  const leftSpan = isSpanType(left);
+  const rightSpan = isSpanType(right);
+  if (leftSpan && rightSpan) {
+    if (left.collection?.path === right.collection?.path) return undefined;
+    if (left.collection?.item?.identity !== right.collection?.item?.identity) return 0;
+    return left.collection?.path === readSpan ? 1 : -1;
+  }
+  if (leftSpan === rightSpan || (!actual.element && actual.name !== 'string')) return undefined;
+  const rival = leftSpan ? right : left;
+  if (rival.category !== 'reference' || (!rival.collection && rival.name !== 'object'))
+    return undefined;
+  return leftSpan ? 1 : -1;
+}

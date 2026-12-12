@@ -49,7 +49,7 @@ export async function loadCsharpResolutionConfig(
     constructorProjects: await loadCsharpConstructorProjects(
       repoRoot,
       scan.configs,
-      scan.truncated,
+      scan.projectScanTruncated,
       scan.sources,
     ),
   };

@@ -78,6 +78,13 @@ describe('C# interface-only `: base()` must not target an interface (#2046)', ()
     const calls = getRelationships(result, 'CALLS');
     expect(calls.some((c) => c.target === 'IFoo')).toBe(false);
     expect(calls.some((c) => c.targetLabel === 'Interface')).toBe(false);
+    expect(result.resolutionOutcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        callerId: 'Constructor:C.cs:C.C#0',
+        detail: 'implicit base constructor has no source definition',
+      }),
+    );
   });
 });
 

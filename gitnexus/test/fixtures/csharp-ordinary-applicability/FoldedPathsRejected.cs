@@ -1,0 +1,9 @@
+namespace PathDispatch;
+public class Rejected {
+    public string Wrong<U>(Container<int> other, U x) => other.Value.Put(x);
+    public string Different<U,V>(Container<U> other, V x) => other.Value.Put(x);
+    public string Inherited(Derived other) => other.Target.Put("x");
+    public Check<int> Factory(int i) => new();
+    public string MissingArg() => this.Factory().Put(5);
+    public string BadFactory() => this.Factory("x").Put(5);
+}

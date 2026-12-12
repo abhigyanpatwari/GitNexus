@@ -9,6 +9,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/languages/csharp/captures.js';
+import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 
 function ctorRefs(src: string) {
   return emitCsharpScopeCaptures(src, 'C.cs')
@@ -22,6 +23,24 @@ function ctorRefs(src: string) {
 }
 
 const wrap = (expr: string) => `class C { void M() { ${expr} } }`;
+
+it('recovers adjacent native-named type parameters without moving later declarations or calls', () => {
+  const source = `class Native {
+    public static void A<nint>() { Alpha(); }
+    public static void B<nuint>() { Beta(); }
+    public void Tail() { Gamma(); }
+  }`;
+  const groups = emitCsharpScopeCaptures(source, 'Native.cs');
+  const lines = source.split('\n');
+  const names = groups.flatMap((group) => {
+    const name = group['@declaration.name'] ?? group['@reference.name'];
+    if (!name) return [];
+    const { startLine, startCol, endCol } = name.range;
+    expect(lines[startLine - 1].slice(startCol, endCol)).toBe(name.text);
+    return [name.text];
+  });
+  expect(names).toEqual(['Native', 'A', 'Alpha', 'B', 'Beta', 'Tail', 'Gamma']);
+});
 
 describe('emitCsharpScopeCaptures — qualified constructor names (F35)', () => {
   it('binds the simple name for an unqualified `new Foo()`', () => {
@@ -176,5 +195,57 @@ it('records nullable constraints on their type owner and preserves the separate 
     'int',
     'string[]',
     'params',
+  ]);
+});
+
+describe('emitCsharpScopeCaptures — identifier argument types', () => {
+  const argTypes = (src: string, callee: string) =>
+    emitCsharpScopeCaptures(src, 'C.cs')
+      .filter((m) => m['@reference.name']?.text === callee)
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? 'null'));
+
+  it('types identifier arguments from block locals without rescanning the block', () => {
+    // Each identifier argument looks up a local of one long block. A scan of
+    // the statements before every call made this quadratic: ~20s for 1,000
+    // pairs against ~0.2s for the same file with literal arguments.
+    const source = (pairs: number, arg: (i: number) => string) => {
+      const body = Array.from(
+        { length: pairs },
+        (_, i) => `LogA v${i} = new LogA(); Take(${arg(i)});`,
+      );
+      return `class C { void M() {\n${body.join('\n')}\n} }`;
+    };
+    const timed = (src: string) => {
+      const started = performance.now();
+      const types = argTypes(src, 'Take');
+      return { types, ms: performance.now() - started };
+    };
+    timed(source(200, (i) => `v${i}`));
+    const pairs = 2000;
+    const literals = timed(source(pairs, () => '5'));
+    const identifiers = timed(source(pairs, (i) => `v${i}`));
+    expect(identifiers.types).toHaveLength(pairs);
+    expect(identifiers.types.every((t) => t[0] === 'LogA')).toBe(true);
+    expect(identifiers.ms).toBeLessThan(literals.ms * 3 + 500);
+  });
+
+  it('does not see a local declared after the call', () => {
+    expect(argTypes(wrap('Take(v); LogA v = new LogA();'), 'Take')).toEqual([['']]);
+  });
+});
+
+it('keeps named arguments in the C# matcher with their values in written order', () => {
+  const captured = emitCsharpScopeCaptures(
+    wrap('this.Call(second: "text", first: 3u);'),
+    'C.cs',
+  ).find((match) => match['@reference.call.member'] && match['@reference.name']?.text === 'Call');
+  expect(captured).toBeDefined();
+  expect(captured?.['@reference.parameter-types']).toBeUndefined();
+  expect(captured?.['@reference.parameter-type-classes']).toBeUndefined();
+  expect(Object.values(collectExtensionFacts('C.cs')?.calls ?? {})).toEqual([
+    [
+      { name: 'second', type: 'string' },
+      { name: 'first', type: 'uint', integer: '3u' },
+    ],
   ]);
 });

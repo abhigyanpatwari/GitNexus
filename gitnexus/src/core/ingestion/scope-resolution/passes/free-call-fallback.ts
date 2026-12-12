@@ -34,7 +34,11 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import type { ScopeResolver, UnqualifiedCallResolution } from '../contract/scope-resolver.js';
+import type {
+  QualifiedConstructorResult,
+  ScopeResolver,
+  UnqualifiedCallResolution,
+} from '../contract/scope-resolver.js';
 import {
   callSuppressionIdentities,
   providerCallOutcome,
@@ -53,6 +57,7 @@ import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
   sourceBindingForDefinition,
   type SourceBindingRecorder,
+  type SourceBindingResolution,
 } from '../source-binding-resolution.js';
 import {
   lookupNameClaim,
@@ -66,9 +71,9 @@ import {
   type CallableBindingCandidate,
 } from '../scope/walkers.js';
 import {
-  isOverloadAmbiguousAfterNormalization,
   narrowOverloads,
   narrowOverloadCandidatesOrUnknown,
+  suppressionReasonForOverload,
   type ConversionRankFn,
 } from './overload-narrowing.js';
 
@@ -368,18 +373,27 @@ export function emitFreeCallFallback(
         site.rawQualifiedName !== undefined
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
-      const constructorTypes =
-        site.callForm === 'constructor' && site.rawQualifiedName !== undefined
+      const constructorLookup =
+        site.callForm === 'constructor'
           ? options.resolveQualifiedConstructor?.({
               callerParsed: parsed,
               callerScope: site.inScope,
+              call: {
+                site,
+                scopes,
+                constructorsOf: (owner) => explicitConstructors(owner, workspaceIndex, scopes),
+              },
               workspaceParsedFiles: parsedFiles,
-              rawQualifiedName: site.rawQualifiedName,
+              rawQualifiedName: site.rawQualifiedName ?? site.name,
               resolutionConfig: options.resolutionConfig,
             })
           : undefined;
       // The first selected type drives the usual construction path below; the others, bound by
       // other compilations of the same file, each get their own edge.
+      const decision =
+        constructorLookup && 'resolution' in constructorLookup ? constructorLookup : undefined;
+      const constructorTypes =
+        constructorLookup && !('resolution' in constructorLookup) ? constructorLookup : undefined;
       const constructorOwners = constructorTypes?.[0];
       if (constructorTypes?.length === 0) {
         options.recordSourceBinding?.(site, {
@@ -390,7 +404,12 @@ export function emitFreeCallFallback(
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
       }
-      if (blocksCall && qualifiedFnDef === undefined && constructorOwners === undefined) {
+      if (
+        blocksCall &&
+        !decision &&
+        qualifiedFnDef === undefined &&
+        constructorOwners === undefined
+      ) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -453,7 +472,10 @@ export function emitFreeCallFallback(
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
       let invisibleConstructor = false;
       let resolution: UnqualifiedCallResolution | undefined;
-      if (site.callForm === 'constructor') {
+      if (decision) {
+        // The common provider branch assigns the selected constructor to fnDef for CALLS emission.
+        resolution = decision.resolution;
+      } else if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
         // language will not let that qualifier reach is not found, rather than
         // rediscovered below by its simple name (`namespaceMemberVisible`).
@@ -562,14 +584,13 @@ export function emitFreeCallFallback(
                     explicitConstructors(owner, workspaceIndex, scopes),
                   )
                 : explicitConstructors(classDef, workspaceIndex, scopes);
-            if (constructors.length > 0)
-              resolution = options.resolveConstructorCall?.(
-                classDef,
-                constructors,
-                site,
-                scopes,
-                model,
-              );
+            resolution = options.resolveConstructorCall?.(
+              classDef,
+              constructors,
+              site,
+              scopes,
+              model,
+            );
             if (!resolution) fnDef = pickConstructorOrClass(classDef, constructors, site.arity);
           }
         }
@@ -1043,13 +1064,18 @@ export function emitFreeCallFallback(
       }
       // Observe the source declaration BEFORE constructor retargeting, caller
       // mapping and edge collapse can discard or change its identity.
-      if (resolution?.kind === 'implementation') {
-        options.recordSourceBinding?.(site, {
-          status: 'unresolved',
-          targetDefIds: resolution.candidateIds,
-          basis: 'overload-unknown',
-        });
-      } else if (options.recordSourceBinding !== undefined) {
+      if (
+        options.recordSourceBinding !== undefined &&
+        !recordProviderCallBinding(
+          options.recordSourceBinding,
+          site,
+          resolution,
+          constructorLookup,
+          fnDef,
+          scopes,
+          nameClaim,
+        )
+      ) {
         const sourceDef = writtenDefinition ?? fnDef;
         const candidateIds = [
           ...new Set(sourceCandidates?.map((candidate) => candidate.nodeId) ?? [sourceDef.nodeId]),
@@ -1119,11 +1145,14 @@ export function emitFreeCallFallback(
           ),
         );
       }
-      const extraTargets = (constructorTypes?.slice(1) ?? []).flatMap((group) => {
-        const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
-        return picked === undefined ? [] : [picked];
-      });
-      for (const target of new Set([fnDef, ...extraTargets])) {
+      const extraTargets =
+        decision?.additionalTargets ??
+        (constructorTypes?.slice(1) ?? []).flatMap((group) => {
+          const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
+          return picked === undefined ? [] : [picked];
+        });
+      const selectedCallTargets = new Set([fnDef, ...extraTargets]);
+      for (const target of selectedCallTargets) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
         if (
           tgtGraphId === undefined ||
@@ -1248,6 +1277,51 @@ export function constructionSiteReason(
     : base;
 }
 
+/** A provider can distinguish an executable target from the declaration the caller wrote. */
+function recordProviderCallBinding(
+  record: SourceBindingRecorder,
+  site: ReferenceSite,
+  resolution: UnqualifiedCallResolution | undefined,
+  construction: QualifiedConstructorResult | undefined,
+  selected: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): boolean {
+  if (resolution?.kind === 'implementation') {
+    record(site, {
+      status: 'unresolved',
+      targetDefIds: resolution.candidateIds,
+      basis: 'overload-unknown',
+    });
+    return true;
+  }
+  if (!construction) return false;
+  // The name denotes the type in each compilation. CALLS keeps the selected constructors.
+  const targets =
+    'resolution' in construction
+      ? [selected, ...(construction.additionalTargets ?? [])]
+      : construction.flatMap((parts) => parts.slice(0, 1));
+  record(site, constructionBinding(targets, scopes, claim));
+  return true;
+}
+
+function constructionBinding(
+  targets: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): SourceBindingResolution {
+  const types = new Map<string, SymbolDefinition>();
+  for (const target of targets) {
+    const type = target.type === 'Constructor' ? scopes.defs.get(target.ownerId ?? '') : target;
+    if (!type) return { status: 'unresolved', targetDefIds: [], basis: 'construction' };
+    types.set(type.nodeId, type);
+  }
+  const [type] = types.values();
+  if (types.size === 1)
+    return sourceBindingForDefinition(type, 'construction', claim.bindings, claim.scope?.id);
+  return { status: 'ambiguous', targetDefIds: [...types.keys()], basis: 'construction' };
+}
+
 /** The distinct class-like definitions among a name claim's bindings. */
 function classBindingsOf(bindings: NameClaimResult['bindings']): SymbolDefinition[] {
   return [
@@ -1271,30 +1345,6 @@ function siteKey(
   },
 ): string {
   return `${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
-}
-
-function suppressionReasonForOverload(
-  candidates: readonly SymbolDefinition[],
-  arity: number | undefined,
-  ctx: {
-    readonly unresolved: boolean;
-    readonly conversionRankFn?: ConversionRankFn;
-    readonly argumentTypes?: readonly string[];
-  },
-): ResolutionSuppressionReason {
-  if (ctx.unresolved) return 'overload-unknown';
-  if (!candidates.length) return 'overload-inapplicable';
-  if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
-    return 'overload-ambiguous-normalization';
-  }
-  if (
-    ctx.conversionRankFn !== undefined &&
-    ctx.argumentTypes !== undefined &&
-    ctx.argumentTypes.length > 0
-  ) {
-    return 'conversion-rank-tied';
-  }
-  return 'overload-ambiguous';
 }
 
 function recordSuppressedOutcome(
@@ -1580,10 +1630,7 @@ function constructionTargetOf(
   const constructors = group.flatMap((owner) =>
     explicitConstructors(owner, workspaceIndex, scopes),
   );
-  const resolution =
-    constructors.length > 0
-      ? options.resolveConstructorCall?.(classDef, constructors, site, scopes, model)
-      : undefined;
+  const resolution = options.resolveConstructorCall?.(classDef, constructors, site, scopes, model);
   if (resolution === undefined) return pickConstructorOrClass(classDef, constructors, site.arity);
   return resolution.kind === 'resolved' ? resolution.definition : undefined;
 }

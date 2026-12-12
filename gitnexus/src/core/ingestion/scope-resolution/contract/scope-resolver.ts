@@ -311,7 +311,10 @@ import { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js'
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ConversionRankFn } from '../passes/overload-narrowing.js';
 import type { HeritageTypeArgumentSink } from '../utils/generic-instantiation.js';
-import type { TypeReferenceSuppressionReason } from '../resolution-outcome.js';
+import type {
+  ResolutionOutcomeRecorder,
+  TypeReferenceSuppressionReason,
+} from '../resolution-outcome.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 
 /** A LinearizeStrategy receives the full ancestor map so C3-style
@@ -371,6 +374,20 @@ export type UnqualifiedCallResolution =
       readonly candidateIds: readonly string[];
       /** A declaration whose return type every viable signature shares. */
       readonly commonReturnSource?: SymbolDefinition;
+    };
+
+export interface ConstructorCallSite {
+  readonly site: ReferenceSite;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly constructorsOf: (owner: SymbolDefinition) => readonly SymbolDefinition[];
+}
+
+/** A bound type may be split across declarations or constructed in several compilations. */
+export type QualifiedConstructorResult =
+  | readonly (readonly SymbolDefinition[])[]
+  | {
+      readonly resolution: ReceiverMemberResolution;
+      readonly additionalTargets?: readonly SymbolDefinition[];
     };
 
 export interface ImportResolutionContext {
@@ -610,6 +627,9 @@ export interface ScopeResolver {
   readonly namespaceExportsFromModuleExports?: boolean;
   /** Names whose failed bare-receiver lookup must produce an explicit outcome. */
   readonly reportedUnboundReceiverNames?: ReadonlySet<string>;
+
+  /** Report a bare receiver call when lookup reached no binder or source target. */
+  readonly reportUnboundReceiverCalls?: boolean;
 
   /** Filter local and transitive export names for wildcard imports. Opting in
    * applies the filter both to re-export closures and imported bindings. */
@@ -1351,18 +1371,21 @@ export interface ScopeResolver {
 
   /**
    * Resolve a written constructor path in the caller's lexical scope and compilation.
+   * A call written with a bare name passes that name.
    * Returns one list of declarations per selected type (a type split across files is one
    * list; a file compiled several times can select a different type in each compilation,
    * and the call constructs each), an empty list for an unresolved path, or undefined to
-   * defer to the usual lookup.
+   * defer to the usual lookup. A provider call decision is final and uses the ordinary
+   * call outcome recorder.
    */
   readonly resolveQualifiedConstructor?: (ctx: {
     readonly callerParsed: ParsedFile;
     readonly callerScope?: ScopeId;
     readonly workspaceParsedFiles: readonly ParsedFile[];
     readonly rawQualifiedName: string;
+    readonly call?: ConstructorCallSite;
     readonly resolutionConfig?: unknown;
-  }) => readonly (readonly SymbolDefinition[])[] | undefined;
+  }) => QualifiedConstructorResult | undefined;
 
   /**
    * When true, the CALLS edge emitted for a constructor-form site
@@ -2000,6 +2023,15 @@ export interface ScopeResolver {
       }
     | undefined;
 
+  /** Resolve a member directly from a typed receiver whose declaration has
+   * no workspace owner. Decline to retain ordinary owner and namespace lookup. */
+  readonly resolveDeclaredReceiverMember?: (
+    receiver: TypeRef,
+    memberName: string,
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => ReceiverMemberResolution | undefined;
+
   /** Select an owner when a declared receiver describes several possible types.
    * Return null when the provider recognizes the type but cannot select a declaration. */
   readonly selectReceiverTypeOwner?: (
@@ -2071,7 +2103,7 @@ export interface ScopeResolver {
     model: SemanticModel,
   ) => UnqualifiedCallResolution | undefined;
 
-  /** Select among explicit constructors once the written type has been resolved.
+  /** Check construction once the written type has been resolved. An empty list permits a provider to check an implicit constructor.
    * A rejection is authoritative. Undefined keeps the shared arity-based lookup. */
   readonly resolveConstructorCall?: (
     owner: SymbolDefinition,
@@ -2606,6 +2638,8 @@ export interface ScopeResolver {
     ctx: {
       readonly fileContents: ReadonlyMap<string, string>;
       readonly resolutionConfig?: unknown;
+      /** Record source calls recognized by the provider but absent from ordinary lookup. */
+      readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
       /** Observe the source declaration at the provider's actual decision,
        * before runtime target expansion or graph edge deduplication. */
       readonly recordSourceBinding?: SourceBindingRecorder;

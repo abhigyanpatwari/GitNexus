@@ -6,14 +6,18 @@
  * Interface names follow the I-prefix convention (e.g., IDisposable).
  */
 
+import { CSHARP_INVOCABLE_FIELD_QUERIES, skipEventHandlerDefinition } from './csharp/query.js';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { collectExtensionFacts } from './csharp/extension-facts.js';
 import { csharpTupleOverride } from './csharp/tuple-overrides.js';
+import { withCsharpConstructorIds } from './csharp/constructor-signatures.js';
 import { csharpRenameProvider } from './csharp/rename.js';
 import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
 import { csharpClassConfig } from '../class-extractors/configs/csharp.js';
 import { defineLanguage } from '../language-provider.js';
 import { typeConfig as csharpConfig } from '../type-extractors/csharp.js';
 import { csharpExportChecker } from '../export-detection.js';
+import { recoverNativeTypeParameters } from './csharp/generic-parameter-recovery.js';
 import { CSHARP_QUERIES } from '../tree-sitter-queries.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
@@ -221,18 +225,14 @@ export const csharpProvider = defineLanguage({
       patterns: ['DbContext', 'DbSet<', 'OnModelCreating'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: `${CSHARP_QUERIES}
-; Fields are graph-addressable members, alongside C# properties.
-(field_declaration
-  (variable_declaration
-    (variable_declarator name: (identifier) @name))) @definition.property
-`,
+  treeSitterQueries: CSHARP_QUERIES + CSHARP_INVOCABLE_FIELD_QUERIES,
+  shouldSkipDefinitionCapture: skipEventHandlerDefinition,
   typeConfig: csharpConfig,
   exportChecker: csharpExportChecker,
   mroStrategy: 'implements-split',
   callExtractor: createCallExtractor(csharpCallConfig),
   fieldExtractor: createFieldExtractor(csharpFieldConfig),
-  methodExtractor: createMethodExtractor(csharpMethodConfig),
+  methodExtractor: withCsharpConstructorIds(createMethodExtractor(csharpMethodConfig)),
   variableExtractor: createVariableExtractor(csharpVariableConfig),
   classExtractor: csharpClassIdentity.classExtractor,
   resolveContainerTypeOwner: csharpClassIdentity.resolveContainerTypeOwner,
@@ -245,7 +245,9 @@ export const csharpProvider = defineLanguage({
   // C# is the second migration after Python. See ./csharp/index.ts for
   // the full per-hook rationale and the canonical capture vocabulary
   // in ./csharp/query.ts (CSHARP_SCOPE_QUERY constant).
+  recoverParseTree: recoverNativeTypeParameters,
   emitScopeCaptures: emitCsharpScopeCaptures,
+  collectCaptureSideChannel: collectExtensionFacts,
   cfgVisitor: createCsharpCfgVisitor(),
   interpretImport: interpretCsharpImport,
   interpretTypeBinding: interpretCsharpTypeBinding,

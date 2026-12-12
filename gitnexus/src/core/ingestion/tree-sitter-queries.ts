@@ -1987,6 +1987,7 @@ export const CSHARP_QUERIES = `
 
 ; Primary constructors (C# 12): class User(string name, int age) { }
 (class_declaration name: (identifier) @name (parameter_list) @definition.constructor)
+(struct_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 (record_declaration name: (identifier) @name (parameter_list) @definition.constructor)
 
 ; Using

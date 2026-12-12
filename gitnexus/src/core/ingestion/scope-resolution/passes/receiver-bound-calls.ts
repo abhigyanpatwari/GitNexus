@@ -137,12 +137,13 @@ import {
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
   isOverloadAmbiguousAfterNormalization,
+  suppressionReasonForOverload,
 } from './overload-narrowing.js';
-import type {
-  ResolutionOutcomeRecorder,
-  ResolutionSuppressionReason,
+import {
+  classifyReceiverShape,
+  type ReceiverOrigin,
+  type ResolutionOutcomeRecorder,
 } from '../resolution-outcome.js';
-import { classifyReceiverShape } from '../resolution-outcome.js';
 import {
   callSuppressionIdentities,
   callResultBindingKey,
@@ -152,8 +153,8 @@ import {
   selectedCallKey,
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
-import type { ReceiverOrigin } from '../resolution-outcome.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { stripTrailingTypeArguments } from '../../utils/qualified-name.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   sourceBindingForDefinition,
@@ -243,6 +244,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'unionMembersOf'
   | 'hoistTypeBindingsToModule'
   | 'reportedUnboundReceiverNames'
+  | 'reportUnboundReceiverCalls'
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
   | 'castsAreTypeAssertions'
@@ -256,6 +258,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'namespaceSkipsEnclosingClasses'
   | 'createReceiverNamespaceResolver'
   | 'selectReceiverTypeOwner'
+  | 'resolveDeclaredReceiverMember'
   | 'resolveReceiverMember'
   | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
@@ -813,6 +816,28 @@ function isReceiverSite(site: ReferenceSite): site is ReferenceSite & {
     site.explicitReceiver !== undefined &&
     (site.kind === 'call' || site.kind === 'read' || site.kind === 'write')
   );
+}
+
+function reportsUnboundReceiver(
+  provider: ReceiverBoundProviderSubset,
+  receiverName: string,
+  site: ReferenceSite,
+): boolean | undefined {
+  return (
+    provider.reportedUnboundReceiverNames?.has(receiverName) ||
+    (site.kind === 'call' && provider.reportUnboundReceiverCalls)
+  );
+}
+
+/** A dot in a type argument qualifies that argument, not the receiver's outer type. */
+function receiverQualifier(
+  raw: string | undefined,
+  unionOwner: SymbolDefinition | undefined,
+): string | undefined {
+  if (unionOwner || !raw?.includes('.')) return undefined;
+  const outer = stripTrailingTypeArguments(raw);
+  const dot = outer.indexOf('.');
+  return dot < 0 ? undefined : outer.slice(0, dot);
 }
 
 function emitReceiverBoundCallsInPass(
@@ -2975,6 +3000,18 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
+      const handleDeclaredMember = (ref: TypeRef): boolean => {
+        const result = provider.resolveDeclaredReceiverMember?.(ref, memberName, site, scopes);
+        if (result?.kind !== 'resolved')
+          return suppressProviderResult(result, site, parsed.filePath);
+        if (!suppressSelectedInvocation(parsed.filePath, site, result.definition)) {
+          providerSelectedMember = true;
+          emitResolvedMember(result.definition);
+        }
+        handledSites.add(siteKey);
+        return true;
+      };
+      if (typeRef && handleDeclaredMember(typeRef)) continue;
       // A union (`server: AsyncServer | SyncServer`) names no single class, so
       // none of the cases below can type it and no arm is ever picked. When
       // every arm reaches one declaration of the member, the receiver is typed
@@ -2982,7 +3019,8 @@ function emitReceiverBoundCallsInPass(
       // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
       // namespace chain by Case 3 / 3b first.
       const unionOwner = unionOwnerAt(typeRef, parsed.filePath, site, memberName);
-      if (typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')) {
+      const chainHead = receiverQualifier(typeRef?.rawName, unionOwner);
+      if (typeRef !== undefined && chainHead !== undefined) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
         const className = classNameParts.join('.');
@@ -2998,9 +3036,7 @@ function emitReceiverBoundCallsInPass(
             )
           : undefined;
         const targetFiles3 = walkChains
-          ? chainDef3 === undefined
-            ? undefined
-            : [chainDef3.filePath]
+          ? chainDef3 && [chainDef3.filePath]
           : namespaceTargets.get(nsName);
         if (targetFiles3 !== undefined && className.length > 0) {
           let found3 = false;
@@ -3099,10 +3135,6 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
-      const chainHead =
-        typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')
-          ? (typeRef.rawName.split('.', 1)[0] ?? '')
-          : undefined;
       if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
         sourceBindingGrounded = true;
         // Try the plain dotted-field walk first — covers property /
@@ -3150,7 +3182,7 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
-      if (typeRef !== undefined && (unionOwner !== undefined || !typeRef.rawName.includes('.'))) {
+      if (typeRef !== undefined && chainHead === undefined) {
         sourceBindingGrounded = true;
         // An awaitable WRAPPER spelling (`Future<User>`, kept whole by the
         // language so the un-awaited value is not typed as its result) names
@@ -3281,6 +3313,12 @@ function emitReceiverBoundCallsInPass(
             kind: 'suppressed',
             reason: 'receiver-unresolved',
             candidateIds: [],
+            callerId: resolveCallerGraphId(
+              site.callerScope ?? site.inScope,
+              scopes,
+              nodeLookup,
+              site.atRange,
+            ),
             phase: 'receiver-bound-calls',
             filePath: parsed.filePath,
             name: site.name,
@@ -4024,7 +4062,7 @@ function emitReceiverBoundCallsInPass(
             range: site.atRange,
             siteKind: site.kind,
           });
-        } else if (provider.reportedUnboundReceiverNames?.has(receiverName)) {
+        } else if (reportsUnboundReceiver(provider, receiverName, site)) {
           options.recordResolutionOutcome({
             kind: 'suppressed',
             reason: 'receiver-unresolved',
@@ -4141,9 +4179,11 @@ function pickReceiverOverload(
   site: ParsedFile['referenceSites'][number],
   provider: ReceiverBoundProviderSubset,
 ): SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | undefined {
+  const rank = provider.conversionRankFn;
   const candidates = narrowOverloadCandidatesOrUnknown(overloads, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: provider.conversionRankFn,
+    conversionRankFn:
+      overloads.length === 1 && rank?.rankOverloadedReceiversOnly ? undefined : rank,
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
     constraintCompatibility: provider.constraintCompatibility,
   });
@@ -4469,20 +4509,14 @@ function recordReceiverOverloadSuppression(
     },
   );
   const candidates = narrowed.length ? narrowed : overloads;
-  let reason: ResolutionSuppressionReason;
+  const reason = suppressionReasonForOverload(narrowed, site.arity, {
+    unresolved,
+    conversionRankFn: provider.conversionRankFn,
+    argumentTypes: site.argumentTypes,
+  });
   let status: 'unresolved' | 'blocked' | 'ambiguous' = 'ambiguous';
-  if (unresolved) {
-    reason = 'overload-unknown';
-    status = 'unresolved';
-  } else if (!narrowed.length) {
-    reason = 'overload-inapplicable';
-    status = 'blocked';
-  } else if (isOverloadAmbiguousAfterNormalization(candidates, site.arity))
-    reason = 'overload-ambiguous-normalization';
-  else
-    reason = hasConversionRankingSignal(site, provider)
-      ? 'conversion-rank-tied'
-      : 'overload-ambiguous';
+  if (reason === 'overload-unknown') status = 'unresolved';
+  else if (reason === 'overload-inapplicable') status = 'blocked';
   recordSourceBinding?.(site, {
     status,
     targetDefIds: candidates.map((candidate) => candidate.nodeId),
@@ -4504,15 +4538,4 @@ function recordReceiverOverloadSuppression(
       candidates,
     ),
   });
-}
-
-function hasConversionRankingSignal(
-  site: ParsedFile['referenceSites'][number],
-  provider: ReceiverBoundProviderSubset,
-): boolean {
-  return (
-    provider.conversionRankFn !== undefined &&
-    site.argumentTypes !== undefined &&
-    site.argumentTypes.length > 0
-  );
 }
