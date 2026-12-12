@@ -6,7 +6,9 @@
  * Interface names follow the I-prefix convention (e.g., IDisposable).
  */
 
+import { CSHARP_INVOCABLE_FIELD_QUERIES, skipEventHandlerDefinition } from './csharp/query.js';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { collectExtensionFacts } from './csharp/extension-facts.js';
 import { csharpTupleOverride } from './csharp/tuple-overrides.js';
 import { csharpRenameProvider } from './csharp/rename.js';
 import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
@@ -221,12 +223,8 @@ export const csharpProvider = defineLanguage({
       patterns: ['DbContext', 'DbSet<', 'OnModelCreating'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: `${CSHARP_QUERIES}
-; Fields are graph-addressable members, alongside C# properties.
-(field_declaration
-  (variable_declaration
-    (variable_declarator name: (identifier) @name))) @definition.property
-`,
+  treeSitterQueries: CSHARP_QUERIES + CSHARP_INVOCABLE_FIELD_QUERIES,
+  shouldSkipDefinitionCapture: skipEventHandlerDefinition,
   typeConfig: csharpConfig,
   exportChecker: csharpExportChecker,
   mroStrategy: 'implements-split',
@@ -246,6 +244,7 @@ export const csharpProvider = defineLanguage({
   // the full per-hook rationale and the canonical capture vocabulary
   // in ./csharp/query.ts (CSHARP_SCOPE_QUERY constant).
   emitScopeCaptures: emitCsharpScopeCaptures,
+  collectCaptureSideChannel: collectExtensionFacts,
   cfgVisitor: createCsharpCfgVisitor(),
   interpretImport: interpretCsharpImport,
   interpretTypeBinding: interpretCsharpTypeBinding,

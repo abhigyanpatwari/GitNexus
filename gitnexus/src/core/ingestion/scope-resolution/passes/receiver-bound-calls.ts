@@ -256,6 +256,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'namespaceSkipsEnclosingClasses'
   | 'createReceiverNamespaceResolver'
   | 'selectReceiverTypeOwner'
+  | 'resolveDeclaredReceiverMember'
   | 'resolveReceiverMember'
   | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
@@ -2975,6 +2976,18 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
+      const handleDeclaredMember = (ref: TypeRef): boolean => {
+        const result = provider.resolveDeclaredReceiverMember?.(ref, memberName, site, scopes);
+        if (result?.kind !== 'resolved')
+          return suppressProviderResult(result, site, parsed.filePath);
+        if (!suppressSelectedInvocation(parsed.filePath, site, result.definition)) {
+          providerSelectedMember = true;
+          emitResolvedMember(result.definition);
+        }
+        handledSites.add(siteKey);
+        return true;
+      };
+      if (typeRef && handleDeclaredMember(typeRef)) continue;
       // A union (`server: AsyncServer | SyncServer`) names no single class, so
       // none of the cases below can type it and no arm is ever picked. When
       // every arm reaches one declaration of the member, the receiver is typed
@@ -2982,9 +2995,11 @@ function emitReceiverBoundCallsInPass(
       // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
       // namespace chain by Case 3 / 3b first.
       const unionOwner = unionOwnerAt(typeRef, parsed.filePath, site, memberName);
+      let chainHead: string | undefined;
       if (typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
+        chainHead = nsName;
         const className = classNameParts.join('.');
         // With the chain walk the dotted type is resolved as a whole
         // (`x: mod.Outer.Inner`, `t: hub.sub.Thing`); the candidate list then
@@ -3099,10 +3114,6 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
-      const chainHead =
-        typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')
-          ? (typeRef.rawName.split('.', 1)[0] ?? '')
-          : undefined;
       if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
         sourceBindingGrounded = true;
         // Try the plain dotted-field walk first — covers property /
@@ -3150,7 +3161,7 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
-      if (typeRef !== undefined && (unionOwner !== undefined || !typeRef.rawName.includes('.'))) {
+      if (typeRef !== undefined && chainHead === undefined) {
         sourceBindingGrounded = true;
         // An awaitable WRAPPER spelling (`Future<User>`, kept whole by the
         // language so the un-awaited value is not typed as its result) names

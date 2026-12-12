@@ -9,6 +9,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/languages/csharp/captures.js';
+import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 
 function ctorRefs(src: string) {
   return emitCsharpScopeCaptures(src, 'C.cs')
@@ -176,5 +177,21 @@ it('records nullable constraints on their type owner and preserves the separate 
     'int',
     'string[]',
     'params',
+  ]);
+});
+
+it('keeps named arguments in the C# matcher with their values in written order', () => {
+  const captured = emitCsharpScopeCaptures(
+    wrap('this.Call(second: "text", first: 3u);'),
+    'C.cs',
+  ).find((match) => match['@reference.call.member'] && match['@reference.name']?.text === 'Call');
+  expect(captured).toBeDefined();
+  expect(captured?.['@reference.parameter-types']).toBeUndefined();
+  expect(captured?.['@reference.parameter-type-classes']).toBeUndefined();
+  expect(Object.values(collectExtensionFacts('C.cs')?.calls ?? {})).toEqual([
+    [
+      { name: 'second', type: 'string' },
+      { name: 'first', type: 'uint', integer: '3u' },
+    ],
   ]);
 });

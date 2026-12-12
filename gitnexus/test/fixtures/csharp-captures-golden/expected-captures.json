@@ -760,8 +760,8 @@
     "digest": "892a1570c699c625fa1be6d4c53216589622a1b7df5e297a625edffd2fc31e14"
   },
   "csharp-variadic-resolution/Utils/Logger.cs": {
-    "captureGroups": 10,
-    "digest": "4907421baf3bbbcb46447b57beb2b1fb29f4ecd1555e79ea08d1b653c636666e"
+    "captureGroups": 11,
+    "digest": "dfbb5323e6bbbeef27362fd852ee7054e80ab982fad2c1e9c48d750bd39008ed"
   },
   "csharp-write-access/Models.cs": {
     "captureGroups": 9,

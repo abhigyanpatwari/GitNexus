@@ -2000,6 +2000,15 @@ export interface ScopeResolver {
       }
     | undefined;
 
+  /** Resolve a member directly from a typed receiver whose declaration has
+   * no workspace owner. Decline to retain ordinary owner and namespace lookup. */
+  readonly resolveDeclaredReceiverMember?: (
+    receiver: TypeRef,
+    memberName: string,
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => ReceiverMemberResolution | undefined;
+
   /** Select an owner when a declared receiver describes several possible types.
    * Return null when the provider recognizes the type but cannot select a declaration. */
   readonly selectReceiverTypeOwner?: (

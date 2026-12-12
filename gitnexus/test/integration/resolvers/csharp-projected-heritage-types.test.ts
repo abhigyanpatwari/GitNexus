@@ -39,6 +39,9 @@ public abstract class RootedString : ScalarBase<global::System.String?> {
 public abstract class KeywordString : ScalarBase<string?> { public override void Direct(global::System.String? arg) {} }
 public abstract class RootedObject : ScalarBase<global::System.Object?> { public override void Direct(object? arg) {} }
 public abstract class RootedInt : ScalarBase<global::System.Int32?> { public override void Direct(int? arg) {} }
+public abstract class RootedNative : ScalarBase<global::System.IntPtr?> { public override void Direct(nint? arg) {} }
+public abstract class RootedUnsigned : ScalarBase<global::System.UIntPtr?> { public override void Direct(nuint? arg) {} }
+public abstract class NativeMismatch : ScalarBase<global::System.IntPtr?> { public override void Direct(nuint? arg) {} }
 public abstract class NullValue : ScalarBase<global::System.Int32?> { public override void Direct(int arg) {} }
 public abstract class AliasAgainstOther : ScalarBase<global::System.String?> { public override void Direct(object? arg) {} }
 public class General { public virtual void Direct(global::System.String? item){} }
@@ -57,6 +60,8 @@ public class GeneralChild : General { public override void Direct(string? item){
       KeywordString: ['ScalarBase.Direct'],
       RootedObject: ['ScalarBase.Direct'],
       RootedInt: ['ScalarBase.Direct'],
+      RootedNative: ['ScalarBase.Direct'],
+      RootedUnsigned: ['ScalarBase.Direct'],
       GeneralChild: ['General.Direct'],
     });
   });
