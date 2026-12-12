@@ -6,7 +6,7 @@ import path from 'node:path';
 import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerPath } from '../native/toolchain.mjs';
 
-const dotnet = compilerPath('dotnet');
+const dotnet = compilerPath('dotnet', { executable: process.env.GITNEXUS_CONFORMANCE_DOTNET });
 
 // Use the compiler shipped with the SDK. Build in an isolated directory so a
 // project in the checkout cannot add targets, analyzers, or package sources.

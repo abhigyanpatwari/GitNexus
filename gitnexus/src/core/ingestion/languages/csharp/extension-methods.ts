@@ -600,14 +600,9 @@ function arrayArgumentWinner(
 ): ReceiverMemberResolution | undefined {
   if (site.arity !== 1 || methods.length < 2 || !owner.declarationRange) return;
   const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
-  const args = file && extensionArguments(scopes, file, site);
-  if (
-    !args ||
-    args.length !== 1 ||
-    args[0].mode ||
-    args[0].name ||
-    invocationTypeArguments(scopes, site)
-  )
+  if (!file) return;
+  const args = extensionArguments(scopes, file, site);
+  if (args?.length !== 1 || args[0].mode || args[0].name || invocationTypeArguments(scopes, site))
     return;
   const [argument] = actualArguments(args, site.inScope, scopes);
   if (!isArrayType(argument.type)) return;

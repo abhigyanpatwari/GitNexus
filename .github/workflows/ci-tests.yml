@@ -68,6 +68,10 @@ jobs:
       - name: Compare fixture declarations with GitNexus
         working-directory: gitnexus
         env:
+          # Hosted Ubuntu makes /usr/share writable, including these driver targets.
+          # Pin the system launchers so the runners do not search PATH for them.
+          GITNEXUS_CONFORMANCE_DOTNET: /usr/bin/dotnet
+          GITNEXUS_CONFORMANCE_SWIFTC: /usr/local/bin/swiftc
           NODE_V8_COVERAGE: ${{ runner.temp }}/conformance-v8
           GITNEXUS_BENCH: '1'
           GITNEXUS_WORKER_READY_TIMEOUT_MS: '60000'
