@@ -185,6 +185,7 @@ import {
   CONTEXT_CHAIN_MAX_DEPTH,
   CHECKOUT_SOURCE_TOOLS,
   READ_FILE_DEFAULT_MAX_LINES,
+  IMPACT_MAX_DEPTH,
 } from '../tools.js';
 import { renameSymbol } from './rename/rename-plan.js';
 import { foldNumericToolArgumentAliases } from '../tool-arguments.js';
@@ -9157,7 +9158,14 @@ export class LocalBackend {
       hasExplicitRelationTypes?: boolean;
     },
   ): Promise<any> {
-    const { maxDepth, relationTypes, includeTests, minConfidence } = opts;
+    const { relationTypes, includeTests, minConfidence } = opts;
+    // Every impact path lands here: callTool, impactByUid (group) and PDG's interprocedural
+    // walk. The inputSchema's 1..32 is advisory, and a negative or fractional depth would run
+    // zero hops and report no dependents, so apply the domain PDG impact and trace already use.
+    const maxDepth =
+      Number.isInteger(opts.maxDepth) && opts.maxDepth >= 1
+        ? Math.min(opts.maxDepth, IMPACT_MAX_DEPTH)
+        : 3;
     const skipPerSymbolEnrichment = opts.skipPerSymbolEnrichment ?? false;
     const skipEnrichment = opts.skipEnrichment ?? false;
     const hasExplicitLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit);
