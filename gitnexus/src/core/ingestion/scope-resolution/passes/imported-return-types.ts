@@ -42,6 +42,7 @@
 import type {
   BindingRef,
   ImportEdge,
+  LookupPurpose,
   ParsedFile,
   Scope,
   ScopeId,
@@ -431,6 +432,16 @@ export function qualifiedCalleeReturnType(
   return returned?.source === 'return-annotation' ? returned : undefined;
 }
 
+/** Older and synthesized bindings can omit the lookup purpose recorded at extraction. */
+export function typeRefLookupPurpose(binding: TypeRef): LookupPurpose {
+  return (
+    binding.lookupPurpose ??
+    (binding.source === 'assignment-inferred' || binding.source === 'constructor-inferred'
+      ? 'value'
+      : 'type')
+  );
+}
+
 /** Walk `ref.rawName` through the scope chain's typeBindings looking
  *  for a terminal class-like rawName. Mirrors the in-extractor
  *  `followChainedRef` but operates on post-finalize Scope objects so
@@ -473,11 +484,7 @@ export function followChainPostFinalize(
       current = followedStep(start, returned, depth === 0 ? awaited : undefined);
       continue;
     }
-    const purpose =
-      current.lookupPurpose ??
-      (current.source === 'constructor-inferred' || current.source === 'assignment-inferred'
-        ? 'value'
-        : 'type');
+    const purpose = typeRefLookupPurpose(current);
     const lookup = { purpose, position: current.lookupPosition };
     const claim = lookupNameClaim(lookupScope, current.rawName, scopes, lookup);
     // A TYPE read that finds a type has its answer. A callable's return fact

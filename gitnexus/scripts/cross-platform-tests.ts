@@ -261,7 +261,6 @@ const LBUG_NATIVE = [
   'test/integration/lbug-incremental-search.test.ts',
   // Retained identities and reader metadata must agree on every native platform.
   'test/integration/incremental-method-integrity.test.ts',
-  'test/integration/go-incremental-method-owners.test.ts',
   'test/integration/swift-incremental-on-demand.test.ts',
   'test/integration/incremental-fetch-routes.test.ts',
   'test/integration/fetch-url-base-incremental.test.ts',

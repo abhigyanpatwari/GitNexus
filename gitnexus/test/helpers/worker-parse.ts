@@ -54,6 +54,7 @@ export const parseFilesWithWorkers = async (
   files: { path: string; content: string }[],
   opts: {
     poolSize?: number;
+    workerUrl?: URL;
     exportedTypeMap?: ExportedTypeMap;
     outRawResults?: ParseWorkerResult[];
   } = {},
@@ -66,7 +67,7 @@ export const parseFilesWithWorkers = async (
   }
   const graph = createKnowledgeGraph();
   const model = createSemanticModel();
-  const pool = createWorkerPool(DIST_WORKER_URL, opts.poolSize ?? 1);
+  const pool = createWorkerPool(opts.workerUrl ?? DIST_WORKER_URL, opts.poolSize ?? 1);
   try {
     const data = await processParsing(
       graph,

@@ -329,7 +329,7 @@ export interface GoRouteHandlerFact {
 }
 
 /** A handler designator: a bare package function or a `x.Member` selector. */
-function handlerDesignator(
+export function handlerDesignator(
   node: SyntaxNode,
   bindings: GoRouteBindings,
   hints: Map<GoRouteBinding, RouteHandlerReceiver | undefined>,

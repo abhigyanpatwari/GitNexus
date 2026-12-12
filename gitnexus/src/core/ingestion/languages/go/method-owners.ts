@@ -3,6 +3,7 @@ import { logger } from '../../../logger.js';
 import { isClassLike, populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
+import { normalizeGoTypeName } from './interpret.js';
 import { stampGoInterfaceTypeParameters } from './generic-type-parameters.js';
 import { goFileBuildConstraint, goBuildConstraintsMayOverlap } from './build-constraints.js';
 
@@ -142,7 +143,7 @@ function populateGoOwnersInPackage(
           }
         }
         if (receiverType === undefined) continue;
-        receiverType = receiverType.replace(/^\*+/, '').trim();
+        receiverType = normalizeGoTypeName(receiverType);
 
         // The per-file pass may have found a local declaration before the
         // workspace revealed a duplicate. Recompute receiver ownership from

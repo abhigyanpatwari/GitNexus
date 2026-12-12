@@ -230,6 +230,10 @@ Notes:
 
 ## Environment variables
 
+| Build variable | Default | Effect | When to tune |
+| --- | --- | --- | --- |
+| `GITNEXUS_BUILD_SOURCE_MAPS` | Unset | With `1`, the CLI build emits source maps for the compiler output and the bundled parse worker. | Set for compiler conformance coverage in CI or to reproduce its source mappings locally. |
+
 | Scope index variable | Default | Effect | When to tune |
 | --- | --- | --- | --- |
 | `GITNEXUS_DISK_SCOPE_INDEX` | Unset or blank (automatic) | Any language that builds a PDG can spill lexical scopes to a backing store at 70% or more of the V8 heap limit. Full-scope debug output and resolved-file callbacks keep scopes resident in automatic mode. `1`, `true`, or `yes` forces disk storage. Other nonblank values, including `0`, keep scopes resident. | Use `0` to avoid shard I/O or `1` to explicitly select disk-backed resolution. |

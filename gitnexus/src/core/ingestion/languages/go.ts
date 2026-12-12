@@ -18,6 +18,7 @@ import { defineLanguage } from '../language-provider.js';
 import { typeConfig as goConfig } from '../type-extractors/go.js';
 import { goExportChecker } from '../export-detection.js';
 import { GO_QUERIES } from '../tree-sitter-queries.js';
+import { GO_RECEIVER_BASES } from './go/query.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
 import { goConfig as goFieldConfig } from '../field-extractors/configs/go.js';
@@ -25,7 +26,9 @@ import { createMethodExtractor } from '../method-extractors/generic.js';
 import { goMethodConfig } from '../method-extractors/configs/go.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { goVariableConfig } from '../variable-extractors/configs/go.js';
+import { extractKratosRoutes } from './go/kratos-routes.js';
 import { resolveGoRouteHandler } from './go/route-handler.js';
+import { collectGoConstantCaptures } from './go/constant-captures.js';
 import { extractGoRouteFacts, resolveGoRouteFacts } from './go/route-facts.js';
 import { goPackageDir } from './go/package-clause.js';
 import { isGoResolutionConfigFile } from './go/resolution-config-files.js';
@@ -138,7 +141,12 @@ export const goProvider = defineLanguage({
       patterns: ['grpc.Server', 'RegisterServer', 'pb.Unimplemented'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: GO_QUERIES,
+  treeSitterQueries: `${GO_QUERIES}
+; Only a package type can own receiver methods.
+(source_file (type_declaration
+  (type_spec name: (type_identifier) @name
+    type: ${GO_RECEIVER_BASES}) @definition.class))
+`,
   typeConfig: goConfig,
   exportChecker: goExportChecker,
   callExtractor: createCallExtractor(goCallConfig),
@@ -165,12 +173,14 @@ export const goProvider = defineLanguage({
   }),
   builtInNames: GO_BUILT_INS,
   resolveRouteHandler: resolveGoRouteHandler,
+  extractDecoratorRoutes: extractKratosRoutes,
   // One config-free collection for direct engines and wrapper-package roots.
   extractRouteFacts: extractGoRouteFacts,
   resolveRouteFacts: resolveGoRouteFacts,
 
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitGoScopeCaptures,
+  collectCaptureSideChannel: collectGoConstantCaptures,
   cfgVisitor: createGoCfgVisitor(),
   interpretImport: interpretGoImport,
   interpretTypeBinding: interpretGoTypeBinding,

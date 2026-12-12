@@ -22,6 +22,15 @@ export function compareStringTuples(left, right) {
   return left.length - right.length;
 }
 
+/** Full source range carried by a persisted reference relationship, when available. */
+export function relationshipSite(relation, edge, file) {
+  if (relation !== 'CALLS' && relation !== 'USES') return;
+  const prefix = 'rel:' + relation + ':' + edge.sourceId + '->' + edge.targetId + ':';
+  if (!edge.id.startsWith(prefix)) return;
+  const span = /^(\d+:\d+):(\d+:\d+)$/.exec(edge.id.slice(prefix.length));
+  if (span) return { file, start: span[1], end: span[2] };
+}
+
 function position(value) {
   assert.ok(
     typeof value === 'string' && /^[1-9]\d*:(?:0|[1-9]\d*)$/.test(value),

@@ -440,6 +440,9 @@ export interface UndecidedSatisfaction {
  *  questions it could not answer. */
 export interface StructuralImplementationResult {
   readonly implementations: Map<string, readonly StructuralImplementor[]>;
+  /** Concrete methods matched to contract declarations by the provider after
+   * substituting the arguments of an observed generic interface. */
+  readonly methodImplementations?: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>>;
   readonly undecided: readonly UndecidedSatisfaction[];
 }
 
@@ -926,6 +929,14 @@ export interface ScopeResolver {
       readonly resolutionConfig?: unknown;
     },
   ) => void;
+
+  /** Refine ambiguous expressions once their imported declarations are known.
+   * Return replacements for the current resolution run; extraction snapshots stay reusable. */
+  readonly refineImportedReferences?: (
+    files: readonly ParsedFile[],
+    scopes: ScopeResolutionIndexes,
+    fileContents: ReadonlyMap<string, string>,
+  ) => ReadonlyMap<ReferenceSite, ReferenceSite>;
 
   /** Bind selected type references after workspace scopes and imports are finalized.
    * Other sites continue through the ordinary type registry. */
@@ -2054,13 +2065,25 @@ export interface ScopeResolver {
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.
    * Enables typing from the selected compile-time declaration; an unresolved
-   * producer must not fall back to a name-based return-type guess. A producer
-   * returned for a receiver chain that ends in index steps (`make()[0].m()`)
-   * is read through `elementTypeOf`, once per trailing index step. */
+   * producer must not fall back to a name-based return-type guess. When present,
+   * `projectIndexedResult` determines the receiver spelling and addressability
+   * from the selected result. An undefined projection declines resolution.
+   * Otherwise the shared pass applies `elementTypeOf` once per trailing
+   * index step in the receiver chain (`make()[0].m()`). */
   readonly receiverCallSite?: (
     callsite: ReferenceSite,
     scopes: ScopeResolutionIndexes,
-  ) => { readonly name: string; readonly range: ReferenceSite['atRange'] } | undefined;
+  ) =>
+    | {
+        readonly name: string;
+        readonly range: ReferenceSite['atRange'];
+        /** A provider with exact subscript evidence can project a selected result
+         * even when the call has no base receiver for the shared chain codec. */
+        readonly projectIndexedResult?: (
+          result: TypeRef,
+        ) => { spelling: string; addressable: boolean } | undefined;
+      }
+    | undefined;
 
   /** Resolve an unqualified call before implicit-receiver owner pruning.
    * Undefined declines handling; every returned result is authoritative and

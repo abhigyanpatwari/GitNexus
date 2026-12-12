@@ -5,6 +5,7 @@ import path from 'node:path';
 import { it } from 'node:test';
 import { createFileResultsFixture } from '../../../../test/helpers/file-results-fixture.js';
 import { graphIdentity } from '../../../../test/helpers/graph-identity.js';
+import { bundledParseWorker } from '../../bundled-worker.mjs';
 import {
   assertBatchedFileResults,
   assertDispatchFrame,
@@ -27,7 +28,7 @@ for (const pdg of [false, true]) {
       Object.entries(files).map(([path, content]) => ({ path, content })),
     );
     assertDispatchFrame(inputs);
-    await assertBatchedFileResults(inputs, pdg);
+    await assertBatchedFileResults(inputs, pdg, bundledParseWorker);
   });
   it(
     `preserves Java graph rows across dispatch rounds, cold, warm and mixed runs with PDG=${pdg}`,
@@ -35,7 +36,7 @@ for (const pdg of [false, true]) {
     async (t) => {
       const root = await mkdtemp(path.join(os.tmpdir(), 'java-worker-file-cache-'));
       t.after(() => rm(root, { recursive: true, force: true }));
-      const f = await createFileResultsFixture(root, files);
+      const f = await createFileResultsFixture(root, files, bundledParseWorker);
       const priorBudget = process.env.GITNEXUS_PARSE_ROUND_BYTES;
       t.after(() => {
         if (priorBudget === undefined) delete process.env.GITNEXUS_PARSE_ROUND_BYTES;

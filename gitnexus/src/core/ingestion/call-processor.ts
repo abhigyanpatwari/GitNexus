@@ -905,15 +905,21 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
 export const matchFetchRouteKeys = (
   normalized: string,
   routeUrlToKeys: Map<string, string[]>,
+  httpMethod?: string,
 ): string[] | undefined => {
   let best: string[] | undefined;
   let bestScore = -1;
   let tied = false;
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     if (!routeMatches(normalized, routeURL)) continue;
+    // Rank only compatible routes. A more specific path can serve a different verb.
+    const candidates = httpMethod
+      ? routeKeys.filter((key) => key.startsWith('/') || key.startsWith(httpMethod + ' '))
+      : routeKeys;
+    if (!candidates.length) continue;
     const score = matchSpecificity(normalized, routeURL);
     tied = score === bestScore || (tied && score < bestScore);
-    if (score > bestScore) [best, bestScore] = [routeKeys, score];
+    if (score > bestScore) [best, bestScore] = [candidates, score];
   }
   return tied ? undefined : best;
 };
@@ -931,6 +937,12 @@ export interface MountedFetchRoutes {
   ordinary: ReadonlySet<string>;
 }
 
+/** The default method of a transport verifies mounts but leaves ordinary URLs verb-less (#2289). */
+function ordinaryRequestMethod(call: ExtractedFetchCall): string | undefined {
+  if (call.underBase) return underBaseMethod(call);
+  return call.implicitHttpMethod ? undefined : call.httpMethod;
+}
+
 /** A relocated route needs a compatible request method and, when known, the actual base. */
 export function requestRouteKeys(
   call: ExtractedFetchCall,
@@ -938,16 +950,20 @@ export function requestRouteKeys(
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
 ): string[] {
-  const servedKeys = matchFetchRouteKeys(normalized, served) ?? [];
+  const ordinaryVerb = ordinaryRequestMethod(call);
+  const servedKeys = matchFetchRouteKeys(normalized, served, ordinaryVerb) ?? [];
   if (!mounts) return servedKeys;
   const keys = new Set(
     servedKeys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)),
   );
+  const verb = ordinaryVerb ?? call.httpMethod;
   let relocated = servedKeys;
   if (call.mountedFetchURL !== undefined) {
     const actual = call.mountedFetchURL && normalizeFetchURL(call.mountedFetchURL);
-    relocated = actual ? (matchFetchRouteKeys(actual, served) ?? []) : [];
-  } else if (call.hasOmittedBase) relocated = matchFetchRouteKeys(normalized, mounts.urls) ?? [];
+    relocated = actual ? (matchFetchRouteKeys(actual, served, verb) ?? []) : [];
+  } else if (call.hasOmittedBase)
+    relocated = matchFetchRouteKeys(normalized, mounts.urls, verb) ?? [];
+  else if (ordinaryVerb !== verb) relocated = matchFetchRouteKeys(normalized, served, verb) ?? [];
   for (const key of relocated) {
     if (!mounts.methods.has(key)) continue;
     const method = mounts.methods.get(key);
@@ -1038,8 +1054,8 @@ function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Ordinary routes retain URL-only matching (#2289), including every verb at a
- * shared URL. For relocated routes, the provider supplies the request method
+ * Requests with no explicit method match every ordinary verb at a shared URL (#2289).
+ * For relocated routes, the provider supplies the request method
  * and any known base so a new edge identifies a compatible route.
  *
  * The edge is file-level. Its reason also names the callables that hold the
@@ -1121,6 +1137,9 @@ export const processNextjsFetchRoutes = (
     if (!routeKeys?.length) continue;
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
+    // ownerLine and callable spans use zero-based syntax rows. Only lineNumber is one-based.
+    const owner =
+      call.ownerLine === undefined ? undefined : callables.at(call.filePath, call.ownerLine);
 
     // Connect to every Route node at this URL (one per verb).
     for (const routeKey of routeKeys) {
@@ -1139,6 +1158,7 @@ export const processNextjsFetchRoutes = (
         edges.set(id, edge);
       }
       recordFetchSite(edge, call, callable);
+      if (owner && !owner.includes('|')) edge.via.add(owner);
     }
   }
 

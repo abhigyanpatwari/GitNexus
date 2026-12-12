@@ -22,6 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { provider: go, label: Go }
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
           - { provider: python, label: Python }
@@ -38,6 +39,11 @@ jobs:
           # Coverage evidence is limited to sources changed in the tested merge tree.
           fetch-depth: 2
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.provider == 'go'
+        with:
+          go-version: '1.23'
+          cache: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.provider == 'java'
         with:
@@ -47,13 +53,9 @@ jobs:
         if: matrix.provider == 'python'
         with:
           python-version: '3.13'
-      - name: Enable source maps for conformance coverage
-        working-directory: gitnexus
-        run: |
-          jq '.compilerOptions.sourceMap = true' tsconfig.json > "$RUNNER_TEMP/conformance-tsconfig.json"
-          mv "$RUNNER_TEMP/conformance-tsconfig.json" tsconfig.json
-      # npm ci runs prepare, including the production build and shared-module rewrites.
       - uses: ./.github/actions/setup-gitnexus
+        env:
+          GITNEXUS_BUILD_SOURCE_MAPS: '1'
       - name: Ensure FTS + VECTOR extensions installed
         working-directory: gitnexus
         run: node --import tsx scripts/ensure-fts.ts
@@ -78,16 +80,16 @@ jobs:
         working-directory: gitnexus
         run: >-
           node tools/compiler-conformance/report-source-coverage.mjs
-          "$RUNNER_TEMP/conformance-v8" coverage/conformance/source-coverage.json
+          "$RUNNER_TEMP/conformance-v8" coverage/conformance/source-coverage.json --require-bundled-worker
       - name: Upload compiler conformance LCOV
         uses: ./.github/actions/upload-test-artifact
         with:
           name: ${{ matrix.provider }}-conformance-coverage
           path: gitnexus/coverage/conformance/
 
-  java-platform-conformance:
+  platform-conformance:
     if: fromJSON(inputs.plan).release
-    name: Java platform conformance (${{ matrix.os }})
+    name: Go and Java platform conformance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -113,6 +115,9 @@ jobs:
       - name: Check persisted Java behavior and non-ASCII paths
         working-directory: gitnexus
         run: node tools/compiler-conformance/java/check-products.mjs --platform
+      - name: Check Go worker and incremental behavior
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/go/check-products.mjs --platform
 
   benchmark-baseline:
     if: fromJSON(inputs.plan).release
@@ -565,7 +570,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: java typescript python
+      CONFORMANCE_PROVIDERS: go java typescript python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -637,6 +642,13 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
         # Keep Vitest's line and branch inventory separate from the combined Sonar LCOV.
         run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
+      - name: Download Go conformance coverage
+        id: go-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: go-conformance-coverage
+          path: ${{ runner.temp }}/go-conformance-coverage
       - name: Download Java conformance coverage
         id: java-lcov-download
         if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
@@ -660,7 +672,7 @@ jobs:
           path: ${{ runner.temp }}/python-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.go-lcov-download.outcome == 'success' && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info
@@ -1549,6 +1561,19 @@ jobs:
           path: gitnexus/go-route-facts.json
           retention-days: 5
 
+      - name: Go ownership and deferred callable-flow scaling (#4027)
+        if: ${{ !cancelled() }}
+        working-directory: gitnexus
+        run: node --experimental-test-module-mocks bench/go-resolution-scaling/measure.cjs --check --output go-resolution-scaling.json
+
+      - name: Upload Go resolution measurements
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: go-resolution-scaling
+          path: gitnexus/go-resolution-scaling.json
+          retention-days: 5
+
       - name: Cross-language scope-capture fingerprint + scaling guards
         # Runs even after an earlier guard fails (#2895). Every step here was
         # fail-fast, so the FIRST failing --check aborted the job and every guard
@@ -2147,7 +2172,7 @@ jobs:
         coverage-merge,
         abi-assert,
         cross-platform,
-        java-platform-conformance,
+        platform-conformance,
         benchmarks,
         eval-tests,
         eval-containment-linux,

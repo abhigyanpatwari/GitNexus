@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 import { getRelationships } from '../../../../test/helpers/resolution-graph.js';
 
 type Observation =

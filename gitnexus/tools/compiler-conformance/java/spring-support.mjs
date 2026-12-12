@@ -1,5 +1,4 @@
 import { runInSequence } from '../../../test/helpers/run-in-sequence.mjs';
-import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +10,6 @@ import {
   executeQuery,
   executeParameterized,
 } from '../../../dist/core/lbug/pool-adapter.js';
-import { resolveParseCacheIdentity } from '../../../dist/core/parse-cache-identity.js';
 import { LocalBackend } from '../../../dist/mcp/local/local-backend.js';
 import { registerRepo, saveMeta } from '../../../dist/storage/repo-manager.js';
 import { createTempDir } from '../../../test/helpers/test-db.ts';
@@ -22,12 +20,7 @@ export const springProject = (name) =>
   fileURLToPath(new URL(`./spring-projects/fixtures/${name}/`, import.meta.url));
 export const springFixture = (name) => path.join(fixtures, 'java', name);
 
-export async function runtimeParseIdentity() {
-  const artifact = new URL('../../../dist/core/run-analyze.js', import.meta.url);
-  const result = resolveParseCacheIdentity(artifact.href);
-  assert.ok(result.ok, result.reason);
-  return result.identity;
-}
+export { runtimeParseIdentity } from '../bundled-worker.mjs';
 
 export function writeFixtureRepo(directory, files) {
   for (const [relative, contents] of Object.entries(files)) {

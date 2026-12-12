@@ -1,6 +1,10 @@
 import Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
 
+/** Non-struct, non-interface type definitions that may own receiver methods. */
+export const GO_RECEIVER_BASES = `[(type_identifier) (qualified_type) (generic_type)
+  (array_type) (slice_type) (map_type) (channel_type) (function_type) (parenthesized_type)]`;
+
 const GO_SCOPE_QUERY = `
 ;; Scopes
 (source_file) @scope.module
@@ -65,6 +69,13 @@ const GO_SCOPE_QUERY = `
   (type_spec name: (type_identifier) @declaration.name
     type: (interface_type)) @declaration.interface)
 
+;; A package type defined from a named or composite type has its own method set. Its
+;; type_spec declares the owner without opening a class-body scope.
+;; The Go grammar gives aliases (type A = B) a separate type_alias node.
+(source_file (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.class))
+
 ;; Declarations — function
 (function_declaration
   name: (identifier) @declaration.name) @declaration.function
@@ -128,14 +139,14 @@ const GO_SCOPE_QUERY = `
   parameters: (parameter_list
     (parameter_declaration
       name: (identifier) @type-binding.name
-      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (struct_type) (generic_type)] @type-binding.type))) @type-binding.parameter
 
 (method_declaration
   name: (field_identifier) @_fn_name
   parameters: (parameter_list
     (parameter_declaration
       name: (identifier) @type-binding.name
-      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (struct_type) (generic_type)] @type-binding.type))) @type-binding.parameter
 
 ;; Type bindings — constructor-inferred (:= T{})
 (short_var_declaration
@@ -172,6 +183,12 @@ const GO_SCOPE_QUERY = `
   (var_spec
     name: (identifier) @type-binding.name
     type: (_) @type-binding.type)) @type-binding.assignment
+
+;; Every identifier directly under const_spec shares its explicit type. The
+;; grammar labels only the first identifier of a comma-separated list as name.
+(const_spec
+  (identifier) @type-binding.name
+  type: (_) @type-binding.type) @type-binding.assignment
 
 ;; Type bindings — call-return inference (:= Func(args))
 (short_var_declaration
@@ -223,6 +240,17 @@ const GO_SCOPE_QUERY = `
   function: (selector_expression
     operand: (_) @reference.receiver
     field: (field_identifier) @reference.name)) @reference.call.member
+
+;; pkg.Make[T]() and pkg.Make[*T]() share index syntax with pkg.Handlers[key]().
+;; Unambiguous type arguments such as []int use the ordinary selector call above.
+;; refineGoImportedReferences checks the package declaration before emitting calls.
+;; Keep the whole range so a chained call can find its producer.
+(call_expression
+  function: (index_expression
+    operand: (selector_expression
+      operand: (identifier) @reference.receiver
+      field: (field_identifier) @reference.name)
+    index: (_))) @reference.call.member
 
 ;; References — constructor calls (T{})
 (composite_literal

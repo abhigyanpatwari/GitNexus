@@ -11,6 +11,7 @@ import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
 import { literalMethodName } from './typescript/identifiers.js';
+import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
@@ -174,6 +175,7 @@ const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> 
   files,
   context,
 ) => {
+  if (context.graph) linkMiniProgramCalls(context.graph, files);
   const nest = nestProject(files, context.resolveImportTargets);
   return [
     ...resolveProjectFrameworkRouteFacts(files, context, (file) =>
@@ -581,21 +583,18 @@ const httpExtraction = {
     argument: Parser.SyntaxNode,
   ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
   extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
-    const facts = extractFrameworkRouteFacts(
-      tree,
-      parsedFile,
-      lineOffset,
-      httpContext(tree, parsedFile, lineOffset).bindings,
-    );
+    const http = httpContext(tree, parsedFile, lineOffset);
+    const facts = extractFrameworkRouteFacts(tree, parsedFile, lineOffset, http.bindings);
     const nest = extractNestInheritanceFacts(
       tree,
       parsedFile.filePath,
       parsedFile.parsedImports,
       lineOffset,
-      httpContext(tree, parsedFile, lineOffset).bindings,
+      http.bindings,
     );
     // One payload per file, so JS, TS and TSX stay one fact family.
-    return nest === undefined ? facts : { ...facts, nest };
+    const mini = http.miniProgram();
+    return !mini && !nest ? facts : { ...facts, ...(nest && { nest }), ...(mini && { mini }) };
   },
   extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).calls(),

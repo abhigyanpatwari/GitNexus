@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { renameSymbol } from '../../../../src/mcp/local/rename/rename-plan.js';
 import { managedRename } from '../../../../test/helpers/managed-rename.js';
+import { bundledParseWorker } from '../../bundled-worker.mjs';
 
 interface RenameCase {
   name: string;
@@ -36,7 +37,7 @@ for (const entry of cases) {
         () => undefined,
       ),
     );
-    const { fixture, expectRename } = managedRename(roots);
+    const { fixture, expectRename } = managedRename(roots, bundledParseWorker);
     const files = { [entry.file]: entry.source };
     if (entry.after !== undefined) {
       await expectRename(

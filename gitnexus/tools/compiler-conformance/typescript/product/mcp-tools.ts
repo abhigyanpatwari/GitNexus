@@ -1,6 +1,6 @@
-import { runtimeParseIdentity } from '../../../../test/helpers/runtime-parse-identity.js';
+import { runtimeParseIdentity } from '../../bundled-worker.mjs';
 import { compilerReport } from '../compiler-report.mjs';
-import { compareCodeUnits } from '../../../../src/lib/utils.js';
+import { compareCodeUnits } from '../../../../dist/lib/utils.js';
 import diagnostics from '../diagnostics.json' with { type: 'json' };
 import { SyntaxKind } from 'typescript/unstable/ast';
 import assert from 'node:assert/strict';
@@ -13,19 +13,19 @@ import {
   pruneCache,
   saveParseCache,
   type ParseCache,
-} from '../../../../src/storage/parse-cache.js';
+} from '../../../../dist/storage/parse-cache.js';
 import {
   getDurableParsedFileDir,
   pruneAndSaveDurableParsedFileStore,
-} from '../../../../src/storage/parsedfile-store.js';
+} from '../../../../dist/storage/parsedfile-store.js';
 import {
   findDanglingEdges,
   getNodesByLabel,
   getNodesByLabelFull,
   getRelationships,
 } from '../../../../test/helpers/resolution-graph.js';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
-import type { PipelineResult } from '../../../../src/types/pipeline.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
+import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 
 const FIXTURES = path.resolve(import.meta.dirname, '../../../../test/fixtures/lang-resolution');
 

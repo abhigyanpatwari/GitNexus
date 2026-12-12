@@ -20,6 +20,10 @@ import { GO_QUERIES } from '../../../../src/core/ingestion/tree-sitter-queries.j
  * real-world header would be a worse bug than the one being fixed.
  */
 describe('inferGoPackageName (#2837)', () => {
+  it.each(['世界', 'café', 'π٢'])('reads the complete Unicode package identifier %s', (name) => {
+    expect(inferGoPackageName(`package ${name}\n`)).toBe(name);
+  });
+
   it('reads a plain package clause', () => {
     expect(inferGoPackageName('package services\n\nfunc f() {}\n')).toBe('services');
   });

@@ -122,9 +122,17 @@ node tools/compiler-conformance/typescript/compiler-report.mjs path/to/project C
 node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ```
 
+## Go fixtures
+
+After `npm run build`, run `npm run test:conformance:go` from `gitnexus/` with Go 1.23+ on `PATH` (or `GO=/path/to/go`). It compares each `go-*` project under `test/fixtures/{compiler-conformance,lang-resolution,cross-file-binding}/` against Go's type checker. Add the expected number of compiler call sites to the manifest when adding or migrating a project. An extra call, missing declaration, wrong target or smaller site count fails the comparison. The [manifest](go/projects.json) and [mutation controls](go/controls.test.mjs) pin these contracts.
+
+The command also checks the built CLI's graph metadata, access edges, runtime dispatch, framework routes, workers and incremental analysis. Put those assertions in the [Go product checks](go/product). The [shared fixture ownership check](check-fixture-ownership.mjs) rejects Go compiler projects and Go file maps passed to resolver fixture helpers from Vitest. It also detects inline Go inputs in resolver integration suites. On Windows and macOS, the release workflow runs `node tools/compiler-conformance/go/check-products.mjs --platform` against the native worker and storage backends.
+
+For one fixture, pass its directory to `node tools/compiler-conformance/go/check.mjs`. The [Go conformance guide](go/README.md) describes the report fields, offline imports and diagnostic pins.
+
 ## Coverage credit and adding a provider
 
-On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.
+On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. The conformance build composes the TypeScript maps into the packaged parse-worker bundle and adjusts generated columns for rewritten shared imports. The coverage producer requires a V8 record from a thread that executed that bundle. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.
 
 To add a provider, change these places. `gitnexus/test/unit/conformance-providers.test.ts` fails with a message naming any that is missing.
 
