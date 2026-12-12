@@ -690,14 +690,13 @@ function emitMethodImplementsEdges(
 ): number {
   let edgeCount = 0;
 
-  for (const [classId, parentIds] of parentMap) {
+  for (const classId of parentMap.keys()) {
     const classNode = graph.getNode(classId);
-    if (!classNode) continue;
-
-    // Interfaces and traits declare contracts — they don't implement them
-    if (classNode.label === 'Interface' || classNode.label === 'Trait') continue;
+    if (!classNode || classNode.label === 'Interface' || classNode.label === 'Trait') continue;
     const language = classNode.properties.language as SupportedLanguages | undefined;
-    const separate = language && getProvider(language).separateStaticAndInstanceMethods;
+    const provider = language && getProvider(language);
+    if (provider?.providesStructuralMethodImplementations) continue;
+    const separate = provider?.separateStaticAndInstanceMethods;
 
     // Get this class's own methods
     const ownMethodIds = methodMap.get(classId) ?? [];

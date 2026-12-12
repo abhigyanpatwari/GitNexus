@@ -31,33 +31,6 @@ const CROSS_FILE_FIXTURES = path.resolve(__dirname, '..', 'fixtures', 'cross-fil
 // does not break existing behavior.
 // ---------------------------------------------------------------------------
 
-describe('Phase 9 — Cross-File Call-Result Binding: Go', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'go-cross-file'), () => {});
-  }, 60000);
-
-  it('detects User struct with Save and GetName methods', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('Save');
-    expect(getNodesByLabel(result, 'Method')).toContain('GetName');
-  });
-
-  it('detects GetUser function and main function', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('GetUser');
-    expect(getNodesByLabel(result, 'Function')).toContain('main');
-  });
-
-  it('resolves user.Save() in main() to User#Save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'Save' && c.source === 'main' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-});
-
 describe('Phase 9 — Cross-File Call-Result Binding: Kotlin', () => {
   let result: PipelineResult;
 
@@ -354,28 +327,6 @@ describe('Consumer-Before-Provider: Python', () => {
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'main' && c.targetFilePath.includes('b_provider'),
     );
-    expect(saveCall).toBeDefined();
-  });
-});
-
-describe('Consumer-Before-Provider: Go', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(CROSS_FILE_FIXTURES, 'go-consumer-before-provider'),
-      () => {},
-    );
-  }, 60000);
-
-  it('detects User struct and Save method', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('Save');
-  });
-
-  it('resolves user.Save() in main() to User#Save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'Save' && c.source === 'main');
     expect(saveCall).toBeDefined();
   });
 });

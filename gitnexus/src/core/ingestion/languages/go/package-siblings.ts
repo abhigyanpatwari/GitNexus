@@ -6,6 +6,21 @@ import { GO_INDEX_SCALAR, goTypeDeclarationKey } from './index-scalar.js';
 import { expandGoDotImports } from './expand-wildcards.js';
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
 
+const packageClauses = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, string>>();
+
+/** Internal and external tests can use different package clauses in one directory. */
+export function sameGoPackage(
+  left: string,
+  right: string,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  if (left === right) return true;
+  if (goPackageDir(left) !== goPackageDir(right)) return false;
+  const clauses = packageClauses.get(indexes);
+  const declared = clauses?.get(left);
+  return declared !== undefined && declared === clauses?.get(right);
+}
+
 function isGoTestFile(filePath: string): boolean {
   return filePath.endsWith('_test.go');
 }
@@ -164,6 +179,7 @@ export function populateGoPackageSiblings(
     names.add(declared);
     nonTestPackagesByDir.set(dir, names);
   }
+  packageClauses.set(indexes, declaredByFile);
   for (const parsed of parsedFiles) {
     const declared = declaredByFile.get(parsed.filePath);
     if (declared === undefined) continue;

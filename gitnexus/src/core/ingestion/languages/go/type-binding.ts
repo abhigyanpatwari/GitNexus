@@ -18,17 +18,34 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
     const rhsExpr = value.namedChildren[0];
     if (rhsExpr === undefined) continue;
     const typeNode = extractCompositeLiteralTypeNode(rhsExpr);
-    if (typeNode === null) continue;
-
-    out.push({
-      '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
-      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-      '@type-binding.type': syntheticCapture(
-        '@type-binding.type',
-        typeNode,
-        extractSimpleTypeNameText(typeNode),
-      ),
-    });
+    if (typeNode !== null) {
+      const constructorType = extractConstructorTypeText(typeNode);
+      out.push({
+        '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
+        '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+        '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, constructorType),
+      });
+      continue;
+    }
+    // Untyped `var addr = user.Address`: infer via the dotted selector chain.
+    if (
+      node.childForFieldName('type') === null &&
+      value.namedChildCount === 1 &&
+      node.childrenForFieldName('name').length === 1 &&
+      name.text !== '_'
+    ) {
+      const dotted = extractSelectorChainText(rhsExpr);
+      if (dotted !== null) {
+        out.push({
+          '@type-binding.member-access': syntheticCapture(
+            '@type-binding.member-access',
+            node,
+            dotted,
+          ),
+          '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+        });
+      }
+    }
   }
 
   for (const node of rootNode.descendantsOfType('short_var_declaration')) {
@@ -65,6 +82,24 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
         });
       }
       continue; // synthesized matches replace tree-sitter combinations
+    }
+
+    if (lhsIds.length === 1 && rhsExprs.length === 1) {
+      const lhsId = lhsIds[0];
+      const rhsExpr = rhsExprs[0];
+      if (lhsId.text !== '_') {
+        const dotted = extractSelectorChainText(rhsExpr);
+        if (dotted !== null) {
+          out.push({
+            '@type-binding.member-access': syntheticCapture(
+              '@type-binding.member-access',
+              node,
+              dotted,
+            ),
+            '@type-binding.name': syntheticCapture('@type-binding.name', lhsId, lhsId.text),
+          });
+        }
+      }
     }
 
     // Walk the expression_list for call_expression function == "new" or "make"
@@ -238,6 +273,30 @@ export function extractSimpleTypeNameText(node: SyntaxNode): string {
     return base === null ? node.text : extractSimpleTypeNameText(base);
   }
   return node.text;
+}
+
+/** Preserve `pkg.Type` qualifiers for var-spec constructors so scope resolution keeps `declaredSpelling`. */
+function extractConstructorTypeText(node: SyntaxNode): string {
+  // Of the composite literal types, only generic_type carries a separate base type.
+  return (node.childForFieldName('type') ?? node).text.trim();
+}
+
+/** Extract a whitespace-free `base.field[.field...]` chain from a pure selector_expression. */
+function extractSelectorChainText(node: SyntaxNode): string | null {
+  if (node.type !== 'selector_expression') return null;
+  const parts: string[] = [];
+  let cursor = node;
+  while (cursor.type === 'selector_expression') {
+    const field = cursor.childForFieldName('field');
+    const operand = cursor.childForFieldName('operand');
+    if (!field?.text || !operand) return null;
+    parts.push(field.text);
+    cursor = operand;
+  }
+  if (cursor.type !== 'identifier') return null;
+  parts.push(cursor.text);
+  parts.reverse();
+  return parts.join('.');
 }
 
 /** Extract the type/signature node from a RHS expression. */

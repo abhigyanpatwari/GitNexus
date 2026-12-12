@@ -1,4 +1,5 @@
 import {
+  buildPositionIndex,
   makeScopeId,
   type Capture,
   type MixedChainStep,
@@ -9,12 +10,77 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { REJECTED_GO_CALL } from './index-container.js';
+import { goContainerElement, REJECTED_GO_CALL } from './index-container.js';
+import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
+import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
+import { normalizeGoReturnType } from './interpret.js';
 import { goArityCompatibility } from './arity.js';
 import { goIndexOperand } from './index-operand.js';
 import { selectGoName } from './index-scalar.js';
 
 const CALL_BASE = '$call:';
+
+/** An element copied into a local variable has an address, even when read
+ * from a map. Preserve the element's declaration scope and check the actual
+ * subscript before binding the new variable. */
+export function bindGoIndexCopies(
+  file: ParsedFile,
+  root: SyntaxNode,
+  indexes: ScopeResolutionIndexes,
+): void {
+  let positions: ReturnType<typeof buildPositionIndex> | undefined;
+  for (const expr of root.descendantsOfType('index_expression')) {
+    const right = expr.parent;
+    const decl = right?.parent;
+    if (
+      right?.type !== 'expression_list' ||
+      right.namedChildCount !== 1 ||
+      decl?.type !== 'short_var_declaration' ||
+      decl.childForFieldName('right')?.id !== right.id
+    )
+      continue;
+    const left = decl.childForFieldName('left');
+    const name = left?.firstNamedChild;
+    const base = expr.childForFieldName('operand');
+    if (
+      left?.namedChildCount !== 1 ||
+      name?.type !== 'identifier' ||
+      name.text === '_' ||
+      base?.type !== 'identifier' ||
+      name.text === base.text
+    )
+      continue;
+    positions ??= buildPositionIndex(file.scopes);
+    const atRange = syntheticCapture('', expr, '').range;
+    const inScope = positions.atPosition(file.filePath, atRange.startLine, atRange.startCol);
+    if (!inScope) continue;
+    const bindings = indexes.scopeTree.getScope(inScope).typeBindings as Map<string, TypeRef>;
+    if (bindings.has(name.text)) continue;
+    const container = findReceiverTypeBinding(inScope, base.text, indexes, {
+      position: atRange,
+      purpose: 'value',
+    });
+    if (!container) continue;
+    const via = indexAccessRoute(
+      goIndexOperand(expr),
+      { inScope, atRange },
+      indexes,
+      container,
+      undefined,
+      true,
+    );
+    const element = goContainerElement(container.declaredSpelling ?? container.rawName, via);
+    if (!element) continue;
+    bindings.set(name.text, {
+      source: 'assignment-inferred',
+      rawName: normalizeGoReturnType(element),
+      declaredSpelling: element,
+      lookupPurpose: 'type',
+      declaredAtScope: container.declaredAtScope,
+      lookupPosition: container.lookupPosition,
+    });
+  }
+}
 type IndexStep = Extract<MixedChainStep, { kind: 'index' }>;
 /** Go parses a single-argument generic call like F[T](v) as a type conversion. Only a
  * lexical function declaration can give that syntax its return type. */
@@ -113,12 +179,8 @@ function bindGoIndexedCall(
   const spread = arity.endsWith('...');
   const count = Number(spread ? arity.slice(0, -3) : arity);
   if (def.type !== 'Function' || !def.returnType) return;
-  const compatibility = goArityCompatibility(def, { arity: count });
-  const invalidSpread =
-    spread &&
-    def.parameterTypes !== undefined &&
-    (!def.parameterTypes.at(-1)?.startsWith('...') || count !== def.parameterCount);
-  if (compatibility === 'incompatible' || invalidSpread) {
+  const compatibility = indexedCallArity(def, count, spread);
+  if (compatibility === 'incompatible') {
     // All reads, calls and writes of this expression must decline, including
     // the later name-only reference bridge. Unknown signatures remain open.
     (scope.typeBindings as Map<string, TypeRef>).set(base, {
@@ -140,6 +202,17 @@ function bindGoIndexedCall(
     lookupPosition: substituted ? site.atRange : def.nameRange,
   };
   (scope.typeBindings as Map<string, TypeRef>).set(base, binding);
+}
+
+export function indexedCallArity(def: SymbolDefinition, count: number, spread: boolean) {
+  if (
+    spread &&
+    def.parameterTypes !== undefined &&
+    (!def.parameterTypes.at(-1)?.startsWith('...') || count !== def.parameterCount)
+  ) {
+    return 'incompatible';
+  }
+  return goArityCompatibility(def, { arity: count });
 }
 
 function goIndexedReturn(

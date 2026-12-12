@@ -14,6 +14,8 @@ import {
 interface NameGroup {
   remainingCarriers: number;
   hasWrapper: boolean;
+  allForwardOptions: boolean;
+  optionsMethod?: string;
   dependents: number[];
 }
 
@@ -77,10 +79,14 @@ export function buildFetchWrapperIndex(
     if (group) {
       group.remainingCarriers++;
       group.hasWrapper ||= definition.seed;
+      group.allForwardOptions &&=
+        definition.forwardsOptions === true && group.optionsMethod === definition.optionsMethod;
     } else {
       names.set(definition.functionName, {
         remainingCarriers: 1,
         hasWrapper: definition.seed,
+        allForwardOptions: definition.forwardsOptions === true,
+        optionsMethod: definition.optionsMethod,
         dependents: [],
       });
     }
@@ -287,10 +293,19 @@ export function buildFetchWrapperIndex(
     active.delete(target);
     return result;
   };
+  const forwardsOptions = (call: FetchWrapperCall) => {
+    if (configured.has(call.functionName)) return true;
+    if (call.target.kind === 'member') return names.get(call.functionName)?.allForwardOptions;
+    if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import') return false;
+    const bound = targetDefinition(call.filePath, call.functionName, call.target);
+    return bound != null && defs[bound].forwardsOptions;
+  };
   const readingsForCall = (call: FetchWrapperCall): WrapperRequestUrl[] => {
+    const literal = [{ url: call.fetchURL, flow: '' }];
+    if (call.optionsCall === 'platform') return literal;
+    if (call.optionsCall === 'wrapper') return forwardsOptions(call) ? literal : [];
     if (!isWrapperCall(call)) return [];
     const index = targetDefinition(call.filePath, call.functionName, call.target);
-    const literal = [{ url: call.fetchURL, flow: '' }];
     // Configuration explicitly establishes an opaque HTTP sink, including
     // custom clients whose internals are outside auto-detection's evidence.
     if (
@@ -307,10 +322,15 @@ export function buildFetchWrapperIndex(
   return {
     isWrapperCall,
     methodForCall: (call) => {
+      if (call.optionsCall === 'wrapper' && call.target.kind === 'member') {
+        const group = names.get(call.functionName);
+        return group?.allForwardOptions ? group.optionsMethod : undefined;
+      }
       if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
         return undefined;
       const index = targetDefinition(call.filePath, call.functionName, call.target);
       if (index == null) return undefined;
+      if (call.optionsCall === 'wrapper') return defs[index].optionsMethod;
       const flows = defs[identityRoot(index)].urlArguments;
       const method = flows?.[0]?.httpMethod;
       return method && flows?.every((flow) => flow.fetch && flow.httpMethod === method)

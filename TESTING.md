@@ -24,6 +24,7 @@ From `gitnexus/`:
 | `npm run test:integration`      | Integration tests under `test/integration/` | After changing pipelines, DB, workers |
 | `npm run test:conformance:java` | javac comparisons and GitNexus product checks      | After building the CLI (JDK 21)       |
 | `npm run test:conformance:typescript` | TypeScript compiler comparisons and Node module checks | After building the CLI |
+| `npm run test:conformance:go` | `go/types` comparisons and Go resolver, worker and persistence checks | After building the CLI (Go 1.23+) |
 | `npm run test:conformance:python` | CPython call comparisons and GitNexus product checks | After building the CLI (CPython 3.13) |
 | `npm run test:coverage`         | Full suite + v8 coverage with thresholds           | Checking coverage impact              |
 | `npm test -- test/integration/resolvers/c.test.ts` | One resolver integration suite (C shown; substitute the affected suite) | After building the CLI with resolver changes |
@@ -58,6 +59,8 @@ npm run build
 npm run test:conformance:java
 # TypeScript checks use the compiler installed with the CLI.
 npm run test:conformance:typescript
+# Go checks require the `go` toolchain on PATH (or GO pointing to the binary).
+npm run test:conformance:go
 # Python resolver and graph checks use CPython 3.13.
 PYTHON_BIN=python3.13 npm run test:conformance:python
 cd ../gitnexus-web && npx tsc -b --noEmit && npm test
@@ -93,7 +96,7 @@ Every run gets a temporary `GITNEXUS_HOME` and `GITNEXUS_EMBEDDING_RUNTIME_DIR` 
 
 - **Unit** — Pure logic, parsers, graph/query helpers; fast; no network.
 - **Integration** — Real combinations (filesystem, MCP wiring, larger pipelines) as already organized under `gitnexus/test/integration`.
-- **Resolver / parity** — Java and TypeScript compiler fixtures live in `test/fixtures/compiler-conformance/`. Python resolver drivers and native product checks live in `tools/compiler-conformance/python/`. Other languages have resolver suites in `test/integration/resolvers/`.
+- **Resolver / parity** — Go, Java, and TypeScript compiler fixtures live in `test/fixtures/compiler-conformance/`. Python resolver drivers and native product checks live in `tools/compiler-conformance/python/`. Other languages have resolver suites in `test/integration/resolvers/`.
 - **E2E (web)** — Critical user paths only; prefer `data-testid` attributes for stable selectors. Tests run against real backend (`gitnexus serve`) and Vite dev server.
 
 ## Scope-resolution tests
@@ -108,7 +111,11 @@ Run `npm run test:conformance:python` from a built checkout for CPython 3.13 com
 
 The full Python resolver corpus runs on Linux. On release builds, the first Windows and macOS shards also run `node tools/compiler-conformance/python/check-products.mjs --platform`. Those checks exercise ancestor and source-root imports, path ordering and directory selection on the native filesystem. The remaining resolver cases have Linux coverage. Production modules load from `dist/` so their source-mapped coverage can contribute to the changed-line gate. Vitest still enforces the CLI package thresholds.
 
-Adding a language: register its `ScopeResolver` in `scope-resolution/pipeline/registry.ts` (`SCOPE_RESOLVERS`) and add the resolver test file — no workflow or config edit needed.
+From a built `gitnexus/` checkout, run `npm run test:conformance:go` for Go resolver changes. Add compiler cases to `test/fixtures/compiler-conformance/go-<case>/` and pin their compiler site counts in `tools/compiler-conformance/go/projects.json`. The runner compares declarations, exports, direct calls, composite literals, imports, inheritance and method implementations. It also checks the existing `lang-resolution/go-*` and `cross-file-binding/go-*` projects. Keep intentional compiler errors in the fixture and pin their diagnostics.
+
+Put Go-specific graph assertions in `tools/compiler-conformance/go/product/`. These check access edges, graph metadata, refusal reasons, runtime interface dispatch and worker or incremental behavior against the built CLI. The conformance command checks that Vitest leaves the Go compiler projects to their owner. On CLI-only test changes, the CLI typecheck job runs the same ownership check. Focused Go unit tests and capture goldens still run in Vitest.
+
+Register a new language's `ScopeResolver` in `scope-resolution/pipeline/registry.ts` (`SCOPE_RESOLVERS`). Languages with a Vitest resolver suite add their tests in `test/integration/resolvers/`. A new compiler runner also needs its CI provider and coverage artifact registered. See [coverage credit and adding a provider](gitnexus/tools/compiler-conformance/README.md#coverage-credit-and-adding-a-provider).
 
 ## Cross-platform testing
 
@@ -136,7 +143,7 @@ The subset is defined in `gitnexus/scripts/cross-platform-tests.ts` and includes
 - **Native addon loading** — tree-sitter grammar loading smoke tests
 - **Filesystem behavior** — CRLF handling, directory walking, symlinks
 
-When adding a platform-sensitive test, add it to the appropriate section in `scripts/cross-platform-tests.ts`.
+When adding a platform-sensitive Vitest case, add it to the appropriate section in `scripts/cross-platform-tests.ts`. On releases the same two hosts run the native Go and Java product checks. From `gitnexus/`, use `node tools/compiler-conformance/go/check-products.mjs --platform` to exercise Go's build-variant ownership, worker metadata and persisted incremental state.
 
 ### Automatic shard balancing
 
@@ -188,7 +195,7 @@ PRs compare the checked-out merge commit with its first parent. The `Select CI c
 
 | Change | PR checks |
 | --- | --- |
-| CLI | CLI and test typechecks, sharded Linux Vitest coverage, Java, TypeScript, and Python conformance for runtime source changes |
+| CLI | CLI and test typechecks, sharded Linux Vitest coverage, Go, Java, TypeScript, and Python conformance for runtime source changes |
 | Web | Web typecheck, unit tests with coverage, Chromium E2E |
 | Shared package | CLI, web, compiler conformance, and Chromium |
 | Eval | Locked pytest suite and workflow evidence preflight |
@@ -197,9 +204,9 @@ PRs compare the checked-out merge commit with its first parent. The `Select CI c
 
 Code PRs also run formatting, lint, and the shared language-boundary check. Changes to root agent instructions and package configuration select the tests that read those files. Parser, ingestion, package and backend changes select additional ABI, conformance or browser checks as applicable. SonarQube Cloud and the SpotBugs check for the Java conformance tools run on every PR, including forks. The `CI Gate` requires the selected jobs, the Java check, and Sonar's check on the PR head commit to succeed.
 
-At the end of testing, Vitest enforces each selected package's configured thresholds. On PRs that change at least 20 lines in eligible CLI and web sources, Actions also requires 80% of the changed executable lines and branch outcomes, counted together, to be covered. Vitest supplies the items to cover. Compiler-conformance runs (Java, TypeScript, and Python) can also cover a Vitest item when the source line or the unique branch kind and source start positions match. This evidence skips modules whose emitted import paths were rewritten after source-map generation.
+At the end of testing, Vitest enforces each selected package's configured thresholds. On PRs that change at least 20 lines in eligible CLI and web sources, Actions also requires 80% of the changed executable lines and branch outcomes, counted together, to be covered. Vitest supplies the items to cover. Compiler-conformance runs (Go, Java, TypeScript, and Python) can also cover a Vitest item when the source line or the unique branch kind and source start positions match. This evidence skips modules whose emitted import paths were rewritten after source-map generation.
 
-The `lcov` PR artifact contains each selected package's `coverage/lcov.info`, even after a threshold failure when the reports are available. On PRs that run compiler conformance, `gitnexus/coverage/lcov.info` also includes those compiler runs. On those PRs the 80% check uses `gitnexus/coverage/vitest-lcov.info` as the CLI baseline and matches each provider's `source-coverage.json` (Java, TypeScript, and Python) against Vitest’s source locations. Releases publish package reports in `coverage-reports`.
+The `lcov` PR artifact contains each selected package's `coverage/lcov.info`, even after a threshold failure when the reports are available. On PRs that run compiler conformance, `gitnexus/coverage/lcov.info` also includes those compiler runs. On those PRs the 80% check uses `gitnexus/coverage/vitest-lcov.info` as the CLI baseline and matches each provider's `source-coverage.json` (Go, Java, TypeScript, and Python) against Vitest’s source locations. Native conformance checks earn this credit by loading the product from `dist/`. The Vitest package thresholds use only the remaining Vitest executions. Releases publish package reports in `coverage-reports`.
 
 Release CI starts when a maintainer requests an RC with `gh workflow run publish.yml --ref main` or pushes a stable `vX.Y.Z` tag. Publish runs the native Windows and macOS shards, packaged installs, containment tests, benchmarks, tool accuracy and the full execution audit. It also runs any PR suites missing for that commit. To reuse a check, Publish verifies a merged same-repository PR, the successful CI jobs, and the tree and parents of the merge revision GitHub recorded for the reusable workflow. A squash merge can qualify even though its commit SHA changed. A different base, a direct push without matching CI, or an unavailable lookup triggers fresh checks. Publish reruns a suite when its receipt is missing, has an unreadable expiry, or has less than 24 hours left. If a delayed release loses a receipt after planning, use **Re-run all jobs** to select fresh checks. **Re-run failed jobs** keeps the original plan.
 
@@ -246,8 +253,10 @@ intentional repeat with `// dupe-ok: <reason>` on the reported line or the line 
 Locally, `npm run test:dupes` compares against `origin/main`; pass `--base <ref>` to
 change that, or `--all` to scan every test. Python tests are not scanned.
 
-`npm run test:benchmarks` discovers all tests gated by `GITNEXUS_BENCH` and runs
-them serially. Keep timing measurements out of parallel coverage workers. The
+`npm run test:benchmarks` discovers Vitest suites gated by `GITNEXUS_BENCH` and
+runs them serially. The Go compiler job runs its pipeline timing checks with
+`GITNEXUS_BENCH=1 npm run test:conformance:go`, in a process with V8 coverage disabled.
+Keep timing measurements out of parallel coverage workers. The
 `eval-tests` job installs the locked Python dependencies and runs the workflow
 preflight Vitest tests as well as pytest; those tests must exercise real Python
 validation, never a stubbed success.

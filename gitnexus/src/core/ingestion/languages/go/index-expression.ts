@@ -4,7 +4,7 @@ import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js'
 import { goConstantInitializer } from './index-constant.js';
 import { GO_BUILTIN_INT, GO_INDEX_SCALAR, goIndexType, selectGoName } from './index-scalar.js';
 
-const TYPE_DECLARATIONS = new Set(['Typedef', 'TypeAlias', 'Struct', 'Interface']);
+const TYPE_DECLARATIONS = new Set(['Class', 'Typedef', 'TypeAlias', 'Struct', 'Interface']);
 const INT_RESULT_BUILTINS = new Set(['len', 'cap', 'copy']);
 export const GO_PREDECLARED_VALUES = new Set(['true', 'false', 'nil']);
 

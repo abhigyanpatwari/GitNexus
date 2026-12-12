@@ -2,11 +2,11 @@ import type { SourcePosition, ScopeId } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
-import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { matchingGoDelimiter, splitTopLevelGoList } from './generic-type-parameters.js';
 import { goParameterConstraint } from './index-constant.js';
-import { goTypeDeclarationKey, selectGoName } from './index-scalar.js';
+import { goIndexTypeClaim, goTypeDeclarationKey, selectGoName } from './index-scalar.js';
 
 type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 const roots = new WeakMap<ScopeResolutionIndexes['referenceSites'], Map<string, string>>();
@@ -38,10 +38,7 @@ export function goInstantiatedFieldKey(
 ): { name: string; route: Route } | undefined {
   const ctx = via.declarationContext;
   if (!ctx || !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(key)) return;
-  const claim = lookupNameClaim(ctx.scope, key, ctx.indexes, {
-    purpose: 'type',
-    position: ctx.position,
-  });
+  const claim = goIndexTypeClaim(key, ctx, ctx.indexes);
   if (claim.scope?.kind !== 'Class') return;
   const def = claim.bindings[0]?.def;
   if (!def || !goParameterConstraint(def, ctx.indexes)) return;

@@ -34,7 +34,7 @@ const { affected, plan } = createRequire(import.meta.url)(
 type WorkflowJob = {
   name?: string;
   if?: string;
-  steps?: { name?: string; with?: { name?: string } }[];
+  steps?: { name?: string; run?: string; with?: { name?: string } }[];
   strategy?: { matrix?: { os?: string[]; include?: { label: string }[] } };
 };
 function jobsFor(workflow: string) {
@@ -47,7 +47,7 @@ it('reserves the release matrix for Publish', () => {
   for (const name of [
     'cross-platform',
     'packaged-install-smoke',
-    'java-platform-conformance',
+    'platform-conformance',
     'benchmarks',
     'file-result-reuse-benchmark',
     'analyze-resume-benchmark',
@@ -66,6 +66,30 @@ it('reserves the release matrix for Publish', () => {
   expect(jobs['compiler-conformance'].if).toBe('fromJSON(inputs.plan).run.conformance');
   expect(jobs.tests.if).toBe('fromJSON(inputs.plan).run.cli');
   expect(jobs['eval-tests'].if).toBe('fromJSON(inputs.plan).run.eval');
+});
+
+it('runs the Go and Java platform product checks on the release hosts', () => {
+  const platform = jobsFor('ci-tests')['platform-conformance'];
+  expect(platform.strategy?.matrix?.os).toEqual(['windows-latest', 'macos-26']);
+  const commands = platform.steps?.map((step) => step.run);
+  for (const provider of ['go', 'java']) {
+    expect(commands).toContain(
+      `node tools/compiler-conformance/${provider}/check-products.mjs --platform`,
+    );
+  }
+});
+
+it('checks Go fixture ownership when an ordinary CLI test changes', () => {
+  expect(affected(['gitnexus/test/unit/graph-metadata.test.ts'])).toContain('cli');
+  const typecheck = jobsFor('ci-quality').typecheck;
+  expect(typecheck.if).toBe('fromJSON(inputs.plan).run.cli');
+  expect(typecheck.steps).toContainEqual(
+    expect.objectContaining({
+      if: '${{ !fromJSON(inputs.plan).run.conformance }}',
+      'working-directory': 'gitnexus',
+      run: 'node tools/compiler-conformance/check-fixture-ownership.mjs go',
+    }),
+  );
 });
 
 it.each([
@@ -89,6 +113,18 @@ it.each([
   ],
   [['gitnexus/test/helpers/resolution-graph.ts'], ['quality', 'cli', 'conformance']],
   [['gitnexus/test/helpers/test-db.ts'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/go-calls/cmd/main.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/tools/compiler-conformance/go/check-products.mjs'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/cross-file-binding/go-cross-file/models/user.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
   [
     ['gitnexus/tools/compiler-conformance/typescript/compare.mjs'],
     ['quality', 'cli', 'conformance'],
@@ -518,6 +554,7 @@ describe('release reuse', () => {
   it.each([
     [[], [], []],
     [['quality / typecheck'], [], ['cli', 'conformance']],
+    [['tests / Go compiler conformance'], [], ['cli', 'conformance']],
     [['tests / Java compiler conformance'], [], ['cli', 'conformance']],
     [['tests / TypeScript compiler conformance'], [], ['cli', 'conformance']],
     [['tests / Python compiler conformance'], [], ['cli', 'conformance']],

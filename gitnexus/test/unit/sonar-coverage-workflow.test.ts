@@ -12,6 +12,7 @@ const providers = createRequire(import.meta.url)(
 ) as { id: string; label: string }[];
 
 type Step = {
+  uses?: string;
   name?: string;
   run?: string;
   if?: string;
@@ -458,6 +459,20 @@ describe.skipIf(process.platform === 'win32')('selected CI checks', () => {
       expect(step.with?.['run-id']).toBe('${{ fromJSON(inputs.plan).source }}');
     }
   });
+});
+
+it('records conformance coverage from the packaged worker with source maps', () => {
+  const steps = readWorkflow('ci-tests').jobs['compiler-conformance'].steps ?? [];
+  const setup = steps.find((step) => step.uses === './.github/actions/setup-gitnexus');
+  const compare = namedStep(steps, 'Compare fixture declarations with GitNexus');
+  const evidence = namedStep(steps, 'Record conformance source coverage');
+  expect(setup?.env?.GITNEXUS_BUILD_SOURCE_MAPS).toBe('1');
+  expect(steps.slice(0, steps.indexOf(compare))).toContain(setup);
+  expect(steps.indexOf(compare)).toBeLessThan(steps.indexOf(evidence));
+  const commands = steps.map((step) => step.run ?? '').join('\n');
+  expect(commands).not.toMatch(/\b(?:mv|rm|unlink)\s+[^\n]*parse-worker\.bundled\.js/u);
+  expect(compare.env?.NODE_V8_COVERAGE).toBe('${{ runner.temp }}/conformance-v8');
+  expect(evidence.run).toContain('--require-bundled-worker');
 });
 
 describe('GitHub Actions coverage reports', () => {

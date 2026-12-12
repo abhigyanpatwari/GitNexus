@@ -63,9 +63,10 @@ export function assertDispatchFrame(files: ReturnType<typeof withCacheKeys>) {
 export async function assertBatchedFileResults(
   files: ReturnType<typeof withCacheKeys>,
   pdg: boolean,
+  workerUrl = worker,
 ) {
-  const ordinary = createWorkerPool(worker, 2, { pdg, subBatchMaxBytes: 1024 * 1024 });
-  const packed = createWorkerPool(worker, 2, {
+  const ordinary = createWorkerPool(workerUrl, 2, { pdg, subBatchMaxBytes: 1024 * 1024 });
+  const packed = createWorkerPool(workerUrl, 2, {
     pdg,
     fileResults: true,
     subBatchMaxBytes: 1024 * 1024,

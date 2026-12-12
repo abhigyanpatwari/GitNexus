@@ -49,6 +49,8 @@ function computeGoParameterMetadata(params: SyntaxNode): GoArityMetadata {
 }
 
 export function computeGoCallArity(callNode: SyntaxNode): number {
+  // A single argument to an instantiated function can parse as a conversion.
+  if (callNode.type === 'type_conversion_expression') return 1;
   const args = callNode.childForFieldName('arguments');
   if (args === null) return 0;
   return args.namedChildCount;

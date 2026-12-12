@@ -35,8 +35,9 @@ const LEADING_TRIVIA = /(?:\s+|\/\/[^\n\r]*|\/\*[\s\S]*?\*\/)*/y;
 
 /** The clause itself, anchored at the first non-trivia byte. `\s+` (not
  *  `[ \t]+`) because Go separates tokens by any whitespace: `package\nmain` is
- *  legal and tree-sitter parses it without error. */
-const PACKAGE_CLAUSE = /package\s+([A-Za-z_][A-Za-z0-9_]*)/y;
+ *  legal and tree-sitter parses it without error. A Go identifier may contain
+ *  Unicode category Nd after the first letter (go.dev/ref/spec#Identifiers). */
+const PACKAGE_CLAUSE = /package\s+([\p{L}_][\p{L}\p{Nd}_]*)/uy;
 
 /**
  * The package name declared by this Go source text, or `null` when its first

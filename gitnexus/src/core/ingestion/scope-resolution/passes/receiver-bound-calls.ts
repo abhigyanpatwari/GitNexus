@@ -110,7 +110,7 @@ import {
   type CalleeIdCaptureCtx,
 } from '../graph-bridge/edges.js';
 import { constructionSiteReason } from './free-call-fallback.js';
-import { bindQualifiedCalleeResolver } from './imported-return-types.js';
+import { bindQualifiedCalleeResolver, typeRefLookupPurpose } from './imported-return-types.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
   elementOfIndexStep,
@@ -319,14 +319,16 @@ interface SiteReceiverInput {
   readonly index: WorkspaceResolutionIndex;
   readonly options: FoldOptions;
   readonly validate: ScopeResolver['indexValidationElementType'];
-  readonly usesProducer: boolean;
+  readonly producer: ReturnType<NonNullable<ScopeResolver['receiverCallSite']>>;
   readonly returned?: TypeRef;
 }
 
 /** A validation hook may inspect intermediate types without supplying a new
  * dispatch target. Only a proven rejection can affect normal resolution. */
-function resolveSiteReceiver(input: SiteReceiverInput): TypedCompoundReceiver | undefined {
-  const { site, chain, scopes, index, options, validate, usesProducer, returned } = input;
+function resolveSiteReceiver(
+  input: SiteReceiverInput,
+): (TypedCompoundReceiver & { readonly addressable?: boolean }) | undefined {
+  const { site, chain, scopes, index, options, validate, producer, returned } = input;
   const check = options.indexOperandCheck;
   if (check?.rejected) return undefined;
   if (check && chain && validate) {
@@ -341,7 +343,7 @@ function resolveSiteReceiver(input: SiteReceiverInput): TypedCompoundReceiver | 
     if (check.blocksMemberLookup) return undefined;
     check.finishValidation();
   }
-  if (!usesProducer)
+  if (!producer)
     return resolveCompoundReceiverTyped(
       site.explicitReceiver.name,
       site.inScope,
@@ -350,6 +352,15 @@ function resolveSiteReceiver(input: SiteReceiverInput): TypedCompoundReceiver | 
       options,
     );
   if (!returned) return undefined;
+  // A provider can project both the type and addressability of a selected
+  // result. Validate every index first, then honor a declined projection.
+  if (producer.projectIndexedResult) {
+    const projection = producer.projectIndexedResult(returned);
+    if (!projection) return undefined;
+    const { spelling, addressable } = projection;
+    const def = classOfProducedElement(spelling, returned, scopes, options);
+    return def && { def, declaredSpelling: spelling, addressable };
+  }
   const produced = elementAfterTrailingIndexSteps(returned, input);
   if (!produced) return undefined;
   const { spelling } = produced;
@@ -686,6 +697,27 @@ export function namespaceImportTargets(
     }
   }
   return out;
+}
+
+/** An assigned selector reads its qualifier as a value at the assignment. */
+function namespaceFilesForBinding(
+  binding: TypeRef,
+  qualifier: string,
+  namespaceTargets: ReadonlyMap<string, readonly string[]>,
+  scopes: ScopeResolutionIndexes,
+  skipEnclosingClasses?: boolean,
+): readonly string[] | undefined {
+  const files = namespaceTargets.get(qualifier);
+  if (files === undefined || typeRefLookupPurpose(binding) !== 'value') return files;
+  return isNamespaceNameShadowed(
+    qualifier,
+    binding.declaredAtScope,
+    scopes,
+    skipEnclosingClasses,
+    binding.lookupPosition,
+  )
+    ? undefined
+    : files;
 }
 
 /**
@@ -2203,10 +2235,21 @@ function emitReceiverBoundCallsInPass(
       // A compound receiver and a local bound to the same chain have the same
       // member, overload and interface-dispatch semantics (#1756, #2813, #2832).
       // Fan-out uses the folded receiver type and its primary edge's confidence.
-      const emitFoldedMember = (owner: SymbolDefinition, spelling: string | undefined): boolean => {
+      const emitFoldedMember = (
+        owner: SymbolDefinition,
+        spelling: string | undefined,
+        addressable?: boolean,
+      ): boolean => {
+        const memberSite =
+          addressable === false
+            ? {
+                ...site,
+                explicitReceiver: { ...site.explicitReceiver, addressable: false as const },
+              }
+            : site;
         const languageResolution =
           provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
-            ? provider.resolveReceiverMember?.(owner, memberName, site, scopes, model)
+            ? provider.resolveReceiverMember?.(owner, memberName, memberSite, scopes, model)
             : undefined;
         if (suppressProviderResult(languageResolution, site, parsed.filePath)) return true;
         providerSelectedMember = languageResolution?.kind === 'resolved';
@@ -2568,6 +2611,13 @@ function emitReceiverBoundCallsInPass(
       // the end of the site loop, not here — a later case may still resolve
       // the site, and only a site that survives every case is a real drop.
       let compoundReceiverUnresolved = false;
+      const receiverTypeId = site.explicitReceiver.typeId;
+      if (receiverTypeId !== undefined) {
+        const owner = receiverTypeId === null ? undefined : scopes.defs.get(receiverTypeId);
+        if (owner) emitFoldedMember(owner, owner.qualifiedName);
+        handledSites.add(siteKey);
+        continue;
+      }
       // The punctuation test is a C-family heuristic and it is the reason
       // `repos[0].save()` is INVISIBLE in all 14 languages: a subscript receiver
       // contains neither `.` nor `(`, so this case never fired, the fold was
@@ -2614,7 +2664,7 @@ function emitReceiverBoundCallsInPass(
               : {}),
           },
           validate: provider.indexValidationElementType,
-          usesProducer: producer !== undefined,
+          producer,
           returned,
         });
         if (indexOperandCheck?.blocksMemberLookup) {
@@ -2673,7 +2723,7 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         compoundReceiverUnresolved = resolved === undefined;
-        if (resolved && emitFoldedMember(resolved.def, resolved.declaredSpelling)) {
+        if (resolved && emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)) {
           continue;
         }
       }
@@ -3186,24 +3236,40 @@ function emitReceiverBoundCallsInPass(
       // namespace chain by Case 3 / 3b first.
       const unionOwner = unionOwnerAt(typeRef, parsed.filePath, site, memberName);
       const chainHead = receiverQualifier(typeRef?.rawName, unionOwner);
+      let bindingNamespaceFiles: readonly string[] | undefined;
       if (typeRef !== undefined && chainHead !== undefined) {
         sourceBindingGrounded = true;
-        const [nsName, ...classNameParts] = typeRef.rawName.split('.');
-        const className = classNameParts.join('.');
+        const className = typeRef.rawName.slice(chainHead.length + 1);
+        const bindingNamespaces = namespaceTargetsAt(
+          typeRef.declaredAtScope,
+          typeRef.lookupPosition,
+        );
+        bindingNamespaceFiles = namespaceFilesForBinding(
+          typeRef,
+          chainHead,
+          bindingNamespaces,
+          scopes,
+          provider.namespaceSkipsEnclosingClasses,
+        );
         // With the chain walk the dotted type is resolved as a whole
         // (`x: mod.Outer.Inner`, `t: hub.sub.Thing`); the candidate list then
         // has one entry or none. Without it: the historical one-hop split.
-        const chainDef3 = walkChains
-          ? resolveNamespaceQualifiedClass(
-              typeRef.rawName,
-              typeRef.declaredAtScope,
-              namespaceTargetsAt(typeRef.declaredAtScope, typeRef.lookupPosition),
-              typeRef.lookupPosition,
-            )
-          : undefined;
+        // A shadowed root must not be revived by a longer dotted handle.
+        // A missing root may still be a class binding or a provider-specific prefix.
+        const shadowedRoot =
+          bindingNamespaces.has(chainHead) && bindingNamespaceFiles === undefined;
+        const chainDef3 =
+          walkChains && !shadowedRoot
+            ? resolveNamespaceQualifiedClass(
+                typeRef.rawName,
+                typeRef.declaredAtScope,
+                bindingNamespaces,
+                typeRef.lookupPosition,
+              )
+            : undefined;
         const targetFiles3 = walkChains
           ? chainDef3 && [chainDef3.filePath]
-          : namespaceTargets.get(nsName);
+          : bindingNamespaceFiles;
         if (targetFiles3 !== undefined && className.length > 0) {
           let found3 = false;
           for (const targetFile3 of targetFiles3) {
@@ -3211,7 +3277,7 @@ function emitReceiverBoundCallsInPass(
               !walkChains &&
               !namespaceImportAllowsMember(
                 typeRef.declaredAtScope,
-                nsName,
+                chainHead,
                 className,
                 scopes,
                 typeRef.lookupPosition,
@@ -3301,7 +3367,7 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
-      if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
+      if (typeRef !== undefined && chainHead !== undefined && bindingNamespaceFiles === undefined) {
         sourceBindingGrounded = true;
         // Try the plain dotted-field walk first — covers property /
         // collection-accessor shapes (`.Values`, Kotlin `.size`) and

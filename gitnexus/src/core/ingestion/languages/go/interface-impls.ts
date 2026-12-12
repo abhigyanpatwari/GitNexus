@@ -8,6 +8,8 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { resolveInheritanceBaseInScope } from '../../scope-resolution/scope/walkers.js';
 import { goPackageDir } from './package-clause.js';
+import { goStructure } from './index-structure.js';
+import { selectGoName } from './index-scalar.js';
 import {
   matchingGoDelimiter,
   readGoTypeParameters,
@@ -57,6 +59,8 @@ export type GoStructuralImplementor = {
 };
 type SignatureContext = {
   readonly packageQualifier: string | undefined;
+  readonly moduleScope: ParsedFile['moduleScope'];
+  readonly indexes: ScopeResolutionIndexes;
   /** Every token this file may write before a `.`, mapped to the package it
    *  names. Keyed on the token the SOURCE uses, which is the import's local name
    *  except where that had to be recovered from the path (`…/bar/v2` -> `bar`).
@@ -106,6 +110,44 @@ export function detectGoInterfaceImplementations(
   return detectGoInterfaceImplementationsFromIndexes(buildDetectionIndexes(parsedFiles, _indexes));
 }
 
+function collectOwnerScopes(
+  files: readonly ParsedFile[],
+  methodsByOwner: Map<string, MutableMethodSet>,
+  signatures: ReadonlyMap<string, SignatureContext>,
+) {
+  const interfaceIdByScopeId = new Map<string, string>();
+  const structIdByScopeId = new Map<string, string>();
+  for (const parsed of files) {
+    for (const scope of parsed.scopes) {
+      const iface = scope.ownedDefs.find((def) => def.type === 'Interface');
+      if (iface) interfaceIdByScopeId.set(scope.id, iface.nodeId);
+      const struct = scope.ownedDefs.find((def) => def.type === 'Struct');
+      if (!struct) continue;
+      structIdByScopeId.set(scope.id, struct.nodeId);
+      blockPromotedFieldNames(scope.ownedDefs, struct.nodeId, methodsByOwner, signatures);
+    }
+  }
+  return { interfaceIdByScopeId, structIdByScopeId };
+}
+
+/** A field and a method compete at the same promotion depth. Keep a
+ * barrier in the traversal so an outer embedding cannot revive a method. */
+function blockPromotedFieldNames(
+  defs: readonly SymbolDefinition[],
+  owner: string,
+  methodsByOwner: Map<string, MutableMethodSet>,
+  signatures: ReadonlyMap<string, SignatureContext>,
+) {
+  for (const field of defs) {
+    if (field.type !== 'Property') continue;
+    const name = simpleQualifiedName(field);
+    if (!name) continue;
+    const members = methodsByOwner.get(owner) ?? new Map<string, SymbolDefinition[]>();
+    members.set(methodSetKey(name, field, signatures), []);
+    methodsByOwner.set(owner, members);
+  }
+}
+
 function buildDetectionIndexes(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -121,8 +163,6 @@ function buildDetectionIndexes(
   const valueMethodsByStructId = new Map<string, MethodSet>();
   const structIdsByMethodName = new Map<string, Set<string>>();
   const signatureContextByDefId = new Map<string, SignatureContext>();
-  const interfaceIdByScopeId = new Map<string, string>();
-  const structIdByScopeId = new Map<string, string>();
   const typeParametersByInterfaceId = new Map<string, readonly string[]>();
   const signatureContextByFilePath = new Map<string, SignatureContext>();
 
@@ -140,7 +180,8 @@ function buildDetectionIndexes(
         }
         continue;
       }
-      if (def.type === 'Struct') {
+      // Non-struct defined types can declare methods and satisfy interfaces too.
+      if (def.type === 'Struct' || def.type === 'Class') {
         structsById.set(def.nodeId, def);
         continue;
       }
@@ -197,14 +238,11 @@ function buildDetectionIndexes(
     interfacesByQualifiedName.set(name, interfacesByQualifiedName.has(name) ? null : iface);
   }
 
-  for (const parsed of parsedFiles) {
-    for (const scope of parsed.scopes) {
-      const iface = scope.ownedDefs.find((def) => def.type === 'Interface');
-      if (iface !== undefined) interfaceIdByScopeId.set(scope.id, iface.nodeId);
-      const struct = scope.ownedDefs.find((def) => def.type === 'Struct');
-      if (struct !== undefined) structIdByScopeId.set(scope.id, struct.nodeId);
-    }
-  }
+  const { interfaceIdByScopeId, structIdByScopeId } = collectOwnerScopes(
+    parsedFiles,
+    methodsByOwner,
+    signatureContextByDefId,
+  );
 
   for (const parsed of parsedFiles) {
     const childScopesByParent = new Map<string, (typeof parsed.scopes)[number][]>();
@@ -244,8 +282,18 @@ function buildDetectionIndexes(
 
       const structId = structIdByScopeId.get(site.inScope);
       if (structId === undefined) continue;
-      const parent = resolveInheritanceBaseInScope(site.inScope, site.name, indexes);
-      if (parent === undefined || parent.type !== 'Struct') continue;
+      if (site.unresolvedInheritanceBase) continue;
+      const parent = resolveInheritanceBaseInScope(
+        site.lookupScope ?? site.inScope,
+        site.name,
+        indexes,
+      );
+      if (
+        !parent ||
+        parent.nodeId === structId ||
+        (parent.type !== 'Struct' && parent.type !== 'Class')
+      )
+        continue;
       // `embeddedAsPointer` is the capture-layer record of `*T` vs `T`; the two
       // promote different method sets (go.dev/ref/spec#Struct_types).
       addParentStruct(
@@ -481,10 +529,63 @@ function uniqueInterfaceNamed(
   return exact ?? simple;
 }
 
+/** Report only methods proven to satisfy a contract. For an instantiated
+ * interface, keep the original declaration as the graph target. */
+function recordInstantiatedMethods(
+  actual: MethodSet,
+  contracts: MethodSet,
+  matches: Map<SymbolDefinition, Set<SymbolDefinition>>,
+): void {
+  for (const [name, declarations] of contracts) {
+    const candidates = actual.get(name);
+    const method = candidates?.length === 1 ? candidates[0] : undefined;
+    if (!method) continue;
+    const selected = matches.get(method) ?? new Set<SymbolDefinition>();
+    for (const declaration of declarations) selected.add(declaration);
+    matches.set(method, selected);
+  }
+}
+
+const valueMethodsByResolution = new WeakMap<
+  ScopeResolutionIndexes['defs'],
+  DetectionIndexes['valueMethodsByStructId']
+>();
+const embeddedParentsByResolution = new WeakMap<
+  ScopeResolutionIndexes['defs'],
+  DetectionIndexes['parentStructIdsByStructId']
+>();
+
+/** Selecting a promoted field through an embedded pointer dereferences it. */
+export function goEmbedsPointer(
+  scopes: ScopeResolutionIndexes,
+  ownerId: string,
+  parentId: string,
+): boolean {
+  const parents = embeddedParentsByResolution.get(scopes.defs)?.get(ownerId);
+  return parents?.some((parent) => parent.structId === parentId && parent.asPointer) === true;
+}
+
+/** A value can call a promoted pointer method when an embedded pointer supplied it. */
+export function goValueMethodSetContains(
+  scopes: ScopeResolutionIndexes,
+  owner: SymbolDefinition,
+  method: SymbolDefinition,
+): boolean | undefined {
+  const methods = valueMethodsByResolution.get(scopes.defs)?.get(owner.nodeId);
+  if (!methods) return undefined;
+  for (const overloads of methods.values()) {
+    if (overloads.some((candidate) => candidate.nodeId === method.nodeId)) return true;
+  }
+  return false;
+}
+
 function detectGoInterfaceImplementationsFromIndexes(
   indexes: DetectionIndexes,
 ): StructuralImplementationResult {
+  valueMethodsByResolution.set(indexes.scopeIndexes.defs, indexes.valueMethodsByStructId);
+  embeddedParentsByResolution.set(indexes.scopeIndexes.defs, indexes.parentStructIdsByStructId);
   const implementations = new Map<string, GoStructuralImplementor[]>();
+  const methodImplementations = new Map<SymbolDefinition, Set<SymbolDefinition>>();
   const undecided: UndecidedSatisfaction[] = [];
   const methodSetCache = new Map<string, MutableMethodSet>();
   for (const iface of indexes.interfaces) {
@@ -524,6 +625,7 @@ function detectGoInterfaceImplementationsFromIndexes(
           if (verdict === 'undecided') undecidedStructIds.add(structId);
           continue;
         }
+        recordInstantiatedMethods(pointerSet, required, methodImplementations);
         // Then ask the narrower question separately — does the VALUE type satisfy?
         // This is the distinction `var x I = T{}` turns on, and it is a fact about
         // the program, not a heuristic.
@@ -556,7 +658,7 @@ function detectGoInterfaceImplementationsFromIndexes(
     }
   }
 
-  return { implementations, undecided };
+  return { implementations, undecided, methodImplementations };
 }
 
 /**
@@ -989,8 +1091,14 @@ function resolveEmbeddedInterface(
   site: ReferenceSite,
   indexes: DetectionIndexes,
 ): SymbolDefinition | undefined {
-  const bound = resolveInheritanceBaseInScope(site.inScope, site.name, indexes.scopeIndexes);
+  if (site.unresolvedInheritanceBase) return undefined;
+  const bound = resolveInheritanceBaseInScope(
+    site.lookupScope ?? site.inScope,
+    site.name,
+    indexes.scopeIndexes,
+  );
   if (bound !== undefined) return bound.type === 'Interface' ? bound : undefined;
+  if (site.rawQualifiedName) return undefined;
   return uniqueInterfaceNamed(site.name, indexes.interfacesByQualifiedName);
 }
 
@@ -1012,7 +1120,7 @@ function directMethodEntries(methods: MethodSet | undefined): MutableMethodSetEn
   const entries = new Map<string, MethodSetEntry>();
   if (methods === undefined) return entries;
   for (const [name, overloads] of methods) {
-    entries.set(name, { overloads: [...overloads], depth: 0, ambiguous: false });
+    entries.set(name, { overloads: [...overloads], depth: 0, ambiguous: overloads.length === 0 });
   }
   return entries;
 }
@@ -1222,12 +1330,20 @@ function typeVerdict(
  *  its whole signature, re-normalizing both sides once per candidate. */
 const normalizedTypesByContext = new WeakMap<SignatureContext, Map<string, string | undefined>>();
 
+function signatureSpelling(typeName: string): string {
+  // Parameter names in a function type have no part in its identity. Read
+  // them before whitespace is removed so "x int" cannot become "xint".
+  if (!/^func\s*\(/u.test(typeName)) return typeName;
+  const signature = goStructure(typeName)?.signature;
+  if (!signature?.parameterTypes) return typeName;
+  return `func(${signature.parameterTypes.join(',')})${signature.returnType ?? ''}`;
+}
+
 function normalizeSignatureType(typeName: string, context?: SignatureContext): string | undefined {
   // Go type identity includes pointer/slice/map/variadic shape and package
   // qualifiers. Only erase whitespace and qualify bare local type names; stripping
   // `*`, `[]`, `...`, or `pkg.` would make non-identical signatures compare equal.
-  const compact = typeName.replace(/\s+/g, '');
-  if (context === undefined) return compact;
+  if (context === undefined) return typeName.replace(/\s+/g, '');
   let normalized = normalizedTypesByContext.get(context);
   if (normalized === undefined) {
     normalized = new Map();
@@ -1235,16 +1351,49 @@ function normalizeSignatureType(typeName: string, context?: SignatureContext): s
   }
   // `has`, not a truthiness check: `undefined` — "no agreeable identity" — is
   // itself a result worth caching, and it is the one this file mints most.
-  if (normalized.has(compact)) return normalized.get(compact);
+  if (normalized.has(typeName)) return normalized.get(typeName);
+  const compact = signatureSpelling(typeName).replace(/\s+/g, '');
   const qualified = qualifyGoSignatureTypes(compact, context);
-  normalized.set(compact, qualified);
+  normalized.set(typeName, qualified);
   return qualified;
+}
+
+function universeSignatureName(name: string) {
+  if (name === 'byte') return 'uint8';
+  if (name === 'rune') return 'int32';
+  return GO_BUILTIN_TYPES.has(name) ? name : undefined;
+}
+
+/** Follow simple aliases in their own declaration scopes. A definition
+ * without '=' retains its distinct package-qualified identity. */
+function signatureName(name: string, context: SignatureContext): string | undefined {
+  let scope = context.moduleScope;
+  const seen = new Set<string>();
+  for (;;) {
+    if (seen.has(name)) return undefined;
+    seen.add(name);
+    // An isolated signature comparison may have import facts without a
+    // lexical scope. Built-in names still have their universe meaning.
+    const selected = context.indexes.scopeTree.getScope(scope)
+      ? selectGoName(name, { scope }, context.indexes, 'type')
+      : 'predeclared';
+    if (selected === 'predeclared') {
+      const builtin = universeSignatureName(name);
+      if (builtin) return builtin;
+      break;
+    }
+    if (!selected || selected.def.type !== 'TypeAlias') break;
+    const target = selected.def.declaredType?.trim();
+    if (!target || !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(target)) break;
+    scope = selected.scope;
+    name = target;
+  }
+  return context.packageQualifier === undefined ? name : `${context.packageQualifier}.${name}`;
 }
 
 function qualifyGoSignatureTypes(typeName: string, context: SignatureContext): string | undefined {
   let unresolvedQualifier = false;
   const qualified = typeName.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (token, offset, source) => {
-    if (GO_BUILTIN_TYPES.has(token)) return token;
     if (hasPackageQualifierDot(source, offset)) return token;
     if (source[offset + token.length] === '.') {
       const qualifier = context.importQualifiers.get(token);
@@ -1252,8 +1401,9 @@ function qualifyGoSignatureTypes(typeName: string, context: SignatureContext): s
       unresolvedQualifier = true;
       return token;
     }
-    if (context.packageQualifier === undefined) return token;
-    return `${context.packageQualifier}.${token}`;
+    const local = signatureName(token, context);
+    if (local === undefined) unresolvedQualifier = true;
+    return local ?? token;
   });
   return unresolvedQualifier ? undefined : qualified;
 }
@@ -1293,6 +1443,8 @@ function signatureContextForFile(
   }
   return {
     packageQualifier: packageQualifierForFile(parsed.filePath),
+    moduleScope: parsed.moduleScope,
+    indexes,
     importQualifiers,
   };
 }

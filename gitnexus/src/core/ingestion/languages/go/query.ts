@@ -1,6 +1,10 @@
 import Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
 
+/** Non-struct, non-interface type definitions that may own receiver methods. */
+export const GO_RECEIVER_BASES = `[(type_identifier) (qualified_type) (generic_type)
+  (array_type) (slice_type) (map_type) (channel_type) (function_type) (parenthesized_type)]`;
+
 const GO_SCOPE_QUERY = `
 ;; Scopes
 (source_file) @scope.module
@@ -74,9 +78,16 @@ const GO_SCOPE_QUERY = `
 ;; RHS identity; a defined type has its own identity and inherits the RHS's underlying type.
 (type_alias name: (type_identifier) @declaration.name
   type: (_) @declaration.field-type) @declaration.type_alias
+;; Named package types that can own methods are captured once as classes below.
+;; A pointer definition and a local definition have no receiver methods.
 (type_spec name: (type_identifier) @declaration.name
-  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (array_type) (slice_type)
-         (map_type) (channel_type) (function_type) (parenthesized_type)] @declaration.field-type) @declaration.typedef
+  type: (pointer_type) @declaration.field-type) @declaration.typedef
+(statement_list (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.typedef))
+(labeled_statement (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.typedef))
 (function_declaration type_parameters: (type_parameter_list
   (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef))
 (type_spec type_parameters: (type_parameter_list
@@ -93,6 +104,13 @@ const GO_SCOPE_QUERY = `
   (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef))
   (pointer_type (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef)))
 ])))
+
+;; A package type defined from a named or composite type has its own method set. Its
+;; type_spec declares the owner without opening a class-body scope.
+;; The Go grammar gives aliases (type A = B) a separate type_alias node.
+(source_file (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.class))
 
 ;; Declarations — function
 (function_declaration
@@ -121,9 +139,10 @@ const GO_SCOPE_QUERY = `
 (method_declaration
   name: (field_identifier) @declaration.name) @declaration.method
 
-;; Declarations — interface methods
-(method_elem
-  name: (field_identifier) @declaration.name) @declaration.method
+;; Only a named interface owns method declarations. Anonymous constraints
+;; and map keys carry the signature in their type spelling.
+(type_spec type: (interface_type
+  (method_elem name: (field_identifier) @declaration.name) @declaration.method))
 
 ;; Declarations — struct fields
 (struct_type
@@ -209,6 +228,12 @@ const GO_SCOPE_QUERY = `
     name: (identifier) @type-binding.name
     type: (_) @type-binding.type)) @type-binding.assignment
 
+;; Every identifier directly under const_spec shares its explicit type. The
+;; grammar labels only the first identifier of a comma-separated list as name.
+(const_spec
+  (identifier) @type-binding.name
+  type: (_) @type-binding.type) @type-binding.assignment
+
 ;; Type bindings — call-return inference (:= Func(args))
 (short_var_declaration
   left: (expression_list (identifier) @type-binding.name)
@@ -254,11 +279,29 @@ const GO_SCOPE_QUERY = `
 (call_expression
   function: (identifier) @reference.name) @reference.call.free
 
+;; Single type arguments can parse as an index or a conversion. The provider
+;; resolves the declaration before admitting an instantiated function call.
+(call_expression
+  function: (index_expression operand: (identifier) @reference.name)) @reference.call.free
+(type_conversion_expression
+  type: (generic_type type: (type_identifier) @reference.name)) @reference.call.free
+
 ;; References — member calls
 (call_expression
   function: (selector_expression
     operand: (_) @reference.receiver
     field: (field_identifier) @reference.name)) @reference.call.member
+
+;; pkg.Make[T]() and pkg.Make[*T]() share index syntax with pkg.Handlers[key]().
+;; Unambiguous type arguments such as []int use the ordinary selector call above.
+;; refineGoImportedReferences checks the package declaration before emitting calls.
+;; Keep the whole range so a chained call can find its producer.
+(call_expression
+  function: (index_expression
+    operand: (selector_expression
+      operand: (identifier) @reference.receiver
+      field: (field_identifier) @reference.name)
+    index: (_))) @reference.call.member
 
 ;; References — constructor calls (T{})
 (composite_literal

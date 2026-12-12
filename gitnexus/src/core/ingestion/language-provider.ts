@@ -671,6 +671,9 @@ interface LanguageProviderConfig {
   readonly mroStrategy?: MroStrategy;
   /** Static and instance methods have separate override and implementation contracts. */
   readonly separateStaticAndInstanceMethods?: boolean;
+  /** The structural resolver publishes all method-to-contract edges. An
+   * embedded owner's interfaces need not hold for the embedding type. */
+  readonly providesStructuralMethodImplementations?: boolean;
   /** Compare language-specific override annotations after ordinary type substitution.
    * A nearer CLR/ABI-identical slot can prohibit fallback to a deeper ancestor. */
   readonly overrideSignature?: {
@@ -816,6 +819,7 @@ interface LanguageProviderConfig {
   readonly resolveRouteFacts?: (
     files: readonly { filePath: string; facts: unknown }[],
     context: {
+      readonly graph?: KnowledgeGraph;
       readonly routeHookConfig?: RouteHookConfig;
       readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];

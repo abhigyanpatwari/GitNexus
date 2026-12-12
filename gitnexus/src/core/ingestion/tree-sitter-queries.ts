@@ -1693,7 +1693,8 @@ export const GO_QUERIES = `
 ; Functions & Methods
 (function_declaration name: (identifier) @name) @definition.function
 (method_declaration name: (field_identifier) @name) @definition.method
-(method_elem name: (field_identifier) @name) @definition.method
+(type_spec type: (interface_type
+  (method_elem name: (field_identifier) @name) @definition.method))
 
 ; Types
 ;

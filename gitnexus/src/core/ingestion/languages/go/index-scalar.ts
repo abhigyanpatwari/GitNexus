@@ -17,7 +17,7 @@ import {
   type GoTypeSite,
 } from './index-structure.js';
 
-const UNDERLYING_TYPE_DECLARATIONS = new Set(['Typedef', 'TypeAlias', 'Interface']);
+const UNDERLYING_TYPE_DECLARATIONS = new Set(['Class', 'Typedef', 'TypeAlias', 'Interface']);
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 export const GO_INDEX_SCALAR =
@@ -95,6 +95,26 @@ function visibleGoDeclaration(
   return host === undefined ? undefined : { def, scope: host };
 }
 
+/** A Go alias or type parameter shadows imports and package methods. For
+ * index checking only, its own declaration still supplies the RHS or type set. */
+export function goIndexTypeClaim(name: string, site: GoTypeSite, indexes: ScopeResolutionIndexes) {
+  const claim = lookupNameClaim(site.scope, name, indexes, {
+    purpose: 'type',
+    position: site.position,
+  });
+  if (claim.status !== 'blocked' || claim.claims.length !== 1) return claim;
+  const { range } = claim.claims[0];
+  const bindings = claim.scope?.bindings
+    .get(name)
+    ?.filter(
+      ({ def }) =>
+        (def.type === 'Typedef' || def.type === 'TypeAlias') &&
+        def.nameRange?.startLine === range.startLine &&
+        def.nameRange.startCol === range.startCol,
+    );
+  return bindings?.length === 1 ? { ...claim, bindings } : claim;
+}
+
 export function selectGoName(
   name: string,
   site: GoTypeSite,
@@ -104,10 +124,10 @@ export function selectGoName(
   let scope: ScopeId | null = site.scope;
   while (scope !== null) {
     if (bindsTypeParameter(scope, name, indexes)) return undefined;
-    const claim = lookupNameClaim(scope, name, indexes, {
-      purpose,
-      position: site.position,
-    });
+    const claim =
+      purpose === 'type'
+        ? goIndexTypeClaim(name, { scope, position: site.position }, indexes)
+        : lookupNameClaim(scope, name, indexes, { purpose, position: site.position });
     if (claim.status === 'absent')
       return claim.typeBinding === undefined ? 'predeclared' : undefined;
     const selected = visibleGoDeclaration(claim, site.position, indexes);
@@ -247,7 +267,7 @@ export function goIndexParameter(
   const binding = role === 'operand' ? ctx.operandBinding : undefined;
   const scope = binding?.declaredAtScope ?? ctx.scope;
   const position = binding?.lookupPosition ?? ctx.position;
-  const claim = lookupNameClaim(scope, name, ctx.indexes, { purpose: 'type', position });
+  const claim = goIndexTypeClaim(name, { scope, position }, ctx.indexes);
   if (claim.bindings.length !== 1 || claim.scope?.kind === 'Class') return;
   const def = claim.bindings[0].def;
   const constraint = goParameterConstraint(def, ctx.indexes);

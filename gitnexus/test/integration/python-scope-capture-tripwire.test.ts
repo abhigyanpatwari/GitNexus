@@ -10,8 +10,8 @@
  * margin over the fixed path, far below a quadratic regression), not a
  * microbenchmark — keep it generous so it never flakes on a loaded CI runner.
  *
- * Mirrors test/integration/go-pipeline-benchmark.test.ts's "O(n^2) regression
- * tripwire" suite (issue #1848).
+ * The matching Go scope-capture tripwire lives in
+ * `tools/compiler-conformance/go/product/pipeline-benchmark.ts` (#1848).
  */
 import { describe, it, expect } from 'vitest';
 import { emitPythonScopeCaptures } from '../../src/core/ingestion/languages/python/index.js';

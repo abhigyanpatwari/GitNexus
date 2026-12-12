@@ -2,7 +2,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { matchingGoDelimiter } from './generic-type-parameters.js';
 import { boundGoIndex, permitsGoIndex } from './index-operand.js';
 import { goIndexType, selectGoName, goTypeDeclarationKey } from './index-scalar.js';
-import { goMapValueType } from './interpret.js';
+import { goElementSpelling, goMapValueType, skipGoTypeTrivia } from './interpret.js';
 import { goReceiverHasMethod } from './index-constant.js';
 // A provider-owned expression binding for a call whose arguments cannot bind.
 // '$' is not a Go identifier character, so a source type cannot have this spelling.
@@ -18,8 +18,8 @@ export function matchGoSliceElement(
   if (close < 0) return undefined;
   const rest = type.slice(close + 1);
   const first = rest.search(/\S/);
-  const element = first < 0 ? rest.slice(-1) : rest.slice(first);
-  if (element === '' || LINE_TERMINATOR_RE.test(element)) return undefined;
+  const element = first < 0 ? rest.slice(-1) : goElementSpelling(rest, first);
+  if (!element || LINE_TERMINATOR_RE.test(element)) return undefined;
   return { bracket: type.slice(1, close), element };
 }
 
@@ -29,9 +29,20 @@ function indexedGoSequence(
   via: IndexRoute,
   pointer: boolean,
 ): string | undefined {
-  if ((pointer && !sequence.bracket) || !permitsGoIndex(via, undefined, sequence.bracket))
+  const bound = skipGoTypeTrivia(sequence.bracket, 0);
+  if (
+    bound === undefined ||
+    (pointer && bound === sequence.bracket.length) ||
+    !permitsGoIndex(via, undefined, sequence.bracket)
+  )
     return via.rejectOperand?.();
   return sequence.element.trim();
+}
+
+function isGoMapSpelling(name: string): boolean {
+  if (!name.startsWith('map')) return false;
+  const open = skipGoTypeTrivia(name, 3);
+  return open !== undefined && name[open] === '[';
 }
 
 /** A defined collection is indexed using its underlying type, in its declaration scope. */
@@ -46,14 +57,13 @@ export function goContainerElement(
   let pointer = false;
   const seen = new Set<string>();
   for (;;) {
-    if (name.startsWith('*') && !pointer) {
+    if (!pointer && name.startsWith('*')) {
       pointer = true;
-      name = name.slice(1).trim();
-      continue;
+      name = name.slice(skipGoTypeTrivia(name, 1) ?? name.length);
     }
     const sequence = matchGoSliceElement(name);
     if (sequence) return indexedGoSequence(sequence, via, pointer);
-    if (!pointer && /^map\s*\[/u.test(name)) return indexedGoMap(name, via, route);
+    if (!pointer && isGoMapSpelling(name)) return indexedGoMap(name, via, route);
     const alias = indexedGoAlias(name, via);
     if (!alias) return indexedGoScalar(name, via, pointer);
     if (seen.has(alias.id)) return;
@@ -97,7 +107,7 @@ function indexedGoAlias(name: string, via: IndexRoute) {
   const selected = selectGoName(name, ctx, ctx.indexes, 'type');
   if (!selected || selected === 'predeclared') return;
   const { def, scope } = selected;
-  if (!def.declaredType || (def.type !== 'Typedef' && def.type !== 'TypeAlias')) return;
+  if (!def.declaredType || !['Class', 'Typedef', 'TypeAlias'].includes(def.type)) return;
   return {
     id: goTypeDeclarationKey(def),
     name: def.declaredType.trim(),
