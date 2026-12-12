@@ -17,6 +17,8 @@ const COMMAND_DESCRIPTION_KEYS = {
   'auto-sync': 'help.command.autoSync.description',
   analyze: 'help.command.analyze.description',
   index: 'help.command.index.description',
+  'export-index': 'help.command.exportIndex.description',
+  'import-index': 'help.command.importIndex.description',
   serve: 'help.command.serve.description',
   mcp: 'help.command.mcp.description',
   list: 'help.command.list.description',

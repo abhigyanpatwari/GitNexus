@@ -224,6 +224,9 @@ export const zhCN = {
   'help.command.embeddings.sync.description':
     '向现有索引添加缺失的嵌入，并定期保存检查点以安全续跑',
   'help.command.index.description': '将现有 .gitnexus/ 文件夹注册到全局注册表（无需重新分析）',
+  'help.command.exportIndex.description':
+    '从干净的检出目录导出已关闭的索引，生成可移植包（图 + 元数据 + 清单）',
+  'help.command.importIndex.description': '校验可移植索引包并原子地提升到当前检出目录的存储位置',
   'help.command.serve.description': '启动供 Web UI 连接的本地 HTTP 服务器',
   'help.command.mcp.description':
     '启动 MCP 服务器。默认为 stdio。使用 --http 启动远程 HTTP 服务器（Streamable HTTP: POST /mcp + 遗留 SSE: GET /sse, POST /messages）。',

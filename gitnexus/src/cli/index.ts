@@ -350,6 +350,20 @@ program
   .action(createLazyAction(() => import('./index-repo.js'), 'indexCommand'));
 
 program
+  .command('export-index <dir>')
+  .description(
+    'Export a closed index from a pristine checkout into a portable bundle (graph + meta + manifest)',
+  )
+  .action(createLbugLazyAction(() => import('./export-index.js'), 'exportIndexCommand'));
+
+program
+  .command('import-index <dir>')
+  .description(
+    "Validate and atomically promote a portable index bundle into this checkout's storage slot",
+  )
+  .action(createLbugLazyAction(() => import('./import-index.js'), 'importIndexCommand'));
+
+program
   .command('serve')
   .description('Start local HTTP server for web UI connection')
   .option('-p, --port <port>', 'Port number', '4747')
