@@ -23,6 +23,7 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 export type ConstraintExpr =
   | { readonly kind: 'atomic'; readonly name: string; readonly args: readonly string[] }
@@ -88,9 +89,15 @@ function integerDefaultFits(value: SyntaxNode, unsigned: boolean): boolean {
     if ((sign !== '-' && sign !== '+') || operand?.type !== 'number_literal') return false;
     spelling = sign + operand.text;
   } else if (value.type !== 'number_literal') return false;
-  if (!/^[+-]?(?:0|[1-9]\d*)$/.test(spelling)) return false;
-  const n = Number(spelling);
-  return unsigned ? n >= 0 && n <= 4_294_967_295 : n >= -2_147_483_648 && n <= 2_147_483_647;
+  const literal = splitIntegerLiteral(spelling.replace(/^[+-]/, '').replaceAll("'", ''));
+  if (!literal) return false;
+  const magnitude = integerLiteralValue(literal.digits);
+  if (magnitude === undefined) return false;
+  const negative = spelling.startsWith('-');
+  // Negating an unsigned operand can wrap before the template argument conversion.
+  if (negative && /u/i.test(literal.suffix)) return false;
+  const n = negative ? -magnitude : magnitude;
+  return unsigned ? n >= 0n && n <= 4_294_967_295n : n >= -2_147_483_648n && n <= 2_147_483_647n;
 }
 
 /** These defaults need no substitution or deduction from a call argument. */

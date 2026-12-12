@@ -302,7 +302,11 @@ function partialParameterMatch(
   let unresolved = false;
   const possible = params.every((param, i) => {
     const arg = argTypes[i];
-    if (!arg || !param) return true;
+    if (!arg) return true;
+    if (!param) {
+      unresolved = true;
+      return true;
+    }
     const argumentClass = hookCtx?.argumentTypeClasses?.[i];
     const parameterClass = candidate.parameterTypeClasses?.[i];
     if (exactTypeSlotMatches(arg, param, argumentClass, parameterClass)) return true;
@@ -350,7 +354,12 @@ function candidatesByArgumentTypes(
   const survivors = new Set(matches.candidates);
   const unresolved = new Set(matches.unresolved);
   const retained = candidates.filter((candidate) => {
-    if (!fallback && survivors.has(candidate)) return true;
+    if (!fallback && survivors.has(candidate)) {
+      if (candidate.parameterTypes?.some((param, i) => !param && argTypes[i])) {
+        unresolved.add(candidate);
+      }
+      return true;
+    }
     // An unranked fallback can also contain a partial signature. Keep the
     // unresolved status attached to that candidate through constraint filtering.
     const match = partialParameterMatch(candidate, argTypes, exact, hookCtx);

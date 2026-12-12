@@ -137,6 +137,7 @@ describe('C++ overload applicability and detached receivers', () => {
     const calls = getRelationships(result, 'CALLS').filter(
       (edge) => edge.source === caller && edge.target === name,
     );
+    // Graph nodes store zero-based declaration rows. Resolution outcomes use one-based call lines.
     const row = controls.split('\n').findIndex((line) => line.includes(signature));
     expect(row).toBeGreaterThanOrEqual(0);
     expect(

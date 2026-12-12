@@ -4,7 +4,7 @@ import {
   cppMayDeriveFrom,
   sameCppConversionClass,
 } from './member-lookup.js';
-import { cvConversionCost, isCppPointerTypeClass } from './arity-metadata.js';
+import { cvConversionCost, isCppPointerTypeClass, typeSpelling } from './arity-metadata.js';
 import { canonicalArrayExtent } from './integer-literal.js';
 
 type Shape = ParameterTypeClass;
@@ -36,7 +36,7 @@ const arithmetic = new Set([
 ]);
 
 export function isArithmeticType(type: string): boolean {
-  return arithmetic.has(type);
+  return arithmetic.has(typeSpelling(type));
 }
 
 function referenceKind(shape?: Shape) {
@@ -335,8 +335,8 @@ export function cppStandardConversionRank(
   const arrayRank = arrayReferenceBindingRank(arg, param);
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
-  const from = arg?.typeIdentity ?? argType;
-  const target = param?.typeIdentity ?? paramType;
+  const from = arg?.typeIdentity ?? typeSpelling(argType);
+  const target = param?.typeIdentity ?? typeSpelling(paramType);
   const to = sameCppConversionClass(from, target) ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);

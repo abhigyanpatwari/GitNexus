@@ -155,11 +155,32 @@ describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
   it('ranks ellipsis as the worst viable conversion', () => {
     expect(cppConversionRank('int', '...', value('int'), ellipsis())).toBe(5);
   });
+
+  it.each([
+    ['int', 'signed int', 0],
+    ['signed', 'int', 0],
+    ['signed long int', 'long', 0],
+    ['unsigned long long int', 'long long unsigned', 0],
+    ['short int', 'signed int', 1],
+    ['signed int', 'unsigned int', 2],
+    ['signed char', 'char', 2],
+  ] as const)('ranks %s to %s without type sidecars', (from, to, rank) => {
+    expect(cppConversionRank(from, to)).toBe(rank);
+  });
 });
 
 describe('cppConversionRank user-defined conversion ranks (#1631)', () => {
   it.each([
     ['template<int N=-1, class... Ts> Box(int, Ts...) {}', true],
+    ['template<int N=0x10, class... Ts> Box(int, Ts...) {}', true],
+    ['template<int N=010, class... Ts> Box(int, Ts...) {}', true],
+    ["template<int N=0b10'01, class... Ts> Box(int, Ts...) {}", true],
+    ['template<int N=- 0x10, class... Ts> Box(int, Ts...) {}', true],
+    ['template<unsigned N=0xffffffffU, class... Ts> Box(int, Ts...) {}', true],
+    ['template<int N=0x80000000, class... Ts> Box(int, Ts...) {}', false],
+    ['template<unsigned N=0x100000000, class... Ts> Box(int, Ts...) {}', false],
+    ['template<unsigned N=-010, class... Ts> Box(int, Ts...) {}', false],
+    ['template<int N=0x1p2, class... Ts> Box(int, Ts...) {}', false],
     ['template<int N=- 2147483648, class... Ts> Box(int, Ts...) {}', true],
     ['template<int N=-2147483649, class... Ts> Box(int, Ts...) {}', false],
     ['template<unsigned N=-1, class... Ts> Box(int, Ts...) {}', false],
@@ -647,10 +668,9 @@ describe('conversion operator UDC registration (#1893 A3)', () => {
   });
 });
 
-describe('overloaded operators are not conversion functions (g++ -std=c++20)', () => {
-  // g++ -std=c++20 selects the ellipsis overload for each of these classes: only
-  // `operator int` converts. The extractor records no return type for an operator
-  // token today, so the test hands every method one to check the name guard alone.
+describe('overloaded operator names are distinct from conversion functions', () => {
+  // These synthetic declarations exercise the name guard in isolation.
+  // Supply a return type even for operator tokens that lack one in the parse.
   const spellings = [
     'operator not',
     'operator compl',
@@ -934,5 +954,27 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
   it('does not guess when the category is unknown', () => {
     expect(pick([lvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
     expect(pick([rvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
+  });
+
+  it('forwards an external class without requiring a conversion registration', () => {
+    clearCppUserDefinedConversions();
+    const parameter: ParameterTypeClass = {
+      ...rvalueRef('T'),
+      forwardingReference: true,
+      singleArgumentDeduction: true,
+    };
+    const external: ParameterTypeClass = { ...value('External'), singleArgumentDeduction: true };
+    for (const valueCategory of ['lvalue', 'rvalue'] as const) {
+      expect(cppConversionRank('External', 'T', { ...external, valueCategory }, parameter)).toBe(0);
+    }
+    expect(cppConversionRank('External', 'T', external, parameter)).toBeNaN();
+    expect(
+      cppConversionRank(
+        'External',
+        'T',
+        { ...external, valueCategory: 'lvalue' },
+        { ...rvalueRef('T'), forwardingReference: true },
+      ),
+    ).toBeNaN();
   });
 });

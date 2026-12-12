@@ -162,11 +162,11 @@ function forwardingReferenceRank(
     !argument.valueCategory
   )
     return Number.NaN;
-  // Deduction binds the pointer object itself. The pointee need not have
-  // a visible definition and retains all its cv-qualification.
+  // Deduction binds the object directly, including pointers and class objects
+  // declared outside this file. It does not need a conversion registration.
   if (argument.indirection === 'pointer' && argument.pointerDepth > 0) return 0;
-  if (argument.indirection !== 'value') return Number.NaN;
-  return isArithmeticType(from) || hasUniqueCppConversionClass(from) ? 0 : Number.NaN;
+  if (argument.indirection !== 'value' || !from || from === '?') return Number.NaN;
+  return 0;
 }
 
 function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {

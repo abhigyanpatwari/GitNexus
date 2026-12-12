@@ -178,6 +178,14 @@ describe('narrowOverloadCandidates — type narrowing', () => {
     expect(result.map((d) => d.nodeId)).toEqual(['m:int', 'm:unknown']);
   });
 
+  it.each([Infinity, 1])('keeps a missing parameter unresolved with hook rank %s', (rank) => {
+    const partial = { ...byInt, parameterTypes: [''] };
+    const hooks = { conversionRankFn: () => rank };
+    expect(narrowOverloadCandidates([partial], 1, ['int'], hooks)).toEqual([partial]);
+    expect(narrowOverloadCandidatesOrUnknown([partial], 1, ['int'], hooks)).toBeUndefined();
+    expect(narrowOverloadCandidatesOrUnknown([byInt], 1, ['int'], hooks)).toEqual([byInt]);
+  });
+
   it('keeps an unresolved known slot when constraints leave only the partial candidate', () => {
     const ranked = mkDef({
       nodeId: 'm:ranked',
