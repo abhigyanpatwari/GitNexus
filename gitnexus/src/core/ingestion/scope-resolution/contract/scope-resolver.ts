@@ -299,9 +299,11 @@ import type {
   ParsedImport,
   ReferenceSite,
   ScopeId,
+  SourcePosition,
   SupportedLanguages,
   SymbolDefinition,
   ImportItem,
+  NameClaimResult,
   TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -397,7 +399,41 @@ export type { ConstraintContext } from 'gitnexus-shared';
  *  it does not recognize, which is an answer ("not that kind of container"),
  *  so a language without an await route keeps the fold's identity behaviour. */
 export type ElementAccessRoute =
-  | { readonly kind: 'index' }
+  | {
+      readonly kind: 'index';
+      /** Record a proven invalid operand so later name lookups skip this reference. */
+      readonly rejectOperand?: () => undefined;
+      /** The indexed value cannot bind the selected project member. Suppress its fallback lookup. */
+      readonly markMemberlessElement?: () => void;
+      /** Member selected directly on this indexed value, when validating the final subscript. */
+      readonly selectedMember?: string;
+      /** An independent walk already checked the operand using established
+       * container types. A candidate from a heuristic cannot reject it again. */
+      readonly operandChecked?: boolean;
+      /** Provider-classified literal or the lexical operand's declared type. */
+      readonly operand?: { readonly kind: 'literal' | 'type'; readonly value: string };
+      /** A provider can inspect a name whose declaration supplied no written type. */
+      readonly untypedBinding?: () =>
+        | {
+            readonly name: string;
+            readonly route: Extract<ElementAccessRoute, { kind: 'index' }>;
+          }
+        | undefined;
+      /** Imports and type parameters are resolved where the respective type was written. */
+      readonly declarationContext?: {
+        readonly scope: ScopeId;
+        readonly position?: SourcePosition;
+        readonly indexes: ScopeResolutionIndexes;
+        readonly operandBinding?: TypeRef;
+        /** The subscript can use a different lexical environment from the container. */
+        readonly useSite: { readonly inScope: ScopeId; readonly atRange?: SourcePosition };
+      };
+      /** Can a visible declaration override a built-in name used by this rule? */
+      readonly hasDeclaration?: (
+        name: string,
+        matches?: (claim: NameClaimResult) => boolean,
+      ) => boolean;
+    }
   | { readonly kind: 'await'; readonly name?: undefined }
   | { readonly kind: 'accessor'; readonly name: string };
 
@@ -1099,6 +1135,9 @@ export interface ScopeResolver {
    * `stripTypePreservingDecoration`, so the pointer resolves.
    */
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
+  /** Element spellings for validating a chain when the provider does not publish
+   * indexed receiver owners. Only a proven operand rejection affects resolution. */
+  readonly indexValidationElementType?: ScopeResolver['elementTypeOf'];
 
   /**
    * Prove the concrete class alternatives of a union as written at its declaration.

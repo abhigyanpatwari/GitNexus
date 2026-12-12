@@ -137,7 +137,7 @@
   },
   "swift-lexical-array/main.swift": {
     "captureGroups": 164,
-    "digest": "16f35a9049043db4df90b69dd8efbfce35569e16b8d6012800fd795a26e24f13"
+    "digest": "989409679594685a8e191e0a3a49ac67da9cf3a982c022c3d00e7bdbc90925e1"
   },
   "swift-member-write-access/App.swift": {
     "captureGroups": 14,
@@ -465,7 +465,7 @@
   },
   "swift-shadowed-sources/main.swift": {
     "captureGroups": 738,
-    "digest": "89d78d69feaf717c2a71cd6b636e8e36a6cf32391a783f14b83639f859ae497e"
+    "digest": "0ae5ffadb4870acdf47a952123bd2c621e0b0862dd5233df3a5670a5bb469848"
   },
   "swift-xcode-targets/App/AppMain.swift": {
     "captureGroups": 8,

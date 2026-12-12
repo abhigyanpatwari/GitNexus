@@ -27,6 +27,8 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
+import { cppIndexDeclarations, type CppIndexDeclaration } from './index-declarations.js';
+import { cppIndexSpecializations, type CppIndexSpecialization } from './index-operand.js';
 import { collectCppUsingDeclarations, type CppUsingDeclaration } from './using-bindings.js';
 import { collectCppAdlSideChannel, applyCppAdlSideChannel, type CppAdlSideChannel } from './adl.js';
 import {
@@ -70,6 +72,8 @@ export interface CppCaptureSideChannel {
   readonly twoPhase: CppTwoPhaseSideChannel;
   readonly memberLookup: CppMemberLookupSideChannel;
   readonly usingDeclarations?: readonly CppUsingDeclaration[];
+  readonly indexDeclarations?: readonly CppIndexDeclaration[];
+  readonly indexSpecializations?: readonly CppIndexSpecialization[];
 }
 
 /**
@@ -84,6 +88,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const twoPhase = collectCppTwoPhaseSideChannel(filePath);
   const memberLookup = collectCppMemberLookupSideChannel(filePath);
   const usingDeclarations = collectCppUsingDeclarations(filePath);
+  const indexDeclarations = cppIndexDeclarations(filePath);
+  const indexSpecializations = cppIndexSpecializations(filePath);
 
   const isEmpty =
     adl.argInfoBySite.length === 0 &&
@@ -95,7 +101,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     twoPhase.dependentPackBaseClasses.length === 0 &&
     memberLookup.baseEdges.length === 0 &&
     memberLookup.memberUsings.length === 0 &&
-    usingDeclarations.length === 0;
+    usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0;
   if (isEmpty) return undefined;
 
   return {
@@ -106,6 +112,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     twoPhase,
     memberLookup,
     usingDeclarations,
+    ...(indexDeclarations.length ? { indexDeclarations } : {}),
+    ...(indexSpecializations.length ? { indexSpecializations } : {}),
   };
 }
 

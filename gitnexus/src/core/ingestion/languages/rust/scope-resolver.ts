@@ -1,8 +1,13 @@
+import { registerRustIndexDeclarations } from './index-implementations.js';
 import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import {
+  registerRustIndexImports,
+  rustElementType,
+  rustIndexValidationElementType,
+} from './index-operand.js';
 import { rustProvider } from '../rust.js';
 import {
   rustArityCompatibility,
@@ -230,9 +235,11 @@ export const rustScopeResolver: ScopeResolver = {
   // The owner was found as a type, so it is read as one: a fn of its name is
   // another namespace.
   populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
+    registerRustIndexDeclarations(parsedFiles, scopes.scopeTree);
     prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
     populateRustMacroScopes(parsedFiles, scopes, resolutionConfig);
     for (const parsed of parsedFiles) {
+      registerRustIndexImports(parsed, scopes);
       for (const scope of parsed.scopes) restoreConstructorTypes(scope, scopes);
     }
   },
@@ -255,7 +262,8 @@ export const rustScopeResolver: ScopeResolver = {
   // saw it. Returning `undefined` is the answer "not a container" and makes the
   // index step decline rather than fold onto the receiver's own class — an
   // `Index`-impl type would otherwise take its own members as the element's.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: rustElementType,
+  indexValidationElementType: rustIndexValidationElementType,
 
   populateRangeBindings: populateRustRangeBindings,
 

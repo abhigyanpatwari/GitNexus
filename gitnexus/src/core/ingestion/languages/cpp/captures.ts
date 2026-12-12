@@ -36,6 +36,12 @@ import {
   resetCppUsingDeclarations,
 } from './using-bindings.js';
 import { logger } from '../../../logger.js';
+import { recordCppIndexDeclaration } from './index-declarations.js';
+import {
+  cppIndexOperand,
+  recordCppIndexSpecialization,
+  resetCppIndexSpecializations,
+} from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import {
   synthesizeCallableFlowCaptures,
@@ -251,6 +257,7 @@ export function emitCppScopeCaptures(
   const rawMatches = getCppScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   resetCppUsingDeclarations(filePath);
+  resetCppIndexSpecializations(filePath);
 
   // #2432: reset the per-file lookup index. The identifier-argument type
   // lookups below used to re-walk the AST per identifier (full-tree DFS in
@@ -296,6 +303,8 @@ export function emitCppScopeCaptures(
       nodeMap[tag] = c.node;
       if (tag !== '@declaration.qualified-candidate') grouped[tag] = nodeToCapture(tag, c.node);
     }
+    recordCppIndexDeclaration(nodeMap, filePath);
+    recordCppIndexSpecialization(nodeMap['@scope.class'], filePath);
     const candidate = nodeMap['@declaration.qualified-candidate'];
     if (candidate) {
       // A::B::f has nested qualified_identifier nodes. Capture its terminal
@@ -767,7 +776,12 @@ export function emitCppScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      cppIndexOperand,
+    );
     out.push(grouped);
   }
 

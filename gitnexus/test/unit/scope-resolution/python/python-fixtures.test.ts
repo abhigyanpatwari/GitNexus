@@ -87,19 +87,22 @@ describe('Python scopes — module / class / function', () => {
     expect(findDef(f, 'after_padding')?.type).toBe('Function');
   });
 
-  it('case 01d: scope query failures are skipped through the bridge with context', () => {
-    const warnings: string[] = [];
-    const parsed = extractParsedFile(
-      pythonProvider,
-      'def broken():\n    return 1\n',
-      'broken.py',
-      (msg) => warnings.push(msg),
-      { rootNode: undefined },
-    );
+  it.each(['', "__all__ = ['broken']\n"])(
+    'case 01d: scope query failures keep their context with module prefix %j',
+    (prefix) => {
+      const warnings: string[] = [];
+      const parsed = extractParsedFile(
+        pythonProvider,
+        prefix + 'def broken():\n    return 1\n',
+        'broken.py',
+        (msg) => warnings.push(msg),
+        { rootNode: undefined },
+      );
 
-    expect(parsed).toBeUndefined();
-    expect(warnings.join('\n')).toMatch(/tree-sitter scope query failed for broken\.py/);
-  });
+      expect(parsed).toBeUndefined();
+      expect(warnings.join('\n')).toMatch(/tree-sitter scope query failed for broken\.py/);
+    },
+  );
 
   it('case 02: module-level assignment produces a Variable declaration in Module scope', () => {
     const f = parse('x = 1\n');

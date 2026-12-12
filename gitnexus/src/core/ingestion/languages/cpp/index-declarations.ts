@@ -1,0 +1,262 @@
+import type { SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+
+const INDEXABLE_MEMBER_DECLARATIONS = new Set([
+  'field_declaration',
+  'function_definition',
+  'declaration',
+]);
+
+type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
+
+export interface CppIndexDeclaration {
+  readonly name: string;
+  readonly kind: 'class' | 'scoped-enum' | 'enum' | 'specialization' | 'variable';
+  readonly scalar?: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly plain?: true;
+  readonly arithmeticConversion?: true;
+  readonly explicitConversionsOnly?: true;
+  readonly key?: string | number;
+}
+
+const byFile = new Map<string, CppIndexDeclaration[]>();
+const byWorkspace = new WeakMap<
+  ScopeResolutionIndexes,
+  Map<string, { file: string; fact: CppIndexDeclaration }[]>
+>();
+
+export function resetCppIndexDeclarations(file: string): void {
+  byFile.delete(file);
+}
+
+export function cppIndexDeclarations(file: string): readonly CppIndexDeclaration[] {
+  return byFile.get(file) ?? [];
+}
+
+function singleIndexParameter(member: SyntaxNode): string | undefined {
+  let decl = member.childForFieldName('declarator');
+  while (decl?.type === 'pointer_declarator' || decl?.type === 'reference_declarator')
+    decl = decl.childForFieldName('declarator') ?? decl.firstNamedChild;
+  if (decl?.type !== 'function_declarator') return;
+  const name = decl.childForFieldName('declarator');
+  if (name?.type !== 'operator_name' || name.text.replaceAll(/\s/g, '') !== 'operator[]') return;
+  const params = decl.childForFieldName('parameters')?.namedChildren.filter((p) => !p.isExtra);
+  if (params?.length !== 1) return '';
+  const key = params[0].childForFieldName('type')?.text;
+  return key && /^\w+$/.test(key) && !params[0].text.includes('*') ? key : '';
+}
+
+function declaredKey(node: SyntaxNode, key: string): string | number | undefined {
+  if (!key) return;
+  const parameters =
+    node.parent?.type === 'template_declaration'
+      ? node.parent.childForFieldName('parameters')?.namedChildren.filter((p) => !p.isExtra)
+      : undefined;
+  const index = parameters?.findIndex((p) => p.lastNamedChild?.text === key) ?? -1;
+  return index < 0 ? key : index;
+}
+
+/** A conversion from a class to a scalar is already the one user-defined
+ * conversion permitted in an implicit conversion sequence. */
+function onlyArithmeticConversion(node: SyntaxNode): boolean {
+  const type = node.childForFieldName('type');
+  const fn = node.childForFieldName('declarator');
+  return (
+    (type?.type === 'primitive_type' || type?.type === 'sized_type_specifier') &&
+    type.text !== 'void' &&
+    CPP_FUNDAMENTAL_POINTEE.test(type.text) &&
+    fn?.type === 'abstract_function_declarator' &&
+    !fn.childForFieldName('declarator')
+  );
+}
+
+/** The specifier belongs to the declaration enclosing operator_cast.
+ * Keep dependent conditions undecided: explicit(false) permits conversion. */
+function definitelyExplicit(cast: SyntaxNode): boolean {
+  const specifier = cast.parent?.namedChildren.find(
+    (c) => c.type === 'explicit_function_specifier',
+  );
+  if (!specifier) return false;
+  const condition = specifier.namedChildren.find((c) => !c.isExtra);
+  return !condition || condition.type === 'true' || condition.text === '1';
+}
+
+function indexableMembers(members: SyntaxNode, plain: boolean) {
+  const keys: string[] = [];
+  const conversions: SyntaxNode[] = [];
+  for (const member of members.namedChildren) {
+    if (member.isExtra || member.type === 'access_specifier') continue;
+    if (!INDEXABLE_MEMBER_DECLARATIONS.has(member.type)) return;
+    const cast = member.descendantsOfType('operator_cast');
+    conversions.push(...cast);
+    if (!member.childForFieldName('type') || cast.length) plain = false;
+    const key = singleIndexParameter(member);
+    if (key !== undefined) keys.push(key);
+  }
+  const implicit = conversions.filter((cast) => !definitelyExplicit(cast));
+  return {
+    plain,
+    keys,
+    arithmeticConversion: implicit.length > 0 && implicit.every(onlyArithmeticConversion),
+    explicitConversionsOnly: conversions.length > 0 && implicit.length === 0,
+  };
+}
+
+function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration | undefined {
+  const members = node.childForFieldName('body');
+  if (!members || node.namedChildren.some((n) => n.type === 'base_class_clause')) return;
+  const facts = indexableMembers(members, node.parent?.type !== 'template_declaration');
+  if (!facts) return;
+  const key = facts.keys.length === 1 ? declaredKey(node, facts.keys[0]) : undefined;
+  if (
+    facts.plain ||
+    facts.arithmeticConversion ||
+    facts.explicitConversionsOnly ||
+    key !== undefined
+  )
+    return {
+      name,
+      kind: 'class',
+      plain: facts.plain || undefined,
+      arithmeticConversion: facts.arithmeticConversion || undefined,
+      explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
+      key,
+    };
+}
+
+function scalarVariable(nodes: Record<string, SyntaxNode>): CppIndexDeclaration | undefined {
+  const node = nodes['@declaration.variable'];
+  const name = nodes['@declaration.name'];
+  const type = node?.childForFieldName('type');
+  if (!name || type?.type !== 'primitive_type') return;
+  const declarators = node.childrenForFieldName('declarator');
+  const direct = declarators.some((decl) => {
+    const id = decl.type === 'init_declarator' ? decl.childForFieldName('declarator') : decl;
+    return id?.type === 'identifier' && id.startIndex === name.startIndex;
+  });
+  if (direct)
+    return {
+      kind: 'variable',
+      name: name.text,
+      scalar: type.text,
+      line: name.startPosition.row + 1,
+      column: name.startPosition.column,
+    };
+}
+
+function indexDeclaration(node: SyntaxNode): CppIndexDeclaration | undefined {
+  const name = node.childForFieldName('name')?.text;
+  if (!name) return;
+  if (node.type === 'enum_specifier') {
+    const scoped = node.children.some((c) => c.type === 'class' || c.type === 'struct');
+    return { name, kind: scoped ? 'scoped-enum' : 'enum' };
+  }
+  if (name.includes('<'))
+    return { name: name.split('<', 1)[0].split('::').at(-1), kind: 'specialization' };
+  return classDeclaration(node, name);
+}
+
+export function recordCppIndexDeclaration(nodes: Record<string, SyntaxNode>, file: string): void {
+  const node = nodes['@scope.class'] ?? nodes['@declaration.enum'];
+  const fact = node ? indexDeclaration(node) : scalarVariable(nodes);
+  if (!fact) return;
+  const list = byFile.get(file) ?? [];
+  list.push(fact);
+  byFile.set(file, list);
+}
+
+export function registerCppIndexDeclarations(
+  indexes: ScopeResolutionIndexes,
+  file: string,
+  facts: readonly CppIndexDeclaration[],
+): void {
+  const names = byWorkspace.get(indexes) ?? new Map();
+  for (const fact of facts) {
+    const entries = names.get(fact.name) ?? [];
+    entries.push({ file, fact });
+    names.set(fact.name, entries);
+  }
+  byWorkspace.set(indexes, names);
+}
+
+export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclaration | undefined {
+  const indexes = via.declarationContext?.indexes;
+  const sites =
+    indexes &&
+    byWorkspace
+      .get(indexes)
+      ?.get(name)
+      ?.filter(({ fact }) => fact.kind !== 'variable');
+  if (sites?.length !== 1) return;
+  const { file, fact } = sites[0];
+  const visible = via.hasDeclaration?.(
+    name,
+    (claim) =>
+      claim.bindings.length > 0 &&
+      claim.bindings.every(
+        ({ def }) =>
+          def.filePath === file &&
+          (def.type === 'Class' || def.type === 'Struct' || def.type === 'Enum') &&
+          def.qualifiedName?.split('.').at(-1) === name,
+      ),
+  );
+  return visible ? fact : undefined;
+}
+
+export function cppDeclaredIndexKey(container: string, via: Route): string | undefined {
+  const name = /^(\w+)\s*(?:<|$)/.exec(container)?.[1];
+  if (!name) return;
+  const key = cppIndexDeclaration(name, via)?.key;
+  return typeof key === 'number' ? typeApplicationArguments(container)?.[key] : key;
+}
+
+function declaredScalar(def: SymbolDefinition, name: string, via: Route): string | undefined {
+  const indexes = via.declarationContext?.indexes;
+  const sites = indexes && byWorkspace.get(indexes)?.get(name);
+  return sites?.find(
+    ({ file, fact }) =>
+      file === def.filePath &&
+      fact.kind === 'variable' &&
+      fact.line === def.nameRange?.startLine &&
+      fact.column === def.nameRange?.startCol,
+  )?.fact.scalar;
+}
+
+export function cppLexicalOperand(name: string, via: Route, call: boolean): string | undefined {
+  let type: string | undefined;
+  const match = (def: SymbolDefinition) => {
+    if (def.type === 'Function') return call ? def.returnType : '<function>';
+    if (!call) return def.declaredType ?? declaredScalar(def, name, via);
+  };
+  const visible = via.hasDeclaration?.(name, (claim) => {
+    const types = new Set(claim.bindings.map(({ def }) => match(def)));
+    if (types.size !== 1) return false;
+    [type] = types;
+    return type !== undefined;
+  });
+  return visible ? type : undefined;
+}
+
+export function cppExpressionOperand(node: SyntaxNode): string | undefined {
+  if (node.type === 'qualified_identifier') {
+    const owner = node.childForFieldName('scope')?.text;
+    if (owner && /^\w+$/.test(owner)) return '<member>.' + owner;
+  }
+  if (node.type === 'compound_literal_expression') return node.childForFieldName('type')?.text;
+  if (node.type !== 'call_expression') return;
+  const callee = node.childForFieldName('function');
+  if (callee?.type === 'identifier') return '<call>.' + callee.text;
+  const spelling = callee?.text;
+  if (spelling === 'std::to_string' || spelling === '::std::to_string') return '<std-string>';
+  const cast = /^(?:static_cast|const_cast|reinterpret_cast)<([\w *]+)>$/
+    .exec(spelling ?? '')?.[1]
+    .trim();
+  if (cast) return '<cast>.' + cast.replaceAll(/\s+/g, '.');
+}

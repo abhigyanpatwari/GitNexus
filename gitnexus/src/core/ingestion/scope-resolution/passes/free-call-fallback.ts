@@ -17,6 +17,7 @@
  * generalization plan.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   DefId,
@@ -315,7 +316,7 @@ export function emitFreeCallFallback(
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'call') continue;
       if (site.explicitReceiver !== undefined) continue;
-      if (options.skipSites?.has(siteKey(parsed.filePath, site)) === true) continue;
+      if (skipsReferenceSite(options.skipSites, siteKey(parsed.filePath, site), site)) continue;
       options.recordSourceBinding?.(site, {
         status: 'unresolved',
         targetDefIds: [],

@@ -14,16 +14,18 @@ import {
 import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
-import { goMapValueType, goQualifiedTypeLookupSpelling } from './interpret.js';
+import { bindGoIndexedCalls } from './index-call-result.js';
+import { suppressMissingGoStructMember } from './index-structure.js';
+import { goContainerElement } from './index-container.js';
+import { registerGoIndexSources } from './index-constant.js';
+import { goQualifiedTypeLookupSpelling } from './interpret.js';
 import { goIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { goIsNamespaceMemberVisible } from './namespace-member-visibility.js';
 import { resolveGoImportBinding } from './import-binding.js';
 import { captureGoWorkspaceConfig, loadGoWorkspaceConfig } from './workspace-config.js';
 import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/ownership.js';
 
-/** Slice `[]T` and array `[N]T` / `[...]T` → the element spelling. Hoisted —
- *  a literal inside the hook would mint a fresh RegExp per folded subscript. */
-const GO_SLICE_ELEMENT_RE = /^\[[^\]]*\]\s*(.+)$/;
+export { matchGoSliceElement } from './index-container.js';
 
 export const goScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Go,
@@ -76,19 +78,9 @@ export const goScopeResolver: ScopeResolver = {
   // ambiguity that made an unanswered index step fold onto the container. The
   // element is returned STILL DECORATED (`*User`) — the index step looks it up
   // through `stripTypePreservingDecoration` above, so the pointer resolves.
-  elementTypeOf: (containerType, via) => {
-    if (via.kind !== 'index') return undefined;
-    const t = containerType.trim();
-    // `map[K]V` — a subscript yields V. Literally the same matcher
-    // `normalizeGoTypeName` uses, so the two cannot disagree on what a map
-    // spelling is.
-    const mapValue = goMapValueType(t);
-    if (mapValue !== undefined) return mapValue;
-    // Slice `[]T` and array `[N]T` / `[...]T`.
-    const sliceMatch = GO_SLICE_ELEMENT_RE.exec(t);
-    if (sliceMatch !== null) return sliceMatch[1]!.trim();
-    return undefined;
-  },
+  suppressReceiverLookup: suppressMissingGoStructMember,
+  elementTypeOf: goContainerElement,
+  indexValidationElementType: goContainerElement,
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
@@ -106,7 +98,11 @@ export const goScopeResolver: ScopeResolver = {
   isGlobalNameFallbackPlausible: goIsGlobalNameFallbackPlausible,
   isNamespaceMemberVisible: goIsNamespaceMemberVisible,
 
-  populateNamespaceSiblings: populateGoPackageSiblings,
+  populateNamespaceSiblings: (files, indexes, ctx) => {
+    registerGoIndexSources(indexes, ctx, files);
+    populateGoPackageSiblings(files, indexes, ctx);
+    bindGoIndexedCalls(files, indexes);
+  },
   mirrorNamespaceTypeBindings: mirrorGoNamespaceTypeBindings,
   // Go has structural interfaces: implementations are inferred by signature,
   // then fed into generic MRO/interface-dispatch.

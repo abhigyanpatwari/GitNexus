@@ -28,6 +28,38 @@ import {
 
 const VUE_SCOPE_FIXTURES = path.resolve(__dirname, '..', '..', 'fixtures', 'vue-scope');
 
+describe('ordinary overloads in Vue scripts', () => {
+  const calls = `import { Api } from './api';
+export function text(api: Api) { return api.pick('word'); }
+export function num(api: Api) { return api.pick(3); }
+export function invalid(api: Api) { return api.pick(true); }`;
+  const result = useFixture(
+    'vue-member-overloads',
+    {
+      'api.ts':
+        'export class Api { pick(value: string): string; pick(value: number): number; pick(value: string | number) { return value; } }',
+      'Call.vue': `<script lang="ts">
+${calls}
+</script>`,
+      'control.ts': calls,
+    },
+    { skipDerivedGraphPhases: true, workerPoolSize: 1 },
+  );
+  it('resolves valid overloads to their implementation and rejects an incompatible argument', () => {
+    const edges = [...result().graph.iterRelationshipsByType('CALLS')];
+    for (const file of ['control.ts', 'Call.vue']) {
+      for (const caller of ['text', 'num', 'invalid']) {
+        const targets = edges
+          .filter((edge) => edge.sourceId === 'Function:' + file + ':' + caller)
+          .map((edge) => edge.targetId);
+        expect(targets, file + ':' + caller).toEqual(
+          caller === 'invalid' ? [] : ['Method:api.ts:Api.pick#1'],
+        );
+      }
+    }
+  });
+});
+
 describe('inherited method resolution in Vue scripts', () => {
   const interfaces = readFileSync(
     new URL(

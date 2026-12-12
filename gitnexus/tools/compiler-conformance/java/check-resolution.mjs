@@ -25,9 +25,12 @@ dirs.push(
   ),
   ...generateLargePackages(work, corpus, process.argv[2]),
 );
-const contracts = ['graph-contracts', 'lombok-contracts', 'overload-contracts'].filter(
-  (name) => !process.argv[2] || name.includes(process.argv[2]),
-);
+const contracts = [
+  'graph-contracts',
+  'index-contracts',
+  'lombok-contracts',
+  'overload-contracts',
+].filter((name) => !process.argv[2] || name.includes(process.argv[2]));
 assert.ok(dirs.length || contracts.length, 'No matching Java resolution projects');
 assert.ok(path.isAbsolute(process.env.JAVA_HOME ?? ''), 'Set JAVA_HOME to an absolute JDK 21 path');
 const java = path.join(

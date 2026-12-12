@@ -1,0 +1,59 @@
+import { expect, it } from 'vitest';
+import { getRelationships, useFixture } from './helpers.js';
+const source = `using System;
+public class User { public int Save()=>1; public int Marker=>1; }
+public class Other { public int Save()=>2; public int Marker=>2; }
+public class Holder {
+    public int RowCapture(Span<User> a) { Func<int> run = () => a[0].Save(); return run(); }
+    public int RowRead(ReadOnlySpan<User> a) { Func<int> run = () => a[0].Marker; return run(); }
+    public int RowSibling(Span<User> a) { Func<int> other = () => { User[] a = new User[1]; return 0; }; Func<int> run = () => a[0].Save(); return run(); }
+    public int RowParameter(Span<User> a, User[] items) { Func<User[], int> run = a => a[0].Save(); return run(items); }
+    public int RowDirect(Span<User> a) => a[0].Save();
+    public int RowInner(User[] xs) { Func<int> run = () => { Span<User> a = xs; return a[0].Save(); }; return run(); }
+    public int RowArray(User[] a) { Func<int> run = () => a[0].Save(); return run(); }
+}
+`;
+const fixture = useFixture(
+  'csharp-ref-capture',
+  { 'Capture.cs': source },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+it('separates a captured ref-like parameter from a span created inside a closure', () => {
+  const g = fixture();
+  for (const kind of ['CALLS', 'ACCESSES'] as const) {
+    const edges = getRelationships(g, kind);
+    for (const name of ['RowCapture', 'RowRead', 'RowSibling'])
+      expect(
+        edges.some((e) => e.source === name && (e.target === 'Marker' || e.target === 'Save')),
+        name,
+      ).toBe(false);
+  }
+  for (const name of ['RowArray', 'RowDirect', 'RowInner', 'RowParameter'])
+    expect(
+      getRelationships(g, 'CALLS').some((e) => e.source === name && e.target === 'Save'),
+      name,
+    ).toBe(true);
+});
+
+const ordinary = useFixture(
+  'csharp-ordinary-span-capture',
+  {
+    'Custom.cs': `namespace Custom {
+public class User { public int Save()=>1; }
+public class Other { public int Save()=>2; }
+public class Span<T> { public T this[int index] => default; }
+public class Cases {
+    public int RowOrdinary(Span<User> a) { System.Func<int> run = () => a[0].Save(); return run(); }
+}
+}
+`,
+  },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+it('keeps a closure over an ordinary class with the same short name', () => {
+  expect(
+    getRelationships(ordinary(), 'CALLS').some(
+      (e) => e.source === 'RowOrdinary' && e.target === 'Save',
+    ),
+  ).toBe(true);
+});

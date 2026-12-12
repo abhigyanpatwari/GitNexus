@@ -57,6 +57,11 @@ import {
   clearCppMemberLookupState,
   resolveCppReceiverMember,
 } from './member-lookup.js';
+import {
+  cppIndexValidationElementType,
+  incompatibleCppKey,
+  registerCppIndexSpecializations,
+} from './index-operand.js';
 import { stripCppSpecifiers } from './interpret.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
@@ -236,6 +241,7 @@ export const cppScopeResolver: ScopeResolver = {
     // Name-keyed return facts cannot choose between free overloads whose
     // return types differ. Keep their declaration identities, drop the guess.
     for (const parsed of parsedFiles) {
+      registerCppIndexSpecializations(parsed, indexes);
       for (const scope of parsed.scopes) {
         if (scope.kind !== 'Module' && scope.kind !== 'Namespace') continue;
         const returns = new Map<string, Set<string | undefined>>();
@@ -323,12 +329,14 @@ export const cppScopeResolver: ScopeResolver = {
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
     const t = stripCppSpecifiers(containerType);
+    if (!via.operandChecked && incompatibleCppKey(containerType, via)) return via.rejectOperand?.();
     if (t.endsWith('*')) {
       const pointee = t.slice(0, -1).trim();
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;
     }
     return extractElementTypeFromString(t);
   },
+  indexValidationElementType: cppIndexValidationElementType,
 
   // C++ is statically typed — disable field fallback heuristic
   fieldFallbackOnMethodLookup: false,

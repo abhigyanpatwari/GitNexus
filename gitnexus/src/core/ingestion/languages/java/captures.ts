@@ -57,6 +57,7 @@ import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lo
 import { captureJavaSpringDynamicLookupFact } from './spring-dynamic-lookup.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
 import { captureJavaSpringMessageProducerFact } from './spring-message-producers.js';
+import { javaIndexOperand } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureJavaSpringAopFacts, type JavaSpringAopFact } from './spring-aop.js';
 import {
@@ -129,6 +130,13 @@ function javaLocalTypeVisibilityScope(node: SyntaxNode): CaptureMatch | undefine
       text: node.text,
     },
   };
+}
+
+function bindingDimensions(declaration: SyntaxNode, name: SyntaxNode | undefined): string {
+  const dimensions = javaTrailingDimensions(declaration);
+  if (declaration.type === 'variable_declarator') return dimensions;
+  const declarator = name?.parent?.type === 'variable_declarator' ? name.parent : undefined;
+  return dimensions + javaTrailingDimensions(declarator);
 }
 
 /** Ids of the nodes an assignment writes (its `left`), from one native search.
@@ -221,14 +229,11 @@ export function emitJavaScopeCaptures(
       // `o instanceof @Ann User u` and `p.@Ann User` keep only the type.
       nodeMap['@type-binding.pattern'];
     if (bindingType !== undefined && bindingDeclaration !== undefined) {
-      const declarator =
-        bindingName?.parent?.type === 'variable_declarator' ? bindingName.parent : undefined;
       grouped['@type-binding.type'] = syntheticCapture(
         '@type-binding.type',
         bindingType,
         javaTypeText(bindingType) +
-          javaTrailingDimensions(bindingDeclaration) +
-          javaTrailingDimensions(declarator) +
+          bindingDimensions(bindingDeclaration, bindingName) +
           (bindingDeclaration.type === 'spread_parameter' ? '[]' : ''),
       );
     }
@@ -317,7 +322,12 @@ export function emitJavaScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        javaIndexOperand,
+      );
       out.push(grouped);
       continue;
     }
@@ -376,7 +386,12 @@ export function emitJavaScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        javaIndexOperand,
+      );
       out.push(grouped);
       // `@scope.function` is captured directly on the method/constructor node.
       const fnNode = findFunctionNode(nodeMap['@scope.function']);
@@ -530,7 +545,12 @@ export function emitJavaScopeCaptures(
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
     synthesizeImplicitArrayReceiverChain(grouped, nodeMap['@reference.receiver']);
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      javaIndexOperand,
+    );
     out.push(grouped);
   }
 

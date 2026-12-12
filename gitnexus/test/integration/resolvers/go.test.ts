@@ -10,6 +10,7 @@ import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
   getRelationships,
+  getResolutionOutcomes,
   getNodesByLabel,
   getNodesByLabelFull,
   edgeSet,
@@ -728,11 +729,21 @@ describe('Go make() builtin type inference', () => {
     expect(saveCall!.source).toBe('main');
   });
 
-  it('resolves m["key"].Greet() via make(map[string]User) map inference', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const greetCall = calls.find((c) => c.target === 'Greet' && c.targetFilePath === 'models.go');
-    expect(greetCall).toBeDefined();
-    expect(greetCall!.source).toBe('main');
+  it('resolves the pointer method only when the map element is a pointer', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.target === 'Greet' && edge.targetFilePath === 'models.go',
+    );
+    expect(calls.map((edge) => edge.source)).toEqual(['pointerMapGreet']);
+    expect(getResolutionOutcomes(result)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'suppressed',
+          reason: 'receiver-unresolved',
+          name: 'Greet',
+          range: expect.objectContaining({ startLine: 8 }),
+        }),
+      ]),
+    );
   });
 });
 

@@ -529,7 +529,7 @@ func closureTyped(_ l: [User]) {
         drops: [],
       },
       {
-        // `repos[0]` builds `2|repos|i`; `swiftElementType` reads `User` out of `[User]`.
+        // `repos[0]` builds `3|repos|i`; `swiftElementType` reads `User` out of `[User]`.
         language: 'swift',
         source: 'indexElement',
         member: 'save',
@@ -1103,7 +1103,7 @@ end
     rows: [
       {
         // KNOWN GAP. `repos` is untyped, so there is nothing to fold; the
-        // `2|repos|i` chain makes the miss visible instead of silent.
+        // `3|repos|i` chain makes the miss visible instead of silent.
         language: 'ruby',
         source: 'index_element',
         member: 'save',

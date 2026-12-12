@@ -1,3 +1,4 @@
+import { rustIndexDeclarations, type RustIndexDeclarations } from './index-implementations.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import {
   findAncestorBeforeBoundary,
@@ -15,6 +16,7 @@ import { synthesizeRustReceiverBinding } from './receiver-binding.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { rustIndexOperand } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import {
   isExcludedRustItem,
@@ -166,6 +168,7 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
  * 1-based, as capture ranges are, so textual order can be compared.
  */
 export interface RustMacroFacts {
+  readonly indexDeclarations?: RustIndexDeclarations;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   readonly macros: readonly {
     readonly name: string;
@@ -200,7 +203,12 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
       });
     }
   }
-  return { macros, mods, moduleDeclarations: rustModuleDeclarations(root) };
+  return {
+    macros,
+    mods,
+    moduleDeclarations: rustModuleDeclarations(root),
+    indexDeclarations: rustIndexDeclarations(root),
+  };
 }
 
 /** `LanguageProvider.collectCaptureSideChannel`: the facts the last capture pass recorded. */
@@ -254,6 +262,7 @@ export function emitRustScopeCaptures(
   macroFactsByFile.delete(filePath);
   const facts = rustMacroFacts(tree.rootNode);
   if (
+    facts.indexDeclarations ||
     facts.macros.length > 0 ||
     facts.mods.length > 0 ||
     (facts.moduleDeclarations?.length ?? 0) > 0
@@ -449,7 +458,12 @@ export function emitRustScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      rustIndexOperand,
+    );
     out.push(grouped);
   }
 

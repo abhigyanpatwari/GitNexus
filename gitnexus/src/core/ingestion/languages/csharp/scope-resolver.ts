@@ -6,6 +6,7 @@
  * canonical shape.
  */
 
+import { resolveCsharpIndexedInvocation } from './indexed-invocations.js';
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -36,6 +37,8 @@ import {
   csharpSystemKeyword,
   CSHARP_PREDEFINED_TYPE_ALIASES,
 } from './identifiers.js';
+import { indexCsharpStaticValues } from './static-index-values.js';
+import { indexCsharpIndexerBases } from './indexer-bases.js';
 import { csharpProvider } from '../csharp.js';
 import {
   csharpArityCompatibility,
@@ -46,7 +49,7 @@ import {
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { csharpIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
-import { unwrapCsharpElementType } from './accessor-unwrap.js';
+import { unwrapCsharpElementType, validateCsharpIndexElement } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 
 const declarationImports = new WeakMap<
@@ -116,6 +119,8 @@ const csharpScopeResolver: ScopeResolver = {
   // Adapter: csharpArityCompatibility uses (def, callsite); the
   // contract is (callsite, def).
   arityCompatibility: (callsite, def) => csharpArityCompatibility(def, callsite),
+  resolveReceiverMember: resolveCsharpIndexedInvocation,
+  receiverMemberLookupCoversAllCalls: true,
 
   qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
   heritageTypeOperands: csharpTupleTypeOperands,
@@ -146,7 +151,11 @@ const csharpScopeResolver: ScopeResolver = {
   // declared in `namespace X` visible to other files declaring the
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
-  populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+  populateNamespaceSiblings: (files, indexes, inputs) => {
+    populateCsharpNamespaceSiblings(files, indexes, inputs);
+    indexCsharpIndexerBases(files, indexes.scopeTree);
+    indexCsharpStaticValues(files, indexes.scopeTree);
+  },
 
   isBareConstructorCandidatePlausible: csharpIsGlobalNameFallbackPlausible,
 
@@ -196,6 +205,7 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
+  indexValidationElementType: validateCsharpIndexElement,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
   // `(caller, target)` — multiple `g.Greet(...)` sites from Main

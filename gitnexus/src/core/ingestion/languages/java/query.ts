@@ -217,6 +217,11 @@ const JAVA_SCOPE_QUERY = `
   declarator: (variable_declarator
     name: (identifier) @type-binding.name)) @type-binding.annotation
 
+;; Local variables, fields and interface constants share this declarator shape.
+;; Its own trailing dimensions apply to this name alone, including in a comma list.
+(_ type: [(integral_type) (floating_point_type) (boolean_type)] @type-binding.type
+   declarator: (variable_declarator name: (identifier) @type-binding.name) @type-binding.annotation)
+
 ;; Type bindings — method return type: public User getUser() { }
 (method_declaration
   type: (type_identifier) @type-binding.type

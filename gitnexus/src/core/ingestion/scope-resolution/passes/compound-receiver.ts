@@ -22,7 +22,14 @@
 
 import { declaringTypeOf, type MethodResultLookup } from './inferred-method-results.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
-import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type {
+  IndexOperand,
+  Range,
+  Scope,
+  ScopeId,
+  SymbolDefinition,
+  TypeRef,
+} from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
@@ -31,8 +38,12 @@ import {
   matchingOpenParen,
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
-import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
+import {
+  decodeReceiverChain,
+  hasRejectedIndexOperand,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
 import {
   namespaceCallReturnType,
   producerTypeRef,
@@ -112,6 +123,12 @@ interface ResolveCompoundReceiverOptions {
   readonly receiverBindingIsInstance?: (binding: TypeRef) => boolean;
   readonly onNameFallback?: () => void;
   readonly lookupPosition?: TypeRef['lookupPosition'];
+  /** Position of the subscript at its use. The receiver's type can be looked up
+   * at a different declaration. */
+  readonly indexOperandPosition?: TypeRef['lookupPosition'];
+  readonly indexOperandCheck?: IndexOperandCheck;
+  /** Inspect authored subscripts without using the resulting type for dispatch. */
+  readonly validatingIndexOperands?: boolean;
   readonly namespaceTargetsAt?: (
     scope: ScopeId,
     position?: TypeRef['lookupPosition'],
@@ -1047,6 +1064,71 @@ export function foldReceiverChainPosition(
   };
 }
 
+/** Resolve one subscript against the container as declared. Its element can
+ * itself be a container with no class until the next index step. */
+function foldIndexedReceiver(
+  current: FoldState,
+  operand: IndexOperand | undefined,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+): FoldState | undefined {
+  if (current.declaredType === undefined) return undefined;
+  const route = indexAccessRoute(
+    operand,
+    { inScope, atRange: options.indexOperandPosition ?? options.lookupPosition },
+    scopes,
+    current,
+    options.indexOperandCheck,
+    options.validatingIndexOperands,
+  );
+  const element = options.elementTypeOf?.(current.declaredType, route);
+  if (element === undefined) return undefined;
+
+  const declaredAtScope = current.declaredAtScope ?? inScope;
+  const lookup = {
+    purpose: 'type' as const,
+    position: current.lookupPosition,
+    onNameFallback: options.onNameFallback,
+  };
+  // A qualified element uses the container declaration's imports. A qualified
+  // miss (null) precludes the bare-name fallback.
+  const qualified = element.includes('.')
+    ? classOfQualifiedTypeSpelling(
+        {
+          rawName: element,
+          declaredSpelling: element,
+          declaredAtScope,
+          lookupPosition: current.lookupPosition,
+          lookupPurpose: 'type',
+          source: 'annotation',
+        },
+        scopes,
+        options.qualifiedTypeLookupSpelling,
+        { ...lookup, qualifiedTypeSpellings: options.qualifiedTypeSpellings },
+        options.namespaceMemberVisible,
+      )
+    : undefined;
+  const def =
+    qualified === undefined
+      ? findClassBindingInScope(
+          declaredAtScope,
+          element,
+          scopes,
+          options.stripTypePreservingDecoration,
+          lookup,
+        )
+      : (qualified ?? undefined);
+  if (
+    def === undefined &&
+    !options.validatingIndexOperands &&
+    options.elementTypeOf?.(element, { kind: 'index' }) === undefined
+  ) {
+    return undefined;
+  }
+  return { def, declaredType: element, declaredAtScope, lookupPosition: current.lookupPosition };
+}
+
 /** The fold behind {@link foldReceiverChain} and {@link foldReceiverChainPosition}. */
 function foldReceiverChainState(
   chain: DecodedReceiverChain,
@@ -1058,7 +1140,8 @@ function foldReceiverChainState(
   // A truncated chain is missing the head that decides the final type. The
   // producer refuses to mint one, so this is defence in depth against a
   // future producer that does.
-  if (chain.truncated) return undefined;
+  if (chain.truncated || (options.indexOperandCheck?.rejected ?? hasRejectedIndexOperand(chain)))
+    return undefined;
   if (chain.steps.length === 0) return undefined;
 
   // `receiverChain` is dropped before resolving the base: it describes the
@@ -1148,79 +1231,9 @@ function foldReceiverChainState(
       continue;
     }
     if (step.kind === 'index') {
-      // An index step is NOT identity, and that asymmetry with `await` above is
-      // the whole point. `await` on a non-promise is a no-op; a subscript on a
-      // non-container is not — it yields the element of an indexer whose type
-      // is a different class entirely.
-      //
-      // The NORMALIZED type name cannot tell the two regimes apart: capture
-      // reduces `repos: User[]` to `User`, so a reduced container and a class
-      // the source merely subscripted (`grid: Grid` where `Grid` declares an
-      // index signature) both arrive as a bare, resolvable class name. Falling
-      // back to identity there kept `current` on the CONTAINER and looked the
-      // next member up on it — `grid[0].run()` → `Grid.run`, `t[0].Render()` →
-      // `Table.Render`. A confidently wrong owner, which is strictly worse than
-      // no edge and invisible to a bench that scores edge PRESENCE.
-      //
-      // So the step demands positive evidence instead: `declaredType`, the
-      // AS-WRITTEN spelling (`TypeRef.declaredSpelling`, preserved precisely
-      // because `rawName` threw it away), handed to the language's
-      // `elementTypeOf`. A provider that does not recognize the spelling as a
-      // container is answering "not a container", and the only sound move is to
-      // decline — a language must therefore answer the `index` route to get
-      // index folding at all.
-      const declared = current.declaredType;
-      const element =
-        declared === undefined ? undefined : options.elementTypeOf?.(declared, { kind: 'index' });
-      if (element === undefined) return undefined;
-      const scopeForLookup = current.declaredAtScope ?? inScope;
-      // A dotted element (`Outer.Inner[]` → `Outer.Inner`) is a qualified
-      // spelling written where the container was declared, so it takes the
-      // provider's qualified route exactly as a declared type of that spelling
-      // would, and that route's refusal (`null`) is final. Without the hook, or
-      // when it supplies no qualified spelling, the lookup is unchanged.
-      const qualifiedElement = element.includes('.')
-        ? classOfQualifiedTypeSpelling(
-            {
-              rawName: element,
-              declaredSpelling: element,
-              declaredAtScope: scopeForLookup,
-              lookupPosition: current.lookupPosition,
-              lookupPurpose: 'type',
-              source: 'annotation',
-            },
-            scopes,
-            options.qualifiedTypeLookupSpelling,
-            {
-              position: current.lookupPosition,
-              purpose: 'type',
-              onNameFallback: options.onNameFallback,
-              qualifiedTypeSpellings: options.qualifiedTypeSpellings,
-            },
-            options.namespaceMemberVisible,
-          )
-        : undefined;
-      const elementClass =
-        qualifiedElement === undefined
-          ? findClassBindingInScope(
-              scopeForLookup,
-              element,
-              scopes,
-              options.stripTypePreservingDecoration,
-              {
-                onNameFallback: options.onNameFallback,
-                position: current.lookupPosition,
-                purpose: 'type',
-              },
-            )
-          : (qualifiedElement ?? undefined);
-      if (elementClass === undefined) return undefined;
-      current = {
-        def: elementClass,
-        declaredType: element,
-        declaredAtScope: scopeForLookup,
-        lookupPosition: current.lookupPosition,
-      };
+      const next = foldIndexedReceiver(current, step.operand, inScope, scopes, options);
+      if (next === undefined) return undefined;
+      current = next;
       continue;
     }
     // Construction is NOT an ordinary member lookup. `Factory.new` on a class
@@ -1307,6 +1320,26 @@ export function resolveCompoundReceiverTyped(
   return { def, declaredSpelling: spellingDefId === def.nodeId ? spelling : undefined };
 }
 
+/** A proven invalid subscript returns null. A missing type leaves the other
+ * compound receiver lookups available to the caller. */
+function foldCapturedReceiver(
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+): SymbolDefinition | null | undefined {
+  // memberAfter identifies the last operand by reference. Preserve the
+  // validation walk's objects, including for repeated identical subscripts.
+  const decoded = options.indexOperandCheck?.chain ?? decodeReceiverChain(options.receiverChain);
+  if (!decoded) return undefined;
+  const indexOperandCheck = options.indexOperandCheck ?? IndexOperandCheck.forChain(decoded);
+  const folded = foldReceiverChain(decoded, inScope, scopes, index, {
+    ...options,
+    indexOperandCheck,
+  });
+  return indexOperandCheck?.rejected ? null : folded;
+}
+
 export function resolveCompoundReceiverClass(
   receiverText: string,
   inScope: ScopeId,
@@ -1336,15 +1369,11 @@ export function resolveCompoundReceiverClass(
   // Only at depth 0 — the chain describes THIS site's receiver, not the inner
   // expressions the cascade recurses into.
   //
-  // A failed fold falls through rather than returning: structure is an
-  // additional route to an answer, never a veto on the existing one, so a site
-  // the cascade could already resolve keeps resolving.
+  // An incomplete fold leaves the text cascade available. A provider that
+  // proved a subscript invalid rules out every member of that receiver.
   if (depth === 0 && options.receiverChain !== undefined) {
-    const decoded = decodeReceiverChain(options.receiverChain);
-    if (decoded !== undefined) {
-      const folded = foldReceiverChain(decoded, inScope, scopes, index, options);
-      if (folded !== undefined) return folded;
-    }
+    const folded = foldCapturedReceiver(inScope, scopes, index, options);
+    if (folded !== undefined) return folded ?? undefined;
   }
 
   // ── Pre-processing: strip C-style cast expressions (opt-in) ──────

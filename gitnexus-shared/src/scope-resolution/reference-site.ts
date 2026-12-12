@@ -264,16 +264,15 @@ export interface ReferenceSite {
  * (`extractMixedChain`) walks a tree-sitter AST and so must stay in the
  * analyzer, but the shape it yields crosses into resolution.
  */
-/**
- * One hop in a receiver chain.
- *
- * `field` and `call` carry the member name they reach. `await` and `index` are
- * NAME-FREE: the call step already holds the method name for an awaited call,
- * and a subscript has no member name at all — an index expression's key is a
- * value, not an identifier the resolver could look up. The codec encodes them
- * as a bare sigil and rejects any trailing characters, so the encoder's
- * non-empty-name guard stays live for exactly the two kinds it was written for.
- */
+/** A provider's literal classification or a lexical name to look up at the
+ * subscript. The cache uses a digest for names a chain segment cannot represent. */
+export type IndexOperand =
+  | { readonly kind: 'literal' | 'binding' | 'binding-digest'; readonly value: string }
+  | { readonly kind: 'rejected' };
+
+/** One hop in a receiver chain. An index with no operand evidence preserves
+ * the provider's ordinary element lookup. */
 export type MixedChainStep =
   | { kind: 'field' | 'call'; name: string }
-  | { kind: 'await' | 'index'; name?: undefined };
+  | { kind: 'await'; name?: undefined }
+  | { kind: 'index'; name?: undefined; operand?: IndexOperand };

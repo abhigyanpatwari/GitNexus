@@ -117,6 +117,7 @@ export const vueProvider = defineLanguage({
   cfgVisitor: createTypeScriptCfgVisitor(),
   // Scope-resolution pipeline hooks (RFC #909 Ring 3)
   emitScopeCaptures: emitVueScopeCaptures,
+  collectCaptureSideChannel: typescriptProvider.collectCaptureSideChannel,
   selectEmbeddedGrammar: (lang) =>
     getTsParser(lang === 'jsx' || lang === 'tsx' ? 'embedded.tsx' : 'embedded.ts').getLanguage(),
   interpretImport: interpretTsImport,

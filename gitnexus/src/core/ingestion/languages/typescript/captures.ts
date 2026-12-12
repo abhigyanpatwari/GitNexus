@@ -26,8 +26,18 @@
  * immediate side-channel collection. Performs no I/O.
  */
 
-import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
+import {
+  recordCommonJsModuleKind,
+  recordConditionalEsmExports,
+  recordIndexedInvocationFacts,
+} from './module-kind.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
+import {
+  recordEnumIndexKeys,
+  recordIndexSignature,
+  type IndexSignatures,
+} from './index-signatures.js';
+import { createTsIndexOperandClassifier } from './index-operand.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
@@ -63,6 +73,11 @@ import {
 } from './identifiers.js';
 import { defaultFactoryResult } from './default-factory.js';
 import { unboundCallableName } from './unbound-callables.js';
+import {
+  recordIndexedInvocation,
+  recordIndexedInvocationMember,
+  type IndexedInvocations,
+} from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
@@ -174,6 +189,8 @@ const FUNCTION_BODY_OWNER_TYPES: ReadonlySet<string> = new Set(FUNCTION_NODE_TYP
  *  block to the function, so a block containing only `var` binds nothing. */
 const BLOCK_BINDING_CHILD_TYPES: ReadonlySet<string> = new Set([
   'lexical_declaration',
+  'interface_declaration',
+  'type_alias_declaration',
   'class_declaration',
   'function_declaration',
   'generator_function_declaration',
@@ -186,6 +203,10 @@ const BLOCK_BINDING_CHILD_TYPES: ReadonlySet<string> = new Set([
  *  exactly nothing. Only DIRECT children count: a declaration in a nested block
  *  belongs to that block, which gets its own scope by the same rule. */
 const blockDeclaresBinding = (block: SyntaxNode): boolean => {
+  // Module and ambient declaration bodies contribute members to their owning namespace.
+  const owner = block.parent?.type;
+  if (owner === 'module' || owner === 'internal_module' || owner === 'ambient_declaration')
+    return false;
   for (let i = 0; i < block.namedChildCount; i++) {
     const child = block.namedChild(i);
     if (child !== null && BLOCK_BINDING_CHILD_TYPES.has(child.type)) return true;
@@ -760,6 +781,14 @@ export function emitTsScopeCaptures(
   let bracketReceivers: Map<string, string> | undefined;
   let callArguments: CallEvidence | undefined;
   let enumValues: EnumValues | undefined;
+  let indexSignatures: IndexSignatures | undefined;
+  const indexedInvocations: IndexedInvocations = { calls: {}, members: {} };
+  const indexOperand = createTsIndexOperandClassifier(sourceMeta?.scriptLanguage);
+  // The operand classified here is the stronger evidence: it is checked against the
+  // container later. Where it says nothing, a provider that embeds this grammar may
+  // still refuse the subscript.
+  const indexEvidence: ElementIndexEvidence = (subscript) =>
+    indexOperand?.(subscript) ?? isElementIndex?.(subscript);
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -773,9 +802,12 @@ export function emitTsScopeCaptures(
       groupedNodes[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
+    indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
+    recordIndexedInvocationMember(indexedInvocations, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
+      indexSignatures = recordEnumIndexKeys(enumeration, values, indexSignatures);
       if (values.length) {
         enumValues ??= {};
         enumValues[`${enumeration.startPosition.row + 1}:${enumeration.startPosition.column}`] =
@@ -1126,6 +1158,7 @@ export function emitTsScopeCaptures(
           String(args.length),
         );
 
+        recordIndexedInvocation(indexedInvocations, callNode, grouped[callAnchor.name].range, args);
         const argTypes = args.map((arg) => inferArgType(arg));
         if (args.length && callNode.type === 'call_expression') {
           const evidence = args.map((arg) => argumentEvidence(arg, inferArgType));
@@ -1213,7 +1246,7 @@ export function emitTsScopeCaptures(
       grouped,
       groupedNodes['@reference.receiver'],
       literalMethodName,
-      isElementIndex,
+      indexEvidence,
     );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
@@ -1321,7 +1354,16 @@ export function emitTsScopeCaptures(
       '[]',
     );
   }
-  recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, callArguments, enumValues);
+  recordCommonJsModuleKind(
+    tree.rootNode,
+    filePath,
+    sourceText,
+    out,
+    callArguments,
+    enumValues,
+    indexSignatures,
+  );
+  recordIndexedInvocationFacts(filePath, indexedInvocations);
   recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 

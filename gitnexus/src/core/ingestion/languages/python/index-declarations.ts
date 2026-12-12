@@ -1,0 +1,244 @@
+import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import type { IndexOperand, ParsedFile, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+
+const LITERAL_MEMBER_VALUES = new Set(['integer', 'string', 'true', 'false']);
+
+type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+type Context = NonNullable<IndexRoute['declarationContext']>;
+type Use = Context['useSite'];
+type KeyFact = {
+  line: number;
+  name: string;
+  kind: 'function' | 'plain' | 'enum';
+  members?: string[];
+};
+interface KeyFacts {
+  readonly definitions: KeyFact[];
+  readonly mutations: string[];
+}
+const files = new Map<string, KeyFacts>();
+const workspaces = new WeakMap<ScopeTree, Map<string, ReadonlyMap<number, KeyFact>>>();
+
+function enumMember(statement: SyntaxNode): string | undefined {
+  const assignment = statement.firstNamedChild;
+  if (statement.type !== 'expression_statement' || assignment?.type !== 'assignment') return;
+  const lhs = assignment.childForFieldName('left'),
+    rhs = assignment.childForFieldName('right');
+  if (
+    lhs?.type === 'identifier' &&
+    !lhs.text.startsWith('_') &&
+    LITERAL_MEMBER_VALUES.has(rhs?.type)
+  )
+    return lhs.text;
+}
+function ordinaryEnum(node: SyntaxNode, enumNames: Set<string>): string[] | undefined {
+  const bases = node.childForFieldName('superclasses')?.namedChildren;
+  if (bases?.length !== 1 || !enumNames.has(bases[0].text.replaceAll(/\s/gu, ''))) return;
+  const body = node.childForFieldName('body')?.namedChildren.filter((n) => !n.isExtra);
+  const names = body?.map(enumMember);
+  if (names?.length && names.every((n): n is string => n !== undefined)) return names;
+}
+function declaredKey(node: SyntaxNode, enumNames: Set<string>): KeyFact | undefined {
+  const name = node.childForFieldName('name');
+  if (!name) return;
+  const at = { line: node.startPosition.row + 1, name: name.text };
+  if (node.type === 'function_definition') return { ...at, kind: 'function' };
+  if (node.type !== 'class_definition') return;
+  const body = node.childForFieldName('body')?.namedChildren.filter((n) => !n.isExtra);
+  if (
+    !node.childForFieldName('superclasses') &&
+    body?.length === 1 &&
+    body[0].type === 'pass_statement'
+  )
+    return { ...at, kind: 'plain' };
+  const members = ordinaryEnum(node, enumNames);
+  if (members) return { ...at, kind: 'enum', members };
+}
+
+function forgetEnumName(names: Set<string>, name: string): void {
+  names.delete(name);
+  names.delete(name + '.Enum');
+}
+
+function rememberEnumImports(node: SyntaxNode, names: Set<string>): void {
+  const direct =
+    node.type === 'import_from_statement' && node.childForFieldName('module_name')?.text === 'enum';
+  if (!direct && node.type !== 'import_statement') return;
+  for (const entry of node.childrenForFieldName('name')) {
+    const name = entry.childForFieldName('name') ?? entry;
+    const alias = entry.childForFieldName('alias')?.text ?? name.text;
+    if (direct && name.text === 'Enum') names.add(alias);
+    if (!direct && name.text === 'enum') names.add(alias + '.Enum');
+  }
+}
+
+// A later write, alternate definition or wildcard import leaves the runtime binding open.
+function updateNames(node: SyntaxNode, enumNames: Set<string>, items: Map<string, KeyFact>): void {
+  if (
+    node.type === 'import_from_statement' &&
+    node.namedChildren.some((n) => n.type === 'wildcard_import')
+  ) {
+    enumNames.clear();
+    items.clear();
+    return;
+  }
+  for (const id of node.descendantsOfType('identifier')) {
+    forgetEnumName(enumNames, id.text);
+    items.delete(id.text);
+  }
+  rememberEnumImports(node, enumNames);
+}
+function mutatedKeyClass(node: SyntaxNode): string | undefined {
+  const lhs = node.childForFieldName('left');
+  if (
+    node.type === 'assignment' &&
+    lhs?.type === 'attribute' &&
+    lhs.childForFieldName('attribute')?.text === '__index__'
+  )
+    return lhs.childForFieldName('object')?.text;
+  if (node.type !== 'call' || node.childForFieldName('function')?.text !== 'setattr') return;
+  const args = node.childForFieldName('arguments')?.namedChildren;
+  if (args?.length === 3 && /^(?:'__index__'|"__index__")$/.test(args[1].text)) return args[0].text;
+}
+
+function updateKeyDefinition(
+  node: SyntaxNode,
+  enumNames: Set<string>,
+  items: Map<string, KeyFact>,
+): void {
+  if (node.type === 'class_definition' || node.type === 'function_definition') {
+    const name = node.childForFieldName('name')?.text;
+    if (!name) return;
+    forgetEnumName(enumNames, name);
+    const fact = declaredKey(node, enumNames);
+    if (fact) items.set(name, fact);
+    else items.delete(name);
+  } else updateNames(node, enumNames, items);
+}
+
+export function capturePythonKeyDefinitions(
+  file: string,
+  root: SyntaxNode,
+  mayMutate: boolean,
+): void {
+  const enumNames = new Set<string>(),
+    items = new Map<string, KeyFact>();
+  for (const node of root.namedChildren) {
+    updateKeyDefinition(node, enumNames, items);
+  }
+  const mutations = mayMutate
+    ? root
+        .descendantsOfType(['assignment', 'call'])
+        .map(mutatedKeyClass)
+        .filter((n): n is string => !!n)
+    : [];
+  if (!file.endsWith('.ipynb') && (items.size || mutations.length))
+    files.set(file, { definitions: [...items.values()], mutations });
+  else files.delete(file);
+}
+export function pythonKeyDefinitions(file: string): KeyFacts | undefined {
+  return files.get(file);
+}
+function snapshot(file: ParsedFile): KeyFacts | undefined {
+  return (file.captureSideChannel as { indexKeys?: KeyFacts } | undefined)?.indexKeys;
+}
+function mutatedClasses(parsed: readonly ParsedFile[]): Set<string> {
+  const result = new Set<string>();
+  for (const file of parsed) {
+    const names = snapshot(file)?.mutations ?? [];
+    for (const name of names) {
+      result.add(name.split('.').at(-1));
+      for (const binding of file.parsedImports) {
+        if (binding.kind === 'named' && binding.localName === name)
+          result.add(binding.importedName);
+      }
+    }
+  }
+  return result;
+}
+export function registerPythonKeyDefinitions(parsed: readonly ParsedFile[], tree: ScopeTree): void {
+  const result = new Map<string, ReadonlyMap<number, KeyFact>>();
+  const mutable = mutatedClasses(parsed);
+  const modules = new Set(parsed.map((f) => f.filePath));
+  for (const file of parsed) {
+    const keys = snapshot(file)?.definitions;
+    if (!keys?.length) continue;
+    const folder = file.filePath.slice(0, file.filePath.lastIndexOf('/') + 1);
+    const shadowEnum = ['enum.py', 'enum/__init__.py'].some(
+      (name) => modules.has(name) || modules.has(folder + name),
+    );
+    const safe = keys.filter(
+      (k) => k.kind === 'function' || (!mutable.has(k.name) && (k.kind !== 'enum' || !shadowEnum)),
+    );
+    result.set(file.filePath, new Map(safe.map((k) => [k.line, k])));
+  }
+  workspaces.set(tree, result);
+}
+function factOf(def: SymbolDefinition | undefined, ctx: Context): KeyFact | undefined {
+  const line = def?.declarationRange?.startLine;
+  if (!def || !line) return;
+  const key = workspaces.get(ctx.indexes.scopeTree)?.get(def.filePath)?.get(line);
+  if (key?.name === def.qualifiedName?.split('.').at(-1)) return key;
+}
+function nameClaim(name: string, site: Use, ctx: Context) {
+  return lookupNameClaim(site.inScope, name, ctx.indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+}
+function declaredFact(claim: ReturnType<typeof nameClaim>, ctx: Context): KeyFact | undefined {
+  const def = claim.bindings[0]?.def;
+  if (def && claim.bindings.every((r) => r.def.nodeId === def.nodeId)) return factOf(def, ctx);
+}
+function namesNonIndexable(value: string, ctx: Context): boolean {
+  const [, kind, name, member] = value.split('.');
+  const claim = nameClaim(name, ctx.useSite, ctx);
+  const fact = declaredFact(claim, ctx);
+  if (kind === 'member') return fact?.kind === 'enum' && fact.members?.includes(member) === true;
+  if (fact?.kind === 'function') return true;
+  const binding = claim.typeBinding;
+  if (binding?.source !== 'constructor-inferred' || !binding.declaredAtScope) return false;
+  const constructor = nameClaim(
+    binding.rawName,
+    { inScope: binding.declaredAtScope, atRange: binding.lookupPosition },
+    ctx,
+  );
+  return declaredFact(constructor, ctx)?.kind === 'plain';
+}
+export const sequenceSliceOperand = '<sequence-slice>';
+
+/** A concrete list or tuple slice keeps its container type for the next index. */
+export function pythonIndexedElement(
+  container: string,
+  via: ElementAccessRoute,
+): string | undefined {
+  if (via.kind === 'index' && via.operand?.value === sequenceSliceOperand) {
+    if (via.selectedMember) via.markMemberlessElement?.();
+    return container;
+  }
+  return indexOnlyElementType(container, via);
+}
+
+export function pythonNamedIndexValidation(
+  container: string,
+  via: ElementAccessRoute,
+): string | undefined {
+  if (
+    via.kind === 'index' &&
+    via.declarationContext &&
+    via.operand?.value.startsWith('<sequence>.') &&
+    namesNonIndexable(via.operand.value, via.declarationContext)
+  )
+    return via.rejectOperand?.();
+  return pythonIndexedElement(container, via);
+}
+export function namedPythonSequenceKey(key: SyntaxNode): IndexOperand | undefined {
+  if (key.type === 'identifier') return { kind: 'literal', value: `<sequence>.value.${key.text}` };
+  const owner = key.childForFieldName('object'),
+    name = key.childForFieldName('attribute');
+  if (key.type === 'attribute' && owner?.type === 'identifier' && name)
+    return { kind: 'literal', value: `<sequence>.member.${owner.text}.${name.text}` };
+}

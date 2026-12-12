@@ -55,6 +55,7 @@ const CSHARP_SCOPE_QUERY = `
 (struct_declaration) @scope.class
 (record_declaration) @scope.class
 (enum_declaration) @scope.class
+(delegate_declaration) @scope.class
 
 (method_declaration) @scope.function
 (constructor_declaration) @scope.function
@@ -94,6 +95,10 @@ const CSHARP_SCOPE_QUERY = `
 
 (enum_declaration
   name: (identifier) @declaration.name) @declaration.enum
+
+(delegate_declaration
+  name: (identifier) @declaration.name
+  (type_parameter_list)? @declaration.type-parameters) @declaration.delegate
 
 ;; Declarations — methods / constructors / properties
 ;;
@@ -185,6 +190,9 @@ const CSHARP_SCOPE_QUERY = `
 ;;   anonymous-method and lambda parameters have no scope, so their binding
 ;;   would land in the enclosing namespace and leak to same-named receivers.
 ;;
+;; Pointer annotations use the same scoped owners. They distinguish raw pointers
+;; from boxed object keys and from integral array indices.
+;;
 ;; Not covered: \`params\` (a different node shape), qualified and nullable
 ;; elements, primary-constructor parameters. Jagged and rank arrays bind but
 ;; the peel does not recognize them, so they stay unresolved.
@@ -192,27 +200,27 @@ const CSHARP_SCOPE_QUERY = `
   (method_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [(array_type type: [(identifier) (predefined_type)]) (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (constructor_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [(array_type type: [(identifier) (predefined_type)]) (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (local_function_statement
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [(array_type type: [(identifier) (predefined_type)]) (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (operator_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [(array_type type: [(identifier) (predefined_type)]) (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (conversion_operator_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [(array_type type: [(identifier) (predefined_type)]) (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
 ]
 

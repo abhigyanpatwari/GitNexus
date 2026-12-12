@@ -16,7 +16,7 @@
  * Pure given the input source text. No I/O, no globals consulted.
  */
 
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, IndexOperand } from 'gitnexus-shared';
 import {
   nodeIfType,
   nodeToCapture,
@@ -24,7 +24,10 @@ import {
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { numericIndexOperand } from './numeric-index.js';
+import { recordPrimitiveIndexValue, recordStaticIndexMembers } from './static-index-values.js';
+import { beginIndexerBases, recordIndexerBase } from './indexer-bases.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
@@ -33,7 +36,10 @@ import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+
+const RESTRICTED_ACCESS = new Set(['private', 'protected', 'internal']);
 
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = [
@@ -41,6 +47,100 @@ const FUNCTION_DECL_TAGS = [
   '@declaration.constructor',
   '@declaration.function',
 ] as const;
+
+function hasModifier(node: SyntaxNode, name: string): boolean {
+  return node.namedChildren.some((child) => child.type === 'modifier' && child.text === name);
+}
+
+function publicGetter(node: SyntaxNode): boolean {
+  const interfaceMember = node.parent?.parent?.type === 'interface_declaration';
+  if (
+    !hasModifier(node, 'public') &&
+    (!interfaceMember ||
+      node.namedChildren.some(
+        (child) => child.type === 'modifier' && RESTRICTED_ACCESS.has(child.text),
+      ))
+  )
+    return false;
+  if (node.childForFieldName('value')) return true;
+  return !!node
+    .childForFieldName('accessors')
+    ?.namedChildren.some(
+      (accessor) =>
+        accessor.children.some((child) => child.type === 'get') &&
+        !accessor.namedChildren.some((child) => child.type === 'modifier'),
+    );
+}
+
+/** Every indexer participates in ambiguity checks, including unreadable or multi-key overloads. */
+function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode | undefined): void {
+  if (node?.type !== 'indexer_declaration') return;
+  const parameters =
+    node
+      .childForFieldName('parameters')
+      ?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
+  const keys = parameters.map((p) => p.childForFieldName('type')?.text ?? '');
+  group['@declaration.parameter-types'] = syntheticCapture(
+    '@declaration.parameter-types',
+    node,
+    JSON.stringify(keys),
+  );
+  const owner = node.parent?.parent;
+  if (!owner || hasModifier(owner, 'partial')) return;
+  const type = node.childForFieldName('type');
+  if (type && publicGetter(node))
+    group['@declaration.field-type'] = nodeToCapture('@declaration.field-type', type);
+}
+
+function indexValueName(node: SyntaxNode | undefined, prefix: string): string | undefined {
+  if (node?.type !== 'identifier') return;
+  const marker = prefix + canonicalName(node.text);
+  if (!indexBindingDigest(marker)) return marker;
+}
+
+function specialIndexType(operand: SyntaxNode): string | undefined {
+  if (operand.type === 'lambda_expression' || operand.type === 'anonymous_method_expression')
+    return '<lambda>';
+  if (operand.type === 'range_expression') return '<range>';
+  if (operand.type === 'prefix_unary_expression' && operand.firstChild?.text === '^')
+    return '<from-end>';
+  if (operand.type === 'member_access_expression') {
+    const owner = indexValueName(operand.childForFieldName('expression'), '<member>.');
+    return owner && indexValueName(operand.childForFieldName('name'), owner + '.');
+  }
+  if (
+    operand.type === 'invocation_expression' &&
+    operand.childForFieldName('arguments')?.namedChildren.every((n) => n.isExtra)
+  )
+    return indexValueName(operand.childForFieldName('function'), '<call>.');
+}
+
+/** Both a[k] and a?[k] carry an argument node. */
+function csharpIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
+  const list = subscript.childForFieldName('subscript') ?? subscript;
+  const args = list.namedChildren.filter((child) => child.type === 'argument');
+  if (args.length !== 1) return undefined;
+  // A named indexer argument also has a name child before its value: take the
+  // last child that is not a comment (the target library has no findLast).
+  const children = args[0].namedChildren;
+  let operand: SyntaxNode | undefined;
+  for (let i = children.length - 1; i >= 0 && !operand; i--) {
+    if (children[i].type !== 'comment') operand = children[i];
+  }
+  while (operand?.type === 'parenthesized_expression') {
+    operand = operand.namedChildren.find((child) => child.type !== 'comment');
+  }
+  if (operand?.type === 'identifier')
+    return { kind: 'binding', value: canonicalName(operand.text) };
+  if (!operand || operand.type === 'object_creation_expression') return undefined;
+  const type =
+    specialIndexType(operand) ?? numericIndexOperand(operand) ?? csharpExpressionType(operand);
+  return type ? { kind: 'literal', value: type } : undefined;
+}
+
+function synthesizeCsharpReceiverChain(grouped: Record<string, Capture>, receiver?: SyntaxNode) {
+  synthesizeReceiverChainCapture(grouped, receiver, undefined, csharpIndexOperand);
+}
 
 /** tree-sitter-c-sharp node types that the method extractor accepts. */
 const FUNCTION_NODE_TYPES = [
@@ -90,7 +190,7 @@ function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
 
 export function emitCsharpScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -108,6 +208,7 @@ export function emitCsharpScopeCaptures(
     recordCacheHit();
   }
 
+  const indexerBases = beginIndexerBases(filePath);
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
 
@@ -128,6 +229,17 @@ export function emitCsharpScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    recordIndexerBase(indexerBases, nodeMap);
+    recordStaticIndexMembers(indexerBases, nodeMap['@declaration.class']);
+    const primitiveOwner = nodeMap['@declaration.variable'] ?? nodeMap['@declaration.property'];
+    if (
+      primitiveOwner &&
+      (primitiveOwner.type === 'local_declaration_statement' ||
+        (primitiveOwner.type === 'field_declaration' && hasModifier(primitiveOwner, 'public')) ||
+        (primitiveOwner.type === 'property_declaration' && publicGetter(primitiveOwner)))
+    )
+      recordPrimitiveIndexValue(indexerBases, primitiveOwner, nodeMap['@declaration.name']);
+    captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
     // The grammar ends this node at the semicolon. Its lexical scope includes
     // the declarations and usings that follow it in the compilation unit.
     const namespace = grouped['@scope.namespace'];
@@ -161,7 +273,7 @@ export function emitCsharpScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeCsharpReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -185,7 +297,7 @@ export function emitCsharpScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeCsharpReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       const fnNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
@@ -320,7 +432,7 @@ export function emitCsharpScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeCsharpReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
 
     // Synthesize primary-constructor declarations on class/record
@@ -616,7 +728,10 @@ type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootN
  *  type (e.g. identifier — would require full type inference). */
 function inferArgType(argNode: SyntaxNode): string {
   // `argument > expression` — tree-sitter-c-sharp wraps the value.
-  const expr = argNode.namedChild(0);
+  return csharpExpressionType(argNode.namedChild(0));
+}
+
+function csharpExpressionType(expr: SyntaxNode | null): string {
   if (expr === null) return '';
   switch (expr.type) {
     case 'integer_literal':

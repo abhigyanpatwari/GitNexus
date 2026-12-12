@@ -1,4 +1,5 @@
 import type Parser from 'tree-sitter';
+import { invalidJavaIndex } from './index-operand.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 
 /** JLS 3.8 Java letters (`Character.isJavaIdentifierStart`): letters, letter
@@ -74,5 +75,7 @@ export function eraseJavaTypeArguments(text: string): string {
 export function javaArrayElementType(type: string, via: ElementAccessRoute): string | undefined {
   if (via.kind !== 'index') return undefined;
   const normalized = type.replace(/\s+/g, '');
-  return normalized.endsWith('[]') ? normalized.slice(0, -2) : undefined;
+  if (!normalized.endsWith('[]') || normalized.startsWith('[')) return undefined;
+  if (invalidJavaIndex(via)) return via.rejectOperand?.();
+  return normalized.slice(0, -2);
 }

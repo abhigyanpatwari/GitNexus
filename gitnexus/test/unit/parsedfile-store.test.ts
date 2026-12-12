@@ -666,16 +666,22 @@ describe('parsedfile-store receiverChain sanitation', () => {
     ...(receiverChain === undefined ? {} : { receiverChain }),
   });
 
-  it('round-trips a well-formed chain', async () => {
+  it.each([
+    '2|svc|cgetUser',
+    '3|rows|ilbool|ibcolumn|i',
+    '3|rows|i|ix',
+    '3|rows|ih' + 'a'.repeat(64),
+    '3|rows|i|~',
+  ])('round-trips the receiver chain %s', async (receiverChain) => {
     const dir = await mkdtemp(path.join(tmpdir(), 'pfstore-chain-'));
     try {
       await persistParsedFileChunk(dir, 'chunk-0', [
-        makeStoreEntry('x.ts', { referenceSites: [siteWith('2|svc|cgetUser')] }),
+        makeStoreEntry('x.ts', { referenceSites: [siteWith(receiverChain)] }),
       ]);
       const loaded = (await loadParsedFilesForPaths(dir, new Set(['x.ts']))).get('x.ts')!;
       expect(loaded.referenceSites[0]).toMatchObject({
         name: 'save',
-        receiverChain: '2|svc|cgetUser',
+        receiverChain,
       });
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -697,8 +703,10 @@ describe('parsedfile-store receiverChain sanitation', () => {
   });
 
   it.each([
+    ['index step from before operand capture', '2|rows|i'],
     ['malformed', 'not-a-chain'],
-    ['unknown future version', '3|svc|cgetUser'],
+    ['indexed version without an index', '3|svc|cgetUser'],
+    ['unknown future version', '4|svc|cgetUser'],
     ['superseded v1 payload', '1|svc|cgetUser'],
     ['over depth', '2|svc|ca|cb|cc|cd'],
     ['non-string', 42],

@@ -42,6 +42,8 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { isPythonGlobalDeclaration, pythonFunctionDefinitionLabel } from './simple-hooks.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { capturePythonKeyDefinitions } from './index-declarations.js';
+import { pythonIndexOperandForFile } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { applyPythonLexicalBindings } from './lexical-bindings.js';
 import { pythonCallShapeOf } from './call-binding.js';
@@ -136,8 +138,6 @@ export function emitPythonScopeCaptures(
   } else {
     recordCacheHit();
   }
-  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
-
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
     rawMatches = pythonScopeQueryMatches(tree.rootNode);
@@ -145,6 +145,9 @@ export function emitPythonScopeCaptures(
     throw scopeExtractionError('scope query', filePath, err);
   }
 
+  capturePythonKeyDefinitions(filePath, tree.rootNode, parseText.includes('__index__'));
+  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
+  const pythonSubscriptSelectsElement = pythonIndexOperandForFile(tree.rootNode);
   const out: CaptureMatch[] = [];
   const dependsCalleeSites = new Set<string>();
 
@@ -178,7 +181,12 @@ export function emitPythonScopeCaptures(
         delete reference['@reference.read.member'];
         const tag = `@reference.${kind}.member`;
         reference[tag] = nodeToCapture(tag, attribute);
-        synthesizeReceiverChainCapture(reference, nodeMap['@reference.receiver']);
+        synthesizeReceiverChainCapture(
+          reference,
+          nodeMap['@reference.receiver'],
+          undefined,
+          pythonSubscriptSelectsElement,
+        );
         out.push(reference);
       }
       continue;
@@ -228,7 +236,12 @@ export function emitPythonScopeCaptures(
         // instead of re-parsing the receiver's source text. Self-gating: a
         // non-call match, an absent receiver, or a chain with no nameable base
         // all leave `grouped` untouched.
-        synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+        synthesizeReceiverChainCapture(
+          grouped,
+          nodeMap['@reference.receiver'],
+          undefined,
+          pythonSubscriptSelectsElement,
+        );
         out.push(grouped);
       }
       continue;
@@ -247,7 +260,12 @@ export function emitPythonScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        pythonSubscriptSelectsElement,
+      );
       out.push(grouped);
       // `@scope.function` is captured directly on the `function_definition`
       // node (query: `(function_definition) @scope.function`), so it IS the
@@ -328,7 +346,12 @@ export function emitPythonScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        pythonSubscriptSelectsElement,
+      );
       out.push(grouped);
       continue;
     }
@@ -338,7 +361,12 @@ export function emitPythonScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      pythonSubscriptSelectsElement,
+    );
     out.push(grouped);
   }
 

@@ -38,6 +38,16 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 /** Placeholder type specifiers: the declared type is deduced, never named. */
 const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
 
+export const CPP_STANDARD_INDEX_CONTAINER =
+  /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
+
+function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
+  if (type === effectiveType) return undefined;
+  // Specializations still use the bare lookup name. Indexing must also know
+  // whether the written owner was std::vector or a project-defined vector.
+  return CPP_STANDARD_INDEX_CONTAINER.test(type) ? type : effectiveType;
+}
+
 /**
  * Interpret a C++ type-binding capture into a ParsedTypeBinding.
  *
@@ -112,8 +122,8 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     captures['@type-binding.field'] !== undefined && type.includes('<')
       ? cppQualifiedTail(type)
       : type;
-  // The reduced spelling is also the AS-WRITTEN one, and saying so is load
-  // bearing. `collectTypeBindings` derives `TypeRef.declaredSpelling` from
+  // For other fields the reduced spelling is also the as-written one.
+  // `collectTypeBindings` derives `TypeRef.declaredSpelling` from
   // `@type-binding.type` whenever that text differs from `rawTypeName`, and it
   // now does for every qualified member. `declaredSpelling` exists to keep a
   // CONTAINER distinguishable from a class of the same name after capture
@@ -122,8 +132,7 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
   // "container, as written" for a plain member and hand `elementTypeOf` a
   // spelling it never sees for the bare form.
   const declaredSpelling =
-    cppPointerSpelling(captures, effectiveType, name) ??
-    (effectiveType === type ? undefined : effectiveType);
+    cppPointerSpelling(captures, effectiveType, name) ?? cppFieldSpelling(type, effectiveType);
   return declaredSpelling === undefined
     ? { boundName: name, rawTypeName: normalizeCppTypeName(effectiveType), source }
     : {
@@ -173,6 +182,9 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
   '@type-binding.assignment',
 ] as const;
 
+export const CPP_FUNDAMENTAL_POINTEE =
+  /^(?:(?:signed|unsigned|short|long|char|wchar_t|char8_t|char16_t|char32_t|int|bool|float|double|void)(?:\s+|$))+$/;
+
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 
 /**
@@ -186,11 +198,9 @@ const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
  * the pointer is reconstructed here — at the capture layer, from the anchor,
  * which spans the whole declaration.
  *
- * EXACT SHAPE ONLY: the declaration must be precisely `<type> * <name>` once
- * whitespace is removed. `const T*`, `T**`, an array declarator, a reference,
- * a function pointer — none match, and none get a spelling, so the index step
- * declines for them. A loose match would hand back container evidence that is
- * not there and re-mint the confidently wrong edge this exists to prevent.
+ * Match exactly `<type> * <name>` after removing whitespace and cv-qualifiers.
+ * The result preserves pointee qualifiers in `const T*` and `T const*`.
+ * Double pointers, arrays, references and function pointers still decline.
  */
 function cppPointerSpelling(
   captures: CaptureMatch,
@@ -208,12 +218,18 @@ function cppPointerSpelling(
     const text = captures[anchor]?.text;
     if (text === undefined || !text.includes('*')) continue;
     if (target === undefined) {
-      const type = squeezeWhitespace(typeText);
+      const type = squeezeWhitespace(typeText.replace(/\b(?:const|volatile)\b/g, ''));
       const name = squeezeWhitespace(nameText);
       if (type.length === 0 || name.length === 0) return undefined;
       target = `${type}*${name}`;
     }
-    if (squeezeWhitespace(text) === target) return `${typeText.trim()}*`;
+    // Keep the cv-qualification of the pointee as operand evidence. A
+    // const char* key cannot act as an offset into another built-in pointer.
+    const declaration = text.replace(/\b(?:const|volatile)\b/g, '');
+    if (squeezeWhitespace(declaration) === target) {
+      // Only qualifiers before the star qualify the pointee.
+      return `${text.slice(0, text.indexOf('*')).trim()}*`;
+    }
   }
   return undefined;
 }
