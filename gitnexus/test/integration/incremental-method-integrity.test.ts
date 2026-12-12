@@ -14,7 +14,9 @@ import { EMBEDDING_DIMS } from '../../src/core/lbug/schema.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { isLanguageAvailable } from '../../src/core/tree-sitter/parser-loader.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
-import { getStoragePaths } from '../../src/storage/repo-manager.js';
+import { getStoragePaths, loadMeta } from '../../src/storage/repo-manager.js';
+import { CLI_SPAWN_PREFIX, cliAnalysisEnv } from '../helpers/cli-entry.js';
+import { createIsolatedAnalysisRepo, gitCommitAll } from '../helpers/incremental-test-repo.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
@@ -107,10 +109,10 @@ describe('Python Method identities across selective incremental writes with an o
             data: input.map((text, index) => ({ index, embedding: vectorFor(text) })),
           }),
         );
-      } catch (error) {
+      } catch {
         // Fail the request fast instead of leaving the client to time out.
         response.statusCode = 500;
-        response.end(String(error));
+        response.end('Embedding fixture failed');
       }
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -278,3 +280,100 @@ describe('Python Method identities across selective incremental writes with an o
     }
   }, 300_000);
 });
+
+it('preserves Function identities and content across a CLI edit, revert and identical re-edit (#3818)', async () => {
+  const temp = await createTempDir();
+  try {
+    const repo = await createIsolatedAnalysisRepo(temp.dbPath, vi.stubEnv);
+    vi.stubEnv('HOME', temp.dbPath);
+    vi.stubEnv('USERPROFILE', temp.dbPath);
+    vi.stubEnv('GITNEXUS_CONTENT_RETENTION', 'full');
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    initGitRepo(repo);
+    await fs.writeFile(path.join(repo, '.gitignore'), '.gitnexus/\n');
+
+    // Match #3818's 779 files, 2,340 functions and 239 cross-file calls to one PHP function.
+    // Keep the string lengths. Shortening the filenames made 1.6.12 lose only the bodies,
+    // while these names reproduced 2,212 blank IDs and bodies on the second edit.
+    const prefix = 'sales_quarterly_reporting_service_incremental_batch_';
+    const phpFiles = 240;
+    const otherExtensions = ['ts', 'tsx', 'js', 'mjs', 'py'];
+    const fileSizes = [
+      ...Array<number>(phpFiles).fill(1),
+      ...Array<number>(483).fill(4),
+      ...Array<number>(56).fill(3),
+    ];
+    const expected = new Map<string, { name: string; filePath: string; content: string }>();
+    const expectedCallers = new Set<string>();
+    async function writeBatch(batch: number, edited = false) {
+      const php = batch < phpFiles;
+      const ext = php ? 'php' : otherExtensions[batch % otherExtensions.length];
+      const filePath = `${prefix}${batch}.${ext}`;
+      const importsTarget = php && batch > 0;
+      const lines = php ? ['<?php'] : [];
+      const declaration = php ? 'function' : 'export function';
+      if (importsTarget) lines.push(`require_once __DIR__ . '/${prefix}0.php';`);
+      for (let i = 0; i < fileSizes[batch]; i++) {
+        const name = `entry_${batch}_${i}`;
+        const id = `Function:${filePath}:${name}`;
+        const value = edited ? -1 : batch * 64 + i;
+        const expression = importsTarget ? `entry_0_0() + ${value}` : value;
+        const content =
+          ext === 'py'
+            ? `def ${name}(): return str(${value}).rjust(32, "0").lstrip("0")`
+            : `${declaration} ${name}() { /* generated sales report ${batch} */ return ${expression}; }`;
+        lines.push(content);
+        expected.set(id, { name, filePath, content });
+        if (importsTarget) expectedCallers.add(id);
+      }
+      await fs.writeFile(path.join(repo, filePath), lines.join('\n') + '\n');
+    }
+
+    for (const batch of fileSizes.keys()) await writeBatch(batch);
+    expect(expected.size).toBe(2340);
+    expect(expectedCallers.size).toBe(239);
+    const { lbugPath, storagePath } = getStoragePaths(repo);
+    const phases = ['baseline', 'edit', 'revert', 're-edit'];
+    for (const [step, phase] of phases.entries()) {
+      if (step > 0) await writeBatch(0, phase !== 'revert');
+      gitCommitAll(repo, phase);
+      const args = [
+        ...CLI_SPAWN_PREFIX,
+        'analyze',
+        repo,
+        '--index-only',
+        '--workers',
+        '1',
+        '--skip-fts',
+      ];
+      if (step === 0) args.push('--no-parse-cache');
+      execFileSync(process.execPath, args, { cwd: repo, env: cliAnalysisEnv(), timeout: 120_000 });
+
+      // A full rebuild or a no-op could mask corruption on the selective write path.
+      const meta = await loadMeta(storagePath);
+      expect(meta?.stats?.files, phase).toBe(779);
+      expect(meta?.graphCompaction?.incrementalWrites, phase).toBe(step);
+      await adapter.initLbug(lbugPath, { skipFts: true });
+      try {
+        // Scan without filtering or grouping by ID so invalid and duplicate rows stay visible.
+        const rows = await adapter.executeQuery(
+          'MATCH (n:Function) RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.content AS content',
+        );
+        expect(rows, phase).toHaveLength(expected.size);
+        expect(new Set(rows.map((row) => row.id)).size, phase).toBe(expected.size);
+        for (const { id, ...row } of rows) expect(row, `${phase}: ${id}`).toEqual(expected.get(id));
+        const callers = await adapter.executeQuery(
+          "MATCH (a:Function)-[r:CodeRelation]->(b:Function {name:'entry_0_0'}) " +
+            "WHERE r.type='CALLS' RETURN a.id AS caller",
+        );
+        expect(callers, phase).toHaveLength(expectedCallers.size);
+        expect(new Set(callers.map((row) => row.caller)), phase).toEqual(expectedCallers);
+      } finally {
+        await adapter.closeLbug();
+      }
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    await temp.cleanup();
+  }
+}, 300_000);
