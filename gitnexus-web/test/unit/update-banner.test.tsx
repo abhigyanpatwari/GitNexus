@@ -40,6 +40,7 @@ vi.mock('../../src/hooks/useAppState', async () => {
         setAvailableRepos: vi.fn(),
         switchRepo: vi.fn(async () => {}),
         setCurrentRepo: vi.fn(),
+        resetRepoState: vi.fn(),
       }).current;
       const [serverDisconnected, setServerDisconnected] = React.useState(false);
       const setQueryServerConnected = React.useCallback(
