@@ -58,6 +58,7 @@ describe('C# generic interface dispatch (#2912)', () => {
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-csharp-generic-dispatch-'));
     writeFixtureRepo(root, {
+      'GlobalUsings.cs': 'global using System;',
       'IValidator.cs': `namespace Probe;
         public interface IValidator<T> { bool Check(T item); }`,
       'UserValidator.cs': `namespace Probe;
@@ -123,8 +124,14 @@ describe('C# generic interface dispatch (#2912)', () => {
     // is a type parameter of the calling METHOD, which the subtype's own
     // parameter-list evidence says nothing about.
     const targets = dispatchTargetFiles(result, 'RunAny', 'Check');
-    expect(targets).toContain('UserValidator.cs');
-    expect(targets).toContain('IntValidator.cs');
+    expect(calledFiles(result, 'RunAny', 'Check')).toContain('IValidator.cs');
+    expect(targets).toEqual([
+      'AliasValidator.cs',
+      'GlobalAliasValidator.cs',
+      'IntValidator.cs',
+      'UserValidator.cs',
+      'Wrapper.cs',
+    ]);
   });
 
   it('still emits the primary edge to the interface declaration', () => {
@@ -182,9 +189,8 @@ describe('C# generic dispatch through a FOLDED receiver (#2912)', () => {
   it("filters a two-hop chain by the LAST hop's instantiation", () => {
     // `this._holder.Validator` — the fold walks two members, and it is the
     // second one's declared spelling that types the receiver.
-    const targets = dispatchTargetFiles(result, 'RunChain', 'Check');
-    expect(targets).toContain('IntValidator.cs');
-    expect(targets).not.toContain('UserValidator.cs');
+    expect(calledFiles(result, 'RunChain', 'Check')).toEqual(['IValidator.cs', 'IntValidator.cs']);
+    expect(dispatchTargetFiles(result, 'RunChain', 'Check')).toEqual(['IntValidator.cs']);
   });
 });
 

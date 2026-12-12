@@ -53,7 +53,7 @@
   },
   "csharp-async-binding/Program.cs": {
     "captureGroups": 38,
-    "digest": "24fd3607d42cf9054681fb68dd9d2d1646589f462a2b3bddfb61e9ed6ae3f25b"
+    "digest": "01952e541fb53a1679b9077d4e98fb873dd044872a07f8665dba03bebf37c0ea"
   },
   "csharp-async-binding/User.cs": {
     "captureGroups": 9,
@@ -65,7 +65,7 @@
   },
   "csharp-call-result-binding/App.cs": {
     "captureGroups": 29,
-    "digest": "90cf80e48027f116ea15c5405b5724eff6a2c30c03c0a23cf0efcd302b8516a9"
+    "digest": "abf92db5153bdf1e3040fb6626034ae7458fec0eaac96145fc3e0c1a3322029c"
   },
   "csharp-calls/Services/UserService.cs": {
     "captureGroups": 11,
@@ -189,7 +189,7 @@
   },
   "csharp-generic-type-refs/Program.cs": {
     "captureGroups": 25,
-    "digest": "d288df034472e8082932ba927d97f8cbd608b55c3237b1b60a4d2960dab6698b"
+    "digest": "0d28f1d477d5ed2cf787aa4aedc3842a3f931ab6596088f5329df44f3fe138a6"
   },
   "csharp-global-namespace-precedence/Audit/Checker.cs": {
     "captureGroups": 12,
@@ -457,7 +457,7 @@
   },
   "csharp-overload-dispatch/SqlRepository.cs": {
     "captureGroups": 26,
-    "digest": "31c667138dfe7cb38c8954c5a036d2c2de50933aca6b73a1383132dbced40c3b"
+    "digest": "a92cb41a8d78145f6da4211f5d30a5aabdba25924ef17915bf9c2eb2f43f5064"
   },
   "csharp-overload-interface/App/Caller.cs": {
     "captureGroups": 15,
@@ -617,7 +617,7 @@
   },
   "csharp-return-type/Models/User.cs": {
     "captureGroups": 25,
-    "digest": "4e69720a1443aae2f72f771190770046fc07265f6736ad4910be2b041add625a"
+    "digest": "c60cad6f3404d321c0df6ae1d968cd2b28a31737767cedc989096c94840459b9"
   },
   "csharp-return-type/Services/App.cs": {
     "captureGroups": 16,
@@ -625,7 +625,7 @@
   },
   "csharp-same-arity-cross-file/App.cs": {
     "captureGroups": 49,
-    "digest": "899ca0e32e844b1d347eb0e7558da99644892dc894fcf7e3f632071bbd9cfcd7"
+    "digest": "8c4e154ea51acd38622d7ede72d04eb6187202cdda6e98f64e309c8ed2a14139"
   },
   "csharp-same-arity-cross-file/DbLookup.cs": {
     "captureGroups": 16,
@@ -729,7 +729,7 @@
   },
   "csharp-using-static/App/Calculator.cs": {
     "captureGroups": 13,
-    "digest": "941c61c112cd18f7b19c389ed37a63d5e32048829bd23751a304f05c0c6df11a"
+    "digest": "f4a49b109da22ab8c1bb3317788041773db748e2ad5bde8aaf898b1fd6a0d0cc"
   },
   "csharp-using-static/App/NamespaceOwnerCollision.cs": {
     "captureGroups": 16,
@@ -760,8 +760,8 @@
     "digest": "892a1570c699c625fa1be6d4c53216589622a1b7df5e297a625edffd2fc31e14"
   },
   "csharp-variadic-resolution/Utils/Logger.cs": {
-    "captureGroups": 10,
-    "digest": "4907421baf3bbbcb46447b57beb2b1fb29f4ecd1555e79ea08d1b653c636666e"
+    "captureGroups": 11,
+    "digest": "dfbb5323e6bbbeef27362fd852ee7054e80ab982fad2c1e9c48d750bd39008ed"
   },
   "csharp-write-access/Models.cs": {
     "captureGroups": 9,

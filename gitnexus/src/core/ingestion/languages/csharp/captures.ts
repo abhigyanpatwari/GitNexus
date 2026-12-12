@@ -2,18 +2,10 @@
  * `emitScopeCaptures` for C#.
  *
  * Drives the C# scope query against tree-sitter-c-sharp and groups raw
- * matches into `CaptureMatch[]` for the central extractor. Layers one
- * synthesized stream on top today:
- *
- *   1. **Decomposed using directives** — each `using_directive` is
- *      re-emitted with `@import.kind/source/name/alias` markers so
- *      `interpretCsharpImport` can recover the ParsedImport shape
- *      without re-parsing raw text (see `import-decomposer.ts`).
- *
- * Receiver-binding synthesis (`this` / `base` type anchors) and arity
- * metadata synthesis (Unit 5) layer on top later.
- *
- * Pure given the input source text. No I/O, no globals consulted.
+ * matches into `CaptureMatch[]` for the central extractor. It decomposes
+ * using directives and adds receiver, arity and argument-type captures.
+ * The provider collects extension declaration and call facts after each
+ * file so they travel with its ParsedFile through workers and the parse cache.
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -24,10 +16,27 @@ import {
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  captureMemberType,
+  constantIntegerValue,
+  positionKey,
+  type ArgumentValue,
+} from './argument-evidence.js';
+import { extractSimpleTypeName } from '../../type-extractors/shared.js';
+import { renderCsharpHeritageType } from './heritage-type-shape.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
+import {
+  beginExtensionFacts,
+  localStorage,
+  recordExtensionCall,
+  recordExtensionDeclaration,
+  type ExtensionArgument,
+} from './extension-facts.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
+import { captureExplicitInvocation, type ExplicitInvocationFacts } from './explicit-invocations.js';
+import { recoverNativeTypeParameters } from './generic-parameter-recovery.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -90,7 +99,7 @@ function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
 
 export function emitCsharpScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -108,6 +117,8 @@ export function emitCsharpScopeCaptures(
     recordCacheHit();
   }
 
+  tree = recoverNativeTypeParameters(tree, sourceText);
+  const extensionFacts = beginExtensionFacts(filePath);
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
 
@@ -127,231 +138,165 @@ export function emitCsharpScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       nodeMap[tag] = c.node;
     }
+    recordExtensionDeclaration(extensionFacts, nodeMap);
+    const member = nodeMap['@declaration.method'] ?? nodeMap['@declaration.property'];
+    const memberName = grouped['@declaration.name'];
+    if (member && memberName) captureMemberType(extensionFacts.members, memberName.range, member);
     if (Object.keys(grouped).length === 0) continue;
-    // The grammar ends this node at the semicolon. Its lexical scope includes
-    // the declarations and usings that follow it in the compilation unit.
-    const namespace = grouped['@scope.namespace'];
-    if (namespace && nodeMap['@scope.namespace']?.type === 'file_scoped_namespace_declaration') {
-      grouped['@scope.namespace'] = {
-        ...namespace,
-        range: {
-          ...namespace.range,
-          endLine: tree.rootNode.endPosition.row + 1,
-          endCol: tree.rootNode.endPosition.column,
-        },
-      };
-    }
-
-    // Decompose each `using_directive` so `interpretCsharpImport` sees
-    // the kind/source/name/alias markers it consumes. Raw query match
-    // only carries the @import.statement anchor.
-    if (grouped['@import.statement'] !== undefined) {
-      const stmtNode = nodeIfType(nodeMap['@import.statement'], 'using_directive');
-      if (stmtNode !== null) {
-        const decomposed = splitUsingDirective(stmtNode);
-        if (decomposed !== null) {
-          out.push(decomposed);
-          continue;
-        }
-      }
-      // Defensive fallback: emit the raw match so the extractor at
-      // least sees an anchor, even without markers.
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
-      out.push(grouped);
-      continue;
-    }
-
-    if (grouped['@reference.read.member'] !== undefined) {
-      const memberNode = nodeIfType(nodeMap['@reference.read.member'], 'member_access_expression');
-      if (memberNode === null || !shouldEmitReadMember(memberNode)) {
-        continue;
-      }
-    }
-
-    // Synthesize `this` / `base` receiver type-bindings on every
-    // instance method-like. Tree-sitter can't cleanly express "the
-    // implicit receiver of a non-static member of a class/struct/
-    // record/interface" via a static `.scm` pattern, so we walk up
-    // the AST in code. Mirrors Python's `self`/`cls` synthesis on
-    // `@scope.function` matches.
-    if (grouped['@scope.function'] !== undefined) {
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
-      out.push(grouped);
-      const fnNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
-      if (fnNode !== null) {
-        for (const synth of synthesizeCsharpReceiverBinding(fnNode)) {
-          out.push(synth);
-        }
-      }
-      continue;
-    }
-
-    // Synthesize arity metadata on function-like declarations so the
-    // registry can narrow overloads (C# relies heavily on this). Mirrors
-    // Python's captures.ts pattern — one anchor per match, so we find
-    // the first tag that matches.
-    const formals = nodeMap['@declaration.type-parameters'];
-    if (formals?.parent && !grouped['@declaration.method']) {
-      const constraints = csharpNullableConstraints(formals.parent);
-      if (constraints) {
-        grouped['@declaration.template-constraints'] = syntheticCapture(
-          '@declaration.template-constraints',
-          formals,
-          JSON.stringify(constraints),
-        );
-      }
-    }
-
-    const declTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
-    if (declTag !== undefined) {
-      const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
-      if (fnNode !== null) {
-        const arity = computeCsharpArityMetadata(fnNode);
-        if (arity.parameterCount !== undefined) {
-          grouped['@declaration.parameter-count'] = syntheticCapture(
-            '@declaration.parameter-count',
-            fnNode,
-            String(arity.parameterCount),
-          );
-        }
-        if (arity.requiredParameterCount !== undefined) {
-          grouped['@declaration.required-parameter-count'] = syntheticCapture(
-            '@declaration.required-parameter-count',
-            fnNode,
-            String(arity.requiredParameterCount),
-          );
-        }
-        if (arity.declaredParameterTypes) {
-          grouped['@declaration.declared-parameter-types'] = syntheticCapture(
-            '@declaration.declared-parameter-types',
-            fnNode,
-            JSON.stringify(arity.declaredParameterTypes),
-          );
-        }
-        if (arity.parameterTypes !== undefined) {
-          grouped['@declaration.parameter-types'] = syntheticCapture(
-            '@declaration.parameter-types',
-            fnNode,
-            JSON.stringify(arity.parameterTypes),
-          );
-        }
-      }
-    }
-
-    // Qualified constructor calls — `new Ns.Foo()`, `new A.B.Foo()`,
-    // `new Ns.Box<int>()` — bind only `@reference.call.constructor.qualified`
-    // with NO `@reference.name`, so the central extractor falls back to the
-    // whole-expression anchor and the reference name becomes the raw
-    // `new Ns.Foo()` text (never resolves). Derive the bare simple-name tail via
-    // the same `terminalTypeNameNode` helper the inheritance synth uses — it
-    // handles qualified_name, a generic tail (`Ns.Box<int>` → `Box`), and
-    // alias_qualified_name (`global::Ns.Foo`). Mirrors Java F35 (#1928).
-    if (
-      grouped['@reference.call.constructor.qualified'] !== undefined &&
-      grouped['@reference.name'] === undefined
-    ) {
-      const qNode = nodeMap['@reference.call.constructor.qualified'];
-      const nameNode = qNode === undefined ? null : terminalTypeNameNode(qNode);
-      if (nameNode !== null) {
-        grouped['@reference.name'] = nodeToCapture('@reference.name', nameNode);
-        const qText = qNode.text.trim();
-        if (qText.length > 0 && qText !== nameNode.text) {
-          grouped['@reference.qualified-name'] = syntheticCapture(
-            '@reference.qualified-name',
-            qNode,
-            qText,
-          );
-        }
-      }
-    }
-
-    // Synthesize `@reference.arity` on every callsite so the
-    // registry's arity filter can narrow overloads. Count the
-    // `argument` named children of the backing `argument_list`.
-    // Python doesn't synthesize this today; C# needs it because the
-    // language has method overloading and the suite asserts overload
-    // resolution.
-    const callTag = (
-      ['@reference.call.free', '@reference.call.member', '@reference.call.constructor'] as const
-    ).find((t) => grouped[t] !== undefined);
-    if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
-      const callNode = nodeIfType(
-        nodeMap[callTag],
-        'invocation_expression',
-        'object_creation_expression',
-      );
-      if (callNode !== null) {
-        const argList = callNode.childForFieldName('arguments');
-        const args =
-          argList === null
-            ? []
-            : argList.namedChildren.filter((c) => c !== null && c.type === 'argument');
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
-          callNode,
-          String(args.length),
-        );
-
-        // Infer argument types from literal nodes so overload
-        // disambiguation can narrow same-arity candidates by param
-        // type. Non-literal arguments emit empty string to indicate
-        // "unknown" — consumers treat unknown as any-match.
-        const argTypes = args.map((arg) => inferArgType(arg!));
-        grouped['@reference.parameter-types'] = syntheticCapture(
-          '@reference.parameter-types',
-          callNode,
-          JSON.stringify(argTypes),
-        );
-      }
-    }
-
-    // Structural receiver chain for a call whose receiver is itself an
-    // expression, so resolution can type it by folding over structure
-    // instead of re-parsing the receiver's source text. Self-gating: a
-    // non-call match, an absent receiver, or a chain with no nameable base
-    // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
-    out.push(grouped);
-
-    // Synthesize primary-constructor declarations on class/record
-    // declarations that carry a `parameter_list` child (C# 12 syntax
-    // `public class User(string name, int age) { ... }` or
-    // `public record Person(string FirstName, string LastName)`).
-    // Legacy `csharpMethodConfig.extractPrimaryConstructor` runs via
-    // the parse phase; the scope-resolution path needs its own emit so
-    // `new User(...)` resolves to a Constructor def in memberByOwner.
-    if (
-      grouped['@declaration.class'] !== undefined ||
-      grouped['@declaration.record'] !== undefined
-    ) {
-      const typeNode = nodeIfType(
-        nodeMap['@declaration.class'] ?? nodeMap['@declaration.record'],
-        'class_declaration',
-        'record_declaration',
-      );
-      if (typeNode !== null) {
-        const synth = synthesizePrimaryConstructor(typeNode);
-        if (synth !== null) out.push(synth);
-      }
-    }
+    extendFileNamespace(grouped, nodeMap, tree.rootNode);
+    appendCsharpMatch(out, grouped, nodeMap, extensionFacts);
   }
 
-  out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode));
+  out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode, extensionFacts));
   out.push(...synthesizeCsharpInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCsharpConstructorInitializerReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS));
 
   return out;
+}
+
+type CaptureGroup = Record<string, Capture>;
+type CaptureNodes = Record<string, SyntaxNode>;
+
+// The grammar stops a file-scoped namespace at its semicolon, but everything
+// that follows it in the compilation unit belongs to the same lexical scope.
+function extendFileNamespace(group: CaptureGroup, nodes: CaptureNodes, root: SyntaxNode): void {
+  const namespace = group['@scope.namespace'];
+  if (!namespace || nodes['@scope.namespace']?.type !== 'file_scoped_namespace_declaration') return;
+  group['@scope.namespace'] = {
+    ...namespace,
+    range: {
+      ...namespace.range,
+      endLine: root.endPosition.row + 1,
+      endCol: root.endPosition.column,
+    },
+  };
+}
+
+function appendWithReceiver(out: CaptureMatch[], group: CaptureGroup, nodes: CaptureNodes): void {
+  synthesizeReceiverChainCapture(group, nodes['@reference.receiver']);
+  out.push(group);
+}
+
+// The source list names the parameters. A separate clause supplies each
+// constraint. Keep only a single, simple nominal bound per parameter.
+function captureScopeBounds(group: CaptureGroup, owner: SyntaxNode | undefined): void {
+  if (!owner) return;
+  const list = owner.namedChildren.find((node) => node.type === 'type_parameter_list');
+  if (!list) return;
+  const bounds = new Map<string, string>();
+  for (const child of owner.namedChildren) {
+    if (child.type !== 'type_parameter_constraints_clause' || child.hasError) continue;
+    const parts = child.namedChildren.filter((node) => node.type !== 'comment');
+    const bound = parts[1]?.childForFieldName('type');
+    if (parts.length === 2 && parts[0].type === 'identifier' && bound?.type === 'identifier')
+      bounds.set(parts[0].text, bound.text);
+  }
+  if (!bounds.size) return;
+  const parameters = list.namedChildren.filter((node) => node.type === 'type_parameter');
+  const entries = parameters.map((node) => {
+    const name = node.childForFieldName('name')?.text ?? node.text;
+    const bound = bounds.get(name);
+    return bound ? `${name}: ${bound}` : name;
+  });
+  group['@scope.type-parameters'] = syntheticCapture(
+    '@scope.type-parameters',
+    list,
+    `<${entries.join(', ')}>`,
+  );
+}
+
+function appendCsharpMatch(
+  out: CaptureMatch[],
+  group: CaptureGroup,
+  nodes: CaptureNodes,
+  facts: ReturnType<typeof beginExtensionFacts>,
+): void {
+  if (group['@import.statement']) {
+    const statement = nodeIfType(nodes['@import.statement'], 'using_directive');
+    const decomposed = statement && splitUsingDirective(statement);
+    if (decomposed) out.push(decomposed);
+    else appendWithReceiver(out, group, nodes);
+    return;
+  }
+  if (group['@reference.read.member']) {
+    const member = nodeIfType(nodes['@reference.read.member'], 'member_access_expression');
+    if (!member || !shouldEmitReadMember(member)) return;
+  }
+  captureScopeBounds(group, nodes['@scope.function'] ?? nodes['@scope.class']);
+  if (group['@scope.function']) {
+    appendWithReceiver(out, group, nodes);
+    const fn = nodeIfType(nodes['@scope.function'], ...FUNCTION_NODE_TYPES);
+    if (fn) out.push(...synthesizeCsharpReceiverBinding(fn));
+    return;
+  }
+  captureDeclarationMetadata(group, nodes);
+  captureQualifiedConstructor(group, nodes);
+  captureCallArguments(group, nodes, facts);
+  appendWithReceiver(out, group, nodes);
+  const declaration = nodes['@declaration.class'] ?? nodes['@declaration.record'];
+  if (!declaration) return;
+  const owner = nodeIfType(declaration, 'class_declaration', 'record_declaration');
+  const primary = owner && synthesizePrimaryConstructor(owner);
+  if (primary) out.push(primary);
+}
+
+function captureDeclarationMetadata(group: CaptureGroup, nodes: CaptureNodes): void {
+  const formals = nodes['@declaration.type-parameters'];
+  if (formals?.parent && !group['@declaration.method']) {
+    const constraints = csharpNullableConstraints(formals.parent);
+    if (constraints)
+      group['@declaration.template-constraints'] = syntheticCapture(
+        '@declaration.template-constraints',
+        formals,
+        JSON.stringify(constraints),
+      );
+  }
+  const tag = FUNCTION_DECL_TAGS.find((t) => group[t] !== undefined);
+  const fn = tag && nodeIfType(nodes[tag], ...FUNCTION_NODE_TYPES);
+  if (!fn) return;
+  const arity = computeCsharpArityMetadata(fn);
+  if (arity.parameterCount !== undefined)
+    group['@declaration.parameter-count'] = syntheticCapture(
+      '@declaration.parameter-count',
+      fn,
+      String(arity.parameterCount),
+    );
+  if (arity.requiredParameterCount !== undefined)
+    group['@declaration.required-parameter-count'] = syntheticCapture(
+      '@declaration.required-parameter-count',
+      fn,
+      String(arity.requiredParameterCount),
+    );
+  if (arity.declaredParameterTypes)
+    group['@declaration.declared-parameter-types'] = syntheticCapture(
+      '@declaration.declared-parameter-types',
+      fn,
+      JSON.stringify(arity.declaredParameterTypes),
+    );
+  if (arity.parameterTypes !== undefined)
+    group['@declaration.parameter-types'] = syntheticCapture(
+      '@declaration.parameter-types',
+      fn,
+      JSON.stringify(arity.parameterTypes),
+    );
+}
+
+// Qualified constructor patterns capture the written type but omit the bare
+// name that the shared lookup needs, including for a generic or global:: tail.
+function captureQualifiedConstructor(group: CaptureGroup, nodes: CaptureNodes): void {
+  const qualified = nodes['@reference.call.constructor.qualified'];
+  if (!qualified || group['@reference.name']) return;
+  const name = terminalTypeNameNode(qualified);
+  if (!name) return;
+  group['@reference.name'] = nodeToCapture('@reference.name', name);
+  const spelling = qualified.text.trim();
+  if (spelling && spelling !== name.text)
+    group['@reference.qualified-name'] = syntheticCapture(
+      '@reference.qualified-name',
+      qualified,
+      spelling,
+    );
 }
 
 /**
@@ -367,9 +312,9 @@ export function emitCsharpScopeCaptures(
  *   - `base(...)` → the enclosing class/record's base type, reduced to its bare
  *     simple name via `terminalTypeNameNode`. C# requires the base class first in
  *     a mixed list (`class C : Base, IFoo`); interface-only lists (`class C : IFoo`)
- *     imply implicit `System.Object` — no `@reference` is emitted when the first
- *     non-builtin base would be an interface-only target (resolution also drops
- *     Interface-typed constructor targets in `free-call-fallback`).
+ *     imply implicit `System.Object`. A capture only records the written name.
+ *     The resolver excludes interfaces from constructor targets once it can
+ *     inspect declarations across files.
  * Arity is attached for overload disambiguation, mirroring `new X(...)`.
  */
 function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): CaptureMatch[] {
@@ -377,39 +322,7 @@ function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): Cap
   walkNamedTree(root, (node) => {
     if (node.type !== 'constructor_initializer') return;
 
-    let kind: 'base' | 'this' | null = null;
-    for (let i = 0; i < node.childCount; i++) {
-      const t = node.child(i)?.type;
-      if (t === 'base' || t === 'this') {
-        kind = t;
-        break;
-      }
-    }
-    if (kind === null) return;
-
-    const enclosingType = findEnclosingTypeDeclaration(node);
-    if (enclosingType === null) return;
-
-    let targetNameNode: SyntaxNode | null = null;
-    if (kind === 'this') {
-      targetNameNode = enclosingType.childForFieldName('name');
-    } else {
-      const baseList = findNamedChild(enclosingType, 'base_list');
-      if (baseList === null) return;
-      // Prefer the first non-builtin entry (idiomatically the base class). When
-      // the list is interface-only (`class C : IFoo`), do not synthesize a
-      // `base(...)` ref — valid C# chains to implicit Object, not IFoo (#2046).
-      let sawNonBuiltin = false;
-      for (const base of baseList.namedChildren) {
-        if (base === null) continue;
-        const n = terminalTypeNameNode(base);
-        if (n === null || isCsharpReservedTypeKeyword(n.text)) continue;
-        sawNonBuiltin = true;
-        targetNameNode = n;
-        break;
-      }
-      if (!sawNonBuiltin) return;
-    }
+    const targetNameNode = initializerTarget(node);
     if (targetNameNode === null) return;
 
     const argList = findNamedChild(node, 'argument_list');
@@ -425,6 +338,28 @@ function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): Cap
     });
   });
   return out;
+}
+
+/** A this-initializer targets the enclosing type. A base-initializer uses
+ * the first non-keyword base name. Resolution filters interface-only lists. */
+function initializerTarget(node: SyntaxNode): SyntaxNode | null {
+  const type = findEnclosingTypeDeclaration(node);
+  if (type === null) return null;
+  for (let i = 0; i < node.childCount; i++) {
+    const keyword = node.child(i)?.type;
+    if (keyword === 'this') return type.childForFieldName('name');
+    if (keyword === 'base') return initializerBaseName(type);
+  }
+  return null;
+}
+
+function initializerBaseName(type: SyntaxNode): SyntaxNode | null {
+  const bases = findNamedChild(type, 'base_list');
+  for (const base of bases?.namedChildren ?? []) {
+    const name = base && terminalTypeNameNode(base);
+    if (name && !isCsharpReservedTypeKeyword(name.text)) return name;
+  }
+  return null;
 }
 
 function findEnclosingTypeDeclaration(node: SyntaxNode): SyntaxNode | null {
@@ -492,12 +427,16 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
   return out;
 }
 
-function synthesizeGenericTypeArgumentReferences(root: SyntaxNode): CaptureMatch[] {
+function synthesizeGenericTypeArgumentReferences(
+  root: SyntaxNode,
+  facts: ExplicitInvocationFacts,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   // Treat all generic type arguments as static type references, including
   // declaration signatures and call-site generic instantiations.
   walkNamedTree(root, (node) => {
     if (node.type !== 'generic_name') return;
+    captureExplicitInvocation(node, facts);
     const args = findNamedChild(node, 'type_argument_list');
     if (args === null) return;
 
@@ -609,20 +548,205 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null
   return m;
 }
 
+function captureCallArguments(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  facts: ReturnType<typeof beginExtensionFacts>,
+): void {
+  if (grouped['@reference.arity']) return;
+  const tag = [
+    '@reference.call.member',
+    '@reference.call.free',
+    '@reference.call.constructor',
+  ].find((kind) => nodes[kind] !== undefined);
+  if (!tag) return;
+  const call = nodes[tag];
+  if (!['invocation_expression', 'object_creation_expression'].includes(call.type)) return;
+  const args =
+    call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type === 'argument') ?? [];
+  const values = args.map(argumentExpression);
+  const types = callArgumentTypes(args, values, grouped[tag].range, facts);
+  grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
+  const positional = args.every((arg) => !arg.childForFieldName('name'));
+  if (positional) {
+    grouped['@reference.parameter-types'] = syntheticCapture(
+      '@reference.parameter-types',
+      call,
+      JSON.stringify(types),
+    );
+  }
+  if (
+    (nodes['@reference.call.member'] || nodes['@reference.call.free']) &&
+    nodes['@reference.name']
+  ) {
+    recordExtensionCall(
+      facts,
+      nodes['@reference.name'],
+      args,
+      types,
+      values,
+      (expr) => {
+        const value = inferExpressionType(expr);
+        return typeof value === 'string' ? value : '';
+      },
+      localReferenceArgument,
+    );
+  }
+  if (positional) captureNumericLiteralShapes(grouped, call, values, types);
+}
+
+function callArgumentTypes(
+  args: readonly SyntaxNode[],
+  expressions: readonly (SyntaxNode | undefined)[],
+  range: Capture['range'],
+  facts: ReturnType<typeof beginExtensionFacts>,
+): string[] {
+  const values = args.map((arg, index) => inferArgType(arg, 0, expressions[index]));
+  const types = values.map((value) => (typeof value === 'string' ? value : ''));
+  if (values.some((value) => typeof value !== 'string')) {
+    const key = positionKey(range);
+    facts.members.calls[key] = values.map((value) => (typeof value === 'string' ? null : value));
+  }
+  return types;
+}
+
+// A newly typed literal and a construction such as new float() can have the
+// same static type but different pre-existing overload evidence.
+function captureNumericLiteralShapes(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  values: readonly (SyntaxNode | undefined)[],
+  types: readonly string[],
+): void {
+  const changed = values.map((node, i) => {
+    if (node?.type === 'real_literal') return types[i] !== 'double';
+    if (node?.type === 'object_creation_expression' || node?.type === 'identifier')
+      return types[i] === 'int' || types[i] === 'long';
+    return node?.type === 'integer_literal' && types[i] !== 'int';
+  });
+  if (!changed.includes(true)) return;
+  const shapes = types.map((type, i) => ({
+    base: type,
+    cv:
+      values[i]?.type === 'object_creation_expression' || values[i]?.type === 'identifier'
+        ? 'none'
+        : 'unknown',
+    pointerDepth: 0,
+    indirection: changed[i] ? 'value' : 'unknown',
+  }));
+  grouped['@reference.parameter-type-classes'] = syntheticCapture(
+    '@reference.parameter-type-classes',
+    call,
+    JSON.stringify(shapes),
+  );
+}
+
 type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootNode'];
 
-/** Infer a C# argument's static type from literal / constructor
- *  patterns. Returns `''` when the arg has no statically-derivable
- *  type (e.g. identifier — would require full type inference). */
-function inferArgType(argNode: SyntaxNode): string {
+/** A real literal's type from its suffix (C# §6.4.5.4): `m` is `decimal`,
+ *  `f` is `float`, and `d` or no suffix is `double`. */
+function realLiteralType(text: string): string {
+  const suffix = text.at(-1)?.toLowerCase();
+  const digits = text.replace(/[fmd]$/iu, '').replaceAll('_', '');
+  if (suffix === 'm') return decimalFits(digits) ? 'decimal' : '';
+  const value = Number(digits);
+  if (suffix === 'f') return Number.isFinite(Math.fround(value)) ? 'float' : '';
+  return Number.isFinite(value) ? 'double' : '';
+}
+
+// Compare decimal magnitudes as decimal digits: a binary double rounds both
+// decimal.MaxValue and its successor to the same value.
+function decimalFits(digits: string): boolean {
+  const [mantissa, exponent = '0'] = digits.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const significant = (whole + fraction).replace(/^0+/u, '');
+  if (!significant) return true;
+  const places = significant.length - fraction.length + Number(exponent);
+  const max = '79228162514264337593543950335';
+  if (places !== max.length) return places < max.length;
+  const leading = significant.slice(0, places).padEnd(places, '0');
+  return leading < max || (leading === max && !/[1-9]/u.test(significant.slice(places)));
+}
+
+const INT_MAX = 2_147_483_647n;
+const UINT_MAX = 4_294_967_295n;
+const LONG_MAX = 9_223_372_036_854_775_807n;
+
+/** The value of an integer literal without its suffix (`0x1F`, `0b101`,
+ *  `1_000`), or `undefined` when it cannot be read. */
+function integerLiteralValue(digits: string): bigint | undefined {
+  try {
+    return BigInt(digits.replaceAll('_', ''));
+  } catch {
+    return undefined;
+  }
+}
+
+/** An integer literal's type (C# §6.4.5.3): the first type its suffix allows
+ *  that can hold its value. No suffix allows `int`, `uint`, `long`, `ulong`;
+ *  `u` allows `uint`, `ulong`; `l` allows `long`, `ulong`; `ul` is `ulong`.
+ *  An unreadable or out-of-range token has no usable type. */
+function integerLiteralType(text: string): string {
+  // Hex and binary digits never include `u` or `l`.
+  const suffix = /[ul]{1,2}$/iu.exec(text)?.[0].toLowerCase() ?? '';
+  const isLong = suffix.includes('l');
+  const isUnsigned = suffix.includes('u');
+  const value = integerLiteralValue(text.slice(0, text.length - suffix.length));
+  if (value === undefined || value > 18_446_744_073_709_551_615n) return '';
+  if (isLong && isUnsigned) return 'ulong';
+  if (value > LONG_MAX) return 'ulong';
+  if (isLong) return 'long';
+  if (value > UINT_MAX) return isUnsigned ? 'ulong' : 'long';
+  if (isUnsigned) return 'uint';
+  return value > INT_MAX ? 'uint' : 'int';
+}
+
+/** Return the static spelling, a member expression for workspace lookup,
+ * or an empty spelling when the argument is opaque to overload ranking. */
+function argumentExpression(arg: SyntaxNode): SyntaxNode | undefined {
+  let value = arg.lastNamedChild;
+  while (value?.type === 'comment') value = value.previousNamedSibling;
+  return value ?? undefined;
+}
+
+function inferArgType(
+  argNode: SyntaxNode,
+  depth = 0,
+  expr = argumentExpression(argNode),
+): ArgumentValue {
+  // A `ref`/`out`/`in` argument matches a mode-prefixed parameter spelling.
+  if (argNode.children.some((c) => !c.isNamed && ARGUMENT_MODES.has(c.type))) return '';
   // `argument > expression` — tree-sitter-c-sharp wraps the value.
-  const expr = argNode.namedChild(0);
-  if (expr === null) return '';
+  if (!expr) return '';
+  return inferExpressionType(expr, depth);
+}
+
+const ARGUMENT_MODES: ReadonlySet<string> = new Set(['ref', 'out', 'in']);
+
+const SPELLED_TYPE_NAMES: ReadonlySet<string> = new Set([
+  'qualified_name',
+  'alias_qualified_name',
+  'generic_name',
+]);
+
+function inferExpressionType(expr: SyntaxNode, depth = 0, asReceiver = false): ArgumentValue {
+  if (depth > 12) return '';
   switch (expr.type) {
+    case 'identifier':
+      return (
+        declaredIdentifierType(expr, depth) ?? {
+          name: canonicalName(expr.text),
+          ...(asReceiver && { typeReceiver: true }),
+        }
+      );
+    case 'invocation_expression':
+      return invocationResult(expr, depth);
+    case 'member_access_expression':
+      return memberExpression(expr, depth);
     case 'integer_literal':
-      return 'int';
+      return integerLiteralType(expr.text);
     case 'real_literal':
-      return 'double';
+      return realLiteralType(expr.text);
     case 'string_literal':
     case 'verbatim_string_literal':
     case 'interpolated_string_expression':
@@ -636,9 +760,389 @@ function inferArgType(argNode: SyntaxNode): string {
       return 'null';
     case 'object_creation_expression': {
       const typeNode = expr.childForFieldName('type');
-      return typeNode?.text ?? '';
+      if (typeNode === null) return '';
+      // Constructions have their written type and do not receive literal conversions.
+      if (typeNode.type === 'predefined_type') return typeNode.text;
+      // `new Right.Item()` and `new List<A>()` keep their qualifier and type
+      // arguments: erased to `Item` or `List`, they would match an `Item` or
+      // `List<B>` parameter of a different type. They are spelled like the
+      // declared parameter types that ranking compares them with.
+      if (SPELLED_TYPE_NAMES.has(typeNode.type)) {
+        return renderCsharpHeritageType(typeNode.text) ?? '';
+      }
+      return csharpTypeSpelling(typeNode);
     }
     default:
       return '';
   }
+}
+
+function invocationResult(node: SyntaxNode, depth: number): ArgumentValue {
+  const callee = node.childForFieldName('function');
+  const list = node.childForFieldName('arguments');
+  if (!callee || !list) return '';
+  const args = list.namedChildren.filter((arg): arg is SyntaxNode => arg?.type === 'argument');
+  if (args.some((arg) => arg.childForFieldName('name'))) return '';
+  // Only a known ordinary argument can prove an inner method applicable.
+  const types = args.map((arg) => {
+    const value = inferArgType(arg, depth + 1);
+    return typeof value === 'string' ? value : '';
+  });
+  const member = memberExpression(callee, depth, types);
+  if (typeof member === 'string') return member;
+  const integers = args.map((arg) => {
+    const value = arg.firstNamedChild;
+    return value?.type === 'integer_literal' ? value.text : null;
+  });
+  return integers.some(Boolean) ? { ...member, integers } : member;
+}
+
+function memberExpression(node: SyntaxNode, depth: number, args?: string[]): ArgumentValue {
+  if (node.type === 'identifier') {
+    // A delegate parameter or local function can hide a member method.
+    if (declaredIdentifierType(node, depth) !== undefined) return '';
+    return { name: canonicalName(node.text), args };
+  }
+  if (node.type !== 'member_access_expression') return '';
+  const name = node.childForFieldName('name');
+  const owner = node.childForFieldName('expression');
+  if (name?.type !== 'identifier' || !owner) return '';
+  const receiver = owner.type === 'this' ? 'this' : inferExpressionType(owner, depth + 1, true);
+  return receiver ? { receiver, name: canonicalName(name.text), args } : '';
+}
+
+/** The parameter-side spelling: simple name, generics and nullability erased. */
+function csharpTypeSpelling(typeNode: SyntaxNode): string {
+  return extractSimpleTypeName(typeNode) ?? typeNode.text.trim();
+}
+
+/** Local and parameter types used as values. Only simple declarations have
+ * an unambiguous spelling here. Numeric variables carry nonconstant evidence. */
+function variableTypeSpelling(
+  typeNode: SyntaxNode | null,
+  value: SyntaxNode | null = null,
+  depth = 0,
+): ArgumentValue {
+  if (typeNode === null) return '';
+  let spelling: ArgumentValue;
+  if (typeNode.type === 'identifier' || typeNode.type === 'predefined_type') {
+    spelling = csharpTypeSpelling(typeNode);
+  } else if (
+    typeNode.type === 'array_type' ||
+    (typeNode.type === 'nullable_type' && typeNode.firstNamedChild?.type === 'array_type') ||
+    (SPELLED_TYPE_NAMES.has(typeNode.type) &&
+      /\b(?:List|ReadOnlySpan|Span)\s*</u.test(typeNode.text))
+  ) {
+    spelling = renderCsharpHeritageType(typeNode.text) ?? '';
+  } else if (typeNode.type !== 'implicit_type') return '';
+  // `var x = new T()` / `var s = "x"`; anything else needs inference.
+  else spelling = value && value.type !== 'identifier' ? inferExpressionType(value, depth + 1) : '';
+  const declaration = typeNode.parent?.parent;
+  if (
+    (spelling === 'int' || spelling === 'long') &&
+    declaration?.type === 'local_declaration_statement' &&
+    declaration.namedChildren.some((child) => child?.type === 'modifier' && child.text === 'const')
+  )
+    return '';
+  return typeof spelling === 'string' && UNTYPED_VARIABLE_SPELLINGS.has(spelling) ? '' : spelling;
+}
+
+const UNTYPED_VARIABLE_SPELLINGS: ReadonlySet<string> = new Set(['null', 'dynamic']);
+
+const CALLABLE_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'method_declaration',
+  'constructor_declaration',
+  'destructor_declaration',
+  'operator_declaration',
+  'conversion_operator_declaration',
+  'local_function_statement',
+  'lambda_expression',
+  'anonymous_method_expression',
+]);
+
+/** Callables that capture the names of the callable enclosing them. */
+const CAPTURING_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'local_function_statement',
+  'lambda_expression',
+  'anonymous_method_expression',
+]);
+
+/** An empty spelling is a claimed but opaque value. Only a genuine lexical
+ * miss may fall back to a member on the enclosing type. */
+function declaredIdentifierType(identifier: SyntaxNode, depth: number): ArgumentValue | undefined {
+  const name = canonicalName(identifier.text);
+  let child: SyntaxNode = identifier;
+  for (let node = identifier.parent; node !== null; child = node, node = node.parent) {
+    const callable = CALLABLE_SCOPE_TYPES.has(node.type);
+    const found = callable
+      ? callableVariableType(node, name)
+      : statementVariableType(node, child, name, identifier.startIndex, depth);
+    if (found !== undefined) return found;
+    if (callable && !CAPTURING_SCOPE_TYPES.has(node.type)) break;
+  }
+  const owner = findEnclosingTypeDeclaration(identifier);
+  const primary = owner && findNamedChild(owner, 'parameter_list');
+  if (primary && parameterTypeOf(primary, name) !== undefined) return '';
+  return name === 'value' ? '' : undefined;
+}
+
+function callableVariableType(scope: SyntaxNode, name: string): ArgumentValue | undefined {
+  const param = parameterTypeOf(scope.childForFieldName('parameters'), name);
+  if (param !== undefined) return param;
+  return shadowNames(scope).has(name) ? '' : undefined;
+}
+
+// Pattern/out variables and local functions can shadow a
+// member. A claim elsewhere in this callable conservatively vetoes the fallback.
+const shadowNamesByTree = new WeakMap<object, Map<number, Set<string>>>();
+const callableAncestors = [...CALLABLE_SCOPE_TYPES];
+function shadowNames(scope: SyntaxNode): ReadonlySet<string> {
+  let scopes = shadowNamesByTree.get(scope.tree);
+  if (!scopes) {
+    scopes = new Map();
+    shadowNamesByTree.set(scope.tree, scopes);
+  }
+  const cached = scopes.get(scope.id);
+  if (cached) return cached;
+  const names = new Set<string>();
+  const claims = scope.descendantsOfType([
+    'declaration_pattern',
+    'declaration_expression',
+    'recursive_pattern',
+    'list_pattern',
+    'parenthesized_variable_designation',
+    'tuple_pattern',
+    'var_pattern',
+    'local_function_statement',
+    'type_parameter',
+  ]);
+  for (const claim of claims) {
+    // A local function claims its own name here, but declarations inside
+    // its body (or a lambda) belong to the nested callable.
+    if (claim.closest(callableAncestors)?.id !== scope.id) continue;
+    const name = claim.childForFieldName('name');
+    const identifiers =
+      name?.type === 'identifier' ? [name] : claim.descendantsOfType('identifier');
+    for (const id of identifiers) names.add(canonicalName(id.text));
+  }
+  scopes.set(scope.id, names);
+  return names;
+}
+
+function rangeName(clause: SyntaxNode): string | undefined {
+  if (clause.type === 'identifier') return canonicalName(clause.text); // select/group ... into
+  if (clause.type === 'from_clause')
+    return canonicalName(clause.childForFieldName('name')?.text ?? '');
+  if (!['let_clause', 'join_clause', 'join_into_clause'].includes(clause.type)) return;
+  const type = clause.childForFieldName('type');
+  const id = clause.namedChildren.find((n) => n.type === 'identifier' && n.id !== type?.id);
+  return id && canonicalName(id.text);
+}
+
+/** A range variable starts after its source. The two keys of a join have
+ * different scopes and a query continuation replaces all prior names. */
+function queryClaims(query: SyntaxNode, use: SyntaxNode, name: string, at: number): boolean {
+  if (use.type === 'join_clause') {
+    const on = use.children.find((part) => part.type === 'on');
+    const equals = use.children.find((part) => part.type === 'equals');
+    if (equals && at >= equals.endIndex) return rangeName(use) === name;
+    if (!on || at < on.endIndex) return false;
+  }
+  let claimed = false;
+  for (const clause of query.namedChildren) {
+    if (clause.id === use.id) break;
+    if (clause.type === 'identifier') claimed = false;
+    const into = clause.type === 'join_clause' && findNamedChild(clause, 'join_into_clause');
+    if (rangeName(into || clause) === name) claimed = true;
+  }
+  return claimed;
+}
+
+/** A variable `node` declares and `use` (a child of `node`) can see. */
+function statementVariableType(
+  node: SyntaxNode,
+  use: SyntaxNode,
+  name: string,
+  at: number,
+  depth: number,
+): ArgumentValue | undefined {
+  switch (node.type) {
+    case 'query_expression':
+      return queryClaims(node, use, name, at) ? '' : undefined;
+    case 'block':
+    case 'switch_section':
+      return localTypeBefore(node, name, at, depth);
+    case 'using_statement':
+      return declarationTypeOf(findNamedChild(node, 'variable_declaration'), name, depth);
+    case 'for_statement':
+      return declarationTypeOf(node.childForFieldName('initializer'), name, depth);
+    case 'foreach_statement':
+      // The iteration variable is in scope in the body, not the collection.
+      return use.id === node.childForFieldName('body')?.id &&
+        canonicalName(node.childForFieldName('left')?.text ?? '') === name
+        ? variableTypeSpelling(node.childForFieldName('type'))
+        : undefined;
+    case 'catch_clause': {
+      const declaration = findNamedChild(node, 'catch_declaration');
+      return declaration &&
+        canonicalName(declaration.childForFieldName('name')?.text ?? '') === name
+        ? variableTypeSpelling(declaration.childForFieldName('type'))
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** A local of block `scope` whose declarator ends before offset `at`. An
+ *  earlier declarator of the same statement counts: `T a = x, b = F(a);`. */
+function localTypeBefore(
+  scope: SyntaxNode,
+  name: string,
+  at: number,
+  depth: number,
+): ArgumentValue | undefined {
+  const local = scopeLocals(scope).get(name);
+  if (!local) return undefined;
+  return local.end <= at ? variableTypeSpelling(local.type, local.value, depth) : '';
+}
+
+interface ScopeLocal {
+  readonly end: number;
+  readonly type: SyntaxNode | null;
+  readonly value: SyntaxNode | null;
+}
+
+type LocalReference = Pick<ExtensionArgument, 'type' | 'storage' | 'integer'>;
+const UNKNOWN_LOCAL: LocalReference = { type: '', storage: 'unknown' };
+
+function localStorageEvidence(local: ScopeLocal, position: number): LocalReference {
+  if (!local.type || local.end > position) return UNKNOWN_LOCAL;
+  const type = local.type.type === 'ref_type' ? local.type.childForFieldName('type') : local.type;
+  const spelling =
+    type?.type === 'implicit_type' && local.value ? inferExpressionType(local.value) : type?.text;
+  const declared = typeof spelling === 'string' ? spelling : '';
+  const storage = local.value ? localStorage(local.type) : 'out-only';
+  const integer = storage === 'invalid' ? constantIntegerValue(declared, local.value) : undefined;
+  return { type: declared, storage, integer };
+}
+
+function callableStorageBoundary(node: SyntaxNode, name: string) {
+  if (parameterTypeOf(node.childForFieldName('parameters'), name) !== undefined) return 'stop';
+  if (shadowNames(node).has(name)) return 'shadowed';
+  return CAPTURING_SCOPE_TYPES.has(node.type) ? 'continue' : 'stop';
+}
+
+/** A local shadows an enclosing field even when its type or assignment state is unknown. */
+function localReferenceArgument(identifier: SyntaxNode): LocalReference | undefined {
+  const name = canonicalName(identifier.text);
+  let child = identifier;
+  for (let node = identifier.parent; node; child = node, node = node.parent) {
+    if (node.type === 'block' || node.type === 'switch_section') {
+      const local = scopeLocals(node).get(name);
+      if (local) return localStorageEvidence(local, identifier.startIndex);
+      continue;
+    }
+    if (CALLABLE_SCOPE_TYPES.has(node.type)) {
+      const boundary = callableStorageBoundary(node, name);
+      if (boundary === 'shadowed') return UNKNOWN_LOCAL;
+      if (boundary !== 'continue') break;
+    } else if (statementVariableType(node, child, name, identifier.startIndex, 0) !== undefined) {
+      return UNKNOWN_LOCAL;
+    }
+  }
+  return undefined;
+}
+
+/** Locals per block, built once per block so each argument lookup is a map
+ *  read rather than a scan of the statements before it. */
+const scopeLocalsByTree = new WeakMap<object, Map<number, ReadonlyMap<string, ScopeLocal>>>();
+
+function scopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
+  let byScope = scopeLocalsByTree.get(scope.tree);
+  if (byScope === undefined) {
+    byScope = new Map();
+    scopeLocalsByTree.set(scope.tree, byScope);
+  }
+  let locals = byScope.get(scope.id);
+  if (locals === undefined) {
+    locals = collectScopeLocals(scope);
+    byScope.set(scope.id, locals);
+  }
+  return locals;
+}
+
+function collectScopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
+  const locals = new Map<string, ScopeLocal>();
+  for (const statement of scope.namedChildren) {
+    if (statement?.type !== 'local_declaration_statement') continue;
+    const declaration = findNamedChild(statement, 'variable_declaration');
+    if (declaration !== null) addDeclaredLocals(declaration, locals);
+  }
+  return locals;
+}
+
+function addDeclaredLocals(declaration: SyntaxNode, locals: Map<string, ScopeLocal>): void {
+  for (const declarator of declaration.namedChildren) {
+    if (declarator?.type !== 'variable_declarator') continue;
+    const identifier = declarator.childForFieldName('name');
+    const spelling = identifier?.text;
+    const name = spelling && canonicalName(spelling);
+    // C# forbids redeclaring a local in one block (CS0128): first wins.
+    if (name === undefined || locals.has(name)) continue;
+    locals.set(name, {
+      end: declarator.endIndex,
+      type: declaration.childForFieldName('type'),
+      value: declarator.lastNamedChild?.id === identifier?.id ? null : declarator.lastNamedChild,
+    });
+  }
+}
+
+function declarationTypeOf(
+  declaration: SyntaxNode | null,
+  name: string,
+  depth: number,
+): ArgumentValue | undefined {
+  if (declaration?.type !== 'variable_declaration') return undefined;
+  for (const declarator of declaration.namedChildren) {
+    if (declarator?.type !== 'variable_declarator') continue;
+    const declared = declarator.childForFieldName('name');
+    if (declared === null || canonicalName(declared.text) !== name) continue;
+    const value = declarator.lastNamedChild;
+    return variableTypeSpelling(
+      declaration.childForFieldName('type'),
+      value === null || value.id === declared.id ? null : value,
+      depth,
+    );
+  }
+  return undefined;
+}
+
+function parameterTypeOf(parameters: SyntaxNode | null, name: string): ArgumentValue | undefined {
+  if (parameters === null) return undefined;
+  // `x => ...` — a single implicitly typed parameter.
+  if (parameters.type === 'implicit_parameter' || parameters.type === 'identifier') {
+    return canonicalName(parameters.text) === name ? '' : undefined;
+  }
+  for (const parameter of parameters.namedChildren) {
+    const found = parameter === null ? undefined : singleParameterType(parameter, name);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function singleParameterType(parameter: SyntaxNode, name: string): ArgumentValue | undefined {
+  // `params T[] name` sits bare in the parameter list.
+  if (parameter.type === 'identifier')
+    return canonicalName(parameter.text) === name ? '' : undefined;
+  if (
+    parameter.type !== 'parameter' ||
+    canonicalName(parameter.childForFieldName('name')?.text ?? '') !== name
+  ) {
+    return undefined;
+  }
+  // A `ref`/`out`/`in` modifier says how callers pass the argument (`ref x`,
+  // already untyped in `inferArgType`); in the body the parameter has its
+  // declared type. An untyped lambda parameter has no type node.
+  return variableTypeSpelling(parameter.childForFieldName('type'));
 }

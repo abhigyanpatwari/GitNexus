@@ -422,6 +422,10 @@ interface LanguageProviderConfig {
    */
   readonly preprocessSource?: (sourceText: string, filePath: string) => string;
 
+  /** Recover a grammar ambiguity from a degraded tree. A replacement must
+   * preserve the original source text and offsets for every reported node. */
+  readonly recoverParseTree?: (tree: Parser.Tree, sourceText: string) => Parser.Tree;
+
   /** Buffer whose coordinates appear in reference-edge identities, when they
    * are not original-file coordinates. The ingestion guard checks bounds in
    * this buffer but reports original source provenance as unverified.
