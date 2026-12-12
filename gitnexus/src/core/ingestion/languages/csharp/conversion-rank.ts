@@ -43,7 +43,7 @@ const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['long', new Set(['ulong'])],
 ]);
 
-/** Closed predefined types: no user-defined conversion can involve them. */
+/** Conversions between two of these predefined types follow the built-in rules. */
 export function isClosedPredefined(type: string): boolean {
   return IMPLICIT_NUMERIC.has(type) || type === 'bool' || type === 'string';
 }

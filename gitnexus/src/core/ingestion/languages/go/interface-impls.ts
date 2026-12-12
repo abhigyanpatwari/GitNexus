@@ -984,12 +984,9 @@ function collectStructMethodEntries(
  *  and ambiguity rules the selector spec defines. */
 function promoteEntries(target: MutableMethodSetEntries, source: MutableMethodSetEntries): void {
   for (const [methodName, entry] of source) {
-    if (entry.ambiguous) continue;
-    mergePromotedMethodEntry(target, methodName, {
-      overloads: entry.overloads,
-      depth: entry.depth + 1,
-      ambiguous: false,
-    });
+    // A field or a same-depth conflict blocks a sibling method at the next
+    // embedding level too. Discard it only when materializing the final set.
+    mergePromotedMethodEntry(target, methodName, { ...entry, depth: entry.depth + 1 });
   }
 }
 
@@ -1001,7 +998,8 @@ function filterValueReceiverMethods(methods: MethodSet | undefined): MutableMeth
     const valueOnly = overloads.filter(
       (def) => (def as GoMethodDefinition).goReceiverKind !== 'pointer',
     );
-    if (valueOnly.length > 0) out.set(name, valueOnly);
+    // Fields and pointer-only methods still shadow deeper methods of T.
+    out.set(name, valueOnly);
   }
   return out;
 }

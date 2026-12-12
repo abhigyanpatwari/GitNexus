@@ -3,6 +3,7 @@ import { isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity } from './native-integers.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 import { arrayConversion } from './array-conversions.js';
+import { utf8StringLiteral } from './constructor-collections.js';
 
 /** C# expands only a single-dimensional, zero-based outer array. Nullable
  * reference annotations on array ranks do not change the element type. */
@@ -24,6 +25,7 @@ export function normalSpanArgument(
   lookup: (type: string) => FrameworkSpan | undefined,
 ): boolean {
   if (type === 'default' || type === 'null') return true;
+  if (type === utf8StringLiteral) return target.readOnly && target.element === 'byte';
   const array = csharpArraySuffix(type);
   if (array)
     return array.ranks.length === 1 && array.ranks[0] === '[]' && array.element === target.element;

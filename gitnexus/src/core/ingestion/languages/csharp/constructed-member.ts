@@ -43,6 +43,16 @@ function valueArgument(identity: string, nullable: boolean): KnownTypeArgument {
   return nullable ? { identity: identity + '?', kind: 'nullable' } : { identity, kind: 'value' };
 }
 
+/** Binding facts retain source escaping in the compact "whereT:..." spelling. */
+function typeParameterConstraint(clause: string) {
+  const colon = clause.indexOf(':');
+  if (!clause.startsWith('where') || colon <= 'where'.length) return undefined;
+  return {
+    parameter: canonicalName(clause.slice('where'.length, colon)),
+    requirements: clause.slice(colon + 1).split(','),
+  };
+}
+
 /** An open type parameter still has an identity. Its declaration also decides
  * whether a reference/value constraint or a null argument can be proved. */
 function parameterArgument(
@@ -52,13 +62,11 @@ function parameterArgument(
   scopes: ScopeResolutionIndexes,
 ): KnownTypeArgument | undefined {
   const clauses = invocationFacts(parameter.owner, scopes)?.constraints;
-  if (clauses?.includes('where' + name + ':struct'))
-    return valueArgument(parameter.identity, nullable);
-  if (
-    clauses?.some(
-      (clause) => clause === 'where' + name + ':class' || clause === 'where' + name + ':class?',
-    )
-  )
+  const key = canonicalName(name);
+  const bound = clauses?.map(typeParameterConstraint).find((c) => c?.parameter === key)
+    ?.requirements[0];
+  if (bound === 'struct') return valueArgument(parameter.identity, nullable);
+  if (bound === 'class' || bound === 'class?')
     return { identity: parameter.identity, kind: 'reference' };
   return nullable ? undefined : { identity: parameter.identity, kind: 'parameter' };
 }
@@ -130,17 +138,14 @@ function constraintFit(
   args: readonly KnownTypeArgument[],
   scopes: ScopeResolutionIndexes,
 ): Fit {
-  const colon = clause.indexOf(':');
-  if (colon < 0) return 'unknown';
+  const constraint = typeParameterConstraint(clause);
+  if (!constraint) return 'unknown';
   const index =
-    part.typeParameters?.findIndex((p) => 'where' + p.name === clause.slice(0, colon)) ?? -1;
+    part.typeParameters?.findIndex((p) => canonicalName(p.name) === constraint.parameter) ?? -1;
   const type = args[index];
   if (!type || type.kind === 'parameter') return 'unknown';
   const fits = new Set(
-    clause
-      .slice(colon + 1)
-      .split(',')
-      .map((requirement) => requiredTypeFit(requirement, type, part, scopes)),
+    constraint.requirements.map((requirement) => requiredTypeFit(requirement, type, part, scopes)),
   );
   if (fits.has('no')) return 'no';
   return fits.has('unknown') ? 'unknown' : 'yes';

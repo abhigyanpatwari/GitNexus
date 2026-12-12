@@ -3,10 +3,19 @@
  * checked against rustc 1.100.1 locally. Each row asserts all graph targets
  * of the indicated relationship kind from a specific source ID.
  */
-import { after, before, describe, expect, it, mock } from '../support/fixtures.js';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
+import {
+  after,
+  before,
+  describe,
+  expect,
+  it,
+  mock,
+  useFixture,
+  type PipelineResult,
+} from '../support/fixtures.js';
 import { isRustCargoTargetConfig } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import { rustScopeResolver } from '../../../../src/core/ingestion/languages/rust/scope-resolver.js';
-import { useFixture, type PipelineResult } from '../support/fixtures.js';
 
 type Files = Record<string, string>;
 type Mode = 'cargo' | 'layout' | 'fallback';
@@ -41,7 +50,7 @@ function targets(result: PipelineResult, kind: 'CALLS' | 'USES' | 'IMPORTS', sou
   for (const edge of result.graph.iterRelationshipsByType(kind)) {
     if (edge.sourceId === sourceId) ids.add(edge.targetId);
   }
-  return [...ids].sort();
+  return [...ids].sort(compareCodeUnits);
 }
 
 const G1A: Files = {

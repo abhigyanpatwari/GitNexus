@@ -13,6 +13,7 @@
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 import { swiftIndexedArraySpelling } from './array-spelling.js';
+import { unparenthesize } from './tuple-type.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalName, SWIFT_TYPE_IDENT } from './identifiers.js';
 
@@ -151,9 +152,9 @@ export function swiftIndexedTypeName(type: string): string | undefined {
   // Read the same nested wrappers as the element lookup before testing the name.
   const array = swiftIndexedArraySpelling(type);
   if (array) return array.arrayHead === 'Array' ? 'Array' : undefined;
-  let container = type.trim();
+  let container = unparenthesize(type);
   while (container.endsWith('?') || container.endsWith('!')) {
-    container = container.slice(0, -1).trimEnd();
+    container = unparenthesize(container.slice(0, -1));
   }
   const name = INDEXED_TYPE_SPELLING.exec(container)?.[1]?.split('.').map(canonicalName).join('.');
   if (name === undefined || name.startsWith('Swift.')) return undefined;

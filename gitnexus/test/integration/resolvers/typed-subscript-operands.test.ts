@@ -514,6 +514,25 @@ function missing(xs: User[], k: string) { return xs[k].marker }
   });
 });
 
+describe('value-only global Array in an embedded program', () => {
+  const result = useFixture('vue-array-value', {
+    'App.vue': `<script lang="ts">
+export {};
+declare global { var Array: ArrayConstructor }
+class User { marker = 1 }
+function numeric(xs: User[]) { return xs[0].marker }
+function missing(xs: User[], k: string) { return xs[k].marker }
+</script>`,
+    'tsconfig.json': '{"compilerOptions":{"strict":true}}',
+  });
+  it('keeps the built-in index signature when the global value is redeclared', () => {
+    const reads = getRelationships(result(), 'ACCESSES').filter(
+      ({ rel }) => rel.targetId === 'Property:App.vue:User.marker',
+    );
+    expect(reads.map(({ source }) => source)).toEqual(['numeric']);
+  });
+});
+
 describe('global Array augmentation in an embedded program', () => {
   const result = useFixture('vue-global-array', {
     'App.vue': `<script lang="ts">

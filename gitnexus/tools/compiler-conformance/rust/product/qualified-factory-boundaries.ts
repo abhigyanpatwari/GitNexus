@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
 import { TransitionalScopeTree } from '../../../../src/storage/scope-index-store.js';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 
 describe('Rust qualified factory boundaries', () => {
   it('keeps an alias type parameter out of the enclosing module', { timeout: 120000 }, async () => {
@@ -20,7 +21,9 @@ describe('Rust qualified factory boundaries', () => {
           result.graph.getNode(edge.sourceId)?.properties.name === 'caller',
       );
       expect(
-        calls.map((edge) => result.graph.getNode(edge.targetId)?.properties.name).sort(),
+        calls
+          .map((edge) => result.graph.getNode(edge.targetId)?.properties.name ?? '')
+          .sort(compareCodeUnits),
       ).toEqual(['m', 'make']);
     } finally {
       await fs.rm(root, { recursive: true, force: true });

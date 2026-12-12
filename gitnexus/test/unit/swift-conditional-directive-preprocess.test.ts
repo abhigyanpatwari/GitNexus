@@ -7,6 +7,19 @@ import {
 } from '../../src/core/ingestion/languages/swift/conditional-directive-preprocess.js';
 
 it.each([
+  ['#if false', 'func excluded() {}'],
+  ['#if DEBUG\n#if false', 'func excluded() {}'],
+  ['#if true\nfunc live() {}\n#else', 'func excluded() {}'],
+  ['#if DEBUG\n#elseif false', 'func excluded() {}'],
+])('keeps impossible branches inactive through end of file after %s', (prefix, body) => {
+  const source = prefix + '\n' + body;
+  const last = source.split('\n').length;
+  expect(swiftInactiveLines(source).has(last)).toBe(true);
+  expect(swiftConditionalLines(source).has(last)).toBe(false);
+  expect(preprocessSwiftConditionalDirectives(source)).toBe(source);
+});
+
+it.each([
   ['false', 'DEBUG'],
   ['DEBUG', 'false'],
 ])(

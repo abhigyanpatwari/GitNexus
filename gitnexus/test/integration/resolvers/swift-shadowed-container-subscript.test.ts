@@ -387,6 +387,22 @@ func check(_ table: Table) { table[0].save() }`,
       nested: 'public',
       visible: true,
     },
+    {
+      name: 'a generic parameter confined to an unrelated function',
+      header: 'import Coll\nfunc unrelated<Shelf>(_ value: Shelf) {}',
+      root: 'public',
+      nested: 'public',
+      visible: true,
+    },
+    {
+      name: 'an enclosing generic parameter hiding the imported root',
+      header:
+        'import Coll\nprotocol Owner { associatedtype Table: Collection where Table.Index == Int, Table.Element == Wrong }',
+      signature: 'check<Shelf: Owner>(_ value: Shelf.Table, _: Shelf)',
+      root: 'public',
+      nested: 'public',
+      visible: false,
+    },
     { name: 'missing module import', header: '', root: 'public', nested: 'public', visible: false },
     {
       name: 'internal enclosing type',
@@ -402,7 +418,7 @@ func check(_ table: Table) { table[0].save() }`,
       nested: 'internal',
       visible: false,
     },
-  ].map(({ name, header, root, nested, visible }) => ({
+  ].map(({ name, header, signature = 'check(_ value: Shelf.Table)', root, nested, visible }) => ({
     name: 'nested table imported from a separate target with ' + name,
     files: {
       'Package.swift': swiftPackage({ Coll: [], Use: ['Coll'] }),
@@ -413,13 +429,13 @@ ${root} struct Shelf {
     ${nested} struct Table { public subscript(_ i: Int) -> Entry { Entry() } }
 }`,
       'Sources/Use/Caller.swift': `${header}
-func check(_ value: Shelf.Table) { value[0].save() }`,
+func ${signature} { value[0].save() }`,
     },
     rows: [
       {
         source: 'check',
         targets: visible ? ['Function:Sources/Coll/Model.swift:Entry.save#0'] : [],
-        drops: visible ? [] : ['Sources/Use/Caller.swift:2'],
+        drops: visible ? [] : ['Sources/Use/Caller.swift:' + (header.split('\n').length + 1)],
         why: 'both names in Shelf.Table must be visible in the caller module',
       },
     ],

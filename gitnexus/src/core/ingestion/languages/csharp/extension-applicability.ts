@@ -26,6 +26,7 @@ import {
 } from './identifiers.js';
 import { argumentConversionType, conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
+import { utf8StringLiteral } from './constructor-collections.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
 import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
@@ -321,6 +322,21 @@ function typeObjectFit(operand: string, parameter: string, ctx: CallContext): Fi
   return file && names?.runtimeTypeAt(type, file, ctx.declaration) ? 'yes' : 'unknown';
 }
 
+function spanArgumentFit(
+  arg: ExtensionArgument,
+  param: ExtensionParameter,
+  type: string,
+  ctx: CallContext,
+): Fit | undefined {
+  const literal = arg.type === utf8StringLiteral;
+  if (!literal && !(param.variadic && type === param.type && type.includes('Span'))) return;
+  const span = spanTypeAt(type, ctx.declaration, ctx.scopes);
+  if (!span) return literal ? 'no' : undefined;
+  if (normalSpanArgument(arg.type, span, (t) => spanTypeAt(t, ctx.caller, ctx.scopes)))
+    return 'yes';
+  return literal ? 'no' : 'unknown';
+}
+
 function argumentFit(
   arg: ExtensionArgument,
   param: ExtensionParameter,
@@ -348,15 +364,11 @@ function argumentFit(
     !isNativeInteger(target)
   )
     return 'yes';
-  if (param.variadic && type === param.type && type.includes('Span')) {
-    const span = spanTypeAt(type, ctx.declaration, ctx.scopes);
-    if (span)
-      return normalSpanArgument(arg.type, span, (t) => spanTypeAt(t, ctx.caller, ctx.scopes))
-        ? 'yes'
-        : 'unknown';
-  }
   return (
-    arrayConversion(arg.type, type, ctx) ?? builtinFit(arg, type) ?? nominalFit(arg, type, ctx)
+    spanArgumentFit(arg, param, type, ctx) ??
+    arrayConversion(arg.type, type, ctx) ??
+    builtinFit(arg, type) ??
+    nominalFit(arg, type, ctx)
   );
 }
 

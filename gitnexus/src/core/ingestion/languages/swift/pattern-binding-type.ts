@@ -11,6 +11,7 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { stripSwiftTypePreservingDecoration } from './interpret.js';
 import { swiftArraySpelling } from './array-spelling.js';
+import { tupleParts, unparenthesize } from './tuple-type.js';
 import { swiftElementClosureCallee, swiftInitializerType } from './binding-initializer.js';
 import { findEnclosingTypeDeclaration } from './receiver-binding.js';
 
@@ -20,7 +21,6 @@ export type WrittenTypeLookup = (name: string) => string | undefined;
 const OPTIONAL_ELEMENT_MEMBERS = new Set(['first', 'last']);
 /** A name, qualified name or array sugar, optionally optional: what a binding can carry. */
 const PLAIN_TYPE = /^[[\]\w.]+[?!]?$/;
-const LABEL = /^\w+\s*:\s*/;
 
 /** The lexical nominal path, including a qualified extension such as Outer.Inner. */
 function nominalPath(owner: SyntaxNode): string {
@@ -107,32 +107,6 @@ function elementOf(type: string | undefined): string | undefined {
 
 function contains(node: SyntaxNode, inner: SyntaxNode): boolean {
   return node.startIndex <= inner.startIndex && inner.endIndex <= node.endIndex;
-}
-
-/** The comma-separated parts of a parenthesised type, or undefined when it is not one. */
-function tupleParts(type: string): string[] | undefined {
-  const text = type.trim();
-  if (!text.startsWith('(') || !text.endsWith(')')) return undefined;
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 1;
-  for (const [i, ch] of text.split('').entries()) {
-    if (ch === '(' || ch === '[' || ch === '<') depth++;
-    else if (ch === ')' || ch === ']' || (ch === '>' && text[i - 1] !== '-')) depth--;
-    if (depth === 0 && i < text.length - 1) return undefined; // `(A) -> (B)` is no tuple
-    if (depth === 1 && ch === ',') {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start, -1));
-  return parts.map((part) => part.trim().replace(LABEL, ''));
-}
-
-/** `([User])` is `[User]`; a real tuple or anything else is kept as written. */
-function unparenthesize(type: string): string {
-  const parts = tupleParts(type);
-  return parts?.length === 1 ? unparenthesize(parts[0]) : type.trim();
 }
 
 /** A written qualifier can name a nominal owner, including a qualified extension.

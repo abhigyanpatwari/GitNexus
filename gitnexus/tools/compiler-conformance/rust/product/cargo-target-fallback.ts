@@ -1,9 +1,30 @@
-import { describe, expect, it } from '../support/fixtures.js';
+import {
+  describe,
+  expect,
+  it,
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+} from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from '../support/fixtures.js';
 import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
+
+async function analyzeTarget(files: Record<string, string>, expectConfig?: boolean) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-target-'));
+  try {
+    writeFixtureRepo(dir, files);
+    if (expectConfig !== undefined) {
+      const targets = await loadRustCargoTargets(dir);
+      if (expectConfig) expect(targets).toBeDefined();
+      else expect(targets).toBeUndefined();
+    }
+    return await runPipelineFromRepo(dir, () => {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
 
 describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
   it.each([
@@ -30,87 +51,63 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
   ] as const)(
     'resolves only the declarations supplied by an inline %s',
     async (_label, sources, imported, expected) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-reexport-abstention-'));
-      try {
-        writeFixtureRepo(dir, {
-          'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-          ...sources,
-          'src/unrelated.rs': 'pub fn helper() {}',
-          'tests/caller.rs': `use ${imported}; pub fn caller() { helper(); }`,
-        });
-        const result = await runPipelineFromRepo(dir, () => {});
-        expect(
-          [...result.graph.iterRelationships()]
-            .filter((r) => r.type === 'CALLS' && r.sourceId === 'Function:tests/caller.rs:caller')
-            .map((r) => r.targetId),
-        ).toEqual(expected);
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
+      const result = await analyzeTarget({
+        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+        ...sources,
+        'src/unrelated.rs': 'pub fn helper() {}',
+        'tests/caller.rs': `use ${imported}; pub fn caller() { helper(); }`,
+      });
+      expect(
+        [...result.graph.iterRelationships()]
+          .filter((r) => r.type === 'CALLS' && r.sourceId === 'Function:tests/caller.rs:caller')
+          .map((r) => r.targetId),
+      ).toEqual(expected);
     },
   );
 
   it.each(['other', 'wanted'] as const)(
     'keeps named imports within the explicit re-export module: %s',
     async (exportedFrom) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-reexport-identity-'));
-      try {
-        const reexport = 'pub use crate::source::helper;';
-        writeFixtureRepo(dir, {
-          'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-          'src/lib.rs': `pub mod source; pub mod other { ${exportedFrom === 'other' ? reexport : ''} } pub mod wanted { ${exportedFrom === 'wanted' ? reexport : ''} }`,
-          'src/source.rs': 'pub fn helper() {}',
-          'tests/caller.rs': 'use demo::wanted::helper; pub fn caller() { helper(); }',
-        });
-        const result = await runPipelineFromRepo(dir, () => {});
-        const calls = getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        );
-        expect(calls.map((edge) => edge.targetFilePath)).toEqual(
-          exportedFrom === 'wanted' ? ['src/source.rs'] : [],
-        );
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
+      const reexport = 'pub use crate::source::helper;';
+      const result = await analyzeTarget({
+        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+        'src/lib.rs': `pub mod source; pub mod other { ${exportedFrom === 'other' ? reexport : ''} } pub mod wanted { ${exportedFrom === 'wanted' ? reexport : ''} }`,
+        'src/source.rs': 'pub fn helper() {}',
+        'tests/caller.rs': 'use demo::wanted::helper; pub fn caller() { helper(); }',
+      });
+      const calls = getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      );
+      expect(calls.map((edge) => edge.targetFilePath)).toEqual(
+        exportedFrom === 'wanted' ? ['src/source.rs'] : [],
+      );
     },
   );
 
   it('names the inline declaration even when the file root has a homonym', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-inline-homonym-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-        'src/lib.rs': 'pub fn helper() {} pub mod nested { pub fn helper() {} }',
-        'tests/caller.rs': 'use demo::nested::helper; pub fn caller() { helper(); }',
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(
-        [...result.graph.iterRelationships()]
-          .filter((r) => r.type === 'CALLS' && r.sourceId === 'Function:tests/caller.rs:caller')
-          .map((r) => r.targetId),
-      ).toEqual(['Function:src/lib.rs:nested.helper']);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+      'src/lib.rs': 'pub fn helper() {} pub mod nested { pub fn helper() {} }',
+      'tests/caller.rs': 'use demo::nested::helper; pub fn caller() { helper(); }',
+    });
+    expect(
+      [...result.graph.iterRelationships()]
+        .filter((r) => r.type === 'CALLS' && r.sourceId === 'Function:tests/caller.rs:caller')
+        .map((r) => r.targetId),
+    ).toEqual(['Function:src/lib.rs:nested.helper']);
   });
 
   it('does not bypass a local alias with a same-named Cargo library', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-named-shadow-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-        'src/lib.rs': 'pub fn helper() {}',
-        'tests/caller.rs': 'pub fn caller() { use missing as demo; use demo::helper; helper(); }',
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(
-        getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        ),
-      ).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+      'src/lib.rs': 'pub fn helper() {}',
+      'tests/caller.rs': 'pub fn caller() { use missing as demo; use demo::helper; helper(); }',
+    });
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toEqual([]);
   });
 
   it.each([
@@ -122,22 +119,16 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
     ['use ::demo as demo; use demo::nested::*;', true],
     ['use b as a; use a as b; use a::*;', false],
   ] as const)('matches inline modules within a Cargo root: %s', async (source, allowed) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-inline-root-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-        'src/lib.rs': 'pub mod nested { pub fn helper() {} }',
-        'tests/caller.rs': `${source} pub fn caller() { helper(); }`,
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(
-        getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        ),
-      ).toHaveLength(allowed ? 1 : 0);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+      'src/lib.rs': 'pub mod nested { pub fn helper() {} }',
+      'tests/caller.rs': `${source} pub fn caller() { helper(); }`,
+    });
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toHaveLength(allowed ? 1 : 0);
   });
 
   it.each([
@@ -149,65 +140,47 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       'demo',
     ],
   ])('preserves same-file re-export evidence: %s', async (library, imported) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-reexport-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-        'src/lib.rs': library,
-        'tests/caller.rs': `use ${imported}::*; pub fn caller() { helper(); }`,
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(
-        getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        ),
-      ).toHaveLength(1);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+      'src/lib.rs': library,
+      'tests/caller.rs': `use ${imported}::*; pub fn caller() { helper(); }`,
+    });
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toHaveLength(1);
   });
 
   it.each(['tests/fmt.rs', 'benches/fmt.rs', 'examples/fmt.rs'])(
     'uses Cargo root identity for the nonempty file stem %s',
     async (target) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-root-stem-'));
-      try {
-        writeFixtureRepo(dir, {
-          'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n',
-          'src/lib.rs': 'use std::fmt::*; pub fn caller() { helper(); }',
-          [target]: 'pub fn helper() {}',
-        });
-        const result = await runPipelineFromRepo(dir, () => {});
-        expect(result.graph.getNode(`Function:${target}:helper`)).toBeDefined();
-        expect(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'caller' && edge.target === 'helper',
-          ),
-        ).toEqual([]);
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
-    },
-  );
-
-  it('recognizes a custom library entry file as the imported crate root', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-custom-root-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml':
-          '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="library/entry.rs"\n',
-        'library/entry.rs': 'pub fn helper() {}',
-        'tests/caller.rs': 'use demo::*; pub fn caller() { helper(); }',
+      const result = await analyzeTarget({
+        'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n',
+        'src/lib.rs': 'use std::fmt::*; pub fn caller() { helper(); }',
+        [target]: 'pub fn helper() {}',
       });
-      const result = await runPipelineFromRepo(dir, () => {});
+      expect(result.graph.getNode(`Function:${target}:helper`)).toBeDefined();
       expect(
         getRelationships(result, 'CALLS').filter(
           (edge) => edge.source === 'caller' && edge.target === 'helper',
         ),
-      ).toHaveLength(1);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+      ).toEqual([]);
+    },
+  );
+
+  it('recognizes a custom library entry file as the imported crate root', async () => {
+    const result = await analyzeTarget({
+      'Cargo.toml':
+        '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="library/entry.rs"\n',
+      'library/entry.rs': 'pub fn helper() {}',
+      'tests/caller.rs': 'use demo::*; pub fn caller() { helper(); }',
+    });
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toHaveLength(1);
   });
 
   it.each([
@@ -217,67 +190,49 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
   ] as const)(
     'keeps crate identity for a file shared as both module and target: %s',
     async (source, allowed) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-shared-root-'));
-      try {
-        writeFixtureRepo(dir, {
-          'Cargo.toml': '[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n',
-          'src/lib.rs': '#[path="../tests/shared.rs"] pub mod shared;',
-          'tests/shared.rs': 'pub fn helper() {}',
-          'examples/caller.rs': `${source} pub fn caller() { helper(); }`,
-        });
-        const result = await runPipelineFromRepo(dir, () => {});
-        expect(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'caller' && edge.target === 'helper',
-          ),
-        ).toHaveLength(allowed ? 1 : 0);
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
+      const result = await analyzeTarget({
+        'Cargo.toml': '[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n',
+        'src/lib.rs': '#[path="../tests/shared.rs"] pub mod shared;',
+        'tests/shared.rs': 'pub fn helper() {}',
+        'examples/caller.rs': `${source} pub fn caller() { helper(); }`,
+      });
+      expect(
+        getRelationships(result, 'CALLS').filter(
+          (edge) => edge.source === 'caller' && edge.target === 'helper',
+        ),
+      ).toHaveLength(allowed ? 1 : 0);
     },
   );
 
   it.each(['use std::fmt::*;', 'use target_boundary::nested::*;', 'use std::helper;'])(
     'an unrelated import cannot reach a binary-root helper: %s',
     async (source) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-unrelated-glob-'));
-      try {
-        writeFixtureRepo(dir, {
-          'Cargo.toml': '[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n',
-          'src/lib.rs': `${source} pub fn caller() { helper(); }`,
-          'src/main.rs': 'pub fn helper() {}',
-        });
-        const result = await runPipelineFromRepo(dir, () => {});
-        expect(result.graph.getNode('Function:src/main.rs:helper')).toBeDefined();
-        expect(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'caller' && edge.target === 'helper',
-          ),
-        ).toEqual([]);
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
-    },
-  );
-
-  it('an unrelated import cannot revive a rejected crate-root candidate', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-unrelated-'));
-    try {
-      writeFixtureRepo(dir, {
+      const result = await analyzeTarget({
         'Cargo.toml': '[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n',
-        'src/lib.rs': 'use crate::helper; use std::fmt; pub fn caller() { helper(); }',
+        'src/lib.rs': `${source} pub fn caller() { helper(); }`,
         'src/main.rs': 'pub fn helper() {}',
       });
-      const result = await runPipelineFromRepo(dir, () => {});
       expect(result.graph.getNode('Function:src/main.rs:helper')).toBeDefined();
       expect(
         getRelationships(result, 'CALLS').filter(
           (edge) => edge.source === 'caller' && edge.target === 'helper',
         ),
       ).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    },
+  );
+
+  it('an unrelated import cannot revive a rejected crate-root candidate', async () => {
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n',
+      'src/lib.rs': 'use crate::helper; use std::fmt; pub fn caller() { helper(); }',
+      'src/main.rs': 'pub fn helper() {}',
+    });
+    expect(result.graph.getNode('Function:src/main.rs:helper')).toBeDefined();
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toEqual([]);
   });
 
   it.each([
@@ -285,23 +240,19 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
     'use target_boundary::*;',
     'use target_boundary as api; use api::*;',
   ])('preserves an explicit library import from an integration target: %s', async (source) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-library-'));
-    try {
-      writeFixtureRepo(dir, {
+    const result = await analyzeTarget(
+      {
         'Cargo.toml': '[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n',
         'src/lib.rs': 'pub fn helper() {}',
         'tests/caller.rs': `${source} pub fn caller() { helper(); }`,
-      });
-      expect(await loadRustCargoTargets(dir)).toBeDefined();
-      const result = await runPipelineFromRepo(dir, () => {});
-      const calls = getRelationships(result, 'CALLS').filter(
-        (edge) => edge.source === 'caller' && edge.target === 'helper',
-      );
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.targetFilePath).toBe('src/lib.rs');
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+      },
+      true,
+    );
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === 'caller' && edge.target === 'helper',
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.targetFilePath).toBe('src/lib.rs');
   });
 
   it.each([
@@ -319,48 +270,36 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       false,
     ],
   ] as const)('requires the actual library root for %s', async (source, lib, allowed) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-root-name-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': `[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n${lib}`,
-        'src/lib.rs': 'pub fn helper() {}',
-        'tests/caller.rs': `${source} pub fn caller() { helper(); }`,
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      const calls = getRelationships(result, 'CALLS').filter((edge) => edge.target === 'helper');
-      expect(calls).toHaveLength(allowed ? 1 : 0);
-      expect(calls.map((edge) => edge.source)).toEqual(
-        allowed ? [source.includes('fn allowed()') ? 'allowed' : 'caller'] : [],
-      );
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': `[package]\nname="target-boundary"\nversion="0.1.0"\nedition="2021"\n${lib}`,
+      'src/lib.rs': 'pub fn helper() {}',
+      'tests/caller.rs': `${source} pub fn caller() { helper(); }`,
+    });
+    const calls = getRelationships(result, 'CALLS').filter((edge) => edge.target === 'helper');
+    expect(calls).toHaveLength(allowed ? 1 : 0);
+    expect(calls.map((edge) => edge.source)).toEqual(
+      allowed ? [source.includes('fn allowed()') ? 'allowed' : 'caller'] : [],
+    );
   });
 
   it.each([false, true])(
     'recognizes a renamed path dependency (workspace inherited: %s)',
     async (inherited) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-dep-alias-'));
-      try {
-        writeFixtureRepo(dir, {
-          'Cargo.toml':
-            '[package]\nname="root-lib"\nversion="0.1.0"\nedition="2021"\n[workspace]\nmembers=["consumer"]\n' +
-            (inherited ? '[workspace.dependencies]\nrenamed={package="root-lib",path="."}\n' : ''),
-          'src/lib.rs': 'pub fn helper() {}',
-          'consumer/Cargo.toml':
-            '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\n' +
-            (inherited ? 'renamed={workspace=true}\n' : 'renamed={package="root-lib",path=".."}\n'),
-          'consumer/src/lib.rs': 'use renamed::*; pub fn caller() { helper(); }',
-        });
-        const result = await runPipelineFromRepo(dir, () => {});
-        const calls = getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        );
-        expect(calls).toHaveLength(1);
-        expect(calls[0]!.targetFilePath).toBe('src/lib.rs');
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
+      const result = await analyzeTarget({
+        'Cargo.toml':
+          '[package]\nname="root-lib"\nversion="0.1.0"\nedition="2021"\n[workspace]\nmembers=["consumer"]\n' +
+          (inherited ? '[workspace.dependencies]\nrenamed={package="root-lib",path="."}\n' : ''),
+        'src/lib.rs': 'pub fn helper() {}',
+        'consumer/Cargo.toml':
+          '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\n' +
+          (inherited ? 'renamed={workspace=true}\n' : 'renamed={package="root-lib",path=".."}\n'),
+        'consumer/src/lib.rs': 'use renamed::*; pub fn caller() { helper(); }',
+      });
+      const calls = getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.targetFilePath).toBe('src/lib.rs');
     },
   );
 
@@ -371,23 +310,17 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
     'src/bin/helper.rs',
     'src/main.rs',
   ])('does not use the separate target %s to satisfy a library crate import', async (target) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-target-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname = "target-boundary"\nversion = "0.1.0"\nedition = "2021"\n',
-        '.gitnexusignore': '!src/bin/\n',
-        'src/lib.rs': 'use crate::helper;\npub fn caller() { helper(); }\n',
-        [target]: 'pub fn helper() {}\n',
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(result.graph.getNode(`Function:${target}:helper`)).toBeDefined();
-      const calls = getRelationships(result, 'CALLS').filter(
-        (edge) => edge.source === 'caller' && edge.target === 'helper',
-      );
-      expect(calls).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname = "target-boundary"\nversion = "0.1.0"\nedition = "2021"\n',
+      '.gitnexusignore': '!src/bin/\n',
+      'src/lib.rs': 'use crate::helper;\npub fn caller() { helper(); }\n',
+      [target]: 'pub fn helper() {}\n',
+    });
+    expect(result.graph.getNode(`Function:${target}:helper`)).toBeDefined();
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === 'caller' && edge.target === 'helper',
+    );
+    expect(calls).toEqual([]);
   });
 
   it.each([
@@ -403,22 +336,16 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       '#[path="../tests/helper.rs"] mod shared; use crate::shared::helper;',
     ],
   ])('preserves a valid %s call', async (_name, target, source) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-positive-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="positive"\nversion="0.1.0"\nedition="2021"\n',
-        'src/lib.rs': `${source}\npub fn caller() { helper(); }\n`,
-        [target]: 'pub fn helper() {}\n',
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      const calls = getRelationships(result, 'CALLS').filter(
-        (edge) => edge.source === 'caller' && edge.target === 'helper',
-      );
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.targetFilePath).toBe(target);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="positive"\nversion="0.1.0"\nedition="2021"\n',
+      'src/lib.rs': `${source}\npub fn caller() { helper(); }\n`,
+      [target]: 'pub fn helper() {}\n',
+    });
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === 'caller' && edge.target === 'helper',
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.targetFilePath).toBe(target);
   });
 
   it.each([
@@ -435,67 +362,50 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       'extern crate self as api;',
     ],
   ])('does not bypass an explicit unresolved import with %s', async (_name, manifest, prefix) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-unknown-'));
-    try {
-      writeFixtureRepo(dir, {
+    const result = await analyzeTarget(
+      {
         ...(manifest === undefined ? {} : { 'Cargo.toml': manifest }),
         'src/lib.rs': `${prefix}\nuse crate::helper; pub fn caller() { helper(); }`,
         'tests/helper.rs': 'pub fn helper() {}',
-      });
-      expect(await loadRustCargoTargets(dir)).toBeUndefined();
-      const result = await runPipelineFromRepo(dir, () => {});
-      const calls = getRelationships(result, 'CALLS').filter(
-        (edge) => edge.source === 'caller' && edge.target === 'helper',
-      );
-      expect(calls).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+      },
+      false,
+    );
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === 'caller' && edge.target === 'helper',
+    );
+    expect(calls).toEqual([]);
   });
 
   it('refuses a crate-root helper from another target on typical derive/assert_eq source', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-derive-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n',
-        'src/lib.rs':
-          '#[derive(Debug)] struct S;\npub fn helper() {}\nfn t() { assert_eq!(1, 1); }\n',
-        'tests/caller.rs': 'pub fn caller() { helper(); }\n',
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(
-        getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        ),
-      ).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n',
+      'src/lib.rs':
+        '#[derive(Debug)] struct S;\npub fn helper() {}\nfn t() { assert_eq!(1, 1); }\n',
+      'tests/caller.rs': 'pub fn caller() { helper(); }\n',
+    });
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toEqual([]);
   });
 
   it('does not treat pub(crate) use as a public re-export for integration targets', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-pub-crate-'));
-    try {
-      writeFixtureRepo(dir, {
-        'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
-        'src/lib.rs': 'pub mod nested { pub fn helper() {} } pub(crate) use nested::helper;',
-        'tests/caller.rs': 'use demo::*; pub fn caller() { helper(); }',
-      });
-      const result = await runPipelineFromRepo(dir, () => {});
-      expect(
-        getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        ),
-      ).toEqual([]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const result = await analyzeTarget({
+      'Cargo.toml': '[package]\nname="demo"\nedition="2021"\n',
+      'src/lib.rs': 'pub mod nested { pub fn helper() {} } pub(crate) use nested::helper;',
+      'tests/caller.rs': 'use demo::*; pub fn caller() { helper(); }',
+    });
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'caller' && edge.target === 'helper',
+      ),
+    ).toEqual([]);
   });
 
   it('admits Cargo target model on raw standard-library globs (use r#std::*) (#4448)', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-raw-std-glob-'));
-    try {
-      writeFixtureRepo(dir, {
+    const result = await analyzeTarget(
+      {
         'Cargo.toml':
           '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n\n' +
           '[dependencies]\nremote = { package = "actual", path = "actual" }\n',
@@ -503,20 +413,17 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
           'use r#std::*;\nuse remote::signal;\npub fn probe() { println!("hi"); signal(); }\n',
         'actual/Cargo.toml': '[package]\nname="actual"\nversion="0.1.0"\nedition="2021"\n',
         'actual/src/lib.rs': 'pub fn signal() {}\n',
-      });
-      expect(await loadRustCargoTargets(dir)).toBeDefined();
-      const result = await runPipelineFromRepo(dir, () => {});
-      const calls = getRelationships(result, 'CALLS').filter(
-        (edge) => edge.source === 'probe' && edge.target === 'signal',
-      );
-      expect(calls.map((edge) => edge.targetFilePath)).toEqual(['actual/src/lib.rs']);
-      const imports = getRelationships(result, 'IMPORTS').filter(
-        (edge) => edge.sourceFilePath === 'src/main.rs',
-      );
-      expect(imports.map((edge) => edge.targetFilePath)).toEqual(['actual/src/lib.rs']);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+      },
+      true,
+    );
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === 'probe' && edge.target === 'signal',
+    );
+    expect(calls.map((edge) => edge.targetFilePath)).toEqual(['actual/src/lib.rs']);
+    const imports = getRelationships(result, 'IMPORTS').filter(
+      (edge) => edge.sourceFilePath === 'src/main.rs',
+    );
+    expect(imports.map((edge) => edge.targetFilePath)).toEqual(['actual/src/lib.rs']);
   });
 
   it.each([
@@ -601,24 +508,20 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
   ] as const)(
     'resolves qualified calls through raw identifiers: %s (#4448)',
     async (_label, sources, expectedTargetId) => {
-      for (const withManifest of [true, false]) {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-raw-mod-call-'));
-        try {
-          writeFixtureRepo(dir, {
-            ...(withManifest
-              ? { 'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n' }
-              : {}),
-            ...sources,
-          });
-          const result = await runPipelineFromRepo(dir, () => {});
-          const calls = [...result.graph.iterRelationships()].filter(
-            (edge) => edge.type === 'CALLS' && edge.sourceId === 'Function:src/lib.rs:caller',
-          );
-          expect(calls.map((edge) => edge.targetId)).toEqual([expectedTargetId]);
-        } finally {
-          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        }
-      }
+      const checkTarget = async (withManifest: boolean) => {
+        const result = await analyzeTarget({
+          ...(withManifest
+            ? { 'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n' }
+            : {}),
+          ...sources,
+        });
+        const calls = [...result.graph.iterRelationships()].filter(
+          (edge) => edge.type === 'CALLS' && edge.sourceId === 'Function:src/lib.rs:caller',
+        );
+        expect(calls.map((edge) => edge.targetId)).toEqual([expectedTargetId]);
+      };
+      await checkTarget(true);
+      await checkTarget(false);
     },
   );
 });

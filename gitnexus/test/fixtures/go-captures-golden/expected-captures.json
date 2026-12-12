@@ -136,8 +136,8 @@
     "digest": "9125a5a04d25873b3628447f74302a577a391c12f67f433fc75dbdc702173a5c"
   },
   "go-for-call-expr/cmd/main.go": {
-    "captureGroups": 31,
-    "digest": "74db83825a9b28f174b6c1841de27ac209876743d4675ebfe347117d882f1f0a"
+    "captureGroups": 29,
+    "digest": "adc61772263a7d43282561111739d94d1f8fd732549e45288c42866c9b9ab904"
   },
   "go-for-call-expr/models/repo.go": {
     "captureGroups": 14,
@@ -248,8 +248,8 @@
     "digest": "631ab2da86be2dbc2ef9aa61e834c30b3ad83b9a8af570c4cbcebe97841a607a"
   },
   "go-map-range/main.go": {
-    "captureGroups": 13,
-    "digest": "e2a1a0046aca25e2005226eae9f540f42137c7270829c9d205a2d2a9a1d7d073"
+    "captureGroups": 12,
+    "digest": "350214809cec3040740d6ed9d599c583347153de6b1709e62d96f899f4e97c8e"
   },
   "go-map-range/models/repo.go": {
     "captureGroups": 9,

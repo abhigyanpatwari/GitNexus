@@ -273,6 +273,17 @@ function visitUncertainBranches(
   }
 }
 
+function finishInactiveBranches(
+  parts: readonly string[],
+  openGroups: readonly DirectiveGroup[],
+  visit: (firstLine: number, lastLine: number) => void,
+): void {
+  for (const group of openGroups) {
+    group.directiveLines.push(parts.length + 1);
+    visitInactiveBranches(parts, group, visit);
+  }
+}
+
 function scanSwiftConditionalGroups(
   sourceText: string,
   visitGroup?: (firstLine: number, lastLine: number) => void,
@@ -355,8 +366,11 @@ function scanSwiftConditionalGroups(
   }
 
   const unclosed = openGroups[0];
-  if (unclosed !== undefined)
+  if (unclosed !== undefined) {
     visitGroup?.(unclosed.directiveLines[0]! / 2 + 1, (parts.length + 1) / 2);
+    // End the last branch at EOF for lookup only. Keep malformed source intact.
+    if (visitInactive) finishInactiveBranches(parts, openGroups, visitInactive);
+  }
   return blankedAny ? parts.join('') : sourceText;
 }
 

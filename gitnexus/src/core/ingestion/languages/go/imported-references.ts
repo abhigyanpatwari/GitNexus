@@ -89,7 +89,7 @@ function indexedFreeRead(
       .slice(open, end - 1)
       .trimEnd()
       .endsWith('...');
-    if (indexedCallArity(selected.def, site.arity ?? -1, spread) === 'compatible') return;
+    if (indexedCallArity(selected.def, site.arity ?? -1, spread) !== 'incompatible') return;
   }
   return {
     ...site,

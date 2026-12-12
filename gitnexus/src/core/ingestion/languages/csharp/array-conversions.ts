@@ -129,7 +129,9 @@ function arraySupertypeFit(
   to: string,
   ctx?: TypeContext,
 ): Fit | undefined {
-  if (!ctx) return arrayBaseRank(to) === undefined ? undefined : 'yes';
+  const scalar = arrayTypeName(to, ctx?.declaration, ctx?.scopes).replace(/\?$/u, '');
+  if (isCsharpReservedTypeKeyword(scalar)) return scalar === 'object' ? 'yes' : 'no';
+  if (!ctx) return undefined;
   const target = interfaceElement(to, ctx.declaration, ctx.scopes);
   if (!target) {
     if (arrayCollectionType(to, ctx.declaration, ctx.scopes)) return 'yes';

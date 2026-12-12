@@ -351,6 +351,7 @@ namespace Lib {
     public class Yes : IMark {}
     public class No {}
     public static class Shelf {
+        public class Pair<T, @U> where T : U { public Pair() {} }
         public class Outer<T> where T : IMark {
             public class Annotated<U> where U : Lib.IMark? {
                 public Annotated(int x) {}
@@ -374,6 +375,8 @@ public class Reject {
     public object Outer() => new Lib.Shelf.Outer<Lib.No>.Inner<Lib.Yes>(42);
     public object Inner() => new Lib.Shelf.Outer<Lib.Yes>.Inner<Lib.No>(42);
     public object WithAnnotation() => new Lib.Shelf.Outer<Lib.Yes>.Annotated<Lib.No>(42);
+    public object Dependent() => new Pair<Lib.No, Lib.IMark>();
+    public object DifferentScalars() => new Pair<int, long>();
 }`,
   });
 
@@ -389,7 +392,7 @@ public class Reject {
     ]);
   });
 
-  it.each(['Outer', 'Inner', 'WithAnnotation'])(
+  it.each(['Outer', 'Inner', 'WithAnnotation', 'Dependent', 'DifferentScalars'])(
     'records the constraint failure on %s',
     (method) => {
       const callerId = `Method:Invalid.cs:Reject.${method}#0`;

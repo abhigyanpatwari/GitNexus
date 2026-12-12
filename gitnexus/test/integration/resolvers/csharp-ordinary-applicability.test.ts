@@ -581,6 +581,7 @@ describe('C# members of a receiver with a class constraint', () => {
   }
   it.each([
     ['Zero', 'Zero', 'Method:Types.cs:Store.Zero#0'],
+    ['Escaped', 'Zero', 'Method:Types.cs:Store.Zero#0'],
     ['Pair', 'Pair', 'Method:Types.cs:Store.Pair#2'],
     ['Infer', 'Infer', 'Method:Types.cs:Store.Infer#1'],
     ['Select', 'Select', 'Method:Types.cs:Store.Select#1~int'],

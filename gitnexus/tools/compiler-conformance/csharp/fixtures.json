@@ -124,5 +124,67 @@
     "families": ["Read", "Compare", "Equal", "Visit"],
     "sites": 4,
     "edges": 4
+  },
+  {
+    "project": "csharp-utf8-extensions",
+    "families": ["Pick"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-utf8-interface-extension",
+    "families": ["Pick"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
+    "project": "csharp-shadowed-readonly-span",
+    "families": ["Pick"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-escaped-bounds",
+    "families": ["Use"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-dependent-bounds",
+    "families": ["Forward", "Reverse"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-jagged-extensions",
+    "families": ["Pick"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-constructed-fields",
+    "families": ["Pick"],
+    "sites": 3,
+    "edges": 2,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-real-integral-casts",
+    "families": ["Number"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "csharp-cast-boundaries",
+    "families": ["Number"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-escaped-constructed-constraints",
+    "families": ["Put"],
+    "sites": 2,
+    "edges": 2
   }
 ]

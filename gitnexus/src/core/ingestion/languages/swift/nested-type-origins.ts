@@ -8,7 +8,7 @@ import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import type { SwiftCaptureSideChannel } from './name-facts.js';
 import { type TypePlacement, swiftFullTypeName } from './extension-owner-visibility.js';
 import { swiftExtensionOwnerReader } from './target-siblings.js';
-import { swiftQualifiedArrayOrigin } from './array-identity.js';
+import { contains, swiftQualifiedArrayOrigin } from './array-identity.js';
 
 interface NestedOrigin {
   name: string;
@@ -166,7 +166,8 @@ export function swiftQualifiedTypeOrigin(
   const candidates = origins.get(indexes)?.get(name);
   if (!candidates) return undefined;
   const scope = ref.declaredAtScope;
-  const from = indexes.scopeTree.getScope(scope)?.filePath;
+  const declarationScope = indexes.scopeTree.getScope(scope);
+  const from = declarationScope?.filePath;
   if (!from) return undefined;
   const context = configurations.get(indexes);
   if (!context) return undefined;
@@ -190,8 +191,11 @@ export function swiftQualifiedTypeOrigin(
   );
   if (!root && caller && accessible.length) {
     const facts = caller.captureSideChannel as SwiftCaptureSideChannel | undefined;
+    const position = ref.lookupPosition ?? declarationScope?.range;
     if (
-      facts?.indexTypeParameters?.some(([, names]) => names.includes(rootName)) ||
+      facts?.indexTypeParameters?.some(
+        ([range, names]) => names.includes(rootName) && (!position || contains(range, position)),
+      ) ||
       facts?.indexAliases?.some((alias) => alias.name === rootName)
     )
       return undefined;

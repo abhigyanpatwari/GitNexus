@@ -55,6 +55,16 @@ export async function checkRustProject(dir, config) {
   return reference.edges.length;
 }
 
+async function* checkFixtures(entries) {
+  for (const [name, config] of entries) {
+    const dir = path.join(fixturesRoot, config.path);
+    yield checkRustProject(dir, config).then((edges) => {
+      console.log(`  ok ${name} (${edges} edges, ${config.declarations} declarations)`);
+      return edges;
+    });
+  }
+}
+
 async function main() {
   const version = execFileSync(compilerPath('rustc'), ['--version'], { encoding: 'utf8' }).trim();
   execFileSync(process.execPath, ['--test', script('./rustc-report.test.mjs')], {
@@ -80,12 +90,7 @@ async function main() {
   assert.ok(entries.length > 0, 'Rust conformance manifest must contain at least one fixture');
 
   let totalEdges = 0;
-  for (const [name, config] of entries) {
-    const dir = path.join(fixturesRoot, config.path);
-    const edges = await checkRustProject(dir, config);
-    totalEdges += edges;
-    console.log(`  ok ${name} (${edges} edges, ${config.declarations} declarations)`);
-  }
+  for await (const edges of checkFixtures(entries)) totalEdges += edges;
   console.log(
     `Rust conformance (${version}): ${entries.length} fixtures, ${totalEdges} edges matched.`,
   );

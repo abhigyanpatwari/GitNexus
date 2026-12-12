@@ -8,8 +8,8 @@ function constructorGroups(ownerName: string, methods: readonly MethodInfo[]) {
   const groups = new Map<string, MethodInfo[]>();
   for (const method of methods) {
     if (method.name !== ownerName) continue;
-    // The usual method id omits the arity for params declarations and uses the
-    // raw type without its passing mode for fixed same-arity overloads.
+    // Ordinary IDs omit the arity for params declarations. Fixed same-arity
+    // overloads use the raw parameter types, including in/out/ref modes.
     const key = method.parameters.some((p) => p.isVariadic)
       ? 'params'
       : JSON.stringify(method.parameters.map((p) => p.rawType ?? p.type));

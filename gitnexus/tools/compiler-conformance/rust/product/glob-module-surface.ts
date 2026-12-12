@@ -1,14 +1,16 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from '../support/fixtures.js';
-import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import {
+  describe,
+  expect,
+  it,
   getRelationships,
   runPipelineFromRepo,
   useFixture,
   writeFixtureRepo,
 } from '../support/fixtures.js';
+import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 const manifest = (name: string) =>
   `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n`;

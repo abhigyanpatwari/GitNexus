@@ -15,14 +15,17 @@ describe('Rust qualified factory lexical and declaration identity', () => {
         path.join(root, 'Cargo.toml'),
         '[package]\nname="collisions"\nversion="0.1.0"\nedition="2021"\n',
       );
-      for (const [file, name] of [
-        ['a', 'A'],
-        ['b', 'B'],
-      ])
-        await fs.writeFile(
-          path.join(root, `src/${file}.rs`),
-          `pub struct ${name}; impl ${name} { pub fn m(&self) {} } pub fn make() -> ${name} { ${name} }`,
-        );
+      await Promise.all(
+        [
+          ['a', 'A'],
+          ['b', 'B'],
+        ].map(([file, name]) =>
+          fs.writeFile(
+            path.join(root, `src/${file}.rs`),
+            `pub struct ${name}; impl ${name} { pub fn m(&self) {} } pub fn make() -> ${name} { ${name} }`,
+          ),
+        ),
+      );
       await fs.writeFile(
         path.join(root, 'src/model.rs'),
         `#[allow(non_camel_case_types)] pub struct model; impl model { pub fn make() -> Self { Self } pub fn m(&self) {} } pub struct Wrong; impl Wrong { pub fn m(&self) {} } pub fn make() -> Wrong { Wrong }`,

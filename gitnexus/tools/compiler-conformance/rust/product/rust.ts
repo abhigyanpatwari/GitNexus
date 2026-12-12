@@ -1,11 +1,12 @@
 /**
  * Rust: trait implementations + ambiguous module import disambiguation
  */
-import { describe, it, expect, before, after } from '../support/fixtures.js';
-import path from 'path';
-import fs from 'node:fs';
-import os from 'node:os';
+import path from 'node:path';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import {
+  describe,
+  it,
+  expect,
   FIXTURES,
   CROSS_FILE_FIXTURES,
   getRelationships,
@@ -14,34 +15,40 @@ import {
   getResolutionOutcomes,
   findDanglingEdges,
   edgeSet,
-  runPipelineFromRepo,
+  useProject,
   useFixture,
-  writeFixtureRepo,
   type PipelineResult,
   type RelEdge,
 } from '../support/fixtures.js';
+
+// Only match calls to the requested module. These fixtures intentionally
+// define identically named methods in several files.
+function callInFile(
+  result: PipelineResult,
+  source: string,
+  target: string,
+  file: string,
+): RelEdge | undefined {
+  return getRelationships(result, 'CALLS').find(
+    (edge) =>
+      edge.source === source && edge.target === target && edge.targetFilePath?.includes(file),
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Heritage: trait implementations
 // ---------------------------------------------------------------------------
 
 describe('Rust trait implementation resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-traits'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-traits'));
 
   it('detects exactly 1 struct and 2 traits', () => {
-    expect(getNodesByLabel(result, 'Struct')).toEqual(['Button']);
-    expect(getNodesByLabel(result, 'Trait')).toEqual(['Clickable', 'Drawable']);
+    expect(getNodesByLabel(result(), 'Struct')).toEqual(['Button']);
+    expect(getNodesByLabel(result(), 'Trait')).toEqual(['Clickable', 'Drawable']);
   });
 
   it('emits exactly 2 IMPLEMENTS edges with reason trait-impl', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     expect(implements_.length).toBe(2);
     expect(edgeSet(implements_)).toEqual(['Button → Clickable', 'Button → Drawable']);
     for (const edge of implements_) {
@@ -50,12 +57,12 @@ describe('Rust trait implementation resolution', () => {
   });
 
   it('does not emit any EXTENDS edges for trait impls', () => {
-    const extends_ = getRelationships(result, 'EXTENDS');
+    const extends_ = getRelationships(result(), 'EXTENDS');
     expect(extends_.length).toBe(0);
   });
 
   it('resolves imports through the declared trait and implementation modules', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     expect(imports.map((edge) => `${edge.sourceFilePath} → ${edge.targetFilePath}`).sort()).toEqual(
       [
         'src/impls/button.rs → src/traits/mod.rs',
@@ -67,14 +74,14 @@ describe('Rust trait implementation resolution', () => {
   });
 
   it('detects 5 modules and functions (trait signatures + impls)', () => {
-    expect(getNodesByLabel(result, 'Module')).toEqual([
+    expect(getNodesByLabel(result(), 'Module')).toEqual([
       'button',
       'clickable',
       'drawable',
       'impls',
       'traits',
     ]);
-    const fns = getNodesByLabel(result, 'Function');
+    const fns = getNodesByLabel(result(), 'Function');
     // With function_signature_item captured, trait abstract methods AND their
     // concrete impls both appear (distinct qualified IDs, same name)
     expect(fns).toContain('main');
@@ -87,9 +94,9 @@ describe('Rust trait implementation resolution', () => {
   });
 
   it('no OVERRIDES edges target Property nodes', () => {
-    const overrides = getRelationships(result, 'METHOD_OVERRIDES');
+    const overrides = getRelationships(result(), 'METHOD_OVERRIDES');
     for (const edge of overrides) {
-      const target = result.graph.getNode(edge.rel.targetId);
+      const target = result().graph.getNode(edge.rel.targetId);
       expect(target).toBeDefined();
       expect(target!.label).not.toBe('Property');
     }
@@ -106,30 +113,20 @@ describe('Rust trait implementation resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust cross-module trait-impl collision resolution (#1951)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-cross-module-collision'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-cross-module-collision'));
 
   it('detects 2 User structs in separate modules and 1 Drawable trait', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(`${n.properties.name}@${n.properties.filePath}`);
     });
-    const users = structs.filter((s) => s.startsWith('User@')).sort();
+    const users = structs.filter((s) => s.startsWith('User@')).sort(compareCodeUnits);
     expect(users).toEqual(['User@src/a.rs', 'User@src/b.rs']);
-    expect(getNodesByLabel(result, 'Trait')).toEqual(['Drawable']);
+    expect(getNodesByLabel(result(), 'Trait')).toEqual(['Drawable']);
   });
 
   it('emits one IMPLEMENTS edge per module, each sourced from its OWN User', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     expect(implements_.length).toBe(2);
     expect(edgeSet(implements_)).toEqual(['User → Drawable', 'User → Drawable']);
     // The fix: each edge sources from the User in its own module — not a single
@@ -156,22 +153,15 @@ describe('Rust cross-module trait-impl collision resolution (#1951)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-qualified-trait'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-qualified-trait'));
 
   it('detects the structs and traits', () => {
-    expect(getNodesByLabel(result, 'Struct')).toEqual(['Gadget', 'Widget']);
-    expect(getNodesByLabel(result, 'Trait')).toEqual(['Drawable', 'Wrapped']);
+    expect(getNodesByLabel(result(), 'Struct')).toEqual(['Gadget', 'Widget']);
+    expect(getNodesByLabel(result(), 'Trait')).toEqual(['Drawable', 'Wrapped']);
   });
 
   it('emits IMPLEMENTS edges for qualified and qualified-generic trait paths', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     // `impl crate::traits::Drawable for Widget` (scoped) and
     // `impl crate::traits::Wrapped<u32> for Gadget` (generic-of-scoped) both
     // resolve by their trailing bare name.
@@ -182,7 +172,7 @@ describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
   });
 
   it('sources each edge from its struct file and targets the trait module', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     for (const edge of implements_) {
       expect(edge.sourceFilePath).toBe('src/widget.rs');
       expect(edge.targetFilePath).toBe('src/traits.rs');
@@ -190,7 +180,7 @@ describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
   });
 
   it('does not emit EXTENDS edges (Rust trait impls are IMPLEMENTS)', () => {
-    expect(getRelationships(result, 'EXTENDS').length).toBe(0);
+    expect(getRelationships(result(), 'EXTENDS').length).toBe(0);
   });
 });
 
@@ -199,18 +189,11 @@ describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust ambiguous symbol resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-ambiguous'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-ambiguous'));
 
   it('detects 2 Handler structs in separate modules', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(`${n.properties.name}@${n.properties.filePath}`);
     });
     const handlers = structs.filter((s) => s.startsWith('Handler@'));
@@ -220,14 +203,14 @@ describe('Rust ambiguous symbol resolution', () => {
   });
 
   it('import resolves to src/models/mod.rs (not src/other/mod.rs)', () => {
-    const imports = getRelationships(result, 'IMPORTS').filter(
+    const imports = getRelationships(result(), 'IMPORTS').filter(
       (edge) => edge.sourceFilePath === 'src/services/mod.rs',
     );
     expect(imports.map((edge) => edge.targetFilePath)).toEqual(['src/models/mod.rs']);
   });
 
   it('no services import edge to src/other/', () => {
-    const imports = getRelationships(result, 'IMPORTS').filter(
+    const imports = getRelationships(result(), 'IMPORTS').filter(
       (edge) => edge.sourceFilePath === 'src/services/mod.rs',
     );
     for (const imp of imports) {
@@ -236,7 +219,7 @@ describe('Rust ambiguous symbol resolution', () => {
   });
 
   it('types h from services::create_handler() as the imported models::Handler (#3498)', () => {
-    const calls = getRelationships(result, 'CALLS').filter(
+    const calls = getRelationships(result(), 'CALLS').filter(
       (edge) => edge.source === 'main' && edge.target === 'handle',
     );
     expect(calls.map((edge) => edge.rel.targetId)).toEqual([
@@ -246,17 +229,10 @@ describe('Rust ambiguous symbol resolution', () => {
 });
 
 describe('Rust call resolution with arity filtering', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-calls'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-calls'));
 
   it('resolves main → write_audit to src/onearg/mod.rs via arity narrowing', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     expect(calls.length).toBe(1);
     expect(calls[0].source).toBe('main');
     expect(calls[0].target).toBe('write_audit');
@@ -270,17 +246,10 @@ describe('Rust call resolution with arity filtering', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust member-call resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-member-calls'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-member-calls'));
 
   it('resolves process_user → save as a member call on User', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save');
     expect(saveCall).toBeDefined();
     expect(saveCall!.source).toBe('process_user');
@@ -289,12 +258,12 @@ describe('Rust member-call resolution', () => {
 
   it('detects User struct and save function (Rust impl fns are Function nodes)', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(n.properties.name);
     });
     expect(structs).toContain('User');
     // Rust tree-sitter captures all function_item as Function, including impl methods
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
+    expect(getNodesByLabel(result(), 'Function')).toContain('save');
   });
 });
 
@@ -303,17 +272,10 @@ describe('Rust member-call resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust struct literal resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-struct-literals'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-struct-literals'));
 
   it('resolves User { ... } as a CALLS edge to the User struct', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const ctorCall = calls.find((c) => c.target === 'User');
     expect(ctorCall).toBeDefined();
     expect(ctorCall!.source).toBe('process_user');
@@ -323,7 +285,7 @@ describe('Rust struct literal resolution', () => {
   });
 
   it('also resolves user.save() as a member call', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save');
     expect(saveCall).toBeDefined();
     expect(saveCall!.source).toBe('process_user');
@@ -331,11 +293,11 @@ describe('Rust struct literal resolution', () => {
 
   it('detects User struct and process_user function', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(n.properties.name);
     });
     expect(structs).toContain('User');
-    expect(getNodesByLabel(result, 'Function')).toContain('process_user');
+    expect(getNodesByLabel(result(), 'Function')).toContain('process_user');
   });
 });
 
@@ -344,29 +306,22 @@ describe('Rust struct literal resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust receiver-constrained resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-receiver-resolution'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-receiver-resolution'));
 
   it('detects User and Repo structs, both with save functions', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(n.properties.name);
     });
     expect(structs).toContain('User');
     expect(structs).toContain('Repo');
     // Rust tree-sitter captures impl fns as Function nodes
-    const saveFns = getNodesByLabel(result, 'Function').filter((m) => m === 'save');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((m) => m === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() to User.save and repo.save() to Repo.save via receiver typing', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCalls = calls.filter((c) => c.target === 'save');
     expect(saveCalls.length).toBe(2);
 
@@ -385,28 +340,21 @@ describe('Rust receiver-constrained resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust alias import resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-alias-imports'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-alias-imports'));
 
   it('detects User and Repo structs with their methods', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(n.properties.name);
     });
     expect(structs).toContain('User');
     expect(structs).toContain('Repo');
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
-    expect(getNodesByLabel(result, 'Function')).toContain('persist');
+    expect(getNodesByLabel(result(), 'Function')).toContain('save');
+    expect(getNodesByLabel(result(), 'Function')).toContain('persist');
   });
 
   it('resolves u.save() to src/models.rs and r.persist() to src/models.rs via alias', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save');
     const persistCall = calls.find((c) => c.target === 'persist');
 
@@ -420,7 +368,7 @@ describe('Rust alias import resolution', () => {
   });
 
   it('emits exactly 1 IMPORTS edge: src/main.rs → src/models.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     expect(imports.length).toBe(1);
     expect(imports[0].sourceFilePath).toBe('src/main.rs');
     expect(imports[0].targetFilePath).toBe('src/models.rs');
@@ -436,25 +384,18 @@ describe('Rust alias import resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust re-export chain resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-reexport-chain'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-reexport-chain'));
 
   it('detects Handler struct in handler.rs', () => {
     const structs: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct') structs.push(`${n.properties.name}@${n.properties.filePath}`);
     });
     expect(structs).toContain('Handler@src/models/handler.rs');
   });
 
   it('resolves Handler { ... } to src/models/handler.rs via re-export chain, not mod.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const ctorCall = calls.find((c) => c.target === 'Handler');
     expect(ctorCall).toBeDefined();
     expect(ctorCall!.source).toBe('main');
@@ -463,7 +404,7 @@ describe('Rust re-export chain resolution', () => {
   });
 
   it('resolves h.process() to src/models/handler.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const processCall = calls.find((c) => c.target === 'process');
     expect(processCall).toBeDefined();
     expect(processCall!.source).toBe('main');
@@ -476,24 +417,17 @@ describe('Rust re-export chain resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust local definition shadows import', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-local-shadow'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-local-shadow'));
 
   it('resolves run → save to same-file definition, not the imported one', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'run');
     expect(saveCall).toBeDefined();
     expect(saveCall!.targetFilePath).toBe('src/main.rs');
   });
 
   it('does NOT resolve save to utils.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveToUtils = calls.find(
       (c) => c.target === 'save' && c.targetFilePath === 'src/utils.rs',
     );
@@ -507,17 +441,10 @@ describe('Rust local definition shadows import', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust grouped import resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-grouped-imports'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-grouped-imports'));
 
   it('resolves main → format_name to src/helpers/mod.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const call = calls.find((c) => c.target === 'format_name');
     expect(call).toBeDefined();
     expect(call!.source).toBe('main');
@@ -526,7 +453,7 @@ describe('Rust grouped import resolution', () => {
   });
 
   it('resolves main → validate_email to src/helpers/mod.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const call = calls.find((c) => c.target === 'validate_email');
     expect(call).toBeDefined();
     expect(call!.source).toBe('main');
@@ -535,13 +462,13 @@ describe('Rust grouped import resolution', () => {
   });
 
   it('does not create a spurious CALLS edge for the path prefix "helpers"', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const spurious = calls.find((c) => c.target === 'helpers' || c.source === 'helpers');
     expect(spurious).toBeUndefined();
   });
 
   it('emits exactly 1 IMPORTS edge: main.rs → helpers/mod.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     expect(imports.length).toBe(1);
     expect(imports[0].source).toBe('main.rs');
     expect(imports[0].target).toBe('mod.rs');
@@ -557,23 +484,16 @@ describe('Rust grouped import resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust scoped grouped imports (multi-file)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-multi-file'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-scoped-multi-file'));
 
   it('detects User and Repo structs', () => {
-    const classes = getNodesByLabel(result, 'Struct');
+    const classes = getNodesByLabel(result(), 'Struct');
     expect(classes).toContain('User');
     expect(classes).toContain('Repo');
   });
 
   it('emits IMPORTS edge from main.rs to models/mod.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     const edge = imports.find(
       (e) => e.sourceFilePath.includes('main') && e.targetFilePath.includes('models'),
     );
@@ -581,7 +501,7 @@ describe('Rust scoped grouped imports (multi-file)', () => {
   });
 
   it('resolves user.save() call to User#save in models/user.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'main' && c.targetFilePath.includes('user'),
     );
@@ -589,7 +509,7 @@ describe('Rust scoped grouped imports (multi-file)', () => {
   });
 
   it('resolves repo.clone_repo() call to Repo#clone_repo in models/repo.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const cloneCall = calls.find(
       (c) => c.target === 'clone_repo' && c.source === 'main' && c.targetFilePath.includes('repo'),
     );
@@ -603,41 +523,31 @@ describe('Rust scoped grouped imports (multi-file)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust constructor-inferred type resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-constructor-type-inference'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-constructor-type-inference'));
 
   it('detects User and Repo structs, both with save methods', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((m) => m === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((m) => m === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() to src/user.rs via constructor-inferred type', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const userSave = calls.find((c) => c.target === 'save' && c.targetFilePath === 'src/user.rs');
     expect(userSave).toBeDefined();
     expect(userSave!.source).toBe('process_entities');
   });
 
   it('resolves repo.save() to src/repo.rs via constructor-inferred type', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const repoSave = calls.find((c) => c.target === 'save' && c.targetFilePath === 'src/repo.rs');
     expect(repoSave).toBeDefined();
     expect(repoSave!.source).toBe('process_entities');
   });
 
   it('emits exactly 2 save() CALLS edges (one per receiver type)', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCalls = calls.filter((c) => c.target === 'save');
     expect(saveCalls.length).toBe(2);
   });
@@ -648,27 +558,17 @@ describe('Rust constructor-inferred type resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust self resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-self-this-resolution'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-self-this-resolution'));
 
   it('detects User and Repo structs, each with a save function', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((m) => m === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((m) => m === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves self.save() inside User::process to User::save, not Repo::save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
     expect(saveCall).toBeDefined();
     expect(saveCall!.targetFilePath).toBe('src/user.rs');
@@ -680,22 +580,15 @@ describe('Rust self resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust parent resolution (trait impl)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-parent-resolution'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-parent-resolution'));
 
   it('detects User struct and Serializable trait', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Trait')).toContain('Serializable');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Trait')).toContain('Serializable');
   });
 
   it('emits IMPLEMENTS edge: User → Serializable (trait impl)', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     expect(implements_.length).toBe(1);
     expect(implements_[0].source).toBe('User');
     expect(implements_[0].target).toBe('Serializable');
@@ -703,7 +596,7 @@ describe('Rust parent resolution (trait impl)', () => {
   });
 
   it('no EXTENDS edges (Rust has no class inheritance)', () => {
-    const extends_ = getRelationships(result, 'EXTENDS');
+    const extends_ = getRelationships(result(), 'EXTENDS');
     expect(extends_.length).toBe(0);
   });
 });
@@ -713,27 +606,17 @@ describe('Rust parent resolution (trait impl)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust struct literal type inference', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-struct-literal-inference'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-struct-literal-inference'));
 
   it('resolves user.save() via struct literal inference (User { ... })', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.targetFilePath === 'models.rs');
     expect(saveCall).toBeDefined();
     expect(saveCall!.source).toBe('main');
   });
 
   it('resolves config.validate() via struct literal inference (Config { ... })', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const validateCall = calls.find(
       (c) => c.target === 'validate' && c.targetFilePath === 'models.rs',
     );
@@ -747,17 +630,10 @@ describe('Rust struct literal type inference', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust Self {} struct literal resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-self-struct-literal'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-self-struct-literal'));
 
   it('resolves fresh.validate() inside impl User via Self {} inference', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const validateCall = calls.find((c) => c.target === 'validate' && c.source === 'blank');
     expect(validateCall).toBeDefined();
     expect(validateCall!.targetFilePath).toBe('models.rs');
@@ -770,31 +646,24 @@ describe('Rust Self {} struct literal resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust if-let captured_pattern type resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-if-let'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-if-let'));
 
   it('detects User and Config structs with their methods', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Config');
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
-    expect(getNodesByLabel(result, 'Function')).toContain('validate');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Config');
+    expect(getNodesByLabel(result(), 'Function')).toContain('save');
+    expect(getNodesByLabel(result(), 'Function')).toContain('validate');
   });
 
   it('resolves user.save() inside if-let via captured_pattern binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process_if_let');
     expect(saveCall).toBeDefined();
     expect(saveCall!.targetFilePath).toBe('models.rs');
   });
 
   it('resolves cfg.validate() inside while-let via captured_pattern binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const validateCall = calls.find(
       (c) => c.target === 'validate' && c.source === 'process_while_let',
     );
@@ -809,30 +678,23 @@ describe('Rust if-let captured_pattern type resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust return type inference', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-return-type'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-return-type'));
 
   it('detects User struct and get_user + save functions', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Function')).toContain('get_user');
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Function')).toContain('get_user');
+    expect(getNodesByLabel(result(), 'Function')).toContain('save');
   });
 
   it('resolves main → get_user as a CALLS edge to src/models.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const getUserCall = calls.find((c) => c.target === 'get_user' && c.source === 'main');
     expect(getUserCall).toBeDefined();
     expect(getUserCall!.targetFilePath).toBe('src/models.rs');
   });
 
   it('resolves user.save() to src/models.rs via return-type-inferred binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'main');
     expect(saveCall).toBeDefined();
     expect(saveCall!.targetFilePath).toBe('src/models.rs');
@@ -845,20 +707,10 @@ describe('Rust return type inference', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust return-type inference via function return type', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-return-type-inference'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-return-type-inference'));
 
   it('resolves user.save() to models.rs User#save via return type of get_user()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_user' && c.targetFilePath.includes('models'),
@@ -867,7 +719,7 @@ describe('Rust return-type inference via function return type', () => {
   });
 
   it('user.save() does NOT resolve to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const wrongSave = calls.find((c) => c.target === 'save' && c.source === 'process_user');
     // Should resolve to exactly one target — if it resolves at all, check it's the right one
     if (wrongSave) {
@@ -876,7 +728,7 @@ describe('Rust return-type inference via function return type', () => {
   });
 
   it('resolves repo.save() to models.rs Repo#save via return type of get_repo()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_repo' && c.targetFilePath.includes('models'),
@@ -890,28 +742,24 @@ describe('Rust return-type inference via function return type', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust ::default() constructor resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-default-constructor'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-default-constructor'));
 
   it('detects User and Repo structs', () => {
-    const structs = getNodesByLabel(result, 'Struct');
+    const structs = getNodesByLabel(result(), 'Struct');
     expect(structs).toContain('User');
     expect(structs).toContain('Repo');
   });
 
   it('detects save methods on both structs', () => {
-    const methods = [...getNodesByLabel(result, 'Function'), ...getNodesByLabel(result, 'Method')];
+    const methods = [
+      ...getNodesByLabel(result(), 'Function'),
+      ...getNodesByLabel(result(), 'Method'),
+    ];
     expect(methods.filter((m: string) => m === 'save').length).toBe(2);
   });
 
   it('resolves user.save() in process_with_new() via User::new() constructor', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' &&
@@ -925,7 +773,7 @@ describe('Rust ::default() constructor resolution', () => {
     // User::default() should be resolved by extractInitializer (Tier 1),
     // NOT by the scanner — the scanner excludes ::default() to avoid
     // wasted cross-file lookups on the broadly-implemented Default trait
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' &&
@@ -936,7 +784,7 @@ describe('Rust ::default() constructor resolution', () => {
   });
 
   it('disambiguates repo.save() in process_with_default() to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const repoSave = calls.find(
       (c) =>
         c.target === 'save' &&
@@ -947,15 +795,15 @@ describe('Rust ::default() constructor resolution', () => {
   });
 
   it('does NOT cross-contaminate (user.save() does not resolve to Repo#save)', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     // In process_with_new: user.save() should go to user.rs, not repo.rs
-    const wrongCall = calls.find(
+    const wrongCall = calls.some(
       (c) =>
         c.target === 'save' &&
         c.source === 'process_with_new' &&
         c.targetFilePath.includes('repo.rs'),
     );
-    // Either undefined (correctly disambiguated) or present (both resolved) — no single wrong one
+    // A resolution to Repo must also include the User target.
     if (wrongCall) {
       // If both are present, there should also be a correct one
       const correctCall = calls.find(
@@ -977,28 +825,24 @@ describe('Rust ::default() constructor resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust async .await constructor binding resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-async-binding'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-async-binding'));
 
   it('detects User and Repo structs', () => {
-    const structs = getNodesByLabel(result, 'Struct');
+    const structs = getNodesByLabel(result(), 'Struct');
     expect(structs).toContain('User');
     expect(structs).toContain('Repo');
   });
 
   it('detects save methods in separate files', () => {
-    const methods = [...getNodesByLabel(result, 'Function'), ...getNodesByLabel(result, 'Method')];
+    const methods = [
+      ...getNodesByLabel(result(), 'Function'),
+      ...getNodesByLabel(result(), 'Method'),
+    ];
     expect(methods.filter((m: string) => m === 'save').length).toBe(2);
   });
 
   it('resolves user.save() after .await to user.rs via return type of get_user()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_user' && c.targetFilePath.includes('user'),
@@ -1007,7 +851,7 @@ describe('Rust async .await constructor binding resolution', () => {
   });
 
   it('user.save() does NOT resolve to Repo#save in repo.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const wrongSave = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_user' && c.targetFilePath.includes('repo'),
@@ -1016,7 +860,7 @@ describe('Rust async .await constructor binding resolution', () => {
   });
 
   it('resolves repo.save() after .await to repo.rs via return type of get_repo()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_repo' && c.targetFilePath.includes('repo'),
@@ -1025,7 +869,7 @@ describe('Rust async .await constructor binding resolution', () => {
   });
 
   it('repo.save() does NOT resolve to User#save in user.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const wrongSave = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_repo' && c.targetFilePath.includes('user'),
@@ -1040,42 +884,21 @@ describe('Rust async .await constructor binding resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust nullable receiver resolution (Option<T>)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-nullable-receiver'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-nullable-receiver'));
 
   it('detects User and Repo structs, both with save functions', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((m) => m === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((m) => m === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.unwrap().save() to User#save via Option<User> unwrapping', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_entities' &&
-        c.targetFilePath?.includes('user'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_entities', 'save', 'user')).toBeDefined();
   });
 
   it('resolves repo.unwrap().save() to Repo#save via Option<Repo> unwrapping', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_entities' &&
-        c.targetFilePath?.includes('repo'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'process_entities', 'save', 'repo')).toBeDefined();
   });
 });
 
@@ -1084,46 +907,25 @@ describe('Rust nullable receiver resolution (Option<T>)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust assignment chain propagation', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-assignment-chain'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-assignment-chain'));
 
   it('detects User and Repo structs each with a save function', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((m) => m === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((m) => m === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves alias.save() to User#save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_entities' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_entities', 'save', 'user.rs')).toBeDefined();
   });
 
   it('resolves r_alias.save() to Repo#save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_entities' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'process_entities', 'save', 'repo.rs')).toBeDefined();
   });
 
   it('alias.save() does NOT resolve to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCalls = calls.filter((c) => c.target === 'save' && c.source === 'process_entities');
     expect(saveCalls.filter((c) => c.targetFilePath?.includes('user.rs')).length).toBe(1);
     expect(saveCalls.filter((c) => c.targetFilePath?.includes('repo.rs')).length).toBe(1);
@@ -1138,42 +940,21 @@ describe('Rust assignment chain propagation', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust Option<User> receiver resolution via wrapper unwrapping', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-option-receiver'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-option-receiver'));
 
   it('detects User and Repo structs each with a save function', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((m) => m === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((m) => m === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves alias.save() to User#save via Option<User> → assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_entities' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_entities', 'save', 'user.rs')).toBeDefined();
   });
 
   it('resolves repo.save() to Repo#save alongside Option usage', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_entities' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'process_entities', 'save', 'repo.rs')).toBeDefined();
   });
 });
 
@@ -1185,36 +966,21 @@ describe('Rust Option<User> receiver resolution via wrapper unwrapping', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust if-let Some(x) = opt pattern binding (Phase 5.2)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-if-let-unwrap'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-if-let-unwrap'));
 
   it('detects User and Repo structs each with a save function', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((f) => f === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((f) => f === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() inside if-let Some(user) = opt to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process', 'save', 'user.rs')).toBeDefined();
   });
 
   it('does NOT resolve user.save() to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeUndefined();
+    expect(callInFile(result(), 'process', 'save', 'repo.rs')).toBeUndefined();
   });
 });
 
@@ -1225,43 +991,24 @@ describe('Rust if-let Some(x) = opt pattern binding (Phase 5.2)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust if-let Err(e) pattern binding (Phase 5 review fix)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-err-unwrap'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-err-unwrap'));
 
   it('detects User and AppError structs', () => {
-    const structs = getNodesByLabel(result, 'Struct');
+    const structs = getNodesByLabel(result(), 'Struct');
     expect(structs).toContain('User');
     expect(structs).toContain('AppError');
   });
 
   it('resolves e.report() inside if-let Err(e) to AppError#report', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const reportCall = calls.find(
-      (c) =>
-        c.target === 'report' &&
-        c.source === 'handle_err' &&
-        c.targetFilePath?.includes('error.rs'),
-    );
-    expect(reportCall).toBeDefined();
+    expect(callInFile(result(), 'handle_err', 'report', 'error.rs')).toBeDefined();
   });
 
   it('resolves user.save() inside if-let Ok(user) to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) =>
-        c.target === 'save' && c.source === 'handle_ok' && c.targetFilePath?.includes('user.rs'),
-    );
-    expect(saveCall).toBeDefined();
+    expect(callInFile(result(), 'handle_ok', 'save', 'user.rs')).toBeDefined();
   });
 
   it('does NOT resolve e.report() to User#save (no cross-contamination)', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const wrongCall = calls.find((c) => c.target === 'save' && c.source === 'handle_err');
     expect(wrongCall).toBeUndefined();
   });
@@ -1274,43 +1021,26 @@ describe('Rust if-let Err(e) pattern binding (Phase 5 review fix)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust chained method call resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-chain-call'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-chain-call'));
 
   it('detects User and Repo structs, and UserService', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    expect(getNodesByLabel(result, 'Struct')).toContain('UserService');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('UserService');
   });
 
   it('detects get_user and save functions', () => {
-    const fns = getNodesByLabel(result, 'Function');
+    const fns = getNodesByLabel(result(), 'Function');
     expect(fns).toContain('get_user');
     expect(fns).toContain('save');
   });
 
   it('resolves svc.get_user().save() to User#save via chain resolution', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' && c.source === 'process_user' && c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_user', 'save', 'user.rs')).toBeDefined();
   });
 
   it('does NOT resolve svc.get_user().save() to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' && c.source === 'process_user' && c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeUndefined();
+    expect(callInFile(result(), 'process_user', 'save', 'repo.rs')).toBeUndefined();
   });
 });
 
@@ -1319,64 +1049,29 @@ describe('Rust chained method call resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust for-loop type resolution (Tier 1c)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-for-loop'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-for-loop'));
 
   it('detects User and Repo structs with save functions', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((f) => f === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((f) => f === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() in for-loop to User#save via Tier 1c', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_users' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_users', 'save', 'user.rs')).toBeDefined();
   });
 
   it('does NOT resolve user.save() to Repo#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_users' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'process_users', 'save', 'repo.rs')).toBeUndefined();
   });
 
   it('resolves repo.save() in for-loop to Repo#save via Tier 1c', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_repos' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'process_repos', 'save', 'repo.rs')).toBeDefined();
   });
 
   it('does NOT resolve repo.save() to User#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_repos' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'process_repos', 'save', 'user.rs')).toBeUndefined();
   });
 });
 
@@ -1385,52 +1080,29 @@ describe('Rust for-loop type resolution (Tier 1c)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust match arm type resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-match-unwrap'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-match-unwrap'));
 
   it('detects User and Repo structs with save functions', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((f) => f === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((f) => f === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() inside match Some(user) to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process', 'save', 'user.rs')).toBeDefined();
   });
 
   it('does NOT resolve user.save() in match to Repo#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'process', 'save', 'repo.rs')).toBeUndefined();
   });
 
   it('resolves repo.save() inside if-let Ok(repo) to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'check' && c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'check', 'save', 'repo.rs')).toBeDefined();
   });
 
   it('does NOT resolve repo.save() in if-let to User#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'check' && c.targetFilePath?.includes('user.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'check', 'save', 'user.rs')).toBeUndefined();
   });
 });
 
@@ -1439,53 +1111,25 @@ describe('Rust match arm type resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust .iter() for-loop call_expression resolution', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-iter-for-loop'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-iter-for-loop'));
 
   it('detects User and Repo structs with save functions', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((f) => f === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((f) => f === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() via users.iter() to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_users' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_users', 'save', 'user.rs')).toBeDefined();
   });
 
   it('resolves repo.save() via repos.into_iter() to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_repos' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'process_repos', 'save', 'repo.rs')).toBeDefined();
   });
 
   it('does NOT cross-resolve user.save() to Repo#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_users' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'process_users', 'save', 'repo.rs')).toBeUndefined();
   });
 });
 
@@ -1496,64 +1140,29 @@ describe('Rust .iter() for-loop call_expression resolution', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust for-loop direct call_expression iterable resolution (Phase 7.3)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-for-call-expr'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-for-call-expr'));
 
   it('detects User and Repo structs with competing save functions', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter((f) => f === 'save');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Repo');
+    const saveFns = getNodesByLabel(result(), 'Function').filter((f) => f === 'save');
     expect(saveFns.length).toBe(2);
   });
 
   it('resolves user.save() in for-loop over get_users() to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_users' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(userSave).toBeDefined();
+    expect(callInFile(result(), 'process_users', 'save', 'user.rs')).toBeDefined();
   });
 
   it('resolves repo.save() in for-loop over get_repos() to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_repos' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(repoSave).toBeDefined();
+    expect(callInFile(result(), 'process_repos', 'save', 'repo.rs')).toBeDefined();
   });
 
   it('does NOT resolve user.save() to Repo#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_users' &&
-        c.targetFilePath?.includes('repo.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'process_users', 'save', 'repo.rs')).toBeUndefined();
   });
 
   it('does NOT resolve repo.save() to User#save (negative)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const wrongSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'process_repos' &&
-        c.targetFilePath?.includes('user.rs'),
-    );
-    expect(wrongSave).toBeUndefined();
+    expect(callInFile(result(), 'process_repos', 'save', 'user.rs')).toBeUndefined();
   });
 });
 
@@ -1562,28 +1171,21 @@ describe('Rust for-loop direct call_expression iterable resolution (Phase 7.3)',
 // ---------------------------------------------------------------------------
 
 describe('Field type resolution (Rust)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-field-types'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-field-types'));
 
   it('detects structs: Address, User', () => {
-    expect(getNodesByLabel(result, 'Struct')).toEqual(['Address', 'User']);
+    expect(getNodesByLabel(result(), 'Struct')).toEqual(['Address', 'User']);
   });
 
   it('detects Property nodes for Rust struct fields', () => {
-    const properties = getNodesByLabel(result, 'Property');
+    const properties = getNodesByLabel(result(), 'Property');
     expect(properties).toContain('address');
     expect(properties).toContain('name');
     expect(properties).toContain('city');
   });
 
   it('emits HAS_PROPERTY edges linking fields to structs', () => {
-    const propEdges = getRelationships(result, 'HAS_PROPERTY');
+    const propEdges = getRelationships(result(), 'HAS_PROPERTY');
     expect(propEdges.length).toBe(3);
     expect(edgeSet(propEdges)).toContain('User → name');
     expect(edgeSet(propEdges)).toContain('User → address');
@@ -1591,14 +1193,14 @@ describe('Field type resolution (Rust)', () => {
   });
 
   it('resolves user.address.save() → Address#save via field type', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCalls = calls.filter((e) => e.target === 'save' && e.source === 'process_user');
     expect(saveCalls.length).toBe(1);
     expect(saveCalls[0].targetFilePath).toContain('models');
   });
 
   it('populates field metadata (visibility, isReadonly, declaredType) on Property nodes', () => {
-    const properties = getNodesByLabelFull(result, 'Property');
+    const properties = getNodesByLabelFull(result(), 'Property');
 
     const city = properties.find((p) => p.name === 'city');
     expect(city).toBeDefined();
@@ -1629,30 +1231,24 @@ describe('Field type resolution (Rust)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust smart-pointer field receivers (#3498)', () => {
-  let result: PipelineResult;
-  let root: string;
-
-  before(
-    async () => {
-      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-pointer-fields-'));
-      writeFixtureRepo(root, {
-        'address.rs': `pub struct Address;
+  const result = useFixture('rust-pointer-fields', {
+    'address.rs': `pub struct Address;
 
 impl Address {
     pub fn save(&self) {}
 }
 `,
-        'user.rs': `pub struct User;
+    'user.rs': `pub struct User;
 
 impl User {
     pub fn save(&self) {}
 }
 `,
-        'saver.rs': `pub trait Saver {
+    'saver.rs': `pub trait Saver {
     fn persist(&self);
 }
 `,
-        'main.rs': `mod address;
+    'main.rs': `mod address;
 mod saver;
 mod user;
 use saver::Saver;
@@ -1703,14 +1299,6 @@ fn via_boxed_param(u: Box<User>) { u.save(); }
 
 fn main() {}
 `,
-      });
-      result = await runPipelineFromRepo(root, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 
   it.each([
@@ -1764,7 +1352,7 @@ fn main() {}
   ])(
     'resolves $member called from $caller through $spelling to $targets',
     ({ caller, member, targets }) => {
-      const actual = getRelationships(result, 'CALLS')
+      const actual = getRelationships(result(), 'CALLS')
         .filter((edge) => edge.source === caller && edge.target === member)
         .map((edge) => `${edge.targetLabel}:${edge.targetFilePath}`);
       expect(actual).toEqual(targets);
@@ -1777,28 +1365,21 @@ fn main() {}
 // ---------------------------------------------------------------------------
 
 describe('Deep field chain resolution (Rust)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-deep-field-chain'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-deep-field-chain'));
 
   it('detects structs: Address, City, User', () => {
-    expect(getNodesByLabel(result, 'Struct')).toEqual(['Address', 'City', 'User']);
+    expect(getNodesByLabel(result(), 'Struct')).toEqual(['Address', 'City', 'User']);
   });
 
   it('detects Property nodes for Rust struct fields', () => {
-    const properties = getNodesByLabel(result, 'Property');
+    const properties = getNodesByLabel(result(), 'Property');
     expect(properties).toContain('address');
     expect(properties).toContain('city');
     expect(properties).toContain('zip_code');
   });
 
   it('emits HAS_PROPERTY edges for nested type chain', () => {
-    const propEdges = getRelationships(result, 'HAS_PROPERTY');
+    const propEdges = getRelationships(result(), 'HAS_PROPERTY');
     expect(propEdges.length).toBe(5);
     expect(edgeSet(propEdges)).toContain('User → name');
     expect(edgeSet(propEdges)).toContain('User → address');
@@ -1808,14 +1389,14 @@ describe('Deep field chain resolution (Rust)', () => {
   });
 
   it('resolves 2-level chain: user.address.save() → Address#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCalls = calls.filter((e) => e.target === 'save' && e.source === 'process_user');
     const addressSave = saveCalls.find((e) => e.targetFilePath.includes('models'));
     expect(addressSave).toBeDefined();
   });
 
   it('resolves 3-level chain: user.address.city.get_name() → City#get_name', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const getNameCalls = calls.filter(
       (e) => e.target === 'get_name' && e.source === 'process_user',
     );
@@ -1828,17 +1409,10 @@ describe('Deep field chain resolution (Rust)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Write access tracking (Rust)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-write-access'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-write-access'));
 
   it('emits ACCESSES write edges for field assignments', () => {
-    const accesses = getRelationships(result, 'ACCESSES');
+    const accesses = getRelationships(result(), 'ACCESSES');
     const writes = accesses.filter((e) => e.rel.reason === 'write');
     expect(writes.length).toBe(3);
     const fieldNames = writes.map((e) => e.target);
@@ -1850,7 +1424,7 @@ describe('Write access tracking (Rust)', () => {
   });
 
   it('write ACCESSES edges have confidence 1.0', () => {
-    const accesses = getRelationships(result, 'ACCESSES');
+    const accesses = getRelationships(result(), 'ACCESSES');
     const writes = accesses.filter((e) => e.rel.reason === 'write');
     for (const edge of writes) {
       expect(edge.rel.confidence).toBe(1.0);
@@ -1858,7 +1432,7 @@ describe('Write access tracking (Rust)', () => {
   });
 
   it('emits ACCESSES write edge for compound assignment', () => {
-    const accesses = getRelationships(result, 'ACCESSES');
+    const accesses = getRelationships(result(), 'ACCESSES');
     const writes = accesses.filter((e) => e.rel.reason === 'write');
     const scoreWrite = writes.find((e) => e.target === 'score');
     expect(scoreWrite).toBeDefined();
@@ -1871,17 +1445,10 @@ describe('Write access tracking (Rust)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust call-result variable binding (Tier 2b)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-call-result-binding'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-call-result-binding'));
 
   it('resolves user.save() to User#save via call-result binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_user' && c.targetFilePath.includes('models'),
@@ -1895,20 +1462,10 @@ describe('Rust call-result variable binding (Tier 2b)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust method chain binding via unified fixpoint (Phase 9C)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-method-chain-binding'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-method-chain-binding'));
 
   it('resolves city.save() to City#save via method chain', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process_chain' && c.targetFilePath.includes('models'),
@@ -1923,26 +1480,16 @@ describe('Rust method chain binding via unified fixpoint (Phase 9C)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust struct_pattern destructuring resolution (Phase A)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-struct-destructuring'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-struct-destructuring'));
 
   it('detects Point and Vec2 structs', () => {
-    const classes = getNodesByLabel(result, 'Struct');
+    const classes = getNodesByLabel(result(), 'Struct');
     expect(classes).toContain('Point');
     expect(classes).toContain('Vec2');
   });
 
   it('resolves x.save() to Vec2#save via struct destructuring', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('vec2'),
     );
@@ -1950,7 +1497,7 @@ describe('Rust struct_pattern destructuring resolution (Phase A)', () => {
   });
 
   it('resolves both x.save() and y.save() — emits at least 1 CALLS to Vec2#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCalls = calls.filter((c) => c.target === 'save' && c.targetFilePath.includes('vec2'));
     // Both x and y are Vec2 — the same function, so calls may deduplicate to 1
     expect(saveCalls.length).toBeGreaterThanOrEqual(1);
@@ -1966,28 +1513,21 @@ describe('Rust struct_pattern destructuring resolution (Phase A)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust cross-file binding propagation', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'));
 
   it('detects User struct with save and get_name methods', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
-    expect(getNodesByLabel(result, 'Function')).toContain('get_name');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Function')).toContain('save');
+    expect(getNodesByLabel(result(), 'Function')).toContain('get_name');
   });
 
   it('detects get_user and process functions', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('get_user');
-    expect(getNodesByLabel(result, 'Function')).toContain('process');
+    expect(getNodesByLabel(result(), 'Function')).toContain('get_user');
+    expect(getNodesByLabel(result(), 'Function')).toContain('process');
   });
 
   it('emits IMPORTS edge from main.rs to factory.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     const edge = imports.find(
       (e) => e.sourceFilePath.includes('main') && e.targetFilePath.includes('factory'),
     );
@@ -1995,7 +1535,7 @@ describe('Rust cross-file binding propagation', () => {
   });
 
   it('resolves u.save() in process() to User#save via cross-file return type propagation', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('models'),
     );
@@ -2003,7 +1543,7 @@ describe('Rust cross-file binding propagation', () => {
   });
 
   it('resolves u.get_name() in process() to User#get_name via cross-file return type propagation', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const getNameCall = calls.find(
       (c) =>
         c.target === 'get_name' && c.source === 'process' && c.targetFilePath.includes('models'),
@@ -2012,7 +1552,7 @@ describe('Rust cross-file binding propagation', () => {
   });
 
   it('emits HAS_METHOD edges linking save and get_name to User', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const saveEdge = hasMethod.find((e) => e.source === 'User' && e.target === 'save');
     const getNameEdge = hasMethod.find((e) => e.source === 'User' && e.target === 'get_name');
     expect(saveEdge).toBeDefined();
@@ -2025,28 +1565,21 @@ describe('Rust cross-file binding propagation', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust method enrichment (trait + inherent impl)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-method-enrichment'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-method-enrichment'));
 
   it('detects Dog struct and Animal trait', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('Dog');
-    expect(getNodesByLabel(result, 'Trait')).toContain('Animal');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Dog');
+    expect(getNodesByLabel(result(), 'Trait')).toContain('Animal');
   });
 
   it('emits IMPLEMENTS edge from Dog to Animal', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     const edge = implements_.find((e) => e.source === 'Dog' && e.target === 'Animal');
     expect(edge).toBeDefined();
   });
 
   it('emits HAS_METHOD edges for all Dog methods (trait + inherent)', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const dogMethods = hasMethod
       .filter((e) => e.source === 'Dog')
       .map((e) => e.target)
@@ -2058,7 +1591,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('emits HAS_METHOD edges for Animal trait methods (abstract + default)', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const traitMethods = hasMethod
       .filter((e) => e.source === 'Animal')
       .map((e) => e.target)
@@ -2071,9 +1604,9 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   // With the function_signature_item query, abstract trait speak IS captured.
   // Due to ID collision (both trait and impl speak share Function:src/lib.rs:speak),
   // only the first-processed node survives — the abstract one from the trait.
-  // TODO: Phase 2 (qualified IDs) will disambiguate both nodes.
+  // Check the abstract declaration that survives under the shared ID.
   it('captures abstract trait speak via function_signature_item query', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const traitSpeak = methods.find(
       (m) => m.name === 'speak' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2082,7 +1615,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('marks trait default method breathe as isAbstract=false', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const breathe = methods.find(
       (m) => m.name === 'breathe' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2091,7 +1624,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('marks Dog::new() as isStatic=true (no self parameter)', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const newFn = methods.find(
       (m) => m.name === 'new' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2100,7 +1633,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('records parameterTypes for fetch(&self, item: &str)', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const fetchFn = methods.find(
       (m) => m.name === 'fetch' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2109,7 +1642,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('records #[inline] annotation on wag()', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const wagFn = methods.find(
       (m) => m.name === 'wag' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2118,7 +1651,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('uses Impl source label for HAS_METHOD edges from inherent impl', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     // Dog inherent impl (plain `impl Dog {}`) → Impl label
     const dogImplEdges = hasMethod.filter(
       (e) =>
@@ -2130,7 +1663,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
   });
 
   it('resolves main.rs calls: Dog::new(), dog.speak(), dog.fetch()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const mainCalls = calls.filter((c) => c.source === 'main');
 
     const newCall = mainCalls.find((c) => c.target === 'new');
@@ -2148,28 +1681,21 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust abstract dispatch (Repository trait)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-abstract-dispatch'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-abstract-dispatch'));
 
   it('detects SqlRepo struct and Repository trait', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('SqlRepo');
-    expect(getNodesByLabel(result, 'Trait')).toContain('Repository');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('SqlRepo');
+    expect(getNodesByLabel(result(), 'Trait')).toContain('Repository');
   });
 
   it('emits IMPLEMENTS edge from SqlRepo to Repository', () => {
-    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    const implements_ = getRelationships(result(), 'IMPLEMENTS');
     const edge = implements_.find((e) => e.source === 'SqlRepo' && e.target === 'Repository');
     expect(edge).toBeDefined();
   });
 
   it('emits HAS_METHOD edge for Repository default method count', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const traitMethods = hasMethod
       .filter((e) => e.source === 'Repository')
       .map((e) => e.target)
@@ -2179,7 +1705,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('emits HAS_METHOD edges linking find and save to SqlRepo (not Repository)', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const sqlRepoMethods = hasMethod
       .filter((e) => e.source === 'SqlRepo')
       .map((e) => e.target)
@@ -2190,7 +1716,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('uses Struct source label for HAS_METHOD edges from trait impl (impl Trait for Struct)', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     // impl Repository for SqlRepo → Struct label (no Impl node for trait impls)
     const sqlRepoEdges = hasMethod.filter(
       (e) => e.source === 'SqlRepo' && (e.target === 'find' || e.target === 'save'),
@@ -2201,14 +1727,14 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('uses Trait source label for HAS_METHOD edge on Repository default method', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const traitCount = hasMethod.find((e) => e.source === 'Repository' && e.target === 'count');
     expect(traitCount).toBeDefined();
     expect(traitCount!.sourceLabel).toBe('Trait');
   });
 
   it('marks trait find/save as isAbstract=true and impl find/save as isAbstract=false', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     // With qualified IDs, both abstract (trait) and concrete (impl) find/save exist
     const abstractFind = methods.find((m) => m.name === 'find' && m.properties.isAbstract === true);
     const concreteFind = methods.find(
@@ -2225,7 +1751,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('marks default trait method count as isAbstract=false', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const countFn = methods.find(
       (m) => m.name === 'count' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2234,7 +1760,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('records parameterTypes for find(&self, id: i32)', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const findFn = methods.find(
       (m) => m.name === 'find' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2243,7 +1769,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('records parameterTypes for save(&self, entity: &str)', () => {
-    const methods = getNodesByLabelFull(result, 'Function');
+    const methods = getNodesByLabelFull(result(), 'Function');
     const saveFn = methods.find(
       (m) => m.name === 'save' && m.properties.filePath?.includes('lib.rs'),
     );
@@ -2252,7 +1778,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('resolves process() calls: repo.find(), repo.save(), repo.count()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const processCalls = calls.filter((c) => c.source === 'process');
 
     const findCall = processCalls.find((c) => c.target === 'find');
@@ -2265,7 +1791,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
   });
 
   it('emits METHOD_IMPLEMENTS edges from SqlRepo impl methods → Repository trait methods', () => {
-    const mi = getRelationships(result, 'METHOD_IMPLEMENTS');
+    const mi = getRelationships(result(), 'METHOD_IMPLEMENTS');
     // find and save are required trait methods; count has a default impl so no METHOD_IMPLEMENTS
     const libEdges = mi.filter((e) => e.sourceFilePath.includes('lib.rs'));
     expect(libEdges.length).toBe(2);
@@ -2279,22 +1805,15 @@ describe('Rust abstract dispatch (Repository trait)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust dyn trait-object dispatch (#2604)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dyn-trait-object'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-dyn-trait-object'));
 
   it('detects Impl1 struct and Behaviour trait', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('Impl1');
-    expect(getNodesByLabel(result, 'Trait')).toContain('Behaviour');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Impl1');
+    expect(getNodesByLabel(result(), 'Trait')).toContain('Behaviour');
   });
 
   it('emits exactly one CALLS edge from calls_via_dyn(b: &dyn Behaviour) to trait_target', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const dynCalls = calls.filter(
       (c) => c.source === 'calls_via_dyn' && c.target === 'trait_target',
     );
@@ -2323,29 +1842,19 @@ describe('Rust dyn trait-object dispatch (#2604)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-child-extends-parent'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-child-extends-parent'));
 
   it('detects Child struct and Parent trait', () => {
-    const structs = getNodesByLabel(result, 'Struct');
+    const structs = getNodesByLabel(result(), 'Struct');
     expect(structs).toContain('Child');
-    const traits = getNodesByLabel(result, 'Trait');
+    const traits = getNodesByLabel(result(), 'Trait');
     expect(traits).toContain('Parent');
   });
 
   it('resolves c.own_method() to Child::own_method via D0 owner-scoped path', () => {
     // Direct impl method — D0 short-circuits to lookupMethodByOwner which
     // returns Child::own_method without falling through to D1-D4 fuzzy.
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const ownCall = calls.find(
       (c) =>
         c.target === 'own_method' && c.source === 'run' && c.targetFilePath.includes('child.rs'),
@@ -2362,7 +1871,7 @@ describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
     // before the fix, the resolver would fall through the fuzzy tiers (zero
     // file matches, zero owner matches) and silently pick the single fuzzy
     // candidate as a false-positive edge.
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const traitCall = calls.find(
       (c) =>
         c.target === 'trait_only' && c.source === 'run' && c.targetFilePath.includes('parent.rs'),
@@ -2382,22 +1891,15 @@ describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust scoped inherent impl — ownership + collision (issue #1975)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-impl'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-scoped-impl'));
 
   it('owns each scoped inherent-impl method with no dangling HAS_METHOD edges', () => {
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+    expect(findDanglingEdges(result(), ['HAS_METHOD'])).toEqual([]);
   });
 
   // R3: a::Inner and b::Inner share a tail but must own through distinct Impl nodes.
   it('keeps a::Inner and b::Inner impls distinct (no cross-wired methods)', () => {
-    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
     const fromA = hasMethod.find((e) => e.target === 'from_a');
     const fromB = hasMethod.find((e) => e.target === 'from_b');
     expect(fromA).toBeDefined();
@@ -2435,21 +1937,11 @@ describe('Rust scoped inherent impl — ownership + collision (issue #1975)', ()
 // the HAS_METHOD owner edge stays anchored. Structure-phase, so it holds on both
 // resolver legs. (Scoped `impl a::Inner` is unchanged — #1975.)
 describe('Rust inline mod-nested same-tail collision — distinct nodes (issue #1978/#1982)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-nested-tail-collision'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-nested-tail-collision'));
 
   it('owns from_outer / from_other through distinct mod-qualified Impl nodes (no merge)', () => {
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
-    const hm = getRelationships(result, 'HAS_METHOD');
+    expect(findDanglingEdges(result(), ['HAS_METHOD'])).toEqual([]);
+    const hm = getRelationships(result(), 'HAS_METHOD');
     const a = hm.find((e) => e.target === 'from_outer');
     const b = hm.find((e) => e.target === 'from_other');
     expect(a, 'HAS_METHOD -> from_outer').toBeDefined();
@@ -2478,20 +1970,10 @@ describe('Rust inline mod-nested same-tail collision — distinct nodes (issue #
 // ---------------------------------------------------------------------------
 
 describe('Rust generic inherent-impl same-tail ownership — distinct nodes (issue #1992)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-nested-tail-collision-generic'));
 
   it('owns fa / fb through distinct mod-qualified Impl nodes (generic impl, no orphan)', () => {
-    const hm = getRelationships(result, 'HAS_METHOD');
+    const hm = getRelationships(result(), 'HAS_METHOD');
     const a = hm.find((e) => e.target === 'fa');
     const b = hm.find((e) => e.target === 'fb');
     // Pre-fix the generic-impl owner walk returns null, so fa/fb orphan to File
@@ -2502,7 +1984,7 @@ describe('Rust generic inherent-impl same-tail ownership — distinct nodes (iss
     expect(a!.rel.sourceId).not.toBe(b!.rel.sourceId);
     expect(a!.rel.sourceId).toContain('a.Inner');
     expect(b!.rel.sourceId).toContain('b.Inner');
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+    expect(findDanglingEdges(result(), ['HAS_METHOD'])).toEqual([]);
   });
 
   // R6: scoped-generic `impl<T> crate::c::Scoped<T>` materializes no Impl node, so
@@ -2510,7 +1992,7 @@ describe('Rust generic inherent-impl same-tail ownership — distinct nodes (iss
   // (deferred). Guards against the owner walk minting an owner id for an
   // unmaterialized node.
   it('does not mint a phantom owner for a scoped-generic impl (fd orphaned, deferred)', () => {
-    const hm = getRelationships(result, 'HAS_METHOD');
+    const hm = getRelationships(result(), 'HAS_METHOD');
     expect(hm.find((e) => e.target === 'fd')).toBeUndefined();
   });
 });
@@ -2519,25 +2001,18 @@ describe('Rust generic inherent-impl same-tail ownership — distinct nodes (iss
 // owner walk is shared structure-phase logic, so generic-impl ownership must hold
 // on BOTH the sequential and worker paths.
 describe('Rust generic inherent-impl ownership — worker path parity (issue #1992)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
-        () => {},
-        { workerPoolSize: 2 },
-      );
-    },
-    { timeout: 120000 },
+  const result = useProject(
+    path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
+    { workerPoolSize: 2 },
+    120000,
   );
 
   it('genuinely used the worker pool', () => {
-    expect(result.usedWorkerPool).toBe(true);
+    expect(result().usedWorkerPool).toBe(true);
   });
 
   it('owns fa / fb through distinct mod-qualified Impl nodes on the worker path', () => {
-    const hm = getRelationships(result, 'HAS_METHOD');
+    const hm = getRelationships(result(), 'HAS_METHOD');
     const a = hm.find((e) => e.target === 'fa');
     const b = hm.find((e) => e.target === 'fb');
     expect(a, 'HAS_METHOD -> fa').toBeDefined();
@@ -2545,7 +2020,7 @@ describe('Rust generic inherent-impl ownership — worker path parity (issue #19
     expect(a!.rel.sourceId).not.toBe(b!.rel.sourceId);
     expect(a!.rel.sourceId).toContain('a.Inner');
     expect(b!.rel.sourceId).toContain('b.Inner');
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+    expect(findDanglingEdges(result(), ['HAS_METHOD'])).toEqual([]);
   });
 });
 
@@ -2567,36 +2042,26 @@ describe('Rust generic inherent-impl ownership — worker path parity (issue #19
 // ---------------------------------------------------------------------------
 
 describe('Rust same-tail generic impls with shared method name — distinct nodes (issue #1992)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-generic-impl-same-method-name'));
 
   it('materializes two distinct `m` method nodes (no first-write-wins collapse)', () => {
     // Pre-fix: only one `m` Function node survives (the second is dropped on the
     // colliding id) — length is 1, so toBe(2) fails on the pre-fix base.
-    const methods = getNodesByLabel(result, 'Function').filter((n) => n === 'm');
+    const methods = getNodesByLabel(result(), 'Function').filter((n) => n === 'm');
     expect(methods.length).toBe(2);
   });
 
   it('owns each `m` through its own mod-qualified Impl node (distinct source AND target)', () => {
-    const hm = getRelationships(result, 'HAS_METHOD').filter((e) => e.target === 'm');
+    const hm = getRelationships(result(), 'HAS_METHOD').filter((e) => e.target === 'm');
     expect(hm.length).toBe(2);
     // Owner edges were always distinct (classId is mod-qualified)…
     expect(hm[0].rel.sourceId).not.toBe(hm[1].rel.sourceId);
-    const sources = [hm[0].rel.sourceId, hm[1].rel.sourceId].sort();
+    const sources = [hm[0].rel.sourceId, hm[1].rel.sourceId].sort(compareCodeUnits);
     expect(sources[0]).toContain('a.Inner');
     expect(sources[1]).toContain('b.Inner');
     // …but the TARGET node collapsed pre-fix — this is the F3 assertion.
     expect(hm[0].rel.targetId).not.toBe(hm[1].rel.targetId);
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+    expect(findDanglingEdges(result(), ['HAS_METHOD'])).toEqual([]);
   });
 });
 
@@ -2604,31 +2069,24 @@ describe('Rust same-tail generic impls with shared method name — distinct node
 // keying is shared structure-phase logic, so the distinct-node guarantee must hold
 // on the worker path too (parse-worker.ts mirrors parsing-processor.ts).
 describe('Rust same-tail generic impls with shared method name — worker path parity (issue #1992)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
-        () => {},
-        { workerPoolSize: 2 },
-      );
-    },
-    { timeout: 120000 },
+  const result = useProject(
+    path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
+    { workerPoolSize: 2 },
+    120000,
   );
 
   it('genuinely used the worker pool', () => {
-    expect(result.usedWorkerPool).toBe(true);
+    expect(result().usedWorkerPool).toBe(true);
   });
 
   it('materializes two distinct `m` method nodes on the worker path', () => {
-    const methods = getNodesByLabel(result, 'Function').filter((n) => n === 'm');
+    const methods = getNodesByLabel(result(), 'Function').filter((n) => n === 'm');
     expect(methods.length).toBe(2);
-    const hm = getRelationships(result, 'HAS_METHOD').filter((e) => e.target === 'm');
+    const hm = getRelationships(result(), 'HAS_METHOD').filter((e) => e.target === 'm');
     expect(hm.length).toBe(2);
     expect(hm[0].rel.sourceId).not.toBe(hm[1].rel.sourceId);
     expect(hm[0].rel.targetId).not.toBe(hm[1].rel.targetId);
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+    expect(findDanglingEdges(result(), ['HAS_METHOD'])).toEqual([]);
   });
 });
 
@@ -2644,22 +2102,15 @@ describe('Rust same-tail generic impls with shared method name — worker path p
 // ---------------------------------------------------------------------------
 
 describe('Rust union resolution (issue #1934 F71)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-union'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-union'));
 
   it('captures the union as a Struct node named MyUnion (not Union)', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('MyUnion');
-    expect(getNodesByLabel(result, 'Union')).toEqual([]);
+    expect(getNodesByLabel(result(), 'Struct')).toContain('MyUnion');
+    expect(getNodesByLabel(result(), 'Union')).toEqual([]);
   });
 
   it('resolves the union literal MyUnion { .. } as a CALLS edge to the Struct', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const ctor = calls.find((e) => e.source === 'make' && e.target === 'MyUnion');
     expect(ctor).toBeDefined();
     expect(ctor!.targetLabel).toBe('Struct');
@@ -2677,29 +2128,22 @@ describe('Rust union resolution (issue #1934 F71)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust macro resolution (issue #1934 F72)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-macro'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-macro'));
 
   it('materializes both a Macro and a same-named Function node', () => {
-    expect(getNodesByLabel(result, 'Macro')).toContain('greet');
-    expect(getNodesByLabel(result, 'Function')).toContain('greet');
+    expect(getNodesByLabel(result(), 'Macro')).toContain('greet');
+    expect(getNodesByLabel(result(), 'Function')).toContain('greet');
   });
 
   it('resolves greet!(..) as a USES edge to the Macro (not the Function)', () => {
-    const uses = getRelationships(result, 'USES');
+    const uses = getRelationships(result(), 'USES');
     const macroUse = uses.find((e) => e.source === 'run' && e.target === 'greet');
     expect(macroUse).toBeDefined();
     expect(macroUse!.targetLabel).toBe('Macro');
   });
 
   it('does NOT emit a CALLS edge from the macro invocation to fn greet', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     // The only run -> greet CALLS edge is the genuine fn call; it must target
     // the Function, and there must be exactly one (the macro adds no CALLS).
     const greetCalls = calls.filter((e) => e.source === 'run' && e.target === 'greet');
@@ -2732,61 +2176,34 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
   // --- return-type registry (allReturnTypes) ---
 
   describe('two same-named fns with different return types', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-2'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-dup-return-2'));
 
     it('suppresses cross-file return-type inference — item.save() does not resolve', () => {
-      expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
+      expect(receiverCalls(result(), 'drive', 'save')).toEqual([]);
     });
   });
 
   describe('three same-named fns with different return types', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-3'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-dup-return-3'));
 
     it('still suppresses inference — the 3rd duplicate does not restore a binding', () => {
-      expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
+      expect(receiverCalls(result(), 'drive', 'save')).toEqual([]);
     });
   });
 
   describe('three same-named fns, permuted input file order', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(
-          path.join(FIXTURES, 'rust-dup-return-3-reordered'),
-          () => {},
-        );
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-dup-return-3-reordered'));
 
     it('resolution is independent of file order — still no edge', () => {
-      expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
+      expect(receiverCalls(result(), 'drive', 'save')).toEqual([]);
     });
   });
 
   describe('unique fn still infers normally (over-suppression guard)', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-unique-return'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-unique-return'));
 
     it('resolves item.save() to User#save via cross-file return type', () => {
-      const edges = receiverCalls(result, 'drive', 'save');
+      const edges = receiverCalls(result(), 'drive', 'save');
       expect(edges.length).toBe(1);
       expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
       expect(edges[0].targetFilePath).toContain('t_a.rs');
@@ -2796,30 +2213,18 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
   // --- field-type registry (allFieldTypes) via struct destructuring ---
 
   describe('two same-named structs with conflicting field types', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-2'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-dup-fields-2'));
 
     it('suppresses global field-type inference — db.run() does not resolve', () => {
-      expect(receiverCalls(result, 'use_it', 'run')).toEqual([]);
+      expect(receiverCalls(result(), 'use_it', 'run')).toEqual([]);
     });
   });
 
   describe('three same-named structs with conflicting field types', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-3'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-dup-fields-3'));
 
     it('still suppresses field inference — the 3rd duplicate does not restore', () => {
-      expect(receiverCalls(result, 'use_it', 'run')).toEqual([]);
+      expect(receiverCalls(result(), 'use_it', 'run')).toEqual([]);
     });
   });
 });
@@ -2836,16 +2241,10 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
 describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () => {
   describe('for-loop over an imported generic-returning duplicate fn', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-return'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-import-dup-return'));
 
     it('resolves item.save() to the imported definition in t_b (Repo), not ambiguous', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'drive' && c.target === 'save',
       );
       expect(edges.length).toBe(1);
@@ -2855,16 +2254,10 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
   });
 
   describe('struct destructuring of an imported duplicate struct', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-fields'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-import-dup-fields'));
 
     it('resolves db.run() to the imported definition in t_b (DbB) via its field type', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'use_it' && c.target === 'run',
       );
       expect(edges.length).toBe(1);
@@ -2874,19 +2267,10 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
   });
 
   describe('aliased import (`use t_b::make as mk`) still resolves the definition', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(
-          path.join(FIXTURES, 'rust-import-alias-return'),
-          () => {},
-        );
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-import-alias-return'));
 
     it('keys on the definition name, not the alias — item.save() resolves to t_b (Repo)', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'drive' && c.target === 'save',
       );
       expect(edges.length).toBe(1);
@@ -2896,19 +2280,10 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
   });
 
   describe('single glob import (`use t_b::*`) resolves the one globbed definition', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(
-          path.join(FIXTURES, 'rust-import-glob-return'),
-          () => {},
-        );
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-import-glob-return'));
 
     it('resolves item.save() to t_b (Repo) via the one glob-target that defines it', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'drive' && c.target === 'save',
       );
       expect(edges.length).toBe(1);
@@ -2918,19 +2293,10 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
   });
 
   describe('two glob imports that both export the name stay ambiguous', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(
-          path.join(FIXTURES, 'rust-import-glob-ambiguous'),
-          () => {},
-        );
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-import-glob-ambiguous'));
 
     it('leaves item.save() unresolved when two `use x::*` both define make', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'drive' && c.target === 'save',
       );
       expect(edges).toEqual([]);
@@ -2938,19 +2304,10 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
   });
 
   describe('a local definition shadows a glob import', () => {
-    let result: PipelineResult;
-    before(
-      async () => {
-        result = await runPipelineFromRepo(
-          path.join(FIXTURES, 'rust-import-glob-local-shadows'),
-          () => {},
-        );
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-import-glob-local-shadows'));
 
     it('resolves item.save() to the local make in main.rs, not the glob target', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'drive' && c.target === 'save',
       );
       expect(edges.length).toBe(1);
@@ -2959,7 +2316,7 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
     });
 
     it('links the receiver-producing call to the local make, not the glob (#821)', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.source === 'drive' && c.target === 'make',
       );
       expect(edges.map((c) => c.targetFilePath)).toEqual(['src/main.rs']);
@@ -2986,94 +2343,87 @@ describe.each([
   ['with Cargo metadata', true],
   ['from the file layout alone', false],
 ])('Rust glob imports and glob re-exports (#821) %s', (_label, withCargo) => {
-  let result: PipelineResult;
-  let root: string;
-
-  before(
-    async () => {
-      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-reexports-'));
-      writeFixtureRepo(root, {
-        ...(withCargo
-          ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
-          : {}),
-        // nushell's layout: the directory above holds a mod.rs republishing case::*.
-        'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
-        'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
-        'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
+  const result = useFixture('rust-glob-reexports', {
+    ...(withCargo
+      ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
+      : {}),
+    // nushell's layout: the directory above holds a mod.rs republishing case::*.
+    'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
+    'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
+    'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn upcases() -> u32 { action() }
 }
 `,
-        'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
+    'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
 pub fn named_fn() -> u32 { 2 }
 pub fn picked() -> u32 { 3 }
 pub struct Widget;
 impl Widget { pub fn spin(&self) -> u32 { 4 } }
 mod tests;
 `,
-        // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
-        'src/a/mod.rs': `pub mod b;
+    // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
+    'src/a/mod.rs': `pub mod b;
 pub use self::b::picked;
 pub use b::*;
 `,
-        'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
-        'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
-        // A private glob's names are visible to the module's descendants.
-        'src/hidden/child.rs':
-          'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
-        'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
-        'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
-        // `lib` is an ordinary module name below the crate root.
-        'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
-        'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
-        'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
-        'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
-        'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
-        // A module and a fn of one name live in different namespaces: no E0659.
-        'src/kinds/mod.rs': 'pub mod tools;\n',
-        'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
-        'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
-        // The same pair republished: the module's own scope binds both too.
-        'src/facade.rs':
-          'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
-        'src/facade2.rs': 'pub use crate::facade::*;\n',
-        // An enum names a type only, so a glob barrel republishes it beside a fn.
-        'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
-        'src/levels/kind.rs': 'pub enum Level { Low }\n',
-        'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
-        'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
-        // Two globs collide on the value `gadgets`; the module `gadgets` does not.
-        'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
-        'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
-        'src/gkinds.rs': 'pub mod gadgets;\n',
-        'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
-        'src/nsbar.rs':
-          'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
-        // Named re-exports may also give one name to a module and a fn.
-        'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
-        // A glob skips an item private to a module the importer is not inside.
-        'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
-        'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
-        'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
-        // An ancestor's private item is visible to its descendants: E0659.
-        'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
-        'src/anc/kid.rs':
-          'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
-        // A tuple struct names a value too, so it collides with a fn: E0659.
-        'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
-        'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
-        'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
-        'src/onlyglob.rs': 'pub use crate::p::*;\n',
-        'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
-        // A glob of a crate outside the workspace may supply any name.
-        'src/ext.rs': 'pub use std::collections::*;\n',
-        'src/extuser.rs':
-          'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
-        'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
-        'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
-        'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
+    'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
+    'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
+    // A private glob's names are visible to the module's descendants.
+    'src/hidden/child.rs':
+      'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
+    'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
+    'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
+    // `lib` is an ordinary module name below the crate root.
+    'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
+    'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
+    'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
+    'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
+    'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
+    // A module and a fn of one name live in different namespaces: no E0659.
+    'src/kinds/mod.rs': 'pub mod tools;\n',
+    'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
+    'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
+    // The same pair republished: the module's own scope binds both too.
+    'src/facade.rs':
+      'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
+    'src/facade2.rs': 'pub use crate::facade::*;\n',
+    // An enum names a type only, so a glob barrel republishes it beside a fn.
+    'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
+    'src/levels/kind.rs': 'pub enum Level { Low }\n',
+    'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
+    'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
+    // Two globs collide on the value `gadgets`; the module `gadgets` does not.
+    'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
+    'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
+    'src/gkinds.rs': 'pub mod gadgets;\n',
+    'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
+    'src/nsbar.rs': 'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
+    // Named re-exports may also give one name to a module and a fn.
+    'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
+    // A glob skips an item private to a module the importer is not inside.
+    'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
+    'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
+    'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
+    // An ancestor's private item is visible to its descendants: E0659.
+    'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
+    'src/anc/kid.rs':
+      'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
+    // A tuple struct names a value too, so it collides with a fn: E0659.
+    'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
+    'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
+    'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
+    'src/onlyglob.rs': 'pub use crate::p::*;\n',
+    'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
+    // A glob of a crate outside the workspace may supply any name.
+    'src/ext.rs': 'pub use std::collections::*;\n',
+    'src/extuser.rs':
+      'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
+    'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
+    'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
+    'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
 pub fn named_fn() -> u32 { 91 }
 pub fn picked() -> u32 { 92 }
 pub fn hidden_fn() -> u32 { 93 }
@@ -3093,34 +2443,32 @@ pub fn pick() -> u32 { 105 }
 pub fn pick2() -> u32 { 106 }
 pub fn pick4() -> u32 { 107 }
 `,
-        // Restricted visibility: a glob skips what the importer cannot see.
-        'src/vis/mod.rs':
-          'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
-        'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
-        'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
-        // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
-        'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
-        'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
-        'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
-        'src/visible.rs':
-          'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
-        'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
-        // One file giving one name to a module and a fn.
-        'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
-        'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
-        // A local fn beside a glob-imported module of its name.
-        'src/cogs.rs': 'pub mod wheel;\n',
-        'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
-        'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
-        'src/decoy.rs':
-          'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
-        // An inline module's items are not the file's; a barrel republishes neither.
-        'src/inl.rs':
-          'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
-        'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
-        'src/bar5.rs':
-          'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
-        'src/lib.rs': `pub mod a;
+    // Restricted visibility: a glob skips what the importer cannot see.
+    'src/vis/mod.rs':
+      'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
+    'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
+    'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
+    // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
+    'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
+    'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
+    'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
+    'src/visible.rs':
+      'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
+    'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
+    // One file giving one name to a module and a fn.
+    'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
+    'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+    // A local fn beside a glob-imported module of its name.
+    'src/cogs.rs': 'pub mod wheel;\n',
+    'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
+    'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
+    'src/decoy.rs':
+      'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
+    // An inline module's items are not the file's; a barrel republishes neither.
+    'src/inl.rs': 'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
+    'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
+    'src/bar5.rs': 'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
+    'src/lib.rs': `pub mod a;
 pub mod cyc;
 pub mod text;
 pub mod hidden;
@@ -3162,7 +2510,7 @@ pub mod nsbar;
 pub use crate::a::named_fn;
 pub use crate::a::Widget as Gadget;
 `,
-        'src/users.rs': `use crate::a::deep_fn;
+    'src/users.rs': `use crate::a::deep_fn;
 use crate::named_fn;
 use crate::Gadget;
 use crate::crated::crated_fn;
@@ -3297,19 +2645,11 @@ pub mod shadowing {
     pub fn local_wins() -> u32 { shadowed() }
 }
 `,
-        'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
-      });
-      result = await runPipelineFromRepo(root, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    if (root) fs.rmSync(root, { recursive: true, force: true });
+    'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
   });
 
   const targetsOf = (source: string): string[] =>
-    getRelationships(result, 'CALLS')
+    getRelationships(result(), 'CALLS')
       .filter((c) => c.source === source)
       .map((c) => `${c.targetFilePath}:${c.target}`)
       .sort();
@@ -3354,7 +2694,7 @@ pub mod shadowing {
       ? ['via_barrel_glob', 'via_barrel_named', 'via_named_barrel']
       : ['via_barrel_glob', 'via_barrel_named'],
   )('%s binds the module half through its import, not the name guess', (source) => {
-    const bound = getRelationships(result, 'CALLS').filter(
+    const bound = getRelationships(result(), 'CALLS').filter(
       (c) => c.source === source && c.target === 'inner_tool',
     );
     expect(bound.map((c) => `${c.sourceFilePath}->${c.targetFilePath} ${c.rel.reason}`)).toEqual([
@@ -3377,7 +2717,7 @@ pub mod shadowing {
     ['src/qv/sib.rs', 'inside_qualified_in', ['src/qv/own.rs:pick7']],
     ['src/users.rs', 'mod_beside_value_collision', ['src/gkinds/gadgets.rs:gizmo']],
   ])('%s %s binds only what its globs can see', (file, source, targets) => {
-    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === source);
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === source);
     expect(calls.map((c) => c.sourceFilePath)).toEqual(targets.map(() => file));
     expect(targetsOf(source)).toEqual(targets);
   });
@@ -3425,14 +2765,14 @@ pub mod shadowing {
 
   it('refuses a tuple struct beside a glob-imported fn of its name', () => {
     // Only the name guess, which ignores imports, may still pick the sole fn.
-    const bound = getRelationships(result, 'CALLS').filter(
+    const bound = getRelationships(result(), 'CALLS').filter(
       (c) => c.source === 'tuple_ctor' && c.rel.reason !== 'global-name-fallback',
     );
     expect(bound.map((c) => `${c.targetFilePath}:${c.target}`)).toEqual([]);
   });
 
   const importsOf = (file: string): string[] =>
-    getRelationships(result, 'IMPORTS')
+    getRelationships(result(), 'IMPORTS')
       .filter((r) => r.sourceFilePath === file)
       .map((r) => r.targetFilePath)
       .sort();
@@ -3504,20 +2844,10 @@ describe('Rust module homonym in a crate rooted at the repository root (#821)', 
 
 describe('Rust module-qualified free calls (#2730)', () => {
   describe('flat src/ layout', () => {
-    let result: PipelineResult;
-
-    before(
-      async () => {
-        result = await runPipelineFromRepo(
-          path.join(FIXTURES, 'rust-2730-samename-wrapper'),
-          () => {},
-        );
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-2730-samename-wrapper'));
 
     it('binds tools::dispatch to tools.rs, not to the same-named wrapper (use ::{self})', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.sourceFilePath === 'src/sched.rs' && c.source === 'dispatch',
       );
       expect(edges.length).toBe(1);
@@ -3530,7 +2860,7 @@ describe('Rust module-qualified free calls (#2730)', () => {
     });
 
     it('binds tools::dispatch through a bare `mod tools;` with no use binding', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.sourceFilePath === 'src/main.rs' && c.source === 'dispatch',
       );
       expect(edges.length).toBe(1);
@@ -3538,13 +2868,15 @@ describe('Rust module-qualified free calls (#2730)', () => {
     });
 
     it('binds a fully path-qualified crate::tools::dispatch to tools.rs', () => {
-      const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'crate_qualified');
+      const edges = getRelationships(result(), 'CALLS').filter(
+        (c) => c.source === 'crate_qualified',
+      );
       expect(edges.length).toBe(1);
       expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
     });
 
     it('leaves genuinely unqualified calls on the lexical scope chain', () => {
-      const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'run');
+      const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'run');
       expect(edges.length).toBe(1);
       expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/sched.rs' });
       expect(edges[0].rel.reason).toBe('local-call');
@@ -3552,17 +2884,10 @@ describe('Rust module-qualified free calls (#2730)', () => {
   });
 
   describe('cargo workspace crates/<name>/src layout', () => {
-    let result: PipelineResult;
-
-    before(
-      async () => {
-        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-crate-layout'), () => {});
-      },
-      { timeout: 60000 },
-    );
+    const result = useProject(path.join(FIXTURES, 'rust-2730-crate-layout'));
 
     it('resolves crate::tools through the use edge when no sibling file matches the path', () => {
-      const edges = getRelationships(result, 'CALLS').filter(
+      const edges = getRelationships(result(), 'CALLS').filter(
         (c) => c.sourceFilePath === 'crates/noob/src/agent/sched.rs' && c.source === 'dispatch',
       );
       expect(edges.length).toBe(1);
@@ -3573,7 +2898,7 @@ describe('Rust module-qualified free calls (#2730)', () => {
     });
 
     it('keeps the unqualified sibling call local', () => {
-      const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'execute');
+      const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'execute');
       expect(edges.length).toBe(1);
       expect(edges[0].targetFilePath).toBe('crates/noob/src/agent/sched.rs');
     });
@@ -3591,35 +2916,28 @@ describe('Rust module-qualified free calls (#2730)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust qualified paths resolve against the module tree (#2730)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2730-gaps'));
 
   it('resolves a multi-segment path a::b::dispatch() past a same-named local fn', () => {
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'nested');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'nested');
     expect(edges.length).toBe(1);
     expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/a/b.rs' });
   });
 
   it('resolves super::dispatch() to the parent module, not the caller file', () => {
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'go');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'go');
     expect(edges.length).toBe(1);
     expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/a/mod.rs' });
   });
 
   it('ignores a function-local fn of the same name in the target module (H3)', () => {
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_reexport');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_reexport');
     expect(edges.length).toBe(1);
     expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
   });
 
   it('follows a `pub use` re-export through to the original definition', () => {
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_reexport');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_reexport');
     expect(edges.length).toBe(1);
     expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
   });
@@ -3629,17 +2947,17 @@ describe('Rust qualified paths resolve against the module tree (#2730)', () => {
     // crates, so the qualified tier must refuse; whatever the unchanged lexical
     // tier then does is out of scope here. What must NOT happen is this binding
     // to the local `tools` module as though the `::` were absent.
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_extern');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_extern');
     expect(edges.filter((c) => c.targetFilePath === 'src/tools.rs')).toEqual([]);
   });
 
   it('does not treat a private `use` as a re-export', () => {
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_private');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_private');
     expect(edges).toEqual([]);
   });
 
   it('keeps every qualified target distinct from the crate-root fn of the same name', () => {
-    const targets = getRelationships(result, 'CALLS')
+    const targets = getRelationships(result(), 'CALLS')
       .filter((c) => ['nested', 'go', 'via_reexport'].includes(c.source))
       .map((c) => c.targetFilePath)
       .sort();
@@ -3660,20 +2978,10 @@ describe('Rust qualified paths resolve against the module tree (#2730)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust qualified calls stay inside their own crate (#2730 review H1)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-2730-workspace-crates'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2730-workspace-crates'));
 
   it('binds alpha::sched::dispatch to alpha tools, not beta', () => {
-    const edges = getRelationships(result, 'CALLS').filter(
+    const edges = getRelationships(result(), 'CALLS').filter(
       (c) => c.sourceFilePath === 'crates/alpha/src/sched.rs' && c.source === 'dispatch',
     );
     expect(edges.length).toBe(1);
@@ -3684,7 +2992,7 @@ describe('Rust qualified calls stay inside their own crate (#2730 review H1)', (
   });
 
   it('binds beta::sched::dispatch to beta tools, not alpha', () => {
-    const edges = getRelationships(result, 'CALLS').filter(
+    const edges = getRelationships(result(), 'CALLS').filter(
       (c) => c.sourceFilePath === 'crates/beta/src/sched.rs' && c.source === 'dispatch',
     );
     expect(edges.length).toBe(1);
@@ -3695,7 +3003,7 @@ describe('Rust qualified calls stay inside their own crate (#2730 review H1)', (
   });
 
   it('emits no self-loop in either crate', () => {
-    const selfLoops = getRelationships(result, 'CALLS').filter(
+    const selfLoops = getRelationships(result(), 'CALLS').filter(
       (c) =>
         c.source === 'dispatch' && c.target === 'dispatch' && c.sourceFilePath === c.targetFilePath,
     );
@@ -3714,17 +3022,10 @@ describe('Rust qualified calls stay inside their own crate (#2730 review H1)', (
 // ---------------------------------------------------------------------------
 
 describe('Rust type-qualified calls are not treated as module paths (#2730 review H2)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-type-qualified'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2730-type-qualified'));
 
   it('binds ClientBuilder::new() to the associated fn, not the module-level new', () => {
-    const edges = getRelationships(result, 'CALLS').filter(
+    const edges = getRelationships(result(), 'CALLS').filter(
       (c) => c.source === 'build' && c.target === 'new',
     );
     expect(edges.map((c) => c.rel.targetId)).toEqual([
@@ -3733,7 +3034,7 @@ describe('Rust type-qualified calls are not treated as module paths (#2730 revie
   });
 
   it('still resolves a genuine module qualifier', () => {
-    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_module');
+    const edges = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_module');
     expect(edges.length).toBe(1);
     expect(edges[0]).toMatchObject({ target: 'new', targetFilePath: 'src/client/mod.rs' });
   });
@@ -3750,18 +3051,11 @@ describe('Rust type-qualified calls are not treated as module paths (#2730 revie
 // ---------------------------------------------------------------------------
 
 describe('Rust items are qualified by their enclosing mod chain (#2742)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2730-gaps'));
 
   it('gives an inline-mod member its own node, distinct from the crate-root item', () => {
     const ids: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Function' && n.properties.name === 'dispatch') ids.push(n.id);
     });
     expect(ids).toContain('Function:src/main.rs:inner.dispatch');
@@ -3769,7 +3063,7 @@ describe('Rust items are qualified by their enclosing mod chain (#2742)', () => 
   });
 
   it('resolves inner::dispatch() to the inline member, not back to the caller', () => {
-    const edges = getRelationships(result, 'CALLS').filter(
+    const edges = getRelationships(result(), 'CALLS').filter(
       (c) => c.sourceFilePath === 'src/main.rs' && c.source === 'dispatch',
     );
     expect(edges.length).toBe(1);
@@ -3784,7 +3078,7 @@ describe('Rust items are qualified by their enclosing mod chain (#2742)', () => 
   // self-recursive function, so an empty result is the correct invariant — adding
   // one to the fixture means narrowing this filter, not deleting the test.
   it('emits no self-loop for the inline-mod wrapper', () => {
-    const selfLoops = getRelationships(result, 'CALLS').filter(
+    const selfLoops = getRelationships(result(), 'CALLS').filter(
       (c) => c.rel.sourceId === c.rel.targetId,
     );
     expect(selfLoops).toEqual([]);
@@ -3807,17 +3101,10 @@ describe('Rust items are qualified by their enclosing mod chain (#2742)', () => 
 // ---------------------------------------------------------------------------
 
 describe('Rust containers inside a mod keep their member edges (#2745 review)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-mod-members'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2742-mod-members'));
 
   it('leaves no dangling edge of ANY type', () => {
-    expect(findDanglingEdges(result)).toEqual([]);
+    expect(findDanglingEdges(result())).toEqual([]);
   });
 
   // Asserts the NODE id, not just the edge's anchor: the anchor was already bare
@@ -3825,12 +3112,12 @@ describe('Rust containers inside a mod keep their member edges (#2745 review)', 
   // half that moved is the mint.
   it('keeps a mod-scoped struct and its field on one agreed id', () => {
     const structIds: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Struct' && n.properties.name === 'Config') structIds.push(n.id);
     });
     expect(structIds).toEqual(['Struct:src/main.rs:Config']);
 
-    const hasProperty = getRelationships(result, 'HAS_PROPERTY').filter(
+    const hasProperty = getRelationships(result(), 'HAS_PROPERTY').filter(
       (e) => e.target === 'retries',
     );
     expect(hasProperty).toMatchObject([
@@ -3845,17 +3132,17 @@ describe('Rust containers inside a mod keep their member edges (#2745 review)', 
 
   it('keeps a scoped inherent-impl target inside a mod at its raw path (#1975)', () => {
     const implIds: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Impl') implIds.push(n.id);
     });
     expect(implIds).toEqual(['Impl:src/main.rs:a::Inner']);
 
-    const hasMethod = getRelationships(result, 'HAS_METHOD').filter((e) => e.target === 'helper');
+    const hasMethod = getRelationships(result(), 'HAS_METHOD').filter((e) => e.target === 'helper');
     expect(hasMethod).toMatchObject([{ rel: { sourceId: 'Impl:src/main.rs:a::Inner' } }]);
   });
 
   it('still links a trait impl declared inside a mod to the trait method', () => {
-    const implementsEdges = getRelationships(result, 'METHOD_IMPLEMENTS');
+    const implementsEdges = getRelationships(result(), 'METHOD_IMPLEMENTS');
     expect(implementsEdges).toMatchObject([
       {
         rel: {
@@ -3882,17 +3169,10 @@ describe('Rust containers inside a mod keep their member edges (#2745 review)', 
 // ---------------------------------------------------------------------------
 
 describe('Rust nested inline modules resolve (#2745 review)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-nested-mods'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2742-nested-mods'));
 
   it('resolves a nested inline module member instead of the enclosing same-name fn', () => {
-    const edges = getRelationships(result, 'CALLS').filter(
+    const edges = getRelationships(result(), 'CALLS').filter(
       (c) => c.rel.sourceId === 'Function:src/main.rs:outer.dispatch',
     );
     expect(edges).toMatchObject([
@@ -3901,14 +3181,14 @@ describe('Rust nested inline modules resolve (#2745 review)', () => {
   });
 
   it('resolves three levels deep', () => {
-    const midToDeep = getRelationships(result, 'CALLS').filter(
+    const midToDeep = getRelationships(result(), 'CALLS').filter(
       (c) => c.rel.sourceId === 'Function:src/main.rs:a.b.mid',
     );
     expect(midToDeep).toMatchObject([{ rel: { targetId: 'Function:src/main.rs:a.b.c.deep' } }]);
   });
 
   it('emits no self-loop anywhere in the nested fixture', () => {
-    const selfLoops = getRelationships(result, 'CALLS').filter(
+    const selfLoops = getRelationships(result(), 'CALLS').filter(
       (c) => c.rel.sourceId === c.rel.targetId,
     );
     expect(selfLoops).toEqual([]);
@@ -3919,7 +3199,7 @@ describe('Rust nested inline modules resolve (#2745 review)', () => {
   // read as `helper.wrapper.dispatch@L:C` — the inverse of the real nesting.
   it('does not hoist a mod declared inside a fn above the callable', () => {
     const ids: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Function' && n.properties.name === 'dispatch') ids.push(n.id);
     });
     // Prefix rather than an exact `@line:col`, so adding a line to the fixture
@@ -3943,17 +3223,10 @@ describe('Rust nested inline modules resolve (#2745 review)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust type-qualified calls outrank a same-named module (#2745 review)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-type-vs-module'), () => {});
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-2742-type-vs-module'));
 
   it('never binds an imported type to the crate-root module of the same name', () => {
-    const fromCall = getRelationships(result, 'CALLS').filter(
+    const fromCall = getRelationships(result(), 'CALLS').filter(
       (c) => c.rel.sourceId === 'Function:src/b.rs:call',
     );
     const targets = fromCall.map((c) => c.rel.targetId);
@@ -3962,7 +3235,7 @@ describe('Rust type-qualified calls outrank a same-named module (#2745 review)',
 
   it('leaves the module member itself intact as a node', () => {
     const ids: string[] = [];
-    result.graph.forEachNode((n) => {
+    result().graph.forEachNode((n) => {
       if (n.label === 'Function' && n.properties.name === 'with_capacity') ids.push(n.id);
     });
     expect(ids).toContain('Function:src/lib.rs:Buffer.with_capacity');
@@ -3980,20 +3253,10 @@ describe('Rust type-qualified calls outrank a same-named module (#2745 review)',
 // ---------------------------------------------------------------------------
 
 describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
-  let result: PipelineResult;
-
-  before(
-    async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-qualified-factory-return'),
-        () => {},
-      );
-    },
-    { timeout: 60000 },
-  );
+  const result = useProject(path.join(FIXTURES, 'rust-qualified-factory-return'));
 
   const callsFrom = (source: string, target: string) =>
-    getRelationships(result, 'CALLS')
+    getRelationships(result(), 'CALLS')
       .filter((edge) => edge.source === source && edge.target === target)
       .map((edge) => edge.rel.targetId)
       .sort();
@@ -4032,7 +3295,7 @@ describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
     ['inline_alias', 'make'],
     ['untyped_alias', 'untyped'],
   ])('resolves the aliased module path in %s to modx::%s', (source, target) => {
-    const edges = getRelationships(result, 'CALLS').filter(
+    const edges = getRelationships(result(), 'CALLS').filter(
       (edge) => edge.source === source && edge.target === target,
     );
     expect(edges.map((edge) => [edge.rel.targetId, edge.rel.reason])).toEqual([
@@ -4041,7 +3304,7 @@ describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
   });
 
   it('records the untyped receivers as dropped sites instead of an exact miss', () => {
-    const dropped = getResolutionOutcomes(result)
+    const dropped = getResolutionOutcomes(result())
       .filter((outcome) => outcome.kind === 'suppressed')
       .filter(
         (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'src/main.rs',

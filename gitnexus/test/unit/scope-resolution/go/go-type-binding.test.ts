@@ -11,6 +11,29 @@ import { getGoParser } from '../../../../src/core/ingestion/languages/go/query.j
 import { goQualifiedTypeLookupSpelling } from '../../../../src/core/ingestion/languages/go/interpret.js';
 
 describe('Go receiver binding', () => {
+  it.each(['struct { A [2]other.T }', 'struct /* note */ { A [2]other.T }'])(
+    'preserves the complete anonymous type %s',
+    (type) => {
+      const field = emitGoScopeCaptures(
+        'package p\ntype S struct { Info ' + type + ' }',
+        'fields.go',
+      ).find((m) => m['@type-binding.field'] && m['@type-binding.name']?.text === 'Info');
+      expect(field && interpretGoTypeBinding(field)?.rawTypeName).toBe(type);
+    },
+  );
+
+  it('captures the non-blank declaration in either position of a range clause', () => {
+    const source = `package p
+func f(xs []int) {
+    for _, v := range xs { _ = v }
+    for i, _ := range xs { _ = i }
+}`;
+    const names = emitGoScopeCaptures(source, 'range.go')
+      .filter((m) => m['@declaration.variable'])
+      .map((m) => m['@declaration.name']?.text);
+    expect(names).toEqual(['v', 'i']);
+  });
+
   it('keeps the declared field type and its package as an explicit annotation', () => {
     const field = emitGoScopeCaptures(
       'package p\ntype S struct { Item other.T }',

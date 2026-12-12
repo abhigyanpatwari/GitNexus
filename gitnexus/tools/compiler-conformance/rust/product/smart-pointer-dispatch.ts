@@ -1,8 +1,12 @@
-import { after, before, describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  after,
+  before,
+  describe,
+  expect,
+  it,
   getRelationships,
   runPipelineFromRepo,
   writeFixtureRepo,
@@ -14,7 +18,7 @@ after(() => {
   for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function analyze(files: Record<string, string>): Promise<PipelineResult> {
+function analyze(files: Record<string, string>): Promise<PipelineResult> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-pointer-dispatch-'));
   roots.push(root);
   writeFixtureRepo(root, files);

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import { describe, expect, it, useFixture, type PipelineResult } from '../support/fixtures.js';
 
 function calls(result: PipelineResult, from: string) {
@@ -6,7 +7,7 @@ function calls(result: PipelineResult, from: string) {
   return [...result.graph.iterRelationships()]
     .filter((edge) => edge.type === 'CALLS' && edge.sourceId === from)
     .map((edge) => edge.targetId)
-    .sort();
+    .sort(compareCodeUnits);
 }
 
 const files = {

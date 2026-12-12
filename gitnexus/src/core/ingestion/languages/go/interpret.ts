@@ -168,17 +168,23 @@ export function goPointerBaseType(spelling: string): string | undefined {
 }
 
 export function normalizeGoTypeName(text: string): string {
-  let t = text.trim();
-  t = stripGoOuterTypePrefixes(t);
+  return goTypeHead(text.trim(), false);
+}
+
+function goTypeHead(text: string, keepQualifier: boolean): string {
+  let t = stripGoOuterTypePrefixes(text);
   const mapValue = goMapValueType(t);
   if (mapValue !== undefined) t = mapValue;
   t = stripGoOuterTypePrefixes(t.replace(/^(?:<-)?chan(?:<-)?\s+/, ''));
   t = goFunctionResult(t);
   // The field types and tags of an anonymous struct may contain dots and brackets.
   // Its complete spelling is the operand type, and has no terminal class name.
-  if (/^struct\s*\{/.test(t)) return t;
+  if (t.startsWith('struct')) {
+    const open = skipGoTypeTrivia(t, 'struct'.length);
+    if (open !== undefined && t[open] === '{') return t;
+  }
   const dot = t.lastIndexOf('.');
-  if (dot !== -1) t = t.slice(dot + 1);
+  if (!keepQualifier && dot !== -1) t = t.slice(dot + 1);
   const bracket = t.indexOf('[');
   if (bracket !== -1) t = t.slice(0, bracket).trimEnd();
   return t;
@@ -198,15 +204,7 @@ export function normalizeGoReturnType(text: string): string {
     const closeIdx = t.indexOf(',');
     t = t.slice(1, closeIdx).trim();
   }
-  t = stripGoOuterTypePrefixes(t);
-  const mapValue = goMapValueType(t);
-  if (mapValue !== undefined) t = mapValue;
-  t = stripGoOuterTypePrefixes(t.replace(/^(?:<-)?chan(?:<-)?\s+/, ''));
-  t = goFunctionResult(t);
-  // Preserve dotted qualified names for cross-package resolution.
-  const bracket = t.indexOf('[');
-  if (bracket !== -1) t = t.slice(0, bracket).trimEnd();
-  return t;
+  return goTypeHead(t, true);
 }
 
 /** `pkg.Type` and nothing else: one qualifier, both halves Go identifiers

@@ -75,5 +75,17 @@
     "families": ["save"],
     "sites": 2,
     "edges": 2
+  },
+  {
+    "project": "swift-grouped-container",
+    "families": ["save"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "swift-qualified-array-result",
+    "families": ["save"],
+    "sites": 3,
+    "edges": 3
   }
 ]

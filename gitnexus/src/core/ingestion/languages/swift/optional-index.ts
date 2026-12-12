@@ -132,6 +132,40 @@ function subscriptBase(subscript: SyntaxNode) {
   return { base, unwraps };
 }
 
+/** The return binding of a unique, parameterless file function can supply
+ * the base of make()[i]. Local callables, overloads and methods need dispatch. */
+export function swiftArrayCallBase(subscript: SyntaxNode): SyntaxNode | undefined {
+  if (
+    subscript.type !== 'call_expression' ||
+    subscript.lastNamedChild?.firstNamedChild?.firstChild?.text !== '['
+  )
+    return;
+  const { base, unwraps } = subscriptBase(subscript);
+  if (base?.type !== 'call_expression' || base.lastNamedChild?.text !== '()') return;
+  const name = base.firstNamedChild;
+  if (name?.type !== 'simple_identifier' || swiftWrittenBinding(base, name.text)) return;
+  const fn = fileFunction(base, name.text);
+  if (!fn || fn.children.some((c) => SIGNATURE_CONTEXT.has(c.type))) return;
+  const result = swiftMethodConfig.extractReturnType?.(fn);
+  const array = result && swiftIndexedArraySpelling(result);
+  return array && allowsBoundIndex(subscript, array, unwraps) ? name : undefined;
+}
+
+const SIGNATURE_CONTEXT = new Set(['parameter', 'type_parameters', 'throws', 'async', 'modifiers']);
+
+function fileFunction(call: SyntaxNode, name: string): SyntaxNode | undefined {
+  for (let node = call.parent; node; node = node.parent) {
+    if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return;
+    if (node.type !== 'statements' && node.type !== 'source_file') continue;
+    const matches = node.namedChildren.filter(
+      (c) => c.type === 'function_declaration' && c.childForFieldName('name')?.text === name,
+    );
+    if (matches.length)
+      return node.type === 'source_file' && matches.length === 1 ? matches[0] : undefined;
+  }
+  return;
+}
+
 function visibleArray(site: SyntaxNode, base: SyntaxNode) {
   const name = base.text;
   const binding = swiftWrittenBinding(site, name);

@@ -1,9 +1,12 @@
-import { describe, expect, it } from '../support/fixtures.js';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  describe,
+  expect,
+  it,
   getRelationships,
   runPipelineFromRepo,
   useFixture,
@@ -150,9 +153,7 @@ mod sibling {
 }
 `);
     expect(calls.filter((edge) => edge.source === 'allowed')).toHaveLength(1);
-    expect(calls.filter((edge) => edge.source === 'allowed')[0]!.rel.reason).toBe(
-      'import-resolved',
-    );
+    expect(calls.find((edge) => edge.source === 'allowed')?.rel.reason).toBe('import-resolved');
     expect(calls.filter((edge) => edge.source === 'denied')).toEqual([]);
   });
 
@@ -175,7 +176,7 @@ const targets = (result: PipelineResult, from: string, kind: 'CALLS' | 'IMPORTS'
   return [...result.graph.iterRelationships()]
     .filter((edge) => edge.sourceId === from && edge.type === kind)
     .map((edge) => edge.targetId)
-    .sort();
+    .sort(compareCodeUnits);
 };
 
 const manifest = (name: string) =>

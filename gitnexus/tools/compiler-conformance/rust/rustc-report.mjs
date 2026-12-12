@@ -38,7 +38,7 @@ function unescapeLlvmString(raw) {
     if (raw[i] === '\\' && i + 1 < raw.length) {
       const next = raw[i + 1];
       if (next === '\\' || next === '"') {
-        bytes.push(next.charCodeAt(0));
+        bytes.push(next.codePointAt(0));
         i += 1;
         continue;
       }
@@ -59,7 +59,8 @@ function unescapeLlvmString(raw) {
 
 function parseMetaFields(body) {
   const fields = Object.create(null);
-  const re = /(\w+):\s*("(?:[^"\\]|\\.)*"|!\d+|[^,)]+)/g;
+  // Match at a field boundary only. A comma inside a quoted filename is data.
+  const re = /\s*(\w+):\s*("(?:[^"\\]|\\.)*"\s*|[^",\s][^,]*)(?:,|$)/uy;
   for (let m; (m = re.exec(body)) !== null; ) {
     const val = m[2].trim();
     fields[m[1]] =

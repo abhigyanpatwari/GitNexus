@@ -30,6 +30,8 @@ int wrongSpacedNamespace(Catalog& catalog) { return catalog.items["key"].save();
 struct Converts { operator int() const { return 0; } };
 struct ExplicitKey { explicit operator int() const { return 0; } };
 struct AlwaysExplicit { explicit(true) operator int() const; };
+struct SumExplicit { explicit(1 + 0) operator int() const; };
+struct SumImplicit { explicit(0 + 0) operator int() const; };
 struct HexExplicit { explicit(0x1u) operator int() const; };
 struct BinaryExplicit { explicit((0b0'1ULL)) operator int() const; };
 struct ZeroKey { explicit(0x0u) operator int() const; };
@@ -56,6 +58,8 @@ int rightClassPointer(std::map<Key*,User> xs, Key* p) { return xs[p].save(); }
 int wrongSignedPointer(std::map<signed char*,User> xs, char* p) { return xs[p].save(); }
 int wrongPlainPointer(std::map<char*,User> xs, signed char* p) { return xs[p].save(); }
 int rightSignedPointer(std::map<signed char*,User> xs, signed char* p) { return xs[p].save(); }
+int rightSignedKey(std::map<int*, User> xs, signed int* p) { return xs[p].save(); }
+int rightSignedMap(std::map<signed int*, User> xs, int* p) { return xs[p].save(); }
 int wrongCapturing(std::map<bool,User> xs, int n) { return xs[([n] { return n; })].save(); }
 int rightCaptureless(std::map<bool,User> xs) { return xs[([] { return 0; })].save(); }
 int rightSignedByte(std::vector<User> xs) { return xs[static_cast<signed char>(1)].save(); }
@@ -73,6 +77,8 @@ int wrongClass(std::vector<User> xs, Key key) { return xs[key].save(); }
 int rightConverted(std::vector<User> xs, Converts key) { return xs[key].save(); }
 int wrongExplicit(std::vector<User> xs, ExplicitKey key) { return xs[key].save(); }
 int wrongAlwaysExplicit(std::vector<User> xs, AlwaysExplicit key) { return xs[key].save(); }
+int wrongSumExplicit(std::vector<User> xs, SumExplicit key) { return xs[key].save(); }
+int rightSumImplicit(std::vector<User> xs, SumImplicit key) { return xs[key].save(); }
 int wrongHexExplicit(std::vector<User> xs, HexExplicit key) { return xs[key].save(); }
 int wrongBinaryExplicit(std::vector<User> xs, BinaryExplicit key) { return xs[key].save(); }
 int rightZeroKey(std::vector<User> xs, ZeroKey key) { return xs[key].save(); }
@@ -116,8 +122,11 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightOperator',
     'rightReadOnly',
     'rightSignedByte',
+    'rightSignedKey',
+    'rightSignedMap',
     'rightSignedPointer',
     'rightSpacedNamespace',
+    'rightSumImplicit',
     'rightZeroKey',
   ]);
 });

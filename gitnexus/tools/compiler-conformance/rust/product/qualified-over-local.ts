@@ -13,10 +13,18 @@
  *    `dispatch` parameter, gets no edge to tools.rs. That is a gap that comes from another pass,
  *    pinned here so a later fix flips these tests deliberately.
  */
-import { describe, it, expect, before, after } from '../support/fixtures.js';
-import path from 'path';
-import { FIXTURES, getRelationships, runPipelineFromRepo } from '../support/fixtures.js';
-import type { PipelineResult } from '../support/fixtures.js';
+import {
+  describe,
+  it,
+  expect,
+  before,
+  after,
+  FIXTURES,
+  getRelationships,
+  runPipelineFromRepo,
+  type PipelineResult,
+} from '../support/fixtures.js';
+import path from 'node:path';
 
 const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
 before(() => {

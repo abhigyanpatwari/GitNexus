@@ -596,8 +596,8 @@ function declarationPrograms(
 
 function arrayDeclarationPositions(file: ParsedFile): Set<string> {
   const positions = new Set<string>();
-  for (const { qualifiedName, nameRange } of file.localDefs) {
-    if (qualifiedName === 'Array' && nameRange)
+  for (const { qualifiedName, nameRange, type } of file.localDefs) {
+    if (type === 'Interface' && qualifiedName === 'Array' && nameRange)
       positions.add(`${nameRange.startLine}:${nameRange.startCol}`);
   }
   return positions;

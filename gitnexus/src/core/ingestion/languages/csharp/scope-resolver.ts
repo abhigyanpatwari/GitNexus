@@ -218,11 +218,16 @@ const csharpScopeResolver: ScopeResolver = {
   // `WithTax(this Order order, decimal rate)` in an imported static class when
   // `Order` declares no applicable member of that name. See
   // `extension-methods.ts` for the lookup rules.
-  resolveReceiverMember: (owner, name, site, scopes, model, exclude) =>
-    resolveUtf8MemberCall(owner, name, site, scopes, model, exclude) ??
-    rejectConstructedTypeConstraint(owner, site, scopes) ??
-    resolveCsharpExtensionMember(owner, name, site, scopes, model) ??
-    resolveCsharpIndexedInvocation(owner, name, site, scopes, model),
+  resolveReceiverMember: (owner, name, site, scopes, model, exclude) => {
+    const literal = resolveUtf8MemberCall(owner, name, site, scopes, model, exclude);
+    if (literal && literal.kind !== 'inapplicable') return literal;
+    return (
+      rejectConstructedTypeConstraint(owner, site, scopes) ??
+      resolveCsharpExtensionMember(owner, name, site, scopes, model, literal) ??
+      literal ??
+      resolveCsharpIndexedInvocation(owner, name, site, scopes, model)
+    );
+  },
   resolveUnqualifiedCall: (site, scopes, model) =>
     resolveUtf8FreeCall(site, scopes) ??
     rejectCsharpUnqualifiedArguments(site, scopes, model) ??

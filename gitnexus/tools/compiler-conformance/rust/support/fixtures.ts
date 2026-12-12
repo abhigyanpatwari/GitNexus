@@ -3,24 +3,23 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  after,
-  before as nodeBefore,
-  describe as nodeDescribe,
-  it as nodeIt,
-  mock,
-} from 'node:test';
+import { after, before as nodeBefore, describe as nodeDescribe, it as nodeIt } from 'node:test';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import {
   runPipelineFromRepo,
   type PipelineOptions,
 } from '../../../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../../../src/types/pipeline.js';
-import {
+import { writeFixtureRepo } from '../../../../test/helpers/resolution-graph.js';
+import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
+
+export { mock } from 'node:test';
+export { withTestLbugDB } from '../../../../test/helpers/test-indexed-db.js';
+export {
   findDanglingEdges,
   getNodesByLabel,
   getNodesByLabelFull,
   getRelationships,
-  writeFixtureRepo,
   type RelEdge,
 } from '../../../../test/helpers/resolution-graph.js';
 
@@ -29,10 +28,8 @@ export function getResolutionOutcomes(result: PipelineResult) {
 }
 
 export function edgeSet(edges: Array<{ source: string; target: string }>): string[] {
-  return edges.map((e) => `${e.source} → ${e.target}`).sort();
+  return edges.map((e) => `${e.source} → ${e.target}`).sort(compareCodeUnits);
 }
-import { withTestLbugDB } from '../../../../test/helpers/test-indexed-db.js';
-import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
 
 export function before(
   fn: Parameters<typeof nodeBefore>[0],
@@ -44,17 +41,10 @@ export function before(
 export {
   after,
   cleanupTempDirSync,
-  findDanglingEdges,
-  getNodesByLabel,
-  getNodesByLabelFull,
-  getRelationships,
-  mock,
   runPipelineFromRepo,
-  withTestLbugDB,
   writeFixtureRepo,
   type PipelineOptions,
   type PipelineResult,
-  type RelEdge,
 };
 
 const fixturesRoot = path.resolve(import.meta.dirname, '../../../../test/fixtures');
@@ -99,8 +89,8 @@ function makeSuiteRunner<T extends typeof nodeIt | typeof nodeDescribe>(base: T)
     isTestRunner ? (...args: unknown[]) => runWithSoftAssertions(() => handler(...args)) : handler;
 
   const fn = ((...args: unknown[]) => {
-    if (isTestRunner && args.length > 0 && typeof args[args.length - 1] === 'function') {
-      const handler = args[args.length - 1] as (...a: unknown[]) => unknown;
+    if (isTestRunner && typeof args.at(-1) === 'function') {
+      const handler = args.at(-1) as (...a: unknown[]) => unknown;
       return (base as (...a: unknown[]) => unknown)(...args.slice(0, -1), wrapHandler(handler));
     }
     return (base as (...a: unknown[]) => unknown)(...args);
@@ -140,6 +130,26 @@ function makeSuiteRunner<T extends typeof nodeIt | typeof nodeDescribe>(base: T)
 export const it = makeSuiteRunner(nodeIt);
 export const describe = makeSuiteRunner(nodeDescribe);
 
+/** Run one pipeline per suite, including for projects stored on disk. */
+export function useProject(
+  directory: string | (() => string),
+  options?: PipelineOptions,
+  timeoutMs = 60_000,
+): () => PipelineResult {
+  let result: PipelineResult | undefined;
+  before(
+    async () => {
+      const root = typeof directory === 'string' ? directory : directory();
+      result = await runPipelineFromRepo(root, () => {}, options);
+    },
+    { timeout: timeoutMs },
+  );
+  return () => {
+    if (result === undefined) throw new Error('pipeline did not run');
+    return result;
+  };
+}
+
 export function useFixture(
   prefix: string,
   files: Record<string, string>,
@@ -147,22 +157,19 @@ export function useFixture(
   timeoutMs = 60_000,
 ): () => PipelineResult {
   let root = '';
-  let result: PipelineResult | undefined;
-  before(
-    async () => {
+  const result = useProject(
+    () => {
       root = fs.mkdtempSync(path.join(os.tmpdir(), `gitnexus-${prefix}-`));
       writeFixtureRepo(root, files);
-      result = await runPipelineFromRepo(root, () => {}, options);
+      return root;
     },
-    { timeout: timeoutMs },
+    options,
+    timeoutMs,
   );
   after(() => {
     if (root !== '') cleanupTempDirSync(root);
   });
-  return () => {
-    if (result === undefined) throw new Error('pipeline did not run');
-    return result;
-  };
+  return result;
 }
 
 const ARRAY_CONTAINING = Symbol('arrayContaining');

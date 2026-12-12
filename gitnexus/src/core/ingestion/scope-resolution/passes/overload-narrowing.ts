@@ -307,7 +307,6 @@ function hasDivergentUnknownSlot(
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
 ): boolean {
-  if (candidates.length < 2) return false;
   if (hasMissingParameterSlot(candidates, argTypes, rankFn)) return true;
   return argTypes.some((argType, index) => {
     if (argType !== '') return false;
@@ -331,10 +330,13 @@ function excludeIncompatible(
   const unresolved = new Set<SymbolDefinition>();
   const applicable = candidates.filter((d) => {
     const params = rankedParameterTypes(d, rankFn);
-    if (params === undefined) return true;
     return argTypes.every((argType, index) => {
-      const paramType = parameterTypeAt(params, index, rankFn);
-      if (!paramType || argType === '') return true;
+      const paramType = params && parameterTypeAt(params, index, rankFn);
+      if (!paramType) {
+        unresolved.add(d);
+        return true;
+      }
+      if (argType === '') return true;
       const rank = rankFn(
         argType,
         paramType,
@@ -437,7 +439,11 @@ function candidatesByArgumentTypes(
   hookCtx?: OverloadNarrowingHookCtx,
 ): RankedCandidates {
   const rank = hookCtx?.conversionRankFn;
-  if (rank?.unknownArgumentsAreOpaque && hasDivergentUnknownSlot(candidates, argTypes, rank)) {
+  if (
+    rank?.unknownArgumentsAreOpaque &&
+    candidates.length > 1 &&
+    hasDivergentUnknownSlot(candidates, argTypes, rank)
+  ) {
     return excludeIncompatible(candidates, argTypes, rank, hookCtx?.argumentTypeClasses);
   }
   const typed = candidates.filter((candidate) =>
@@ -925,7 +931,7 @@ export function suppressionReasonForOverload(
   if (
     conversionRankFn?.unknownArgumentsAreOpaque &&
     argumentTypes?.length &&
-    hasMissingParameterSlot(candidates, argumentTypes, conversionRankFn)
+    hasDivergentUnknownSlot(candidates, argumentTypes, conversionRankFn)
   ) {
     return 'overload-unknown';
   }

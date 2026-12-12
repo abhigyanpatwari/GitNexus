@@ -5,38 +5,22 @@
  * the core deliverables:
  * impl blocks, use statements, receiver binding, module resolution.
  */
-import { describe, it, expect, before, after } from '../support/fixtures.js';
-import path from 'path';
-import fs from 'node:fs';
-import os from 'node:os';
 import {
+  describe,
+  it,
+  expect,
   getRelationships,
   getNodesByLabel,
-  runPipelineFromRepo,
-  type PipelineResult,
+  useFixture,
 } from '../support/fixtures.js';
-
-function writeFixtureRepo(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = path.join(root, rel);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, content, 'utf8');
-  }
-}
 
 // ---------------------------------------------------------------------------
 // 1. Impl blocks: methods classified as Method, owned by struct
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: impl block method classification', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-impl-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-impl', {
+    'src/main.rs': `
 mod user;
 use crate::user::User;
 
@@ -45,7 +29,7 @@ fn main() {
     u.save();
 }
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -60,34 +44,26 @@ impl User {
     }
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('detects User struct', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
   });
 
   it('classifies save as a function owned by User (HAS_METHOD edge)', () => {
-    const edges = getRelationships(result, 'HAS_METHOD');
+    const edges = getRelationships(result(), 'HAS_METHOD');
     const userSave = edges.find((e) => e.source === 'User' && e.target === 'save');
     expect(userSave).toBeDefined();
   });
 
   it('emits HAS_METHOD edge from User to save', () => {
-    const edges = getRelationships(result, 'HAS_METHOD');
+    const edges = getRelationships(result(), 'HAS_METHOD');
     const userSave = edges.find((e) => e.source === 'User' && e.target === 'save');
     expect(userSave).toBeDefined();
   });
 
   it('resolves main → u.save() as CALLS edge to save in user.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const mainSave = calls.find(
       (c) => c.target === 'save' && c.source === 'main' && c.targetFilePath?.includes('user.rs'),
     );
@@ -95,7 +71,7 @@ impl User {
   });
 
   it('emits IMPORTS edge from main.rs to user.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     const imp = imports.find((e) => e.targetFilePath?.includes('user.rs'));
     expect(imp).toBeDefined();
   });
@@ -106,14 +82,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: trait implementation', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-trait-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-trait', {
+    'src/main.rs': `
 mod shapes;
 use crate::shapes::{Circle, Drawable};
 
@@ -122,7 +92,7 @@ fn main() {
     c.draw();
 }
 `,
-        'src/shapes.rs': `
+    'src/shapes.rs': `
 pub trait Drawable {
     fn draw(&self);
 }
@@ -137,29 +107,21 @@ impl Drawable for Circle {
     }
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('detects Drawable trait and Circle struct', () => {
-    expect(getNodesByLabel(result, 'Trait')).toContain('Drawable');
-    expect(getNodesByLabel(result, 'Struct')).toContain('Circle');
+    expect(getNodesByLabel(result(), 'Trait')).toContain('Drawable');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Circle');
   });
 
   it('emits IMPLEMENTS edge from Circle to Drawable', () => {
-    const impls = getRelationships(result, 'IMPLEMENTS');
+    const impls = getRelationships(result(), 'IMPLEMENTS');
     const circleDrawable = impls.find((e) => e.source === 'Circle' && e.target === 'Drawable');
     expect(circleDrawable).toBeDefined();
   });
 
   it('resolves main → c.draw() to shapes.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const drawCall = calls.find((c) => c.target === 'draw' && c.source === 'main');
     expect(drawCall).toBeDefined();
   });
@@ -170,14 +132,8 @@ impl Drawable for Circle {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: grouped imports', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-grouped-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-grouped', {
+    'src/main.rs': `
 mod models;
 use crate::models::{User, Config};
 
@@ -190,7 +146,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/models.rs': `
+    'src/models.rs': `
 pub struct User {
     pub name: String,
 }
@@ -207,30 +163,22 @@ impl Config {
     pub fn validate(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves grouped import to models.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     const modelsImport = imports.find((e) => e.targetFilePath?.includes('models.rs'));
     expect(modelsImport).toBeDefined();
   });
 
   it('resolves u.save() to User#save via grouped import binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
     expect(saveCall).toBeDefined();
   });
 
   it('resolves c.validate() to Config#validate via grouped import binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const validateCall = calls.find((c) => c.target === 'validate' && c.source === 'process');
     expect(validateCall).toBeDefined();
   });
@@ -241,14 +189,8 @@ impl Config {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: renamed imports (use as)', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-alias-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-alias', {
+    'src/main.rs': `
 mod models;
 use crate::models::User as U;
 
@@ -259,7 +201,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/models.rs': `
+    'src/models.rs': `
 pub struct User {
     pub name: String,
 }
@@ -268,18 +210,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('emits IMPORTS edge to models.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     const imp = imports.find((e) => e.targetFilePath?.includes('models.rs'));
     expect(imp).toBeDefined();
   });
@@ -290,20 +224,14 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: module resolution (crate/super/self)', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-modules-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-modules', {
+    'src/main.rs': `
 mod models;
 mod services;
 
 fn main() {}
 `,
-        'src/models.rs': `
+    'src/models.rs': `
 pub struct User {
     pub name: String,
 }
@@ -312,7 +240,7 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-        'src/services.rs': `
+    'src/services.rs': `
 use crate::models::User;
 
 pub fn process() {
@@ -320,18 +248,10 @@ pub fn process() {
     u.save();
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves crate::models::User import from services.rs to models.rs', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     const imp = imports.find(
       (e) => e.targetFilePath?.includes('models.rs') && e.sourceFilePath?.includes('services.rs'),
     );
@@ -339,7 +259,7 @@ pub fn process() {
   });
 
   it('resolves process → u.save() to models.rs', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('models.rs'),
@@ -353,14 +273,8 @@ pub fn process() {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: receiver binding disambiguation', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-receiver-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-receiver', {
+    'src/main.rs': `
 mod user;
 mod repo;
 use crate::user::User;
@@ -375,7 +289,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -384,7 +298,7 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-        'src/repo.rs': `
+    'src/repo.rs': `
 pub struct Repo {
     pub path: String,
 }
@@ -393,18 +307,10 @@ impl Repo {
     pub fn save(&mut self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves u.save() to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const userSave = calls.find(
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('user.rs'),
     );
@@ -412,7 +318,7 @@ impl Repo {
   });
 
   it('resolves r.save() to Repo#save', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const repoSave = calls.find(
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('repo.rs'),
     );
@@ -425,14 +331,8 @@ impl Repo {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: arity filtering', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-arity-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-arity', {
+    'src/main.rs': `
 mod onearg;
 mod twoarg;
 
@@ -440,24 +340,16 @@ fn main() {
     onearg::write_audit(String::from("test"));
 }
 `,
-        'src/onearg.rs': `
+    'src/onearg.rs': `
 pub fn write_audit(msg: String) {}
 `,
-        'src/twoarg.rs': `
+    'src/twoarg.rs': `
 pub fn write_audit(msg: String, level: i32) {}
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves main → write_audit to onearg.rs (1-arg match)', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const call = calls.find(
       (c) => c.target === 'write_audit' && c.targetFilePath?.includes('onearg.rs'),
     );
@@ -470,14 +362,8 @@ pub fn write_audit(msg: String, level: i32) {}
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: struct literal constructor inference', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-ctor-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-ctor', {
+    'src/main.rs': `
 mod user;
 use crate::user::User;
 
@@ -488,7 +374,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -497,18 +383,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves u.save() to User#save via struct literal type inference', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('user.rs'),
     );
@@ -521,14 +399,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: return type inference', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-rettype-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-rettype', {
+    'src/main.rs': `
 mod models;
 use crate::models::User;
 
@@ -543,7 +415,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/models.rs': `
+    'src/models.rs': `
 pub struct User {
     pub name: String,
 }
@@ -552,18 +424,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves process → u.save() via return type of get_user()', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find(
       (c) =>
         c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('models.rs'),
@@ -572,7 +436,7 @@ impl User {
   });
 
   it('resolves process → get_user() free call', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const getUserCall = calls.find((c) => c.target === 'get_user' && c.source === 'process');
     expect(getUserCall).toBeDefined();
   });
@@ -583,14 +447,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: scoped/qualified calls (Foo::new())', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-qualified-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-qualified', {
+    'src/main.rs': `
 mod user;
 use crate::user::User;
 
@@ -601,7 +459,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -614,18 +472,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves process → User::new() free call', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const newCall = calls.find((c) => c.target === 'new' && c.source === 'process');
     expect(newCall).toBeDefined();
   });
@@ -636,14 +486,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: struct field declarations', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-fields-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-fields', {
+    'src/main.rs': `
 struct Point {
     x: i32,
     y: i32,
@@ -653,22 +497,14 @@ fn main() {
     let p = Point { x: 1, y: 2 };
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('detects Point struct', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('Point');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('Point');
   });
 
   it('captures x and y as Property nodes', () => {
-    const props = getNodesByLabel(result, 'Property');
+    const props = getNodesByLabel(result(), 'Property');
     expect(props).toContain('x');
     expect(props).toContain('y');
   });
@@ -679,14 +515,8 @@ fn main() {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: enum declarations', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-enum-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-enum', {
+    'src/main.rs': `
 enum Color {
     Red,
     Green,
@@ -695,18 +525,10 @@ enum Color {
 
 fn main() {}
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('detects Color enum', () => {
-    expect(getNodesByLabel(result, 'Enum')).toContain('Color');
+    expect(getNodesByLabel(result(), 'Enum')).toContain('Color');
   });
 });
 
@@ -715,14 +537,8 @@ fn main() {}
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: multiple impl blocks', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-multi-impl-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-multi-impl', {
+    'src/main.rs': `
 mod user;
 use crate::user::User;
 
@@ -734,7 +550,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -747,24 +563,16 @@ impl User {
     pub fn display(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves u.save() from first impl block', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
     expect(saveCall).toBeDefined();
   });
 
   it('resolves u.display() from second impl block', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const displayCall = calls.find((c) => c.target === 'display' && c.source === 'process');
     expect(displayCall).toBeDefined();
   });
@@ -775,14 +583,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: free function calls', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-freecall-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-freecall', {
+    'src/main.rs': `
 mod utils;
 use crate::utils::helper;
 
@@ -790,23 +592,15 @@ fn main() {
     helper();
 }
 `,
-        'src/utils.rs': `
+    'src/utils.rs': `
 pub fn helper() {
     println!("helping");
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves main → helper() free call', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const helperCall = calls.find((c) => c.target === 'helper' && c.source === 'main');
     expect(helperCall).toBeDefined();
   });
@@ -817,14 +611,8 @@ pub fn helper() {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: typed let binding', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-lettype-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-lettype', {
+    'src/main.rs': `
 mod user;
 use crate::user::User;
 
@@ -835,7 +623,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -844,18 +632,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves u.save() via typed let binding', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
     expect(saveCall).toBeDefined();
   });
@@ -866,14 +646,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: pub use re-exports', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-reexport-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-reexport', {
+    'src/main.rs': `
 mod models;
 use crate::models::User;
 
@@ -884,11 +658,11 @@ fn process() {
 
 fn main() {}
 `,
-        'src/models.rs': `
+    'src/models.rs': `
 mod user;
 pub use self::user::User;
 `,
-        'src/models/user.rs': `
+    'src/models/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -897,18 +671,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('emits IMPORTS edges through re-export chain', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+    const imports = getRelationships(result(), 'IMPORTS');
     expect(imports.length).toBeGreaterThanOrEqual(1);
   });
 });
@@ -918,14 +684,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: local variable shadowing', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-shadow-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-shadow', {
+    'src/main.rs': `
 mod user;
 use crate::user::User;
 
@@ -937,7 +697,7 @@ fn process() {
 
 fn main() {}
 `,
-        'src/user.rs': `
+    'src/user.rs': `
 pub struct User {
     pub name: String,
 }
@@ -946,18 +706,10 @@ impl User {
     pub fn save(&self) {}
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('resolves x.save() to User#save after shadow rebind', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
     expect(saveCall).toBeDefined();
   });
@@ -968,14 +720,8 @@ impl User {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: closure scope isolation', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-closure-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-closure', {
+    'src/main.rs': `
 fn adder(x: i32) -> i32 {
     let f = |y: i32| -> i32 { x + y };
     f(10)
@@ -985,23 +731,15 @@ fn main() {
     adder(5);
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('detects adder function', () => {
-    const fns = getNodesByLabel(result, 'Function');
+    const fns = getNodesByLabel(result(), 'Function');
     expect(fns).toContain('adder');
   });
 
   it('resolves main → adder() call', () => {
-    const calls = getRelationships(result, 'CALLS');
+    const calls = getRelationships(result(), 'CALLS');
     const call = calls.find((c) => c.target === 'adder' && c.source === 'main');
     expect(call).toBeDefined();
   });
@@ -1012,14 +750,8 @@ fn main() {
 // ---------------------------------------------------------------------------
 
 describe('Rust scope: trait default methods', () => {
-  let result: PipelineResult;
-  let tmpDir: string;
-
-  before(
-    async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-scope-default-method-'));
-      writeFixtureRepo(tmpDir, {
-        'src/main.rs': `
+  const result = useFixture('rust-scope-default-method', {
+    'src/main.rs': `
 trait Greeter {
     fn name(&self) -> String;
     fn greet(&self) -> String {
@@ -1042,26 +774,18 @@ fn main() {
     u.greet();
 }
 `,
-      });
-      result = await runPipelineFromRepo(tmpDir, () => {});
-    },
-    { timeout: 60000 },
-  );
-
-  after(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('detects Greeter trait', () => {
-    expect(getNodesByLabel(result, 'Trait')).toContain('Greeter');
+    expect(getNodesByLabel(result(), 'Trait')).toContain('Greeter');
   });
 
   it('detects User struct', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
+    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
   });
 
   it('emits IMPLEMENTS edge from User to Greeter', () => {
-    const impls = getRelationships(result, 'IMPLEMENTS');
+    const impls = getRelationships(result(), 'IMPLEMENTS');
     const edge = impls.find((e) => e.source === 'User' && e.target === 'Greeter');
     expect(edge).toBeDefined();
   });

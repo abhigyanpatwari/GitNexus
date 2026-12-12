@@ -1,8 +1,14 @@
-import { describe, expect, it } from '../support/fixtures.js';
+import {
+  describe,
+  expect,
+  it,
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+} from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from '../support/fixtures.js';
 import {
   loadRustCargoTargets,
   rustFilesShareCargoTarget,
@@ -122,15 +128,16 @@ describe('Cargo review regressions (#3294)', () => {
   it.each(['', 'pub(crate) ', 'pub(super) ', 'pub(in crate) ', 'pub '])(
     'honors re-export visibility for %suse',
     async (visibility) => {
-      for (const imported of ['helper', '*']) {
-        await check(
+      const checkImport = (imported: string) =>
+        check(
           {
             'src/lib.rs': `#[derive(Debug)] struct T; mod nested { pub fn helper() {} } ${visibility}use nested::${imported};`,
             'tests/caller.rs': 'use demo::*; pub fn caller() { helper(); }',
           },
           visibility === 'pub ' ? 1 : 0,
         );
-      }
+      await checkImport('helper');
+      await checkImport('*');
     },
   );
 

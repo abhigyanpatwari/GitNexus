@@ -4,7 +4,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
-import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
+import { hasExplicitSpecifier } from './explicit-specifier.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
@@ -85,23 +85,6 @@ function onlyArithmeticConversion(node: SyntaxNode): boolean {
   );
 }
 
-/** The specifier belongs to the declaration enclosing operator_cast.
- * Keep dependent conditions undecided: explicit(false) permits conversion. */
-function definitelyExplicit(cast: SyntaxNode): boolean {
-  const specifier = cast.parent?.namedChildren.find(
-    (c) => c.type === 'explicit_function_specifier',
-  );
-  if (!specifier) return false;
-  let condition = specifier.namedChildren.find((c) => !c.isExtra);
-  if (!condition) return true;
-  while (condition?.type === 'parenthesized_expression')
-    condition = condition.namedChildren.find((c) => !c.isExtra);
-  if (condition?.type !== 'number_literal') return condition?.type === 'true';
-  // The converted constant expression must convert to bool without narrowing.
-  const literal = splitIntegerLiteral(condition.text.replaceAll("'", ''));
-  return literal !== undefined && integerLiteralValue(literal.digits) === 1n;
-}
-
 /** Only public, non-template operators returning a named value. A private,
  * deleted or reference overload may be a better match, so a partially
  * understood overload set cannot establish a result type. */
@@ -156,7 +139,10 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
     if (!member.childForFieldName('type') || cast.length) plain = false;
     collectSubscript(member, accessible, keys, subscripts);
   }
-  const implicit = conversions.filter((cast) => !definitelyExplicit(cast));
+  // Only a proven implicit operator can authorize an index conversion.
+  const implicit = conversions.filter(
+    (cast) => cast.parent && hasExplicitSpecifier(cast.parent) === false,
+  );
   return {
     plain,
     keys,

@@ -2,10 +2,35 @@ import { assert, expect, it } from 'vitest';
 import { finalizeScopeModel } from '../../../../src/core/ingestion/finalize-orchestrator.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { goProvider } from '../../../../src/core/ingestion/languages/go.js';
+import { refineGoImportedReferences } from '../../../../src/core/ingestion/languages/go/imported-references.js';
 import {
   goReceiverHasMethod,
   registerGoIndexSources,
 } from '../../../../src/core/ingestion/languages/go/index-constant.js';
+
+it.each([true, false])('only demotes rejected generic calls (arity known: %s)', (known) => {
+  const file = 'main.go';
+  const input =
+    'package p\nfunc F[T any](x, y T) T { return x }\nfunc g() { F[int](1, 2); F[int]() }';
+  const parsed = extractParsedFile(goProvider, input, file);
+  const def = parsed.localDefs.find((d) => d.qualifiedName === 'F');
+  assert.isDefined(def);
+  if (!known) {
+    Object.assign(def, {
+      parameterCount: undefined,
+      requiredParameterCount: undefined,
+      parameterTypes: undefined,
+    });
+  }
+  const indexes = finalizeScopeModel([parsed]);
+  const fileContents = new Map([[file, input]]);
+  registerGoIndexSources(indexes, { fileContents }, [parsed]);
+  const refined = refineGoImportedReferences([parsed], indexes, fileContents);
+  const kinds = parsed.referenceSites
+    .filter((site) => site.name === 'F')
+    .map((site) => (refined.get(site) ?? site).kind);
+  expect(kinds).toEqual(['call', known ? 'read' : 'call']);
+});
 
 const source = `package main
 type Required interface { M() int }

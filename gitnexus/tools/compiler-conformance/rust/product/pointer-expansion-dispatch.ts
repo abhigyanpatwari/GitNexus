@@ -1,8 +1,14 @@
-import { describe, it, expect } from '../support/fixtures.js';
+import {
+  describe,
+  it,
+  expect,
+  writeFixtureRepo,
+  runPipelineFromRepo,
+  getRelationships,
+} from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { writeFixtureRepo, runPipelineFromRepo, getRelationships } from '../support/fixtures.js';
 const cases = [
   ['dependency macro', 'ext::declare_describe!();', false],
   ['macro-use dependency', '#[macro_use] extern crate ext; declare_describe!();', false],

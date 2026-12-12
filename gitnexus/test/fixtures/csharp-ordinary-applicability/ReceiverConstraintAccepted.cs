@@ -2,6 +2,7 @@ class Accepted {
   private Store<object> store;
   public Accepted(Store<object> value) { store = value; }
   public string Zero(Store<object> r) => r.Zero();
+  public string Escaped<@T>(Store<T> r) where @T : class => r.Zero();
   public string Pair(Store<object> r) => r.Pair(1, 2);
   public string Infer(Store<object> r) => r.Infer(1);
   public string Select(Store<object> r) => r.Select(1);

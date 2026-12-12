@@ -37,6 +37,17 @@ it.each([
   expect(Object.values(facts?.genericParameters ?? {})).toEqual([[['T', false]]]);
 });
 
+it.each([
+  'class A<@T> where T : Base {}',
+  'class A<T> where @T : Base {}',
+  'class A<\\u0054> where T : Base {}',
+  'class A { void M<@T>() where T : Base {} }',
+])('records a nominal bound under the semantic parameter name in %s', (source) => {
+  const groups = emitCsharpScopeCaptures(source, 'Bounds.cs');
+  const entries = groups.flatMap((group) => group['@scope.type-parameters']?.text ?? []);
+  expect(entries).toContain('<T: Base>');
+});
+
 function ctorRefs(src: string) {
   return emitCsharpScopeCaptures(src, 'C.cs')
     .filter((m) => m['@reference.call.constructor'] !== undefined)

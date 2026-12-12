@@ -28,6 +28,13 @@ import { compareCodeUnits } from '../../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
+it.skipIf(!swiftAvailable)('keeps generic roots for a file with only a free function', () => {
+  const path = 'Mod/Function.swift';
+  emitSwiftScopeCaptures('func process<Root>(_ value: Root) {}', path);
+  const payload = collectSwiftCaptureSideChannel(path);
+  expect(payload?.indexTypeParameters?.map(([, names]) => names)).toEqual([['Root']]);
+});
+
 function factsOf(source: string, filePath = 'Mod/File.swift'): SwiftNameFacts {
   emitSwiftScopeCaptures(source, filePath);
   const payload = collectSwiftCaptureSideChannel(filePath);

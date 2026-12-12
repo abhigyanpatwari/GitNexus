@@ -1,3 +1,5 @@
+import { unparenthesize } from './tuple-type.js';
+
 /** The written array and optional names still need workspace lookup when they
  * are identifiers. Brackets and the optional suffix are intrinsic syntax. */
 export interface SwiftArraySpelling {
@@ -102,7 +104,7 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
 }
 
 function optionalLayers(type: string, head?: SwiftArraySpelling['optionalHead']) {
-  let text = type;
+  let text = unparenthesize(type);
   let depth = 0;
   let required = 0;
   let optionalHead = head;
@@ -111,7 +113,7 @@ function optionalLayers(type: string, head?: SwiftArraySpelling['optionalHead'])
     optionalHead ??= layer.optionalHead;
     depth++;
     if (!layer.implicitlyUnwrapped) required++;
-    text = layer.wrapped;
+    text = unparenthesize(layer.wrapped);
   }
   return { text, depth, required, optionalHead };
 }

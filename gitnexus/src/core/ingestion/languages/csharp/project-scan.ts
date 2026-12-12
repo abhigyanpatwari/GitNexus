@@ -136,10 +136,17 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
     incompleteNamespaces ||= reads.includes('partial-namespace');
   });
   const truncated = projectScanTruncated || incompleteNamespaces;
-  if (truncated)
+  if (truncated) {
+    const causes = [];
+    if (projectScanTruncated)
+      causes.push(
+        `directory or depth limit (${CSHARP_SCAN_MAX_DIRS} directories, ${CSHARP_SCAN_MAX_DEPTH} levels) or an unreadable or skipped input`,
+      );
+    if (incompleteNamespaces) causes.push('a namespace declaration could not be fully parsed');
     logger.warn(
-      `[csharp] namespace scan of ${repoRoot} truncated (dir cap ${CSHARP_SCAN_MAX_DIRS}, depth cap ${CSHARP_SCAN_MAX_DEPTH}, an unreadable directory, or a skipped or unreadable source); the #1881 suffix-fallback gate fails open for unmatched usings`,
+      `[csharp] namespace scan of ${repoRoot} truncated (${causes.join(', ')}). The #1881 suffix fallback allows unmatched usings.`,
     );
+  }
   return {
     configs,
     sources: unknownSources || (await hasEnclosingProject(repoRoot)) ? undefined : sources,

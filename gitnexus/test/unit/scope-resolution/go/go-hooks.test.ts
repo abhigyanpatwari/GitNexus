@@ -23,7 +23,10 @@ import {
   goMergeBindings,
   goReceiverBinding,
 } from '../../../../src/core/ingestion/languages/go/index.js';
-import { detectGoInterfaceImplementations } from '../../../../src/core/ingestion/languages/go/interface-impls.js';
+import {
+  detectGoInterfaceImplementations,
+  goValueMethodSetContains,
+} from '../../../../src/core/ingestion/languages/go/interface-impls.js';
 import { populateGoOwners } from '../../../../src/core/ingestion/languages/go/method-owners.js';
 
 describe('Go arity compatibility', () => {
@@ -694,45 +697,55 @@ describe('Go structural interface detection', () => {
     expect(implIds(result, reader.nodeId)).toEqual([base.nodeId]);
   });
 
-  it('does not use ambiguous promoted embedded struct methods for interface matching', () => {
-    const reader = goDef('iface:Reader', 'Interface', 'Reader');
-    const baseA = goDef('struct:BaseA', 'Struct', 'BaseA');
-    const baseB = goDef('struct:BaseB', 'Struct', 'BaseB');
-    const file = goDef('struct:File', 'Struct', 'File');
-    const readerRead = goDef('iface:Reader.Read', 'Method', 'Reader.Read', reader.nodeId, {
-      parameterCount: 0,
-      requiredParameterCount: 0,
-      returnType: 'error',
-    });
-    const baseARead = goDef('struct:BaseA.Read', 'Method', 'BaseA.Read', baseA.nodeId, {
-      parameterCount: 0,
-      requiredParameterCount: 0,
-      returnType: 'error',
-    });
-    const baseBRead = goDef('struct:BaseB.Read', 'Method', 'BaseB.Read', baseB.nodeId, {
-      parameterCount: 0,
-      requiredParameterCount: 0,
-      returnType: 'error',
-    });
-    const defs = [reader, baseA, baseB, file, readerRead, baseARead, baseBRead];
-    const scopes = [
-      scope('scope:module', 'Module', []),
-      scope('scope:BaseA', 'Class', [baseA], 'scope:module', 1),
-      scope('scope:BaseB', 'Class', [baseB], 'scope:module', 2),
-      scope('scope:File', 'Class', [file], 'scope:module', 3),
-    ];
+  it.each(['Method', 'Property'] as const)(
+    'rejects a promoted method competing with an embedded %s at the same depth',
+    (kind) => {
+      const reader = goDef('iface:Reader', 'Interface', 'Reader');
+      const baseA = goDef('struct:BaseA', 'Struct', 'BaseA');
+      const baseB = goDef('struct:BaseB', 'Struct', 'BaseB');
+      const file = goDef('struct:File', 'Struct', 'File');
+      const readerRead = goDef('iface:Reader.Read', 'Method', 'Reader.Read', reader.nodeId, {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        returnType: 'error',
+      });
+      const baseARead = goDef('struct:BaseA.Read', 'Method', 'BaseA.Read', baseA.nodeId, {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        returnType: 'error',
+      });
+      const baseBRead = goDef('struct:BaseB.Read', kind, 'BaseB.Read', baseB.nodeId, {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        returnType: 'error',
+      });
+      const defs = [reader, baseA, baseB, file, readerRead, baseARead, baseBRead];
+      const scopes = [
+        scope('scope:module', 'Module', []),
+        scope('scope:BaseA', 'Class', [baseA], 'scope:module', 1),
+        scope('scope:BaseB', 'Class', [baseB, baseBRead], 'scope:module', 2),
+        scope('scope:File', 'Class', [file], 'scope:module', 3),
+      ];
 
-    const result = detectGoInterfaceImplementations(
-      parsedGoDefs(defs, {
-        scopes,
-        referenceSites: [inheritsSite('BaseA', 'scope:File'), inheritsSite('BaseB', 'scope:File')],
-      }),
-      scopeIndexes(defs, scopes),
-      {} as any,
-    );
+      const indexes = scopeIndexes(defs, scopes);
+      const result = detectGoInterfaceImplementations(
+        parsedGoDefs(defs, {
+          scopes,
+          referenceSites: [
+            inheritsSite('BaseA', 'scope:File'),
+            inheritsSite('BaseB', 'scope:File'),
+          ],
+        }),
+        indexes,
+        {} as any,
+      );
 
-    expect(implIds(result, reader.nodeId)).toEqual([baseA.nodeId, baseB.nodeId]);
-  });
+      expect(implIds(result, reader.nodeId)).toEqual(
+        kind === 'Property' ? [baseA.nodeId] : [baseA.nodeId, baseB.nodeId],
+      );
+      expect(goValueMethodSetContains(indexes, file, baseARead)).toBe(false);
+    },
+  );
 
   it('uses the shallowest promoted embedded struct method when deeper methods share the name', () => {
     const reader = goDef('iface:Reader', 'Interface', 'Reader');

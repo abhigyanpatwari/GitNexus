@@ -1,0 +1,124 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
+
+/** Evaluate only non-negative values that fit in every int. Reject results
+ * that could depend on width, signedness or the surrounding template. */
+function literalValue(node: SyntaxNode | null, depth = 0): number | undefined {
+  if (!node || depth >= 24) return undefined;
+  if (node.type === 'true') return 1;
+  if (node.type === 'false') return 0;
+  if (node.type === 'number_literal') {
+    const literal = splitIntegerLiteral(node.text.replaceAll("'", ''));
+    const value = literal && integerLiteralValue(literal.digits);
+    return value !== undefined && value <= 32767n ? Number(value) : undefined;
+  }
+  if (node.type === 'parenthesized_expression') {
+    const inner = node.namedChildren.find((child) => !child.isExtra);
+    return literalValue(inner ?? null, depth + 1);
+  }
+  if (node.type === 'binary_expression') return binaryValue(node, depth + 1);
+  if (node.type !== 'unary_expression' || node.childForFieldName('operator')?.text !== '!') return;
+  const operand = literalValue(node.childForFieldName('argument'), depth + 1);
+  return operand === undefined ? undefined : Number(!operand);
+}
+
+function binaryValue(node: SyntaxNode, depth: number): number | undefined {
+  const left = literalValue(node.childForFieldName('left'), depth);
+  const right = literalValue(node.childForFieldName('right'), depth);
+  if (left === undefined || right === undefined) return undefined;
+  switch (node.childForFieldName('operator')?.text) {
+    case '+':
+      return left + right <= 32767 ? left + right : undefined;
+    case '-':
+      return left >= right ? left - right : undefined;
+    case '==':
+      return Number(left === right);
+    case '!=':
+      return Number(left !== right);
+    case '<':
+      return Number(left < right);
+    case '<=':
+      return Number(left <= right);
+    case '>':
+      return Number(left > right);
+    case '>=':
+      return Number(left >= right);
+    case '&&':
+      return Number(Boolean(left && right));
+    case '||':
+      return Number(Boolean(left || right));
+    default:
+      return undefined;
+  }
+}
+
+function literalBoolean(condition: SyntaxNode): boolean | undefined {
+  const value = literalValue(condition);
+  // A converted constant expression cannot narrow to bool.
+  if (value === 0) return false;
+  if (value === 1) return true;
+  return undefined;
+}
+
+/** A namespace-scope `constexpr bool` or `const bool` declaration. */
+function isConstantBooleanDeclaration(declaration: SyntaxNode | null): declaration is SyntaxNode {
+  if (declaration?.type !== 'declaration') return false;
+  const scope = declaration.parent;
+  const atNamespaceScope =
+    scope?.type === 'translation_unit' ||
+    (scope?.type === 'declaration_list' && scope.parent?.type === 'namespace_definition');
+  return (
+    atNamespaceScope &&
+    declaration.childForFieldName('type')?.text === 'bool' &&
+    declaration.namedChildren.some(
+      (child) =>
+        child.type === 'type_qualifier' && (child.text === 'constexpr' || child.text === 'const'),
+    )
+  );
+}
+
+/** Whether `use` sits inside the scope that `declaration` was written in, after it. */
+function isDeclaredBefore(declaration: SyntaxNode, use: SyntaxNode): boolean {
+  if (declaration.endIndex > use.startIndex) return false;
+  for (let scope = use.parent; scope !== null; scope = scope.parent) {
+    if (scope.id === declaration.parent?.id) return true;
+  }
+  return false;
+}
+
+/**
+ * The value of a named condition that the file itself proves: a namespace-scope
+ * `constexpr bool` (or `const bool`) initialized with a literal, declared once
+ * in the file before the use. Any other declaration of the name (a shadowing
+ * constant, a template parameter, a member) leaves the value unknown.
+ */
+function declaredConstantBoolean(condition: SyntaxNode): boolean | undefined {
+  if (condition.type !== 'identifier') return undefined;
+  const declarators = condition.tree.rootNode
+    .descendantsOfType(['identifier', 'field_identifier'])
+    .filter(
+      (name) =>
+        name.text === condition.text &&
+        name.parent?.childForFieldName('declarator')?.id === name.id,
+    );
+  const initializer = declarators.length === 1 ? declarators[0].parent : null;
+  if (initializer?.type !== 'init_declarator') return undefined;
+  const declaration = initializer.parent;
+  if (!isConstantBooleanDeclaration(declaration) || !isDeclaredBefore(declaration, condition)) {
+    return undefined;
+  }
+  const value = initializer.childForFieldName('value');
+  return value === null ? undefined : literalBoolean(value);
+}
+
+// A dependent explicit-specifier stays conservative until its value is known.
+export function hasExplicitSpecifier(node: SyntaxNode): boolean | undefined {
+  const specifier = node.namedChildren.find(
+    (child) => child.type === 'explicit_function_specifier',
+  );
+  if (!specifier) return false;
+  const condition = specifier.namedChildren.find((child) => !child.isExtra);
+  if (!condition) return true;
+  // A general constant expression needs the declaration's compilation context.
+  return literalBoolean(condition) ?? declaredConstantBoolean(condition);
+}

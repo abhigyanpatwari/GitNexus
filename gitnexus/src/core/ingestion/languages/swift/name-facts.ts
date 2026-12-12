@@ -2845,7 +2845,9 @@ function collectIndexFacts(
     const testableModules = swiftTestableModules(root);
     return {
       ...(indexTypeAccess.length ? { indexTypeAccess } : {}),
-      ...(types.length ? { indexTypeParameters } : {}),
+      // An empty list proves that a nominal owner has no generic parameters.
+      // A file with only generic functions still contributes shadowing names.
+      ...(types.length || indexTypeParameters.length ? { indexTypeParameters } : {}),
       ...(indexAliases.length ? { indexAliases } : {}),
       ...(indexSignatures.length > 0 ? { indexSignatures } : {}),
       arrayDeclarations,

@@ -36,6 +36,9 @@ pub fn pick_beta(b: &ItemB) -> i32 {
     Beta::tag(b)
 }
 
+pub fn unresolved_factory() -> i32 { Beta::make() }
+pub fn qualified_factory() -> i32 { <ItemB as Beta>::make() }
+
 pub fn pick_shared(a: &ItemA) -> i32 {
     Shared::shared(a)
 }
@@ -55,6 +58,7 @@ const ITEMS_SOURCE = `pub trait Alpha {
 
 pub trait Beta {
     fn tag(&self) -> i32;
+    fn make() -> i32;
 }
 
 pub trait Shared {
@@ -71,6 +75,7 @@ impl Alpha for ItemA {
 }
 
 impl Beta for ItemB {
+    fn make() -> i32 { 5 }
     fn tag(&self) -> i32 {
         2
     }
@@ -120,6 +125,11 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
 
   it('resolves Trait::method to the unique concrete impl method', () => {
     expect(callTargetsFrom('pick_beta')).toEqual([`Function:${ITEMS_FILE}:ItemB.tag#0`]);
+  });
+
+  it('requires evidence for Self even when only one implementation is indexed', () => {
+    expect(callTargetsFrom('unresolved_factory')).toEqual([]);
+    expect(callTargetsFrom('qualified_factory')).toEqual([`Function:${ITEMS_FILE}:ItemB.make#0`]);
   });
 
   it('selects the receiver implementation when multiple types implement the trait', () => {

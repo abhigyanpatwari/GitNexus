@@ -240,13 +240,32 @@ export function resolveRustQualifiedCallee(
   );
 }
 
-const UFCS_QUALIFIER_RE = /^<(.+?)\s+as\s+(.+?)>$/u;
+/** Split only the outer `as` in a fully qualified path. Nested type
+ * arguments can contain their own associated type projections. */
+function ufcsQualifier(text: string): { receiver: string; trait: string } | undefined {
+  if (!text.startsWith('<') || !text.endsWith('>')) return;
+  let depth = 0;
+  for (let i = 1; i < text.length - 1; i++) {
+    if (text[i] === '<') depth++;
+    else if (text[i] === '>' && text[i - 1] !== '-') depth--;
+    else if (
+      depth === 0 &&
+      text.startsWith('as', i) &&
+      /\s/u.test(text[i - 1]) &&
+      /\s/u.test(text[i + 2])
+    ) {
+      const receiver = text.slice(1, i).trim();
+      const trait = text.slice(i + 2, -1).trim();
+      if (receiver && trait) return { receiver, trait };
+    }
+  }
+  return;
+}
 
 function stripBalancedGenerics(expr: string): string {
   let out = '';
   let depth = 0;
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
+  for (const ch of expr) {
     if (ch === '<') {
       depth++;
     } else if (ch === '>') {
@@ -327,12 +346,12 @@ function resolveUfcsOrTraitImpl(
   if (!facts) return undefined;
   const name = canonicalRustIdent(site.name);
 
-  const ufcs = UFCS_QUALIFIER_RE.exec(qualifier);
+  const ufcs = ufcsQualifier(qualifier);
   if (ufcs) {
     const target = uniqueTraitImpl(
       facts,
-      resolveUfcsTypeOwner(ufcs[1], lookup),
-      resolveUfcsTypeOwner(ufcs[2], lookup),
+      resolveUfcsTypeOwner(ufcs.receiver, lookup),
+      resolveUfcsTypeOwner(ufcs.trait, lookup),
       name,
     );
     if (!target) claimType(scopes, site);
@@ -353,7 +372,8 @@ function resolveUfcsOrTraitImpl(
   if (type && arity !== undefined && site.arity === arity + 1) {
     const target = uniqueTraitImpl(facts, resolveUfcsTypeOwner(type, lookup), owner, name);
     if (target) return target;
-  } else if (impls.length === 1) return impls[0];
+  }
+  // An impl count alone cannot determine Self for Trait::make() (E0790).
   claimType(scopes, site);
   return null;
 }

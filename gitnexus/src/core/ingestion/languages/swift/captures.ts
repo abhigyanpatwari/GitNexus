@@ -66,6 +66,7 @@ import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captu
 import { recordSwiftNameFacts, type SwiftIndexSignature } from './name-facts.js';
 import {
   swiftAdditiveIndexBase,
+  swiftArrayCallBase,
   swiftOptionalIndexAllowed,
   swiftRepeatedIndexBase,
   swiftRepeatedElementSubscript,
@@ -114,7 +115,8 @@ function synthesizeSwiftReceiverChain(
   receiverNode: SyntaxNode | undefined,
   nominalIndices: SwiftNamedOptionalIndex[],
 ): void {
-  const base = receiverNode && swiftAdditiveIndexBase(receiverNode);
+  const base =
+    receiverNode && (swiftAdditiveIndexBase(receiverNode) ?? swiftArrayCallBase(receiverNode));
   if (base && receiverNode && grouped['@reference.call.member']) {
     const selected = swiftSubscriptSelectsElement(receiverNode, (site) =>
       nominalIndices.push(site),

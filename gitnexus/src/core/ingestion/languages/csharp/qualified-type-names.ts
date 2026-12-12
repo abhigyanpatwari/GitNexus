@@ -1601,10 +1601,16 @@ class CsharpConstructorNames {
       insideDirective,
       formal: !insideDirective && formal?.scope === scope ? formal : undefined,
     };
-    for (const [index, arg] of args.entries()) {
+    // A bound can refer to a later parameter (where T : U). Resolve the
+    // complete argument list before checking or publishing substitutions.
+    const actuals: TypeArgument[] = [];
+    for (const arg of args) {
       const type = this.isValueTypeArgument(arg, location, depth);
       if (typeof type === 'string') return type;
-      const failure = this.declaredArgumentFailure(parts, index, type, access.call);
+      actuals.push(type);
+    }
+    for (const [index, type] of actuals.entries()) {
+      const failure = this.declaredArgumentFailure(parts, index, actuals, access.call);
       if (failure) return failure;
       elements?.push(type);
       const name = canonicalName(formals[index].name);
@@ -1623,11 +1629,11 @@ class CsharpConstructorNames {
   private declaredArgumentFailure(
     parts: readonly SymbolDefinition[],
     index: number,
-    argument: TypeArgument,
+    actuals: readonly TypeArgument[],
     call: ConstructorCallSite,
   ): string | undefined {
     for (const part of parts) {
-      const failure = this.constraintFailure(part, index, argument, call);
+      const failure = this.constraintFailure(part, index, actuals, call);
       if (failure) return failure;
     }
     return undefined;
@@ -1636,9 +1642,10 @@ class CsharpConstructorNames {
   private constraintFailure(
     part: SymbolDefinition,
     index: number,
-    argument: TypeArgument,
+    actuals: readonly TypeArgument[],
     call: ConstructorCallSite,
   ): string | undefined {
+    const argument = actuals[index];
     if (violatesTypeConstraint(part, index, argument))
       return 'type argument violates its constraint';
     const constraints = part.templateConstraints as NullableConstraints | undefined;
@@ -1649,13 +1656,32 @@ class CsharpConstructorNames {
     }
     for (const bound of constraints?.nominalBounds ?? []) {
       if (bound.parameter !== parameter) continue;
-      const target = this.constraintTarget(part, bound.type, call);
-      const satisfies =
-        target && argument.declarations && this.derivesFrom(argument.declarations, target, call);
+      const satisfies = this.satisfiesBound(part, bound.type, argument, actuals, call);
       if (satisfies === undefined) return 'generic constraints are unverified';
       if (!satisfies) return 'type argument violates its constraint';
     }
     return undefined;
+  }
+
+  private satisfiesBound(
+    part: SymbolDefinition,
+    name: string,
+    argument: TypeArgument,
+    actuals: readonly TypeArgument[],
+    call: ConstructorCallSite,
+  ): boolean | undefined {
+    const key = canonicalName(name);
+    const slot = part.typeParameters?.findIndex((p) => canonicalName(p.name) === key) ?? -1;
+    const bound = actuals[slot];
+    if (bound) {
+      if (argument.identity === bound.identity || bound.identity === 'object') return true;
+      if (bound.value || bound.identity === 'string') return false;
+      // An erased declaration cannot prove a conversion between different
+      // constructions of the same generic type.
+      if (!bound.declarations || bound.declarations.some((d) => d.typeParameters?.length)) return;
+    }
+    const target = bound?.declarations ?? this.constraintTarget(part, name, call);
+    return target && argument.declarations && this.derivesFrom(argument.declarations, target, call);
   }
 
   private defaultConstructorFailure(

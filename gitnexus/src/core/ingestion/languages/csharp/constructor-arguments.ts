@@ -247,6 +247,8 @@ function explicitCast(target: string, value: ExpressionType): ExpressionType {
   if (isCsharpNumericType(target) && isCsharpNumericType(value.type) && value.constantValue === '0')
     return { type: target, constantValue: '0' };
   if (realTypes.has(target)) return realCast(target, value);
+  if (value.variable && realTypes.has(value.type) && integralBits.has(target))
+    return { type: target };
   return integralCast(target, value);
 }
 
@@ -742,11 +744,46 @@ function directStackArgument(node: SyntaxNode): boolean {
   return true;
 }
 
+/** Truncate the value in its source format before checking the destination
+ * range. Decimal literals near a boundary can round across it in binary64. */
+function truncatedMagnitude(type: string, literal: string): bigint | undefined {
+  const digits = literal.replace(/[fmd]$/iu, '').replaceAll('_', '');
+  if (type === 'decimal') {
+    const { significant, places } = decimalMagnitude(digits);
+    if (places < 0) return 0n;
+    // A longer significand can round to a different integer at decimal precision.
+    if (places > 20 || significant.length > 28) return;
+    return BigInt(significant.slice(0, places).padEnd(places, '0') || '0');
+  }
+  const value = type === 'float' ? Math.fround(Number(digits)) : Number(digits);
+  return Number.isFinite(value) ? BigInt(Math.trunc(value)) : undefined;
+}
+
+function integralLiteralCast(node: SyntaxNode, type: string, target: string): ExpressionType {
+  let operand = node.childForFieldName('value');
+  while (operand?.type === 'parenthesized_expression') operand = lastExpression(operand);
+  const signed = operand?.type === 'prefix_unary_expression';
+  const negative = signed && operand.firstChild?.type === '-';
+  if (signed) operand = lastExpression(operand);
+  if (operand?.type !== 'real_literal') return unknown;
+  const magnitude = truncatedMagnitude(type, operand.text);
+  if (magnitude === undefined) return unknown;
+  const integer = negative ? -magnitude : magnitude;
+  return checkedCast(target, { type: 'long', constantValue: integer.toString() });
+}
+
 function numericCastResult(
   node: SyntaxNode,
   target: string,
   value: ExpressionType,
 ): ExpressionType | undefined {
+  if (
+    realTypes.has(value.type) &&
+    integralBits.has(target) &&
+    !value.variable &&
+    value.constantValue !== '0'
+  )
+    return integralLiteralCast(node, value.type, target);
   // Inspect the closest context at the cast, including an unchecked block
   // or an unchecked expression with parentheses around the conversion.
   if (

@@ -1319,6 +1319,7 @@ export function resolveCsharpExtensionMember(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
+  literalRejection?: ReceiverMemberResolution,
 ): ReceiverMemberResolution | undefined {
   const receiver = site.explicitReceiver;
   if (!receiver) return undefined;
@@ -1326,10 +1327,34 @@ export function resolveCsharpExtensionMember(
     return { kind: 'inapplicable', candidateIds: [], detail: 'csharp-instance-unavailable' };
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
     return (
+      literalRejection ??
       namedStaticMethod(ownerDef, site, scopes, model) ??
       ordinaryMemberCall(ownerDef, memberName, site, scopes, model)
     );
+  return resolveInstanceInvocation(
+    ownerDef,
+    receiver.name,
+    memberName,
+    site,
+    scopes,
+    model,
+    literalRejection,
+  );
+}
+
+function resolveInstanceInvocation(
+  ownerDef: SymbolDefinition,
+  receiverName: string,
+  memberName: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  literalRejection?: ReceiverMemberResolution,
+): ReceiverMemberResolution | undefined {
   const candidates = extensionTable(scopes).get(memberName);
+  // A definitive literal rejection rules out another ordinary lookup. The
+  // same argument can still be accepted by an in-scope extension method.
+  if (literalRejection && !candidates) return literalRejection;
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   const args = path ? extensionArguments(scopes, path, site) : undefined;
   const typeArguments = invocationTypeArguments(scopes, site);
@@ -1340,25 +1365,27 @@ export function resolveCsharpExtensionMember(
     !needsArgumentRanking(args, ownerDef, memberName, model, scopes);
   if (onlyEvents && !hasInvocationEvent(scopes, memberName))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
-  if (!path || !args) return unrankedInvocation(typeArguments);
+  if (!path || !args) return literalRejection ?? unrankedInvocation(typeArguments);
   const hierarchy = invocationHierarchy(ownerDef, scopes);
   const actual = actualArguments(args, site.inScope, scopes);
-  const ordinary = lookupInvocationMember({
-    site,
-    scopes,
-    model,
-    hierarchy,
-    args: actual,
-    onlyEvents,
-    acceptsMethod: (member) => acceptsInstanceCall(member, site, args, scopes),
-  });
+  const ordinary = literalRejection
+    ? undefined
+    : lookupInvocationMember({
+        site,
+        scopes,
+        model,
+        hierarchy,
+        args: actual,
+        onlyEvents,
+        acceptsMethod: (member) => acceptsInstanceCall(member, site, args, scopes),
+      });
   if (ordinary && ordinary !== 'method-group') return ordinary;
   if (ordinary === 'method-group' || !candidates)
     return (
       unrankedInvocation(typeArguments) ??
       ordinaryMemberCall(ownerDef, memberName, site, scopes, model)
     );
-  const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
+  const ref = findReceiverTypeBinding(site.inScope, receiverName, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   if (isProjectedCollectionReceiver(site, ownerDef, ref?.declaredSpelling)) return undefined;
   const call: CallEvidence = {
@@ -1371,12 +1398,14 @@ export function resolveCsharpExtensionMember(
     spelling,
     writableReceiver:
       !site.receiverChain &&
-      bindingStorage(ref, receiver.name, path, scopes, site.nameRange) === 'writable',
+      bindingStorage(ref, receiverName, path, scopes, site.nameRange) === 'writable',
     ranks: supertypeKeys(hierarchy, scopes),
     scopes,
   };
   const extension = lookupExtensionCandidates(candidates, call);
   if (extension.kind === 'inapplicable' && !typeArguments)
-    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model) ?? extension;
+    return (
+      literalRejection ?? ordinaryMemberCall(ownerDef, memberName, site, scopes, model) ?? extension
+    );
   return extension;
 }

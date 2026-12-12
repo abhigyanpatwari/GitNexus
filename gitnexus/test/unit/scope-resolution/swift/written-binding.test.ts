@@ -80,6 +80,13 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
 
     it.each([
       ['Array<Item>??', 'Array'],
+      ['(Grid<Item>)', 'Grid'],
+      ['((Grid<Item>))?', 'Grid'],
+      ['(Module.Grid<(Int, String)>)', 'Module.Grid'],
+      ['(Grid<Item>, Grid<Other>)', undefined],
+      ['(Grid<Item>) -> (Grid<Other>)', undefined],
+      ['((Swift.Array<Item>))', undefined],
+      ['((Array<Item>))', 'Array'],
       ['Optional<Optional<Array<Item>>>', 'Array'],
       ['Swift.Optional<Swift.Optional<Array<Item>>>', 'Array'],
       ['Coll.Array<Item>??', 'Coll.Array'],
@@ -87,6 +94,20 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ['[Item]??', undefined],
     ] as const)('identifies the indexed declaration inside %s', (spelling, expected) => {
       expect(swiftIndexedTypeName(spelling)).toBe(expected);
+    });
+
+    it.each([
+      'func f(make: () -> [Other]) { make()[0].save() }',
+      'func f() { func make() -> [Other] { [] }; make()[0].save() }',
+      'func make(_ x: Int = 0) -> [Other] { [] }; func f() { make()[0].save() }',
+      'struct Host { func make() -> [Other] { [] }; func f() { make()[0].save() } }',
+      'func f() { make(1)[0].save() }',
+    ])('does not assume a file function result for %s', (body) => {
+      const source = `func make() -> Swift.Array<Item> { [] }\n${body}`;
+      const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      const save = file.referenceSites.find((site) => site.name === 'save');
+      assert.isDefined(save);
+      expect(save.receiverChain).toBeUndefined();
     });
 
     it('records each one-index overload at its own line and access level', () => {
@@ -353,6 +374,16 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         .map((scope) => scope.typeBindings.get('xs'))
         .find((ref) => ref !== undefined);
       expect(binding?.declaredSpelling).toBe(expected);
+    });
+
+    it('distinguishes the standard library array result from a local Array', () => {
+      const source = 'struct Array<T> {}\nstruct Item {}\nfunc make() -> Swift.Array<Item> { [] }';
+      const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      assert.isDefined(file);
+      const result = file.scopes
+        .map((scope) => scope.typeBindings.get('make'))
+        .find((binding) => binding?.source === 'return-annotation');
+      expect(result?.declaredSpelling ?? result?.rawName).toBe('Swift.Array<Item>');
     });
 
     it('follows a captured factory call to its declared result', () => {

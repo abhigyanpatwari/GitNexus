@@ -51,6 +51,13 @@ namespace Client {
         public Any BoxedText() => new Any((object)"text");
         public Any FloatZero() => new Any(0e3F);
         public Any DecimalZero() => new Any((decimal)0U);
+        public Any RealVariable(decimal d) => new Any((int)d);
+        public Any Truncated() => new Any((long)(-2.75f));
+        public Any FractionToZero() => new Any((int)0.9m);
+        public Any DecimalBoundary() => new Any((int)2147483647.99999999999999m);
+        public Any FloatBoundary() => new Any((int)2147483647f);
+        public Any OutsideByte() => new Any((byte)256.9d);
+        public Any RealNative() => new Any((nint)3.5d);
         public Any DoubleZero() => new Any(-0.0D);
         public Any Nonzero() => new Any(-0.125M);
         public Any BuiltinNameof() => new Any(nameof(field));
@@ -196,6 +203,13 @@ describe('C# constructor call argument evidence', () => {
     ['BoxedText', 'object', undefined],
     ['FloatZero', 'float', '0'],
     ['DecimalZero', 'decimal', '0'],
+    ['RealVariable', 'int', undefined],
+    ['Truncated', 'long', '-2'],
+    ['FractionToZero', 'int', '0'],
+    ['DecimalBoundary', 'int', '2147483647'],
+    ['FloatBoundary', '', undefined],
+    ['OutsideByte', '', undefined],
+    ['RealNative', 'nint', '3'],
     ['DoubleZero', 'double', '0'],
     ['Nonzero', 'decimal', undefined],
   ] as const)('retains the declared numeric or reference type in %s', (method, type, value) => {
@@ -207,6 +221,7 @@ describe('C# constructor call argument evidence', () => {
   it('carries the contextual type required by a numeric cast', () => {
     expect(construction('NativeSigned').argumentDetails?.[0]?.requiredBuiltin).toBe('nint');
     expect(construction('NativeUnsigned').argumentDetails?.[0]?.requiredBuiltin).toBe('nuint');
+    expect(construction('RealNative').argumentDetails?.[0]?.requiredBuiltin).toBe('nint');
   });
 
   it('records the declared source, target and kind of user-defined conversions', () => {

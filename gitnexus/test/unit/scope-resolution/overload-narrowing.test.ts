@@ -14,6 +14,7 @@ import type { SymbolDefinition } from 'gitnexus-shared';
 import {
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
+  suppressionReasonForOverload,
 } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): SymbolDefinition => ({
@@ -71,6 +72,22 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     );
   });
 
+  it('reports opaque competing slots as unknown and keeps proved ties distinct', () => {
+    const rank = Object.assign(() => undefined, { unknownArgumentsAreOpaque: true });
+    const other = { ...prototype, nodeId: 'record:long', parameterTypes: ['long'] };
+    const ctx = { conversionRankFn: rank, argumentTypes: [''] };
+    expect(suppressionReasonForOverload([prototype, other], 1, ctx)).toBe('overload-unknown');
+    expect(suppressionReasonForOverload([{ ...prototype, parameterTypes: [] }], 1, ctx)).toBe(
+      'overload-unknown',
+    );
+    expect(
+      suppressionReasonForOverload([prototype, { ...other, parameterTypes: ['int'] }], 1, ctx),
+    ).toBe('overload-ambiguous-normalization');
+    expect(
+      suppressionReasonForOverload([prototype, other], 1, { ...ctx, argumentTypes: ['short'] }),
+    ).toBe('conversion-rank-tied');
+  });
+
   it.each([Number.NaN, undefined])(
     'keeps an unresolved conversion (%s) without selecting it',
     (unknown) => {
@@ -91,6 +108,25 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
       expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['Input', ''], hooks)).toBeUndefined();
     },
   );
+
+  it('keeps a missing formal unresolved after eliminating incompatible overloads', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const rejected = {
+      ...prototype,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', 'B'],
+    };
+    for (const parameterTypes of [undefined, ['Input'], ['Input', ''], ['', 'A']]) {
+      const possible = { ...rejected, nodeId: 'possible', parameterTypes };
+      const defs = [possible, rejected];
+      const hooks = { conversionRankFn: rank };
+      expect(narrowOverloadCandidates(defs, 2, ['Input', ''], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['Input', ''], hooks)).toBeUndefined();
+    }
+  });
 
   it('rejects a known incompatible local prototype only when requested', () => {
     expect(narrowOverloadCandidates([prototype], 1, ['Event'], { conversionRankFn })).toEqual([
