@@ -13,6 +13,8 @@ import { frameworkFieldType } from './constructor-value-names.js';
 
 interface ExpressionType {
   type: string;
+  /** A nonzero binary64 literal can round to zero in an explicit float cast. */
+  roundsToSingleZero?: true;
   sourceCall?: SourcePosition;
   constantValue?: string;
   booleanConstant?: boolean | null;
@@ -89,7 +91,9 @@ function realLiteralEvidence(text: string): ExpressionType {
     return realConstant(limits.type, compareMagnitude(magnitude, limits.zero) <= 0);
   }
   const value = Number(digits);
-  return Number.isFinite(value) ? realConstant('double', value === 0) : unknown;
+  if (!Number.isFinite(value)) return unknown;
+  if (value !== 0 && Math.fround(value) === 0) return { type: 'double', roundsToSingleZero: true };
+  return realConstant('double', value === 0);
 }
 
 // A character constant can be widened or explicitly cast to an enum-convertible
@@ -180,6 +184,16 @@ function declaredConstant(target: string, value: ExpressionType): ExpressionType
   return integralCast(target, value);
 }
 
+function realCast(target: string, value: ExpressionType): ExpressionType {
+  if (target === value.type) return { type: target, roundsToSingleZero: value.roundsToSingleZero };
+  if (hasImplicitNumericConversion(value.type, target)) return { type: target };
+  if (!realTypes.has(value.type)) return unknown;
+  // A constant outside the decimal range is a compile-time error. A variable
+  // still has a statically known cast type even if conversion can throw.
+  if (target === 'decimal' && !value.variable) return unknown;
+  return realConstant(target, target === 'float' && !!value.roundsToSingleZero);
+}
+
 function explicitCast(target: string, value: ExpressionType): ExpressionType {
   if (target === 'object') {
     const boxable = CSHARP_PREDEFINED_TYPE_ALIASES.has(value.type) || value.type === 'null';
@@ -187,8 +201,7 @@ function explicitCast(target: string, value: ExpressionType): ExpressionType {
   }
   if (isCsharpNumericType(target) && isCsharpNumericType(value.type) && value.constantValue === '0')
     return { type: target, constantValue: '0' };
-  if (realTypes.has(target) && hasImplicitNumericConversion(value.type, target))
-    return { type: target };
+  if (realTypes.has(target)) return realCast(target, value);
   return integralCast(target, value);
 }
 

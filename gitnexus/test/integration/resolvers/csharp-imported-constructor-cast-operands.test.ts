@@ -58,3 +58,57 @@ public class More {
     },
   );
 });
+
+describe('C# explicit numeric casts before constructor selection', () => {
+  const calls = usePersistedMethodCalls({
+    'Numeric.cs': `using static Matrix.Shelf;
+namespace Matrix;
+public enum Shade { Gray = 2 }
+public enum Palette : byte { Red = 1 }
+public enum Large : uint { Max = 0xffffffff }
+public static class Shelf {
+    public class Number {
+        public Number(object value) {}
+        public Number(int value) {}
+        public Number(float value) {}
+    }
+    public class Color {
+        public Color(Shade value) {}
+        public Color(object value) {}
+    }
+}
+public class Conversions {
+    public object FromDouble(double d) => new Number((float)d);
+    public object FromDecimal(decimal d) => new Number((float)d);
+    public object FromLiteral() => new Number((float)1.25d);
+    public object FromEnum() => new Number((int)Shade.Gray);
+    public object FromByteEnum() => new Number((int)Palette.Red);
+    public object RoundedZero() => new Color((float)1e-60d);
+    public object SmallNonzero() => new Color((float)1e-40d);
+}`,
+    'Overflow.cs': `using static Matrix.Shelf;
+namespace Matrix;
+public class Overflow {
+    public object Invalid() => new Number((int)Large.Max);
+}`,
+  });
+
+  it.each([
+    ['FromDouble#1', 'Number', 'float'],
+    ['FromDecimal#1', 'Number', 'float'],
+    ['FromLiteral#0', 'Number', 'float'],
+    ['FromEnum#0', 'Number', 'int'],
+    ['FromByteEnum#0', 'Number', 'int'],
+    ['RoundedZero#0', 'Color', 'Shade'],
+    ['SmallNonzero#0', 'Color', 'object'],
+  ])('uses the cast result for %s', (method, owner, parameter) => {
+    const targets = calls.targetsOf(`Method:Numeric.cs:Conversions.${method}`);
+    expect(targets.filter((id) => id.startsWith('Constructor:'))).toEqual([
+      `Constructor:Numeric.cs:${owner}.${owner}#1~${parameter}`,
+    ]);
+  });
+
+  it('does not assume an enum member fits in a narrower target', () => {
+    expect(calls.targetsOf('Method:Overflow.cs:Overflow.Invalid#0')).toEqual([]);
+  });
+});

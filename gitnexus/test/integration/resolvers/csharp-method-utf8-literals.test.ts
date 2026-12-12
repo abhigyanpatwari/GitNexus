@@ -168,8 +168,11 @@ describe('UTF-8 method calls with explicit receivers', () => {
     'Receiver.cs': `public class Parent {
     public static string Static(System.ReadOnlySpan<byte> x) => "static";
     public string Instance(System.ReadOnlySpan<byte> x) => "instance";
+    public string Print(System.ReadOnlySpan<byte> x) => "base span";
 }
 public class Child : Parent {
+public string Print(string x) => "derived string";
+public string InheritedBytes() => this.Print("x"u8);
 public string ThroughType() => Parent.Instance("x"u8);
 public string ThroughInstance() => this.Static("x"u8);
 public string InheritedStatic() => Child.Static("x"u8);
@@ -181,6 +184,7 @@ public string OwnInstance() => new Parent().Instance("x"u8);
   it.each([
     ['InheritedStatic', 'Static'],
     ['InheritedInstance', 'Instance'],
+    ['InheritedBytes', 'Print'],
     ['OwnType', 'Static'],
     ['OwnInstance', 'Instance'],
   ])('links the inherited or declared method in %s', (method, target) => {

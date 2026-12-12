@@ -1,5 +1,5 @@
 import type { ReferenceSite } from 'gitnexus-shared';
-import { isCsharpNumericType } from './conversion-rank.js';
+import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-rank.js';
 import { integralCast } from './constructor-arguments.js';
 import { csharpSystemKeyword } from './identifiers.js';
 import {
@@ -81,6 +81,15 @@ function explicitEnumCast(from: Operand, to: Operand, source?: Conversion): Matc
   if (!(sourceEnum || targetEnum) || !numericOrEnum(sourceType) || !numericOrEnum(targetType))
     return undefined;
   if (source?.sourceVariable) return 'applicable';
+  // A named enum constant need not carry its value when every value of
+  // the underlying type fits. Narrowing can fail in a checked constant.
+  const underlying = sourceEnum && sourceType.parts?.[0]?.declaredType;
+  if (
+    underlying &&
+    !targetEnum &&
+    (underlying === targetType.name || hasImplicitNumericConversion(underlying, targetType.name))
+  )
+    return 'applicable';
   const integer = source?.sourceInteger;
   if (integer === undefined) return 'unknown';
   const target = targetEnum ? targetType.parts?.[0]?.declaredType : targetType.name;
