@@ -1632,6 +1632,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     'req[`${k}`] = req.query;',
     'req[k] += req.query;',
     'req["\\x62ody"] = req.query;',
+    'req[("\\x62ody")] = req.query;',
+    'req[("body")] = req.query;',
     "req['\\u0062ody'] = req.query;",
     'req["\\u{62}ody"] = req.query;',
     'req["bo\\u0064y"] = req.query;',
@@ -1681,6 +1683,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
 
   it.each([
     ['req["oth\\x65r"] = req.query;', 'other'],
+    ['req[("oth\\x65r")] = req.query;', 'other'],
+    ['req[("other")] = req.query;', 'other'],
     ['req["oth\\x65r"] = req.query;', 'another'],
     ['[1].forEach(() => { req["oth\\x65r"] = req.query; });', 'body'],
   ])('reads what an escaped key names from its literal (%s recorded as %s)', (write, name) => {
