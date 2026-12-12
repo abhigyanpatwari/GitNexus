@@ -8,9 +8,11 @@ class Rejected {
     void WrongElement(Receiver r, int[] a) => r.Exact(a);
 }
 namespace Shadow {
-    namespace System { public class Object {} }
+    namespace System { public class Object {} public class Array {} }
     public static class Extensions {
         public static int Shadowed(this Receiver r, System.Object[] values) => values.Length;
         public static int ShadowedArray(Receiver r, string[] a) => r.Shadowed(a);
+        public static int LocalBase(this System.Array a) => 0;
+        public static int ShadowedBase(string[] a) => a.LocalBase();
     }
 }

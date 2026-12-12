@@ -371,10 +371,33 @@ function methodsAtLevel(
       proven ||= fit === 'yes';
     }
   }
-  return { decision: selectMethod(possible, proven), foundMethods };
+  return { decision: selectMethod(possible, proven, ctx), foundMethods };
 }
 
-function selectMethod(possible: SymbolDefinition[], proven: boolean): Decision {
+/** A nullable primitive converts to object by boxing. There is no implicit
+ * conversion in the other direction. Leave other pairs to ordinary ranking. */
+function betterNullTarget(possible: SymbolDefinition[], ctx: Lookup): SymbolDefinition | undefined {
+  if (possible.length !== 2 || ctx.args.length !== 1 || ctx.args[0].type !== 'null')
+    return undefined;
+  const types = possible.map((method) => {
+    const params = invocationFacts(method, ctx.scopes)?.parameters;
+    if (method.typeParameters?.length || params?.length !== 1) return undefined;
+    const [param] = params;
+    return param.mode || param.variadic ? undefined : param.type;
+  });
+  const object = types.findIndex((type) => type === 'object' || type === 'object?');
+  if (object < 0) return undefined;
+  const other = types[1 - object];
+  if (
+    !other?.endsWith('?') ||
+    other === 'object?' ||
+    !isCsharpReservedTypeKeyword(other.slice(0, -1))
+  )
+    return undefined;
+  return possible[1 - object];
+}
+
+function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
   const method = possible[0];
   if (!method) return undefined;
   if (!proven)
@@ -383,7 +406,10 @@ function selectMethod(possible: SymbolDefinition[], proven: boolean): Decision {
       candidateIds: possible.map((m) => m.nodeId),
       detail: 'csharp-instance-method-arguments',
     };
-  if (possible.length > 1) return 'method-group';
+  if (possible.length > 1) {
+    const winner = betterNullTarget(possible, ctx);
+    return winner ? { kind: 'resolved', definition: winner } : 'method-group';
+  }
   return { kind: 'resolved', definition: method };
 }
 

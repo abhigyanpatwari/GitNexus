@@ -90,6 +90,7 @@ checkInvocations(
     ['WrongReceiverRank', 'Grid', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['NoArrayBoxing', 'Names', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['ShadowedArray', 'Shadowed', 'overload-unknown', 'csharp-extension-method-unknown'],
+    ['ShadowedBase', 'LocalBase', 'overload-unknown', 'csharp-extension-method-unknown'],
     [
       'NullableValueRef',
       'RefValues',
@@ -177,6 +178,31 @@ checkInvocations(
   [
     ['CBad', 'C', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['AArity', 'A', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+  ],
+);
+
+checkInvocations(
+  'review-array-members',
+  ['Program.cs'],
+  [
+    ['Named', 'Pick', 'Method:Program.cs:Extensions.Pick#2'],
+    ['Zero', 'Empty', 'Method:Program.cs:Service.Empty#0'],
+    ['Overloaded', 'F', 'Method:Program.cs:Service.F#1~int'],
+    ['Small', 'Pick', 'Method:Program.cs:Service.Pick#1'],
+    ['Reordered', 'Swap', 'Method:Program.cs:Service.Swap#2'],
+    ['TooLarge', 'Swap', 'Method:Program.cs:Extensions.Swap#3'],
+    ['ShowOther', 'ToString', 'Method:Program.cs:Extensions.ToString#2'],
+    ['Vector', 'Kind', 'Method:Program.cs:Extensions.Kind#1'],
+    ['Matrix', 'Kind', 'Method:Program.cs:Extensions.Kind#1'],
+    ['Imported', 'BaseArray', 'Method:Program.cs:Extensions.BaseArray#1'],
+    ['Nullable', 'Maybe', 'Method:Program.cs:Extensions.Maybe#2'],
+    ['NullableRecord', 'Distance', 'Method:Program.cs:Extensions.Distance#2'],
+    ['PositiveLong', 'Wide', 'Method:Program.cs:Extensions.Wide#2'],
+  ],
+  [
+    ['Show', 'ToString', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Dimension', 'GetLength', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Equal', 'Equals', 'overload-unknown', 'csharp-array-instance-member'],
   ],
 );
 

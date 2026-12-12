@@ -17,15 +17,16 @@ export function conversionType(
   const name = canonicalName(spelling);
   if (!name) return undefined;
   const owner = findEnclosingClassDef(scope, scopes);
-  const names = owner && invocationTypeNames(scopes);
-  if (owner && names) {
+  const names = invocationTypeNames(scopes);
+  if (names) {
     const shadowed =
-      names.typeParameter(owner, name) ||
+      (owner && names.typeParameter(owner, name)) ||
       [scope, ...scopes.scopeTree.getAncestors(scope)].some((id) =>
         scopes.scopeTree.getScope(id)?.typeParameters?.some((p) => canonicalName(p.name) === name),
       );
     if (shadowed) return undefined;
-    const matches = names.lookup(owner, spelling);
+    const path = scopes.scopeTree.getScope(scope)?.filePath;
+    const matches = owner ? names.lookup(owner, spelling) : names.lookupAt(path, scope, spelling);
     if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
   }
   return findClassBindingInScope(scope, spelling, scopes, undefined, {

@@ -68,20 +68,31 @@ function elementFit(from: string, to: string, ctx: TypeContext): Fit {
     : 'unknown';
 }
 
+/** A typed array has a better conversion to System.Array than to object. */
+export function arrayBaseRank(
+  to: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): number | undefined {
+  const target = arrayTypeName(to, scope, scopes).replace(/\?$/u, '');
+  if (target === 'object') return 2;
+  const owner = findEnclosingClassDef(scope, scopes);
+  return owner && invocationTypeNames(scopes)?.isFrameworkArray(owner, target) ? 1 : undefined;
+}
+
 export function arrayConversion(from: string, to: string, ctx: TypeContext): Fit | undefined {
   const actual = csharpArraySuffix(from);
   if (!actual) return undefined;
   const formal = csharpArraySuffix(to);
   if (!formal) {
-    const target = arrayTypeName(to, ctx.declaration, ctx.scopes);
-    return target === 'object' || target === 'object?' ? 'yes' : undefined;
+    return arrayBaseRank(to, ctx.declaration, ctx.scopes) === undefined ? undefined : 'yes';
   }
   for (const [i, rank] of formal.ranks.entries()) {
     if (actual.ranks[i] !== rank) return 'no';
   }
   if (actual.ranks.length > formal.ranks.length) {
     const element = arrayElementIdentity(formal.element, ctx.declaration, ctx.scopes);
-    return element === 'object' ? 'yes' : 'unknown';
+    return arrayBaseRank(element, ctx.declaration, ctx.scopes) === undefined ? 'unknown' : 'yes';
   }
   return elementFit(actual.element, formal.element, ctx);
 }

@@ -557,10 +557,8 @@ const ROWS: readonly Row[] = [
     member: 'Mix',
     targets: [`Method:${MODELS_FILE}:Order.Mix#1~decimal`],
   },
-  // `null` reaches the ranking without the parameter's nullability (`int` for
-  // `int?`), so it must not rule out Rate(int?) and leave Rate(object), which
-  // the compiler does not pick. Like main, this records no target.
-  { source: 'RateNull', member: 'Rate', targets: [] },
+  // The null literal converts to both parameters. Only int? converts to object.
+  { source: 'RateNull', member: 'Rate', targets: [`Method:${MODELS_FILE}:Order.Rate#1~int?`] },
   // Roslyn binds order.Pick(1000) to Pick(object): the constant does not fit byte. Whether an
   // `int` constant fits depends on its value, which this ranker does not carry, so it must
   // not link Pick(byte) (it would for 1) and records no target for either overload.

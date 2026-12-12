@@ -151,10 +151,10 @@ interface Compilation {
 }
 const frameworkPrimitives: Compilation = {
   types: new Map(
-    Array.from(CSHARP_PREDEFINED_TYPE_ALIASES.values(), (name): [string, SymbolDefinition[]] => [
-      'System.' + name,
-      [],
-    ]),
+    Array.from(
+      [...CSHARP_PREDEFINED_TYPE_ALIASES.values(), 'Array'],
+      (name): [string, SymbolDefinition[]] => ['System.' + name, []],
+    ),
   ),
   namespaces: new Set(['System']),
   globals: [],
@@ -471,6 +471,11 @@ class CsharpConstructorNames {
   }
 
   frameworkKeyword(raw: string, start: NameScope): string | undefined {
+    const identity = this.frameworkIdentity(raw, start);
+    return identity && csharpSystemKeyword(identity);
+  }
+
+  frameworkIdentity(raw: string, start: NameScope): string | undefined {
     const owners = this.ownersOf(start.file);
     if (!owners?.length || this.unknownMembership) return undefined;
     let identity: string | undefined;
@@ -482,7 +487,7 @@ class CsharpConstructorNames {
       if (identity && identity !== bound.path) return undefined;
       identity = bound.path;
     }
-    return identity && csharpSystemKeyword(identity);
+    return identity;
   }
 
   private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
@@ -619,6 +624,7 @@ export function createCsharpInvocationTypeNames(
   const projects = config?.constructorProjects;
   const names = new CsharpConstructorNames(files, projects, config, true);
   const owners = new Map<string, NameScope>();
+  const byPath = new Map(files.map((file) => [file.filePath, file]));
   const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
   for (const file of files) {
     for (const scope of csharpNameScopes(file).values()) {
@@ -632,6 +638,16 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
+    lookupAt(filePath: string | undefined, id: ScopeId, spelling: string) {
+      const file = filePath === undefined ? undefined : byPath.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      const groups = scope && names.targets(spelling, scope);
+      return groups?.length === 1 ? groups[0] : undefined;
+    },
+    isFrameworkArray(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return !!scope && names.frameworkIdentity(name, scope) === 'System.Array';
+    },
     isFrameworkObject(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return !!scope && names.isFrameworkObject(name, scope);
