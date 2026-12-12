@@ -9,6 +9,7 @@ import {
 } from './utils/include-dot-dirs.js';
 import fs from 'fs/promises';
 import { readdir } from 'node:fs';
+import { isUtf8 } from 'node:buffer';
 import path from 'path';
 import { glob, globIterate } from 'glob';
 import { createIgnoreFilter } from '../../config/ignore-service.js';
@@ -311,6 +312,80 @@ export const countScanCandidates = async (
   return count;
 };
 
+// The UTF-8 encoding of U+FFFD, so literal replacement characters are not counted as errors.
+const ENCODED_REPLACEMENT = Buffer.from([0xef, 0xbf, 0xbd]);
+// Null when the runtime lacks full ICU, so a missing decoder only disables the fallback.
+const strictShiftJis = (() => {
+  try {
+    return new TextDecoder('shift_jis', { fatal: true });
+  } catch {
+    return null;
+  }
+})();
+
+// Latin-1, Latin Extended-A, Greek, Cyrillic, Armenian, Hebrew and Arabic letters.
+// Other 2-byte UTF-8 code points (C1 controls, IPA, combining marks, Syriac...)
+// rarely appear in source text but are what Shift-JIS pairs often decode to.
+const isPlausibleTwoByte = (cp: number): boolean =>
+  (cp >= 0xa0 && cp <= 0x17f) || (cp >= 0x370 && cp <= 0x6ff);
+
+/**
+ * Decode source bytes as UTF-8. Bytes that are not valid UTF-8 are tried as
+ * Shift-JIS (common in legacy source files) only when the lossy UTF-8 decode
+ * has more noise than plausible non-ASCII text, so a UTF-8 file with one stray
+ * byte keeps its text. Noise is a U+FFFD, or a 2-byte code point that is
+ * implausible in source or sits next to a U+FFFD: Shift-JIS lead and trail
+ * bytes often form such accidental 2-byte UTF-8 sequences (for example
+ * てつづき or ﾃｽﾄ). Code points from 3-byte and 4-byte sequences count as
+ * plausible. Otherwise, or if Shift-JIS also fails, we fall back to the
+ * previous lossy UTF-8 decode.
+ *
+ * shortcut: a file in another legacy single-byte encoding (for example cp1252)
+ * whose bytes also form valid Shift-JIS pairs decodes as Shift-JIS rather than
+ * as U+FFFD; add real encoding detection if that shows up in practice.
+ */
+export const decodeFileBytes = (bytes: Buffer): string => {
+  // Buffer#toString keeps a leading BOM, matching the previous readFile(..., 'utf-8') output.
+  const lossy = bytes.toString('utf-8');
+  if (isUtf8(bytes) || !strictShiftJis) return lossy;
+  let literal = 0;
+  for (
+    let i = bytes.indexOf(ENCODED_REPLACEMENT);
+    i !== -1;
+    i = bytes.indexOf(ENCODED_REPLACEMENT, i + 3)
+  ) {
+    literal++;
+  }
+  // A literal U+FFFD is valid UTF-8 text, not a decoding error.
+  let noise = -literal;
+  let plausible = literal;
+  // Step by code point so a 4-byte character counts once, without copying the string.
+  for (let i = 0; i < lossy.length; ) {
+    const cp = lossy.codePointAt(i) ?? 0;
+    const next = i + (cp > 0xffff ? 2 : 1);
+    if (cp === 0xfffd) noise++;
+    else if (cp >= 0x800) plausible++;
+    else if (cp > 0x7f) {
+      if (
+        isPlausibleTwoByte(cp) &&
+        lossy.charCodeAt(i - 1) !== 0xfffd &&
+        lossy.charCodeAt(next) !== 0xfffd
+      )
+        plausible++;
+      else noise++;
+    }
+    i = next;
+  }
+  if (noise > plausible) {
+    try {
+      return strictShiftJis.decode(bytes);
+    } catch {
+      // Not Shift-JIS either.
+    }
+  }
+  return lossy;
+};
+
 /**
  * Phase 2: Read file contents for a specific set of relative paths.
  * Returns a Map for O(1) lookup. Silently skips files that fail to read.
@@ -325,7 +400,7 @@ export const readFileContents = async (
     relativePaths,
     async (relativePath) => {
       const fullPath = path.join(repoPath, relativePath);
-      const content = await fs.readFile(fullPath, 'utf-8');
+      const content = decodeFileBytes(await fs.readFile(fullPath));
       return { path: relativePath, content };
     },
     { concurrency: READ_CONCURRENCY },
