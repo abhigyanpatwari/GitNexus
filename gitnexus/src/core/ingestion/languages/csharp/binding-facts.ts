@@ -3,12 +3,17 @@ import { collectModifierTexts } from '../../field-extractors/configs/helpers.js'
 import type { ExtensionParameter } from './extension-facts.js';
 import { csharpConfig } from '../../field-extractors/configs/csharp.js';
 
-import { canonicalName, isCsharpNativeInteger } from './identifiers.js';
+import {
+  canonicalName,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 
 export interface InvocationFacts {
   /** A null input preserves an implicit conversion whose full signature is unknown. */
   implicitNativeInputs?: (string | null)[];
   hasImplicitConversion?: true;
+  scalarConversion?: { input: string; outputs: string[] };
   partial?: boolean;
   recordKind?: 'class' | 'struct';
   bases?: readonly string[];
@@ -62,6 +67,45 @@ function implicitNativeInputs(
     .filter((input) => input !== undefined);
 }
 
+/** A non-partial struct declares its complete set of conversion operators here.
+ * Keep only a single built-in input so reverse conversions can also be ruled out. */
+function scalarConversion(
+  decl: SyntaxNode,
+  parametersOf: ParametersOf,
+): InvocationFacts['scalarConversion'] {
+  if (
+    decl.type !== 'struct_declaration' ||
+    decl.namedChildren.some((n) => n.type === 'type_parameter_list')
+  )
+    return;
+  const name = canonicalName(decl.childForFieldName('name')?.text ?? '');
+  const inputs: string[] = [];
+  const outputs: string[] = [];
+  for (const op of decl.childForFieldName('body')?.namedChildren ?? []) {
+    if (
+      op.type !== 'conversion_operator_declaration' ||
+      !op.children.some((c) => c.text === 'implicit')
+    )
+      continue;
+    const target = op.childForFieldName('type')?.text ?? '';
+    const params = parametersOf(op);
+    const source = params[0]?.type;
+    if (
+      params.length !== 1 ||
+      !source ||
+      params[0].mode ||
+      !csharpConfig.isStatic(op) ||
+      csharpConfig.extractVisibility(op) !== 'public'
+    )
+      return;
+    if (canonicalName(target) === name && isCsharpReservedTypeKeyword(source)) inputs.push(source);
+    else if (canonicalName(source) === name && isCsharpReservedTypeKeyword(target))
+      outputs.push(target);
+    else return;
+  }
+  return inputs.length === 1 ? { input: inputs[0], outputs } : undefined;
+}
+
 function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFacts {
   const bases = decl.namedChildren.find((n) => n.type === 'base_list');
   const partial = decl.children.some(
@@ -78,6 +122,8 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
   return {
     partial,
     ...(hasImplicitConversion && { hasImplicitConversion: true }),
+    ...(hasImplicitConversion &&
+      !partial && { scalarConversion: scalarConversion(decl, parametersOf) }),
     ...(decl.type === 'record_declaration' && {
       recordKind: decl.children.some((node) => node.type === 'struct')
         ? ('struct' as const)

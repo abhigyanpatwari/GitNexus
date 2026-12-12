@@ -24,7 +24,7 @@ import {
 } from './identifiers.js';
 import { csharpArityCompatibility } from './arity.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { matchExtensionArguments, type Fit } from './extension-applicability.js';
+import { literalRulesOut, matchExtensionArguments, type Fit } from './extension-applicability.js';
 
 interface Lookup {
   site: ReferenceSite;
@@ -242,29 +242,6 @@ function nativeInputFit(
   return inputs.size ? 'unknown' : 'no';
 }
 
-/** A shadowed native integer spelling denotes the declaration's type. Its
- * conversions depend on its using alias or on a source conversion operator. */
-/** The native integer name can be shadowed, but an argument for any other formal is checked
- * on its own: when one of those cannot convert, the method is inapplicable whatever `nint`
- * means. Only positional calls of a fixed-arity method are paired. */
-function otherArgumentRuledOut(
-  params: readonly ExtensionParameter[],
-  part: SymbolDefinition,
-  ctx: Lookup,
-): boolean {
-  if (params.length !== ctx.args.length || params.some((p) => p.variadic)) return false;
-  if (ctx.args.some((arg) => arg.name)) return false;
-  return params.some(
-    (param, i) =>
-      !isCsharpNativeInteger(param.type.replace(/\?$/u, '')) &&
-      matchExtensionArguments([ctx.args[i]], [{ ...param, optional: true }], {
-        caller: ctx.site.inScope,
-        declaration: declaringScope(part) ?? ctx.site.inScope,
-        scopes: ctx.scopes,
-      }).fit === 'no',
-  );
-}
-
 /** Resolve each native spelling at the declaration before ordinary argument-slot matching. */
 function builtinNativeParameters(
   method: SymbolDefinition,
@@ -289,6 +266,24 @@ function builtinNativeParameters(
   return resolved;
 }
 
+/** A shadowed native spelling leaves only that parameter uncertain. Map
+ * names as usual so any independently incompatible slot rules out the method. */
+function multipleNativeFit(
+  method: SymbolDefinition,
+  params: readonly ExtensionParameter[],
+  part: SymbolDefinition,
+  ctx: Lookup,
+): Fit {
+  const resolved = builtinNativeParameters(method, params, part, ctx);
+  const { fit } = matchExtensionArguments(ctx.args, resolved ?? params, {
+    caller: ctx.site.inScope,
+    declaration: declaringScope(part) ?? ctx.site.inScope,
+    scopes: ctx.scopes,
+    unresolvedNative: !resolved,
+  });
+  return resolved || fit === 'no' ? fit : 'unknown';
+}
+
 function contextualNativeFit(
   method: SymbolDefinition,
   params: readonly ExtensionParameter[],
@@ -301,16 +296,7 @@ function contextualNativeFit(
     csharpArityCompatibility(method, { arity: ctx.site.arity }) === 'incompatible'
   )
     return 'no';
-  if (otherArgumentRuledOut(params, part, ctx)) return 'no';
-  if (params.length > 1) {
-    const resolved = builtinNativeParameters(method, params, part, ctx);
-    if (!resolved) return 'unknown';
-    return matchExtensionArguments(ctx.args, resolved, {
-      caller: ctx.site.inScope,
-      declaration: declaringScope(part) ?? ctx.site.inScope,
-      scopes: ctx.scopes,
-    }).fit;
-  }
+  if (params.length > 1) return multipleNativeFit(method, params, part, ctx);
   const param = params[0];
   const arg = ctx.args[0];
   if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))
@@ -405,9 +391,85 @@ function betterNullTarget(possible: SymbolDefinition[], ctx: Lookup): SymbolDefi
   return possible[1 - object];
 }
 
+function fixedParameters(method: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  if (method.typeParameters?.length) return;
+  const params = invocationFacts(method, scopes)?.parameters;
+  return params?.some((p) => p.variadic || p.mode) ? undefined : params;
+}
+
+/** Only a direct conversion from the actual primitive is evidence. An open
+ * parameter, an alias with no unique declaration or a second input stays unknown. */
+function scalarSlot(
+  method: SymbolDefinition,
+  args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const params = fixedParameters(method, scopes);
+  if (!params || params.length !== args.length || !method.ownerId) return;
+  const index = params.findIndex((p) => !isCsharpReservedTypeKeyword(p.type));
+  if (index < 0 || !isCsharpReservedTypeKeyword(args[index].type)) return;
+  const owner = scopes.defs.get(method.ownerId);
+  if (!owner) return;
+  const parts = contextualTypeParts(owner, params[index].type, scopes);
+  if (parts?.length !== 1) return;
+  const conversion = invocationFacts(parts[0], scopes)?.scalarConversion;
+  if (conversion?.input !== args[index].type) return;
+  return { params, owner, index, conversion };
+}
+
+export function hasScalarOverload(
+  methods: readonly SymbolDefinition[],
+  args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  return (
+    methods.length > 1 &&
+    args.length > 0 &&
+    args.every((arg) => !arg.name && !arg.mode && isCsharpReservedTypeKeyword(arg.type)) &&
+    methods.some((method) => scalarSlot(method, args, scopes))
+  );
+}
+
+function convertedMethod(possible: SymbolDefinition[], ctx: Lookup): SymbolDefinition | undefined {
+  if (!ctx.args.length || ctx.args.some((arg) => arg.mode || arg.name)) return;
+  for (const method of possible) {
+    const slot = scalarSlot(method, ctx.args, ctx.scopes);
+    if (!slot) continue;
+    const { conversion, index, params, owner } = slot;
+    // Check every other argument even after proving the user-defined conversion.
+    const checked = params.map((p, i) => (i === index ? { ...p, type: conversion.input } : p));
+    const fit = matchExtensionArguments(ctx.args, checked, {
+      caller: ctx.site.inScope,
+      declaration: declaringScope(owner) ?? ctx.site.inScope,
+      scopes: ctx.scopes,
+    });
+    if (fit.fit !== 'yes') continue;
+    if (possible.length === 1) return method;
+    if (
+      params.length === 1 &&
+      possible.every((other) => {
+        if (method === other) return true;
+        const targets = fixedParameters(other, ctx.scopes);
+        if (targets?.length !== 1) return false;
+        const type = targets[0].type;
+        // No exact match, and the struct converts to the competing type only one way.
+        return (
+          type !== conversion.input &&
+          conversion.outputs.includes(type) &&
+          literalRulesOut({ type }, conversion.input)
+        );
+      })
+    )
+      return method;
+  }
+  return undefined;
+}
+
 function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
   const method = possible[0];
   if (!method) return undefined;
+  const converted = convertedMethod(possible, ctx);
+  if (converted) return { kind: 'resolved', definition: converted };
   if (!proven)
     return {
       kind: 'unknown',

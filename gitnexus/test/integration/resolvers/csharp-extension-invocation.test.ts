@@ -171,8 +171,11 @@ checkInvocations(
 // so the extension method of the same name runs (Roslyn binds Ext.A, Ext.D and Ext.E).
 checkInvocations(
   'native-multi',
-  ['Program.cs'],
+  ['Program.cs', 'Shadow.cs'],
   [
+    ['InOrder', 'Choose', 'Method:Shadow.cs:NativeExtensions.Choose#3'],
+    ['Reordered', 'Choose', 'Method:Shadow.cs:NativeExtensions.Choose#3'],
+    ['Mixed', 'Choose', 'Method:Shadow.cs:NativeExtensions.Choose#3'],
     ['BInst', 'B', 'Method:Program.cs:R.B#1'],
     ['AInst', 'A', 'Method:Program.cs:R.A#2'],
     ['CInst', 'C', 'Method:Program.cs:R.C#2'],
@@ -223,6 +226,9 @@ checkInvocations(
     ['Matrix', 'Sequence', 'Method:Program.cs:Fallback.Sequence#1'],
     ['SameElement', 'Same', 'Method:Program.cs:Extensions.Same#1'],
     ['MutableArray', 'Mutable', 'Method:Program.cs:Extensions.Mutable#1'],
+    ['Vectors', 'Nested', 'Method:Program.cs:Extensions.Nested#1'],
+    ['Values', 'Nested', 'Method:Program.cs:Fallback.Nested#1'],
+    ['Matrices', 'Nested', 'Method:Program.cs:Fallback.Nested#1'],
     ['Label', 'GetValue', 'Method:Program.cs:Extensions.GetValue#2~int[],string'],
   ],
   [

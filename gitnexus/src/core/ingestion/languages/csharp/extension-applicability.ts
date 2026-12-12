@@ -12,7 +12,7 @@ import {
   type ExtensionSignature,
 } from './extension-facts.js';
 
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { isCsharpNativeInteger, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
@@ -61,6 +61,7 @@ interface CallContext {
   scopes: ScopeResolutionIndexes;
   caller: ScopeId;
   declaration: ScopeId;
+  unresolvedNative?: boolean;
 }
 
 /** Erase an annotation only after proving the named argument type is a reference.
@@ -133,7 +134,7 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (!arg.type) return 'unknown';
   if (arg.type === 'default') return 'yes';
   if (arg.type === 'null' && (nullable || type.endsWith(']'))) return 'yes';
-  if (PREDEFINED.has(arg.type) && target.endsWith(']')) return 'no';
+  if (isCsharpReservedTypeKeyword(arg.type) && target.endsWith(']')) return 'no';
   if (
     target === 'object' &&
     (PREDEFINED.has(arg.type) ||
@@ -217,6 +218,8 @@ function argumentFit(
   type: string,
   ctx: CallContext,
 ): Fit {
+  if (ctx.unresolvedNative && isCsharpNativeInteger(param.type.replace(/\?$/u, '')))
+    return 'unknown';
   if (arg.mode || param.mode === 'ref' || param.mode === 'out') {
     if (arg.mode !== param.mode || !arg.variable) return 'no';
     if (!arg.writable) return 'unknown';

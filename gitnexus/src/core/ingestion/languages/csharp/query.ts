@@ -54,6 +54,7 @@ export const CSHARP_INVOCABLE_FIELD_QUERIES = `
 // Retain the array shape, including a qualified element such as System.String.
 // Exclude generic owners and elements that would be reduced to a different type.
 const ARRAY_BINDING_TYPE = `(array_type type: [
+  (array_type)
   (identifier)
   (predefined_type)
   (nullable_type type: (predefined_type))
@@ -215,8 +216,8 @@ const CSHARP_SCOPE_QUERY = `
 ;;   would land in the enclosing namespace and leak to same-named receivers.
 ;;
 ;; Deeply qualified elements, nullable user-defined elements and primary-constructor
-;; parameters are not covered. Jagged and rank arrays bind but
-;; the peel does not recognize them, so they stay unresolved.
+;; parameters are not covered. Jagged and rectangular arrays retain their
+;; full spelling for array member and extension lookup.
 [
   (method_declaration
     parameters: (parameter_list

@@ -755,6 +755,8 @@ const CANDIDATES = `namespace Model {
         public string Pair(Shift value, object flag) => "pair";
         public string RealValue(Tiny value) => "tiny";
         public string RealValue(double value) => "double";
+        public string Exact(Tiny value) => "tiny";
+        public string Exact(float value) => "float";
     }
     public struct Shift {
         public static implicit operator Shift(uint value) => new Shift();
@@ -881,6 +883,7 @@ namespace Client {
         public static string StaticCall(Ticket x) => x.Visible();
         public static string PairCall(Ticket x) => x.Pair(5U, 7);
         public static string ConstructedFloat(Ticket x) => x.RealValue(new float());
+        public static string ExactFloat(Ticket x) => x.Exact(new float());
         public static string BoundString(Ticket x) => x.Bound("ok");
         public static string RefStorage(Ticket x) => x.Passing(ref slot);
         public static string WithPrefix(Ticket x) => x.Need(7, "more");
@@ -945,9 +948,8 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['ArrayCall', 'Pack', 'Method:Candidates.cs:Ticket.Pack'],
   ['PointerCall', 'Op', 'Property:Candidates.cs:Pointer.Op'],
   ['PointerArguments', 'Fill2', 'Property:Candidates.cs:Pointer.Fill2'],
-  // Roslyn chooses Shift because Shift also converts to long. Without comparing
-  // those user-defined conversions, linking Widen(long) would be a false edge.
-  ['Conversion', 'Widen', undefined],
+  // Shift converts to long, whereas long does not convert to Shift.
+  ['Conversion', 'Widen', 'Method:Candidates.cs:Ticket.Widen#1~Shift'],
   ['TierCall', 'Tier', 'Method:Calls.cs:Local.Tier#1'],
   ['AccessCall', 'Access', 'Method:Candidates.cs:Safe.Access#1'],
   ['FileCall', 'FileOnly', 'Method:Candidates.cs:Safe.FileOnly#1'],
@@ -975,8 +977,9 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   // calls (C# spec, using static directives), so Roslyn binds x.Visible() to Yes.Visible
   // although no using directive imports the StaticImports namespace.
   ['StaticCall', 'Visible', 'Method:Candidates.cs:Yes.Visible#1'],
-  ['PairCall', 'Pair', undefined],
-  ['ConstructedFloat', 'RealValue', undefined],
+  ['PairCall', 'Pair', 'Method:Candidates.cs:Ticket.Pair#2~Shift,object'],
+  ['ConstructedFloat', 'RealValue', 'Method:Candidates.cs:Ticket.RealValue#1~Tiny'],
+  ['ExactFloat', 'Exact', 'Method:Candidates.cs:Ticket.Exact#1~float'],
   ['BoundString', 'Bound', 'Method:Candidates.cs:Candidates.Bound#2'],
   ['RefStorage', 'Passing', 'Method:Candidates.cs:Candidates.Passing#2'],
   ['WithPrefix', 'Need', 'Method:Candidates.cs:Candidates.Need'],

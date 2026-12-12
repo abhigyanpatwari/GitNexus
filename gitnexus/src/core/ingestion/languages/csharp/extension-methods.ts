@@ -40,7 +40,7 @@ import {
   type Fit,
 } from './extension-applicability.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { lookupInvocationMember } from './invocation-members.js';
+import { hasScalarOverload, lookupInvocationMember } from './invocation-members.js';
 /** After exact overload matching, keep only conversions supported by the
  * previous exact-type evidence. A float literal used to be captured as double.
  * Other newly refined numeric literals cannot recover an applicable int or
@@ -799,7 +799,12 @@ export function resolveCsharpExtensionMember(
     args.length === 1 &&
     args[0].integer !== undefined &&
     model.methods.lookupAllByOwner(ownerDef.nodeId, memberName).length > 1;
-  const onlyEvents = !candidates && !nullOverload && !typeArguments && !constantOverload;
+  const onlyEvents =
+    !candidates &&
+    !nullOverload &&
+    !typeArguments &&
+    !constantOverload &&
+    !hasScalarOverload(model.methods.lookupAllByOwner(ownerDef.nodeId, memberName), args, scopes);
   if (onlyEvents && !hasInvocationEvent(scopes, memberName)) return undefined;
   const hierarchy = invocationHierarchy(ownerDef, scopes);
   const actual = actualArguments(args, site.inScope, scopes);
