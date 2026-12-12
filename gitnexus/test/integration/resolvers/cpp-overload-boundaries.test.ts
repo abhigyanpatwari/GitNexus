@@ -142,6 +142,8 @@ template<class T> int forwardObject(T&&) { return 1; }
 int forwardObject(...) { return 2; }
 int forwardNamedClass() { Payload p; return forwardObject(p); }
 int forwardConstClass() { const Payload p{}; return forwardObject(p); }
+int forwardPointer(int* p) { return forwardObject(p); }
+int forwardConstPointer(const Payload* p) { return forwardObject(p); }
 // Distinct reference shapes keep int and long from sharing a graph key.
 int sizeRank(int&&) { return 1; }
 int sizeRank(const long&) { return 2; }
@@ -282,6 +284,8 @@ const selected = [
   ['forwardNamed', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
   ['forwardNamedClass', 'forwardObject', 'template<class T> int forwardObject(T&&)'],
   ['forwardConstClass', 'forwardObject', 'template<class T> int forwardObject(T&&)'],
+  ['forwardPointer', 'forwardObject', 'template<class T> int forwardObject(T&&)'],
+  ['forwardConstPointer', 'forwardObject', 'template<class T> int forwardObject(T&&)'],
   ['signedSize', 'sizeRank', 'int sizeRank(const long&)'],
   ['unsignedSize', 'sizeRank', 'int sizeRank(unsigned long)'],
   ['mutableProbe', 'mutableDest', 'int mutableDest(...)'],

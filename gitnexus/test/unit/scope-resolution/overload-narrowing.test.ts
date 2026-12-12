@@ -178,6 +178,36 @@ describe('narrowOverloadCandidates — type narrowing', () => {
     expect(result.map((d) => d.nodeId)).toEqual(['m:int', 'm:unknown']);
   });
 
+  it('keeps an unresolved known slot when constraints leave only the partial candidate', () => {
+    const ranked = mkDef({
+      nodeId: 'm:ranked',
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['long', 'long'],
+      templateConstraints: { enabled: false },
+    });
+    const partial = { ...ranked, nodeId: 'm:partial', parameterTypes: ['', 'T'] };
+    const args = ['int', 'int'];
+    const hooks = {
+      conversionRankFn: (_: string, parameter: string) => {
+        if (!parameter) return Infinity;
+        return parameter === 'T' ? Number.NaN : 1;
+      },
+      constraintCompatibility: (_: unknown, def: SymbolDefinition) =>
+        def === ranked ? ('incompatible' as const) : ('compatible' as const),
+    };
+    for (const defs of [[ranked, partial], [partial, ranked], [partial]]) {
+      expect(narrowOverloadCandidates(defs, 2, args, hooks)).toEqual([partial]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, args, hooks)).toBeUndefined();
+    }
+    expect(
+      narrowOverloadCandidatesOrUnknown([partial, ranked], 2, args, {
+        ...hooks,
+        constraintCompatibility: (_, def) => (def === partial ? 'incompatible' : 'compatible'),
+      }),
+    ).toEqual([ranked]);
+  });
+
   it('does not let an unknown parameter slot hide a viable conversion overload', () => {
     const unknown = { ...byInt, nodeId: 'm:unknown', parameterTypes: [''] };
     const byLong = { ...byInt, nodeId: 'm:long', parameterTypes: ['long'] };

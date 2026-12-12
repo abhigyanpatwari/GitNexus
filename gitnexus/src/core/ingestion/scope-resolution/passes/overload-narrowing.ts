@@ -296,21 +296,29 @@ function partialParameterMatch(
   argTypes: readonly string[],
   exact: boolean,
   hookCtx?: OverloadNarrowingHookCtx,
-): boolean {
+): 'none' | 'possible' | 'unresolved' {
   const params = candidate.parameterTypes?.slice(0, argTypes.length);
-  if (!params?.includes('')) return false;
-  return params.every((param, i) => {
+  if (!params?.includes('')) return 'none';
+  let unresolved = false;
+  const possible = params.every((param, i) => {
     const arg = argTypes[i];
     if (!arg || !param) return true;
     const argumentClass = hookCtx?.argumentTypeClasses?.[i];
     const parameterClass = candidate.parameterTypeClasses?.[i];
     if (exactTypeSlotMatches(arg, param, argumentClass, parameterClass)) return true;
     if (exact || !hookCtx?.conversionRankFn) return false;
-    return (
-      conversionSlotRank(hookCtx.conversionRankFn, arg, param, argumentClass, parameterClass) !==
-      Infinity
+    const rank = conversionSlotRank(
+      hookCtx.conversionRankFn,
+      arg,
+      param,
+      argumentClass,
+      parameterClass,
     );
+    if (Number.isNaN(rank)) unresolved = true;
+    return rank !== Infinity;
   });
+  if (!possible) return 'none';
+  return unresolved ? 'unresolved' : 'possible';
 }
 
 function candidatesByArgumentTypes(
@@ -336,15 +344,20 @@ function candidatesByArgumentTypes(
   const matches = exact
     ? { candidates: typed }
     : candidatesByConversion(candidates, argTypes, hookCtx);
-  if (!matches.candidates.length || matches.candidates === candidates) return matches;
+  if (!matches.candidates.length) return matches;
+  const fallback = matches.candidates === candidates;
+  if (fallback && !hookCtx?.conversionRankFn) return matches;
   const survivors = new Set(matches.candidates);
-  return {
-    ...matches,
-    candidates: candidates.filter(
-      (candidate) =>
-        survivors.has(candidate) || partialParameterMatch(candidate, argTypes, exact, hookCtx),
-    ),
-  };
+  const unresolved = new Set(matches.unresolved);
+  const retained = candidates.filter((candidate) => {
+    if (!fallback && survivors.has(candidate)) return true;
+    // An unranked fallback can also contain a partial signature. Keep the
+    // unresolved status attached to that candidate through constraint filtering.
+    const match = partialParameterMatch(candidate, argTypes, exact, hookCtx);
+    if (match === 'unresolved') unresolved.add(candidate);
+    return fallback || match !== 'none';
+  });
+  return { candidates: retained, unresolved };
 }
 
 function hasConversionOnlyArgType(

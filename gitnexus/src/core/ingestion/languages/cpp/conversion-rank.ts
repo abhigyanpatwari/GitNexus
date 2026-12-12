@@ -144,19 +144,29 @@ function rankConversion(
   const from = qualifiedConversionName(argType, argTypeClass);
   const to = qualifiedConversionName(paramType, paramTypeClass);
   if (paramTypeClass?.forwardingReference && from !== to) {
-    // An independently deduced T&& binds a known object directly, including a
-    // class lvalue. An unbound or ambiguous class name is still inconclusive.
-    return paramTypeClass.singleArgumentDeduction &&
-      argTypeClass?.singleArgumentDeduction &&
-      argTypeClass.valueCategory &&
-      argTypeClass.indirection === 'value' &&
-      (isArithmeticType(from) || hasUniqueCppConversionClass(from))
-      ? 0
-      : Number.NaN;
+    return forwardingReferenceRank(from, paramTypeClass, argTypeClass);
   }
   const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
   return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);
+}
+
+function forwardingReferenceRank(
+  from: string,
+  parameter: ParameterTypeClass,
+  argument?: ParameterTypeClass,
+): number {
+  if (
+    !parameter.singleArgumentDeduction ||
+    !argument?.singleArgumentDeduction ||
+    !argument.valueCategory
+  )
+    return Number.NaN;
+  // Deduction binds the pointer object itself. The pointee need not have
+  // a visible definition and retains all its cv-qualification.
+  if (argument.indirection === 'pointer' && argument.pointerDepth > 0) return 0;
+  if (argument.indirection !== 'value') return Number.NaN;
+  return isArithmeticType(from) || hasUniqueCppConversionClass(from) ? 0 : Number.NaN;
 }
 
 function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {
