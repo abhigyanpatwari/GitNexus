@@ -1,5 +1,5 @@
-<!-- version: 1.20.0 -->
-<!-- Last updated: 2026-10-25 -->
+<!-- version: 1.21.0 -->
+<!-- Last updated: 2026-12-12 -->
 
 Last reviewed: 2026-10-17
 
@@ -96,6 +96,7 @@ mirror. `gitnexus/test/unit/shipped-skills-sync.test.ts` guards the copies. Toke
 
 | Date       | Version | Change                                                                                                                                                                                                                                                               |
 | ---------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-12 | 1.21.0  | Added Lua provider guide (`docs/languages/lua-provider.md`), Lua ingestion gaps inventory (`docs/languages/lua-ingestion-gaps.md`), and `lua` to the vendored-grammars list.                                                                                        |
 | 2026-10-25 | 1.20.0  | Added the R ingestion gaps inventory (`docs/languages/r-ingestion-gaps.md`) next to the R provider guide as a required reference before changing R parsing or resolution. |
 | 2026-10-17 | 1.19.0  | Added the R provider guide as the required reference before changing R parsing or resolution.                                                                                                                                                                        |
 | 2026-10-17 | 1.18.0  | Require the reviewed preview's single-use `plan_token` when applying semantic rename (#2973). |
