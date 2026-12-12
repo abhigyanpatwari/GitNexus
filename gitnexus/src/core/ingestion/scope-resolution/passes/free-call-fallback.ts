@@ -71,9 +71,9 @@ import {
   type CallableBindingCandidate,
 } from '../scope/walkers.js';
 import {
-  isOverloadAmbiguousAfterNormalization,
   narrowOverloads,
   narrowOverloadCandidatesOrUnknown,
+  suppressionReasonForOverload,
   type ConversionRankFn,
 } from './overload-narrowing.js';
 
@@ -584,14 +584,13 @@ export function emitFreeCallFallback(
                     explicitConstructors(owner, workspaceIndex, scopes),
                   )
                 : explicitConstructors(classDef, workspaceIndex, scopes);
-            if (constructors.length > 0)
-              resolution = options.resolveConstructorCall?.(
-                classDef,
-                constructors,
-                site,
-                scopes,
-                model,
-              );
+            resolution = options.resolveConstructorCall?.(
+              classDef,
+              constructors,
+              site,
+              scopes,
+              model,
+            );
             if (!resolution) fnDef = pickConstructorOrClass(classDef, constructors, site.arity);
           }
         }
@@ -1348,30 +1347,6 @@ function siteKey(
   return `${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
 }
 
-function suppressionReasonForOverload(
-  candidates: readonly SymbolDefinition[],
-  arity: number | undefined,
-  ctx: {
-    readonly unresolved: boolean;
-    readonly conversionRankFn?: ConversionRankFn;
-    readonly argumentTypes?: readonly string[];
-  },
-): ResolutionSuppressionReason {
-  if (ctx.unresolved) return 'overload-unknown';
-  if (!candidates.length) return 'overload-inapplicable';
-  if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
-    return 'overload-ambiguous-normalization';
-  }
-  if (
-    ctx.conversionRankFn !== undefined &&
-    ctx.argumentTypes !== undefined &&
-    ctx.argumentTypes.length > 0
-  ) {
-    return 'conversion-rank-tied';
-  }
-  return 'overload-ambiguous';
-}
-
 function recordSuppressedOutcome(
   record: ResolutionOutcomeRecorder | undefined,
   input: {
@@ -1655,10 +1630,7 @@ function constructionTargetOf(
   const constructors = group.flatMap((owner) =>
     explicitConstructors(owner, workspaceIndex, scopes),
   );
-  const resolution =
-    constructors.length > 0
-      ? options.resolveConstructorCall?.(classDef, constructors, site, scopes, model)
-      : undefined;
+  const resolution = options.resolveConstructorCall?.(classDef, constructors, site, scopes, model);
   if (resolution === undefined) return pickConstructorOrClass(classDef, constructors, site.arity);
   return resolution.kind === 'resolved' ? resolution.definition : undefined;
 }

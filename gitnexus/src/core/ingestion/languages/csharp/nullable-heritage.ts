@@ -9,7 +9,12 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { specializeNamedNullableOperand } from '../../heritage-substitutions.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
-import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  canonicalName,
+  csharpSystemKeyword,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -226,8 +231,9 @@ function frameworkIdentity(
   keyword: string | undefined,
   arity: number,
 ): NominalName | undefined {
-  if (arity === 0 && keyword && isCsharpReservedTypeKeyword(keyword))
-    return keywordIdentity(keyword);
+  // The System name has already passed qualified lookup. This includes
+  // IntPtr and UIntPtr even though their short aliases are contextual.
+  if (arity === 0 && keyword) return keywordIdentity(keyword);
   if (absolute === 'System.ValueTuple' && arity >= 1 && arity <= 8)
     return { name: 'global::' + absolute, reference: false, projection: 'tuple' };
   if (absolute === 'System.Nullable' && arity === 1)
@@ -349,6 +355,8 @@ export const normalizeCsharpNullableSignature: NonNullable<
     const name = canonicalName(path);
     if (bindsTypeParameter(scope, name, indexes)) return undefined;
     const claim = lookupNameClaim(scope, name, indexes, { purpose: 'type' });
+    if (claim.status === 'absent' && arity === 0 && isCsharpNativeInteger(spelling))
+      return keywordIdentity(spelling);
     if (claim.status !== 'resolved' || !claim.bindings.length) return undefined;
     if (/[[(]/u.test(operand) && claim.imports.some((edge) => ambiguousTypeAlias(edge, indexes)))
       return undefined;

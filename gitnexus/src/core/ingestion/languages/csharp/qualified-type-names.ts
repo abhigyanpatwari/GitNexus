@@ -17,7 +17,12 @@ import {
   csharpTupleElementTypes,
   renderCsharpHeritageType,
 } from './heritage-type-shape.js';
-import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  CSHARP_PREDEFINED_TYPE_ALIASES,
+  canonicalName,
+  csharpSystemKeyword,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
@@ -45,6 +50,8 @@ import type {
 } from 'gitnexus-shared';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
+import type { FrameworkSpan } from './variadic-overloads.js';
 
 function isTypeDef(def: SymbolDefinition): boolean {
   return isClassLike(def.type) || def.type === 'Enum';
@@ -195,6 +202,68 @@ interface Compilation {
   readonly namespaces: Set<string>;
   readonly globals: DirectiveSite[];
 }
+// Only constructed-type evidence consults this reference. Normal source
+// lookups continue to return source declarations exclusively.
+const listDefinition: SymbolDefinition[] = [];
+const frameworkLists: Compilation = {
+  owner: undefined,
+  types: new Map([['System.Collections.Generic.List`1', listDefinition]]),
+  namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
+  globals: [],
+};
+
+const readOnlySpanDefinition: SymbolDefinition[] = [];
+const spanDefinition: SymbolDefinition[] = [];
+const frameworkSpans: Compilation = {
+  owner: undefined,
+  types: new Map([
+    ['System.ReadOnlySpan`1', readOnlySpanDefinition],
+    ['System.Span`1', spanDefinition],
+  ]),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
+const runtimeTypeDefinition: SymbolDefinition[] = [];
+const reflectionTypes: Compilation = {
+  owner: undefined,
+  types: new Map([['System.Type', runtimeTypeDefinition]]),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
+const exceptionDefinition: SymbolDefinition[] = [];
+const systemExceptionDefinition: SymbolDefinition[] = [];
+const argumentExceptionDefinition: SymbolDefinition[] = [];
+const exceptionTypes: Compilation = {
+  owner: undefined,
+  types: new Map([
+    ['System.Exception', exceptionDefinition],
+    ['System.SystemException', systemExceptionDefinition],
+    ['System.ArgumentException', argumentExceptionDefinition],
+  ]),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
+const arrayInterfaces = new Set(
+  ['IEnumerable', 'IReadOnlyCollection', 'IReadOnlyList', 'ICollection', 'IList'].map(
+    (name) => 'System.Collections.Generic.' + name + '`1',
+  ),
+);
+const frameworkPrimitives: Compilation = {
+  owner: undefined,
+  types: new Map(
+    Array.from(
+      [...CSHARP_PREDEFINED_TYPE_ALIASES.values(), 'Array'],
+      (name): [string, SymbolDefinition[]] => ['System.' + name, []],
+    ),
+  ),
+  namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
+  globals: [],
+};
+for (const identity of arrayInterfaces) frameworkPrimitives.types.set(identity, []);
+
 export interface DirectiveSite {
   readonly directive: Directive;
   readonly scope: NameScope;
@@ -366,6 +435,12 @@ export function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameS
   return scopes;
 }
 
+/** Rooted enclosing type for an implicit member lookup, including partial declarations. */
+export function enclosingCsharpTypePath(file: ParsedFile, id: ScopeId): string | undefined {
+  const scope = csharpNameScopes(file).get(id);
+  return scope?.kind === 'Class' ? 'global::' + scope.path : undefined;
+}
+
 function constructorAtSite(
   site: ReferenceSite,
   call: ConstructorCallSite,
@@ -477,11 +552,15 @@ function descend(
   return base && applications ? { ...base, applications } : base;
 }
 
+function addType(compilation: Compilation, path: string, def: SymbolDefinition): void {
+  const parts = compilation.types.get(path);
+  if (parts) parts.push(def);
+  else compilation.types.set(path, [def]);
+}
+
 function addScope(compilation: Compilation, scope: NameScope): void {
   if (scope.kind === 'Class' && scope.def) {
-    const parts = compilation.types.get(scope.path);
-    if (parts) parts.push(scope.def);
-    else compilation.types.set(scope.path, [scope.def]);
+    addType(compilation, scope.path, scope.def);
   } else if (scope.kind === 'Namespace') {
     for (let ns = scope.path; ns && !compilation.namespaces.has(ns); ns = parentName(ns))
       compilation.namespaces.add(ns);
@@ -680,11 +759,13 @@ class CsharpConstructorNames {
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
   private readonly unknownMembership: boolean;
+  private inheritance?: ReturnType<typeof inheritedTypeNames>;
 
   constructor(
     files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
     config?: CsharpResolutionConfig,
+    private readonly includeDelegates = false,
   ) {
     this.unknownMembership = projects?.opaque === true;
     this.sourcesUnknown = this.collectMissingSources(files, config);
@@ -698,7 +779,7 @@ class CsharpConstructorNames {
       }
       const owners = this.ownersOf(file.filePath);
       if (!owners) this.unknownMembership = true;
-      for (const owner of owners ?? []) this.add(owner, scopes);
+      for (const owner of owners ?? []) this.add(owner, scopes, file);
     }
     this.sourcesUnknown ||= this.unknownMembership;
   }
@@ -747,13 +828,14 @@ class CsharpConstructorNames {
     if (levels.size === 1) return levels.values().next().value;
   }
 
-  private add(owner: Project, scopes: ReadonlySet<NameScope>): void {
+  private add(owner: Project, scopes: ReadonlySet<NameScope>, file: ParsedFile): void {
     let compilation = this.compilations.get(owner);
     if (!compilation) {
       compilation = { owner, types: new Map(), namespaces: new Set(), globals: [] };
       this.compilations.set(owner, compilation);
     }
     for (const scope of scopes) addScope(compilation, scope);
+    if (this.includeDelegates) addDelegates(compilation, file, csharpNameScopes(file));
   }
 
   private visibleMethod(def: SymbolDefinition, owner: Project, access: AccessSite): boolean {
@@ -892,7 +974,7 @@ class CsharpConstructorNames {
     return unknown;
   }
 
-  private space(owner: Project, alias = 'global'): NameSpace {
+  private space(owner: Project, alias = 'global', framework?: Compilation): NameSpace {
     const references: Compilation[] = [];
     if (owner !== undefined && this.projects) {
       for (const ref of this.projects.references(owner, alias)) {
@@ -900,7 +982,11 @@ class CsharpConstructorNames {
         if (compilation) references.push(compilation);
       }
     }
-    return { local: alias === 'global' ? this.compilations.get(owner) : undefined, references };
+    if (framework && alias === 'global') references.push(framework);
+    return {
+      local: alias === 'global' ? this.compilations.get(owner) : undefined,
+      references,
+    };
   }
 
   globalDirectives(owner: Project): readonly DirectiveSite[] {
@@ -922,6 +1008,25 @@ class CsharpConstructorNames {
     return this.lookup(raw, scope, owner, true, undefined, space);
   }
 
+  /** Look up a type in each assembly without applying constructor call rules. */
+  typeDeclarations(
+    raw: string,
+    start: NameScope,
+  ): readonly (readonly SymbolDefinition[])[] | undefined {
+    const owners = this.knownOwners(start.file);
+    return owners && this.declaredTargets(raw, start, owners, false);
+  }
+
+  private knownOwners(file: string): readonly Project[] | undefined {
+    const owners = this.ownersOf(file);
+    if (
+      !owners?.length ||
+      owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))
+    )
+      return undefined;
+    return owners;
+  }
+
   /**
    * Types a constructor name binds to, as declaration lists. A file compiled in several projects
    * is looked up in each; the call constructs a type per compilation, and an ambiguous name in any
@@ -937,12 +1042,8 @@ class CsharpConstructorNames {
   ): QualifiedConstructorResult | undefined {
     const written = writtenCsharpTypePath(raw);
     const bare = !written.alias && !written.rooted && !written.path.includes('.');
-    const owners = this.ownersOf(start.file);
-    if (
-      !owners?.length ||
-      owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))
-    )
-      return undefined;
+    const owners = this.knownOwners(start.file);
+    if (!owners) return undefined;
     const selectConstructor =
       call?.site.constructorInitializer !== undefined ||
       this.seesStaticImport(start) ||
@@ -983,6 +1084,238 @@ class CsharpConstructorNames {
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
     return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
+  }
+
+  /** A constructed list is invariant. Give its argument a declaration identity
+   * only when every compilation binds the framework class and the same element. */
+  listElement(
+    raw: string,
+    start: NameScope,
+    parameters?: ReadonlyMap<string, ScopedTypeParameter>,
+  ): string | undefined {
+    const arg = /^.+<([^<>,]+)>$/u.exec(raw)?.[1].trim();
+    if (!arg || this.unknownMembership) return undefined;
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length) return undefined;
+    const elements = new Set(
+      owners.map((owner) => this.listElementIn(raw, arg, start, owner, parameters)),
+    );
+    return elements.size === 1 ? [...elements][0] : undefined;
+  }
+
+  frameworkBinding(raw: string, start: NameScope, framework: Compilation) {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    const definitions = new Set(
+      owners.map((owner) =>
+        owner !== undefined && this.projects?.inputsUnknown(owner)
+          ? undefined
+          : this.lookup(raw, start, owner, false, undefined, this.space(owner, 'global', framework))
+              ?.types,
+      ),
+    );
+    return definitions.size === 1 ? [...definitions][0] : undefined;
+  }
+
+  span(raw: string, element: string, start: NameScope): FrameworkSpan | undefined {
+    const definition = this.frameworkBinding(raw, start, frameworkSpans);
+    if (definition === spanDefinition) return { element, readOnly: false };
+    if (definition === readOnlySpanDefinition) return { element, readOnly: true };
+    return undefined;
+  }
+
+  private listElementIn(
+    raw: string,
+    arg: string,
+    start: NameScope,
+    owner: Project,
+    parameters?: ReadonlyMap<string, ScopedTypeParameter>,
+  ): string | undefined {
+    if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
+    if (
+      this.lookup(raw, start, owner, false, undefined, this.space(owner, 'global', frameworkLists))
+        ?.types !== listDefinition
+    )
+      return undefined;
+    if (isCsharpReservedTypeKeyword(arg)) return arg;
+    if (parameters) {
+      const { alias, path } = writtenCsharpTypePath(arg);
+      const head = path.split('.', 1)[0];
+      const parameter = !alias && parameters.get(head);
+      if (parameter) return path === head ? parameter.identity : undefined;
+    }
+    const parts = this.lookup(arg, start, owner)?.types;
+    return parts
+      ?.map((def) => def.nodeId)
+      .sort(compareCodeUnits)
+      .join('|');
+  }
+
+  globalUsings(
+    file: string,
+    kind: 'namespace' | 'alias' = 'namespace',
+  ): readonly Directive[] | undefined {
+    const owners = this.ownersOf(file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    let known: readonly Directive[] | undefined;
+    let signature: string | undefined;
+    for (const owner of owners) {
+      if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
+      const globals = (this.compilations.get(owner)?.globals ?? [])
+        .map((site) => site.directive)
+        .filter((directive) => directive.kind === kind);
+      if (owners.length === 1) return globals;
+      const key = JSON.stringify(
+        globals
+          .map((d) =>
+            JSON.stringify([
+              d.targetRaw,
+              d.importsMembers === true,
+              d.kind === 'alias' ? d.localName : undefined,
+            ]),
+          )
+          .sort(compareCodeUnits),
+      );
+      if (signature !== undefined && signature !== key) return undefined;
+      known = globals;
+      signature = key;
+    }
+    return known;
+  }
+
+  /** A contextual keyword is a framework alias only after type-parameter,
+   * namespace, type and using-directive lookup have all missed in every compilation. */
+  contextualTypeUnclaimed(
+    name: string,
+    start: NameScope,
+    contents: ReadonlyMap<string, string>,
+  ): boolean {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return false;
+    this.inheritance ??= inheritedTypeNames([...this.files.values()], contents);
+    const inheritance = this.inheritance;
+    return owners.every((owner) => {
+      if (owner !== undefined && this.projects?.inputsUnknown(owner)) return false;
+      const query: Query = {
+        head: name,
+        rest: [],
+        space: this.space(owner),
+        owner,
+        start,
+        insideDirective: false,
+      };
+      for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+        if (scope.def?.typeParameters?.some((t) => canonicalName(t.name) === name)) return false;
+        // An inherited nested type can bind here even when lexical lookup misses.
+        if (this.lookupScope(scope, query)) return false;
+        if (
+          inheritance.nested.has(name) &&
+          this.inheritedName(scope, name, query.space, inheritance.bases)
+        )
+          return false;
+      }
+      return true;
+    });
+  }
+
+  private inheritedName(
+    scope: NameScope,
+    name: string,
+    space: NameSpace,
+    bases: BaseDeclarations,
+  ): boolean {
+    if (!scope.def || scope.kind !== 'Class') return false;
+    const pending = [...(space.local?.types.get(scope.path) ?? [scope.def])];
+    const seen = new Set<string>();
+    for (const def of pending) {
+      if (seen.has(def.nodeId)) continue;
+      seen.add(def.nodeId);
+      for (const site of bases.get(def.nodeId) ?? []) {
+        if (this.inheritedFrom(site, name, pending)) return true;
+      }
+    }
+    return false;
+  }
+
+  private inheritedFrom(site: BaseSite, name: string, pending: SymbolDefinition[]): boolean {
+    const owners = this.ownersOf(site.scope.file);
+    if (!site.raw || !owners?.length) return true;
+    for (const owner of owners) {
+      const base = this.lookup(site.raw, site.scope.parent ?? site.scope, owner);
+      if (!base?.types || member(base.space, joinName(base.path, name))) return true;
+      pending.push(...base.types);
+    }
+    return false;
+  }
+
+  predefinedKeyword(raw: string, start: NameScope): string | undefined {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    const identities = new Set(owners.map((owner) => this.nativeKeywordIn(raw, start, owner)));
+    return identities.size === 1 ? [...identities][0] : undefined;
+  }
+
+  private incompleteSources(owner: Project): boolean {
+    if (this.sourcesUnknown || this.missingSources.has(owner)) return true;
+    if (owner === undefined || !this.projects) return false;
+    return (
+      this.projects.inputsUnknown(owner) ||
+      [...this.projects.references(owner, 'global')].some((ref) => this.missingSources.has(ref))
+    );
+  }
+
+  isFrameworkObject(raw: string, start: NameScope): boolean {
+    return this.frameworkKeyword(raw, start) === 'object';
+  }
+
+  frameworkKeyword(raw: string, start: NameScope): string | undefined {
+    const identity = this.frameworkIdentity(raw, start);
+    return identity && csharpSystemKeyword(identity);
+  }
+
+  frameworkIdentity(raw: string, start: NameScope): string | undefined {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    let identity: string | undefined;
+    for (const owner of owners) {
+      if (this.incompleteSources(owner)) return undefined;
+      const bound = this.lookup(
+        raw,
+        start,
+        owner,
+        false,
+        undefined,
+        this.space(owner, 'global', frameworkPrimitives),
+      );
+      if (!bound?.types || bound.types !== frameworkPrimitives.types.get(bound.path))
+        return undefined;
+      if (identity && identity !== bound.path) return undefined;
+      identity = bound.path;
+    }
+    return identity;
+  }
+
+  private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
+    if (this.incompleteSources(owner)) return undefined;
+    const query: Query = {
+      head: raw,
+      rest: [],
+      space: this.space(owner, 'global', frameworkPrimitives),
+      owner,
+      start,
+      insideDirective: false,
+    };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const step = this.lookupScope(scope, query);
+      if (!step) continue;
+      const bound = step.result;
+      if (!bound?.types || bound.types !== frameworkPrimitives.types.get(bound.path))
+        return undefined;
+      return csharpSystemKeyword(bound.path);
+    }
+    return raw === 'dynamic' || raw === 'void' || CSHARP_PREDEFINED_TYPE_ALIASES.has(raw)
+      ? raw
+      : undefined;
   }
 
   private seesStaticImport(start: NameScope): boolean {
@@ -2209,6 +2542,205 @@ function viaEnclosingNamespaces(scope: NameScope, { head, rest, space }: Query):
   return undefined;
 }
 
+function addDelegates(
+  compilation: Compilation,
+  file: ParsedFile,
+  scopes: ReadonlyMap<ScopeId, NameScope>,
+): void {
+  for (const scope of file.scopes) {
+    const lexical = scopes.get(scope.id);
+    if (!lexical) continue;
+    for (const def of scope.ownedDefs) {
+      if (def.type === 'Delegate' && def.qualifiedName) {
+        addType(compilation, joinName(lexical.path, classSegment(def, def.qualifiedName)), def);
+      }
+    }
+  }
+}
+
+function visibleTypeAlias(scope: NameScope, name: string, globals?: readonly Directive[]): boolean {
+  const matches = (directive: Directive) =>
+    directive.kind === 'alias' && canonicalName(directive.localName) === name;
+  for (let at: NameScope | undefined = scope; at; at = at.parent) {
+    if (at.imports.some(({ directive }) => !directive.global && matches(directive))) return true;
+  }
+  return globals?.some(matches) === true;
+}
+
+/** Resolve every partial declaration and every written base in its own lexical
+ * and assembly context, including generic arity on enclosing types. */
+export function createCsharpInvocationTypeNames(
+  files: readonly ParsedFile[],
+  config?: CsharpResolutionConfig,
+) {
+  const projects = config?.constructorProjects;
+  const names = new CsharpConstructorNames(files, projects, config, true);
+  const owners = new Map<string, NameScope>();
+  const parsed = new Map(files.map((file) => [file.filePath, file]));
+  // A negative prefilter only. The declaring scope and compilation decide
+  // whether an alias actually owns this receiver spelling.
+  const aliasNames = new Set(
+    files.flatMap((file) =>
+      file.parsedImports
+        .filter((imp) => imp.kind === 'alias')
+        .map((imp) => canonicalName(imp.localName)),
+    ),
+  );
+  const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
+  const genericNames = new Set<string>();
+  for (const file of files) {
+    for (const scope of csharpNameScopes(file).values()) {
+      if (scope.kind !== 'Class' || !scope.def) continue;
+      owners.set(scope.def.nodeId, scope);
+      if (scope.def.typeParameters?.length && scope.def.qualifiedName)
+        genericNames.add(classSegment(scope.def, scope.def.qualifiedName));
+    }
+  }
+  function sourcePartsAt(filePath: string, id: ScopeId, raw: string) {
+    const file = parsed.get(filePath);
+    const scope = file && csharpNameScopes(file).get(id);
+    const groups = scope && names.typeDeclarations(raw, scope);
+    if (!groups) return undefined;
+    return groups.length === 1 ? groups[0] : [];
+  }
+  function exceptionAt(raw: string, filePath: string, id: ScopeId) {
+    const file = parsed.get(filePath);
+    const scope = file && csharpNameScopes(file).get(id);
+    if (!scope || listParametersAt(file, id)?.has(canonicalName(raw))) return undefined;
+    return names.frameworkBinding(raw, scope, exceptionTypes);
+  }
+  function lookup(owner: SymbolDefinition, spelling: string) {
+    const scope = owners.get(owner.nodeId);
+    const groups = scope && names.typeDeclarations(spelling, scope);
+    return groups?.length === 1 ? groups[0] : undefined;
+  }
+  return {
+    lookup,
+    lookupAt(filePath: string | undefined, id: ScopeId, spelling: string) {
+      const file = filePath === undefined ? undefined : parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      const groups = scope && names.typeDeclarations(spelling, scope);
+      return groups?.length === 1 ? groups[0] : undefined;
+    },
+    isFrameworkArray(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return !!scope && names.frameworkIdentity(name, scope) === 'System.Array';
+    },
+    isArrayInterface(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      const identity = scope && names.frameworkIdentity(name, scope);
+      return !!identity && arrayInterfaces.has(identity);
+    },
+    isFrameworkObject(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return !!scope && names.isFrameworkObject(name, scope);
+    },
+    sourcePartsAt,
+    frameworkExceptionConversion(
+      from: string,
+      callerFile: string,
+      caller: ScopeId,
+      to: string,
+      declarationFile: string,
+      declaration: ScopeId,
+    ): boolean {
+      const actual = exceptionAt(from, callerFile, caller);
+      const target = exceptionAt(to, declarationFile, declaration);
+      if (target === exceptionDefinition)
+        return (
+          actual === argumentExceptionDefinition ||
+          actual === systemExceptionDefinition ||
+          actual === target
+        );
+      if (target === systemExceptionDefinition)
+        return actual === argumentExceptionDefinition || actual === target;
+      return target === argumentExceptionDefinition && actual === target;
+    },
+    constructedPartsAt(filePath: string, id: ScopeId, raw: string) {
+      if (!raw.includes('<')) return undefined;
+      const path = writtenCsharpTypePath(raw).path;
+      if (!genericNames.has(path.slice(path.lastIndexOf('.') + 1))) return undefined;
+      return sourcePartsAt(filePath, id, raw);
+    },
+    span(type: string, filePath: string, scope: ScopeId) {
+      const file = parsed.get(filePath);
+      return file && spanInScope(type, file, scope, names);
+    },
+    receiverAlias(filePath: string, id: ScopeId, raw: string) {
+      const name = canonicalName(raw);
+      if (!aliasNames.has(name)) return undefined;
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope || !visibleTypeAlias(scope, name, names.globalUsings(filePath, 'alias')))
+        return undefined;
+      const groups = names.typeDeclarations(raw, scope);
+      const parts = groups?.length === 1 ? groups[0] : undefined;
+      return parts?.length === 1 ? parts[0] : null;
+    },
+    runtimeTypeAt(raw: string, filePath: string, id: ScopeId): boolean {
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope || listParametersAt(file, id)?.has(canonicalName(raw))) return false;
+      return names.frameworkBinding(raw, scope, reflectionTypes) === runtimeTypeDefinition;
+    },
+    typeofOperand(raw: string, filePath: string, id: ScopeId): true | SymbolDefinition | undefined {
+      if (isCsharpReservedTypeKeyword(raw)) return true;
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope) return undefined;
+      if (listParametersAt(file, id)?.has(canonicalName(raw))) return true;
+      const groups = names.typeDeclarations(raw, scope);
+      if (groups?.length !== 1 || groups[0].length !== 1) return undefined;
+      const definition = groups[0][0];
+      const parent = owners.get(definition.nodeId)?.parent;
+      if (
+        (parent?.kind === 'Module' || parent?.kind === 'Namespace') &&
+        !definition.typeParameters?.length
+      )
+        return definition;
+      return undefined;
+    },
+    typeParameterAt(filePath: string, scope: ScopeId, name: string) {
+      const file = parsed.get(filePath);
+      return file && listParametersAt(file, scope)?.get(canonicalName(name));
+    },
+    frameworkKeyword(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && names.frameworkKeyword(name, scope);
+    },
+    predefinedKeyword(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && names.predefinedKeyword(name, scope);
+    },
+    typeParameter(owner: SymbolDefinition, name: string) {
+      for (let scope = owners.get(owner.nodeId); scope; scope = scope.parent) {
+        if (scope.def?.typeParameters?.some((p) => canonicalName(p.name) === name)) return true;
+      }
+      return false;
+    },
+    nested(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && lookup(owner, 'global::' + scope.path + '.' + name);
+    },
+    parts(owner: SymbolDefinition) {
+      if (!cachedParts.has(owner.nodeId)) {
+        const scope = owners.get(owner.nodeId);
+        cachedParts.set(owner.nodeId, scope && lookup(owner, 'global::' + scope.path));
+      }
+      return cachedParts.get(owner.nodeId);
+    },
+    sameAssembly(declaration: string, caller: string): boolean | undefined {
+      if (!projects || declaration === caller) return true;
+      const declarations = projects.owners(declaration);
+      const callers = projects.owners(caller);
+      if (!declarations?.length || !callers?.length) return undefined;
+      const assemblies = new Set(declarations);
+      if (callers.every((id) => assemblies.has(id))) return true;
+      return callers.some((id) => assemblies.has(id)) ? undefined : false;
+    },
+  };
+}
+
 const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();
 
 export function constructorNamesFor(files: readonly ParsedFile[], config?: CsharpResolutionConfig) {
@@ -2218,6 +2750,158 @@ export function constructorNamesFor(files: readonly ParsedFile[], config?: Cshar
     constructorNames.set(files, names);
   }
   return names;
+}
+
+function namesFor(files: readonly ParsedFile[], config: unknown): CsharpConstructorNames {
+  return constructorNamesFor(files, config as CsharpResolutionConfig | undefined);
+}
+
+export function csharpTypeDeclarations(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  files: readonly ParsedFile[],
+  config: unknown,
+): readonly (readonly SymbolDefinition[])[] | undefined {
+  const scope = csharpNameScopes(file).get(id);
+  return scope && namesFor(files, config).typeDeclarations(raw, scope);
+}
+
+type BaseSite = { scope: NameScope; raw: string | undefined };
+type BaseDeclarations = Map<string, BaseSite[]>;
+
+/** Preserve each base at its declaration so lexical aliases and project ownership
+ * are resolved there, including intermediate bases and parts of partial types. */
+function inheritedTypeNames(files: readonly ParsedFile[], contents: ReadonlyMap<string, string>) {
+  const nested = new Set<string>();
+  const bases: BaseDeclarations = new Map();
+  for (const file of files) {
+    const scopes = csharpNameScopes(file);
+    for (const scope of new Set(scopes.values())) {
+      if (scope.kind === 'Class' && scope.parent?.kind === 'Class')
+        nested.add(scope.path.slice(scope.path.lastIndexOf('.') + 1));
+    }
+    addBaseDeclarations(file, scopes, contents, bases);
+  }
+  return { nested, bases };
+}
+
+function addBaseDeclarations(
+  file: ParsedFile,
+  scopes: ReadonlyMap<ScopeId, NameScope>,
+  contents: ReadonlyMap<string, string>,
+  bases: BaseDeclarations,
+): void {
+  const sites = file.referenceSites.filter((site) => site.kind === 'inherits');
+  if (!sites.length) return;
+  const lines = contents.get(file.filePath)?.split('\n');
+  for (const site of sites) {
+    const scope = scopes.get(site.inScope);
+    if (!scope?.def) continue;
+    const declarations = bases.get(scope.def.nodeId) ?? [];
+    const { startLine, endLine, startCol, endCol } = site.atRange;
+    // A multiline or primary-constructor base can remain unknown.
+    const raw = startLine === endLine ? lines?.[startLine - 1]?.slice(startCol, endCol) : undefined;
+    declarations.push({ scope, raw: site.rawQualifiedName ?? raw });
+    bases.set(scope.def.nodeId, declarations);
+  }
+}
+
+export function compilationGlobalUsings(files: readonly ParsedFile[], config: unknown) {
+  if (!files.some((file) => file.parsedImports.some((imp) => imp.global))) return undefined;
+  const names = namesFor(files, config);
+  return (path: string) => names.globalUsings(path);
+}
+
+export const OPEN_LIST_ELEMENT = 'type-parameter:';
+export interface ScopedTypeParameter {
+  owner: SymbolDefinition;
+  identity: string;
+}
+const listParameters = new WeakMap<
+  ParsedFile,
+  Map<ScopeId, ReadonlyMap<string, ScopedTypeParameter>>
+>();
+
+function listParametersAt(
+  file: ParsedFile,
+  id: ScopeId,
+): ReadonlyMap<string, ScopedTypeParameter> | undefined {
+  let scopes = listParameters.get(file);
+  if (!scopes) {
+    scopes = new Map();
+    for (const scope of file.scopes) {
+      const parent = scope.parent && scopes.get(scope.parent);
+      const generic =
+        scope.kind === 'Function'
+          ? scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Function')
+          : declaredName(scope);
+      if (generic?.typeParameters) {
+        const parameters = new Map(parent || []);
+        for (const param of generic.typeParameters) {
+          const name = canonicalName(param.name);
+          parameters.set(name, {
+            owner: generic,
+            identity: OPEN_LIST_ELEMENT + generic.nodeId + ':' + name,
+          });
+        }
+        scopes.set(scope.id, parameters);
+      } else if (parent) scopes.set(scope.id, parent);
+    }
+    listParameters.set(file, scopes);
+  }
+  return scopes.get(id);
+}
+
+export function couldBeFrameworkList(type: string): boolean {
+  return /(?:^|[.:])@?List\s*</u.test(type);
+}
+
+export function frameworkListElement(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  files: readonly ParsedFile[],
+  config: unknown,
+): string | undefined {
+  if (!couldBeFrameworkList(raw)) return undefined;
+  const scope = csharpNameScopes(file).get(id);
+  return scope && namesFor(files, config).listElement(raw, scope, listParametersAt(file, id));
+}
+
+function spanInScope(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  names: CsharpConstructorNames,
+): FrameworkSpan | undefined {
+  const match = /(?:^|[.:])@?(?:ReadOnly)?Span\s*<\s*(\w+)\s*>$/u.exec(raw);
+  if (!match || !isCsharpReservedTypeKeyword(match[1]) || match[1] === 'void') return undefined;
+  const scope = csharpNameScopes(file).get(id);
+  return scope && names.span(raw, match[1], scope);
+}
+
+export function frameworkSpanType(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  files: readonly ParsedFile[],
+  config: unknown,
+): FrameworkSpan | undefined {
+  return spanInScope(raw, file, id, namesFor(files, config));
+}
+
+export function unclaimedCsharpContextualType(
+  name: string,
+  file: ParsedFile,
+  id: ScopeId | undefined,
+  files: readonly ParsedFile[],
+  config: unknown,
+  contents: ReadonlyMap<string, string>,
+): boolean {
+  if (!id || listParametersAt(file, id)?.has(canonicalName(name))) return false;
+  const scope = csharpNameScopes(file).get(id);
+  return Boolean(scope && namesFor(files, config).contextualTypeUnclaimed(name, scope, contents));
 }
 
 export const resolveCsharpQualifiedConstructor: NonNullable<

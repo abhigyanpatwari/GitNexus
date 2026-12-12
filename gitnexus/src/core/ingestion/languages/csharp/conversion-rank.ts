@@ -37,6 +37,90 @@ const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   ).map(([from, to]) => [from, new Set<string>(to)]),
 );
 
+/** Additional implicit conversions of an integer constant that fits the target. */
+const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['int', new Set(['sbyte', 'byte', 'short', 'ushort', 'uint', 'nuint', 'ulong'])],
+  ['long', new Set(['ulong'])],
+]);
+
+/** Closed predefined types: no user-defined conversion can involve them. */
+export function isClosedPredefined(type: string): boolean {
+  return IMPLICIT_NUMERIC.has(type) || type === 'bool' || type === 'string';
+}
+
+export function isLiftedValueType(type: string): boolean {
+  return IMPLICIT_NUMERIC.has(type) || type === 'bool';
+}
+
+export function canConvertNumeric(arg: string, target: string, constant: boolean): boolean {
+  return (
+    IMPLICIT_NUMERIC.get(arg)?.has(target) === true ||
+    (constant && LITERAL_CONSTANT.get(arg)?.has(target) === true)
+  );
+}
+
+/** C# §12.6.4.7 uses “T₁ is S₁ or S₁?” and “T₂ is S₂ or S₂?”.
+ * After comparing implicit target conversions, prefer the signed S₁ over
+ * the unsigned S₂ for these fixed-width pairs. */
+const SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['sbyte', new Set(['byte', 'ushort', 'uint', 'ulong'])],
+  ['short', new Set(['ushort', 'uint', 'ulong'])],
+  ['int', new Set(['uint', 'ulong'])],
+  ['long', new Set(['ulong'])],
+]);
+
+/** The native integer rules add these pairs to the fixed-width table. */
+const NATIVE_SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['sbyte', new Set(['nuint'])],
+  ['short', new Set(['nuint'])],
+  ['int', new Set(['nuint'])],
+  ['nint', new Set(['nuint', 'ulong'])],
+  ['long', new Set(['nuint'])],
+]);
+
+/** Roslyn's BetterConversionTargetCore also prefers signed targets in these
+ * otherwise unordered pairs. For example, byte? cannot widen to short, and
+ * uint does not widen to nint. These entries keep their actual nullability. */
+const ROSLYN_SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['short', new Set(['byte?'])],
+  ['int', new Set(['byte?', 'ushort?'])],
+  ['nint', new Set(['byte?', 'ushort?', 'uint', 'uint?'])],
+  ['nint?', new Set(['uint', 'uint?'])],
+  ['long', new Set(['byte?', 'ushort?', 'uint?'])],
+]);
+
+/** The signed rule compares the underlying types, so S? counts as S. Roslyn
+ * selects the signed target of each pair for a constant argument of 1:
+ * M(int?) over M(uint), M(sbyte) over M(ulong), M(short?) over M(ulong). The
+ * rule is not limited to equal widths (the first table above lists them). */
+function betterNumericTarget(
+  candidate: string,
+  other: string,
+  candidateType: string,
+  otherType: string,
+): boolean {
+  return (
+    SIGNED_PREFERENCE.get(candidateType)?.has(otherType) === true ||
+    NATIVE_SIGNED_PREFERENCE.get(candidateType)?.has(otherType) === true ||
+    ROSLYN_SIGNED_PREFERENCE.get(candidate)?.has(other) === true
+  );
+}
+
+export function compareNumericTargets(left: string, right: string): number | undefined {
+  const a = left.replace(/\?$/u, '');
+  const b = right.replace(/\?$/u, '');
+  const fromA = IMPLICIT_NUMERIC.get(a);
+  const fromB = IMPLICIT_NUMERIC.get(b);
+  if (!fromA || !fromB) return undefined;
+  // First compare implicit conversions between the complete (possibly nullable) targets.
+  const leftToRight = (!left.endsWith('?') || right.endsWith('?')) && (a === b || fromA.has(b));
+  const rightToLeft = (!right.endsWith('?') || left.endsWith('?')) && (a === b || fromB.has(a));
+  if (leftToRight !== rightToLeft) return leftToRight ? -1 : 1;
+  if (betterNumericTarget(left, right, a, b)) return -1;
+  if (betterNumericTarget(right, left, b, a)) return 1;
+  return 0;
+}
+
 export function isCsharpNumericType(name: string): boolean {
   return IMPLICIT_NUMERIC.has(name);
 }

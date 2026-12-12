@@ -53,7 +53,7 @@
   },
   "csharp-async-binding/Program.cs": {
     "captureGroups": 38,
-    "digest": "6c2892aedbf860980e63f53e2e6b4a5b2d5b143d9dca8c0f21ca64108248d7f1"
+    "digest": "b73f8ee12ed5a8c0368cb44443e59e82e68147b12e18ac589d988125e8e47734"
   },
   "csharp-async-binding/User.cs": {
     "captureGroups": 9,
@@ -189,7 +189,7 @@
   },
   "csharp-generic-type-refs/Program.cs": {
     "captureGroups": 25,
-    "digest": "50062e2293f1c7f122203e8ee5cc7b59354571c7d55432432b5f5a8c05dbb5af"
+    "digest": "5148dde07fba1fea44f4bb6718322a61e04dcab9cbe3ae0b84026443a627ac70"
   },
   "csharp-global-namespace-precedence/Audit/Checker.cs": {
     "captureGroups": 12,
@@ -457,7 +457,7 @@
   },
   "csharp-overload-dispatch/SqlRepository.cs": {
     "captureGroups": 26,
-    "digest": "a69079c922fd0327631dcbc0e00c785f69788025be8f6e4ac55b872441b2d346"
+    "digest": "da68ffdaed0f1a1c74a0ad1222f2496c9e25e9521a742db2604679cef6d59302"
   },
   "csharp-overload-interface/App/Caller.cs": {
     "captureGroups": 15,
@@ -625,7 +625,7 @@
   },
   "csharp-same-arity-cross-file/App.cs": {
     "captureGroups": 49,
-    "digest": "ce4ab900a6d9c855ebd1a39e272dd7baee308d6bd945a86244940977bb020bdf"
+    "digest": "4a178fd8721592831883debeab51b977298e39cd5ab7fc54ee548f69c35de8d5"
   },
   "csharp-same-arity-cross-file/DbLookup.cs": {
     "captureGroups": 16,
@@ -729,7 +729,7 @@
   },
   "csharp-using-static/App/Calculator.cs": {
     "captureGroups": 13,
-    "digest": "500675e4ee01e09843d0e1cd461f5a5c3224b5b2573c7e256002bf23f3749733"
+    "digest": "3e7e7f9cf23f84b78caf91225a8b5cf9caf6ea7febf10631e9eb62ad8524b05a"
   },
   "csharp-using-static/App/NamespaceOwnerCollision.cs": {
     "captureGroups": 16,
@@ -760,8 +760,8 @@
     "digest": "5084695a5e2284011868c304524fa71eecc0408ebc5773b9e6d662e59aa8328d"
   },
   "csharp-variadic-resolution/Utils/Logger.cs": {
-    "captureGroups": 10,
-    "digest": "621eb448d139b2ab51e2f7c83f2d4baec8ba197913a5175e3e1da4613a686518"
+    "captureGroups": 11,
+    "digest": "780c4ec0cf562732dd186609a72197a997379b7f789bbb9cd2b950850c10376f"
   },
   "csharp-write-access/Models.cs": {
     "captureGroups": 9,

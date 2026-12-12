@@ -1,0 +1,239 @@
+import path from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { runPipelineFromRepo } from '../../../src/core/ingestion/pipeline.js';
+import { FIXTURES, getRelationships, useFixture } from './helpers.js';
+
+it('declines an overload whose only remaining conversion is unproved (CS1503)', async () => {
+  const result = await runPipelineFromRepo(
+    path.resolve(FIXTURES, '../csharp-unproven-conversion'),
+    () => {},
+  );
+  const calls = getRelationships(result, 'CALLS');
+  expect(calls.some((edge) => edge.source === 'Main' && edge.target === 'Rejected')).toBe(true);
+  expect(calls.filter((edge) => edge.source === 'Rejected' && edge.target === 'Pick')).toEqual([]);
+});
+
+describe('C# member arguments in instance and extension lookup', () => {
+  let edges: ReturnType<typeof getRelationships>;
+  beforeAll(async () => {
+    const result = await runPipelineFromRepo(
+      path.resolve(FIXTURES, '../csharp-member-extension-arguments'),
+      () => {},
+    );
+    edges = getRelationships(result, 'CALLS');
+  });
+
+  it.each([
+    ['cInside', 'Hidden', 'Receiver.Hidden#1'],
+    ['cInsideDefault', 'HiddenDefault', 'Receiver.HiddenDefault#1'],
+    ['cHidden', 'Hidden', 'Extensions.Hidden#2'],
+    ['cDefaultPrivate', 'HiddenDefault', 'Extensions.HiddenDefault#2'],
+    ['cInterface', 'Open', 'IReadable.Open#1'],
+    ['cOpen', 'Select', 'Program.Select#1~string'],
+    ['cTitle', 'Select', 'Program.Select#1~string'],
+    ['cMethod', 'Relay', 'Extensions.Relay#2'],
+    ['cProperty', 'Relay', 'Extensions.Relay#2'],
+    ['cField', 'Relay', 'Extensions.Relay#2'],
+    ['cInt', 'Relay', 'Receiver.Relay#1'],
+  ])('%s reaches %s', (caller, method, target) => {
+    const matches = edges.filter((edge) => edge.source === caller && edge.target === method);
+    expect(matches.map((edge) => edge.rel.targetId)).toEqual(['Method:Program.cs:' + target]);
+  });
+});
+
+// Running the fixture as a console project prints the compiler-selected overload for each caller.
+const rows = [
+  ['cU1', 'U1', 'S.U1#2~string,int'],
+  ['cU3', 'U3', 'S.U3#2~Foo,string'],
+  ['cField', 'Pick', 'S.Pick#1~string'],
+  ['cThis', 'Pick', 'S.Pick#1~string'],
+  ['cInt', 'Number', 'S.Number#1~int'],
+  ['cNonconstant', 'Numeric', 'S.Numeric#1~double'],
+  ['cClass', 'Pick', 'S.Pick#1~Foo'],
+  ['cInnerWiden', 'Pick', 'S.Pick#1~Foo'],
+  ['cVar', 'Pick', 'S.Pick#1~Foo'],
+  ['cStatic', 'Pick', 'S.Pick#1~string'],
+  ['cChain', 'Pick', 'S.Pick#1~Foo'],
+  ['cProperty', 'Pick', 'S.Pick#1~Foo'],
+  ['cReceiverField', 'Pick', 'S.Pick#1~Foo'],
+  ['cSameReturn', 'Pick', 'S.Pick#1~string'],
+  ['cOverload', 'Pick', undefined],
+  ['cGeneric', 'Pick', undefined],
+  ['cExtensionResult', 'Pick', undefined],
+  ['cDynamic', 'Pick', undefined],
+  ['cShadow', 'Pick', undefined],
+  ['cLocal', 'Pick', undefined],
+  ['cExtensionFallback', 'Pick', undefined],
+  ['cDynamicCall', 'Pick', undefined],
+  ['cEscaped', 'Pick', 'S.Pick#1~Foo'],
+  // Roslyn selects int? over object here. A nullable int boxes to object.
+  ['cNull', 'Rate', 'Factory.Rate#1~int?'],
+  ['cDefault', 'Number', undefined],
+  ['cNameof', 'Pick', undefined],
+  ['cLambda', 'Func', undefined],
+  ['cTie', 'Mix', 'S.Mix#2~double,int'],
+  ['cLiftedChoice', 'Lifted', 'S.Lifted#2~float,string'],
+  ['cFloat', 'Tone', 'Factory.Tone#1~double'],
+] as const;
+
+describe('C# overloads with declared member types', () => {
+  let edges: ReturnType<typeof getRelationships>;
+  beforeAll(async () => {
+    const result = await runPipelineFromRepo(
+      path.resolve(FIXTURES, '../csharp-declared-arguments'),
+      () => {},
+    );
+    edges = getRelationships(result, 'CALLS');
+  });
+
+  it.each(rows)('%s calls %s', (caller, method, target) => {
+    const actual = edges
+      .filter((edge) => edge.source === caller && edge.target === method)
+      .map((edge) => edge.rel.targetId);
+    expect(actual).toEqual(target === undefined ? [] : ['Method:Declarations.cs:' + target]);
+  });
+});
+
+const ARGUMENT_CASES = `using System;
+using System.Collections.Generic;
+public class Receiver {
+    public string Native(nint value) => "native";
+    public string NativeU(nuint value) => "unsigned";
+    public string Widen(nint? value) => "lifted";
+    public string Refuse(ref int value) => "field";
+}
+public static class Extensions {
+    public static string Native(this Receiver r, object value) => "extension";
+    public static string NativeU(this Receiver r, object value) => "extension";
+    public static string Widen(this Receiver r, object value) => "extension";
+    public static string Refuse(this Receiver r, ref string value) => "string";
+}
+public class Numbers {
+    public const int Base = 1;
+    public const int Alias = Base;
+    public const long Wide = Base;
+}
+public class Program {
+    public static string Choose(List < int > values) => "list";
+    public static string Choose(List<string> values) => "strings";
+    public static string Choose(object value) => "object";
+    public static string Pick(int n) => "int";
+    public static string Pick(long n) => "long";
+    public static string Pick(string n) => "string";
+    public static string Narrow(byte value) => "byte";
+    public static string Narrow(object value) => "object";
+    public static string Spaced(List<int> values) => Choose(values);
+    public static string SpacedArgument(List < string > values) => Choose(values);
+    public static string Other(List <double> values) => Choose(values);
+    public static string Alias() => Pick(Numbers.Alias);
+    public static string WideAlias() => Pick(Numbers.Wide);
+    public static string UnknownNarrowing() => Narrow(Numbers.Alias);
+    public static string Signed(Receiver r, nint value) => r.Native(value);
+    public static string Unsigned(Receiver r, nuint value) => r.NativeU(value);
+    public static string Lifted(Receiver r, nint value) => r.Widen(value);
+    public static string AlreadyLifted(Receiver r, nint? value) => r.Widen(value);
+    public static string Shadow<nint>(Receiver r, nint value) => r.Native(value);
+    public static string Mismatch(Receiver r, nuint value) => r.Native(value);
+    public static string NativeLocal(Receiver r) { nint n = 1; return r.Native(n); }
+    private static int field;
+    public static string Lambda(Receiver r) {
+        Func<object, bool> check = o => o is string field;
+        return r.Refuse(ref field);
+    }
+    public static string LocalFunction(Receiver r) {
+        bool Read() => int.TryParse("2", out var field);
+        return r.Refuse(ref field);
+    }
+    public static string LocalShadow(Receiver r) {
+        string field = "other";
+        return r.Refuse(ref field);
+    }
+}`;
+
+describe('C# argument evidence in overload and extension lookup', () => {
+  const result = useFixture('csharp-argument-evidence', { 'Input.cs': ARGUMENT_CASES });
+  it.each([
+    ['Spaced', 'Choose', 'Program.Choose#1~List < int >'],
+    ['SpacedArgument', 'Choose', 'Program.Choose#1~List<string>'],
+    ['Other', 'Choose', 'Program.Choose#1~object'],
+    ['Alias', 'Pick', 'Program.Pick#1~int'],
+    ['WideAlias', 'Pick', 'Program.Pick#1~long'],
+    ['Signed', 'Native', 'Receiver.Native#1'],
+    ['Unsigned', 'NativeU', 'Receiver.NativeU#1'],
+    ['Lifted', 'Widen', 'Receiver.Widen#1'],
+    ['AlreadyLifted', 'Widen', 'Receiver.Widen#1'],
+    ['Mismatch', 'Native', 'Extensions.Native#2'],
+    ['NativeLocal', 'Native', 'Receiver.Native#1'],
+    ['Lambda', 'Refuse', 'Receiver.Refuse#1'],
+    ['LocalFunction', 'Refuse', 'Receiver.Refuse#1'],
+    ['LocalShadow', 'Refuse', 'Extensions.Refuse#2'],
+  ])('binds %s to %s', (caller, method, target) => {
+    const calls = getRelationships(result(), 'CALLS');
+    const matches = calls.filter((edge) => edge.source === caller && edge.target === method);
+    expect(matches.map((edge) => edge.rel.targetId)).toEqual(['Method:Input.cs:' + target]);
+  });
+
+  it('does not mistake a method type parameter for a native integer', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    const matches = calls.filter((edge) => edge.source === 'Shadow' && edge.target === 'Native');
+    expect(matches.map((edge) => edge.rel.targetId)).not.toContain(
+      'Method:Input.cs:Receiver.Native#1',
+    );
+  });
+
+  it('does not infer that an unfolded constant must box', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    const matches = calls.filter(
+      (edge) => edge.source === 'UnknownNarrowing' && edge.target === 'Narrow',
+    );
+    expect(matches.map((edge) => edge.rel.targetId)).not.toContain(
+      'Method:Input.cs:Program.Narrow#1~object',
+    );
+  });
+});
+
+const nativeIntegerCases = [
+  {
+    fixture: 'builtin',
+    calls: [
+      ['cNative', 'Ext.Native#2'],
+      ['cNativeU', 'Ext.NativeU#2'],
+      ['cNativeChar', 'Service.Prefer#1~nint'],
+      ['cAlias', 'AliasReceiver.Alias#1', 'Unrelated.cs'],
+      ['cInherited', 'Derived.Nested#1', 'Unrelated.cs'],
+      ['cUnrelated', 'Proof.Check#2', 'Unrelated.cs'],
+    ],
+  },
+  {
+    fixture: 'shadowed',
+    calls: [['cNative', 'Service.Native#1']],
+  },
+  {
+    fixture: 'no-conversion',
+    calls: [['NoConversion', 'Extensions.Native#2']],
+  },
+  {
+    fixture: 'ambiguous',
+    calls: [['cNativeAmbiguous', undefined]],
+  },
+];
+
+describe.each(nativeIntegerCases)(
+  'C# native integers with $fixture names',
+  ({ fixture, calls }) => {
+    let edges: ReturnType<typeof getRelationships>;
+    beforeAll(async () => {
+      const result = await runPipelineFromRepo(
+        path.resolve(FIXTURES, '../csharp-native-arguments', fixture),
+        () => {},
+      );
+      edges = getRelationships(result, 'CALLS');
+    });
+    it.each(calls)('%s calls %s', (caller, target, file = 'Program.cs') => {
+      const targets = edges
+        .filter((edge) => edge.source === caller)
+        .map((edge) => edge.rel.targetId);
+      expect(targets).toEqual(target === undefined ? [] : ['Method:' + file + ':' + target]);
+    });
+  },
+);

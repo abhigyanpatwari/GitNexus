@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import { extractCsharpStructureViaScanner } from '../../src/core/ingestion/languages/csharp/namespace-siblings.js';
 
@@ -178,6 +179,17 @@ describe('extractCsharpStructureViaScanner', () => {
   });
 });
 
+it('keeps namespace and static imports after quoted expressions in interpolated strings', () => {
+  const source = readFileSync(
+    new URL('../fixtures/csharp-extension-invocation/review-scanner/Program.cs', import.meta.url),
+    'utf8',
+  );
+  expect(extractCsharpStructureViaScanner(source)).toEqual({
+    namespaces: ['Before', 'Extensions', 'After'],
+    usingStaticPaths: ['Extensions.Tools'],
+  });
+});
+
 // `global using` feeds the workspace evidence the name-fallback visibility
 // veto reads: a namespace imported globally is visible in every file.
 describe('extractCsharpStructureViaScanner: global using', () => {
@@ -210,5 +222,80 @@ describe('extractCsharpStructureViaScanner: global using', () => {
 
   it('flags a `global using` it cannot parse as incomplete', () => {
     expect(extractCsharpStructureViaScanner('global using\n  Split.Ns;').incomplete).toBe(true);
+  });
+});
+
+it('retains global imports across a verbatim interpolation with a quoted expression', () => {
+  const source = readFileSync(
+    new URL(
+      '../fixtures/csharp-extension-invocation/review-global-scanner/Program.cs',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  expect(extractCsharpStructureViaScanner(source)).toEqual({
+    namespaces: ['Models', 'Imports', 'Quoted', 'Hidden', 'After'],
+    usingStaticPaths: ['Imports.Real'],
+    globalUsingNamespaces: ['Models'],
+    globalUsingStaticPaths: ['Imports.Real'],
+  });
+});
+
+it('keeps namespace and static imports after raw interpolated strings with quoted holes', () => {
+  const source = readFileSync(
+    new URL(
+      '../fixtures/csharp-extension-invocation/review-raw-scanner/Program.cs',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  expect(extractCsharpStructureViaScanner(source)).toEqual({
+    namespaces: ['Before', 'Extensions', 'After'],
+    usingStaticPaths: ['Extensions.Tools'],
+  });
+});
+
+// The trailing namespace is visible only after every literal, comment and hole has closed.
+describe('extractCsharpStructureViaScanner literal boundaries', () => {
+  const unterminated = [] as string[];
+  const reached = ['Tail'];
+  it.each([
+    ['three-quote raw', 'var a = """\nnamespace Inside;\n""";', reached],
+    [
+      'four-quote raw holds three quotes',
+      'var a = """"\nnamespace Inside;\n""" still inside\n"""";',
+      reached,
+    ],
+    ['five-quote raw holds four quotes', 'var a = """""\n"""" namespace Inside;\n""""";', reached],
+    ['interpolated raw', 'var a = $"""\n{x} namespace Inside;\n""";', reached],
+    [
+      'double-dollar raw keeps single braces',
+      'var a = $$"""\n{x} namespace Inside;\n{{y}}\n""";',
+      reached,
+    ],
+    ['double-dollar hole with quotes', 'var a = $$"""{{F("""/*""")}}""";', reached],
+    ['single-dollar raw hole with comment opener', 'var a = $"""{F("/*")}""";', reached],
+    ['unterminated raw', 'var a = """\nnamespace Inside;', unterminated],
+    ['unterminated interpolated raw', 'var a = $$"""\n{{x\nnamespace Inside;', unterminated],
+    ['regular interpolated hole', 'var a = $"{F("/*")}";', reached],
+    ['verbatim interpolated hole', 'var a = $@"{F("/*")}\nnamespace Inside;\n";', reached],
+    ['verbatim then interpolated', 'var a = @$"{F("/*")} {{\nnamespace Inside;\n}}";', reached],
+    ['dollar run without quote', 'var a = $$$$$$$$$$ + 1;', reached],
+    ['dollar run before verbatim', 'var a = $$@"\nnamespace Inside;\n";', reached],
+    ['empty interpolated string', 'var a = $"" + $$"" + "";', reached],
+    ['char quote', "var a = '\"' + '\\'';", reached],
+    ['line and block comments', 'var a = 1; // " /*\n/* namespace Inside; */', reached],
+    ['lone at and slash', 'var a = x @ y / z / * w;', reached],
+  ])('%s', (_name, source, namespaces) => {
+    expect(extractCsharpStructureViaScanner(source + '\nnamespace Tail;\n').namespaces).toEqual(
+      namespaces,
+    );
+  });
+
+  it('reads a long run of dollar signs in linear time', () => {
+    const source = '$'.repeat(200_000) + '\nnamespace Tail;\n';
+    const started = performance.now();
+    expect(extractCsharpStructureViaScanner(source).namespaces).toEqual(['Tail']);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });

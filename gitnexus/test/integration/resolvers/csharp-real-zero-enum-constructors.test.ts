@@ -101,6 +101,9 @@ public static class Calls {
     ]);
   });
 
+  // Roslyn's HasImplicitEnumerationConversion tests the rounded constant via
+  // IsConstantNumericZero. For compatibility this includes Single, Double and
+  // Decimal, even though the spec describes integer zero. Char is excluded.
   it.each([
     ['OnlyFloatTiny', 'Only.Only#1'],
     ['OnlyDoubleTiny', 'Only.Only#1'],

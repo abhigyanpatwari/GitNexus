@@ -4,6 +4,7 @@ import { extractParsedFile } from '../../../../src/core/ingestion/scope-extracto
 import { csharpProvider } from '../../../../src/core/ingestion/languages/csharp.js';
 import { populateClassOwnedMembers } from '../../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 import {
+  createCsharpInvocationTypeNames,
   resolveCsharpQualifiedConstructor,
   populateCsharpNamespacePrefixes,
 } from '../../../../src/core/ingestion/languages/csharp/qualified-type-names.js';
@@ -368,4 +369,17 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
     const once = { 'Left.cs': ['L', 'R'], 'Right.cs': [], 'Shared.cs': ['L', 'R'] };
     expect(bind(once, [left, right, shared])).toEqual([[widgets[0]]]);
   });
+});
+
+it('withholds the contextual native keyword when a nonempty compilation source is missing', () => {
+  const file = parse('public class C { }', 'C.cs');
+  const owner = classDef(file, 'C');
+  const lookup = (evidence: 'empty' | 'ordinary' | 'global') =>
+    createCsharpInvocationTypeNames([file], {
+      csharpConfigs: [],
+      sources: new Map([['Extra.cs', evidence]]),
+    }).predefinedKeyword(owner, 'nint');
+  expect(lookup('empty')).toBe('nint');
+  expect(lookup('ordinary')).toBeUndefined();
+  expect(lookup('global')).toBeUndefined();
 });
