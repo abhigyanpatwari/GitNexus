@@ -26,18 +26,20 @@ export interface IntegerOptionBounds {
    * (wiki's `--timeout` seconds become milliseconds, so it passes 1000).
    */
   scale?: number;
+  /** Largest accepted value (inclusive), in the option's own unit. */
+  maximum?: number;
 }
 
 /**
  * Parse a trimmed, digit-only integer flag value. Throws
  * `IntegerOptionError` naming the flag when the value is not a plain
- * non-negative integer, is below the minimum, or exceeds
- * `MAX_SAFE_INTEGER / scale`.
+ * non-negative integer, is below the minimum, exceeds the maximum, or
+ * exceeds `MAX_SAFE_INTEGER / scale`.
  */
 export function parseIntegerOption(
   value: string,
   flag: string,
-  { minimum, scale = 1 }: IntegerOptionBounds,
+  { minimum, scale = 1, maximum }: IntegerOptionBounds,
 ): number {
   const trimmed = value.trim();
   const parsed = /^(0|[1-9]\d*)$/.test(trimmed) ? parseInt(trimmed, 10) : Number.NaN;
@@ -47,6 +49,9 @@ export function parseIntegerOption(
     throw new IntegerOptionError(flag, minimum, `${flag} ${requirement}`);
   }
   if (parsed > Math.floor(Number.MAX_SAFE_INTEGER / scale)) {
+    throw new IntegerOptionError(flag, minimum, `${flag} is too large`);
+  }
+  if (maximum !== undefined && parsed > maximum) {
     throw new IntegerOptionError(flag, minimum, `${flag} is too large`);
   }
   return parsed;

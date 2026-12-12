@@ -38,6 +38,9 @@ import { detectLocalCLI } from '../core/wiki/local-cli-client.js';
 import { logger } from '../core/logger.js';
 import { parseIntegerOption } from './int-option.js';
 
+// Node's maximum timer delay; AbortSignal.timeout resets larger values to 1 ms.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 export interface WikiCommandOptions {
   force?: boolean;
   model?: string;
@@ -278,7 +281,11 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
     timeoutSeconds =
       options?.timeout === undefined
         ? undefined
-        : parseIntegerOption(options.timeout, '--timeout', { minimum: 1, scale: 1000 });
+        : parseIntegerOption(options.timeout, '--timeout', {
+            minimum: 1,
+            scale: 1000,
+            maximum: Math.floor(MAX_TIMER_DELAY_MS / 1000),
+          });
     retries =
       options?.retries === undefined
         ? undefined

@@ -683,7 +683,7 @@ describe('wikiCommand --timeout validation', () => {
     process.exitCode = originalExitCode;
   });
 
-  it.each(['', '   ', '0', '-1', 'abc', '3.14', tooLargeTimeout])(
+  it.each(['', '   ', '0', '-1', 'abc', '3.14', '2147484', tooLargeTimeout])(
     'rejects invalid --timeout value %s before starting generation',
     async (timeout) => {
       const generatorCtor = vi.fn().mockImplementation(() => ({
@@ -746,7 +746,7 @@ describe('wikiCommand --timeout validation', () => {
       expect(process.exitCode).toBe(1);
       expect(generatorCtor).not.toHaveBeenCalled();
       const expectedMessage =
-        timeout === tooLargeTimeout
+        timeout === tooLargeTimeout || timeout === '2147484'
           ? '  Error: --timeout is too large\n'
           : '  Error: --timeout must be a positive integer\n';
       expect(consoleSpy).toHaveBeenCalledWith(expectedMessage);
@@ -943,6 +943,15 @@ describe('wikiCommand option mapping and validation', () => {
 
     expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
     expect(harness.getCapturedConfig()?.requestTimeoutMs).toBe(120_000);
+  });
+
+  it('accepts the largest --timeout below Node’s timer delay limit', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { timeout: '2147483' });
+
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedConfig()?.requestTimeoutMs).toBe(2_147_483_000);
   });
 
   it('leaves requestTimeoutMs undefined when --timeout is omitted', async () => {
