@@ -1,0 +1,73 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
+
+const temporary: string[] = [];
+const tempRepo = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-beacon-ws-'));
+  temporary.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  for (const dir of temporary.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+describe('navigator.sendBeacon and WebSocket route mapping persistence', () => {
+  it('persists FETCHES edges for navigator.sendBeacon and WebSocket in .ts and .js and rejects decoys', async () => {
+    const repo = tempRepo();
+    writeFixtureRepo(repo, {
+      'app/api/site/fail/route.ts': 'export function POST() { return new Response(); }',
+      'app/api/page/live/route.ts': 'export function POST() { return new Response(); }',
+      'app/api/voice/listen/route.ts': 'export function GET() { return new Response(); }',
+      'app/api/decoy/route.ts': 'export function POST() { return new Response(); }',
+      'app/api/proto/route.ts': 'export function GET() { return new Response(); }',
+      'client.ts': `
+        export function reportFailTs(payload: string) {
+          navigator.sendBeacon('/api/site/fail', payload);
+        }
+        export function reportLiveTs(payload: string) {
+          window.navigator.sendBeacon('/api/page/live', payload);
+        }
+        export function connectVoiceTs() {
+          return new WebSocket('wss://example.com/api/voice/listen');
+        }
+        export function ignoreDecoysTs(logger: { sendBeacon: (a: string, b: string) => void }, url: string) {
+          logger.sendBeacon('/api/decoy', 'ok');
+          navigator.sendBeacon(url, '/api/decoy');
+          return new WebSocket(url, '/api/proto');
+        }
+      `,
+      'client.js': `
+        export function reportFailJs(payload) {
+          globalThis.navigator.sendBeacon('/api/site/fail', payload);
+        }
+        export function connectVoiceJs() {
+          return new WebSocket('wss://example.com/api/voice/listen');
+        }
+        export function ignoreDecoysJs(tracker, url) {
+          tracker.sendBeacon('/api/decoy', 'ok');
+          navigator.sendBeacon(url, '/api/decoy');
+          return new WebSocket(url, '/api/proto');
+        }
+      `,
+    });
+
+    const result = await runPipelineFromRepo(repo, () => {});
+    const fetches = getRelationships(result, 'FETCHES')
+      .map((edge) => `${edge.sourceFilePath} -> ${edge.target} (${edge.rel.reason})`)
+      .sort();
+
+    expect(fetches).toEqual([
+      'client.js -> /api/site/fail (fetch-url-match|fetches:2|via:Function:client.js:reportFailJs)',
+      'client.js -> /api/voice/listen (fetch-url-match|fetches:2|via:Function:client.js:connectVoiceJs)',
+      'client.ts -> /api/page/live (fetch-url-match|fetches:3|via:Function:client.ts:reportLiveTs)',
+      'client.ts -> /api/site/fail (fetch-url-match|fetches:3|via:Function:client.ts:reportFailTs)',
+      'client.ts -> /api/voice/listen (fetch-url-match|fetches:3|via:Function:client.ts:connectVoiceTs)',
+    ]);
+  }, 180000);
+});

@@ -2,6 +2,9 @@
  * Unit tests for route extractors, tool detection patterns, and response shape parsing.
  */
 import { describe, it, expect } from 'vitest';
+import Parser from 'tree-sitter';
+import TypeScript from 'tree-sitter-typescript';
+import { TYPESCRIPT_QUERIES } from '../../src/core/ingestion/tree-sitter-queries.js';
 import {
   nextjsFileToRouteURL,
   normalizeFetchURL,
@@ -729,5 +732,36 @@ describe('PHP response shape extraction', () => {
     const shapes = extractPHPResponseShapes(content);
     expect(shapes.errorKeys).toEqual(['error', 'code']);
     expect(shapes.responseKeys).toBeUndefined();
+  });
+});
+
+describe('navigator.sendBeacon and WebSocket route query captures', () => {
+  it('captures sendBeacon as @route.fetch and WebSocket as @route.ws', () => {
+    const parser = new Parser();
+    parser.setLanguage(TypeScript.typescript);
+    const query = new Parser.Query(TypeScript.typescript, TYPESCRIPT_QUERIES);
+    const source = `
+      navigator.sendBeacon('/api/site/fail', payload);
+      navigator.sendBeacon?.('/api/room/seen', payload);
+      new WebSocket(\`\${proto}://\${location.host}/api/page/live\`);
+      new WebSocket('wss://example.com/api/voice/listen');
+    `;
+    const tree = parser.parse(source);
+    const hits = query
+      .matches(tree.rootNode)
+      .filter((m) =>
+        m.captures.some((c) => c.name === 'route.fetch' || c.name === 'route.ws'),
+      )
+      .map((m) => ({
+        kind: m.captures.find((c) => c.name === 'route.fetch' || c.name === 'route.ws')?.name,
+        url: m.captures.find((c) => c.name === 'route.url' || c.name === 'route.template_url')
+          ?.node.text,
+      }));
+    expect(hits).toEqual([
+      { kind: 'route.fetch', url: '/api/site/fail' },
+      { kind: 'route.fetch', url: '/api/room/seen' },
+      { kind: 'route.ws', url: '`${proto}://${location.host}/api/page/live`' },
+      { kind: 'route.ws', url: 'wss://example.com/api/voice/listen' },
+    ]);
   });
 });

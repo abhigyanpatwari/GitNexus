@@ -2094,6 +2094,31 @@ const processFileGroupFiles = (
         continue;
       }
 
+      if (captureMap['route.ws']) {
+        const urlNode = captureMap['route.url'] ?? captureMap['route.template_url'];
+        let fetchURL = urlNode ? urlNode.text : '';
+        if (urlNode !== undefined && urlNode === captureMap['route.template_url']) {
+          const inner = fetchURL.slice(1, -1);
+          const stripped = inner.replace(/^(?:wss?|\$\{[^}]*\}):\/\/(?:[^/?#$]+|\$\{[^}]*\})/, '');
+          if (stripped !== inner && stripped.startsWith('/') && !stripped.startsWith('//')) {
+            fetchURL = `\`${stripped}\``;
+          }
+        } else if (urlNode !== undefined) {
+          const stripped = fetchURL.replace(/^wss?:\/\/[^/?#]+/, '');
+          if (stripped !== fetchURL && stripped.startsWith('/') && !stripped.startsWith('//')) {
+            fetchURL = stripped;
+          }
+        }
+        const wsEnclosingId = requestEnclosingId(captureMap['route.ws']);
+        result.fetchCalls.push({
+          filePath: file.path,
+          fetchURL,
+          lineNumber: captureMap['route.ws'].startPosition.row + lineOffset,
+          enclosingId: wsEnclosingId,
+        });
+        continue;
+      }
+
       // HTTP client calls: axios.get('/path'), $.post('/path'), requests.get('/path')
       // Verbs shared with provider registrations are handled by dedicated consumer captures.
       if (captureMap['http_client'] && captureMap['http_client.url']) {

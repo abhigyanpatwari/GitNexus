@@ -777,6 +777,32 @@ ${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
 
+; Beacon API: navigator.sendBeacon('/path', data) / window.navigator.sendBeacon('/path', data)
+(call_expression
+  function: (member_expression
+    object: (identifier) @_beacon_nav (#eq? @_beacon_nav "navigator")
+    property: (property_identifier) @_beacon_fn (#eq? @_beacon_fn "sendBeacon"))
+  arguments: (arguments .
+    [(string (string_fragment) @route.url)
+     (template_string) @route.template_url]?)) @route.fetch
+
+(call_expression
+  function: (member_expression
+    object: (member_expression
+      object: (identifier) @_beacon_global (#match? @_beacon_global "^(window|globalThis)$")
+      property: (property_identifier) @_beacon_nav2 (#eq? @_beacon_nav2 "navigator"))
+    property: (property_identifier) @_beacon_fn2 (#eq? @_beacon_fn2 "sendBeacon"))
+  arguments: (arguments .
+    [(string (string_fragment) @route.url)
+     (template_string) @route.template_url]?)) @route.fetch
+
+; WebSocket API: new WebSocket('/path') / new WebSocket('wss://.../path')
+(new_expression
+  constructor: (identifier) @_ws_ctor (#eq? @_ws_ctor "WebSocket")
+  arguments: (arguments .
+    [(string (string_fragment) @route.url)
+     (template_string) @route.template_url]?)) @route.ws
+
 ; axios.get/post/put/delete/patch('/path'), $.get/post/ajax({url:'/path'})
 (call_expression
   function: (member_expression
@@ -1448,6 +1474,32 @@ ${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn
   function: (identifier) @_wrapper_fn (#match? @_wrapper_fn "^(api(Fetch|Get|Post|Put|Delete|Patch|Request)|fetch(API|JSON|Data|Endpoint|Resource|Url)|http(Fetch|Get|Post|Put|Delete|Patch|Request))$")
   arguments: (arguments
     (string (string_fragment) @route.url))) @route.fetch
+
+; Beacon API: navigator.sendBeacon('/path', data) / window.navigator.sendBeacon('/path', data)
+(call_expression
+  function: (member_expression
+    object: (identifier) @_beacon_nav (#eq? @_beacon_nav "navigator")
+    property: (property_identifier) @_beacon_fn (#eq? @_beacon_fn "sendBeacon"))
+  arguments: (arguments .
+    [(string (string_fragment) @route.url)
+     (template_string) @route.template_url]?)) @route.fetch
+
+(call_expression
+  function: (member_expression
+    object: (member_expression
+      object: (identifier) @_beacon_global (#match? @_beacon_global "^(window|globalThis)$")
+      property: (property_identifier) @_beacon_nav2 (#eq? @_beacon_nav2 "navigator"))
+    property: (property_identifier) @_beacon_fn2 (#eq? @_beacon_fn2 "sendBeacon"))
+  arguments: (arguments .
+    [(string (string_fragment) @route.url)
+     (template_string) @route.template_url]?)) @route.fetch
+
+; WebSocket API: new WebSocket('/path') / new WebSocket('wss://.../path')
+(new_expression
+  constructor: (identifier) @_ws_ctor (#eq? @_ws_ctor "WebSocket")
+  arguments: (arguments .
+    [(string (string_fragment) @route.url)
+     (template_string) @route.template_url]?)) @route.ws
 
 ; axios.get/post, $.get/post/ajax
 (call_expression
