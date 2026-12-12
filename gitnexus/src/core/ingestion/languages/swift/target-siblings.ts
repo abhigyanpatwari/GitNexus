@@ -24,6 +24,7 @@
 import type { BindingRef, ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { skipBlockComment } from './comments.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 
 /** Namespace-channel key of a Swift module. */
@@ -324,7 +325,7 @@ function cleanExtensionHeader(declaration: string): string {
       continue;
     }
     if (current === '/' && declaration[index + 1] === '*') {
-      const end = skipBlockComment(declaration, index);
+      const end = skipBlockComment(declaration, index) ?? declaration.length;
       blank(index, end);
       index = end;
       continue;
@@ -353,25 +354,6 @@ function cleanExtensionHeader(declaration: string): string {
 function skipLineComment(text: string, start: number): number {
   const newline = text.indexOf('\n', start);
   return newline === -1 ? text.length : newline + 1;
-}
-
-function skipBlockComment(text: string, start: number): number {
-  let index = start + 2;
-  let depth = 1;
-  while (index < text.length && depth > 0) {
-    if (text.startsWith('/*', index)) {
-      depth += 1;
-      index += 2;
-      continue;
-    }
-    if (text.startsWith('*/', index)) {
-      depth -= 1;
-      index += 2;
-      continue;
-    }
-    index += 1;
-  }
-  return index;
 }
 
 function leadingPounds(text: string, start: number): number {

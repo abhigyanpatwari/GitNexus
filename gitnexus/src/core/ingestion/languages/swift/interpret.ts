@@ -12,6 +12,7 @@
  */
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { swiftIndexedArraySpelling } from './array-spelling.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 
 // ─── interpretImport ──────────────────────────────────────────────────────
@@ -64,7 +65,15 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   const preserveArraySugar = source === 'annotation' || source === 'parameter-annotation';
   const rawType = normalizeSwiftTypeName(typeCap.text, { preserveArraySugar });
 
-  return { boundName: nameCap.text, rawTypeName: rawType, source };
+  // The written spelling (`Array<User>`) when the binding carries one the type
+  // capture does not: `p.type` keeps only `Array`, and the index step reads the element.
+  const declaredSpelling = captures['@type-binding.declared-spelling']?.text;
+  return {
+    boundName: nameCap.text,
+    rawTypeName: rawType,
+    ...(declaredSpelling === undefined ? {} : { declaredSpelling }),
+    source,
+  };
 }
 
 export function normalizeSwiftTypeName(
@@ -92,7 +101,8 @@ export function stripSwiftTypePreservingDecoration(typeName: string): string | u
 
 /** `User?` / `User!` → `User`. */
 function stripOptional(text: string): string {
-  if (text.endsWith('?') || text.endsWith('!')) return text.slice(0, -1).trim();
+  if (text.length > 1 && (text.endsWith('?') || text.endsWith('!')))
+    return text.slice(0, -1).trim();
   return text;
 }
 
@@ -108,15 +118,14 @@ function stripArraySugar(text: string): string {
 /**
  * `elementTypeOf` for Swift: `repos[0]` on `[User]` (or `[User]?` / `[User]!`,
  * indexed through `?[` / `![`) yields `User`. A dictionary (`[K: V]`) is keyed
- * and yields `V?`, so it declines, as does any other spelling. `Array<User>`
- * is not answered: parameter capture keeps only `Array`. A range subscript
+ * and yields `V?`, so it declines. `Array<User>` (also `Swift.Array<User>`)
+ * yields `User`; every other generic declines. A range subscript
  * (`repos[0..<2]`) never reaches here: the chain walker mints no index step for it.
  */
 export function swiftElementType(type: string, via: ElementAccessRoute): string | undefined {
-  if (via.kind !== 'index') return undefined;
-  const container = stripOptional(type.trim());
-  const element = stripArraySugar(container);
-  return element === container ? undefined : element;
+  // A complete index step has already checked how many unwraps were written
+  // on both sides of the subscript. Member lookup uses the resulting value.
+  return via.kind === 'index' ? swiftIndexedArraySpelling(type)?.payload.text : undefined;
 }
 
 /**
@@ -141,7 +150,8 @@ function stripQualifier(text: string): string {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '[' || ch === '<' || ch === '(') depth++;
-    else if (ch === ']' || ch === '>' || ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ']' || (ch === '>' && text[i - 1] !== '-') || ch === ')')
+      depth = Math.max(0, depth - 1);
     else if (ch === '.' && depth === 0) lastDot = i;
   }
   if (lastDot === -1) return text;

@@ -1357,6 +1357,33 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms they do not model are 
     );
   });
 
+  it('leaves array declarations unknown when a parse error hides declarations', () => {
+    const path = 'Mod/Truncated.swift';
+    emitSwiftScopeCaptures('struct A {\n struct Array<T> {\n', path);
+    const facts = collectSwiftCaptureSideChannel(path);
+    expect(facts?.nameFacts.declares).toBeNull();
+    expect(facts?.arrayDeclarations).toBeUndefined();
+  });
+
+  it('retains the declarations when an indexed-receiver syntax read fails', () => {
+    const source = 'struct Item {}\n\nfunc use(_ xs: Array<Item>) { _ = xs }';
+    const tree = getSwiftParser().parse(source).rootNode as unknown as SyntaxNode;
+    const root = new Proxy(tree, {
+      get(target, key) {
+        if (key === 'descendantsOfType') throw new Error('incomplete syntax tree');
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const file = 'Mod/IndexFailure.swift';
+    recordSwiftNameFacts(file, root);
+    const payload = collectSwiftCaptureSideChannel(file);
+    expect(payload?.arrayDeclarations).toBeUndefined();
+    const facts = readSwiftNameFacts({ captureSideChannel: payload } as ParsedFile);
+    expect(facts?.declares?.top.has('Item')).toBe(true);
+    expect(facts?.declares?.top.has('use')).toBe(true);
+  });
+
   it('reads uses without parent or sibling lookups, whose cost grows with depth', () => {
     // Every node the walk reaches comes from its cursor; count the lookups a
     // depth-proportional read would make on them.

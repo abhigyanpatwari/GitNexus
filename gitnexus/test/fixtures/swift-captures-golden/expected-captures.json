@@ -137,7 +137,7 @@
   },
   "swift-lexical-array/main.swift": {
     "captureGroups": 164,
-    "digest": "16f35a9049043db4df90b69dd8efbfce35569e16b8d6012800fd795a26e24f13"
+    "digest": "4737f9f09ea07f0e703dfc462a3f1edda54528f9c734434a97a5af59b38e10e3"
   },
   "swift-member-write-access/App.swift": {
     "captureGroups": 14,
@@ -255,6 +255,10 @@
     "captureGroups": 15,
     "digest": "9a2ddf867768fa6acb2d79435bd4ed03778c05f24844ed04a9496b7f27b83d76"
   },
+  "swift-optional-shadows/main.swift": {
+    "captureGroups": 313,
+    "digest": "a5b8e3ac337e22c02cc3c85bb03ee05ea7800a7bb7d3d458140272590cc3f2a2"
+  },
   "swift-overload-dispatch/App.swift": {
     "captureGroups": 8,
     "digest": "da644f9163f61ef3ec0a000d31dd93b5f0dd11b33def9d96ffe425ff4288b922"
@@ -345,7 +349,7 @@
   },
   "swift-property-wrappers/modules-project/Sources/CustomKit/Custom.swift": {
     "captureGroups": 12,
-    "digest": "48f5d3a3dce62a2e78a20b21cde29f311df9c6b58fd68b2a5fa5085f6f3ebbc3"
+    "digest": "535418995c84ba9e037817ee52874c7851f701bd3b7896fffd4c667f111a247b"
   },
   "swift-property-wrappers/modules-project/Sources/Feature/Bad.swift": {
     "captureGroups": 23,
@@ -425,7 +429,7 @@
   },
   "swift-protocol-extension-implicit-self/Support.swift": {
     "captureGroups": 41,
-    "digest": "60b645833f81961448817fad0c4c5431b0cb2d19e5d37aa711a65aa600e7438d"
+    "digest": "93b7e06a50ba02298db0190e7ccc25995ea29cf82b8ca06e1e3681e220134f26"
   },
   "swift-protocol-property/Repository.swift": {
     "captureGroups": 7,
@@ -465,7 +469,7 @@
   },
   "swift-shadowed-sources/main.swift": {
     "captureGroups": 738,
-    "digest": "89d78d69feaf717c2a71cd6b636e8e36a6cf32391a783f14b83639f859ae497e"
+    "digest": "4d08c695120436025223aba88285f56d8f1c2bca076b2a36b4fd70d5bdbf0a59"
   },
   "swift-xcode-targets/App/AppMain.swift": {
     "captureGroups": 8,

@@ -132,6 +132,7 @@
 
 import type { SwiftWrapperFacts } from './wrapper-facts.js';
 import type { ParsedFile } from 'gitnexus-shared';
+import { swiftArrayDeclarations, swiftTestableModules } from './array-identity.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -227,6 +228,8 @@ export const SWIFT_NAME_FACTS_VERSION = 22;
 export interface SwiftCaptureSideChannel {
   readonly wrappers?: SwiftWrapperFacts;
   readonly kind: 'swift';
+  readonly arrayDeclarations?: ReturnType<typeof swiftArrayDeclarations>;
+  readonly testableModules?: readonly string[];
   readonly nameFacts: {
     readonly version: typeof SWIFT_NAME_FACTS_VERSION;
     /** Null when the file holds a form the facts do not model (`unknown`). */
@@ -2772,6 +2775,32 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
   }
 }
 
+/** Gather the evidence used by indexed receivers separately from the module's
+ * name facts. Missing arrayDeclarations tells the resolver that this file
+ * could contain a shadow it could not inspect. */
+function collectIndexFacts(
+  root: SyntaxNode,
+  unknown: SwiftUnknownDeclarations | undefined,
+): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
+  try {
+    if (
+      root.hasError ||
+      unknown === 'unknown-node' ||
+      unknown === 'failure' ||
+      unknown === 'aliases-lost'
+    )
+      return {};
+    const arrayDeclarations = swiftArrayDeclarations(root);
+    const testableModules = swiftTestableModules(root);
+    return {
+      arrayDeclarations,
+      ...(testableModules.length ? { testableModules } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /** Record the name facts of `filePath` from its syntax tree. Gathering never
  *  throws: a failure leaves the declarations unknown or the uses absent, which
  *  keeps every edge the facts would decide. */
@@ -2800,6 +2829,8 @@ export function recordSwiftNameFacts(
     filePath,
     facts: {
       kind: 'swift',
+      // A malformed declaration can hide an Array/Optional shadow from the index scan.
+      ...collectIndexFacts(root, declared.unknown),
       ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,

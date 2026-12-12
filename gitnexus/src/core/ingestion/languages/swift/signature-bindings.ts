@@ -23,7 +23,9 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { mentionsSwiftTypeParameter } from './array-spelling.js';
 import { nestedParameterBindings } from './nested-bindings.js';
+import { UNRESOLVED_SWIFT_INDEX } from './array-identity.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 
 const NAMED_FUNCTION_NODE_TYPES = new Set([
@@ -32,39 +34,67 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
 ]);
 
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
-  const out: CaptureMatch[] = [];
+  const returnBinding = synthesizeReturnBinding(fnNode);
+  return returnBinding === undefined
+    ? synthesizeParameterBindings(fnNode)
+    : [...synthesizeParameterBindings(fnNode), returnBinding];
+}
 
-  // ── Parameter bindings (anchor in the body for Function-scope landing) ──
+/** Parameter bindings, anchored in the body for Function-scope landing. */
+function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
+  // Bodyless protocol requirements have no Function scope to bind locals into.
+  const bodyNode = fnNode.childForFieldName('body');
+  if (bodyNode === null) return [];
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
-  if (params.length > 0) {
-    const bodyNode = fnNode.childForFieldName('body');
-    // Anchor params inside the body when present; for bodyless protocol
-    // requirements there is no Function scope to bind locals into, so skip.
-    if (bodyNode !== null) {
-      out.push(...nestedParameterBindings(bodyNode, params));
-      for (const p of params) {
-        if (p.type === null || p.name === '') continue;
-        out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
-      }
-    }
+  if (params.length === 0) return [];
+  const genericNames = enclosingTypeParameters(fnNode);
+  const out = nestedParameterBindings(bodyNode, params, genericNames);
+  for (const p of params) {
+    if (p.type === null || p.name === '') continue;
+    const raw = p.rawType ?? p.type;
+    const type = p.isVariadic ? `[${raw}]` : p.type;
+    const declaredSpelling = parameterIndexSpelling(raw, type, p.isVariadic, genericNames);
+    out.push(
+      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, type, declaredSpelling),
+    );
   }
-
-  // ── Return-type binding (function name → return type, hoisted to Module) ──
-  // Only named functions have a name to bind; init/deinit have no return.
-  if (NAMED_FUNCTION_NODE_TYPES.has(fnNode.type)) {
-    const funcName = swiftMethodConfig.extractName?.(fnNode);
-    const returnType = swiftMethodConfig.extractReturnType?.(fnNode);
-    if (
-      funcName !== undefined &&
-      funcName !== '' &&
-      returnType !== undefined &&
-      returnType !== ''
-    ) {
-      out.push(buildBindingMatch(fnNode, '@type-binding.return', funcName, returnType));
-    }
-  }
-
   return out;
+}
+
+/** A generic parameter is resolved in the enclosing declaration, even if a
+ * concrete type elsewhere has the same spelling. */
+function enclosingTypeParameters(fn: SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  for (let node: SyntaxNode | null = fn; node; node = node.parent) {
+    if (!node.type.endsWith('_declaration')) continue;
+    const list = node.namedChildren.find((child) => child.type === 'type_parameters');
+    for (const parameter of list?.namedChildren ?? []) {
+      const identifier = parameter.firstNamedChild;
+      if (identifier?.type === 'type_identifier') names.add(identifier.text);
+    }
+  }
+  return names;
+}
+
+function parameterIndexSpelling(
+  raw: string,
+  type: string,
+  variadic: boolean,
+  genericNames: Set<string>,
+): string | undefined {
+  if (mentionsSwiftTypeParameter(raw, genericNames)) return UNRESOLVED_SWIFT_INDEX;
+  if (variadic) return undefined;
+  return raw === type ? undefined : raw;
+}
+
+/** Function name → return type, hoisted to Module. Only named functions have a
+ *  name to bind; init/deinit have no return. */
+function synthesizeReturnBinding(fnNode: SyntaxNode): CaptureMatch | undefined {
+  if (!NAMED_FUNCTION_NODE_TYPES.has(fnNode.type)) return undefined;
+  const funcName = swiftMethodConfig.extractName?.(fnNode);
+  const returnType = swiftMethodConfig.extractReturnType?.(fnNode);
+  if (!funcName || !returnType) return undefined;
+  return buildBindingMatch(fnNode, '@type-binding.return', funcName, returnType);
 }
 
 function buildBindingMatch(
@@ -72,11 +102,18 @@ function buildBindingMatch(
   sourceTag: '@type-binding.parameter' | '@type-binding.return',
   name: string,
   typeText: string,
+  declaredSpelling?: string,
 ): CaptureMatch {
   const m: Record<string, Capture> = {
     [sourceTag]: nodeToCapture(sourceTag, anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
   };
+  if (declaredSpelling !== undefined)
+    m['@type-binding.declared-spelling'] = syntheticCapture(
+      '@type-binding.declared-spelling',
+      anchorNode,
+      declaredSpelling,
+    );
   return m;
 }
