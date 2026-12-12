@@ -209,6 +209,7 @@ function filesByRouteKey(
       alias: call.hasOmittedBase,
       actual: call.mountedFetchURL,
       method: call.httpMethod,
+      implicit: call.implicitHttpMethod,
       baseMethod: call.underBase ? call.urlBase?.method : undefined,
     });
     if (!routeKeysByUrl.has(key)) {

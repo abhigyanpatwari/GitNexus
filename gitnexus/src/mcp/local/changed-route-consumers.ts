@@ -1,7 +1,7 @@
 import { GLOBAL_NAME_FALLBACK_REASON } from 'gitnexus-shared';
 import { executeParameterized } from '../../core/lbug/pool-adapter.js';
 import { LBUG_ID_PROBE_BATCH_SIZE } from '../../core/lbug/query-batch.js';
-import { chunk, inSeries, mapConcurrent } from '../../lib/utils.js';
+import { chunk, compareCodeUnits, inSeries, mapConcurrent } from '../../lib/utils.js';
 
 export interface ChangedRouteConsumer {
   route: string;
@@ -82,7 +82,7 @@ export async function changedRouteConsumers(
           .map((c) => c.filePath)
           .filter((file) => file !== row.file),
       ),
-    ].sort((a, b) => a.localeCompare(b));
+    ].sort(compareCodeUnits);
     const listed = files.slice(0, remaining);
     if (listed.length < files.length) truncated = true;
     remaining -= listed.length;

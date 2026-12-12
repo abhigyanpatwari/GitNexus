@@ -81,12 +81,13 @@ withTestLbugDB(
       const result = await changedRouteConsumers(
         handle.repoId,
         [SERVICE, HANDLER],
-        async (ids) => new Map([[ids[0], [{ filePath: 'z.js' }, { filePath: 'a.js' }]]]),
+        async (ids) => new Map([[ids[0], [{ filePath: 'a.js' }, { filePath: 'Z.js' }]]]),
         1,
       );
       expect(result.truncated).toBe(true);
       expect(result.consumers).toHaveLength(1);
-      expect(result.consumers[0].callers).toEqual(['a.js']);
+      // Code-unit order keeps the same caller regardless of the host locale.
+      expect(result.consumers[0].callers).toEqual(['Z.js']);
     });
 
     describe('impact: affected_routes', () => {

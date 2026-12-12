@@ -305,6 +305,8 @@ export interface FetchMountEvidence {
   /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
   mountedFetchURL?: string | null;
   httpMethod?: string;
+  /** The transport default can verify a mount but does not narrow ordinary URL matches. */
+  implicitHttpMethod?: true;
 }
 
 /** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
@@ -322,6 +324,7 @@ const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
   hasOmittedBase: true,
   mountedFetchURL: true,
   httpMethod: true,
+  implicitHttpMethod: true,
   urlBase: true,
 };
 const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];

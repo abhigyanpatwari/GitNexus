@@ -46,24 +46,24 @@ function optionName(member: Node): string | null {
   return key.type === 'property_identifier' ? canonicalTypeScriptName(key.text) : plainString(key);
 }
 
-/** The method of the actual fetch call, including the default for absent RequestInit.method. */
-export function fetchRequestMethod(call: Node): string | undefined {
+/** Keep an omitted RequestInit.method distinct from an explicit GET. */
+export function fetchRequestMethod(call: Node): FetchMountEvidence {
   const args = call
     .childForFieldName('arguments')
     ?.namedChildren.filter((child) => child.type !== 'comment');
-  if (!args || args[0]?.type === 'spread_element') return undefined;
+  if (!args || args[0]?.type === 'spread_element') return {};
   const options = args[1];
-  if (!options) return 'GET';
-  if (options.type !== 'object') return undefined;
-  let method = 'GET';
-  for (const member of options.namedChildren.filter((child) => child.type !== 'comment')) {
+  if (options && options.type !== 'object') return {};
+  let httpMethod: string | undefined;
+  for (const member of options?.namedChildren ?? []) {
+    if (member.type === 'comment') continue;
     const name = optionName(member);
-    if (name == null || name === '__proto__') return undefined;
+    if (name == null || name === '__proto__') return {};
     if (name !== 'method') continue;
     const value = member.childForFieldName('value');
     const literal = value && plainString(value);
-    if (!literal) return undefined;
-    method = literal.toUpperCase();
+    if (!literal) return {};
+    httpMethod = literal.toUpperCase();
   }
-  return method;
+  return httpMethod ? { httpMethod } : { httpMethod: 'GET', implicitHttpMethod: true };
 }

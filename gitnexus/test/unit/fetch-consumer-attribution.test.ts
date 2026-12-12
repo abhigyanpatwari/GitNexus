@@ -63,6 +63,38 @@ const reasons = (graph: KnowledgeGraph): string[] =>
   [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
 
 describe('FETCHES consumer attribution (#3644)', () => {
+  it('uses the default method only for mounted routes and respects an explicit GET everywhere', () => {
+    const get = 'GET /api/repos';
+    const post = 'POST /api/repos';
+    const routes = new Map([['/api/repos', [get, post]]]);
+    const implicit = { ...site(3), httpMethod: 'GET', implicitHttpMethod: true as const };
+    const graph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      graph,
+      [implicit, { ...site(4, 'explicit.ts'), httpMethod: 'GET' }],
+      routes,
+    );
+    expect(
+      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([
+      ['File:' + FILE, 'Route:' + get],
+      ['File:' + FILE, 'Route:' + post],
+      ['File:explicit.ts', 'Route:' + get],
+    ]);
+    const mounted = createKnowledgeGraph();
+    processNextjsFetchRoutes(mounted, [implicit], routes, undefined, {
+      urls: routes,
+      methods: new Map([
+        [get, 'GET'],
+        [post, 'POST'],
+      ]),
+      ordinary: new Set(),
+    });
+    expect([...mounted.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:' + get,
+    ]);
+  });
+
   it('selects the most specific path that accepts the request method', () => {
     const graph = createKnowledgeGraph();
     const routes = new Map([

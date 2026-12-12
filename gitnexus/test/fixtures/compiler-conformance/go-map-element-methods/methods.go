@@ -29,3 +29,8 @@ func pointerResult() *Address { return nil }
 func valueResult() Address    { return Address{} }
 func onPointer()              { pointerResult().Pointer() }
 func onValue()                { valueResult().Value() }
+
+// Keep the space after * to exercise the original type spelling.
+type Holder struct{ P * Address }
+
+func viaField(m map[string]Holder) { m["k"].P.Pointer() }

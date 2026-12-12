@@ -412,7 +412,7 @@ export function createFetchWrapperContext(
   lineOffset = 0,
   syntax?: {
     base(template: Node, valueOf: (identifier: Node) => Node | undefined): FetchMountEvidence;
-    method(call: Node): string | undefined;
+    method(call: Node): FetchMountEvidence;
   },
 ): FetchWrapperContext {
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
@@ -1581,7 +1581,7 @@ export function createFetchWrapperContext(
       if (!name) return;
       const argument = readUrl(argumentNode);
       if (argument !== undefined && dependsOnParameter(argument)) {
-        const httpMethod = fetch ? requestMethod?.(call) : undefined;
+        const httpMethod = fetch ? requestMethod?.(call).httpMethod : undefined;
         urlArguments.push({
           callee: { callee: name, target: targetOf(callee) },
           argument,
@@ -2070,9 +2070,9 @@ export function createFetchWrapperContext(
   const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
     if (!requestMethod) return {};
     const callee = unwrap(call.childForFieldName('function'));
-    const httpMethod =
+    const method =
       platformFetch(callee) || directFetchAlias(callee) ? requestMethod(call) : undefined;
-    return { ...syntax?.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
+    return { ...syntax?.base(argument, literalInitializer), ...method };
   };
   const requestArgument = (call: Node) => {
     const first = firstNamed(call.childForFieldName('arguments'));

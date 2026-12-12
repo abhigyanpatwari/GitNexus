@@ -231,7 +231,8 @@ function fieldAddress(
   const binding = fieldOwner && fieldScopes.get(scopes)?.get(fieldOwner)?.typeBindings.get(name);
   if (!binding) return undefined;
   // An explicit pointer field and a promotion through an embedded pointer both supply a dereference.
-  const pointer = (binding.declaredSpelling ?? binding.rawName).startsWith('*');
+  const spelling = (binding.declaredSpelling ?? binding.rawName).trimStart();
+  const pointer = goPointerBaseType(spelling) !== undefined;
   return { binding, lacksAddress: current.lacksAddress && !field.indirect && !pointer };
 }
 
