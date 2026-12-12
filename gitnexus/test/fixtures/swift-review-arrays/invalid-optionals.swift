@@ -9,3 +9,6 @@ func shadowStillOptional(_ xs: [Item]?) {
         xs[0].marker()
     }
 }
+func nestedContainer(_ xs: [Item]??) { xs[0].marker() }
+func oneUnwrap(_ xs: [Item]??) { xs?[0].marker() }
+func nestedElement(_ xs: [Item??]) { xs[0]?.marker() }

@@ -13,6 +13,19 @@ function unwrapsElement(subscript: SyntaxNode): boolean {
   );
 }
 
+// The subscript capture can carry a single unwrap token. A further optional layer
+// requires another unwrap before the array can supply an element.
+function indexedArray(type: string) {
+  const direct = swiftArraySpelling(type);
+  if (direct) return direct;
+  let inner = swiftOptionalSpelling(type);
+  while (inner) {
+    if (swiftArraySpelling(inner.wrapped)) return 'nested-optional' as const;
+    inner = swiftOptionalSpelling(inner.wrapped);
+  }
+  return undefined;
+}
+
 /** Captured only for a direct integer subscript on an unqualified Optional spelling. */
 export interface SwiftNamedOptionalIndex {
   line: number;
@@ -27,12 +40,15 @@ function allowsBoundIndex(
   declared: string,
   record?: (site: SwiftNamedOptionalIndex) => void,
 ): boolean {
-  if (!swiftArraySpelling(declared)) return true;
+  const declaredArray = indexedArray(declared);
+  if (!declaredArray) return true;
   const binding = swiftWrittenBinding(subscript, name);
   // A shadow whose type cannot be read may be anything, so it is not the parameter's array.
   if (binding && !binding.type) return false;
-  const array = swiftArraySpelling(binding?.type?.text ?? declared);
+  const actual = binding?.type?.text;
+  const array = actual && actual !== declared ? indexedArray(actual) : declaredArray;
   if (!array) return true;
+  if (array === 'nested-optional') return false;
   const unwrapsContainer = subscript.children.some(
     (child) => child.type === '?' || child.type === '!',
   );
@@ -44,8 +60,12 @@ function allowsBoundIndex(
       unwrapsContainer,
     });
   }
-  if (array.optional && !unwrapsContainer) return false;
-  return !swiftOptionalSpelling(array.element)?.optional || unwrapsElement(subscript);
+  if (array.requiresUnwrap && !unwrapsContainer) return false;
+  const element = swiftOptionalSpelling(array.element);
+  return (
+    !element?.optional ||
+    (!swiftOptionalSpelling(element.wrapped)?.optional && unwrapsElement(subscript))
+  );
 }
 
 /** A named Array parameter can supply new element evidence only across a

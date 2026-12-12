@@ -1,0 +1,4605 @@
+{
+  "compiler-conformance/python-descriptor-binding": {
+    "driver": "descriptor-binding.py",
+    "sites": 37,
+    "edges": 37,
+    "negativeSites": [
+      {
+        "file": "binding.py",
+        "start": "9:4",
+        "end": "9:17",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "13:4",
+        "end": "13:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "33:4",
+        "end": "33:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "45:11",
+        "end": "45:22",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "61:11",
+        "end": "61:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "65:11",
+        "end": "65:26",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "77:11",
+        "end": "77:29",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "85:11",
+        "end": "85:25",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "31:15",
+        "end": "31:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "31:15",
+        "end": "31:30",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "41:15",
+        "end": "41:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "41:15",
+        "end": "41:36",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "35:15",
+        "end": "35:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "38:15",
+        "end": "38:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "99:4",
+        "end": "99:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "103:4",
+        "end": "103:17",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "127:4",
+        "end": "127:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "131:4",
+        "end": "131:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "135:4",
+        "end": "135:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "139:4",
+        "end": "139:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "149:4",
+        "end": "149:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "153:4",
+        "end": "153:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "161:8",
+        "end": "161:15",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "158:15",
+        "end": "158:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "108:15",
+        "end": "108:34",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "119:15",
+        "end": "119:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "119:15",
+        "end": "119:31",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "129:15",
+        "end": "129:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "129:15",
+        "end": "129:30",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "151:15",
+        "end": "151:34",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "151:15",
+        "end": "151:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "147:15",
+        "end": "147:35",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "147:15",
+        "end": "147:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "116:15",
+        "end": "116:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "144:15",
+        "end": "144:35",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "122:15",
+        "end": "122:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "137:15",
+        "end": "137:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "125:15",
+        "end": "125:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "141:15",
+        "end": "141:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "133:15",
+        "end": "133:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "155:15",
+        "end": "155:34",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "169:4",
+        "end": "169:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "176:4",
+        "end": "176:17",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "200:4",
+        "end": "200:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "204:4",
+        "end": "204:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "208:4",
+        "end": "208:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "212:4",
+        "end": "212:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "216:4",
+        "end": "216:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "220:4",
+        "end": "220:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "224:4",
+        "end": "224:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "228:4",
+        "end": "228:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "186:15",
+        "end": "186:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "186:15",
+        "end": "186:34",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "189:15",
+        "end": "189:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "189:15",
+        "end": "189:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "198:15",
+        "end": "198:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "198:15",
+        "end": "198:35",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "206:15",
+        "end": "206:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "206:15",
+        "end": "206:29",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "210:15",
+        "end": "210:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "210:15",
+        "end": "210:33",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "214:15",
+        "end": "214:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "214:15",
+        "end": "214:35",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "230:15",
+        "end": "230:37",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "230:15",
+        "end": "230:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "183:15",
+        "end": "183:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "192:15",
+        "end": "192:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "195:15",
+        "end": "195:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "202:15",
+        "end": "202:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "226:15",
+        "end": "226:37",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "222:15",
+        "end": "222:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "218:15",
+        "end": "218:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "235:15",
+        "end": "235:34",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "binding.py",
+        "start": "89:11",
+        "end": "89:23",
+        "target": "binding.py#1:0",
+        "reason": "The class attribute holds a function assigned as a value. The index represents the storage declaration without an exact callable target.",
+        "product": "product/descriptor-bindings.ts#records a reason at every rejected call and both accesses to the class-stored function"
+      }
+    ]
+  },
+  "compiler-conformance/python-global-alias": {
+    "entry": "import aliases",
+    "sites": 36,
+    "edges": 21,
+    "negativeSites": [
+      {
+        "file": "aliases.py",
+        "start": "34:4",
+        "end": "34:19",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "99:4",
+        "end": "99:21",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "103:4",
+        "end": "103:23",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "107:4",
+        "end": "107:20",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "167:4",
+        "end": "167:25",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "171:4",
+        "end": "171:32",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "175:4",
+        "end": "175:28",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "179:4",
+        "end": "179:29",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "183:4",
+        "end": "183:28",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "compiler-conformance/python-invocation-signatures": {
+    "entry": "import arguments, descriptors",
+    "sites": 22,
+    "edges": 18,
+    "negativeSites": [
+      {
+        "file": "arguments.py",
+        "start": "49:4",
+        "end": "49:34",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "arguments.py",
+        "start": "19:4",
+        "end": "19:20",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "arguments.py",
+        "start": "26:4",
+        "end": "26:23",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "arguments.py",
+        "start": "33:4",
+        "end": "33:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "arguments.py",
+        "start": "40:4",
+        "end": "40:14",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "2:4",
+        "end": "2:13",
+        "status": "external"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "11:4",
+        "end": "11:13",
+        "status": "external"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "20:4",
+        "end": "20:13",
+        "status": "external"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "33:8",
+        "end": "33:22",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "42:8",
+        "end": "42:22",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "51:8",
+        "end": "51:22",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "62:4",
+        "end": "62:30",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "70:4",
+        "end": "70:13",
+        "status": "external"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "79:4",
+        "end": "79:13",
+        "status": "external"
+      },
+      {
+        "file": "descriptors.py",
+        "start": "86:8",
+        "end": "86:22",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
+  },
+  "compiler-conformance/python-property-accessor-owners": {
+    "entry": "from cache import Cache, VariadicCache, UnicodeCache\nfor cache_type in (Cache, VariadicCache):\n    instance = cache_type()\n    assert instance.item == 42\n    del instance.item\nu = UnicodeCache()\nassert u.café == 42\ndel u.café",
+    "sites": 6,
+    "edges": 6,
+    "negativeSites": [
+      {
+        "file": "cache.py",
+        "start": "10:4",
+        "end": "10:13",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "14:4",
+        "end": "14:17",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "20:4",
+        "end": "20:13",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "24:4",
+        "end": "24:17",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "30:4",
+        "end": "30:13",
+        "status": "external"
+      },
+      {
+        "file": "cache.py",
+        "start": "34:4",
+        "end": "34:18",
+        "status": "external"
+      }
+    ]
+  },
+  "cross-file-binding/py-cross-file": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'src')); from app import run; run()",
+    "sites": 4,
+    "edges": 4
+  },
+  "inline/attributes": {
+    "driver": "inline-attributes.py",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "pkg/model.py",
+        "start": "3:0",
+        "end": "3:10",
+        "status": "external"
+      },
+      {
+        "file": "pkg/model.py",
+        "start": "5:31",
+        "end": "5:58",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/bare-class-call": {
+    "driver": "inline-bare-class-call.py",
+    "sites": 14,
+    "edges": 14,
+    "negativeSites": [
+      {
+        "file": "errors.py",
+        "start": "10:10",
+        "end": "10:22",
+        "status": "external"
+      },
+      {
+        "file": "errors.py",
+        "start": "14:4",
+        "end": "14:16",
+        "status": "external"
+      },
+      {
+        "file": "models.py",
+        "start": "9:0",
+        "end": "9:10",
+        "status": "external"
+      },
+      {
+        "file": "star_shadow.py",
+        "start": "6:11",
+        "end": "6:22",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "conditional.py",
+        "start": "8:11",
+        "end": "8:18",
+        "target": "fast.py#1:0",
+        "reason": "The import selected by try/except can bind one of two classes. CPython took the fast import for this run.",
+        "product": "product/constructors.ts#Python bare class call links to the Class"
+      },
+      {
+        "file": "errors.py",
+        "start": "16:15",
+        "end": "16:20",
+        "target": "errors.py#13:0",
+        "reason": "A classmethod constructs its dynamic cls; a subclass or an inherited call can supply another class.",
+        "product": "product/constructors.ts#Python bare class call links to the Class"
+      }
+    ]
+  },
+  "inline/callable-arguments": {
+    "driver": "inline-callable-arguments.py",
+    "sites": 0,
+    "edges": 0,
+    "negativeSites": [
+      {
+        "file": "callbacks.py",
+        "start": "4:11",
+        "end": "4:24",
+        "status": "external"
+      },
+      {
+        "file": "callbacks.py",
+        "start": "9:4",
+        "end": "9:16",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "callbacks.py",
+        "start": "13:15",
+        "end": "13:28",
+        "status": "external"
+      },
+      {
+        "file": "noncallables.py",
+        "start": "7:11",
+        "end": "7:29",
+        "status": "external"
+      },
+      {
+        "file": "noncallables.py",
+        "start": "11:11",
+        "end": "11:29",
+        "status": "external"
+      },
+      {
+        "file": "noncallables.py",
+        "start": "14:4",
+        "end": "14:17",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "noncallables.py",
+        "start": "17:4",
+        "end": "17:20",
+        "status": "raises",
+        "exception": "NameError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "depends.py",
+        "start": "10:15",
+        "end": "10:30",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "13:29",
+        "end": "13:44",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "16:42",
+        "end": "16:67",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "19:23",
+        "end": "19:49",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "22:28",
+        "end": "22:71",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "25:29",
+        "end": "25:54",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "28:21",
+        "end": "28:38",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "28:46",
+        "end": "28:64",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ],
+    "productCalls": [
+      {
+        "file": "depends.py",
+        "start": "10:23",
+        "end": "10:29",
+        "owner": "depends.py#10:0",
+        "target": "depends.py#4:0",
+        "source": "get_db",
+        "reason": "FastAPI dependency registration links a default to its provider without Python calling that provider while defining the handler.",
+        "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
+      },
+      {
+        "file": "depends.py",
+        "start": "13:37",
+        "end": "13:43",
+        "owner": "depends.py#13:0",
+        "target": "depends.py#4:0",
+        "source": "get_db",
+        "reason": "FastAPI dependency registration links a default to its provider without Python calling that provider while defining the handler.",
+        "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
+      },
+      {
+        "file": "depends.py",
+        "start": "19:42",
+        "end": "19:48",
+        "owner": "depends.py#19:0",
+        "target": "depends.py#4:0",
+        "source": "get_db",
+        "keyword": "dependency",
+        "reason": "FastAPI dependency registration links a keyword argument to its provider without Python calling that provider while defining the handler.",
+        "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
+      },
+      {
+        "file": "depends.py",
+        "start": "22:64",
+        "end": "22:70",
+        "owner": "depends.py#22:0",
+        "target": "depends.py#4:0",
+        "source": "get_db",
+        "keyword": "dependency",
+        "reason": "FastAPI dependency registration links a keyword argument to its provider without Python calling that provider while defining the handler.",
+        "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
+      }
+    ]
+  },
+  "inline/classmethod-alias": {
+    "driver": "inline-classmethod-alias.py",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "11:4",
+        "end": "11:7",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "13:15",
+        "end": "13:27",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "case.py",
+        "start": "15:4",
+        "end": "15:7",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "17:15",
+        "end": "17:31",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "case.py",
+        "start": "19:4",
+        "end": "19:7",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "21:15",
+        "end": "21:33",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "case.py",
+        "start": "23:4",
+        "end": "23:7",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "25:15",
+        "end": "25:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "case.py",
+        "start": "33:4",
+        "end": "33:16",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "37:4",
+        "end": "37:16",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/ctor-field": {
+    "driver": "inline-ctor-field.py",
+    "sites": 22,
+    "edges": 22,
+    "negativeSites": [
+      {
+        "file": "src/app.py",
+        "start": "44:15",
+        "end": "44:30",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "src/app.py",
+        "start": "54:15",
+        "end": "54:30",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "src/app.py",
+        "start": "70:20",
+        "end": "70:34",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "src/app.py",
+        "start": "39:19",
+        "end": "39:28",
+        "target": "src/app.py#25:4",
+        "reason": "The factory parameter lacks a declared class. Its bound method is known only after supplying this particular Factory instance.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver typing refuses a dotted callee"
+      },
+      {
+        "file": "src/app.py",
+        "start": "59:19",
+        "end": "59:34",
+        "target": "src/app.py#28:4",
+        "reason": "The factory parameter lacks a declared class. Its bound method is known only after supplying this particular Factory instance.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver typing refuses a dotted callee"
+      },
+      {
+        "file": "src/app.py",
+        "start": "64:15",
+        "end": "64:31",
+        "target": "src/app.py#7:4",
+        "reason": "The unannotated factory returns Outer at runtime. The field binding has no statically proven return class.",
+        "product": "product/constructor-field-receiver.ts#Python constructor-field receiver typing refuses a dotted callee"
+      }
+    ]
+  },
+  "inline/decorator-shadow": {
+    "driver": "inline-decorator-shadow.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "11:4",
+        "end": "11:13",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "13:15",
+        "end": "13:32",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "case.py",
+        "start": "15:4",
+        "end": "15:19",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "17:15",
+        "end": "17:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "case.py",
+        "start": "19:4",
+        "end": "19:20",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "21:15",
+        "end": "21:37",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "case.py",
+        "start": "23:4",
+        "end": "23:7",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "25:15",
+        "end": "25:37",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
+  },
+  "inline/dotted-ns": {
+    "driver": "inline-dotted-ns.py",
+    "sites": 8,
+    "edges": 8
+  },
+  "inline/forward-annotations": {
+    "driver": "inline-forward-annotations.py",
+    "sites": 22,
+    "edges": 22,
+    "negativeSites": [
+      {
+        "file": "service.py",
+        "start": "2:4",
+        "end": "2:16",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "9:4",
+        "end": "9:17",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "service.py",
+        "start": "4:15",
+        "end": "4:20",
+        "target": "service.py#1:0",
+        "reason": "A classmethod constructs its dynamic cls; a subclass or an inherited call can supply another class.",
+        "product": "product/annotations.ts#Python forward-referenced parameter and return annotations"
+      }
+    ]
+  },
+  "inline/global-writes": {
+    "driver": "inline-global-writes.py",
+    "sites": 21,
+    "edges": 15,
+    "negativeSites": [
+      {
+        "file": "typed.py",
+        "start": "6:26",
+        "end": "6:34",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "receiver.py",
+        "start": "13:4",
+        "end": "13:18",
+        "target": "receiver.py#2:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps receiver typing fail-closed for a global that a function rebinds"
+      },
+      {
+        "file": "receiver.py",
+        "start": "13:4",
+        "end": "13:18",
+        "target": "receiver.py#5:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps receiver typing fail-closed for a global that a function rebinds"
+      },
+      {
+        "file": "typed.py",
+        "start": "16:4",
+        "end": "16:16",
+        "target": "receiver.py#2:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps a declared type but withholds alias and walrus inference for global writes"
+      },
+      {
+        "file": "typed.py",
+        "start": "18:4",
+        "end": "18:17",
+        "target": "receiver.py#2:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps a declared type but withholds alias and walrus inference for global writes"
+      },
+      {
+        "file": "typed.py",
+        "start": "20:4",
+        "end": "20:15",
+        "target": "receiver.py#2:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps a declared type but withholds alias and walrus inference for global writes"
+      },
+      {
+        "file": "typed.py",
+        "start": "16:4",
+        "end": "16:16",
+        "target": "receiver.py#5:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps a declared type but withholds alias and walrus inference for global writes"
+      },
+      {
+        "file": "typed.py",
+        "start": "18:4",
+        "end": "18:17",
+        "target": "receiver.py#5:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps a declared type but withholds alias and walrus inference for global writes"
+      },
+      {
+        "file": "typed.py",
+        "start": "20:4",
+        "end": "20:15",
+        "target": "receiver.py#5:4",
+        "reason": "A global writer can change the receiver between calls. The driver visits both declaration identities before and after the write.",
+        "product": "product/value-references.ts#keeps a declared type but withholds alias and walrus inference for global writes"
+      }
+    ]
+  },
+  "inline/implicit-self-return": {
+    "driver": "inline-implicit-self-return.py",
+    "sites": 53,
+    "edges": 52,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "18:11",
+        "end": "18:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "47:11",
+        "end": "47:26",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "50:11",
+        "end": "50:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "53:11",
+        "end": "53:35",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "56:12",
+        "end": "56:27",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "75:4",
+        "end": "75:25",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "members.py",
+        "start": "13:4",
+        "end": "13:13",
+        "status": "external"
+      },
+      {
+        "file": "members.py",
+        "start": "15:4",
+        "end": "15:18",
+        "status": "external"
+      },
+      {
+        "file": "members.py",
+        "start": "20:4",
+        "end": "20:13",
+        "status": "external"
+      },
+      {
+        "file": "members.py",
+        "start": "22:4",
+        "end": "22:19",
+        "status": "external"
+      },
+      {
+        "file": "members.py",
+        "start": "31:4",
+        "end": "31:13",
+        "status": "external"
+      },
+      {
+        "file": "members.py",
+        "start": "40:4",
+        "end": "40:16",
+        "status": "external"
+      },
+      {
+        "file": "negatives.py",
+        "start": "20:4",
+        "end": "20:16",
+        "status": "external"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "47:11",
+        "end": "47:33",
+        "reason": "The inner invocation fails Python argument binding. CPython never receives a value on which to call done.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "50:11",
+        "end": "50:35",
+        "reason": "The inner invocation fails Python argument binding. CPython never receives a value on which to call done.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "53:11",
+        "end": "53:42",
+        "reason": "The inner invocation fails Python argument binding. CPython never receives a value on which to call done.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "57:11",
+        "end": "57:23",
+        "reason": "The inner invocation fails Python argument binding. CPython never receives a value on which to call done.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "76:4",
+        "end": "76:25",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "76:4",
+        "end": "76:16",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["negatives.py#21:4"]
+      },
+      {
+        "file": "app.py",
+        "start": "77:4",
+        "end": "77:37",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "77:4",
+        "end": "77:28",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["negatives.py#29:4"]
+      },
+      {
+        "file": "app.py",
+        "start": "77:4",
+        "end": "77:13",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["negatives.py#28:0"]
+      },
+      {
+        "file": "app.py",
+        "start": "77:20",
+        "end": "77:27",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["negatives.py#1:0"]
+      },
+      {
+        "file": "app.py",
+        "start": "78:4",
+        "end": "78:29",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "app.py",
+        "start": "78:4",
+        "end": "78:20",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["negatives.py#34:4"]
+      },
+      {
+        "file": "app.py",
+        "start": "78:4",
+        "end": "78:13",
+        "reason": "The preceding Gen().step().finish() raises AttributeError. The driver also evaluates the later negative receiver forms independently.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["negatives.py#28:0"]
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "21:11",
+        "end": "21:28",
+        "target": "members.py#2:4",
+        "reason": "A property returns a callable instance. The result of that indirect invocation has no proven static type.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "app.py",
+        "start": "24:11",
+        "end": "24:34",
+        "target": "members.py#44:4",
+        "reason": "The unbound Base method returns the explicit Sub argument. The static receiver-relative result is uncertain.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "app.py",
+        "start": "28:11",
+        "end": "28:19",
+        "target": "members.py#44:4",
+        "reason": "The assignment stores an unbound Base method result; the implicit receiver type does not establish Sub.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "app.py",
+        "start": "31:11",
+        "end": "31:24",
+        "target": "members.py#37:4",
+        "reason": "A class-valued parameter can identify another class at runtime. The method and its result are conservative.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "app.py",
+        "start": "31:11",
+        "end": "31:31",
+        "target": "members.py#44:4",
+        "reason": "A class-valued parameter can identify another class at runtime. The method and its result are conservative.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "app.py",
+        "start": "41:11",
+        "end": "41:25",
+        "target": "members.py#37:4",
+        "reason": "The grouped constructor receiver is not proven for the intermediate step.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "members.py",
+        "start": "41:44",
+        "end": "41:66",
+        "target": "members.py#44:4",
+        "reason": "A classmethod calls an unbound instance method with an explicit receiver. The chained result type is uncertain.",
+        "product": "product/implicit-self-return.ts#Python implicit `return self` fluent chains"
+      },
+      {
+        "file": "app.py",
+        "start": "74:4",
+        "end": "74:28",
+        "target": "negatives.py#6:4",
+        "reason": "Maybe.step returns self only on one branch; a different input yields None.",
+        "product": "product/implicit-self-return.ts#leaves the result untyped when the method may return something else"
+      }
+    ]
+  },
+  "inline/intermediate-subtype": {
+    "driver": "inline-intermediate-subtype.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "worker.py",
+        "start": "3:15",
+        "end": "3:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/known-decorators": {
+    "driver": "inline-known-decorators.py",
+    "sites": 6,
+    "edges": 6,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "5:4",
+        "end": "5:23",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "9:4",
+        "end": "9:20",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "17:4",
+        "end": "17:13",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "24:4",
+        "end": "24:17",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "31:4",
+        "end": "31:13",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "35:4",
+        "end": "35:18",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "55:15",
+        "end": "55:30",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "58:4",
+        "end": "58:13",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "66:8",
+        "end": "66:30",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "case.py",
+        "start": "49:8",
+        "end": "49:30",
+        "reason": "The WrappedGetter class body evaluates @custom, which is intentionally unbound, so CPython raises NameError before creating the getter or its subsequent setter.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "case.py",
+        "start": "42:4",
+        "end": "42:11",
+        "reason": "The WrappedGetter class body evaluates @custom, which is intentionally unbound, so CPython raises NameError before creating the getter or its subsequent setter.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "case.py",
+        "start": "43:4",
+        "end": "43:13",
+        "reason": "The WrappedGetter class body evaluates @custom, which is intentionally unbound, so CPython raises NameError before creating the getter or its subsequent setter.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "case.py",
+        "start": "47:4",
+        "end": "47:17",
+        "reason": "The WrappedGetter class body evaluates @custom, which is intentionally unbound, so CPython raises NameError before creating the getter or its subsequent setter.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ],
+    "declines": [
+      {
+        "file": "case.py",
+        "start": "64:4",
+        "end": "64:19",
+        "target": "case.py#54:4",
+        "reason": "The assignment replaces the property with an instance of a custom descriptor. Its setter is a dynamic decorator.",
+        "product": "product/mixin-dispatch.ts#keeps proven property accessors while declining unverified decorator names"
+      },
+      {
+        "file": "case.py",
+        "start": "7:15",
+        "end": "7:37",
+        "target": "case.py#13:4",
+        "reason": "The static receiver proof deliberately stops at an unverified decorator. The unwrapped method still runs for this object.",
+        "product": "product/mixin-dispatch.ts#keeps proven property accessors while declining unverified decorator names"
+      },
+      {
+        "file": "case.py",
+        "start": "11:15",
+        "end": "11:37",
+        "target": "case.py#14:4",
+        "reason": "The static receiver proof deliberately stops at an unverified decorator. The unwrapped method still runs for this object.",
+        "product": "product/mixin-dispatch.ts#keeps proven property accessors while declining unverified decorator names"
+      }
+    ]
+  },
+  "inline/large-cache": {
+    "entry": "import ascii_app, utf8_app; ascii_app.create_ascii_user(); utf8_app.create_utf8_user()",
+    "sites": 4,
+    "edges": 4
+  },
+  "inline/local-typing": {
+    "driver": "inline-union-local-typing.py",
+    "sites": 0,
+    "edges": 0,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "8:44",
+        "end": "8:54",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/missing-subtype": {
+    "driver": "inline-missing-subtype.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "3:15",
+        "end": "3:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/module-accessors": {
+    "driver": "inline-module-accessors.py",
+    "sites": 43,
+    "edges": 40,
+    "negativeSites": [
+      {
+        "file": "pkg/conditional.py",
+        "start": "17:12",
+        "end": "17:18",
+        "status": "external"
+      },
+      {
+        "file": "pkg/conditional.py",
+        "start": "18:4",
+        "end": "18:14",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/conditional.py",
+        "start": "22:9",
+        "end": "22:28",
+        "status": "external"
+      },
+      {
+        "file": "pkg/conditional.py",
+        "start": "23:14",
+        "end": "23:28",
+        "status": "external"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "3:13",
+        "end": "3:21",
+        "status": "external"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "15:4",
+        "end": "15:19",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "17:4",
+        "end": "17:22",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "23:8",
+        "end": "23:14",
+        "status": "external"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "24:4",
+        "end": "24:14",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "26:8",
+        "end": "26:14",
+        "status": "external"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "27:4",
+        "end": "27:14",
+        "status": "external"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "3:4",
+        "end": "3:9",
+        "status": "external"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "5:4",
+        "end": "5:14",
+        "status": "raises",
+        "exception": "UnboundLocalError"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "9:8",
+        "end": "9:16",
+        "status": "external"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "10:4",
+        "end": "10:14",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "14:4",
+        "end": "14:14",
+        "status": "raises",
+        "exception": "UnboundLocalError"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "16:4",
+        "end": "16:14",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "23:4",
+        "end": "23:9",
+        "status": "raises",
+        "exception": "UnboundLocalError"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "28:8",
+        "end": "28:16",
+        "status": "external"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "29:4",
+        "end": "29:14",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "35:4",
+        "end": "35:13",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "pkg/unsupported.py",
+        "start": "7:4",
+        "end": "7:20",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/unsupported.py",
+        "start": "10:4",
+        "end": "10:14",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "pkg/values.py",
+        "start": "1:9",
+        "end": "1:17",
+        "status": "external"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "pkg/conditional.py",
+        "start": "24:12",
+        "end": "24:20",
+        "reason": "The unconditional raise RuntimeError() precedes this assignment inside suppress(). Control resumes after the with block.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["pkg/conditional.py#4:0"]
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "18:4",
+        "end": "18:30",
+        "reason": "The preceding rebound().target() raises AttributeError on object() before this statement in rejected_callers can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "18:4",
+        "end": "18:21",
+        "reason": "The preceding rebound().target() raises AttributeError on object() before this statement in rejected_callers can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["pkg/rejected.py#5:0"]
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "19:4",
+        "end": "19:28",
+        "reason": "The preceding rebound().target() raises AttributeError on object() before this statement in rejected_callers can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "19:4",
+        "end": "19:19",
+        "reason": "The preceding rebound().target() raises AttributeError on object() before this statement in rejected_callers can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "20:8",
+        "end": "20:17",
+        "reason": "The preceding rebound().target() raises AttributeError on object() before this statement in rejected_callers can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["pkg/rejected.py#1:0"]
+      },
+      {
+        "file": "pkg/rejected.py",
+        "start": "21:4",
+        "end": "21:14",
+        "reason": "The preceding rebound().target() raises AttributeError on object() before this statement in rejected_callers can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "6:8",
+        "end": "6:13",
+        "reason": "A reference to a later function-local binding raises UnboundLocalError before this outer call or subsequent assignment.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["pkg/user.py#1:0"]
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "23:4",
+        "end": "23:18",
+        "reason": "A reference to a later function-local binding raises UnboundLocalError before this outer call or subsequent assignment.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "24:10",
+        "end": "24:18",
+        "reason": "A reference to a later function-local binding raises UnboundLocalError before this outer call or subsequent assignment.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "35:4",
+        "end": "35:22",
+        "reason": "The function named missing is nested inside unrelated. The bare lookup of missing raises NameError before the outer target() call.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ],
+    "declines": [
+      {
+        "file": "pkg/conditional.py",
+        "start": "25:4",
+        "end": "25:14",
+        "target": "pkg/facade.py#1:0",
+        "reason": "The accessor assignment has two control-flow paths. Module identity depends on which path executes.",
+        "product": "product/module-accessors.ts#declines conditional assignment proofs without treating a last-branch built-in as external"
+      },
+      {
+        "file": "pkg/shadows.py",
+        "start": "3:4",
+        "end": "3:18",
+        "target": "pkg/decoy.py#1:0",
+        "reason": "The unannotated accessor argument is an external driver callable; the nested module return cannot be established from the fixture.",
+        "product": "product/module-accessors.ts#resolves direct, assigned, imported and aliased module accessors by lexical identity"
+      },
+      {
+        "file": "pkg/conditional.py",
+        "start": "12:4",
+        "end": "12:14",
+        "target": "pkg/decoy.py#1:0",
+        "reason": "The accessor assignment has two control-flow paths. Module identity depends on which path executes.",
+        "product": "product/module-accessors.ts#declines conditional assignment proofs without treating a last-branch built-in as external"
+      },
+      {
+        "file": "pkg/conditional.py",
+        "start": "12:4",
+        "end": "12:14",
+        "target": "pkg/facade.py#1:0",
+        "reason": "The accessor assignment has two control-flow paths. Module identity depends on which path executes.",
+        "product": "product/module-accessors.ts#declines conditional assignment proofs without treating a last-branch built-in as external"
+      },
+      {
+        "file": "pkg/conditional.py",
+        "start": "18:4",
+        "end": "18:14",
+        "target": "pkg/facade.py#1:0",
+        "reason": "The accessor assignment has two control-flow paths. Module identity depends on which path executes.",
+        "product": "product/module-accessors.ts#declines conditional assignment proofs without treating a last-branch built-in as external"
+      },
+      {
+        "file": "pkg/unsupported.py",
+        "start": "7:4",
+        "end": "7:20",
+        "target": "pkg/facade.py#1:0",
+        "reason": "The accessor returns either a module or None. The driver observes the call and the failing alternative.",
+        "product": "product/module-accessors.ts#records each unsupported direct and assigned call once, excluding property accesses"
+      },
+      {
+        "file": "pkg/unsupported.py",
+        "start": "10:4",
+        "end": "10:14",
+        "target": "pkg/facade.py#1:0",
+        "reason": "The accessor returns either a module or None. The driver observes the call and the failing alternative.",
+        "product": "product/module-accessors.ts#records each unsupported direct and assigned call once, excluding property accesses"
+      }
+    ]
+  },
+  "inline/namespace-factory": {
+    "entry": "import callers; from billing import views; from pkg import b; b.make(); callers.submodule_import(); callers.submodule_import_inline(); views.producer_spelled_return(); views.local_order()",
+    "sites": 11,
+    "edges": 11,
+    "declines": [
+      {
+        "file": "billing/views.py",
+        "start": "7:11",
+        "end": "7:23",
+        "target": "shop/models.py#2:4",
+        "reason": "The producer annotation names a module spelled the same way in the consumer but bound to a different file.",
+        "product": "product/receiver-types.ts#records the undecided receivers as dropped sites"
+      }
+    ]
+  },
+  "inline/namespace-semantics": {
+    "driver": "inline-namespace-semantics.py",
+    "sites": 36,
+    "edges": 36,
+    "negativeSites": [
+      {
+        "file": "all_extend_call.py",
+        "start": "2:0",
+        "end": "2:33",
+        "status": "external"
+      },
+      {
+        "file": "all_star.py",
+        "start": "13:11",
+        "end": "13:28",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "app.py",
+        "start": "17:11",
+        "end": "17:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "25:11",
+        "end": "25:31",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "44:11",
+        "end": "44:22",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "50:11",
+        "end": "50:22",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "59:11",
+        "end": "59:22",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "62:11",
+        "end": "62:22",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "65:11",
+        "end": "65:24",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "68:11",
+        "end": "68:29",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "74:15",
+        "end": "74:33",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "app.py",
+        "start": "82:15",
+        "end": "82:27",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "91:11",
+        "end": "91:23",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "101:11",
+        "end": "101:23",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "module_rebinding.py",
+        "start": "4:11",
+        "end": "4:23",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "47:11",
+        "end": "47:22",
+        "reason": "The immediately preceding import of unavailable fails with ModuleNotFoundError before this method lookup.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "29:11",
+        "end": "29:35",
+        "target": "origin.py#1:0",
+        "reason": "__all__ is imported from another module. The static wildcard-export pass cannot prove its contents.",
+        "product": "product/namespace-semantics.ts#filters private names and declines an imported module-level __all__ through every hop"
+      },
+      {
+        "file": "app.py",
+        "start": "87:11",
+        "end": "87:23",
+        "target": "class_target.py#1:0",
+        "reason": "Conflicting namespace imports share a name; execution order or the condition determines the eventual receiver.",
+        "product": "product/namespace-semantics.ts#suppresses conflicting imports in module and function scopes regardless of order"
+      },
+      {
+        "file": "app.py",
+        "start": "95:11",
+        "end": "95:23",
+        "target": "module_target.py#1:0",
+        "reason": "Conflicting namespace imports share a name; execution order or the condition determines the eventual receiver.",
+        "product": "product/namespace-semantics.ts#suppresses conflicting imports in module and function scopes regardless of order"
+      },
+      {
+        "file": "module_rebinding_reverse.py",
+        "start": "4:11",
+        "end": "4:23",
+        "target": "module_target.py#1:0",
+        "reason": "Conflicting namespace imports share a name; execution order or the condition determines the eventual receiver.",
+        "product": "product/namespace-semantics.ts#suppresses conflicting imports in module and function scopes regardless of order"
+      },
+      {
+        "file": "all_star.py",
+        "start": "19:11",
+        "end": "19:28",
+        "target": "all_computed.py#3:0",
+        "reason": "The wildcard export list is computed, modified, or conditional; the static export inventory cannot prove this binding.",
+        "product": "product/namespace-semantics.ts#binds exactly the names of a literal __all__ through a star import"
+      },
+      {
+        "file": "all_star.py",
+        "start": "21:11",
+        "end": "21:26",
+        "target": "all_extend_call.py#3:0",
+        "reason": "The wildcard export list is computed, modified, or conditional; the static export inventory cannot prove this binding.",
+        "product": "product/namespace-semantics.ts#binds exactly the names of a literal __all__ through a star import"
+      },
+      {
+        "file": "all_star.py",
+        "start": "23:11",
+        "end": "23:31",
+        "target": "all_conditional.py#3:0",
+        "reason": "The wildcard export list is computed, modified, or conditional; the static export inventory cannot prove this binding.",
+        "product": "product/namespace-semantics.ts#binds exactly the names of a literal __all__ through a star import"
+      },
+      {
+        "file": "app.py",
+        "start": "101:11",
+        "end": "101:23",
+        "target": "module_target.py#1:0",
+        "reason": "Conflicting namespace imports share a name; execution order or the condition determines the eventual receiver.",
+        "product": "product/namespace-semantics.ts#suppresses conflicting imports in module and function scopes regardless of order"
+      },
+      {
+        "file": "app.py",
+        "start": "107:11",
+        "end": "107:23",
+        "target": "class_target.py#1:0",
+        "reason": "Conflicting namespace imports share a name; execution order or the condition determines the eventual receiver.",
+        "product": "product/namespace-semantics.ts#suppresses conflicting imports in module and function scopes regardless of order"
+      },
+      {
+        "file": "app.py",
+        "start": "107:11",
+        "end": "107:23",
+        "target": "module_target.py#1:0",
+        "reason": "Conflicting namespace imports share a name; execution order or the condition determines the eventual receiver.",
+        "product": "product/namespace-semantics.ts#suppresses conflicting imports in module and function scopes regardless of order"
+      }
+    ]
+  },
+  "inline/ns-shadow": {
+    "driver": "inline-ns-shadow.py",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "caller_dotted.py",
+        "start": "7:11",
+        "end": "7:33",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "caller_dotted.py",
+        "start": "10:10",
+        "end": "10:18",
+        "status": "external"
+      },
+      {
+        "file": "caller_dotted.py",
+        "start": "11:11",
+        "end": "11:33",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "caller_single.py",
+        "start": "7:11",
+        "end": "7:33",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "caller_single.py",
+        "start": "10:13",
+        "end": "10:21",
+        "status": "external"
+      },
+      {
+        "file": "caller_single.py",
+        "start": "11:11",
+        "end": "11:33",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/package-ownership": {
+    "driver": "inline-package-ownership.py",
+    "sites": 6,
+    "edges": 6,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "9:11",
+        "end": "9:30",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/prefix": {
+    "entry": "import caller; caller.uses_leaf(); caller.uses_mid(); caller.uses_root()",
+    "sites": 3,
+    "edges": 3
+  },
+  "inline/read-limits": {
+    "entry": "import global_write, import_rebound, rebound, sibling; global_write.mutate(); global_write.global_reader(); import_rebound.imported_reader(); rebound.same_file_reader(); sibling.Siblings().sibling_reader()",
+    "sites": 0,
+    "edges": 0
+  },
+  "inline/read-positions": {
+    "driver": "inline-read-positions.py",
+    "sites": 0,
+    "edges": 0,
+    "negativeSites": [
+      {
+        "file": "reads.py",
+        "start": "17:4",
+        "end": "17:20",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "reads.py",
+        "start": "20:4",
+        "end": "20:28",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "shadows.py",
+        "start": "11:39",
+        "end": "11:47",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/reexport-visibility": {
+    "driver": "inline-reexport-visibility.py",
+    "sites": 13,
+    "edges": 13,
+    "negativeSites": [
+      {
+        "file": "consumer.py",
+        "start": "16:11",
+        "end": "16:25",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "consumer.py",
+        "start": "19:11",
+        "end": "19:27",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "consumer.py",
+        "start": "22:11",
+        "end": "22:22",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "consumer.py",
+        "start": "25:11",
+        "end": "25:24",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "consumer.py",
+        "start": "28:11",
+        "end": "28:28",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "consumer.py",
+        "start": "31:11",
+        "end": "31:23",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "inner.py",
+        "start": "15:11",
+        "end": "15:23",
+        "status": "raises",
+        "exception": "NameError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "consumer.py",
+        "start": "28:11",
+        "end": "28:35",
+        "reason": "CPython raises AttributeError looking for private.Service, a class-local import; the chained work() is never evaluated.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "inline/root-precedence": {
+    "entry": "from backend.routers.cron import handler; handler()",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/sealed-factory": {
+    "entry": "from callers import inline_alias; inline_alias()",
+    "sites": 3,
+    "edges": 3
+  },
+  "inline/self-parent": {
+    "entry": "from case import Child; Child().call()",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/self-provenance": {
+    "driver": "inline-self-provenance.py",
+    "sites": 46,
+    "edges": 44,
+    "unexecuted": [
+      {
+        "file": "nested.py",
+        "start": "22:8",
+        "end": "22:32",
+        "reason": "Constructing RBase in rebinds reads the still-unbound enclosing Self while evaluating its eager annotation. NameError prevents this nested function from being created.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested.py",
+        "start": "22:8",
+        "end": "22:23",
+        "reason": "Constructing RBase in rebinds reads the still-unbound enclosing Self while evaluating its eager annotation. NameError prevents this nested function from being created.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["nested.py#11:8"]
+      },
+      {
+        "file": "nested.py",
+        "start": "22:8",
+        "end": "22:16",
+        "reason": "Constructing RBase in rebinds reads the still-unbound enclosing Self while evaluating its eager annotation. NameError prevents this nested function from being created.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["nested.py#17:4"]
+      }
+    ],
+    "declines": [
+      {
+        "file": "spaced_control.py",
+        "start": "13:4",
+        "end": "13:27",
+        "target": "shapes.py#2:4",
+        "reason": "The producer spells its project class with a spaced module qualifier. The static result does not prove which project class is returned.",
+        "product": "product/annotations.ts#Python `-> Self` provenance and receiver-relative results"
+      }
+    ]
+  },
+  "inline/src-layout": {
+    "driver": "inline-src-layout.py",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "scripts/run.py",
+        "start": "2:0",
+        "end": "2:25",
+        "status": "external"
+      },
+      {
+        "file": "scripts/run.py",
+        "start": "6:4",
+        "end": "6:21",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/stacked-staticmethod": {
+    "entry": "from case import Mixin, Service; Mixin.dispatch(Service())",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "9:4",
+        "end": "9:17",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/suffix-determinism": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'lib')); from app.main import boot; boot()",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/suffix-determinism-rev": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'lib')); from app.main import boot; boot()",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/suffix-lex-rev": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'alpha')); from app.main import boot; boot()",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/suffix-lex-tiebreak": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'alpha')); from app.main import boot; boot()",
+    "sites": 1,
+    "edges": 1
+  },
+  "inline/union-bare-reassignment": {
+    "driver": "inline-union-bare-reassignment.py",
+    "sites": 2,
+    "edges": 2,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "17:34",
+        "end": "17:42",
+        "target": "app.py#8:4",
+        "reason": "Replacement.__class_getitem__ returns Other. Calling the probe on Other reaches Other.step, but the rebound constructor supplies no statically supported union.",
+        "product": "product/union-inline.ts#links only the annotation evaluated before the reassignment"
+      }
+    ]
+  },
+  "inline/union-bracket-whitespace": {
+    "driver": "inline-union-bracket-whitespace.py",
+    "sites": 11,
+    "edges": 11,
+    "negativeSites": [
+      {
+        "file": "declined.py",
+        "start": "3:36",
+        "end": "3:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "probes.py",
+        "start": "15:62",
+        "end": "15:70",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/union-rebound": {
+    "driver": "inline-union-rebound.py",
+    "sites": 5,
+    "edges": 5,
+    "negativeSites": [
+      {
+        "file": "before_0.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_10.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_3.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_6.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_7.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_8.py",
+        "start": "10:5",
+        "end": "10:34",
+        "status": "external"
+      },
+      {
+        "file": "before_8.py",
+        "start": "12:34",
+        "end": "12:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_0.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_10.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_3.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_6.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_7.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_8.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_8.py",
+        "start": "14:5",
+        "end": "14:34",
+        "status": "external"
+      },
+      {
+        "file": "quoted_0.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_10.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_3.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_6.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_7.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_8.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_8.py",
+        "start": "12:5",
+        "end": "12:34",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "quoted_1.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_1.py#7:4",
+        "reason": "The replacement function cannot be subscripted (TypeError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after def"
+      },
+      {
+        "file": "quoted_2.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_2.py#7:4",
+        "reason": "The replacement class cannot be subscripted (TypeError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after class"
+      },
+      {
+        "file": "quoted_4.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_4.py#7:4",
+        "reason": "The annotation looks up an explicitly deleted name (NameError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after del"
+      },
+      {
+        "file": "quoted_9.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_9.py#7:4",
+        "reason": "The except clause has cleared its exception variable (NameError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after except target"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "before_1.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The replacement function cannot be subscripted (TypeError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_2.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The replacement class cannot be subscripted (TypeError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_4.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The annotation looks up an explicitly deleted name (NameError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_5.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The augmented assignment to typing.Union raises TypeError during module import. CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_9.py",
+        "start": "14:34",
+        "end": "14:40",
+        "reason": "The except clause has cleared its exception variable (NameError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_1.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The replacement function cannot be subscripted (TypeError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_2.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The replacement class cannot be subscripted (TypeError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_4.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The annotation looks up an explicitly deleted name (NameError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_5.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The augmented assignment to typing.Union raises TypeError during module import. CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_9.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The except clause has cleared its exception variable (NameError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "quoted_5.py",
+        "start": "9:36",
+        "end": "9:42",
+        "reason": "The augmented assignment to typing.Union raises TypeError during module import. CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "inline/union-shadows": {
+    "driver": "inline-union-shadows.py",
+    "sites": 19,
+    "edges": 19,
+    "negativeSites": [
+      {
+        "file": "case_6.py",
+        "start": "15:46",
+        "end": "15:52",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "case_7.py",
+        "start": "17:46",
+        "end": "17:52",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/union-stored-field-position": {
+    "driver": "inline-union-stored-field-position.py",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "body_before.py",
+        "start": "9:25",
+        "end": "9:38",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "named_before.py",
+        "start": "8:25",
+        "end": "8:38",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "param_before.py",
+        "start": "8:25",
+        "end": "8:38",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/union-write-above-import": {
+    "driver": "inline-union-write-above-import.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "helper_write.py",
+        "start": "10:40",
+        "end": "10:46",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "module_write.py",
+        "start": "9:40",
+        "end": "9:46",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/unknown-base": {
+    "driver": "inline-unknown-base.py",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "5:15",
+        "end": "5:26",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "case.py",
+        "start": "5:15",
+        "end": "5:26",
+        "target": "case.py#8:4",
+        "reason": "An implementation outside the fixture precedes First in the MRO. One driver dependency supplies that method and another leaves lookup to First.",
+        "product": "product/mixin-dispatch.ts#keeps an unindexed earlier base unresolved while retaining direct overrides"
+      }
+    ]
+  },
+  "inline/unknown-tail": {
+    "driver": "inline-unknown-base.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "case.py",
+        "start": "5:15",
+        "end": "5:26",
+        "status": "external"
+      },
+      {
+        "file": "case.py",
+        "start": "5:15",
+        "end": "5:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/unproven-subtype": {
+    "driver": "inline-unproven-subtype.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "worker.py",
+        "start": "4:15",
+        "end": "4:26",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "worker.py",
+        "start": "9:4",
+        "end": "9:7",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/value-references": {
+    "driver": "inline-value-references.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "16:17",
+        "end": "16:45",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "19:11",
+        "end": "19:35",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "19:16",
+        "end": "19:34",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "25:11",
+        "end": "25:42",
+        "status": "external"
+      }
+    ]
+  },
+  "inline/vendored-django": {
+    "driver": "inline-vendored-django.py",
+    "sites": 0,
+    "edges": 0,
+    "unexecuted": [
+      {
+        "file": "app/main.py",
+        "start": "4:4",
+        "end": "4:13",
+        "reason": "The module-level django.urls import fails before the definition of boot. Putting vendor on sys.path would change the import-resolution case.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "lang-resolution/python-abstract-dispatch": {
+    "entry": "from app import process; process()",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "base.py",
+        "start": "4:4",
+        "end": "4:19",
+        "status": "external"
+      },
+      {
+        "file": "base.py",
+        "start": "8:4",
+        "end": "8:19",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-alias-imports": {
+    "entry": "from app import main; main()",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-aliased-package-reexport": {
+    "entry": "from app import combo, reex; combo.combo_caller(); reex.reexport_pkg_caller()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-ambiguous": {
+    "driver": "ambiguous.py",
+    "sites": 0,
+    "edges": 0
+  },
+  "lang-resolution/python-ancestor-import": {
+    "driver": "ancestor-import.py",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "backend/middleware.py",
+        "start": "3:12",
+        "end": "3:43",
+        "status": "external"
+      },
+      {
+        "file": "backend/middleware.py",
+        "start": "5:15",
+        "end": "5:27",
+        "status": "external"
+      },
+      {
+        "file": "backend/middleware.py",
+        "start": "6:11",
+        "end": "6:40",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-assignment-chain": {
+    "entry": "from app import process; process()",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-bare-import": {
+    "driver": "bare-import.py",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-call-result-binding": {
+    "entry": "from app import process_user; process_user()",
+    "sites": 3,
+    "edges": 3
+  },
+  "lang-resolution/python-callable-alternatives": {
+    "driver": "callable-alternatives.py",
+    "sites": 10,
+    "edges": 10,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "48:4",
+        "end": "48:17",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "55:4",
+        "end": "55:7",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "67:8",
+        "end": "67:11",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "app.py",
+        "start": "71:8",
+        "end": "71:11",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "32:4",
+        "end": "32:9",
+        "target": "app.py#5:0",
+        "reason": "An untyped callback parameter supplies this target. The assignment also has an independently identified callable alternative.",
+        "product": "product/callable-alternatives.ts#preserves the graph reason for ${description}"
+      },
+      {
+        "file": "app.py",
+        "start": "55:4",
+        "end": "55:7",
+        "target": "app.py#9:0",
+        "reason": "An untyped callback parameter supplies this target. The assignment also has an independently identified callable alternative.",
+        "product": "product/callable-alternatives.ts#preserves the graph reason for ${description}"
+      }
+    ]
+  },
+  "lang-resolution/python-calls": {
+    "entry": "from service import run; run()",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-chain-call": {
+    "entry": "from app import process_user; process_user()",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-child-extends-parent": {
+    "entry": "from app import run; run()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-class-annotations": {
+    "entry": "import service; service.active_user = service.User(); service.active_repo = service.Repo(); service.process()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-class-attr-export-leak": {
+    "driver": "class-attr-export-leak.py",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-class-body-namespace-import": {
+    "driver": "class-body-namespace-import.py",
+    "sites": 0,
+    "edges": 0,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "9:15",
+        "end": "9:27",
+        "status": "raises",
+        "exception": "NameError"
+      }
+    ]
+  },
+  "lang-resolution/python-conditional-return-type": {
+    "driver": "conditional-return-type.py",
+    "sites": 21,
+    "edges": 21,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "46:4",
+        "end": "46:15",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "56:4",
+        "end": "56:15",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "50:26",
+        "end": "50:38",
+        "reason": "The User returned by make_user() is always truthy and the or expression short-circuits.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["models.py#15:0"]
+      },
+      {
+        "file": "app.py",
+        "start": "55:20",
+        "end": "55:31",
+        "reason": "None is false and the and expression short-circuits before invoking the factory.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call",
+        "targets": ["models.py#11:0"]
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "41:4",
+        "end": "41:15",
+        "target": "models.py#7:4",
+        "reason": "The assignment has two possible factory results with different defining classes. There is no single static receiver.",
+        "product": "product/receiver-types.ts#does not infer a single receiver type for ${source}"
+      },
+      {
+        "file": "app.py",
+        "start": "41:4",
+        "end": "41:15",
+        "target": "models.py#2:4",
+        "reason": "The assignment has two possible factory results with different defining classes. There is no single static receiver.",
+        "product": "product/receiver-types.ts#does not infer a single receiver type for ${source}"
+      },
+      {
+        "file": "app.py",
+        "start": "51:4",
+        "end": "51:15",
+        "target": "models.py#2:4",
+        "reason": "The assignment has two possible factory results with different defining classes. There is no single static receiver.",
+        "product": "product/receiver-types.ts#does not infer a single receiver type for ${source}"
+      }
+    ]
+  },
+  "lang-resolution/python-constructor-calls": {
+    "entry": "from app import process; process()",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "models.py",
+        "start": "6:8",
+        "end": "6:28",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-constructor-field-receiver": {
+    "driver": "constructor-field-receiver.py",
+    "sites": 5,
+    "edges": 5
+  },
+  "lang-resolution/python-constructor-type-inference": {
+    "entry": "from services.app import process_entities; process_entities()",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-default-params": {
+    "entry": "from app import process; process()",
+    "sites": 4,
+    "edges": 2
+  },
+  "lang-resolution/python-dict-items-loop": {
+    "entry": "from app import process; from user import User; process({'a': User('a')})",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "4:21",
+        "end": "4:33",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-django-app-imports": {
+    "compilerExclusion": "The fixture requires Django and project settings. Its assertions cover the local IMPORTS edge from billing.models to accounts.models and omission of external Django imports. The standalone interpreter has no Django installation.",
+    "product": "product/cross-file-resolution.ts#Python external dotted imports do not self-resolve to local files"
+  },
+  "lang-resolution/python-enumerate-loop": {
+    "driver": "enumerate-loop.py",
+    "sites": 2,
+    "edges": 2,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "7:19",
+        "end": "7:43",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "7:29",
+        "end": "7:42",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "13:21",
+        "end": "13:45",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "13:31",
+        "end": "13:44",
+        "status": "external"
+      },
+      {
+        "file": "app.py",
+        "start": "19:18",
+        "end": "19:34",
+        "status": "external"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "8:8",
+        "end": "8:16",
+        "reason": "enumerate always yields a pair. CPython raises ValueError unpacking it into three flat targets before the body, even with a nonempty dictionary.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "lang-resolution/python-field-type-disambig": {
+    "entry": "from service import process_user; from user import User, Address; user = User(); user.address = Address(); process_user(user)",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-field-types": {
+    "entry": "from service import process_user; from models import User, Address; user = User(); user.address = Address(); process_user(user)",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-for-call-expr": {
+    "entry": "from main import process_users, process_repos; process_users(); process_repos()",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-from-module-alias": {
+    "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-function-local-import-chain": {
+    "entry": "from app import do_work; do_work()",
+    "sites": 3,
+    "edges": 3
+  },
+  "lang-resolution/python-function-local-namespace-import": {
+    "entry": "from app import outer; outer()",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-global-nested-def": {
+    "driver": "global-nested-def.py",
+    "sites": 9,
+    "edges": 9,
+    "negativeSites": [
+      {
+        "file": "main.py",
+        "start": "22:4",
+        "end": "22:12",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "main.py",
+        "start": "50:4",
+        "end": "50:14",
+        "status": "raises",
+        "exception": "NameError"
+      }
+    ]
+  },
+  "lang-resolution/python-grandparent-resolution": {
+    "entry": "from app import process; process()",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-inline-constructor-receiver": {
+    "entry": "from app import process_inline, process_twostep; process_inline('x'); process_twostep('x')",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-local-shadow": {
+    "entry": "from app import main; import utils; main(); utils.save(1)",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "4:4",
+        "end": "4:23",
+        "status": "external"
+      },
+      {
+        "file": "utils.py",
+        "start": "2:4",
+        "end": "2:30",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-match-case": {
+    "entry": "from app import process; from models.user import User; process(User())",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-mcp-tools": {
+    "compilerExclusion": "server.py imports the external mcp package, then uses the unbound name mcp in its three decorators. It cannot define the handlers under CPython. Product checks cover all tool symbols, descriptions, handler and process edges.",
+    "product": "product/mcp-tools.ts#Python @mcp.tool() detection"
+  },
+  "lang-resolution/python-member-access-for-loop": {
+    "driver": "member-access-for-loop.py",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-member-calls": {
+    "entry": "from app import process_user; process_user()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-method-chain-binding": {
+    "driver": "method-chain-binding.py",
+    "sites": 7,
+    "edges": 7,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "8:11",
+        "end": "8:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "app.py",
+        "start": "9:4",
+        "end": "9:15",
+        "reason": "The preceding user.get_city() raises AttributeError; get_city is defined on Address. The positive chain must reach Address before City.save can run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "lang-resolution/python-method-enrichment": {
+    "entry": "from app import main; main()",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "models.py",
+        "start": "4:4",
+        "end": "4:19",
+        "status": "external"
+      },
+      {
+        "file": "models.py",
+        "start": "8:4",
+        "end": "8:17",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-mixin-self-dispatch": {
+    "driver": "mixin-self-dispatch.py",
+    "sites": 21,
+    "edges": 21,
+    "negativeSites": [
+      {
+        "file": "helpers.py",
+        "start": "2:4",
+        "end": "2:17",
+        "status": "external"
+      },
+      {
+        "file": "mixins.py",
+        "start": "3:15",
+        "end": "3:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "6:15",
+        "end": "6:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "9:15",
+        "end": "9:32",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "12:15",
+        "end": "12:36",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "21:4",
+        "end": "21:16",
+        "status": "external"
+      },
+      {
+        "file": "mixins.py",
+        "start": "33:15",
+        "end": "33:37",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "37:4",
+        "end": "37:16",
+        "status": "external"
+      },
+      {
+        "file": "mixins.py",
+        "start": "40:19",
+        "end": "40:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "42:15",
+        "end": "42:22",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "52:15",
+        "end": "52:33",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "57:15",
+        "end": "57:35",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "61:15",
+        "end": "61:29",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "63:4",
+        "end": "63:16",
+        "status": "external"
+      },
+      {
+        "file": "mixins.py",
+        "start": "70:15",
+        "end": "70:31",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "75:15",
+        "end": "75:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "78:15",
+        "end": "78:51",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "81:15",
+        "end": "81:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "94:15",
+        "end": "94:36",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "mixins.py",
+        "start": "104:15",
+        "end": "104:37",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "worker.py",
+        "start": "111:4",
+        "end": "111:19",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "mixins.py",
+        "start": "17:15",
+        "end": "17:29",
+        "target": "worker.py#21:4",
+        "reason": "An ordinary argument annotated as HookMixin can receive each concrete subtype. The static policy reserves subtype fan-out for calls on self.",
+        "product": "product/mixin-dispatch.ts#does not fan ordinary annotated receivers out through concrete subtypes"
+      },
+      {
+        "file": "mixins.py",
+        "start": "17:15",
+        "end": "17:29",
+        "target": "helpers.py#3:4",
+        "reason": "An ordinary argument annotated as HookMixin can receive each concrete subtype. The static policy reserves subtype fan-out for calls on self.",
+        "product": "product/mixin-dispatch.ts#does not fan ordinary annotated receivers out through concrete subtypes"
+      },
+      {
+        "file": "mixins.py",
+        "start": "17:15",
+        "end": "17:29",
+        "target": "conditional.py#6:8",
+        "reason": "An ordinary argument annotated as HookMixin can receive each concrete subtype. The static policy reserves subtype fan-out for calls on self.",
+        "product": "product/mixin-dispatch.ts#does not fan ordinary annotated receivers out through concrete subtypes"
+      },
+      {
+        "file": "mixins.py",
+        "start": "23:15",
+        "end": "23:41",
+        "target": "worker.py#26:4",
+        "reason": "The classmethod receiver retrieves a regular function from a class object. The explicit argument happens to fill its self slot; instance-method fan-out is unsafe.",
+        "product": "product/mixin-dispatch.ts#does not treat a renamed classmethod receiver as instance dispatch"
+      }
+    ]
+  },
+  "lang-resolution/python-module-export-vs-method-collision": {
+    "entry": "from app import use_module_export, use_method; use_module_export(); use_method()",
+    "sites": 3,
+    "edges": 3
+  },
+  "lang-resolution/python-module-factory-return": {
+    "driver": "module-factory-return.py",
+    "sites": 17,
+    "edges": 17,
+    "negativeSites": [
+      {
+        "file": "callers.py",
+        "start": "27:8",
+        "end": "27:17",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "callers.py",
+        "start": "28:11",
+        "end": "28:16",
+        "reason": "The local rp is an Other instance with no make method. AttributeError prevents assignment to x, so x.m() is unreachable.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ],
+    "declines": [
+      {
+        "file": "callers.py",
+        "start": "33:11",
+        "end": "33:16",
+        "target": "mod.py#2:4",
+        "reason": "The factory has no return annotation. Its concrete return value does not establish a static receiver type.",
+        "product": "product/receiver-types.ts#does not guess a receiver type for ${source}"
+      },
+      {
+        "file": "callers.py",
+        "start": "37:11",
+        "end": "37:27",
+        "target": "mod.py#2:4",
+        "reason": "The factory has no return annotation. Its concrete return value does not establish a static receiver type.",
+        "product": "product/receiver-types.ts#does not guess a receiver type for ${source}"
+      },
+      {
+        "file": "callers.py",
+        "start": "42:11",
+        "end": "42:16",
+        "target": "mod.py#2:4",
+        "reason": "The factory has no return annotation. Its concrete return value does not establish a static receiver type.",
+        "product": "product/receiver-types.ts#does not guess a receiver type for ${source}"
+      }
+    ]
+  },
+  "lang-resolution/python-module-import": {
+    "entry": "import app",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-multi-level-mro": {
+    "entry": "from app import run; run()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-multi-segment-ancestor-import": {
+    "driver": "multi-segment-ancestor-import.py",
+    "sites": 10,
+    "edges": 10,
+    "negativeSites": [
+      {
+        "file": "backend/auth_utils.py",
+        "start": "6:11",
+        "end": "6:34",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-named-imports": {
+    "entry": "from app import process_input; process_input()",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "format_upper.py",
+        "start": "2:11",
+        "end": "2:23",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-nested-def-scope": {
+    "driver": "nested-def-scope.py",
+    "sites": 7,
+    "edges": 7,
+    "negativeSites": [
+      {
+        "file": "method_unbound.py",
+        "start": "7:4",
+        "end": "7:20",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "unbound.py",
+        "start": "9:4",
+        "end": "9:20",
+        "status": "raises",
+        "exception": "NameError"
+      }
+    ]
+  },
+  "lang-resolution/python-nested-tail-collision": {
+    "entry": "from models import UserForm, PostForm; assert UserForm.Meta is not PostForm.Meta",
+    "sites": 0,
+    "edges": 0
+  },
+  "lang-resolution/python-nullable-chain": {
+    "entry": "from app import nullable_chain_user, nullable_chain_repo; nullable_chain_user(); nullable_chain_repo()",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-nullable-receiver": {
+    "entry": "from app import process_entities; process_entities()",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-overload-dispatch": {
+    "entry": "from app import run; run()",
+    "sites": 5,
+    "edges": 5,
+    "negativeSites": [
+      {
+        "file": "service.py",
+        "start": "3:15",
+        "end": "3:28",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "6:24",
+        "end": "6:37",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "9:11",
+        "end": "9:23",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "12:11",
+        "end": "12:23",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "12:11",
+        "end": "12:36",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-parent-resolution": {
+    "entry": "from models.user import User; from models.base import BaseModel; assert User.__base__ is BaseModel",
+    "sites": 0,
+    "edges": 0
+  },
+  "lang-resolution/python-parsing-coverage": {
+    "driver": "parsing-coverage.py",
+    "sites": 0,
+    "edges": 0,
+    "negativeSites": [
+      {
+        "file": "heritage.py",
+        "start": "4:4",
+        "end": "4:16",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-pkg": {
+    "driver": "pkg.py",
+    "sites": 3,
+    "edges": 3
+  },
+  "lang-resolution/python-plain-import-alias": {
+    "entry": "from app import main; main()",
+    "sites": 6,
+    "edges": 6
+  },
+  "lang-resolution/python-qualified-base": {
+    "driver": "qualified-base.py",
+    "sites": 0,
+    "edges": 0
+  },
+  "lang-resolution/python-qualified-constructor": {
+    "entry": "from main import main; main()",
+    "sites": 3,
+    "edges": 3
+  },
+  "lang-resolution/python-receiver-resolution": {
+    "entry": "from app import process_entities; process_entities()",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-reexport-chain": {
+    "entry": "from app import main; main()",
+    "sites": 4,
+    "edges": 4,
+    "negativeSites": [
+      {
+        "file": "models/base.py",
+        "start": "3:8",
+        "end": "3:28",
+        "status": "external"
+      },
+      {
+        "file": "models/base.py",
+        "start": "7:8",
+        "end": "7:32",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-return-type-inference": {
+    "entry": "from app import process_user; process_user()",
+    "sites": 3,
+    "edges": 3
+  },
+  "lang-resolution/python-same-file-method-collision": {
+    "entry": "from app import use_user, use_document; use_user(); use_document()",
+    "sites": 4,
+    "edges": 4
+  },
+  "lang-resolution/python-same-name-collision": {
+    "entry": "from router import get_metrics, health; get_metrics(); health()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-self-return-type": {
+    "driver": "self-return-type.py",
+    "sites": 16,
+    "edges": 16,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "33:4",
+        "end": "33:17",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "builder.py",
+        "start": "15:4",
+        "end": "15:16",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "builder.py",
+        "start": "17:15",
+        "end": "17:20",
+        "target": "builder.py#5:0",
+        "reason": "A classmethod constructs its dynamic cls; a subclass or an inherited call can supply another class.",
+        "product": "python-comparison.mjs#Declined target was not observed by CPython"
+      }
+    ]
+  },
+  "lang-resolution/python-self-this-resolution": {
+    "entry": "from models.user import User; User().process()",
+    "sites": 1,
+    "edges": 1
+  },
+  "lang-resolution/python-static-class-methods": {
+    "entry": "from app import process; process()",
+    "sites": 6,
+    "edges": 6,
+    "negativeSites": [
+      {
+        "file": "service.py",
+        "start": "2:4",
+        "end": "2:17",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "6:4",
+        "end": "6:17",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "10:4",
+        "end": "10:16",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "16:4",
+        "end": "16:17",
+        "status": "external"
+      },
+      {
+        "file": "service.py",
+        "start": "20:4",
+        "end": "20:17",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "service.py",
+        "start": "12:15",
+        "end": "12:20",
+        "target": "service.py#1:0",
+        "reason": "A classmethod constructs its dynamic cls; a subclass or an inherited call can supply another class.",
+        "product": "product/receiver-types.ts#Python static/classmethod class resolution"
+      }
+    ]
+  },
+  "lang-resolution/python-super-resolution": {
+    "entry": "from models.user import User; User().save()",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "models/user.py",
+        "start": "5:8",
+        "end": "5:15",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-union-receiver": {
+    "driver": "union-receiver.py",
+    "sites": 133,
+    "edges": 133,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "55:11",
+        "end": "55:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "71:11",
+        "end": "71:25",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "75:11",
+        "end": "75:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "deferred.py",
+        "start": "6:44",
+        "end": "6:54",
+        "status": "external"
+      },
+      {
+        "file": "generic_union.py",
+        "start": "5:4",
+        "end": "5:16",
+        "status": "external"
+      },
+      {
+        "file": "generic_union.py",
+        "start": "6:4",
+        "end": "6:16",
+        "status": "external"
+      },
+      {
+        "file": "global_union.py",
+        "start": "19:68",
+        "end": "19:78",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "15:4",
+        "end": "15:17",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "17:4",
+        "end": "17:13",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "33:43",
+        "end": "33:53",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "34:41",
+        "end": "34:51",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "37:32",
+        "end": "37:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "38:34",
+        "end": "38:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "39:45",
+        "end": "39:56",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "48:36",
+        "end": "48:55",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "53:4",
+        "end": "53:19",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "54:25",
+        "end": "54:51",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "75:4",
+        "end": "75:16",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "90:53",
+        "end": "90:59",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "94:43",
+        "end": "94:53",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "97:37",
+        "end": "97:49",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "103:15",
+        "end": "103:50",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "111:46",
+        "end": "111:56",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "21:32",
+        "end": "21:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "22:32",
+        "end": "22:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "23:32",
+        "end": "23:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "26:32",
+        "end": "26:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "27:32",
+        "end": "27:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "28:32",
+        "end": "28:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "32:32",
+        "end": "32:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "33:32",
+        "end": "33:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "34:32",
+        "end": "34:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "38:32",
+        "end": "38:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "39:33",
+        "end": "39:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "40:33",
+        "end": "40:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "44:33",
+        "end": "44:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "45:33",
+        "end": "45:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "46:33",
+        "end": "46:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "50:33",
+        "end": "50:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "51:33",
+        "end": "51:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "52:33",
+        "end": "52:43",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "56:33",
+        "end": "56:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "57:33",
+        "end": "57:43",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "58:33",
+        "end": "58:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "60:33",
+        "end": "60:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "61:33",
+        "end": "61:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "62:33",
+        "end": "62:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "65:33",
+        "end": "65:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "66:33",
+        "end": "66:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "67:33",
+        "end": "67:43",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "71:33",
+        "end": "71:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "72:33",
+        "end": "72:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "73:33",
+        "end": "73:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "75:33",
+        "end": "75:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "76:33",
+        "end": "76:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "77:33",
+        "end": "77:41",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "80:33",
+        "end": "80:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "81:33",
+        "end": "81:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "82:33",
+        "end": "82:41",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "92:46",
+        "end": "92:58",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "96:20",
+        "end": "96:45",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "96:27",
+        "end": "96:36",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "96:27",
+        "end": "96:44",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "97:15",
+        "end": "97:54",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "100:27",
+        "end": "100:50",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "100:56",
+        "end": "100:59",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "104:25",
+        "end": "104:52",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "105:4",
+        "end": "105:15",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "19:15",
+        "end": "19:35",
+        "targets": ["servers.py#7:4", "servers.py#12:4"],
+        "reason": "The stored server has two valid implementations of start. CPython calls AsyncServer.start or SyncServer.start according to the stored instance.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "47:11",
+        "end": "47:26",
+        "target": "servers.py#2:4",
+        "reason": "Evaluating the annotation applies the pipe operator to two strings and raises TypeError. Either server runs ServerBase.enrich when supplied as an argument, but the annotation cannot establish those alternatives.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "59:11",
+        "end": "59:25",
+        "targets": ["servers.py#7:4", "servers.py#12:4"],
+        "reason": "AsyncServer and SyncServer override start independently. The argument selects a different declaration on each arm.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "63:11",
+        "end": "63:26",
+        "targets": ["servers.py#2:4", "servers.py#17:4"],
+        "reason": "AsyncServer inherits ServerBase.enrich and Unrelated supplies its own enrich. Both declarations are reached by the original probe.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "67:11",
+        "end": "67:26",
+        "target": "servers.py#2:4",
+        "reason": "Evaluating the annotation raises NameError for Missing. The defined AsyncServer arm reaches ServerBase.enrich, leaving the other arm unknown.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "deferred.py",
+        "start": "14:50",
+        "end": "14:56",
+        "target": "guards.py#77:4",
+        "reason": "Optional is rebound to Pairs before the deferred annotation evaluates. Its custom subscription returns Pairs, whose go method executes. Union inference cannot assume typing.Optional here.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "generic_union.py",
+        "start": "15:11",
+        "end": "15:24",
+        "target": "generic_union.py#10:4",
+        "reason": "CPython instantiates the project generic Union and calls its own enrich. Generic annotation reduction keeps the spelling Union[...] intact to avoid fabricating nominal targets for typing special forms.",
+        "product": "product/union-receiver.ts#declines nominal method lookup for a generic with the typing Union spelling"
+      },
+      {
+        "file": "global_union.py",
+        "start": "19:68",
+        "end": "19:78",
+        "target": "servers.py#2:4",
+        "reason": "The global patch replaces Union with Replacement. Its subscription returns a tuple of class objects, which supplies no union receiver, even though either server passed directly executes ServerBase.enrich.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "39:45",
+        "end": "39:56",
+        "target": "guards.py#14:4",
+        "reason": "The A and B instances reach Shared.__str__, while the None arm has its own external __str__. Dropping None would publish a nonuniform dunder target.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "61:43",
+        "end": "61:50",
+        "targets": ["guards.py#58:4", "guards.py#60:4"],
+        "reason": "The annotated Left and Right classes are abstract. Their instantiable LiveLeft and LiveRight subclasses each supply a different run implementation.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "71:54",
+        "end": "71:61",
+        "target": "guards.py#64:0",
+        "reason": "The user decorator replaces the original run method with its returned function. Both runtime receivers execute replacement through the installed descriptor.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "83:47",
+        "end": "83:53",
+        "target": "guards.py#77:4",
+        "reason": "The metaclass implements the pipe operator and returns Pairs. Its go executes at runtime, but MetaA | MetaB does not evaluate to a class union.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "88:45",
+        "end": "88:51",
+        "target": "guards.py#77:4",
+        "reason": "Hints.Union names the project Pairs class. Its subscription returns Pairs and the body runs Pairs.go. It is an arbitrary project subscription.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "89:52",
+        "end": "89:58",
+        "target": "guards.py#77:4",
+        "reason": "Hints.Optional names the project Pairs class. Its subscription returns Pairs and the body runs Pairs.go. It is an arbitrary project subscription.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "106:56",
+        "end": "106:62",
+        "target": "guards.py#102:32",
+        "reason": "Redirect.__getattribute__ returns a new lambda for go on each receiver. CPython enters that lambda instead of performing ordinary method lookup.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "keywords.py",
+        "start": "91:44",
+        "end": "91:68",
+        "target": "keywords.py#88:4",
+        "reason": "The inner Chain.first returns self. The compound-receiver pass has no single result class for that union receiver and records the outer call as receiver-unresolved. Both runtime arms enter Chain.second.",
+        "product": "product/union-receiver.ts#records an unresolved receiver for the outer call on the fluent union result"
+      },
+      {
+        "file": "keywords.py",
+        "start": "100:12",
+        "end": "100:60",
+        "targets": [
+          "keywords.py#20:0",
+          "keywords.py#24:0",
+          "keywords.py#42:0",
+          "keywords.py#43:0",
+          "keywords.py#47:0",
+          "keywords.py#48:0",
+          "keywords.py#49:0",
+          "keywords.py#53:0",
+          "keywords.py#54:0",
+          "keywords.py#55:0",
+          "keywords.py#59:0",
+          "keywords.py#63:0",
+          "keywords.py#25:0",
+          "keywords.py#64:0",
+          "keywords.py#68:0",
+          "keywords.py#69:0",
+          "keywords.py#70:0",
+          "keywords.py#74:0",
+          "keywords.py#78:0",
+          "keywords.py#79:0",
+          "keywords.py#29:0",
+          "keywords.py#30:0",
+          "keywords.py#31:0",
+          "keywords.py#35:0",
+          "keywords.py#36:0",
+          "keywords.py#37:0",
+          "keywords.py#41:0",
+          "keywords.py#91:0",
+          "keywords.py#21:0",
+          "keywords.py#22:0",
+          "keywords.py#39:0",
+          "keywords.py#40:0",
+          "keywords.py#44:0",
+          "keywords.py#45:0",
+          "keywords.py#46:0",
+          "keywords.py#50:0",
+          "keywords.py#51:0",
+          "keywords.py#52:0",
+          "keywords.py#56:0",
+          "keywords.py#57:0",
+          "keywords.py#23:0",
+          "keywords.py#58:0",
+          "keywords.py#60:0",
+          "keywords.py#61:0",
+          "keywords.py#62:0",
+          "keywords.py#65:0",
+          "keywords.py#66:0",
+          "keywords.py#67:0",
+          "keywords.py#71:0",
+          "keywords.py#72:0",
+          "keywords.py#73:0",
+          "keywords.py#26:0",
+          "keywords.py#75:0",
+          "keywords.py#76:0",
+          "keywords.py#77:0",
+          "keywords.py#80:0",
+          "keywords.py#81:0",
+          "keywords.py#82:0",
+          "keywords.py#27:0",
+          "keywords.py#28:0",
+          "keywords.py#32:0",
+          "keywords.py#33:0",
+          "keywords.py#34:0",
+          "keywords.py#38:0",
+          "keywords.py#92:0"
+        ],
+        "reason": "The script dispatches fn from sorted(globals().items()). The module dictionary supplies each runtime function and the index cannot establish that loop value as a declaration.",
+        "product": "product/union-receiver.ts#leaves the script dispatch through globals().items() unresolved"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "guards.py",
+        "start": "68:25",
+        "end": "68:51",
+        "reason": "The install decorator returns replacement and discards the original run function. Both decorated subclasses execute the installed function, so the discarded body cannot construct its AssertionError.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "keywords.py",
+        "start": "92:46",
+        "end": "92:70",
+        "reason": "Both declared receivers reject the inner first(z=1) with TypeError. The outer second(k=2) receives no value on which to look up its method.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "lang-resolution/python-variadic-resolution": {
+    "entry": "from app import process_input; process_input()",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "logger.py",
+        "start": "2:10",
+        "end": "2:28",
+        "status": "external"
+      },
+      {
+        "file": "logger.py",
+        "start": "2:4",
+        "end": "2:29",
+        "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-walrus-chain": {
+    "entry": "from app import walrus_chain_user, walrus_chain_repo; walrus_chain_user(); walrus_chain_repo()",
+    "sites": 8,
+    "edges": 6
+  },
+  "lang-resolution/python-walrus-operator": {
+    "entry": "from main import process; process()",
+    "sites": 2,
+    "edges": 2
+  },
+  "lang-resolution/python-write-access": {
+    "entry": "from models import User; from service import update_user; update_user(User())",
+    "sites": 1,
+    "edges": 1
+  }
+}

@@ -11,7 +11,7 @@ import {
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftConditionalLines, swiftInactiveLines } from './conditional-directive-preprocess.js';
 import { splitSwiftImport } from './import-decomposer.js';
-import { swiftArraySpelling } from './array-spelling.js';
+import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
 
@@ -234,7 +234,7 @@ function collectArrayWorkspace(
   packageRoots: ReadonlySet<string>,
 ) {
   const candidates: Candidate[] = [];
-  let incomplete = false;
+  const incompleteModuleKeys = new Set<string>();
   let workspaceDeclaresArray = false;
   const filesByModule = new Map<string, ParsedFile[]>();
   for (const file of parsedFiles) {
@@ -250,8 +250,9 @@ function collectArrayWorkspace(
     const payload = file.captureSideChannel as
       | { arrayDeclarations?: ArrayDeclaration[] }
       | undefined;
-    if (!Array.isArray(payload?.arrayDeclarations)) incomplete = true;
-    if (payload?.arrayDeclarations) {
+    if (!Array.isArray(payload?.arrayDeclarations)) {
+      for (const key of keys) incompleteModuleKeys.add(key);
+    } else {
       // The global name index can contain even an inactive or out-of-scope Array.
       workspaceDeclaresArray ||= payload.arrayDeclarations.some(
         (d) => d.name === 'Array' && d.kind === 'nominal',
@@ -267,7 +268,7 @@ function collectArrayWorkspace(
       );
     }
   }
-  return { candidates, filesByModule, incomplete, workspaceDeclaresArray };
+  return { candidates, filesByModule, incompleteModuleKeys, workspaceDeclaresArray };
 }
 
 /** What one file sees of the workspace while its array spellings are resolved. */
@@ -352,6 +353,21 @@ function candidateVisible(
   if (moduleKeys.some((key) => view.ownKeySet.has(key))) return true;
   if (packageHidden(view, candidate)) return false;
   return moduleKeys.some((key) => importedThroughKey(file, view, candidate, key));
+}
+
+/** Missing declaration facts can hide a public name in any module that file belongs to. */
+function incompleteModuleVisible(
+  file: ParsedFile,
+  view: FileView,
+  keys: ReadonlySet<string>,
+  names: readonly string[],
+): boolean {
+  for (const key of keys) {
+    if (view.ownKeySet.has(key)) return true;
+    const module = swiftModuleSpecOf(key, view.resolutionConfig)?.name;
+    if (module && names.some((name) => importedModules(file, view, name).has(module))) return true;
+  }
+  return false;
 }
 
 function missingImport(file: ParsedFile, view: FileView, head: string): boolean {
@@ -474,8 +490,7 @@ function resolveNominalOptionalIndices(
     if (!hint) return site;
     const chain = decodeReceiverChain(site.receiverChain);
     if (
-      !chain ||
-      chain.baseReceiverName !== hint.name ||
+      chain?.baseReceiverName !== hint.name ||
       chain.steps.length !== 1 ||
       chain.steps[0]?.kind !== 'index'
     )
@@ -505,47 +520,65 @@ export function qualifySwiftArrayBindings(
   fileContents: ReadonlyMap<string, string>,
 ): void {
   const packageRoots = swiftPackageRoots(fileContents.keys());
-  const { candidates, filesByModule, incomplete, workspaceDeclaresArray } = collectArrayWorkspace(
-    parsedFiles,
-    resolutionConfig,
-    fileContents,
-    packageRoots,
-  );
+  const { candidates, filesByModule, incompleteModuleKeys, workspaceDeclaresArray } =
+    collectArrayWorkspace(parsedFiles, resolutionConfig, fileContents, packageRoots);
   for (const [i, file] of parsedFiles.entries()) {
     const origins = new Map<string, ArrayOrigin>();
     const view = fileViewOf(file, filesByModule, resolutionConfig, packageRoots);
     const uncertain = uncertainFor(view);
     const nominalOptionals = new Set<TypeRef>();
 
+    function nominalOptional(
+      ref: TypeRef,
+      projection: boolean,
+      wrapper: string | undefined,
+    ): TypeRef | undefined {
+      if (projection || wrapper !== 'Optional') return undefined;
+      if (missingImport(file, view, 'Optional')) return undefined;
+      const visible = candidates.filter(
+        (c) =>
+          c.declaration.name === 'Optional' &&
+          c.declaration.kind !== 'subscript' &&
+          candidateVisible(file, view, c, ref.lookupPosition),
+      );
+      const [candidate] = visible;
+      if (visible.length !== 1 || !candidate?.nominalScope || uncertain(candidate))
+        return undefined;
+      const key = originKey(ref);
+      const nominal = { ...ref, rawName: 'Optional', declaredSpelling: 'Optional' };
+      if (key) origins.set(key, candidate.nominalScope);
+      nominalOptionals.add(nominal);
+      return nominal;
+    }
+
+    // A written Optional<T> can shadow an outer array just as T? does. Only
+    // reduce it to the usual receiver name after excluding workspace wrappers.
+    function optionalValue(ref: TypeRef, written: string): TypeRef {
+      if (ref.rawName !== 'Optional') return ref;
+      const value = swiftOptionalSpelling(written);
+      const head = value?.optionalHead;
+      if (!head || !/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
+      if (incompleteModuleVisible(file, view, incompleteModuleKeys, [head])) return ref;
+      if (wrapperDisplaced(file, view, candidates, head, ref)) return ref;
+      return { ...ref, rawName: value.wrapped, declaredSpelling: value.wrapped + '?' };
+    }
+
     function refineBinding(ref: TypeRef): TypeRef {
       const written = ref.declaredSpelling;
       if (!written) return ref;
       const projection = ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element');
       const array = swiftArraySpelling(projection ? written.slice(0, -'.Element'.length) : written);
-      if (!array || (!array.arrayHead && !array.optionalHead)) return ref;
+      if (!array) return optionalValue(ref, written);
+      if (!array.arrayHead && !array.optionalHead) return ref;
       const wrapper = array.optionalHead;
-      if (
-        !incomplete &&
-        !projection &&
-        wrapper === 'Optional' &&
-        !missingImport(file, view, wrapper)
-      ) {
-        const visible = candidates.filter(
-          (c) =>
-            c.declaration.name === wrapper &&
-            c.declaration.kind !== 'subscript' &&
-            candidateVisible(file, view, c, ref.lookupPosition),
-        );
-        const [candidate] = visible;
-        if (visible.length === 1 && candidate?.nominalScope && !uncertain(candidate)) {
-          const key = originKey(ref);
-          const nominal = { ...ref, rawName: wrapper, declaredSpelling: wrapper };
-          if (key) origins.set(key, candidate.nominalScope);
-          nominalOptionals.add(nominal);
-          return nominal;
-        }
-      }
-      if (incomplete || wrapperDisplaced(file, view, candidates, wrapper, ref)) {
+      const names = [array.arrayHead, array.arrayHead && 'Array', wrapper].filter(
+        (name): name is 'Array' | 'Swift' | 'Optional' => !!name,
+      );
+      if (incompleteModuleVisible(file, view, incompleteModuleKeys, names))
+        return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
+      const nominal = nominalOptional(ref, projection, wrapper);
+      if (nominal) return nominal;
+      if (wrapperDisplaced(file, view, candidates, wrapper, ref)) {
         return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
       }
       const head = array.arrayHead;

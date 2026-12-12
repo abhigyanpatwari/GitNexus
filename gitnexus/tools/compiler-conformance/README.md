@@ -48,7 +48,7 @@ An execution trace of `Greeter().entry()` can record the following call to `gree
 
 Site records and edges are sets. Order and repeated identical observations have no effect. The reference needs at least one site or edge. Each producer should enumerate its own results over the same fixture and selection rule so missing and unexpected calls remain visible.
 
-The GitNexus adapter uses recorded resolution outcomes and call edges with exact source spans. A caller-to-callee pair without a span contributes to the edge comparison. The comparator reports a missing site if the reference supplies a range that the analyzer cannot establish.
+The GitNexus adapters read source bindings, resolution outcomes and published call edges. A caller-to-callee edge without a span contributes to the edge comparison. To match individual calls on that edge, the adapter must obtain their ranges independently from the analyzer.
 
 ## Add a producer
 
@@ -94,6 +94,10 @@ node compare.mjs compiler.json analyzer.json
 The standalone comparator reads `sites` and `edges`. The Java report also exposes `constructors`, `heritage`, and `implementations` for consumers that compare those relationships. The Java conformance job compares them with the published graph.
 
 Each `methodAccess` entry identifies a source method by file, line, and column. Its `isPublic` field includes methods that Java makes implicitly public. Projects that compare method declarations check this flag against the graph's `isExported` property.
+
+## Python fixtures
+
+From a built `gitnexus/` checkout, run `npm run test:conformance:python` with CPython 3.13. The runner compares observed calls with the published graph and then checks product-specific results such as imports, value references, parser captures, and MCP tools. Drivers, trace counts, and interpreter requirements are documented in the [Python conformance guide](python/README.md).
 
 ## TypeScript fixtures
 

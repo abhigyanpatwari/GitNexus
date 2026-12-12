@@ -53,13 +53,18 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   let source: TypeRef['source'] = 'parameter-annotation';
   if (captures['@type-binding.self'] !== undefined) source = 'self';
   else if (captures['@type-binding.constructor'] !== undefined) source = 'constructor-inferred';
-  else if (captures['@type-binding.annotation'] !== undefined) source = 'annotation';
+  else if (
+    captures['@type-binding.annotation'] !== undefined ||
+    captures['@type-binding.pattern'] !== undefined
+  )
+    source = 'annotation';
   else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 
   // A collection stays a collection at its declaration. Pattern variables carry
   // their own type in the lexical region where the pattern succeeded.
-  const preserveArraySugar = source === 'annotation' || source === 'parameter-annotation';
+  const preserveArraySugar =
+    source === 'annotation' || source === 'parameter-annotation' || source === 'return-annotation';
   const rawType = normalizeSwiftTypeName(typeCap.text, { preserveArraySugar });
 
   // The written spelling (`Array<User>`) when the binding carries one the type
@@ -168,7 +173,8 @@ function stripQualifier(text: string): string {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '[' || ch === '<' || ch === '(') depth++;
-    else if (ch === ']' || ch === '>' || ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ']' || (ch === '>' && text[i - 1] !== '-') || ch === ')')
+      depth = Math.max(0, depth - 1);
     else if (ch === '.' && depth === 0) lastDot = i;
   }
   if (lastDot === -1) return text;

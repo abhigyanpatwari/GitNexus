@@ -24,6 +24,7 @@ jobs:
         include:
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
+          - { provider: python, label: Python }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -42,6 +43,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.provider == 'python'
+        with:
+          python-version: '3.13'
       - name: Enable source maps for conformance coverage
         working-directory: gitnexus
         run: |
@@ -560,7 +565,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: java typescript
+      CONFORMANCE_PROVIDERS: java typescript python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -646,9 +651,16 @@ jobs:
         with:
           name: typescript-conformance-coverage
           path: ${{ runner.temp }}/typescript-conformance-coverage
+      - name: Download Python conformance coverage
+        id: python-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: python-conformance-coverage
+          path: ${{ runner.temp }}/python-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info
@@ -897,6 +909,10 @@ jobs:
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
+      - name: Check Python import paths on the native filesystem
+        if: matrix.shard == 1
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/python/check-products.mjs --platform
       # Warm-cache the installed LadybugDB FTS + VECTOR extensions
       # (~/.lbdb/extension) per OS + lockfile so a warm run skips the network
       # install entirely, and the parallel shards share one download across

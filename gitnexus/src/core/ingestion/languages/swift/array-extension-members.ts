@@ -141,6 +141,18 @@ function methodCandidates(file: ParsedFile, source: string, config: unknown): Ca
   });
 }
 
+function importedMethod(candidate: Candidate, from: ParsedFile, config: unknown): boolean {
+  const access = candidate.method.access;
+  const facts = from.captureSideChannel as SwiftCaptureSideChannel | undefined;
+  return candidate.modules.some((key) => {
+    const module = swiftModuleSpecOf(key, config)?.name;
+    if (!module) return false;
+    const testable = access === 'internal' && facts?.testableModules?.includes(module);
+    if (!testable && access !== 'public' && access !== 'open') return false;
+    return from.parsedImports.some((imp) => imp.kind === 'namespace' && imp.targetRaw === module);
+  });
+}
+
 function visibleMethod(
   candidate: Candidate,
   from: ParsedFile,
@@ -153,14 +165,22 @@ function visibleMethod(
   if (candidate.method.access === 'private') return false;
   if (candidate.method.access === 'fileprivate') return false;
   if (candidate.modules.some((key) => own.has(key))) return true;
-  if (candidate.method.access !== 'public' && candidate.method.access !== 'open') return false;
-  return candidate.modules.some((key) => {
-    const module = swiftModuleSpecOf(key, config)?.name;
-    return (
-      module !== undefined &&
-      from.parsedImports.some((imp) => imp.kind === 'namespace' && imp.targetRaw === module)
-    );
-  });
+  return importedMethod(candidate, from, config);
+}
+
+function collectPrivateScopes(
+  file: ParsedFile,
+  source: string,
+  declaredIn: ReturnType<typeof swiftArrayHeadDeclaredIn>,
+  arrayScopes: Set<ScopeId>,
+): void {
+  const ownerOf = swiftExtensionOwnerReader(source);
+  for (const scope of file.scopes) {
+    if (scope.kind !== 'Class' || scope.parent !== file.moduleScope) continue;
+    const owner = ownerOf(scope);
+    if ((owner === 'Array' || owner === 'Swift.Array') && !declaredIn(file, owner.split('.')[0]))
+      arrayScopes.add(scope.id);
+  }
 }
 
 export function prepareSwiftArrayExtensionMethods(
@@ -189,13 +209,7 @@ export function prepareSwiftArrayExtensionMethods(
   );
   for (const path of privateFiles) {
     const file = sources.get(path)!;
-    const ownerOf = swiftExtensionOwnerReader(ctx.fileContents.get(path) ?? '');
-    for (const scope of file.scopes) {
-      if (scope.kind !== 'Class' || scope.parent !== file.moduleScope) continue;
-      const owner = ownerOf(scope);
-      if ((owner === 'Array' || owner === 'Swift.Array') && !declaredIn(file, owner.split('.')[0]))
-        arrayScopes.add(scope.id);
-    }
+    collectPrivateScopes(file, ctx.fileContents.get(path) ?? '', declaredIn, arrayScopes);
   }
   const effects = new Map<string, ReturnType<typeof swiftArrayCallEffects>[number]>();
   for (const file of files) {
@@ -237,5 +251,5 @@ export function swiftExternalArrayMember(
   });
   const array = swiftArraySpelling(binding?.declaredSpelling ?? binding?.rawName ?? '');
   const from = indexes.scopeTree.getScope(site.inScope)?.filePath;
-  return array && !array.optional && from ? lookup(site, from) : undefined;
+  return array && !array.requiresUnwrap && from ? lookup(site, from) : undefined;
 }

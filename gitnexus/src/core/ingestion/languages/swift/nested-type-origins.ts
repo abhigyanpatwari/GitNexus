@@ -45,10 +45,13 @@ function collectNestedOrigins(
   placement: (def: SymbolDefinition) => TypePlacement,
   indexes: ScopeResolutionIndexes,
   table: Map<string, NestedOrigin[]>,
-  config: unknown,
-  packages: ReadonlySet<string>,
-  access: ReadonlyMap<string, string>,
+  visibility: {
+    config: unknown;
+    packages: ReadonlySet<string>;
+    access: ReadonlyMap<string, string>;
+  },
 ): void {
+  const { config, packages, access } = visibility;
   const extensionOwner = swiftExtensionOwnerReader(source);
   const scopeAccess = (scope: Scope) =>
     access.get(`${file.filePath}:${scope.range.startLine}:${scope.range.startCol}`);
@@ -117,16 +120,11 @@ export function prepareSwiftNestedTypeOrigins(
       access.set(`${file.filePath}:${line}:${col}`, visibility);
   }
   for (const file of files)
-    collectNestedOrigins(
-      file,
-      contents.get(file.filePath) ?? '',
-      placement,
-      indexes,
-      table,
+    collectNestedOrigins(file, contents.get(file.filePath) ?? '', placement, indexes, table, {
       config,
       packages,
       access,
-    );
+    });
   if (table.size) {
     origins.set(indexes, table);
     configurations.set(indexes, {

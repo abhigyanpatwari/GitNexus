@@ -37,3 +37,7 @@ func conditionalUnwrap(_ xs: [Item]?) -> String {
 let items = [Item()]
 print(genericOptional(items), qualifiedOptional(items), loop(items), variadicLoop(items))
 print(localAlias(items, [Guest()]), captureAlias(items, [Guest()]), optionalAfterGuard(items), conditionalUnwrap(items))
+func groupedUnwrap(_ xs: [Item]?) -> String {
+    guard let xs = ((xs)) else { return "nil" }
+    return xs[0].marker()
+}

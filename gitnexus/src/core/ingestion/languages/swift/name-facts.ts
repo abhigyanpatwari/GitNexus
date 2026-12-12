@@ -2805,8 +2805,17 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
 function collectIndexFacts(
   root: SyntaxNode,
   indexSignatures: readonly SwiftIndexSignature[],
+  unknown: SwiftUnknownDeclarations | undefined,
 ): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
   try {
+    if (
+      unknown &&
+      (root.hasError ||
+        unknown === 'unknown-node' ||
+        unknown === 'failure' ||
+        unknown === 'aliases-lost')
+    )
+      return {};
     const types = root
       .descendantsOfType(['class_declaration', 'protocol_declaration'])
       .filter((node) => declarationKind(node) !== 'extension');
@@ -2880,7 +2889,8 @@ export function recordSwiftNameFacts(
     filePath,
     facts: {
       kind: 'swift',
-      ...collectIndexFacts(root, indexSignatures),
+      // A malformed declaration can hide an Array/Optional shadow from the index scan.
+      ...collectIndexFacts(root, indexSignatures, declared.unknown),
       ...(nominalIndices.length ? { nominalIndices } : {}),
       ...(wrappers && { wrappers }),
       nameFacts: {

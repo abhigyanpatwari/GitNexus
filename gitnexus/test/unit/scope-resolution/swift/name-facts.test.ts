@@ -1357,6 +1357,14 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms they do not model are 
     );
   });
 
+  it('leaves array declarations unknown when a parse error hides declarations', () => {
+    const path = 'Mod/Truncated.swift';
+    emitSwiftScopeCaptures('struct A {\n struct Array<T> {\n', path);
+    const facts = collectSwiftCaptureSideChannel(path);
+    expect(facts?.nameFacts.declares).toBeNull();
+    expect(facts?.arrayDeclarations).toBeUndefined();
+  });
+
   it('retains the declarations when an indexed-receiver syntax read fails', () => {
     const source = 'struct Item {}\n\nfunc use(_ xs: Array<Item>) { _ = xs }';
     const tree = getSwiftParser().parse(source).rootNode as unknown as SyntaxNode;

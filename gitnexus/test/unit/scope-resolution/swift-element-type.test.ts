@@ -12,10 +12,24 @@ import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader
 import { SCOPE_RESOLVERS } from '../../../src/core/ingestion/scope-resolution/pipeline/registry.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { interpretSwiftTypeBinding } from '../../../src/core/ingestion/languages/swift/interpret.js';
+import { swiftArraySpelling } from '../../../src/core/ingestion/languages/swift/array-spelling.js';
 
 const elementTypeOf = SCOPE_RESOLVERS.get(SupportedLanguages.Swift)?.elementTypeOf;
 
 describe('Swift elementTypeOf', () => {
+  it.each([
+    ['[User]!', true, false],
+    ['Array<User>!', true, false],
+    ['[User]?', true, true],
+    ['Optional<[User]>', true, true],
+    ['[User]', false, false],
+  ] as const)(
+    'distinguishes optionality and explicit unwrapping of %s',
+    (type, optional, requiresUnwrap) => {
+      expect(swiftArraySpelling(type)).toMatchObject({ optional, requiresUnwrap });
+    },
+  );
+
   it.each([
     ['[User]', 'User'],
     ['[User]?', 'User'],
@@ -134,11 +148,21 @@ describe('interpretSwiftTypeBinding', () => {
     });
     expect(parsed?.rawTypeName).toBe('[User]');
   });
+
+  it.each(['[User]', 'Array<User>', '[[User]]'])('keeps the declared return type %s', (type) => {
+    const result = interpretSwiftTypeBinding({
+      '@type-binding.name': cap('@type-binding.name', 'users'),
+      '@type-binding.type': cap('@type-binding.type', type),
+      '@type-binding.return': cap('@type-binding.return', 'users'),
+    });
+    expect(result).toMatchObject({ source: 'return-annotation', rawTypeName: type });
+  });
 });
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift array name lookup', () => {
   it.each([
     ['struct Item {}', 'Array<Item>'],
+    ['struct Item {}\n#mk()', '?'],
     ['struct Item {}\nstruct Array<T> {}', 'Array'],
     ['struct Item {}\ntypealias Array<T> = [Int]', '?'],
     ['struct Item {}\n#if false\nstruct Array<T> {}\n#endif', 'Array<Item>'],

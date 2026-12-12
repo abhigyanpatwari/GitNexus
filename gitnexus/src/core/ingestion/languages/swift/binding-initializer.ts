@@ -4,6 +4,7 @@ import {
   CONDITION_BINDING_NODE_TYPES,
   binderNamed,
   conditionBinderOf,
+  declaredName,
   headerBinds,
 } from './condition-binders.js';
 
@@ -41,6 +42,50 @@ function parameterBinding(
   return { type, scope };
 }
 
+/** Follow the tuple component containing the declaration, including nested patterns. */
+function tupleLocalType(
+  pattern: SyntaxNode,
+  identifier: SyntaxNode,
+  type: WrittenType | undefined,
+): WrittenType | undefined {
+  const elements = pattern.namedChildren.filter((child) => child.type === 'pattern');
+  if (!elements.length) return type;
+  if (type?.syntax?.type !== 'tuple_type') return undefined;
+  const components = type.syntax.childrenForFieldName('element');
+  if (components.length !== elements.length) return undefined;
+  const index = elements.findIndex(
+    (element) =>
+      element.startIndex <= identifier.startIndex && identifier.endIndex <= element.endIndex,
+  );
+  if (index < 0) return undefined;
+  return tupleLocalType(
+    elements[index],
+    identifier,
+    written(components[index].childrenForFieldName('name').at(-1)),
+  );
+}
+
+function localPropertyBinding(
+  declaration: SyntaxNode,
+  name: string,
+  scope: SyntaxNode,
+): Binding | undefined {
+  const pattern = declaration.childForFieldName('name');
+  if (!pattern) return undefined;
+  const single = pattern.childForFieldName('bound_identifier')?.text === name;
+  const nested =
+    !single &&
+    pattern
+      .descendantsOfType('simple_identifier')
+      .find((id) => id.text === name && declaredName(id));
+  if (!single && !nested) return undefined;
+  const annotation = declaration.namedChildren
+    .find((c) => c.type === 'type_annotation')
+    ?.childForFieldName('name');
+  const type = written(annotation) ?? swiftInitializerType(declaration.childForFieldName('value'));
+  return { type: nested ? tupleLocalType(pattern, nested, type) : type, scope };
+}
+
 function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
   if (node.parent?.type !== 'statements') return undefined;
   for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
@@ -48,15 +93,8 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
     const guarded = prev.type === 'guard_statement' ? binderNamed(prev, name) : undefined;
     if (guarded) return { type: conditionBindingType(guarded), scope: node.parent };
     if (prev.type !== 'property_declaration') continue;
-    if (prev.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name)
-      continue;
-    const annotation = prev.namedChildren
-      .find((c) => c.type === 'type_annotation')
-      ?.childForFieldName('name');
-    return {
-      type: written(annotation) ?? swiftInitializerType(prev.childForFieldName('value')),
-      scope: node.parent,
-    };
+    const local = localPropertyBinding(prev, name, node.parent);
+    if (local) return local;
   }
   return undefined;
 }
@@ -74,7 +112,22 @@ function loopElementType(loop: SyntaxNode, name: string): WrittenType | undefine
     item?.childForFieldName('bound_identifier')?.text === name && item.namedChildCount === 1;
   if (!bare || sequence?.type !== 'simple_identifier' || sequence.text !== name) return undefined;
   const array = swiftArraySpelling(swiftInitializerType(sequence)?.text ?? '');
-  return array && !array.arrayHead && !array.optional ? { text: array.element } : undefined;
+  return array && !array.arrayHead && !array.requiresUnwrap ? { text: array.element } : undefined;
+}
+
+/** A bare switch binder receives the whole subject. Payload and tuple patterns
+ * need their own component evidence, and comma-separated alternatives can bind differently. */
+export function swiftSwitchBindingType(entry: SyntaxNode, name: string): WrittenType | undefined {
+  const cases = entry.namedChildren.filter((child) => child.type === 'switch_pattern');
+  const pattern = cases.length === 1 ? cases[0].firstNamedChild : null;
+  if (pattern?.childForFieldName('bound_identifier')?.text !== name) return undefined;
+  if (
+    pattern.namedChildren.some(
+      (child) => child.type !== 'simple_identifier' && child.type !== 'value_binding_pattern',
+    )
+  )
+    return undefined;
+  return swiftInitializerType(entry.parent?.childForFieldName('expr') ?? null);
 }
 
 /** A loop variable, case pattern or catch pattern hides an outer `name` inside its body.
@@ -84,7 +137,13 @@ function untypedBinding(node: SyntaxNode, name: string): Binding | undefined {
   const parent = node.parent;
   if (node.type !== 'statements' || !parent || !UNTYPED_BINDERS.has(parent.type)) return undefined;
   return headerBinds(parent, name)
-    ? { type: loopElementType(parent, name), scope: parent }
+    ? {
+        type:
+          parent.type === 'switch_entry'
+            ? swiftSwitchBindingType(parent, name)
+            : loopElementType(parent, name),
+        scope: parent,
+      }
     : undefined;
 }
 
@@ -159,7 +218,7 @@ function memberType(value: SyntaxNode): WrittenType | undefined {
   if (
     array &&
     !array.arrayHead &&
-    !array.optional &&
+    !array.requiresUnwrap &&
     (member.text === 'first' || member.text === 'last')
   ) {
     return { text: `${array.element}?` };
@@ -176,6 +235,17 @@ function castType(value: SyntaxNode): WrittenType | undefined {
 }
 
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {
+  // A single, unlabeled expression in parentheses keeps its type. Tuples do not.
+  while (value?.type === 'tuple_expression') {
+    const values = value.childrenForFieldName('value');
+    if (
+      values.length !== 1 ||
+      value.childForFieldName('name') ||
+      value.children.some((c) => c.type === ',')
+    )
+      return undefined;
+    value = values[0];
+  }
   if (!value) return undefined;
   switch (value.type) {
     case 'simple_identifier':

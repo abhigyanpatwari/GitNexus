@@ -97,7 +97,7 @@ import {
   emitReceiverBoundCalls,
   MAX_INTERFACE_DISPATCH_FANOUT,
 } from '../passes/receiver-bound-calls.js';
-import { emitFreeCallFallback } from '../passes/free-call-fallback.js';
+import { emitFreeCallFallback, type PublishedFreeCallSite } from '../passes/free-call-fallback.js';
 import {
   emitPropertyDispatchCalls,
   MAX_PROPERTY_DISPATCH_FANOUT,
@@ -707,6 +707,7 @@ interface RunScopeResolutionInput {
     readonly indexes: ScopeResolutionIndexes;
     readonly referenceBindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
   }) => void;
+  readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
   readonly graph: KnowledgeGraph;
   /**
    * Semantic model populated by the legacy `parse` phase. Scope-
@@ -1422,6 +1423,7 @@ export function runScopeResolution(
   const sourceResolverForFile = input.sourceResolverForFile;
   const indexes: ScopeResolutionIndexes = {
     ...finalized,
+    namespaceReceiverPaths: provider.namespaceReceiverPaths,
     // Keep all files available through lexical and import bindings. Name-only
     // guesses see the same file universe as the pass's own language.
     nameFallbackFiles:
@@ -1922,6 +1924,7 @@ export function runScopeResolution(
         {
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
+          invocationRejection: provider.invocationRejection,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
@@ -1953,6 +1956,7 @@ export function runScopeResolution(
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
+          onFreeCallSite: input.onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -2148,7 +2152,8 @@ export function runScopeResolution(
         answeredAfterReceiverPass,
       );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+  const nameFallbackDisabled =
+    (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
   const uniqueNameProperties = callableFlowOnly
     ? {
         emitted: 0,

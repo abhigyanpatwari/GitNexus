@@ -257,7 +257,7 @@
   },
   "swift-optional-shadows/main.swift": {
     "captureGroups": 313,
-    "digest": "50355fe52bede2204b80f4fbfada16d08c03afbca975cedc4aae675b7cdda96f"
+    "digest": "6010a2b7f661c9a19c468422d8ba6e23cc35289b2fbeccec90ea2efabb0d40f3"
   },
   "swift-overload-dispatch/App.swift": {
     "captureGroups": 8,
@@ -466,6 +466,10 @@
   "swift-self-this-resolution/Sources/Models/User.swift": {
     "captureGroups": 11,
     "digest": "133a8a1186742b19b7408703262fed82ebdf2aa48b9728ae78aa3b26b5b06428"
+  },
+  "swift-shadowed-sources/main.swift": {
+    "captureGroups": 737,
+    "digest": "56383310d558112c6fc0ecd75daf3418a781f97f3fed9eb98756ca93487df911"
   },
   "swift-xcode-targets/App/AppMain.swift": {
     "captureGroups": 8,

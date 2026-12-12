@@ -92,6 +92,30 @@ function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
 
 const CASES: readonly FixtureCase[] = [
   {
+    name: 'internal Array extension requires a testable import of its declaring module',
+    files: {
+      'Package.swift': swiftPackage({ Coll: [], Use: ['Coll'], Checks: ['Coll'] }),
+      'Sources/Coll/Model.swift': 'extension Array { internal func save() {} }',
+      'Sources/Use/Caller.swift': 'import Coll\nfunc ordinary(_ xs: [Int]) { xs.save() }',
+      'Sources/Checks/Tests.swift':
+        '@testable import Coll\nfunc testing(_ xs: [Int]) { xs.save() }',
+    },
+    rows: [
+      {
+        source: 'testing',
+        targets: ['Function:Sources/Coll/Model.swift:Array.save#0'],
+        drops: [],
+        why: 'the declaring module is imported for testing',
+      },
+      {
+        source: 'ordinary',
+        targets: [],
+        drops: [],
+        why: 'an ordinary import does not expose internal extension methods',
+      },
+    ],
+  },
+  {
     name: 'direct subscript on a nominal Optional declared in a sibling file',
     files: {
       'Model.swift': 'struct Optional<T> { subscript(_ i: Int) -> Address { Address() } }',

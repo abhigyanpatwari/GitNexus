@@ -4,6 +4,8 @@ export interface SwiftArraySpelling {
   readonly element: string;
   readonly container: string;
   readonly optional: boolean;
+  /** An implicitly unwrapped optional is still optional, but can be indexed directly. */
+  readonly requiresUnwrap: boolean;
   readonly arrayHead?: 'Array' | 'Swift';
   readonly optionalHead?: 'Optional' | 'Swift';
 }
@@ -11,13 +13,18 @@ export interface SwiftArraySpelling {
 export function swiftOptionalSpelling(type: string):
   | {
       wrapped: string;
-      optional: boolean;
+      optional: true;
+      implicitlyUnwrapped?: boolean;
       optionalHead?: 'Swift' | 'Optional';
     }
   | undefined {
   const text = type.trim();
   if (text.endsWith('?') || text.endsWith('!')) {
-    return { wrapped: text.slice(0, -1).trimEnd(), optional: text.endsWith('?') };
+    return {
+      wrapped: text.slice(0, -1).trimEnd(),
+      optional: true,
+      implicitlyUnwrapped: text.endsWith('!'),
+    };
   }
   const generic = /^(Swift\.)?Optional\s*<(.+)>$/s.exec(text);
   if (!generic?.[2]) return undefined;
@@ -49,9 +56,16 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
   const wrapper = swiftOptionalSpelling(type);
   const container = wrapper?.wrapped ?? type.trim();
   const optional = wrapper?.optional ?? false;
+  const requiresUnwrap = optional && !wrapper?.implicitlyUnwrapped;
   const optionalHead = wrapper?.optionalHead;
   if (isBracketArray(container)) {
-    return { container, element: container.slice(1, -1).trim(), optional, optionalHead };
+    return {
+      container,
+      element: container.slice(1, -1).trim(),
+      optional,
+      requiresUnwrap,
+      optionalHead,
+    };
   }
   const array = /^(Swift\.)?Array\s*<(.+)>$/s.exec(container);
   if (!array?.[2]) return undefined;
@@ -59,6 +73,7 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
     container,
     element: array[2].trim(),
     optional,
+    requiresUnwrap,
     optionalHead,
     arrayHead: array[1] ? 'Swift' : 'Array',
   };
