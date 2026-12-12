@@ -3330,13 +3330,41 @@ export const LUA_QUERIES = `
   (variable_list name: (dot_index_expression field: (identifier) @name))
   (expression_list value: (function_definition) @definition.method))
 
-;; Table-constructor methods & inline properties (filtered to owned tables in shouldSkipDefinitionCapture)
-(field
-  name: (identifier) @name
-  value: (function_definition) @definition.method)
-(field
-  name: (identifier) @name
-  value: (_) @val) @definition.property
+;; Table-constructor methods & inline properties (only direct fields of assignment/setmetatable table constructors can be owned; filtered in shouldSkipDefinitionCapture)
+(assignment_statement
+  (expression_list
+    value: (table_constructor
+      (field
+        name: (identifier) @name
+        value: (function_definition) @definition.method))))
+(assignment_statement
+  (expression_list
+    value: (function_call
+      name: (identifier) @_smt
+      arguments: (arguments
+        .
+        (table_constructor
+          (field
+            name: (identifier) @name
+            value: (function_definition) @definition.method)))
+      (#eq? @_smt "setmetatable"))))
+(assignment_statement
+  (expression_list
+    value: (table_constructor
+      (field
+        name: (identifier) @name
+        value: (_) @val) @definition.property)))
+(assignment_statement
+  (expression_list
+    value: (function_call
+      name: (identifier) @_smt
+      arguments: (arguments
+        .
+        (table_constructor
+          (field
+            name: (identifier) @name
+            value: (_) @val) @definition.property))
+      (#eq? @_smt "setmetatable"))))
 
 ;; Local variables anchored per LHS identifier (unique matchDefinitions offset; skipped for fn/class/index-1 require RHS in shouldSkipDefinitionCapture)
 (variable_declaration

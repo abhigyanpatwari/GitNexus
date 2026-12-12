@@ -130,12 +130,6 @@ function unsupported(message: string, code = 'unsupported_occurrence'): RenameIs
   return { code, message, status: 'unsupported' };
 }
 
-function rootOf(node: Parser.SyntaxNode): Parser.SyntaxNode {
-  let cur = node;
-  while (cur.parent) cur = cur.parent;
-  return cur;
-}
-
 function isLocalVariableDeclLhs(node: Parser.SyntaxNode): boolean {
   const parent = node.parent;
   if (!parent || parent.type !== 'variable_list') return false;
@@ -183,7 +177,7 @@ function luaRenameRole(node: Parser.SyntaxNode): RenameOccurrence['role'] {
   if (parent.type === 'field' && parent.childForFieldName('name')?.id === node.id) {
     const tableCtor = parent.parent;
     if (tableCtor?.type === 'table_constructor') {
-      const analysis = analyzeLuaFileOwners(rootOf(node));
+      const analysis = analyzeLuaFileOwners(node.tree.rootNode);
       if (!analysis.ownerByTableCtor.has(tableCtor.id)) {
         return 'unrelated';
       }

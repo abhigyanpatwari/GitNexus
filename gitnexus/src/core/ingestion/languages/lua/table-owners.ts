@@ -97,17 +97,29 @@ export interface LuaFileOwnerAnalysis {
   readonly classCommentHandled: ReadonlySet<number>;
   /** Maps `---@field` comment node id -> handled (either merged or detached). */
   readonly fieldCommentHandled: ReadonlySet<number>;
+  /** Direct `field` and inline `field.value` (`function_definition`) node ids belonging to owned tables. */
+  readonly ownedInlineMemberIds: ReadonlySet<number>;
+  /** Identifier `nameNode.id`s of synthesized code-declared table owners. */
+  readonly ownerNameNodeIds: ReadonlySet<number>;
+  /** 0-based `endPosition.row` values for all `---` comments in the file (O(1) LuaLS pre-filter). */
+  readonly luaLsCommentEndRows: ReadonlySet<number>;
   /** Module-level return statement, if any. */
   readonly moduleReturnNode: SyntaxNode | null;
 }
 
-const analysisCache = new WeakMap<SyntaxNode, LuaFileOwnerAnalysis>();
+const analysisCache = new WeakMap<SyntaxNode['tree'], LuaFileOwnerAnalysis>();
 
-function rootOf(node: SyntaxNode): SyntaxNode {
-  let cur = node;
-  while (cur.parent) cur = cur.parent;
-  return cur;
-}
+const EMPTY_LUALS_BLOCK = {
+  classes: [] as readonly LuaLsClassTag[],
+  fields: [] as readonly LuaLsFieldTag[],
+  params: [] as readonly [],
+  returns: [] as readonly [],
+  types: [] as readonly {
+    readonly rawTypes: readonly string[];
+    readonly typeRefs: readonly LuaLsIdentifierSpan[];
+  }[],
+  comments: [] as readonly SyntaxNode[],
+};
 
 interface CandidateTable {
   readonly scopeKey: string;
@@ -204,14 +216,6 @@ function collectInlineTableFacts(tableCtor: SyntaxNode): {
   return { inlineFieldNames, hasInlineMethods };
 }
 
-/**
- * Determine if `node` sits directly in a block inside the chunk (module-level,
- * including `if`/`do` at chunk level, NOT inside any function).
- */
-function isModuleLevel(node: SyntaxNode): boolean {
-  return findEnclosingCallable(node) === null;
-}
-
 /** Find the top-level `return_statement` of a `chunk`, if any. */
 function findModuleReturnStatement(root: SyntaxNode): SyntaxNode | null {
   for (let i = root.namedChildCount - 1; i >= 0; i--) {
@@ -226,7 +230,8 @@ function findModuleReturnStatement(root: SyntaxNode): SyntaxNode | null {
  * detached properties, and inheritance relationships.
  */
 export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
-  const cached = analysisCache.get(root);
+  const tree = root.tree;
+  const cached = analysisCache.get(tree);
   if (cached) return cached;
 
   const moduleReturnNode = findModuleReturnStatement(root);
@@ -247,6 +252,17 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
   const factoryUsedNamesPerCallable = new Map<number, Map<string, number>>();
   const classCommentHandled = new Set<number>();
   const fieldCommentHandled = new Set<number>();
+  const luaLsCommentEndRows = new Set<number>();
+  const luaLsDirectiveComments: SyntaxNode[] = [];
+
+  const leadingLuaLs = (node: SyntaxNode) => {
+    if (luaLsCommentEndRows.size === 0) return EMPTY_LUALS_BLOCK;
+    const row = node.startPosition.row;
+    if (!luaLsCommentEndRows.has(row - 1) && !luaLsCommentEndRows.has(row)) {
+      return EMPTY_LUALS_BLOCK;
+    }
+    return parseLeadingLuaLsAnnotations(node);
+  };
 
   // Track detached methods, detached properties, and inheritance clues.
   const ownersWithDetachedMethods = new Set<string>();
@@ -298,30 +314,213 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     ownersWithDetachedProps.add(ownerQn);
   };
 
-  // Pass 1: walk entire AST to discover table candidates, local roots, returns, methods, properties, metatables.
-  const walk = (node: SyntaxNode): void => {
-    if (node.type === 'variable_declaration') {
-      const assign = node.namedChildren.find((c) => c.type === 'assignment_statement');
-      const isMod = isModuleLevel(node);
-      if (assign) {
-        const { varList, exprList } = assignmentLists(assign);
+  // Pass 1: single-pass TreeCursor DFS over the AST to discover table candidates,
+  // local roots, returns, methods, properties, metatables, and LuaLS comments without
+  // materializing SyntaxNode wrappers or calling `.parent` on giant data tables.
+  const cursor = root.walk();
+  const callableStack: SyntaxNode[] = [];
+  const callableDepths: number[] = [];
+  const typeStack: string[] = [];
+  let depth = 0;
+
+  const popCallables = (targetDepth: number): void => {
+    while (callableDepths.length > 0 && callableDepths[callableDepths.length - 1] >= targetDepth) {
+      callableDepths.pop();
+      callableStack.pop();
+    }
+  };
+
+  let reachedRoot = false;
+  while (!reachedRoot) {
+    const curType = cursor.nodeType;
+    typeStack[depth] = curType;
+
+    if (cursor.nodeIsNamed) {
+      if (curType === 'comment') {
+        const txt = cursor.nodeText;
+        if (txt.startsWith('---')) {
+          const cNode = cursor.currentNode;
+          luaLsCommentEndRows.add(cNode.endPosition.row);
+          if (txt.startsWith('---@')) {
+            luaLsDirectiveComments.push(cNode);
+          }
+        }
+      } else if (curType === 'variable_declaration') {
+        const node = cursor.currentNode;
+        const enclosingFn =
+          callableStack.length > 0 ? callableStack[callableStack.length - 1] : null;
+        const isMod = enclosingFn === null;
+        const assign = node.namedChildren.find((c) => c.type === 'assignment_statement');
+        if (assign) {
+          const { varList, exprList } = assignmentLists(assign);
+          const lhsList = variableListNames(varList);
+          const rhsList = expressionListValues(exprList);
+          const luals = leadingLuaLs(node);
+          for (let i = 0; i < lhsList.length; i++) {
+            const lhs = lhsList[i];
+            if (lhs.type !== 'identifier') continue;
+            if (isMod) moduleLocalRoots.add(lhs.text);
+            const rhs = rhsList[i];
+            const init = unwrapTableInit(rhs, lhs.text);
+            if (!init) continue;
+            const { inlineFieldNames, hasInlineMethods } = collectInlineTableFacts(init.tableCtor);
+            if (!enclosingFn) {
+              const qn = lhs.text;
+              if (!candidatesByQn.has(qn)) {
+                const pairedClass =
+                  luals.classes.find((c) => c.name === qn) ??
+                  (lhsList.length === 1 ? luals.classes[0] : undefined);
+                if (pairedClass) classCommentHandled.add(pairedClass.commentNode.id);
+                const pairedFields = pairedClass || lhsList.length === 1 ? [...luals.fields] : [];
+                for (const f of pairedFields) fieldCommentHandled.add(f.commentNode.id);
+                const declNode = lhsList.length === 1 ? node : init.tableCtor;
+                const cand: CandidateTable = {
+                  scopeKey: 'chunk',
+                  simpleName: lhs.text,
+                  qualifiedName: qn,
+                  isSyntheticFactory: false,
+                  isLocal: true,
+                  declNode,
+                  nameNode: lhs,
+                  tableCtorNode: init.tableCtor,
+                  setmetatableBase: init.setmetatableBase,
+                  pairedClassTag: pairedClass,
+                  pairedFieldTags: pairedFields,
+                  inlineFieldNames,
+                  hasInlineMethods,
+                  qualifiedAsOwner: Boolean(
+                    hasInlineMethods ||
+                    pairedClass ||
+                    init.setmetatableBase ||
+                    moduleReturnedTableName === qn,
+                  ),
+                };
+                candidatesByQn.set(qn, cand);
+                candidatesList.push(cand);
+                if (init.setmetatableBase) {
+                  ownersWithMetatable.add(qn);
+                  addInheritance(qn, {
+                    baseName: init.setmetatableBase.name,
+                    baseRange: init.setmetatableBase.range,
+                    fromLuaLS: false,
+                  });
+                }
+              }
+            } else {
+              // Potential factory local table (`local self = { ... }` inside `function M.New()`).
+              const chainKey = enclosingCallableChainKey(node);
+              let counts = factoryUsedNamesPerCallable.get(enclosingFn.id);
+              if (!counts) {
+                counts = new Map();
+                factoryUsedNamesPerCallable.set(enclosingFn.id, counts);
+              }
+              const seenCount = (counts.get(lhs.text) ?? 0) + 1;
+              counts.set(lhs.text, seenCount);
+              const suffix = seenCount > 1 ? `$${seenCount}` : '';
+              const qn = `${chainKey}$${lhs.text}${suffix}`;
+              const pairedClass = luals.classes.find((c) => c.name === lhs.text || c.name === qn);
+              if (pairedClass) classCommentHandled.add(pairedClass.commentNode.id);
+              const pairedFields = pairedClass ? [...luals.fields] : [];
+              for (const f of pairedFields) fieldCommentHandled.add(f.commentNode.id);
+              const declNode = lhsList.length === 1 ? node : init.tableCtor;
+              const cand: CandidateTable = {
+                scopeKey: chainKey,
+                simpleName: lhs.text,
+                qualifiedName: qn,
+                isSyntheticFactory: true,
+                isLocal: true,
+                declNode,
+                nameNode: lhs,
+                tableCtorNode: init.tableCtor,
+                enclosingCallable: enclosingFn,
+                setmetatableBase: init.setmetatableBase,
+                pairedClassTag: pairedClass,
+                pairedFieldTags: pairedFields,
+                inlineFieldNames,
+                hasInlineMethods,
+                qualifiedAsOwner: Boolean(hasInlineMethods || pairedClass),
+              };
+              let byVar = factoryCandidatesByCallable.get(enclosingFn.id);
+              if (!byVar) {
+                byVar = new Map();
+                factoryCandidatesByCallable.set(enclosingFn.id, byVar);
+              }
+              byVar.set(lhs.text, cand);
+              candidatesByQn.set(qn, cand);
+              candidatesList.push(cand);
+              if (init.setmetatableBase) {
+                addInheritance(qn, {
+                  baseName: init.setmetatableBase.name,
+                  baseRange: init.setmetatableBase.range,
+                  fromLuaLS: false,
+                });
+              }
+            }
+          }
+        } else if (isMod) {
+          const varList = node.namedChildren.find((c) => c.type === 'variable_list');
+          for (const lhs of variableListNames(varList)) {
+            if (lhs.type === 'identifier') moduleLocalRoots.add(lhs.text);
+          }
+        }
+      } else if (
+        curType === 'assignment_statement' &&
+        (depth === 0 || typeStack[depth - 1] !== 'variable_declaration')
+      ) {
+        const node = cursor.currentNode;
+        const { varList, exprList } = assignmentLists(node);
         const lhsList = variableListNames(varList);
         const rhsList = expressionListValues(exprList);
-        const luals = parseLeadingLuaLsAnnotations(node);
+        const luals = leadingLuaLs(node);
+        const enclosingFn =
+          callableStack.length > 0 ? callableStack[callableStack.length - 1] : null;
+
         for (let i = 0; i < lhsList.length; i++) {
           const lhs = lhsList[i];
-          if (lhs.type !== 'identifier') continue;
-          if (isMod) moduleLocalRoots.add(lhs.text);
           const rhs = rhsList[i];
-          const init = unwrapTableInit(rhs, lhs.text);
-          if (!init) continue;
-          const { inlineFieldNames, hasInlineMethods } = collectInlineTableFacts(init.tableCtor);
-          const enclosingFn = findEnclosingCallable(node);
-          if (!enclosingFn) {
-            const qn = lhs.text;
-            if (!candidatesByQn.has(qn)) {
+
+          // 1. Check `C.__index = B` inheritance
+          if (
+            lhs.type === 'dot_index_expression' &&
+            lhs.childForFieldName('field')?.text === '__index'
+          ) {
+            const targetOwner = dottedTablePath(lhs.childForFieldName('table'));
+            if (targetOwner) {
+              ownersWithMetatable.add(targetOwner);
+              if (rhs) {
+                const basePath = dottedTablePath(rhs);
+                if (basePath && basePath !== targetOwner) {
+                  addInheritance(targetOwner, {
+                    baseName: basePath,
+                    baseRange: luaNodeRange(rhs),
+                    fromLuaLS: false,
+                  });
+                }
+              }
+            }
+            continue;
+          }
+
+          // 2. Check table initialization `M = {}` or `A.B = {}` at module level
+          const path = dottedTablePath(lhs);
+          if (path && !enclosingFn) {
+            const init = unwrapTableInit(rhs, path);
+            if (init && !candidatesByQn.has(path)) {
+              const { inlineFieldNames, hasInlineMethods } = collectInlineTableFacts(
+                init.tableCtor,
+              );
+              const rootId = dottedRootIdentifier(lhs);
+              const isDotted = lhs.type === 'dot_index_expression';
+              const parentQualifiedName = isDotted
+                ? (dottedTablePath(lhs.childForFieldName('table')) ?? undefined)
+                : undefined;
+              const simpleName = isDotted
+                ? (lhs.childForFieldName('field')?.text ?? path)
+                : lhs.text;
+              const nameNode = isDotted ? (lhs.childForFieldName('field') ?? lhs) : lhs;
+              const isLocal = rootId ? moduleLocalRoots.has(rootId.text) : false;
               const pairedClass =
-                luals.classes.find((c) => c.name === qn) ??
+                luals.classes.find((c) => c.name === path || c.name === simpleName) ??
                 (lhsList.length === 1 ? luals.classes[0] : undefined);
               if (pairedClass) classCommentHandled.add(pairedClass.commentNode.id);
               const pairedFields = pairedClass || lhsList.length === 1 ? [...luals.fields] : [];
@@ -329,12 +528,13 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
               const declNode = lhsList.length === 1 ? node : init.tableCtor;
               const cand: CandidateTable = {
                 scopeKey: 'chunk',
-                simpleName: lhs.text,
-                qualifiedName: qn,
+                simpleName,
+                qualifiedName: path,
+                parentQualifiedName,
                 isSyntheticFactory: false,
-                isLocal: true,
+                isLocal,
                 declNode,
-                nameNode: lhs,
+                nameNode,
                 tableCtorNode: init.tableCtor,
                 setmetatableBase: init.setmetatableBase,
                 pairedClassTag: pairedClass,
@@ -345,173 +545,93 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
                   hasInlineMethods ||
                   pairedClass ||
                   init.setmetatableBase ||
-                  moduleReturnedTableName === qn,
+                  moduleReturnedTableName === path,
                 ),
               };
-              candidatesByQn.set(qn, cand);
+              candidatesByQn.set(path, cand);
               candidatesList.push(cand);
               if (init.setmetatableBase) {
-                ownersWithMetatable.add(qn);
-                addInheritance(qn, {
+                ownersWithMetatable.add(path);
+                addInheritance(path, {
                   baseName: init.setmetatableBase.name,
                   baseRange: init.setmetatableBase.range,
                   fromLuaLS: false,
                 });
               }
-            }
-          } else {
-            // Potential factory local table (`local self = { ... }` inside `function M.New()`).
-            const chainKey = enclosingCallableChainKey(node);
-            let counts = factoryUsedNamesPerCallable.get(enclosingFn.id);
-            if (!counts) {
-              counts = new Map();
-              factoryUsedNamesPerCallable.set(enclosingFn.id, counts);
-            }
-            const seenCount = (counts.get(lhs.text) ?? 0) + 1;
-            counts.set(lhs.text, seenCount);
-            const suffix = seenCount > 1 ? `$${seenCount}` : '';
-            const qn = `${chainKey}$${lhs.text}${suffix}`;
-            const pairedClass = luals.classes.find((c) => c.name === lhs.text || c.name === qn);
-            if (pairedClass) classCommentHandled.add(pairedClass.commentNode.id);
-            const pairedFields = pairedClass ? [...luals.fields] : [];
-            for (const f of pairedFields) fieldCommentHandled.add(f.commentNode.id);
-            const declNode = lhsList.length === 1 ? node : init.tableCtor;
-            const cand: CandidateTable = {
-              scopeKey: chainKey,
-              simpleName: lhs.text,
-              qualifiedName: qn,
-              isSyntheticFactory: true,
-              isLocal: true,
-              declNode,
-              nameNode: lhs,
-              tableCtorNode: init.tableCtor,
-              enclosingCallable: enclosingFn,
-              setmetatableBase: init.setmetatableBase,
-              pairedClassTag: pairedClass,
-              pairedFieldTags: pairedFields,
-              inlineFieldNames,
-              hasInlineMethods,
-              qualifiedAsOwner: Boolean(hasInlineMethods || pairedClass),
-            };
-            let byVar = factoryCandidatesByCallable.get(enclosingFn.id);
-            if (!byVar) {
-              byVar = new Map();
-              factoryCandidatesByCallable.set(enclosingFn.id, byVar);
-            }
-            byVar.set(lhs.text, cand);
-            candidatesByQn.set(qn, cand);
-            candidatesList.push(cand);
-            if (init.setmetatableBase) {
-              addInheritance(qn, {
-                baseName: init.setmetatableBase.name,
-                baseRange: init.setmetatableBase.range,
-                fromLuaLS: false,
-              });
+              continue;
             }
           }
-        }
-      } else if (isMod) {
-        const varList = node.namedChildren.find((c) => c.type === 'variable_list');
-        for (const lhs of variableListNames(varList)) {
-          if (lhs.type === 'identifier') moduleLocalRoots.add(lhs.text);
-        }
-      }
-    } else if (
-      node.type === 'assignment_statement' &&
-      node.parent?.type !== 'variable_declaration'
-    ) {
-      const { varList, exprList } = assignmentLists(node);
-      const lhsList = variableListNames(varList);
-      const rhsList = expressionListValues(exprList);
-      const luals = parseLeadingLuaLsAnnotations(node);
-      const enclosingFn = findEnclosingCallable(node);
 
-      for (let i = 0; i < lhsList.length; i++) {
-        const lhs = lhsList[i];
-        const rhs = rhsList[i];
+          // 3. Detached method assignment `M.f = function() end` or `A.B.f = function() end` or `self.f = function() end`
+          if (lhs.type === 'dot_index_expression' && rhs?.type === 'function_definition') {
+            const tablePath = dottedTablePath(lhs.childForFieldName('table'));
+            if (tablePath) {
+              if (enclosingFn) {
+                const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
+                if (fac) {
+                  fac.qualifiedAsOwner = true;
+                  ownersWithDetachedMethods.add(fac.qualifiedName);
+                }
+              } else {
+                ownersWithDetachedMethods.add(tablePath);
+              }
+            }
+            continue;
+          }
 
-        // 1. Check `C.__index = B` inheritance
-        if (
-          lhs.type === 'dot_index_expression' &&
-          lhs.childForFieldName('field')?.text === '__index'
-        ) {
-          const targetOwner = dottedTablePath(lhs.childForFieldName('table'));
-          if (targetOwner) {
-            ownersWithMetatable.add(targetOwner);
-            if (rhs) {
-              const basePath = dottedTablePath(rhs);
-              if (basePath && basePath !== targetOwner) {
-                addInheritance(targetOwner, {
-                  baseName: basePath,
-                  baseRange: luaNodeRange(rhs),
-                  fromLuaLS: false,
+          // 4. Detached property assignment `M.X = 1` / `A.B.X = 1` / `self.x = 1`
+          if (lhs.type === 'dot_index_expression' && rhs?.type !== 'function_definition') {
+            const fieldNode = lhs.childForFieldName('field');
+            const tableNode = lhs.childForFieldName('table');
+            const tablePath = dottedTablePath(tableNode);
+            if (fieldNode && tablePath && !fieldNode.text.startsWith('__')) {
+              const declaredType = luals.types[0]?.rawTypes[i] ?? luals.types[0]?.rawTypes[0];
+              const typeRefs = luals.types[0]?.typeRefs ?? [];
+              if (enclosingFn) {
+                // Inside a function: check factory local table first, else colon method's `self` owner!
+                const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
+                if (fac) {
+                  addDetachedPropSite(fac.qualifiedName, {
+                    name: fieldNode.text,
+                    node: lhs,
+                    nameRange: luaNodeRange(fieldNode),
+                    declaredType,
+                    typeRefs,
+                  });
+                } else if (tablePath === 'self') {
+                  const colonOwner = enclosingColonMethodOwnerPath(enclosingFn);
+                  if (colonOwner) {
+                    addDetachedPropSite(colonOwner, {
+                      name: fieldNode.text,
+                      node: lhs,
+                      nameRange: luaNodeRange(fieldNode),
+                      declaredType,
+                      typeRefs,
+                    });
+                  }
+                }
+              } else {
+                addDetachedPropSite(tablePath, {
+                  name: fieldNode.text,
+                  node: lhs,
+                  nameRange: luaNodeRange(fieldNode),
+                  declaredType,
+                  typeRefs,
                 });
               }
             }
           }
-          continue;
         }
-
-        // 2. Check table initialization `M = {}` or `A.B = {}` at module level
-        const path = dottedTablePath(lhs);
-        if (path && !enclosingFn) {
-          const init = unwrapTableInit(rhs, path);
-          if (init && !candidatesByQn.has(path)) {
-            const { inlineFieldNames, hasInlineMethods } = collectInlineTableFacts(init.tableCtor);
-            const rootId = dottedRootIdentifier(lhs);
-            const isDotted = lhs.type === 'dot_index_expression';
-            const parentQualifiedName = isDotted
-              ? (dottedTablePath(lhs.childForFieldName('table')) ?? undefined)
-              : undefined;
-            const simpleName = isDotted ? (lhs.childForFieldName('field')?.text ?? path) : lhs.text;
-            const nameNode = isDotted ? (lhs.childForFieldName('field') ?? lhs) : lhs;
-            const isLocal = rootId ? moduleLocalRoots.has(rootId.text) : false;
-            const pairedClass =
-              luals.classes.find((c) => c.name === path || c.name === simpleName) ??
-              (lhsList.length === 1 ? luals.classes[0] : undefined);
-            if (pairedClass) classCommentHandled.add(pairedClass.commentNode.id);
-            const pairedFields = pairedClass || lhsList.length === 1 ? [...luals.fields] : [];
-            for (const f of pairedFields) fieldCommentHandled.add(f.commentNode.id);
-            const declNode = lhsList.length === 1 ? node : init.tableCtor;
-            const cand: CandidateTable = {
-              scopeKey: 'chunk',
-              simpleName,
-              qualifiedName: path,
-              parentQualifiedName,
-              isSyntheticFactory: false,
-              isLocal,
-              declNode,
-              nameNode,
-              tableCtorNode: init.tableCtor,
-              setmetatableBase: init.setmetatableBase,
-              pairedClassTag: pairedClass,
-              pairedFieldTags: pairedFields,
-              inlineFieldNames,
-              hasInlineMethods,
-              qualifiedAsOwner: Boolean(
-                hasInlineMethods ||
-                pairedClass ||
-                init.setmetatableBase ||
-                moduleReturnedTableName === path,
-              ),
-            };
-            candidatesByQn.set(path, cand);
-            candidatesList.push(cand);
-            if (init.setmetatableBase) {
-              ownersWithMetatable.add(path);
-              addInheritance(path, {
-                baseName: init.setmetatableBase.name,
-                baseRange: init.setmetatableBase.range,
-                fromLuaLS: false,
-              });
-            }
-            continue;
-          }
-        }
-
-        // 3. Detached method assignment `M.f = function() end` or `A.B.f = function() end` or `self.f = function() end`
-        if (lhs.type === 'dot_index_expression' && rhs?.type === 'function_definition') {
-          const tablePath = dottedTablePath(lhs.childForFieldName('table'));
+      } else if (curType === 'function_declaration') {
+        const node = cursor.currentNode;
+        const enclosingFn =
+          callableStack.length > 0 ? callableStack[callableStack.length - 1] : null;
+        const nameNode = node.childForFieldName('name');
+        if (
+          nameNode?.type === 'dot_index_expression' ||
+          nameNode?.type === 'method_index_expression'
+        ) {
+          const tablePath = dottedTablePath(nameNode.childForFieldName('table'));
           if (tablePath) {
             if (enclosingFn) {
               const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
@@ -523,99 +643,47 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
               ownersWithDetachedMethods.add(tablePath);
             }
           }
-          continue;
         }
-
-        // 4. Detached property assignment `M.X = 1` / `A.B.X = 1` / `self.x = 1`
-        if (lhs.type === 'dot_index_expression' && rhs?.type !== 'function_definition') {
-          const fieldNode = lhs.childForFieldName('field');
-          const tableNode = lhs.childForFieldName('table');
-          const tablePath = dottedTablePath(tableNode);
-          if (fieldNode && tablePath && !fieldNode.text.startsWith('__')) {
-            const declaredType = luals.types[0]?.rawTypes[i] ?? luals.types[0]?.rawTypes[0];
-            const typeRefs = luals.types[0]?.typeRefs ?? [];
-            if (enclosingFn) {
-              // Inside a function: check factory local table first, else colon method's `self` owner!
-              const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
-              if (fac) {
-                addDetachedPropSite(fac.qualifiedName, {
-                  name: fieldNode.text,
-                  node: lhs,
-                  nameRange: luaNodeRange(fieldNode),
-                  declaredType,
-                  typeRefs,
+        callableStack.push(node);
+        callableDepths.push(depth);
+      } else if (curType === 'function_definition') {
+        callableStack.push(cursor.currentNode);
+        callableDepths.push(depth);
+      } else if (curType === 'function_call') {
+        let isSetMetatable = false;
+        if (cursor.gotoFirstChild()) {
+          if (cursor.nodeType === 'identifier' && cursor.nodeText === 'setmetatable') {
+            isSetMetatable = true;
+          }
+          cursor.gotoParent();
+        }
+        if (isSetMetatable) {
+          const node = cursor.currentNode;
+          const args = getLuaCallArguments(node);
+          if (args.length >= 2) {
+            const targetPath = dottedTablePath(args[0]);
+            if (targetPath) {
+              const enclosingFn =
+                callableStack.length > 0 ? callableStack[callableStack.length - 1] : null;
+              const fac = enclosingFn
+                ? factoryCandidatesByCallable.get(enclosingFn.id)?.get(targetPath)
+                : undefined;
+              const ownerKey = fac ? fac.qualifiedName : targetPath;
+              ownersWithMetatable.add(ownerKey);
+              const base = extractMetatableBase(args[1], targetPath);
+              if (base) {
+                addInheritance(ownerKey, {
+                  baseName: base.name,
+                  baseRange: base.range,
+                  fromLuaLS: false,
                 });
-              } else if (tablePath === 'self') {
-                const colonOwner = enclosingColonMethodOwnerPath(enclosingFn);
-                if (colonOwner) {
-                  addDetachedPropSite(colonOwner, {
-                    name: fieldNode.text,
-                    node: lhs,
-                    nameRange: luaNodeRange(fieldNode),
-                    declaredType,
-                    typeRefs,
-                  });
-                }
               }
-            } else {
-              addDetachedPropSite(tablePath, {
-                name: fieldNode.text,
-                node: lhs,
-                nameRange: luaNodeRange(fieldNode),
-                declaredType,
-                typeRefs,
-              });
             }
           }
         }
-      }
-    } else if (node.type === 'function_declaration') {
-      const nameNode = node.childForFieldName('name');
-      if (
-        nameNode?.type === 'dot_index_expression' ||
-        nameNode?.type === 'method_index_expression'
-      ) {
-        const tablePath = dottedTablePath(nameNode.childForFieldName('table'));
-        if (tablePath) {
-          const enclosingFn = findEnclosingCallable(node);
-          if (enclosingFn) {
-            const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
-            if (fac) {
-              fac.qualifiedAsOwner = true;
-              ownersWithDetachedMethods.add(fac.qualifiedName);
-            }
-          } else {
-            ownersWithDetachedMethods.add(tablePath);
-          }
-        }
-      }
-    } else if (node.type === 'function_call') {
-      const fnName = node.childForFieldName('name');
-      if (fnName?.type === 'identifier' && fnName.text === 'setmetatable') {
-        const args = getLuaCallArguments(node);
-        if (args.length >= 2) {
-          const targetPath = dottedTablePath(args[0]);
-          if (targetPath) {
-            const enclosingFn = findEnclosingCallable(node);
-            const fac = enclosingFn
-              ? factoryCandidatesByCallable.get(enclosingFn.id)?.get(targetPath)
-              : undefined;
-            const ownerKey = fac ? fac.qualifiedName : targetPath;
-            ownersWithMetatable.add(ownerKey);
-            const base = extractMetatableBase(args[1], targetPath);
-            if (base) {
-              addInheritance(ownerKey, {
-                baseName: base.name,
-                baseRange: base.range,
-                fromLuaLS: false,
-              });
-            }
-          }
-        }
-      }
-    } else if (node.type === 'return_statement') {
-      const enclosingFn = findEnclosingCallable(node);
-      if (enclosingFn) {
+      } else if (curType === 'return_statement' && callableStack.length > 0) {
+        const node = cursor.currentNode;
+        const enclosingFn = callableStack[callableStack.length - 1];
         const exprList = node.namedChildren.find((c) => c.type === 'expression_list');
         const vals = expressionListValues(exprList);
         if (vals.length >= 1) {
@@ -649,12 +717,36 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
       }
     }
 
-    for (const child of node.namedChildren) {
-      walk(child);
-    }
-  };
+    const shouldDescend =
+      cursor.nodeIsNamed &&
+      curType !== 'comment' &&
+      curType !== 'string' &&
+      curType !== 'number' &&
+      curType !== 'identifier' &&
+      curType !== 'true' &&
+      curType !== 'false' &&
+      curType !== 'nil';
 
-  walk(root);
+    if (shouldDescend && cursor.gotoFirstChild()) {
+      depth++;
+      continue;
+    }
+    if (cursor.gotoNextSibling()) {
+      popCallables(depth);
+      continue;
+    }
+    while (true) {
+      if (!cursor.gotoParent()) {
+        reachedRoot = true;
+        break;
+      }
+      depth--;
+      popCallables(depth);
+      if (cursor.gotoNextSibling()) {
+        break;
+      }
+    }
+  }
 
   // Pass 2: finalize which candidates qualify as LuaTableOwners.
   // First mark candidates with detached methods, detached props, metatables, or returned factory tables.
@@ -813,13 +905,31 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
   }
 
   // Pass 3: standalone (pure comment-only) `---@class` blocks (not paired with a code table).
-  collectStandaloneLuaLsClasses(
-    root,
-    classCommentHandled,
-    fieldCommentHandled,
-    ownerByQualifiedName,
-    owners,
-  );
+  if (luaLsDirectiveComments.length > 0) {
+    collectStandaloneLuaLsClasses(
+      luaLsDirectiveComments,
+      classCommentHandled,
+      fieldCommentHandled,
+      ownerByQualifiedName,
+      owners,
+    );
+  }
+
+  const ownedInlineMemberIds = new Set<number>();
+  const ownerNameNodeIds = new Set<number>();
+  for (const owner of owners) {
+    if (owner.nameNode) ownerNameNodeIds.add(owner.nameNode.id);
+    if (owner.tableCtorNode) {
+      for (const child of owner.tableCtorNode.namedChildren) {
+        if (child.type !== 'field') continue;
+        ownedInlineMemberIds.add(child.id);
+        const val = child.childForFieldName('value');
+        if (val?.type === 'function_definition') {
+          ownedInlineMemberIds.add(val.id);
+        }
+      }
+    }
+  }
 
   const analysis: LuaFileOwnerAnalysis = {
     owners,
@@ -829,31 +939,22 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     factoryOwnerByCallableAndVar,
     classCommentHandled,
     fieldCommentHandled,
+    ownedInlineMemberIds,
+    ownerNameNodeIds,
+    luaLsCommentEndRows,
     moduleReturnNode,
   };
-  analysisCache.set(root, analysis);
+  analysisCache.set(tree, analysis);
   return analysis;
 }
 
 function collectStandaloneLuaLsClasses(
-  root: SyntaxNode,
+  comments: readonly SyntaxNode[],
   classCommentHandled: Set<number>,
   fieldCommentHandled: Set<number>,
   ownerByQualifiedName: Map<string, LuaTableOwner>,
   owners: LuaTableOwner[],
 ): void {
-  const comments: SyntaxNode[] = [];
-  const collectComments = (node: SyntaxNode): void => {
-    if (node.type === 'comment') {
-      if (node.text.startsWith('---@')) comments.push(node);
-      return;
-    }
-    for (const child of node.children) {
-      collectComments(child);
-    }
-  };
-  collectComments(root);
-
   let i = 0;
   while (i < comments.length) {
     const c = comments[i];
@@ -1033,7 +1134,7 @@ export function getOwnerForTableConstructor(
   tableCtor: SyntaxNode | null | undefined,
 ): LuaTableOwner | null {
   if (!tableCtor || tableCtor.type !== 'table_constructor') return null;
-  const analysis = analyzeLuaFileOwners(rootOf(tableCtor));
+  const analysis = analyzeLuaFileOwners(tableCtor.tree.rootNode);
   return analysis.ownerByTableCtor.get(tableCtor.id) ?? null;
 }
 
@@ -1054,8 +1155,8 @@ export function enclosingTableConstructor(defNode: SyntaxNode): SyntaxNode | nul
 
 /** True when `defNode` is an inline member (`field` or `field.value` `function_definition`) of an owned table constructor. */
 export function isOwnedInlineTableMember(defNode: SyntaxNode): boolean {
-  const tableCtor = enclosingTableConstructor(defNode);
-  return getOwnerForTableConstructor(tableCtor) !== null;
+  const analysis = analyzeLuaFileOwners(defNode.tree.rootNode);
+  return analysis.ownedInlineMemberIds.has(defNode.id);
 }
 
 /** Return the qualified name of an owned `table_constructor`, or `undefined`. */
@@ -1072,7 +1173,7 @@ export function resolveLuaOwnerHint(
   defNode: SyntaxNode,
   nodeLabel: 'Method' | 'Property',
 ): { readonly qualifiedName: string; readonly isLocal: boolean } | null {
-  const analysis = analyzeLuaFileOwners(rootOf(defNode));
+  const analysis = analyzeLuaFileOwners(defNode.tree.rootNode);
 
   // 1. Inline table-constructor member (top-level or factory).
   const tableCtor = enclosingTableConstructor(defNode);
@@ -1122,16 +1223,13 @@ export function resolveLuaOwnerHint(
 
 /** True when `lhsId` in a `variable_declaration` initializes a synthesized `LuaTableOwner` Class. */
 export function isSynthesizedClassTable(lhsId: SyntaxNode): boolean {
-  const analysis = analyzeLuaFileOwners(rootOf(lhsId));
-  for (const owner of analysis.owners) {
-    if (owner.nameNode?.id === lhsId.id) return true;
-  }
-  return false;
+  const analysis = analyzeLuaFileOwners(lhsId.tree.rootNode);
+  return analysis.ownerNameNodeIds.has(lhsId.id);
 }
 
 /** Resolve the owning `LuaTableOwner` for a `function_declaration` / `function_definition` method node. */
 export function resolveLuaMethodOwner(fnNode: SyntaxNode): LuaTableOwner | null {
-  const analysis = analyzeLuaFileOwners(rootOf(fnNode));
+  const analysis = analyzeLuaFileOwners(fnNode.tree.rootNode);
   const tableCtor = enclosingTableConstructor(fnNode);
   if (tableCtor) {
     return analysis.ownerByTableCtor.get(tableCtor.id) ?? null;

@@ -9,8 +9,13 @@ import {
 } from 'gitnexus-shared';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import { getProvider } from '../../src/core/ingestion/languages/index.js';
+import { luaProvider } from '../../src/core/ingestion/languages/lua.js';
+import { emitLuaScopeCaptures } from '../../src/core/ingestion/languages/lua/captures.js';
 import { luaExportChecker } from '../../src/core/ingestion/languages/lua/export-checker.js';
+import { luaIsGlobalNameFallbackPlausible } from '../../src/core/ingestion/languages/lua/name-fallback-visibility.js';
 import { parseLuaTree } from '../../src/core/ingestion/languages/lua/query.js';
+import { analyzeLuaFileOwners } from '../../src/core/ingestion/languages/lua/table-owners.js';
+import { extract as extractScope } from '../../src/core/ingestion/scope-extractor.js';
 import { optionalGrammarGate, describeGrammarPresence } from '../helpers/optional-grammar.js';
 
 const luaGate = optionalGrammarGate(SupportedLanguages.Lua);
@@ -176,5 +181,112 @@ describe.skipIf(luaGate.skip)('Lua LanguageProvider (Workstream B)', () => {
     const { graph } = await parseLuaFiles({ 'req.lua': src });
     const vars = [...graph.iterNodes()].filter((n) => n.label === 'Variable');
     expect(vars.map((v) => v.properties.name)).toEqual(['ok']);
+  });
+
+  it('builds a valid scope tree when if/elseif/else/while bodies contain a single scoped statement', () => {
+    const src =
+      [
+        'local function check(list, flag)',
+        '  if flag == 1 then',
+        '    for _, item in ipairs(list) do',
+        '      if item.ok then',
+        '        do',
+        '          local inner = item',
+        '        end',
+        '      end',
+        '    end',
+        '  elseif flag == 2 then',
+        '    repeat',
+        '      local step = 1',
+        '    until step > 0',
+        '  else',
+        '    for i = 1, 3 do',
+        '      print(i)',
+        '    end',
+        '  end',
+        '  while flag > 0 do',
+        '    for j = 1, 2 do',
+        '      flag = flag - j',
+        '    end',
+        '  end',
+        '  if flag == 0 then',
+        '    function singleFn()',
+        '      return 1',
+        '    end',
+        '  end',
+        '  if flag == -1 then',
+        '    local SingleClass = { run = function() end }',
+        '  end',
+        'end',
+      ].join('\n') + '\n';
+
+    const tree = parseLuaTree(src);
+    expect(tree).not.toBeNull();
+    const captures = emitLuaScopeCaptures(src, 'nested_blocks.lua', tree!);
+    const parsed = extractScope(captures, 'nested_blocks.lua', luaProvider);
+    luaProvider.collectCaptureSideChannel?.('nested_blocks.lua');
+
+    // Every single-statement control-flow body must nest strictly inside its enclosing branch/loop scope.
+    expect(parsed.scopes.filter((s) => s.kind === 'Block').length).toBeGreaterThanOrEqual(11);
+    expect(parsed.scopes.some((s) => s.kind === 'Class')).toBe(true);
+    expect(parsed.scopes.filter((s) => s.kind === 'Function').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('keeps owned inline table fields/methods for plain and setmetatable tables while skipping unowned nested data tables', async () => {
+    const dataEntries = Array.from(
+      { length: 200 },
+      (_, idx) => `  [${idx + 1}] = { name = "Skill${idx}", cost = { Mana = ${idx} }, crit = 5 },`,
+    ).join('\n');
+    const src =
+      [
+        'local Base = { baseVal = 1, baseFn = function() end }',
+        'local Child = setmetatable({ childVal = 2, childFn = function() end }, { __index = Base })',
+        'local data = {',
+        dataEntries,
+        '}',
+        'return Child',
+      ].join('\n') + '\n';
+
+    const tree = parseLuaTree(src)!;
+    const analysis1 = analyzeLuaFileOwners(tree.rootNode);
+    const analysis2 = analyzeLuaFileOwners(tree.rootNode);
+    expect(analysis1).toBe(analysis2);
+
+    const { graph } = await parseLuaFiles({ 'mixed_data.lua': src });
+    const nodes = [...graph.iterNodes()];
+    const propNames = nodes.filter((n) => n.label === 'Property').map((n) => n.properties.name);
+    const methodNames = nodes.filter((n) => n.label === 'Method').map((n) => n.properties.name);
+
+    expect(propNames).toContain('baseVal');
+    expect(propNames).toContain('childVal');
+    expect(propNames).not.toContain('Mana');
+    expect(propNames).not.toContain('crit');
+    expect(methodNames).toContain('baseFn');
+    expect(methodNames).toContain('childFn');
+  });
+
+  it('tolerates undefined scopes.imports.edgesAt() in luaIsGlobalNameFallbackPlausible', () => {
+    const scopeId = 'scope:app.lua#1:0-10:0:Module';
+    const plausible = luaIsGlobalNameFallbackPlausible({
+      candidate: {
+        nodeId: 'Function:global.lua:helper',
+        name: 'helper',
+        type: 'Function',
+        filePath: 'global.lua',
+        isExported: true,
+      } as never,
+      callerParsed: { filePath: 'app.lua' } as never,
+      site: { name: 'helper', inScope: scopeId } as never,
+      scopes: {
+        scopeTree: {
+          getScope: (id: string) =>
+            id === scopeId ? { id: scopeId, parent: null, nameClaims: undefined } : undefined,
+        },
+        bindings: new Map(),
+        imports: { edgesAt: () => undefined },
+        defs: new Map(),
+      } as never,
+    } as never);
+    expect(plausible).toBe(true);
   });
 });

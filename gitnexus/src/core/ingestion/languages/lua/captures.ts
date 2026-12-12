@@ -40,11 +40,30 @@ import { getLuaScopeQuery, parseLuaTree } from './query.js';
 import { recordLuaCaptureSideChannel, type LuaFileSideChannel } from './side-channel.js';
 import {
   analyzeLuaFileOwners,
-  isOwnedInlineTableMember,
-  isSynthesizedClassTable,
   resolveLuaMethodOwner,
   type LuaFileOwnerAnalysis,
 } from './table-owners.js';
+
+const NON_CALLABLE_LITERAL_RHS_TYPES = new Set([
+  'table_constructor',
+  'number',
+  'string',
+  'true',
+  'false',
+  'nil',
+]);
+
+const EMPTY_LUALS_ANNOTATIONS = {
+  classes: [] as readonly [],
+  fields: [] as readonly [],
+  params: [] as readonly [],
+  returns: [] as readonly [],
+  types: [] as readonly {
+    readonly rawTypes: readonly string[];
+    readonly typeRefs: readonly LuaLsIdentifierSpan[];
+  }[],
+  comments: [] as readonly SyntaxNode[],
+};
 
 function rangeCapture(name: string, range: Range, text: string): Capture {
   return { name, range, text };
@@ -99,6 +118,7 @@ function extractPositionalPairs(
   for (let i = 0; i < count; i++) {
     const destination = lhsList[i];
     const source = rhsList[i];
+    if (NON_CALLABLE_LITERAL_RHS_TYPES.has(source.type)) continue;
     if (source.type === 'function_call' && isLuaStaticImportCall(source)) continue;
     pairs.push({ destination, source });
   }
@@ -160,7 +180,11 @@ function isRequireLhsBinding(lhsId: SyntaxNode): boolean {
 }
 
 /** Collect direct `variable_declaration` local `NameClaim`s belonging to `blockOrChunk`. */
-function collectLocalVarClaimsForBlock(container: SyntaxNode, out: NameClaim[]): void {
+function collectLocalVarClaimsForBlock(
+  container: SyntaxNode,
+  out: NameClaim[],
+  ownerNameNodeIds: ReadonlySet<number>,
+): void {
   for (const stmt of container.namedChildren) {
     if (stmt.type !== 'variable_declaration') continue;
     const assign = stmt.namedChildren.find((c) => c.type === 'assignment_statement');
@@ -175,7 +199,7 @@ function collectLocalVarClaimsForBlock(container: SyntaxNode, out: NameClaim[]):
     for (let i = 0; i < lhsList.length; i++) {
       const lhs = lhsList[i];
       if (lhs.type !== 'identifier') continue;
-      if (isSynthesizedClassTable(lhs) || isRequireLhsBinding(lhs)) continue;
+      if (ownerNameNodeIds.has(lhs.id) || isRequireLhsBinding(lhs)) continue;
       const rhs = rhsList[i];
       const isFnRhs = rhs?.type === 'function_definition';
       out.push({
@@ -241,22 +265,49 @@ function collectForBinderClaims(forNode: SyntaxNode, out: NameClaim[]): void {
   }
 }
 
+function findDirectKeywordChild(node: SyntaxNode, keyword: string): SyntaxNode | null {
+  for (let i = 0; i < node.childCount; i++) {
+    const ch = node.child(i);
+    if (ch && !ch.isNamed && ch.type === keyword && ch.startIndex < ch.endIndex) {
+      return ch;
+    }
+  }
+  return null;
+}
+
+function spanBetween(startNode: SyntaxNode, endNode: SyntaxNode): Range {
+  return {
+    startLine: startNode.startPosition.row + 1,
+    startCol: startNode.startPosition.column,
+    endLine: endNode.endPosition.row + 1,
+    endCol: endNode.endPosition.column,
+  };
+}
+
+function scopeRangeKey(range: Range): string {
+  return `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}`;
+}
+
 function emitScopeMatch(
   tag: '@scope.module' | '@scope.function' | '@scope.block',
   anchor: SyntaxNode,
   claims: readonly NameClaim[],
   out: CaptureMatch[],
+  emittedNonModuleScopeRanges?: Set<string>,
+  overrideRange?: Range,
 ): void {
+  const range = overrideRange ?? luaNodeRange(anchor);
+  if (tag !== '@scope.module' && emittedNonModuleScopeRanges) {
+    const key = scopeRangeKey(range);
+    if (emittedNonModuleScopeRanges.has(key)) return;
+    emittedNonModuleScopeRanges.add(key);
+  }
   // Key-order invariant: `@scope.name-claims` MUST come AFTER `@scope.*` anchor.
   const match: Record<string, Capture> = {
-    [tag]: nodeToCapture(tag, anchor),
+    [tag]: rangeCapture(tag, range, ''),
   };
   if (claims.length > 0) {
-    match['@scope.name-claims'] = syntheticCapture(
-      '@scope.name-claims',
-      anchor,
-      JSON.stringify(claims),
-    );
+    match['@scope.name-claims'] = rangeCapture('@scope.name-claims', range, JSON.stringify(claims));
   }
   out.push(match);
 }
@@ -408,7 +459,7 @@ function computeModuleReturn(
             const rhs = rhsList[i];
             if (lhs.type === 'identifier' && rhs?.type === 'function_definition') {
               topDeclPosByName.set(lhs.text, nodePosKey(rhs));
-            } else if (lhs.type === 'identifier' && !isSynthesizedClassTable(lhs)) {
+            } else if (lhs.type === 'identifier' && !analysis.ownerNameNodeIds.has(lhs.id)) {
               if (!topDeclPosByName.has(lhs.text)) {
                 topDeclPosByName.set(lhs.text, nodePosKey(lhs));
               }
@@ -502,15 +553,33 @@ export function emitLuaScopeCaptures(
 
   // Track static import calls already handled as part of an LHS binding so we don't also emit side-effect.
   const handledImportCalls = new Set<number>();
+  const emittedNonModuleScopeRanges = new Set<string>();
+  const ownerNameNodeIds = analysis.ownerNameNodeIds;
+  const ownedInlineMemberIds = analysis.ownedInlineMemberIds;
+  const luaLsCommentEndRows = analysis.luaLsCommentEndRows;
+
+  const leadingLuaLs = (node: SyntaxNode) => {
+    if (luaLsCommentEndRows.size === 0) return EMPTY_LUALS_ANNOTATIONS;
+    const row = node.startPosition.row;
+    if (!luaLsCommentEndRows.has(row - 1) && !luaLsCommentEndRows.has(row)) {
+      return EMPTY_LUALS_ANNOTATIONS;
+    }
+    return parseLeadingLuaLsAnnotations(node);
+  };
 
   // 1. Emit @scope.module + module-level NameClaims.
   const moduleClaims: NameClaim[] = [];
-  collectLocalVarClaimsForBlock(root, moduleClaims);
+  collectLocalVarClaimsForBlock(root, moduleClaims, ownerNameNodeIds);
   emitScopeMatch('@scope.module', root, moduleClaims, matches);
 
   // 2. Emit Class scopes, Class declarations, inheritance, detached properties, and LuaLS field bindings.
   for (const owner of analysis.owners) {
-    matches.push({ '@scope.class': nodeToCapture('@scope.class', owner.declNode) });
+    const ownerRange = luaNodeRange(owner.declNode);
+    const ownerRangeKey = scopeRangeKey(ownerRange);
+    if (!emittedNonModuleScopeRanges.has(ownerRangeKey)) {
+      emittedNonModuleScopeRanges.add(ownerRangeKey);
+      matches.push({ '@scope.class': rangeCapture('@scope.class', ownerRange, '') });
+    }
 
     const classDecl: Record<string, Capture> = {
       '@declaration.class': nodeToCapture('@declaration.class', owner.declNode),
@@ -631,7 +700,7 @@ export function emitLuaScopeCaptures(
         const fname = field.childForFieldName('name');
         const fval = field.childForFieldName('value');
         if (fname?.type !== 'identifier' || fval?.type === 'function_definition') continue;
-        const fAnn = parseLeadingLuaLsAnnotations(field);
+        const fAnn = leadingLuaLs(field);
         const rawType = fAnn.types[0]?.rawTypes[0];
         if (rawType && !owner.inlineLuaLsFields.has(fname.text)) {
           matches.push({
@@ -652,7 +721,7 @@ export function emitLuaScopeCaptures(
   // Helper to emit LuaLS @param/@return annotations for a callable.
   const emitCallableLuaLs = (fnNode: SyntaxNode): string | undefined => {
     const anchor = climbLuaDocAnchor(fnNode);
-    const luals = parseLeadingLuaLsAnnotations(anchor);
+    const luals = leadingLuaLs(anchor);
     const paramsNode = fnNode.childForFieldName('parameters');
     const paramNodeByName = new Map<string, SyntaxNode>();
     if (paramsNode) {
@@ -684,7 +753,7 @@ export function emitLuaScopeCaptures(
       isLocal && assignNode.parent?.type === 'variable_declaration'
         ? assignNode.parent
         : assignNode;
-    const luals = parseLeadingLuaLsAnnotations(enclosingStmt);
+    const luals = leadingLuaLs(enclosingStmt);
     const typeTag = luals.types[0];
 
     // Special case: `local ok, m = pcall(require, "mod")` or `ok, m = pcall(require, "mod")`
@@ -759,13 +828,13 @@ export function emitLuaScopeCaptures(
         // 3. `---@type` annotation on variable (or direct alias to an owned table class `local c = Child`)
         const rawType =
           typeTag?.rawTypes[i] ?? (lhsList.length === 1 ? typeTag?.rawTypes[0] : undefined);
-        if (rawType && !isSynthesizedClassTable(lhs) && rhs?.type !== 'function_definition') {
+        if (rawType && !ownerNameNodeIds.has(lhs.id) && rhs?.type !== 'function_definition') {
           matches.push({
             '@type-binding.annotation': nodeToCapture('@type-binding.annotation', lhs),
             '@type-binding.name': nodeToCapture('@type-binding.name', lhs),
             '@type-binding.type': syntheticCapture('@type-binding.type', lhs, rawType),
           });
-        } else if (!rawType && rhs && !isSynthesizedClassTable(lhs)) {
+        } else if (!rawType && rhs && !ownerNameNodeIds.has(lhs.id)) {
           const rhsOwnerPath = dottedTablePath(rhs);
           if (rhsOwnerPath && analysis.ownerByQualifiedName.has(rhsOwnerPath)) {
             matches.push({
@@ -777,7 +846,7 @@ export function emitLuaScopeCaptures(
         }
 
         // 4. Untyped call-result assignment (`local job = mod.New()` / `local x = mod.GetAll()[1]`)
-        if (!rawType && rhs && !isSynthesizedClassTable(lhs)) {
+        if (!rawType && rhs && !ownerNameNodeIds.has(lhs.id)) {
           if (rhs.type === 'function_call' && !isLuaStaticImportCall(rhs)) {
             const fnName = rhs.childForFieldName('name');
             const isSetMeta = fnName?.type === 'identifier' && fnName.text === 'setmetatable';
@@ -814,15 +883,20 @@ export function emitLuaScopeCaptures(
     }
   };
 
-  // 3. Recursive AST walk for scopes, callables, variables, inline properties, imports, and calls.
-  const walk = (node: SyntaxNode): void => {
+  // 3. Single-pass TreeCursor DFS for scopes, callables, variables, inline properties, imports, and calls.
+  // Avoids materializing SyntaxNode wrappers for giant literal data tables.
+  const hasOwnedInlineMembers = ownedInlineMemberIds.size > 0;
+  let hasCallableFlowActivity = false;
+
+  const visitNode = (node: SyntaxNode): void => {
     switch (node.type) {
       case 'function_declaration': {
+        hasCallableFlowActivity = true;
         const claims: NameClaim[] = [];
         collectFunctionParamClaims(node, claims);
         const body = node.childForFieldName('body');
-        if (body) collectLocalVarClaimsForBlock(body, claims);
-        emitScopeMatch('@scope.function', node, claims, matches);
+        if (body) collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+        emitScopeMatch('@scope.function', node, claims, matches, emittedNonModuleScopeRanges);
 
         const returnType = emitCallableLuaLs(node);
         const nameNode = node.childForFieldName('name');
@@ -899,15 +973,16 @@ export function emitLuaScopeCaptures(
       }
 
       case 'function_definition': {
+        hasCallableFlowActivity = true;
         const claims: NameClaim[] = [];
         collectFunctionParamClaims(node, claims);
         const body = node.childForFieldName('body');
-        if (body) collectLocalVarClaimsForBlock(body, claims);
-        emitScopeMatch('@scope.function', node, claims, matches);
+        if (body) collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+        emitScopeMatch('@scope.function', node, claims, matches, emittedNonModuleScopeRanges);
 
         const returnType = emitCallableLuaLs(node);
         if (node.parent?.type === 'field') {
-          if (isOwnedInlineTableMember(node)) {
+          if (ownedInlineMemberIds.has(node.id)) {
             const fname = node.parent.childForFieldName('name');
             if (fname?.type === 'identifier') {
               const decl: Record<string, Capture> = {
@@ -990,8 +1065,8 @@ export function emitLuaScopeCaptures(
       case 'do_statement': {
         const claims: NameClaim[] = [];
         const body = node.childForFieldName('body');
-        if (body) collectLocalVarClaimsForBlock(body, claims);
-        emitScopeMatch('@scope.block', node, claims, matches);
+        if (body) collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+        emitScopeMatch('@scope.block', node, claims, matches, emittedNonModuleScopeRanges);
         break;
       }
 
@@ -999,9 +1074,14 @@ export function emitLuaScopeCaptures(
       case 'elseif_statement': {
         const cons = node.childForFieldName('consequence');
         if (cons && cons.type === 'block') {
+          const thenTok = findDirectKeywordChild(node, 'then');
+          const range =
+            thenTok && thenTok.startIndex < cons.startIndex
+              ? spanBetween(thenTok, cons)
+              : luaNodeRange(cons);
           const claims: NameClaim[] = [];
-          collectLocalVarClaimsForBlock(cons, claims);
-          emitScopeMatch('@scope.block', cons, claims, matches);
+          collectLocalVarClaimsForBlock(cons, claims, ownerNameNodeIds);
+          emitScopeMatch('@scope.block', cons, claims, matches, emittedNonModuleScopeRanges, range);
         }
         break;
       }
@@ -1009,9 +1089,11 @@ export function emitLuaScopeCaptures(
       case 'else_statement': {
         const body = node.childForFieldName('body');
         if (body && body.type === 'block') {
+          const range =
+            node.startIndex < body.startIndex ? spanBetween(node, body) : luaNodeRange(body);
           const claims: NameClaim[] = [];
-          collectLocalVarClaimsForBlock(body, claims);
-          emitScopeMatch('@scope.block', body, claims, matches);
+          collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+          emitScopeMatch('@scope.block', node, claims, matches, emittedNonModuleScopeRanges, range);
         }
         break;
       }
@@ -1020,32 +1102,38 @@ export function emitLuaScopeCaptures(
         const claims: NameClaim[] = [];
         collectForBinderClaims(node, claims);
         const body = node.childForFieldName('body');
-        if (body) collectLocalVarClaimsForBlock(body, claims);
-        emitScopeMatch('@scope.block', node, claims, matches);
+        if (body) collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+        emitScopeMatch('@scope.block', node, claims, matches, emittedNonModuleScopeRanges);
         break;
       }
 
       case 'repeat_statement': {
         const claims: NameClaim[] = [];
         const body = node.childForFieldName('body');
-        if (body) collectLocalVarClaimsForBlock(body, claims);
-        emitScopeMatch('@scope.block', node, claims, matches);
+        if (body) collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+        emitScopeMatch('@scope.block', node, claims, matches, emittedNonModuleScopeRanges);
         break;
       }
 
       case 'while_statement': {
-        // Block scope on `body` ONLY (never `while_statement`, so condition stays in outer scope).
+        // Block scope covers `do ... end` (excluding `while <cond>` so the condition stays in
+        // outer scope while strictly containing any single-statement child scope in `body`).
         const body = node.childForFieldName('body');
         if (body && body.type === 'block') {
+          const doTok = findDirectKeywordChild(node, 'do');
+          const range =
+            doTok && doTok.startIndex < body.startIndex
+              ? spanBetween(doTok, node)
+              : luaNodeRange(body);
           const claims: NameClaim[] = [];
-          collectLocalVarClaimsForBlock(body, claims);
-          emitScopeMatch('@scope.block', body, claims, matches);
+          collectLocalVarClaimsForBlock(body, claims, ownerNameNodeIds);
+          emitScopeMatch('@scope.block', body, claims, matches, emittedNonModuleScopeRanges, range);
         }
         break;
       }
 
       case 'field': {
-        if (isOwnedInlineTableMember(node)) {
+        if (ownedInlineMemberIds.has(node.id)) {
           const fname = node.childForFieldName('name');
           const fval = node.childForFieldName('value');
           if (fname?.type === 'identifier' && fval?.type !== 'function_definition') {
@@ -1064,6 +1152,9 @@ export function emitLuaScopeCaptures(
           ? assignmentLists(assign).varList
           : (node.namedChildren.find((c) => c.type === 'variable_list') ?? null);
         const rhsList = assign ? expressionListValues(assignmentLists(assign).exprList) : [];
+        if (rhsList.some((r) => !NON_CALLABLE_LITERAL_RHS_TYPES.has(r.type))) {
+          hasCallableFlowActivity = true;
+        }
         const lhsList = variableListNames(varList);
 
         for (let i = 0; i < lhsList.length; i++) {
@@ -1071,7 +1162,7 @@ export function emitLuaScopeCaptures(
           if (lhs.type !== 'identifier') continue;
           const rhs = rhsList[i];
           if (rhs?.type === 'function_definition') continue;
-          if (isSynthesizedClassTable(lhs) || isRequireLhsBinding(lhs)) continue;
+          if (ownerNameNodeIds.has(lhs.id) || isRequireLhsBinding(lhs)) continue;
           matches.push({
             '@declaration.variable': nodeToCapture('@declaration.variable', lhs),
             '@declaration.name': nodeToCapture('@declaration.name', lhs),
@@ -1082,7 +1173,7 @@ export function emitLuaScopeCaptures(
           processAssignmentImportsAndBindings(assign, true);
         } else {
           // Declaration without initializer: `---@type T\nlocal x`
-          const luals = parseLeadingLuaLsAnnotations(node);
+          const luals = leadingLuaLs(node);
           const typeTag = luals.types[0];
           if (typeTag) {
             for (let i = 0; i < lhsList.length; i++) {
@@ -1104,13 +1195,16 @@ export function emitLuaScopeCaptures(
       }
 
       case 'assignment_statement': {
-        if (node.parent?.type !== 'variable_declaration') {
-          processAssignmentImportsAndBindings(node, false);
+        const rhsList = expressionListValues(assignmentLists(node).exprList);
+        if (rhsList.some((r) => !NON_CALLABLE_LITERAL_RHS_TYPES.has(r.type))) {
+          hasCallableFlowActivity = true;
         }
+        processAssignmentImportsAndBindings(node, false);
         break;
       }
 
       case 'function_call': {
+        hasCallableFlowActivity = true;
         const directImp = extractLuaStaticDirectImport(node);
         if (directImp) {
           if (!handledImportCalls.has(node.id)) {
@@ -1286,17 +1380,78 @@ export function emitLuaScopeCaptures(
         break;
       }
     }
-
-    for (const child of node.namedChildren) {
-      walk(child);
-    }
   };
 
-  walk(root);
+  const cursor = root.walk();
+  const typeStack: string[] = [];
+  let depth = 0;
+  let reachedRoot = false;
+  while (!reachedRoot) {
+    const curType = cursor.nodeType;
+    typeStack[depth] = curType;
 
-  // 4. Synthesize generic callable value-flow captures.
-  const flowCaptures = synthesizeCallableFlowCaptures(root, LUA_CALLABLE_CAPTURE_OPTIONS);
-  for (const m of flowCaptures) matches.push(m);
+    if (cursor.nodeIsNamed) {
+      switch (curType) {
+        case 'function_declaration':
+        case 'function_definition':
+        case 'do_statement':
+        case 'if_statement':
+        case 'elseif_statement':
+        case 'else_statement':
+        case 'for_statement':
+        case 'repeat_statement':
+        case 'while_statement':
+        case 'variable_declaration':
+        case 'function_call':
+          visitNode(cursor.currentNode);
+          break;
+        case 'assignment_statement':
+          if (depth === 0 || typeStack[depth - 1] !== 'variable_declaration') {
+            visitNode(cursor.currentNode);
+          }
+          break;
+        case 'field':
+          if (hasOwnedInlineMembers) {
+            visitNode(cursor.currentNode);
+          }
+          break;
+      }
+    }
+
+    const shouldDescend =
+      cursor.nodeIsNamed &&
+      curType !== 'comment' &&
+      curType !== 'string' &&
+      curType !== 'number' &&
+      curType !== 'identifier' &&
+      curType !== 'true' &&
+      curType !== 'false' &&
+      curType !== 'nil';
+
+    if (shouldDescend && cursor.gotoFirstChild()) {
+      depth++;
+      continue;
+    }
+    if (cursor.gotoNextSibling()) {
+      continue;
+    }
+    while (true) {
+      if (!cursor.gotoParent()) {
+        reachedRoot = true;
+        break;
+      }
+      depth--;
+      if (cursor.gotoNextSibling()) {
+        break;
+      }
+    }
+  }
+
+  // 4. Synthesize generic callable value-flow captures (skipped on pure literal data modules).
+  if (hasCallableFlowActivity) {
+    const flowCaptures = synthesizeCallableFlowCaptures(root, LUA_CALLABLE_CAPTURE_OPTIONS);
+    for (const m of flowCaptures) matches.push(m);
+  }
 
   // 5. Record JSON-plain side-channel for this file.
   const sideChannel: LuaFileSideChannel = {

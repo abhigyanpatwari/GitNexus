@@ -15,8 +15,8 @@ function hasLexicalOrClassOrNamespaceBindingInScope(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): boolean {
-  let cur: ScopeId | undefined = startScopeId;
-  while (cur !== undefined) {
+  let cur: ScopeId | null = startScopeId;
+  while (cur !== null) {
     const scope = scopes.scopeTree.getScope(cur);
     if (!scope) break;
     // Check finalized bindings (locals, classes, namespace imports) in this scope.
@@ -28,15 +28,17 @@ function hasLexicalOrClassOrNamespaceBindingInScope(
       }
     }
     // Check unresolved or resolved namespace import edges bound to `name` in this scope.
-    const edges = scopes.imports.edgesAt(cur);
-    for (const edge of edges) {
-      if (edge.localName === name && edge.kind === 'namespace') {
-        // Only allow namespace import targeting a single-callable default export (`return fn`).
-        if (edge.targetDefId !== undefined) {
-          const targetDef = scopes.defs.get(edge.targetDefId);
-          if (targetDef?.type === 'Function') return false;
+    const edges = scopes.imports?.edgesAt(cur);
+    if (edges) {
+      for (const edge of edges) {
+        if (edge.localName === name && edge.kind === 'namespace') {
+          // Only allow namespace import targeting a single-callable default export (`return fn`).
+          if (edge.targetDefId !== undefined) {
+            const targetDef = scopes.defs.get(edge.targetDefId);
+            if (targetDef?.type === 'Function') return false;
+          }
+          return true;
         }
-        return true;
       }
     }
     // Check local NameClaims (parameters, for-binders, locals).
