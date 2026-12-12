@@ -215,15 +215,15 @@ export const rustProvider = defineLanguage({
   importOwningScope: rustImportOwningScope,
   receiverBinding: rustReceiverBinding,
   arityCompatibility: rustArityCompatibility,
-  extractDecoratorRoutes: (tree, filePath) => {
+  extractDecoratorRoutes: (tree, filePath, lineOffset) => {
     const text = tree.rootNode.text;
-    if (!text.includes('.route(')) return [];
+    if (!/\.route\s*\(/.test(text)) return [];
     return extractAxumRoutes(text).map((route) => ({
       filePath,
       routePath: route.routePath,
       decoratorName: 'route',
       httpMethod: undefined,
-      lineNumber: 0,
+      lineNumber: route.lineNumber + lineOffset,
       source: 'rust-axum-route',
     }));
   },

@@ -234,10 +234,47 @@ export function resolveRustQualifiedCallee(
 
 const UFCS_QUALIFIER_RE = /^<(.+?)\s+as\s+(.+?)>$/u;
 
-function bareRustTypeName(expr: string): string {
-  const noGenerics = expr.replace(/<[^>]*>/g, '').trim();
-  const tail = noGenerics.split('::').pop()?.trim() ?? '';
-  return tail;
+function stripBalancedGenerics(expr: string): string {
+  let out = '';
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '<') {
+      depth++;
+    } else if (ch === '>') {
+      if (depth > 0) depth--;
+      else out += ch;
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out.trim();
+}
+
+function parseRustTypePath(expr: string): { hasPath: boolean; tail: string } {
+  const noGenerics = stripBalancedGenerics(expr);
+  const parts = noGenerics.split('::');
+  const tail = parts.pop()?.trim() ?? '';
+  return { hasPath: parts.length > 0, tail };
+}
+
+function resolveUfcsTypeOwner(
+  expr: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const { hasPath, tail } = parseRustTypePath(expr);
+  if (!tail) return undefined;
+  const lexical = lexicalTypeOwner(tail, inScope, scopes);
+  if (lexical !== undefined || !hasPath) return lexical;
+  for (const key of rustIdentVariants(tail)) {
+    const owner = findClassBindingInScope(inScope, key, scopes, undefined, {
+      purpose: 'type',
+      uniqueQualifiedNameFallback: true,
+    });
+    if (owner !== undefined) return owner;
+  }
+  return undefined;
 }
 
 function resolveUfcsOrTraitImpl(
@@ -250,10 +287,8 @@ function resolveUfcsOrTraitImpl(
 
   const ufcs = UFCS_QUALIFIER_RE.exec(qualifier);
   if (ufcs) {
-    const typeName = bareRustTypeName(ufcs[1]);
-    const traitName = bareRustTypeName(ufcs[2]);
-    const structDef = typeName ? lexicalTypeOwner(typeName, site.inScope, scopes) : undefined;
-    const traitDef = traitName ? lexicalTypeOwner(traitName, site.inScope, scopes) : undefined;
+    const structDef = resolveUfcsTypeOwner(ufcs[1], site.inScope, scopes);
+    const traitDef = resolveUfcsTypeOwner(ufcs[2], site.inScope, scopes);
     if (structDef && traitDef) {
       const matches = facts.ufcsImpls.get(`${structDef.nodeId}\0${traitDef.nodeId}\0${site.name}`);
       if (matches?.length === 1) return matches[0];

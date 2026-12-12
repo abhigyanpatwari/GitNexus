@@ -24,7 +24,7 @@ function resolveFixtureEntry(dir, explicitEntry) {
   if (explicitEntry) {
     const abs = path.resolve(dir, explicitEntry);
     assert.ok(existsSync(abs), `Missing Rust entry file: ${abs}`);
-    const crateType = explicitEntry.endsWith('lib.rs') ? 'lib' : 'bin';
+    const crateType = path.basename(explicitEntry) === 'lib.rs' ? 'lib' : 'bin';
     return { entry: abs, crateType };
   }
   for (const [rel, crateType] of ENTRY_CANDIDATES) {

@@ -309,7 +309,10 @@ function createMatchers(actual: unknown, negated: boolean, label?: string, soft 
           if (pattern === undefined) {
             assert.doesNotThrow(actual as () => unknown);
           } else {
-            const re = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
+            const re =
+              typeof pattern === 'string'
+                ? new RegExp(pattern)
+                : new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
             let threw = false;
             let err: unknown;
             try {
@@ -324,7 +327,10 @@ function createMatchers(actual: unknown, negated: boolean, label?: string, soft 
             }
           }
         } else if (pattern !== undefined) {
-          const re = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
+          const re =
+            typeof pattern === 'string'
+              ? new RegExp(pattern)
+              : new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
           assert.throws(actual as () => unknown, re);
         } else {
           assert.throws(actual as () => unknown);
