@@ -270,11 +270,17 @@ function bestApplicable(
 
 /** Every method type parameter must be inferable from a supplied argument
  * when the call writes no type arguments. Return types cannot supply it. */
-function mayInferMethodTypes(def: SymbolDefinition): boolean {
+function mayInferMethodTypes(def: SymbolDefinition, args: readonly Argument[]): boolean {
   const parameters = def.declaredParameterTypes ?? def.parameterTypes;
   if (!def.typeParameters?.length || !parameters) return true;
+  const formals = parameters.filter((type) => type !== 'params');
+  const positions =
+    argumentPositions(args, def, formals.length, false) ??
+    (variadic(def) ? argumentPositions(args, def, formals.length, true) : undefined);
+  // Incomplete parameter metadata cannot rule out an inferred overload.
+  if (!positions) return true;
   const names = new Set(
-    parameters.flatMap((p) => canonicalName(p).match(/\p{ID_Continue}+/gu) ?? []),
+    positions.flatMap((i) => canonicalName(formals[i]).match(/\p{ID_Continue}+/gu) ?? []),
   );
   return def.typeParameters.every((param) => names.has(canonicalName(param.name)));
 }
@@ -290,7 +296,9 @@ export function selectLiteralMethod(
   const eligible = candidates.filter(
     (def) =>
       csharpArityCompatibility(def, call.site) !== 'incompatible' &&
-      (explicitTypes ? def.typeParameters?.length === explicitTypes : mayInferMethodTypes(def)),
+      (explicitTypes
+        ? def.typeParameters?.length === explicitTypes
+        : mayInferMethodTypes(def, args)),
   );
   const ids = eligible.map((def) => def.nodeId);
   if (!eligible.length || args.some((arg) => arg.invalidReason))

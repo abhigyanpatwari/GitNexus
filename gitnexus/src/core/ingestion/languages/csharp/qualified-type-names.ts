@@ -1105,14 +1105,16 @@ class CsharpConstructorNames {
     name: 'nint' | 'nuint',
     { start, owner, insideDirective }: ArgumentLocation,
   ): TypeArgument | string {
-    const space = this.space(owner);
+    // Resolve known framework namespaces such as System using the same space as
+    // namedTypeArgument. An unresolved external import must still block lookup.
+    const space = { ...this.space(owner), includeFrameworkCollections: true };
     const query = { start, owner, head: name, rest: [], space, insideDirective };
     for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
       if (
         this.visibleImports(scope, query).some((site) =>
           site.directive.kind === 'alias'
             ? canonicalName(site.directive.localName) === name
-            : site.directive.kind === 'namespace' && !this.directiveTarget(site, owner),
+            : site.directive.kind === 'namespace' && !this.directiveTarget(site, owner, space),
         )
       )
         return unresolvedTypeArgument;

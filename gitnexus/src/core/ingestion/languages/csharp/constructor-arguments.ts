@@ -662,6 +662,8 @@ function booleanArm(arm: SyntaxNode) {
 }
 
 const stackElements = new Set([
+  'nint',
+  'nuint',
   'bool',
   'char',
   'byte',
@@ -1136,7 +1138,9 @@ export class CsharpConstructorArguments {
     if (size.type !== 'int' || size.constantValue === undefined) return unknown;
     if (BigInt(size.constantValue) < 0n)
       return { type: '', invalidReason: 'negative stack allocation size' };
-    return { type: `global::System.Span<${element}>`, stackAllocated: true };
+    return requireNativeBuiltin({ type: `global::System.Span<${element}>`, stackAllocated: true }, [
+      element,
+    ]);
   }
 
   private implicitArray(node: SyntaxNode, depth: number): ExpressionType {

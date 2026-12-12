@@ -11,6 +11,13 @@ const source = `public static class Utf8Calls {
     public static string Infer<T>(System.ReadOnlySpan<byte> bytes, \\u0054 other) => "generic";
     public static string Infer(System.ReadOnlySpan<byte> bytes, object other) => "object";
     public static string EscapedType() => Infer("x"u8, 1);
+    public static string Omit<T>(System.ReadOnlySpan<byte> bytes, T value = default) => "generic";
+    public static string Omit(System.ReadOnlySpan<byte> bytes) => "span";
+    public static string OmittedType() => Omit("x"u8);
+    public static string Skip<T>(System.ReadOnlySpan<byte> bytes, int n = 0, T other = default) => "generic";
+    public static string Skip(System.ReadOnlySpan<byte> bytes, int n = 0, object other = null) => "object";
+    public static string NamedOmitted() => Skip("x"u8, n: 1);
+    public static string NamedSupplied() => Skip("x"u8, other: 1);
     public static string Mixed(System.ReadOnlySpan<byte> xs, int n) => "mixed byte";
     public static string Mixed(string text, int n) => "mixed string";
     public static string Multi() => Mixed("a"u8, 3);
@@ -49,6 +56,8 @@ describe('C# UTF-8 string literals in ordinary method calls', () => {
     ['Optional', 'Option#2~System.ReadOnlySpan<byte>,int'],
     ['Named', 'Mixed#2~System.ReadOnlySpan<byte>,int'],
     ['GenericArity', 'Fixed#1'],
+    ['OmittedType', 'Omit#1'],
+    ['NamedOmitted', 'Skip#3~System.ReadOnlySpan<byte>,int,object'],
   ])('binds the byte span with other arguments in %s', (method, target) => {
     expect(calls.targetsOf(`Method:Utf8.cs:Utf8Calls.${method}#0`)).toEqual([
       `Method:Utf8.cs:Utf8Calls.${target}`,
@@ -60,6 +69,14 @@ describe('C# UTF-8 string literals in ordinary method calls', () => {
     expect(calls.targetsOf(callerId)).toEqual([]);
     expect(calls.outcomes).toContainEqual(
       expect.objectContaining({ callerId, name: 'Infer', kind: 'suppressed' }),
+    );
+  });
+
+  it('keeps a generic candidate when the named argument supplies its type', () => {
+    const callerId = 'Method:Utf8.cs:Utf8Calls.NamedSupplied#0';
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, name: 'Skip', kind: 'suppressed' }),
     );
   });
 
