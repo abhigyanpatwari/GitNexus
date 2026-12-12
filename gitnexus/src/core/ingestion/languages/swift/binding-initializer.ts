@@ -1,5 +1,9 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+import {
+  swiftArraySpelling,
+  swiftOptionalSpelling,
+  swiftOptionalValueType,
+} from './array-spelling.js';
 import {
   CONDITION_BINDING_NODE_TYPES,
   binderNamed,
@@ -220,7 +224,7 @@ function memberType(value: SyntaxNode): WrittenType | undefined {
     !array.optional &&
     (member.text === 'first' || member.text === 'last')
   ) {
-    return { text: `${array.element}?` };
+    return { text: swiftOptionalValueType(array.element) };
   }
   return undefined;
 }
@@ -230,7 +234,7 @@ function castType(value: SyntaxNode): WrittenType | undefined {
   const target = value.childForFieldName('name');
   if (!target) return undefined;
   const conditional = value.children.some((c) => c.type === 'as_operator' && c.text === 'as?');
-  return conditional ? { text: `${target.text}?` } : written(target);
+  return conditional ? { text: swiftOptionalValueType(target.text) } : written(target);
 }
 
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {

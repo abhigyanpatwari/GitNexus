@@ -1829,6 +1829,16 @@ func single(_ xs: Array<Item>) { xs[0].marker() }`,
     },
     rows: [markerRow('single', ['Item'])],
   },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() {} }
+struct Guest { func marker() {} }
+extension Array { private subscript(_ i: Int) -> Guest { Guest() } }
+func outside(_ xs: Array<Item>) { xs[0].marker() }`,
+    },
+    rows: [markerRow('outside', ['Item'])],
+  },
   swiftArrayFixture(
     'repeated-index.swift',
     [

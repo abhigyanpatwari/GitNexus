@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { getProvider } from '../../../../src/core/ingestion/languages/index.js';
@@ -271,7 +271,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       const ends = directives.includes('\n#if ') ? '#endif\n#endif' : '#endif';
       const source = `${directives}\nstruct Array<T> {}\n${ends}\nstruct Item {}\nfunc run(_ xs: Array<Item>) { _ = xs }`;
       const provider = getProvider(SupportedLanguages.Swift);
-      const parsed = extractParsedFile(provider, source, file)!;
+      const parsed = extractParsedFile(provider, source, file);
+      assert.isDefined(parsed);
       const files = [{ ...parsed, captureSideChannel: provider.collectCaptureSideChannel?.(file) }];
       qualifySwiftArrayBindings(
         files,
@@ -292,11 +293,8 @@ func factory(_ xs: [Item]) {
   let pick = { [xs = makeGuest()] in xs }
   _ = pick()
 }`;
-      const parsed = extractParsedFile(
-        getProvider(SupportedLanguages.Swift),
-        source,
-        'main.swift',
-      )!;
+      const parsed = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      assert.isDefined(parsed);
       const bindings = parsed.scopes.flatMap((scope) => scope.typeBindings.get('xs') ?? []);
       expect(bindings).toHaveLength(2);
       expect(bindings).toContainEqual(
@@ -305,6 +303,59 @@ func factory(_ xs: [Item]) {
       expect(bindings).toContainEqual(
         expect.objectContaining({ rawName: 'Guest', source: 'return-annotation' }),
       );
+    });
+
+    it.each([
+      ['() -> Item?', 'first', '(() -> Item?)?'],
+      ['(Int) async throws -> Item?', 'last', '((Int) async throws -> Item?)?'],
+      ['() -> () -> Item', 'last', '(() -> () -> Item)?'],
+      ['(() -> Item)?', 'first', '(() -> Item)??'],
+      ['[() -> Item]', 'last', '[() -> Item]?'],
+    ])('adds an outer optional for %s at .%s', (element, property, expected) => {
+      const source = `func f(_ xs: [${element}]) { let result = xs.${property} }`;
+      expect(initializer(source, 'result')).toBe(expected);
+    });
+
+    it('unwraps the function value separately from the optional it returns', () => {
+      const source =
+        'func f(_ xs: [() -> Item?]) { if let callback = xs.first { let copy = callback } }';
+      expect(initializer(source, 'copy')).toBe('(() -> Item?)');
+    });
+
+    it.each([
+      ['extension Array { private', 'Array<Item>'],
+      ['extension Array { fileprivate', '?'],
+      ['private extension Array {', '?'],
+    ])('restricts same-file access for %s subscript', (header, outside) => {
+      const file = 'Client/Array.swift';
+      const source = `struct Item {}
+struct Guest {}
+${header} subscript(_ i: UInt8) -> Guest { Guest() }
+  func inside(_ a: Array<Item>) -> Guest { a[UInt8(0)] }
+}
+extension Array { func sibling(_ b: Array<Item>) -> Guest { b[UInt8(0)] } }
+func free(_ c: Array<Item>) -> Item { c[0] }
+struct Other { func unrelated(_ d: Array<Item>) -> Item { d[0] } }`;
+      const provider = getProvider(SupportedLanguages.Swift);
+      const parsed = extractParsedFile(provider, source, file);
+      assert.isDefined(parsed);
+      const files = [{ ...parsed, captureSideChannel: provider.collectCaptureSideChannel?.(file) }];
+      qualifySwiftArrayBindings(
+        files,
+        { targets: new Map([['Client', 'Client']]) },
+        new Map([[file, source]]),
+      );
+      for (const [name, expected] of [
+        ['a', '?'],
+        ['b', '?'],
+        ['c', outside],
+        ['d', outside],
+      ]) {
+        const binding = files[0].scopes
+          .map((scope) => scope.typeBindings.get(name))
+          .find((ref) => ref !== undefined);
+        expect(binding?.declaredSpelling, name).toBe(expected);
+      }
     });
 
     it('keeps both layers of a conditional cast to an optional array', () => {

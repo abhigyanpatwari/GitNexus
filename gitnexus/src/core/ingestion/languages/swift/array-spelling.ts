@@ -23,6 +23,11 @@ function hasOuterFunctionArrow(text: string): boolean {
   return false;
 }
 
+/** Suffixes bind more tightly than the return arrow in a function type. */
+export function swiftOptionalValueType(text: string): string {
+  return hasOuterFunctionArrow(text) ? `(${text})?` : `${text}?`;
+}
+
 export function swiftOptionalSpelling(type: string):
   | {
       wrapped: string;
