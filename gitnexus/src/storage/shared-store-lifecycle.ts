@@ -13,7 +13,11 @@ import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { acquireIndexLock, requireExclusiveIndexLock, type IndexLockHandle } from './index-lock.js';
-import { sharedMemberGatePath, sharedMemberRetirementLock } from './analysis-slot-lock.js';
+import {
+  acquireBranchAdmissionLock,
+  sharedMemberGatePath,
+  sharedMemberRetirementLock,
+} from './analysis-slot-lock.js';
 import { acquireFileLock } from './file-lock.js';
 import {
   canonicalizePath,
@@ -272,6 +276,13 @@ export const reclaimSharedStoreLocked = async (
           if (!busy) {
             for (const branch of directories.slice(1)) {
               try {
+                // Branch cleanup takes this gate before checking the slot and
+                // acquiring its workload lock. Keep it through member removal.
+                branchLocks.push(await acquireBranchAdmissionLock(branch, { timeoutMs: 1 }));
+                if (!(await fs.lstat(branch)).isDirectory()) {
+                  busy = true;
+                  break;
+                }
                 const branchLock = await acquireIndexLock(branch, { timeoutMs: 1, sweep: false });
                 branchLocks.push(branchLock);
                 if (branchLock.lockFree) {
@@ -321,7 +332,7 @@ export const reclaimSharedStoreLocked = async (
               else await readerGate();
             }
           } finally {
-            for (const branchLock of branchLocks) branchLock.release();
+            for (const branchLock of branchLocks.reverse()) branchLock.release();
             lock.release();
             // A deleted member must not be recreated until all graph and store
             // deletion finishes. This gate is outside the recursively removed tree.

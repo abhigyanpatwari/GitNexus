@@ -741,6 +741,39 @@ describe('shared-store logical generations', () => {
     expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([slot]);
   });
 
+  it('defers orphan GC while branch cleanup is about to acquire its workload lock', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const locks = await import('../../src/storage/index-lock.js');
+    const acquire = locks.acquireIndexLock;
+    let droppedDuringCleanup: string[] | undefined;
+    let ranGc = false;
+    const spy = vi
+      .spyOn(locks, 'acquireIndexLock')
+      .mockImplementation(async (directory, options) => {
+        if (directory === branch && !ranGc) {
+          // The cleaner has revalidated the branch but has not yet opened its
+          // file-backed workload lock. Run GC at exactly that boundary.
+          ranGc = true;
+          droppedDuringCleanup = (await reclaimSharedStore(layout.root, { gc: true }))
+            .droppedMembers;
+        }
+        return acquire(directory, options);
+      });
+    try {
+      await removeIdleBranchDirectory(branch);
+      expect(droppedDuringCleanup).toEqual([]);
+      await expect(fs.lstat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+    const collected = await reclaimSharedStore(layout.root, { gc: true });
+    expect(collected.droppedMembers).toEqual([slot]);
+    expect(collected.storeRemoved).toBe(true);
+  });
+
   it('admits new branch writers under the member gate, then releases it for sibling work', async () => {
     const gate = await acquireIndexLock(slot, { sweep: false });
     const branch = path.join(slot, 'branches', 'new-branch');

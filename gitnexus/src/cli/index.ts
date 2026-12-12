@@ -170,8 +170,9 @@ program
   .option(
     '--no-share',
     'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop ' +
-      'joining sibling clones automatically until --share-with (linked worktrees always share; ' +
-      'set GITNEXUS_SHARED_STORE=off instead)',
+      'joining sibling clones automatically until --share-with. To disable sharing for linked worktrees, ' +
+      'set GITNEXUS_SHARED_STORE=off. A worktree locked with reason "gitnexus temporary index source" ' +
+      'does not trigger automatic sharing by itself.',
   )
   .option('-v, --verbose', 'Enable verbose ingestion warnings (default: false)')
   .option(

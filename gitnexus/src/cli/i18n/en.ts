@@ -322,7 +322,7 @@ export const en = {
   'help.option.analyze.shareWith':
     'Join the shared index store of a registered checkout of the same repository (name or path); the remote URL must match. Clones join a sibling clone’s store automatically; this names one explicitly and clears a --no-share opt-out.',
   'help.option.analyze.noShare':
-    'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop joining sibling clones automatically until --share-with (linked worktrees always share; set GITNEXUS_SHARED_STORE=off instead)',
+    'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop joining sibling clones automatically until --share-with. To disable sharing for linked worktrees, set GITNEXUS_SHARED_STORE=off. A worktree locked with reason "gitnexus temporary index source" does not trigger automatic sharing by itself.',
   'help.option.verbose': 'Enable verbose output',
   'help.option.analyze.maxFileSize':
     'Skip files larger than this (KB). Default: 512. Hard cap: 32768 (tree-sitter limit).',
