@@ -25,6 +25,7 @@ jobs:
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
           - { provider: python, label: Python }
+          - { provider: rust, label: Rust }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -565,7 +566,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: java typescript python
+      CONFORMANCE_PROVIDERS: java typescript python rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -658,9 +659,16 @@ jobs:
         with:
           name: python-conformance-coverage
           path: ${{ runner.temp }}/python-conformance-coverage
+      - name: Download Rust conformance coverage
+        id: rust-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: rust-conformance-coverage
+          path: ${{ runner.temp }}/rust-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' && steps.rust-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info
