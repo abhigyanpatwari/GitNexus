@@ -409,6 +409,39 @@ projects:
 
 `pdg` is configured per project. `pdg: true` builds and maintains the full CFG, control-dependence, reaching-definition, and taint layers on both initial and incremental analyses. Auto-sync requests staged atomic incremental publication where the analyzer supports it: the old graph remains available to readers until the replacement succeeds, and analysis errors are recorded while the old graph remains intact. Unsupported paths retain the analyzer's existing in-place behavior. Untouched configs that omit `pdg` preserve the existing index mode and cannot silently strip PDG data. Do not paste `pdg: false` from this example onto an existing watch file unless you intend to drop PDG. An explicit `pdg: false` disables PDG and emits a warning before a successful rebuild removes those layers. `overwrite_local_changes` defaults to `false`; a dirty local clone is skipped with an error log, while `true` allows branch fallback to replace local changes and additionally discards untracked files and directories in the clone after checkout — ignored paths, including GitNexus's own `.gitnexus/` storage, are preserved. `max_concurrency` defaults to `1` and is capped at runtime by `floor(availableMemoryGB / 2)` with a minimum of `1`; the effective value is printed at the start of each loop. Each analysis worker's heap cap is the machine-wide cap divided by the number of repositories analyzed in parallel, so concurrent workers share one memory budget instead of each claiming the whole machine. `analyze_failure_threshold` defaults to `3`, must be at least `2`, and pauses repeated failures only for the same repo branch, commit, and requested PDG mode; a new commit, a PDG mode change, or `gitnexus auto-sync reset` clears the block and allows analysis again. Repositories are registered and added to groups by their full remote identity (`host/namespace/repo`), so repositories with the same basename remain distinct. Use `branches` to try branches in order; legacy `branch` remains supported, but the two fields cannot be set together. If all branches are unavailable or time out, watch logs an error, records the repo status, and skips that repo for the loop. Leave `group_name` empty or omit it to skip group add/sync for that project; otherwise create the group first with `gitnexus group create <name>`. `$GITNEXUS_HOME/watch/project_commit_info.txt` is for inspection only; GitNexus stores machine state separately in `$GITNEXUS_HOME/watch/auto-sync-state.json`.
 
+Socket.IO detection is opt-in. In the group's `group.yaml`, map the JavaScript or TypeScript
+server source file (group member path + repo-relative file) to its public origin:
+
+```yaml
+detect:
+  socketio: true
+socketio_servers:
+  relay/src/server.ts: https://events.example
+```
+
+Run `gitnexus group sync <name>`. Incoming events link Python, JavaScript and TypeScript client emits to
+server-side socket listeners. Outgoing events link server broadcasts to JavaScript and TypeScript
+client listeners, including registrations in React effects. Each exact match
+uses the event name, direction, server origin and namespace. Group impact uses
+the indexed file UID for each endpoint.
+
+This detector supports literal event names, a single raw Socket.IO `Server`
+per configured server file (`new Server()`, `new Server(portLiteral)` or
+`new Server(httpServer)` with a stable Node HTTP(S) `createServer` binding),
+inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
+The client origin comes from a literal Python `client.connect(...)` or TypeScript
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
+unmatched. JavaScript and TypeScript support named and default client imports
+and treat `emitWithAck` as a send. Room sends via `.to(...)` and
+`socket.broadcast.emit` identify possible recipients within the namespace.
+The detector cannot establish room membership or actual delivery. It skips
+`connect`, `disconnect` and catch-all `onAny` handlers, which have no specific
+application event to match. Custom transport paths and NestJS decorators
+remain unsupported.
+
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 
 ```yaml

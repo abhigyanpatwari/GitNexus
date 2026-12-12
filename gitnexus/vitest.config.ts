@@ -102,6 +102,7 @@ const LBUG_DB_TESTS = [
   'test/integration/embedding-chunking-lifecycle.test.ts',
   'test/integration/group/manifest-resolve-symbol-2325.test.ts',
   'test/integration/group/manifest-synthetic-impact-lbug.test.ts',
+  'test/integration/group/socketio-sync.test.ts',
   'test/integration/group/http-route-resolve-symbol.test.ts',
   'test/integration/group/sync-extraction-lease.test.ts',
   'test/integration/group/graphql-resolve-symbol.test.ts',

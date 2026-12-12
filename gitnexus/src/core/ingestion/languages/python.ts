@@ -8,6 +8,7 @@
  *   - mroStrategy: 'c3' (Python C3 linearization for multiple inheritance)
  */
 
+import { findPythonSenderEvents } from './python/socketio.js';
 import type { NodeLabel } from 'gitnexus-shared';
 import { isNotebookFilename, SupportedLanguages } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
@@ -231,6 +232,7 @@ const pythonResolveContainerTypeOwner = (
 };
 
 export const pythonProvider = defineLanguage({
+  socketIoEndpoints: findPythonSenderEvents,
   id: SupportedLanguages.Python,
   rename: pythonRenameProvider,
   // Notebook captures map JSON rows but retain extracted Python columns.

@@ -36,6 +36,7 @@ import { GraphqlExtractor } from './extractors/graphql-extractor.js';
 import { GrpcExtractor } from './extractors/grpc-extractor.js';
 import { ThriftExtractor } from './extractors/thrift-extractor.js';
 import { TopicExtractor } from './extractors/topic-extractor.js';
+import { SocketIOExtractor } from './extractors/socketio-extractor.js';
 import { IncludeExtractor } from './extractors/include-extractor.js';
 import { ManifestExtractor } from './extractors/manifest-extractor.js';
 import { discoverWorkspaceLinks } from './extractors/workspace-extractor.js';
@@ -359,6 +360,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
       const grpcEx = new GrpcExtractor();
       const thriftEx = new ThriftExtractor();
       const topicEx = new TopicExtractor();
+      const socketioEx = new SocketIOExtractor(config.socketio_servers);
       const includeEx = new IncludeExtractor();
 
       for (const [groupPath, regName] of Object.entries(config.repos)) {
@@ -458,6 +460,18 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
 
           if (config.detect.topics) {
             const extracted = await topicEx.extract(executor, handle.repoPath, handle);
+            for (const c of extracted) {
+              repoContracts.push({
+                ...c,
+                repo: groupPath,
+                service: assignService(c.symbolRef.filePath, boundaries),
+              });
+            }
+          }
+
+          if (config.detect.socketio) {
+            // Each repo holds a pinned index lease. Finish its scan before opening the next repo.
+            const extracted = await socketioEx.extract(executor, handle.repoPath, handle); // NOSONAR: intentional sequential I/O
             for (const c of extracted) {
               repoContracts.push({
                 ...c,

@@ -52,6 +52,7 @@ import type {
   RepoConstants,
 } from './route-extractors/constant-resolver.js';
 import type Parser from 'tree-sitter';
+import type { Endpoint as SocketIoEndpoint } from './socketio-endpoint.js';
 import type {
   FetchWrapperCall,
   FetchWrapperFacts,
@@ -318,6 +319,13 @@ export interface DeclaredSourceDirectory {
 }
 
 interface LanguageProviderConfig {
+  /** Source-level endpoints used by opt-in Socket.IO group contract extraction. */
+  readonly socketIoEndpoints?: (
+    tree: Parser.Tree,
+    source: string,
+    filePath: string,
+    origin?: string,
+  ) => SocketIoEndpoint[];
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
   readonly id: SupportedLanguages;

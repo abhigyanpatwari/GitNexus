@@ -6,10 +6,11 @@ export type ContractType =
   | 'grpc'
   | 'thrift'
   | 'topic'
+  | 'socketio'
   | 'lib'
   | 'custom'
   | 'include';
-export type ManifestContractType = Exclude<ContractType, 'graphql'>;
+export type ManifestContractType = Exclude<ContractType, 'graphql' | 'socketio'>;
 export type MatchType = 'exact' | 'manifest' | 'wildcard';
 export type ContractRole = 'provider' | 'consumer';
 
@@ -20,6 +21,7 @@ export interface GroupConfig {
   repos: Record<string, string>;
   links: GroupManifestLink[];
   packages: Record<string, Record<string, string>>;
+  socketio_servers?: Record<string, string>;
   detect: DetectConfig;
   matching: MatchingConfig;
 }
@@ -38,6 +40,7 @@ export interface DetectConfig {
   grpc: boolean;
   thrift: boolean;
   topics: boolean;
+  socketio?: boolean;
   includes: boolean;
   workspace_deps: boolean;
 }
