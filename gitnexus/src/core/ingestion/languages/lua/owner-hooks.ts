@@ -26,6 +26,13 @@ export const luaResolveMemberOwnerNode = (defNode: SyntaxNode): SyntaxNode | nul
 /** `LanguageProvider.resolveDetachedOwnerName` for Lua. */
 export const luaResolveDetachedOwnerName = (ancestor: SyntaxNode): string | undefined => {
   if (ancestor.type === 'field') return ownedTableQualifiedName(ancestor.parent);
+  if (ancestor.type === 'function_declaration') {
+    const name = ancestor.childForFieldName('name');
+    if (name?.type === 'dot_index_expression' || name?.type === 'method_index_expression') {
+      return dottedTablePath(name.childForFieldName('table')) ?? undefined;
+    }
+    return undefined;
+  }
   if (ancestor.type === 'dot_index_expression' || ancestor.type === 'method_index_expression') {
     return isMethodNamePosition(ancestor)
       ? (dottedTablePath(ancestor.childForFieldName('table')) ?? undefined)

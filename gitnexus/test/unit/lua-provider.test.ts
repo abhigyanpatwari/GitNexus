@@ -13,9 +13,11 @@ import { luaProvider } from '../../src/core/ingestion/languages/lua.js';
 import { emitLuaScopeCaptures } from '../../src/core/ingestion/languages/lua/captures.js';
 import { luaExportChecker } from '../../src/core/ingestion/languages/lua/export-checker.js';
 import { luaIsGlobalNameFallbackPlausible } from '../../src/core/ingestion/languages/lua/name-fallback-visibility.js';
+import { luaResolveDetachedOwnerName } from '../../src/core/ingestion/languages/lua/owner-hooks.js';
 import { parseLuaTree } from '../../src/core/ingestion/languages/lua/query.js';
 import { analyzeLuaFileOwners } from '../../src/core/ingestion/languages/lua/table-owners.js';
 import { extract as extractScope } from '../../src/core/ingestion/scope-extractor.js';
+import { findEnclosingClassInfo } from '../../src/core/ingestion/utils/ast-helpers.js';
 import { optionalGrammarGate, describeGrammarPresence } from '../helpers/optional-grammar.js';
 
 const luaGate = optionalGrammarGate(SupportedLanguages.Lua);
@@ -288,5 +290,40 @@ describe.skipIf(luaGate.skip)('Lua LanguageProvider (Workstream B)', () => {
       } as never,
     } as never);
     expect(plausible).toBe(true);
+  });
+
+  it('resolves detached owner names for function M.f(), function M:f(), and nested function A.B:f()', () => {
+    const src = [
+      'function M.f() end',
+      'function M:g() end',
+      'function A.B:h() end',
+      'function plain() end',
+    ].join('\n');
+    const tree = parseLuaTree(src)!;
+    const decls = tree.rootNode.namedChildren.filter((c) => c.type === 'function_declaration');
+    expect(decls).toHaveLength(4);
+
+    // Direct lookup with `function_declaration` node (used by `member-owner.ts`).
+    expect(luaResolveDetachedOwnerName(decls[0])).toBe('M');
+    expect(luaResolveDetachedOwnerName(decls[1])).toBe('M');
+    expect(luaResolveDetachedOwnerName(decls[2])).toBe('A.B');
+    expect(luaResolveDetachedOwnerName(decls[3])).toBeUndefined();
+
+    // Enclosing-owner walk starting at the method's name node (`ast-helpers.ts`).
+    const walkOpts = { resolveDetachedOwnerName: luaResolveDetachedOwnerName };
+    const walk = (n: (typeof decls)[number]) =>
+      findEnclosingClassInfo(
+        n.childForFieldName('name')!,
+        'a.lua',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        walkOpts,
+      );
+    expect(walk(decls[0])).toEqual({ className: 'M' });
+    expect(walk(decls[1])).toEqual({ className: 'M' });
+    expect(walk(decls[2])).toEqual({ className: 'A.B' });
+    expect(walk(decls[3])).toBeNull();
   });
 });
