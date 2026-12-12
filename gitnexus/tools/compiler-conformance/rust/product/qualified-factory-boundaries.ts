@@ -1,9 +1,8 @@
-import { describe, expect, it } from '../support/fixtures.js';
+import { describe, expect, it, runPipelineFromRepo } from '../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
-import { TransitionalScopeTree } from '../../../../src/storage/scope-index-store.js';
+import { TransitionalScopeTree } from '../../../../dist/storage/scope-index-store.js';
 import { compareCodeUnits } from '../../../../src/lib/utils.js';
 
 describe('Rust qualified factory boundaries', () => {

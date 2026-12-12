@@ -53,7 +53,7 @@ export function computeGoCallArity(callNode: SyntaxNode): number {
   if (callNode.type === 'type_conversion_expression') return 1;
   const args = callNode.childForFieldName('arguments');
   if (args === null) return 0;
-  return args.namedChildCount;
+  return args.namedChildren.filter((argument) => !argument.isExtra).length;
 }
 
 function extractGoReturnType(node: SyntaxNode): string | undefined {

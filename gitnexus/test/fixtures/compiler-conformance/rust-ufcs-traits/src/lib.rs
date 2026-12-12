@@ -1,3 +1,4 @@
+mod impls;
 pub mod items;
 pub mod other;
 
@@ -13,4 +14,16 @@ pub fn pick_qualified(item: &other::Item) -> u8 {
 
 pub fn pick_raw(item: &Item) -> u8 {
     <Item as Shared>::r#match(item)
+}
+
+pub trait Identify {
+    fn id(&self) -> u8;
+}
+
+pub fn first(item: &items::Item) -> u8 {
+    <items::Item as Identify>::id(item)
+}
+
+pub fn second(item: &other::Item) -> u8 {
+    <other::Item as Identify>::id(item)
 }

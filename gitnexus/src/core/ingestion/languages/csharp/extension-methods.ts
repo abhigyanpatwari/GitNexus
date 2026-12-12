@@ -63,6 +63,7 @@ import {
   compareNumericTargets,
   isLiftedValueType,
   isClosedPredefined,
+  nullableConversionRank,
 } from './conversion-rank.js';
 import { ordinaryArgumentRefusal } from './ordinary-arguments.js';
 import { csharpVariadicOverloads } from './variadic-overloads.js';
@@ -84,8 +85,9 @@ export function csharpConversionRank(
   const target = paramType.replace(/\?$/u, '');
   const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;
   if (argType === target) return lift;
-  if (!isClosedPredefined(argType) || isNativeInteger(argType)) return undefined;
   if (!hasBuiltinParameterIdentity(target, formal)) return undefined;
+  if (argType.endsWith('?')) return nullableConversionRank(argType, paramType);
+  if (!isClosedPredefined(argType) || isNativeInteger(argType)) return undefined;
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;
   return numericRank(argType, target, literal);

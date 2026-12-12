@@ -22,7 +22,7 @@
     },
     {
       "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > resolves u.save() in process() to User#save via cross-file return type",
-      "b": "test/integration/resolvers/rust.test.ts#Rust cross-file binding propagation > resolves u.save() in process() to User#save via cross-file return type propagation",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > resolves u.save() in process() to User#save via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -33,8 +33,8 @@
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/resolvers/rust-scope.test.ts#Rust scope: impl block method classification > classifies save as a function owned by User (HAS_METHOD edge)",
-      "b": "test/integration/resolvers/rust-scope.test.ts#Rust scope: impl block method classification > emits HAS_METHOD edge from User to save",
+      "a": "tools/compiler-conformance/rust/product/scope.ts#Rust scope: impl block method classification > classifies save as a function owned by User (HAS_METHOD edge)",
+      "b": "tools/compiler-conformance/rust/product/scope.ts#Rust scope: impl block method classification > emits HAS_METHOD edge from User to save",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -106,7 +106,7 @@
     },
     {
       "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects get_user function and process function",
-      "b": "test/integration/resolvers/rust.test.ts#Rust cross-file binding propagation > detects get_user and process functions",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > detects get_user and process functions",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -148,7 +148,7 @@
     },
     {
       "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects User struct with save and get_name methods",
-      "b": "test/integration/resolvers/rust.test.ts#Rust cross-file binding propagation > detects User struct with save and get_name methods",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > detects User struct with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -171,8 +171,8 @@
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/resolvers/rust.test.ts#Rust qualified paths resolve against the module tree (#2730) > ignores a function-local fn of the same name in the target module (H3)",
-      "b": "test/integration/resolvers/rust.test.ts#Rust qualified paths resolve against the module tree (#2730) > follows a `pub use` re-export through to the original definition",
+      "a": "tools/compiler-conformance/rust/product/rust.ts#Rust qualified paths resolve against the module tree (#2730) > ignores a function-local fn of the same name in the target module (H3)",
+      "b": "tools/compiler-conformance/rust/product/rust.ts#Rust qualified paths resolve against the module tree (#2730) > follows a `pub use` re-export through to the original definition",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },

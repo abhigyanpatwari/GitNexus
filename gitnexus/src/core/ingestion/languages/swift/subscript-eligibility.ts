@@ -6,13 +6,13 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { contains as containsPosition } from './array-identity.js';
-import { swiftTypeVisibility } from './extension-owner-visibility.js';
+import { swiftNominalAccess, swiftTypeVisibility } from './extension-owner-visibility.js';
 import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import { canonicalName, SWIFT_TYPE_IDENT } from './identifiers.js';
 import { type SwiftCaptureSideChannel, type SwiftIndexSignature } from './name-facts.js';
 import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { swiftPackageDirectory, swiftPackageRoots } from './declared-access.js';
-import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
+import { swiftModuleKeysOf } from './target-grouping.js';
 
 type SubscriptCheck = (
   owner: SymbolDefinition,
@@ -104,7 +104,11 @@ export function prepareSwiftSubscriptChecks(
   const localTypeScopes = new Map<string, ScopeId>();
   const declaringScopes = new Map<string, ScopeId>();
   const extensionOwners = new Map<ScopeId, string>();
-  const nominalAccess = new Map<string, string>();
+  const { nominalAccess, visibleNominalAccess } = swiftNominalAccess(
+    parsedFiles,
+    packageRoots,
+    ctx.resolutionConfig,
+  );
   const typeParameters = new Map<string, Range[]>();
   const signatures = new Map<string, SwiftIndexSignature>();
   function collectScopes(parsed: ParsedFile): void {
@@ -173,9 +177,6 @@ export function prepareSwiftSubscriptChecks(
         typeParameters.set(key, scopes);
       }
     }
-    for (const [line, column, access] of evidence?.indexTypeAccess ?? []) {
-      nominalAccess.set(`${parsed.filePath}:${line}:${column}`, access);
-    }
     for (const signature of evidence?.indexSignatures ?? []) {
       signatures.set(`${parsed.filePath}:${signature.line}:${signature.column}`, signature);
     }
@@ -195,25 +196,6 @@ export function prepareSwiftSubscriptChecks(
     exactImports: true,
   });
   const extensionVisible = swiftTypeVisibility(parsedFiles, ctx.resolutionConfig);
-  function visibleNominalAccess(
-    type: SymbolDefinition,
-    parsed: ParsedFile,
-    sameModule: boolean,
-    testable: boolean,
-  ): boolean {
-    const at = type.declarationRange;
-    const access = nominalAccess.get(`${type.filePath}:${at?.startLine}:${at?.startCol}`);
-    if (!access || FILE_LOCAL.has(access)) return false;
-    if (sameModule || access === 'public' || access === 'open') return true;
-    if (access === 'internal') return testable;
-    if (access !== 'package') return false;
-    const declaring = swiftPackageDirectory(parsed.filePath, packageRoots, ctx.resolutionConfig);
-    return (
-      declaring !== undefined &&
-      declaring === swiftPackageDirectory(type.filePath, packageRoots, ctx.resolutionConfig)
-    );
-  }
-
   function localOwner(id: ScopeId): string | undefined {
     const scope = indexes.scopeTree.getScope(id);
     if (scope?.kind !== 'Class') return undefined;
@@ -257,21 +239,12 @@ export function prepareSwiftSubscriptChecks(
   ): boolean {
     if (target.filePath === parsed.filePath) return sameFileTypeVisible(target, parsed, scope);
     if (!typeVisible(parsed, target)) return false;
-    const targetKeys = swiftModuleKeysOf(target.filePath, ctx.resolutionConfig);
-    const ownKeys = new Set(swiftModuleKeysOf(parsed.filePath, ctx.resolutionConfig));
-    const sameModule = targetKeys.some((key) => ownKeys.has(key));
-    const imports = new Set(
-      (parsed.captureSideChannel as SwiftCaptureSideChannel | undefined)?.testableModules,
-    );
-    const testable = targetKeys.some((key) =>
-      imports.has(swiftModuleSpecOf(key, ctx.resolutionConfig)?.name ?? ''),
-    );
     for (
       let type: SymbolDefinition | undefined = target;
       type;
       type = type.ownerId ? indexes.defs.get(type.ownerId) : undefined
     ) {
-      if (!visibleNominalAccess(type, parsed, sameModule, testable)) return false;
+      if (!visibleNominalAccess(type, parsed)) return false;
     }
     return true;
   }

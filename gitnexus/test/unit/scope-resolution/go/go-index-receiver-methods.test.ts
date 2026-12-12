@@ -32,6 +32,38 @@ it.each([true, false])('only demotes rejected generic calls (arity known: %s)', 
   expect(kinds).toEqual(['call', known ? 'read' : 'call']);
 });
 
+it('separates generic conversions, function calls and invalid spreads even with comments', () => {
+  const file = 'main.go';
+  const input = `package p
+type Box[T any] int
+func One[T any](x T) T { return x }
+func F[T any](x T, ys ...T) {}
+func g(ys []int) {
+  _ = Box[int](1)
+  _ = One[int](1)
+  F[int](ys... /* trailing */)
+  F[int](0, ys... /* trailing */)
+  F[int](ys... /* trailing */,)
+  F[int](/* leading */ 0, ys...,)
+}`;
+  const parsed = extractParsedFile(goProvider, input, file);
+  const indexes = finalizeScopeModel([parsed]);
+  const fileContents = new Map([[file, input]]);
+  registerGoIndexSources(indexes, { fileContents }, [parsed]);
+  const refined = refineGoImportedReferences([parsed], indexes, fileContents);
+  const sites = parsed.referenceSites
+    .filter((site) => site.kind === 'call')
+    .map((site) => [site.name, (refined.get(site) ?? site).kind]);
+  expect(sites).toEqual([
+    ['Box', 'type-reference'],
+    ['One', 'call'],
+    ['F', 'read'],
+    ['F', 'call'],
+    ['F', 'read'],
+    ['F', 'call'],
+  ]);
+});
+
 const source = `package main
 type Required interface { M() int }
 type Key[T any] int

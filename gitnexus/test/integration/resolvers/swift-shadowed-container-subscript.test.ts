@@ -1608,6 +1608,34 @@ func dStandardQualified(l: Array<User>) {
     ],
   },
   {
+    name: 'an internal namesake in a second import does not obscure the public extension owner',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Hidden: [],
+        App: ['Models', 'Coll', 'Hidden'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Hidden/Array.swift': 'struct Array<T> {}',
+      'Sources/App/App.swift': `import Models
+import Coll
+import Hidden
+extension Array { subscript(_ i: Int) -> Address { Address() } }
+func visibleArray(_ l: Array<User>) { l[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'visibleArray',
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
+        why: 'only Coll.Array is accessible and the extension provides its Int overload',
+      },
+    ],
+  },
+  {
     name: 'both modules that declare Array are imported',
     files: {
       'Package.swift': swiftPackage({

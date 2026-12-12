@@ -613,9 +613,16 @@ function synthesizeRustInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
     // range is part of the inheritance edge's id.
     const traitArguments =
       traitField.type === 'generic_type' ? findChild(traitField, 'type_arguments') : null;
+    // Keep the existing bare heritage anchor and carry the written module
+    // path separately for qualified trait-implementation lookup.
+    const traitPath =
+      traitField.type === 'generic_type' ? traitField.childForFieldName('type') : traitField;
     out.push({
       '@reference.inherits': nodeToCapture('@reference.inherits', traitName),
       '@reference.name': nodeToCapture('@reference.name', traitName),
+      ...(traitPath?.type === 'scoped_type_identifier'
+        ? { '@reference.qualified-name': nodeToCapture('@reference.qualified-name', traitPath) }
+        : {}),
       '@reference.receiver': syntheticCapture('@reference.receiver', structName, structName.text),
       ...(traitArguments === null
         ? {}
@@ -707,6 +714,7 @@ function scopedCallParameter(
   if (arg?.type === 'reference_expression') arg = arg.childForFieldName('value') ?? undefined;
   if (arg?.type !== 'identifier') return undefined;
   const name = canonicalRustIdent(arg.text);
+  const start = call.startPosition;
   for (let node = call.parent; node !== null; node = node.parent) {
     if (node.type === 'function_item') {
       const parameters = node.childForFieldName('parameters');
@@ -718,9 +726,16 @@ function scopedCallParameter(
       return type?.type === 'reference_type' ? type.childForFieldName('type')?.text : type?.text;
     }
     if (
-      claims
-        .get(node.id)
-        ?.some((claim) => claim.purpose !== 'type' && canonicalRustIdent(claim.name) === name)
+      claims.get(node.id)?.some((claim) => {
+        if (claim.purpose === 'type' || canonicalRustIdent(claim.name) !== name) return false;
+        // A let does not shadow the parameter within its own initializer.
+        const at = claim.availableFrom;
+        return (
+          !at ||
+          at.startLine < start.row + 1 ||
+          (at.startLine === start.row + 1 && at.startCol <= start.column)
+        );
+      })
     )
       return undefined;
   }

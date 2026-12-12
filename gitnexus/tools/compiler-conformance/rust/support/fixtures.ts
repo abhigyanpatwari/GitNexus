@@ -8,8 +8,8 @@ import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import {
   runPipelineFromRepo,
   type PipelineOptions,
-} from '../../../../src/core/ingestion/pipeline.js';
-import type { PipelineResult } from '../../../../src/types/pipeline.js';
+} from '../../../../dist/core/ingestion/pipeline.js';
+import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 import { writeFixtureRepo } from '../../../../test/helpers/resolution-graph.js';
 import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
 

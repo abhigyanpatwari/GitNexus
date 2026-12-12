@@ -37,6 +37,7 @@ import {
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import { renderCsharpHeritageType } from './heritage-type-shape.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { isLiftedValueType } from './conversion-rank.js';
 import { csharpNominalConstraint, csharpNullableConstraints } from './nullable-heritage.js';
 import {
   beginExtensionFacts,
@@ -1286,6 +1287,13 @@ function csharpTypeSpelling(typeNode: SyntaxNode): string {
   return extractSimpleTypeName(typeNode) ?? typeNode.text.trim();
 }
 
+function nullableValueSpelling(type: SyntaxNode): string | undefined {
+  if (type.type !== 'nullable_type') return undefined;
+  const name = type.firstNamedChild?.text;
+  if (name && isCsharpReservedTypeKeyword(name) && isLiftedValueType(name)) return name + '?';
+  return undefined;
+}
+
 /** Local and parameter types used as values. Only simple declarations have
  * an unambiguous spelling here. Numeric variables carry nonconstant evidence. */
 function variableTypeSpelling(
@@ -1304,7 +1312,7 @@ function variableTypeSpelling(
       /\b(?:List|ReadOnlySpan|Span)\s*</u.test(typeNode.text))
   ) {
     spelling = renderCsharpHeritageType(typeNode.text) ?? '';
-  } else if (typeNode.type !== 'implicit_type') return '';
+  } else if (typeNode.type !== 'implicit_type') return nullableValueSpelling(typeNode) ?? '';
   // `var x = new T()` / `var s = "x"`; anything else needs inference.
   else spelling = value && value.type !== 'identifier' ? inferExpressionType(value, depth + 1) : '';
   const declaration = typeNode.parent?.parent;

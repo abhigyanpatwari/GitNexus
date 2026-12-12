@@ -1,8 +1,7 @@
-import { after, before, describe, expect, it } from '../support/fixtures.js';
+import { after, before, describe, expect, it, runPipelineFromRepo } from '../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
 
 describe('Rust qualified factory spelling follows declarations', () => {
   let root: string;

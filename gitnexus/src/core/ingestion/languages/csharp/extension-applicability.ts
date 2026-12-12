@@ -27,7 +27,11 @@ import {
 import { argumentConversionType, conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 import { utf8StringLiteral } from './constructor-collections.js';
-import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
+import {
+  canConvertNumeric,
+  isClosedPredefined,
+  nullableConversionRank,
+} from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
 import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
 
@@ -168,6 +172,8 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (isCsharpReservedTypeKeyword(arg.type) && target.endsWith(']')) return 'no';
   if (target === 'object' && hasBuiltinObjectConversion(arg.type)) return 'yes';
   if (!PREDEFINED.has(target)) return undefined;
+  const nullable = nullableConversionRank(arg.type, type);
+  if (nullable !== undefined) return nullable === Infinity ? 'no' : 'yes';
   return predefinedArgumentFit(arg, target);
 }
 

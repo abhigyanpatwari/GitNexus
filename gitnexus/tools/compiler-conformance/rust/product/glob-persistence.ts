@@ -8,9 +8,9 @@ import {
   describe,
   expect,
   it,
+  runPipelineFromRepo,
   writeFixtureRepo,
 } from '../support/fixtures.js';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
 import {
   closeLbug,
   executeQuery,

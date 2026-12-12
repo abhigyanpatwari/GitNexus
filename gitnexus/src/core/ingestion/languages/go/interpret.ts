@@ -1,7 +1,7 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { moduleScopeIdOf } from '../../scope-resolution/scope/walkers.js';
-import { matchingGoDelimiter } from './generic-type-parameters.js';
+import { goWithoutComments, matchingGoDelimiter } from './generic-type-parameters.js';
 
 export function interpretGoImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -90,7 +90,8 @@ function bracketSuffix(
   if (text[end] !== ']' || (!allowEmptyKey && end === keyStart)) return undefined;
   const element = goElementSpelling(text, end + 1);
   if (!element || hasGoSpellingLineBreak(element)) return undefined;
-  if (acceptsKey && !acceptsKey(text.slice(keyStart, end).trim())) return rejectOperand?.();
+  if (acceptsKey && !acceptsKey(goWithoutComments(text.slice(keyStart, end)).trim()))
+    return rejectOperand?.();
   return element.trimEnd();
 }
 

@@ -4,7 +4,9 @@
 import path from 'node:path';
 import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import {
+  before,
   describe,
+  runPipelineFromRepo,
   it,
   expect,
   FIXTURES,
@@ -1513,21 +1515,28 @@ describe('Rust struct_pattern destructuring resolution (Phase A)', () => {
 // ---------------------------------------------------------------------------
 
 describe('Rust cross-file binding propagation', () => {
-  const result = useProject(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'));
+  // Keep the callbacks paired with the cross-file suite in the scenario-map recall audit.
+  let result: PipelineResult;
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'), () => {});
+    },
+    { timeout: 60_000 },
+  );
 
   it('detects User struct with save and get_name methods', () => {
-    expect(getNodesByLabel(result(), 'Struct')).toContain('User');
-    expect(getNodesByLabel(result(), 'Function')).toContain('save');
-    expect(getNodesByLabel(result(), 'Function')).toContain('get_name');
+    expect(getNodesByLabel(result, 'Struct')).toContain('User');
+    expect(getNodesByLabel(result, 'Function')).toContain('save');
+    expect(getNodesByLabel(result, 'Function')).toContain('get_name');
   });
 
   it('detects get_user and process functions', () => {
-    expect(getNodesByLabel(result(), 'Function')).toContain('get_user');
-    expect(getNodesByLabel(result(), 'Function')).toContain('process');
+    expect(getNodesByLabel(result, 'Function')).toContain('get_user');
+    expect(getNodesByLabel(result, 'Function')).toContain('process');
   });
 
   it('emits IMPORTS edge from main.rs to factory.rs', () => {
-    const imports = getRelationships(result(), 'IMPORTS');
+    const imports = getRelationships(result, 'IMPORTS');
     const edge = imports.find(
       (e) => e.sourceFilePath.includes('main') && e.targetFilePath.includes('factory'),
     );
@@ -1535,7 +1544,7 @@ describe('Rust cross-file binding propagation', () => {
   });
 
   it('resolves u.save() in process() to User#save via cross-file return type propagation', () => {
-    const calls = getRelationships(result(), 'CALLS');
+    const calls = getRelationships(result, 'CALLS');
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('models'),
     );
@@ -1543,7 +1552,7 @@ describe('Rust cross-file binding propagation', () => {
   });
 
   it('resolves u.get_name() in process() to User#get_name via cross-file return type propagation', () => {
-    const calls = getRelationships(result(), 'CALLS');
+    const calls = getRelationships(result, 'CALLS');
     const getNameCall = calls.find(
       (c) =>
         c.target === 'get_name' && c.source === 'process' && c.targetFilePath.includes('models'),
@@ -1552,7 +1561,7 @@ describe('Rust cross-file binding propagation', () => {
   });
 
   it('emits HAS_METHOD edges linking save and get_name to User', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
+    const hasMethod = getRelationships(result, 'HAS_METHOD');
     const saveEdge = hasMethod.find((e) => e.source === 'User' && e.target === 'save');
     const getNameEdge = hasMethod.find((e) => e.source === 'User' && e.target === 'get_name');
     expect(saveEdge).toBeDefined();

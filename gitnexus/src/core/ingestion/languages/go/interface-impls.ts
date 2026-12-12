@@ -8,7 +8,8 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { resolveInheritanceBaseInScope } from '../../scope-resolution/scope/walkers.js';
 import { goPackageDir } from './package-clause.js';
-import { goStructure } from './index-structure.js';
+import { writtenGoType } from './index-structure.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { selectGoName } from './index-scalar.js';
 import {
   matchingGoDelimiter,
@@ -809,7 +810,11 @@ function substituteSignatureType(
   normalizedArgs: readonly string[],
   context: SignatureContext | undefined,
 ): string | undefined {
-  const placeheld = typeName.replace(
+  // Parse callback declarations while the spelling is still valid Go.
+  // The internal substitution placeholders contain NULs.
+  const spelling = signatureSpelling(typeName);
+  if (spelling === undefined) return undefined;
+  const placeheld = spelling.replace(
     /[A-Za-z_][A-Za-z0-9_]*/g,
     (token, offset: number, source: string) => {
       // `pkg.T` names `T` in package `pkg`, never the type parameter `T`.
@@ -818,7 +823,7 @@ function substituteSignatureType(
       return index === undefined ? token : `\u0000${index}\u0000`;
     },
   );
-  const normalized = normalizeSignatureType(placeheld, context);
+  const normalized = qualifySpelling(placeheld, context);
   if (normalized === undefined) return undefined;
   return normalized.replace(TYPE_PARAMETER_PLACEHOLDER, (_match, digits: string) => {
     return normalizedArgs[Number(digits)] ?? _match;
@@ -1328,13 +1333,59 @@ function typeVerdict(
  *  its whole signature, re-normalizing both sides once per candidate. */
 const normalizedTypesByContext = new WeakMap<SignatureContext, Map<string, string | undefined>>();
 
-function signatureSpelling(typeName: string): string {
-  // Parameter names in a function type have no part in its identity. Read
-  // them before whitespace is removed so "x int" cannot become "xint".
-  if (!/^func\s*\(/u.test(typeName)) return typeName;
-  const signature = goStructure(typeName)?.signature;
-  if (!signature?.parameterTypes) return typeName;
-  return `func(${signature.parameterTypes.join(',')})${signature.returnType ?? ''}`;
+/** Each name in a grouped parameter contributes one occurrence of the
+ * type. Bound expansion when several such groups nest in a callback. */
+function parameterListSpelling(list: SyntaxNode, depth: number): string | undefined {
+  const items: string[] = [];
+  let length = 0;
+  for (const parameter of list.namedChildren) {
+    if (parameter.isExtra) continue;
+    const type = parameter.childForFieldName('type');
+    if (!type) return undefined;
+    const value = signatureSyntax(type, depth + 1);
+    if (value === undefined) return undefined;
+    const spelling = parameter.type === 'variadic_parameter_declaration' ? '...' + value : value;
+    const count = Math.max(1, parameter.childrenForFieldName('name').length);
+    length += count * (spelling.length + 1);
+    if (length > 65536) return undefined;
+    for (let i = 0; i < count; i++) items.push(spelling);
+  }
+  if (items.length < 2 && list.parent?.childForFieldName('result')?.id === list.id)
+    return items[0] ?? '';
+  return '(' + items.join(',') + ')';
+}
+
+function signatureSyntax(node: SyntaxNode, depth: number): string | undefined {
+  if (depth > 64) return undefined;
+  if (node.type === 'parameter_list') return parameterListSpelling(node, depth);
+  if (!node.childCount) return node.text;
+  let spelling = '';
+  for (const child of node.children) {
+    if (child.isExtra) continue;
+    const part = signatureSyntax(child, depth + 1);
+    if (part === undefined) return undefined;
+    spelling += part;
+  }
+  return spelling;
+}
+
+function signatureSpelling(typeName: string): string | undefined {
+  // Parse the entire type once, before whitespace removal can turn x int
+  // into xint. Nested signatures can occur inside containers and results.
+  if (!/\bfunc\b/u.test(typeName)) return typeName;
+  // A result may be a list of types. Keep the outer variadic marker
+  // separate because it is valid on a parameter, never on a type.
+  const prefix = typeName.startsWith('...') ? '...' : '';
+  const fn = writtenGoType('func() ' + typeName.slice(prefix.length), 'function_type');
+  const result = fn?.childForFieldName('result');
+  if (!result) return undefined;
+  const spelling = signatureSyntax(result, 0);
+  return spelling === undefined ? undefined : prefix + spelling;
+}
+
+function qualifySpelling(spelling: string, context?: SignatureContext): string | undefined {
+  const compact = spelling.replace(/\s+/g, '');
+  return context === undefined ? compact : qualifyGoSignatureTypes(compact, context);
 }
 
 function normalizeSignatureType(typeName: string, context?: SignatureContext): string | undefined {
@@ -1350,8 +1401,8 @@ function normalizeSignatureType(typeName: string, context?: SignatureContext): s
   // `has`, not a truthiness check: `undefined` — "no agreeable identity" — is
   // itself a result worth caching, and it is the one this file mints most.
   if (normalized.has(typeName)) return normalized.get(typeName);
-  const compact = signatureSpelling(typeName).replace(/\s+/g, '');
-  const qualified = qualifyGoSignatureTypes(compact, context);
+  const spelling = signatureSpelling(typeName);
+  const qualified = spelling === undefined ? undefined : qualifySpelling(spelling, context);
   normalized.set(typeName, qualified);
   return qualified;
 }

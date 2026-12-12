@@ -163,7 +163,6 @@ function fileFunction(call: SyntaxNode, name: string): SyntaxNode | undefined {
     if (matches.length)
       return node.type === 'source_file' && matches.length === 1 ? matches[0] : undefined;
   }
-  return;
 }
 
 function visibleArray(site: SyntaxNode, base: SyntaxNode) {

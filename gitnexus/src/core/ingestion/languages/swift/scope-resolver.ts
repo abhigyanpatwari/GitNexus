@@ -53,7 +53,9 @@ import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shar
 import { SupportedLanguages } from 'gitnexus-shared';
 import { bindSwiftWrapperReferences } from './wrapper-bindings.js';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
+import { swiftPackageRoots } from './declared-access.js';
 import {
+  swiftNominalAccess,
   swiftTypeVisibility,
   swiftWrittenOwner,
   type SwiftWrittenOwner,
@@ -332,7 +334,12 @@ function populateSwiftExtensionOwners(
   for (const files of filesByTarget.values()) {
     stampSwiftExtensionOwnersInTarget(files, { writtenOwner });
   }
-  stampSwiftExtensionSubscriptsFromImports(parsedFiles, ctx?.resolutionConfig, writtenOwner);
+  stampSwiftExtensionSubscriptsFromImports(
+    parsedFiles,
+    ctx?.resolutionConfig,
+    writtenOwner,
+    swiftPackageRoots(ctx?.fileContents.keys() ?? []),
+  );
 }
 
 type OwnersByName = ReadonlyMap<string, readonly SymbolDefinition[]>;
@@ -452,15 +459,22 @@ function stampSwiftExtensionSubscriptsFromImports(
   parsedFiles: readonly ParsedFile[],
   resolutionConfig: unknown,
   writtenOwner: SwiftWrittenOwner,
+  roots: ReadonlySet<string>,
 ): void {
   const typeDefs = parsedFiles.flatMap((parsed) =>
     parsed.localDefs.filter((def) => isClassLike(def.type) && def.qualifiedName !== undefined),
   );
   if (typeDefs.length === 0) return;
-  const canSee = swiftTypeVisibility(parsedFiles, resolutionConfig);
+  const canSee = swiftTypeVisibility(parsedFiles, resolutionConfig, { exactImports: true });
+  const { visibleNominalAccess } = swiftNominalAccess(parsedFiles, roots, resolutionConfig);
   stampSwiftExtensionOwnersInTarget(parsedFiles, {
     subscriptsOnly: true,
-    visibleOwners: (parsed) => groupByQualifiedName(typeDefs.filter((def) => canSee(parsed, def))),
+    visibleOwners: (parsed) =>
+      groupByQualifiedName(
+        typeDefs.filter(
+          (def) => canSee(parsed, def) && visibleNominalAccess(def, parsed) !== false,
+        ),
+      ),
     writtenOwner,
   });
 }

@@ -96,6 +96,43 @@ function goTypeParameterNames(declaration: string, interfaceName: string): strin
   return names.length === 0 ? undefined : names;
 }
 
+function goCommentEnd(text: string, start: number): number | undefined {
+  if (text.startsWith('/*', start)) {
+    const end = text.indexOf('*/', start + 2);
+    return end < 0 ? text.length : end + 2;
+  }
+  if (text.startsWith('//', start)) {
+    const end = text.indexOf('\n', start + 2);
+    return end < 0 ? text.length : end;
+  }
+  return undefined;
+}
+
+/** A comment separates tokens, except inside a quoted literal or struct tag. */
+export function goWithoutComments(text: string): string {
+  if (!text.includes('/')) return text;
+  const parts: string[] = [];
+  let start = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      pos = endGoQuote(text, pos, ch) + 1;
+      continue;
+    }
+    const end = goCommentEnd(text, pos);
+    if (end === undefined) {
+      pos++;
+    } else {
+      parts.push(text.slice(start, pos));
+      start = end;
+      pos = end;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.join(' ');
+}
+
 /** Yield only syntax delimiters. Struct tags, rune constants and comments can all contain brackets. */
 function* goDelimiters(text: string, start: number): Generator<number> {
   let pos = start;
@@ -103,13 +140,7 @@ function* goDelimiters(text: string, start: number): Generator<number> {
     const ch = text[pos];
     if ('[]{}(),'.includes(ch)) yield pos;
     else if (ch === '"' || ch === "'" || ch === '`') pos = endGoQuote(text, pos, ch);
-    else if (text.startsWith('/*', pos)) {
-      const end = text.indexOf('*/', pos + 2);
-      pos = end < 0 ? text.length : end + 1;
-    } else if (text.startsWith('//', pos)) {
-      const end = text.indexOf('\n', pos + 2);
-      pos = end < 0 ? text.length : end;
-    }
+    else if (ch === '/') pos = (goCommentEnd(text, pos) ?? pos + 1) - 1;
     pos++;
   }
 }

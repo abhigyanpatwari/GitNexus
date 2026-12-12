@@ -14,8 +14,8 @@ import {
   useFixture,
   type PipelineResult,
 } from '../support/fixtures.js';
-import { isRustCargoTargetConfig } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
-import { rustScopeResolver } from '../../../../src/core/ingestion/languages/rust/scope-resolver.js';
+import { isRustCargoTargetConfig } from '../../../../dist/core/ingestion/languages/rust/cargo-targets.js';
+import { rustScopeResolver } from '../../../../dist/core/ingestion/languages/rust/scope-resolver.js';
 
 type Files = Record<string, string>;
 type Mode = 'cargo' | 'layout' | 'fallback';

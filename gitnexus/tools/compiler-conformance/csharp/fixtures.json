@@ -186,5 +186,12 @@
     "families": ["Put"],
     "sites": 2,
     "edges": 2
+  },
+  {
+    "project": "csharp-nullable-targets",
+    "families": ["Pick", "Widen", "Box", "Reject", "Narrow"],
+    "sites": 8,
+    "edges": 5,
+    "diagnostics": ["CS0121", "CS1503", "CS1503"]
   }
 ]

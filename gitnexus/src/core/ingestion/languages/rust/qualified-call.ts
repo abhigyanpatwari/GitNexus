@@ -30,7 +30,7 @@
 
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
-import { rustWildcardCollisionNamespaces } from './simple-hooks.js';
+import { rustReceiverBinding, rustWildcardCollisionNamespaces } from './simple-hooks.js';
 import { rustModuleLocations } from './module-tree.js';
 import { rustInlineScopePath } from './import-target.js';
 import { canonicalRustIdent } from './visibility.js';
@@ -76,6 +76,10 @@ interface QualifiedFacts {
   readonly workspace: ImportResolutionWorkspace;
   readonly declaredModules: Map<string, RustModule | null | undefined>;
   readonly typeClaims: Set<string>;
+  implementations?: TraitImplMaps;
+}
+
+interface TraitImplMaps {
   readonly ufcsImpls: Map<string, SymbolDefinition[]>;
   readonly traitImpls: Map<string, SymbolDefinition[]>;
 }
@@ -97,12 +101,33 @@ interface TraitImplementation {
   readonly traitDef: SymbolDefinition;
 }
 
-function traitImplementations(parsed: ParsedFile, scopes: ScopeResolutionIndexes) {
+/** The heritage anchor retains only the final identifier. The method's
+ * self binding also carries the receiver path written on the impl. */
+function qualifiedImplReceivers(parsed: ParsedFile): Map<ScopeId, string> {
+  const paths = new Map<ScopeId, string>();
+  for (const scope of parsed.scopes) {
+    if (scope.kind !== 'Function' || scope.parent === null) continue;
+    const spelling = rustReceiverBinding(scope)?.declaredSpelling;
+    if (spelling?.includes('::')) paths.set(scope.parent, spelling);
+  }
+  return paths;
+}
+
+function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
+  const { scopes } = lookup;
   const implementations = new Map<ScopeId, TraitImplementation>();
+  let receiverPaths: Map<ScopeId, string> | undefined;
   for (const site of parsed.referenceSites) {
     if (site.kind !== 'inherits' || !site.explicitReceiver?.name || !site.name) continue;
-    const structDef = findClassBindingInScope(site.inScope, site.explicitReceiver.name, scopes);
-    const traitDef = findClassBindingInScope(site.inScope, site.name, scopes);
+    receiverPaths ??= qualifiedImplReceivers(parsed);
+    const path = receiverPaths.get(site.inScope);
+    const declaration = { ...lookup, callerParsed: parsed, site };
+    const structDef = path
+      ? resolveUfcsTypeOwner(path, declaration)
+      : findClassBindingInScope(site.inScope, site.explicitReceiver.name, scopes);
+    const traitDef = site.rawQualifiedName
+      ? resolveUfcsTypeOwner(site.rawQualifiedName, declaration)
+      : findClassBindingInScope(site.inScope, site.name, scopes);
     if (structDef && traitDef) implementations.set(site.inScope, { structDef, traitDef });
   }
   return implementations;
@@ -111,7 +136,7 @@ function traitImplementations(parsed: ParsedFile, scopes: ScopeResolutionIndexes
 function indexImplMethods(
   methods: readonly SymbolDefinition[],
   { structDef, traitDef }: TraitImplementation,
-  facts: Pick<QualifiedFacts, 'ufcsImpls' | 'traitImpls'>,
+  facts: TraitImplMaps,
 ): void {
   for (const method of methods) {
     if (!method.qualifiedName || !isOverloadableCallable(method.type)) continue;
@@ -125,11 +150,11 @@ function indexImplMethods(
 
 function populateTraitImplMaps(
   parsedFiles: readonly ParsedFile[],
-  scopes: ScopeResolutionIndexes,
-  facts: Pick<QualifiedFacts, 'ufcsImpls' | 'traitImpls'>,
-): void {
+  lookup: QualifiedLookup,
+): TraitImplMaps {
+  const facts: TraitImplMaps = { ufcsImpls: new Map(), traitImpls: new Map() };
   for (const parsed of parsedFiles) {
-    const implementations = traitImplementations(parsed, scopes);
+    const implementations = traitImplementations(parsed, lookup);
     if (!implementations.size) continue;
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Function' || scope.parent === null) continue;
@@ -137,6 +162,7 @@ function populateTraitImplMaps(
       if (impl) indexImplMethods(scope.ownedDefs, impl, facts);
     }
   }
+  return facts;
 }
 
 export function prepareRustQualifiedCalls(
@@ -144,9 +170,6 @@ export function prepareRustQualifiedCalls(
   scopes: ScopeResolutionIndexes,
   resolutionConfig: unknown,
 ): void {
-  const ufcsImpls = new Map<string, SymbolDefinition[]>();
-  const traitImpls = new Map<string, SymbolDefinition[]>();
-  populateTraitImplMaps(parsedFiles, scopes, { ufcsImpls, traitImpls });
   qualifiedFacts.set(scopes.defs, {
     workspace: {
       parsedFiles,
@@ -155,8 +178,6 @@ export function prepareRustQualifiedCalls(
     },
     declaredModules: new Map(),
     typeClaims: new Set(),
-    ufcsImpls,
-    traitImpls,
   });
 }
 
@@ -259,7 +280,6 @@ function ufcsQualifier(text: string): { receiver: string; trait: string } | unde
       if (receiver && trait) return { receiver, trait };
     }
   }
-  return;
 }
 
 function stripBalancedGenerics(expr: string): string {
@@ -327,7 +347,7 @@ function resolveUfcsTypeOwner(
 }
 
 function uniqueTraitImpl(
-  facts: QualifiedFacts,
+  facts: TraitImplMaps,
   receiver: SymbolDefinition | undefined,
   trait: SymbolDefinition | undefined,
   name: string,
@@ -342,8 +362,12 @@ function resolveUfcsOrTraitImpl(
   lookup: QualifiedLookup,
 ): SymbolDefinition | null | undefined {
   const { site, scopes } = lookup;
-  const facts = qualifiedFacts.get(scopes.defs);
-  if (!facts) return undefined;
+  const prepared = qualifiedFacts.get(scopes.defs);
+  if (!prepared) return undefined;
+  // Resolving a qualified trait in an impl requires the same workspace
+  // index as the call. It first becomes available after sibling preparation.
+  prepared.implementations ??= populateTraitImplMaps(prepared.workspace.parsedFiles, lookup);
+  const facts = prepared.implementations;
   const name = canonicalRustIdent(site.name);
 
   const ufcs = ufcsQualifier(qualifier);

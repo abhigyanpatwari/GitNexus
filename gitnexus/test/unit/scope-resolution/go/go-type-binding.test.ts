@@ -8,7 +8,19 @@ import {
   normalizeGoTypeName,
 } from '../../../../src/core/ingestion/languages/go/index.js';
 import { getGoParser } from '../../../../src/core/ingestion/languages/go/query.js';
-import { goQualifiedTypeLookupSpelling } from '../../../../src/core/ingestion/languages/go/interpret.js';
+import {
+  goMapValueType,
+  goQualifiedTypeLookupSpelling,
+} from '../../../../src/core/ingestion/languages/go/interpret.js';
+
+it.each(['/* ] */ string', 'string /* [ */', '// key\nstring'])(
+  'checks the key under map comments in %s',
+  (key) => {
+    const map = 'map[' + key + ']Item';
+    expect(goMapValueType(map, (type) => type === 'string')).toBe('Item');
+    expect(goMapValueType(map, (type) => type !== 'string')).toBeUndefined();
+  },
+);
 
 describe('Go receiver binding', () => {
   it.each(['struct { A [2]other.T }', 'struct /* note */ { A [2]other.T }'])(

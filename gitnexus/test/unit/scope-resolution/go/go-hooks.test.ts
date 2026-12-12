@@ -420,6 +420,65 @@ describe('Go structural interface detection', () => {
     expect(implIds(result, iface.nodeId)).toBeUndefined();
   });
 
+  it.each([
+    ['func(func(x int))', 'func(func(int))', true],
+    ['func(func(x, y int))', 'func(func(int, int))', true],
+    ['func([]func(x int) (v string))', 'func([]func(int) string)', true],
+    ['func(func(x int))', 'func(func(string))', false],
+    ['func(func(x ...int))', 'func(func([]int))', false],
+    ['...func(x int)', '...func(int)', true],
+    ['...func(x int)', 'func(int)', false],
+    ['func(x int) ()', 'func(int)', true],
+  ] as const)('compares nested callbacks %s and %s by type', (expected, actual, fits) => {
+    const iface = goDef('iface:Worker', 'Interface', 'Worker');
+    const impl = goDef('struct:Task', 'Struct', 'Task');
+    const method = (owner: SymbolDefinition, param: string) =>
+      goDef(owner.nodeId + '.Do', 'Method', owner.qualifiedName + '.Do', owner.nodeId, {
+        parameterCount: 1,
+        requiredParameterCount: 1,
+        parameterTypes: [param],
+      });
+    const defs = [iface, impl, method(iface, expected), method(impl, actual)];
+    const result = detectGoInterfaceImplementations(
+      parsedGoDefs(defs),
+      scopeIndexes(defs),
+      {} as any,
+    );
+    expect(implIds(result, iface.nodeId)).toEqual(fits ? [impl.nodeId] : undefined);
+  });
+
+  it('substitutes a generic interface in both a callback parameter and a result list', () => {
+    const iface = {
+      ...goDef('iface:Worker', 'Interface', 'Worker'),
+      goTypeParameters: ['T'],
+    };
+    const impl = goDef('struct:Task', 'Struct', 'Task');
+    const defs = [
+      iface,
+      impl,
+      goDef('iface:Worker.Do', 'Method', 'Worker.Do', iface.nodeId, {
+        parameterCount: 1,
+        requiredParameterCount: 1,
+        parameterTypes: ['func(x T)'],
+        returnType: '(func(y T), bool)',
+      }),
+      goDef('struct:Task.Do', 'Method', 'Task.Do', impl.nodeId, {
+        parameterCount: 1,
+        requiredParameterCount: 1,
+        parameterTypes: ['func(int)'],
+        returnType: '(func(int), bool)',
+      }),
+      goDef('func:Use', 'Function', 'Use', undefined, { parameterTypes: ['Worker[int]'] }),
+    ];
+    const scopes = [scope('module' as ScopeId, 'Module', defs)];
+    const result = detectGoInterfaceImplementations(
+      parsedGoDefs(defs, { scopes }),
+      scopeIndexes(defs, scopes),
+      {} as any,
+    );
+    expect(implIds(result, iface.nodeId)).toEqual([impl.nodeId]);
+  });
+
   it('preserves Go parameter type shape when checking signatures', () => {
     const iface = goDef('iface:Repository', 'Interface', 'Repository');
     const struct = goDef('struct:BadRepository', 'Struct', 'BadRepository');

@@ -6,6 +6,7 @@ import {
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import { skipGoTypeTrivia } from './interpret.js';
+import { goWithoutComments } from './generic-type-parameters.js';
 import { indexedCallArity } from './index-call-result.js';
 import { selectGoName } from './index-scalar.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -85,10 +86,8 @@ function indexedFreeRead(
   );
   if (selected && selected !== 'predeclared' && selected.def.type === 'Function') {
     const end = offset(source, site.atRange.endLine, site.atRange.endCol);
-    const spread = source.content
-      .slice(open, end - 1)
-      .trimEnd()
-      .endsWith('...');
+    const args = goWithoutComments(source.content.slice(open, end - 1)).trimEnd();
+    const spread = (args.endsWith(',') ? args.slice(0, -1).trimEnd() : args).endsWith('...');
     if (indexedCallArity(selected.def, site.arity ?? -1, spread) !== 'incompatible') return;
   }
   return {

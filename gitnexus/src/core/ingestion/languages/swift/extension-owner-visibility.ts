@@ -22,6 +22,8 @@
  */
 
 import type { ParsedFile, Scope, SymbolDefinition } from 'gitnexus-shared';
+import type { SwiftCaptureSideChannel } from './name-facts.js';
+import { swiftPackageDirectory } from './declared-access.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { swiftExtensionOwner } from './target-siblings.js';
 import { canonicalName } from './identifiers.js';
@@ -34,6 +36,48 @@ import {
 } from './target-grouping.js';
 
 export type SwiftTypeVisibility = (from: ParsedFile, candidate: SymbolDefinition) => boolean;
+
+/** Unknown access evidence still competes during owner selection, but cannot
+ * prove the visibility of a subscript result. */
+export function swiftNominalAccess(
+  files: readonly ParsedFile[],
+  packageRoots: ReadonlySet<string>,
+  config: unknown,
+) {
+  const nominalAccess = new Map<string, string>();
+  const testable = new Map<string, ReadonlySet<string>>();
+  for (const parsed of files) {
+    const facts = parsed.captureSideChannel as SwiftCaptureSideChannel | undefined;
+    for (const [line, column, access] of facts?.indexTypeAccess ?? []) {
+      nominalAccess.set(`${parsed.filePath}:${line}:${column}`, access);
+    }
+    if (facts?.testableModules?.length)
+      testable.set(parsed.filePath, new Set(facts.testableModules));
+  }
+  const keysOf = moduleKeysCache(config);
+  function visibleNominalAccess(type: SymbolDefinition, from: ParsedFile): boolean | undefined {
+    if (from.filePath === type.filePath) return true;
+    const at = type.declarationRange;
+    const access = nominalAccess.get(`${type.filePath}:${at?.startLine}:${at?.startCol}`);
+    if (!access) return undefined;
+    if (access === 'private' || access === 'fileprivate') return false;
+    if (access === 'public' || access === 'open') return true;
+    const own = keysOf(from.filePath);
+    const target = keysOf(type.filePath);
+    if (target.some((key) => own.includes(key))) return true;
+    if (access === 'internal') {
+      const imports = testable.get(from.filePath);
+      return target.some((key) => imports?.has(swiftModuleSpecOf(key, config)?.name ?? ''));
+    }
+    if (access !== 'package') return undefined;
+    const declaring = swiftPackageDirectory(type.filePath, packageRoots, config);
+    return (
+      declaring !== undefined &&
+      declaring === swiftPackageDirectory(from.filePath, packageRoots, config)
+    );
+  }
+  return { nominalAccess, visibleNominalAccess };
+}
 
 /** Whether `from` can name `candidate`'s type, for the files of one workspace. */
 export function swiftTypeVisibility(

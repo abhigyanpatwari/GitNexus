@@ -26,6 +26,8 @@ const LIB_FILE = 'src/lib.rs';
 const ITEMS_FILE = 'src/items.rs';
 
 const LIB_SOURCE = `pub mod items;
+pub mod left;
+pub mod right;
 use items::{Alpha, Beta, ItemA, ItemB, Shared};
 
 pub fn pick_alpha(a: &ItemA) -> i32 {
@@ -41,6 +43,24 @@ pub fn qualified_factory() -> i32 { <ItemB as Beta>::make() }
 
 pub fn pick_shared(a: &ItemA) -> i32 {
     Shared::shared(a)
+}
+
+pub fn before_shadow(a: &ItemA) -> i32 {
+    let a = Shared::shared(a);
+    a
+}
+
+pub fn after_shadow(a: &ItemA) -> i32 {
+    let a = &ItemB;
+    Shared::shared(a)
+}
+
+pub fn qualified_trait(a: &ItemA) -> i32 {
+    <ItemA as crate::left::Mark>::stamp(a)
+}
+
+pub fn wrong_trait(a: &ItemA) -> i32 {
+    <ItemA as crate::right::Mark>::stamp(a)
 }
 
 pub fn pick_ambiguous_shared() -> i32 {
@@ -67,6 +87,14 @@ pub trait Shared {
 
 pub struct ItemA;
 pub struct ItemB;
+
+impl crate::left::Mark for ItemA {
+    fn stamp(&self) -> i32 { 7 }
+}
+
+impl crate::right::Mark for ItemB {
+    fn stamp(&self) -> i32 { 8 }
+}
 
 impl Alpha for ItemA {
     fn tag(&self) -> i32 {
@@ -104,6 +132,8 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
         writeFixtureRepo(dir, {
           [LIB_FILE]: LIB_SOURCE,
           [ITEMS_FILE]: ITEMS_SOURCE,
+          'src/left.rs': 'pub trait Mark { fn stamp(&self) -> i32; }',
+          'src/right.rs': 'pub trait Mark { fn stamp(&self) -> i32; }',
         });
         result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
       } finally {
@@ -130,6 +160,16 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
   it('requires evidence for Self even when only one implementation is indexed', () => {
     expect(callTargetsFrom('unresolved_factory')).toEqual([]);
     expect(callTargetsFrom('qualified_factory')).toEqual([`Function:${ITEMS_FILE}:ItemB.make#0`]);
+  });
+
+  it('uses the trait path written in both the impl and the qualified call', () => {
+    expect(callTargetsFrom('qualified_trait')).toEqual([`Function:${ITEMS_FILE}:ItemA.stamp#0`]);
+    expect(callTargetsFrom('wrong_trait')).toEqual([]);
+  });
+
+  it('keeps the parameter in scope until a shadowing let is complete', () => {
+    expect(callTargetsFrom('before_shadow')).toEqual([`Function:${ITEMS_FILE}:ItemA.shared#0`]);
+    expect(callTargetsFrom('after_shadow')).not.toContain(`Function:${ITEMS_FILE}:ItemA.shared#0`);
   });
 
   it('selects the receiver implementation when multiple types implement the trait', () => {

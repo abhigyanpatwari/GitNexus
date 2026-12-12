@@ -1,3 +1,5 @@
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+
 const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   (
     [
@@ -50,6 +52,20 @@ export function isClosedPredefined(type: string): boolean {
 
 export function isLiftedValueType(type: string): boolean {
   return IMPLICIT_NUMERIC.has(type) || type === 'bool';
+}
+
+/** Nullable value arguments can widen via their underlying types only when
+ * both sides are nullable. They never receive integer constant conversions. */
+export function nullableConversionRank(argument: string, parameter: string): number | undefined {
+  if (!argument.endsWith('?')) return undefined;
+  const source = argument.slice(0, -1);
+  if (!isCsharpReservedTypeKeyword(source) || !isLiftedValueType(source)) return undefined;
+  const target = parameter.replace(/\?$/u, '');
+  if (target === 'object') return 14;
+  if (!isClosedPredefined(target)) return undefined;
+  if (!parameter.endsWith('?')) return Infinity;
+  if (source === target) return 0;
+  return canConvertNumeric(source, target, false) ? 1 : Infinity;
 }
 
 export function canConvertNumeric(arg: string, target: string, constant: boolean): boolean {

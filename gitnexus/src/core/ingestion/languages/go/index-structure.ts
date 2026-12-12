@@ -53,7 +53,7 @@ function sequenceType(name: string): GoStructure | undefined {
   return { kind: 'array', size: bound, element };
 }
 
-function writtenGoType(name: string, kind: string) {
+export function writtenGoType(name: string, kind: string) {
   const tree = parseSourceSafe(getGoParser(), 'package p\ntype K ' + name);
   const node = tree.rootNode.lastNamedChild?.firstNamedChild?.childForFieldName('type');
   if (node?.type === kind && !node.hasError) return node;
