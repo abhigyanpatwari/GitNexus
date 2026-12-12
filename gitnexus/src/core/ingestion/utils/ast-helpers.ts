@@ -142,6 +142,21 @@ type QueryMatchLike = {
   captures: Array<{ name: string; node: SyntaxNode }>;
 };
 
+/** Resolve a provider-owned declarator once per capture map, before computing labels or positions. */
+export function definitionCaptureMap(
+  match: QueryMatchLike,
+  provider: LanguageProvider,
+): Record<string, SyntaxNode> {
+  const captures: Record<string, SyntaxNode> = {};
+  for (const capture of match.captures) captures[capture.name] = capture.node;
+  const declarator = captures['name.declarator'];
+  if (declarator) {
+    const name = provider.declaratorName?.(declarator);
+    if (name) captures.name = name;
+  }
+  return captures;
+}
+
 const nodeRangeKey = (node: SyntaxNode): string =>
   `${node.startPosition.row}:${node.startPosition.column}:${node.endPosition.row}:${node.endPosition.column}`;
 
@@ -272,10 +287,7 @@ export const buildDefinitionPreScan = (
     // ONE capture-map build per match feeds both suppression sets. These used
     // to be two independent passes over `matches` (each rebuilding this object)
     // on the hot per-file parse path.
-    const captureMap: Record<string, SyntaxNode> = {};
-    for (const capture of match.captures) {
-      captureMap[capture.name] = capture.node;
-    }
+    const captureMap = definitionCaptureMap(match, provider);
 
     const definitionNode = getDefinitionNodeFromCaptures(captureMap);
     if (definitionNode === null) continue;

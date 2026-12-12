@@ -221,6 +221,41 @@ describe('pickImplicitThisOverload — inherited implicit-this', () => {
     expect(result?.nodeId).toBe('m:B.foo');
   });
 
+  it.each([CLASS_DEF_ID, PROTO_A])(
+    'stops at an unresolved conversion on %s before a farther matching method',
+    (ownerId) => {
+      const near = mkMethod({
+        nodeId: 'm:near',
+        ownerId,
+        parameterCount: 1,
+        parameterTypes: ['other'],
+      });
+      const far = mkMethod({
+        nodeId: 'm:far',
+        ownerId: PROTO_B,
+        parameterCount: 1,
+        parameterTypes: ['int'],
+      });
+      const scopes = mkScopes(mkClassScope(), new Map([[CLASS_DEF_ID, [PROTO_A, PROTO_B]]]));
+      const workspace = mkWorkspaceIndex(new Map([[CLASS_SCOPE_ID, CLASS_DEF_ID]]));
+      const model = mkModel(
+        new Map(),
+        new Map([
+          [`${ownerId}::foo`, [near]],
+          [`${PROTO_B}::foo`, [far]],
+        ]),
+      );
+      const result = pickImplicitThisOverload(
+        { ...site0, arity: 1, argumentTypes: ['int'] },
+        scopes,
+        workspace,
+        model,
+        { implicitThisWalksMro: true, conversionRankFn: () => Number.NaN },
+      );
+      expect(result).toBeUndefined();
+    },
+  );
+
   it('picks the nearest inherited override when two MRO ancestors share a signature', () => {
     const MID = 'def:Mid.swift:Mid';
     const GRAND = 'def:Grand.swift:Grand';
