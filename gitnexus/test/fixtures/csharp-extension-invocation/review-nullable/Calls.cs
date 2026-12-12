@@ -12,7 +12,7 @@ public static class Calls {
     public static string NullableReference(Ticket t, Label? value) => t.Box(value);
     public static string NullableInt(Ticket t, int? value) => t.Box(value);
     public static string NullableValue(Ticket t, Count? value) => t.Box(value);
-    // Roslyn picks Pick(Label) here; the Label? spelling is not proven for it, so no edge is recorded.
+    // The nullable reference annotation preserves the identity conversion to Label.
     public static string Narrower(Ticket t, Label? value) => t.Pick(value!);
     public static void Main() {
         var t = new Ticket(); var v = new Label();

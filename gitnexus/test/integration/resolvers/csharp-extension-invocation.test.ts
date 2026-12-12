@@ -127,6 +127,7 @@ checkInvocations(
     ['Record', 'Read', 'Method:Types.cs:Methods.Read#2'],
     ['RecordClass', 'Print', 'Method:Types.cs:Methods.Print#2'],
     ['NullableStruct', 'Maybe', 'Method:Types.cs:Methods.Maybe#2'],
+    ['Narrower', 'Pick', 'Method:Types.cs:Methods.Pick#2~Ticket,Label'],
     ...[
       'Reference',
       'Interface',
@@ -141,7 +142,6 @@ checkInvocations(
   [
     ['ValueNull', 'Value', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['RefLike', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
-    ['Narrower', 'Pick', 'overload-unknown'],
   ],
 );
 
@@ -208,8 +208,10 @@ checkInvocations(
 
 checkInvocations(
   'review-array-interfaces',
-  ['Program.cs', 'Rejected.cs'],
+  ['Program.cs', 'Rejected.cs', 'Copy.cs'],
   [
+    ['ToObject', 'CopyTo', 'Method:Copy.cs:CopyExtensions.CopyTo#3'],
+    ['ToUnrelated', 'CopyTo', 'Method:Copy.cs:CopyExtensions.CopyTo#3'],
     ['Covariant', 'Sequence', 'Method:Program.cs:Extensions.Sequence#1'],
     ['ValueArray', 'Sequence', 'Method:Program.cs:Fallback.Sequence#1'],
     ['Matrix', 'Sequence', 'Method:Program.cs:Fallback.Sequence#1'],
@@ -222,6 +224,8 @@ checkInvocations(
     ['TwoIndices', 'GetValue', 'overload-unknown', 'csharp-array-instance-member'],
     ['Assign', 'SetValue', 'overload-unknown', 'csharp-array-instance-member'],
     ['Copy', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
+    ['ToArray', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
+    ['ToConvertible', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['Shadow', 'LocalOnly', 'overload-unknown', 'csharp-extension-method-unknown'],
   ],
 );

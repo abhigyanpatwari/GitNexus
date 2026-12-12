@@ -18,6 +18,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
 import { arrayBaseRank, arrayConversion } from './array-conversions.js';
+import { conversionType } from './conversion-type.js';
 
 import {
   extensionArguments,
@@ -655,21 +656,52 @@ function arrayValueMember(args: readonly ExtensionArgument[], set: boolean): boo
   );
 }
 
-function arrayCopyMember(args: readonly ExtensionArgument[]): boolean {
+/** Do not block extension lookup for an unrelated destination. Keep uncertain
+ * destinations conservative, including user-defined conversions to Array. */
+function possibleCopyDestination(
+  type: string,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (!type || type === 'null' || type === 'default' || isArrayType(type)) return true;
+  const name = type.replace(/\?$/u, '');
+  if (isCsharpReservedTypeKeyword(name)) return false;
+  const framework = arrayBaseRank(name, caller, scopes);
+  if (framework !== undefined) return framework === 1;
+  const def = conversionType(caller, name, scopes, false);
+  if (!def) return true;
+  const hierarchy = invocationHierarchy(def, scopes);
+  return (
+    hierarchy.incomplete ||
+    hierarchy.levels.some((level) =>
+      level.some((part) => invocationFacts(part, scopes)?.hasImplicitConversion),
+    )
+  );
+}
+
+function arrayCopyMember(
+  args: readonly ExtensionArgument[],
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
   if (args.length !== 2 || args.some((arg) => arg.mode)) return false;
   const [array, index] = args[0].name === 'index' ? [args[1], args[0]] : args;
   if ((array.name && array.name !== 'array') || (index.name && index.name !== 'index'))
     return false;
-  if (isCsharpReservedTypeKeyword(array.type)) return false;
-  return arrayIndexArgument(index);
+  return arrayIndexArgument(index) && possibleCopyDestination(array.type, caller, scopes);
 }
 
 /** These framework members are applicable before extension lookup. Preserve
  * other arities, including extension overloads with the same name. */
-function arrayInstanceMember(name: string, args: readonly ExtensionArgument[]): boolean {
+function arrayInstanceMember(
+  name: string,
+  args: readonly ExtensionArgument[],
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
   if (name === 'GetValue' || name === 'SetValue')
     return arrayValueMember(args, name === 'SetValue');
-  if (name === 'CopyTo') return arrayCopyMember(args);
+  if (name === 'CopyTo') return arrayCopyMember(args, caller, scopes);
   if (args.length === 0) return parameterlessArrayMembers.has(name);
   if (args.length !== 1 || args[0].mode) return false;
   const argument = args[0];
@@ -698,7 +730,7 @@ export const resolveCsharpArrayMember: NonNullable<
   if (!args) return undefined;
   const typeArguments = invocationTypeArguments(scopes, site);
   const actual = actualArguments(args, site.inScope, scopes);
-  if (!typeArguments && arrayInstanceMember(name, actual))
+  if (!typeArguments && arrayInstanceMember(name, actual, site.inScope, scopes))
     return {
       kind: 'unknown',
       detail: 'csharp-array-instance-member',

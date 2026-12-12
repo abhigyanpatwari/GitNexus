@@ -232,6 +232,18 @@ export function recordExtensionDeclaration(
   if (scalar !== undefined) facts.nonInvocable[nodePosition(name)] = scalar;
 }
 
+/** Null suppression and parentheses do not change an argument's static type.
+ * Other postfix expressions, including increments, are not plain variables. */
+function argumentVariable(expr: SyntaxNode | undefined): string | undefined {
+  while (
+    expr?.type === 'parenthesized_expression' ||
+    (expr?.type === 'postfix_unary_expression' && expr.lastChild?.text === '!')
+  ) {
+    expr = expr.namedChildren.find((part) => part.type !== 'comment');
+  }
+  return expr?.type === 'identifier' ? expr.text : undefined;
+}
+
 export function recordExtensionCall(
   facts: FileFacts,
   name: SyntaxNode,
@@ -254,7 +266,8 @@ export function recordExtensionCall(
     if (label) value.name = label.text;
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
-    if (expr?.type === 'identifier') value.variable = expr.text;
+    const variable = argumentVariable(expr);
+    if (variable) value.variable = variable;
     if (expr?.type === 'integer_literal') value.integer = expr.text;
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
