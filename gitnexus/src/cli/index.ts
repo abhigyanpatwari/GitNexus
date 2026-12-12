@@ -457,7 +457,7 @@ program
     '--provider <provider>',
     'LLM provider: minimax, anthropic, openai, openrouter, azure, custom, cursor, claude, codex, opencode, or grok (default: minimax)',
   )
-  .option('--model <model>', 'LLM model or deployment name (default: MiniMax-M3)')
+  .option('--model <model>', 'LLM model or deployment name (default: MiniMax-M3.1-Flash)')
   .option(
     '--base-url <url>',
     'LLM API base URL. Azure v1: https://{resource}.openai.azure.com/openai/v1',
@@ -468,7 +468,10 @@ program
     'Azure api-version query param, e.g. 2024-10-21 (legacy Azure API only)',
   )
   .option('--reasoning-model', 'Enable reasoning mode; MiniMax-M3 uses adaptive thinking')
-  .option('--no-reasoning-model', 'Disable reasoning mode; MiniMax-M3 disables thinking')
+  .option(
+    '--no-reasoning-model',
+    'Disable reasoning mode; MiniMax-M3.1-Flash and MiniMax-M4 remain adaptive, MiniMax-M3 disables thinking',
+  )
   .option('--concurrency <n>', 'Parallel LLM calls (default: 3)', '3')
   .option('--timeout <seconds>', 'LLM request timeout in seconds (default: disabled)')
   .option('--retries <n>', 'Max LLM retry attempts per request (default: 3)')
