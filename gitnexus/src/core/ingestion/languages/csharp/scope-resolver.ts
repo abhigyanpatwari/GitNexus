@@ -79,8 +79,8 @@ function completePrimaryVisibility(
 ): void {
   for (const { file, scopeId, primary } of partialPrimaries(files)) {
     const id = resolveDefGraphId(file.filePath, primary, lookup);
-    const node = id && graph.getNode(id);
-    if (!node || node.label !== 'Constructor') continue;
+    const node = id ? graph.getNode(id) : undefined;
+    if (node?.label !== 'Constructor') continue;
     const visibility = constructorNamesFor(files, config).primaryVisibility(file, scopeId);
     if (visibility) node.properties.visibility = visibility;
     else delete node.properties.visibility;
