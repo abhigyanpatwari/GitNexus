@@ -294,6 +294,10 @@ export const en = {
   'help.option.analyze.repairFts': 'Repair/rebuild search FTS indexes without full re-analysis',
   'help.option.analyze.embeddings':
     'Enable embedding generation for semantic search (off by default). Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
+  'help.option.analyze.sourceWorktree':
+    'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
+  'help.option.analyze.deferEmbeddings':
+    'Publish the graph before embedding. Combine with --embeddings <limit> to skip oversized graphs (0 is unlimited)',
   'help.option.analyze.dropEmbeddings':
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` preserves any embeddings already present in the index.',
   'help.option.analyze.skills':
@@ -318,7 +322,7 @@ export const en = {
   'help.option.analyze.shareWith':
     'Join the shared index store of a registered checkout of the same repository (name or path); the remote URL must match. Clones join a sibling clone’s store automatically; this names one explicitly and clears a --no-share opt-out.',
   'help.option.analyze.noShare':
-    'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop joining sibling clones automatically until --share-with (linked worktrees always share; set GITNEXUS_SHARED_STORE=off instead)',
+    'Clones only: leave the shared index store, index into <repo>/.gitnexus again, and stop joining sibling clones automatically until --share-with. To disable sharing for linked worktrees, set GITNEXUS_SHARED_STORE=off. A worktree locked with reason "gitnexus temporary index source" does not trigger automatic sharing by itself.',
   'help.option.verbose': 'Enable verbose output',
   'help.option.analyze.maxFileSize':
     'Skip files larger than this (KB). Default: 512. Hard cap: 32768 (tree-sitter limit).',
@@ -428,6 +432,10 @@ export const en = {
   'help.option.evalServer.host':
     'Bind address or resolvable hostname (default: 127.0.0.1; non-loopback requires GITNEXUS_AUTH_TOKEN; hostnames resolve to IPv4)',
   'help.option.evalServer.idleTimeout': 'Auto-shutdown after N seconds idle (0 = disabled)',
+  'help.option.embeddings.sync.branch': 'Select the published index for this branch',
+  'help.option.embeddings.sync.generation': 'Sync only this published graph generation',
+  'help.option.embeddings.sync.nodeLimit':
+    'Apply the node cap to the pinned deferred generation (0 is unlimited)',
   'help.option.embeddings.install.cuda':
     "Also download the CUDA GPU binaries (runs onnxruntime-node's NuGet postinstall; set GLOBAL_AGENT_HTTPS_PROXY behind a proxy)",
   'help.option.embeddings.install.force':

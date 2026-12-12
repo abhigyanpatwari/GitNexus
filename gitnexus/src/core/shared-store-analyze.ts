@@ -340,7 +340,10 @@ const seedFromLocalIndex = async (
     sourceGraph = resolveGraphPath(source);
     if ((await inspectLbugSidecars(sourceGraph)).kind !== 'clean') return false;
     if (
-      (locked.embeddingJob || locked.embeddingCheckpoint || locked.legacyVectorSource) &&
+      (locked.embeddingJob ||
+        locked.embeddingCheckpoint ||
+        locked.embeddingDeferred ||
+        locked.legacyVectorSource) &&
       registryPathEquals(canonicalizePath(locked.repoPath), canonicalizePath(repoPath))
     )
       throw new Error(
@@ -348,7 +351,8 @@ const seedFromLocalIndex = async (
       );
     // Legacy checkpoints can mark partial vectors or reference a separate recovery
     // graph. Neither can be certified by copying only the current graph to a sibling.
-    if (locked.embeddingCheckpoint) return false;
+    if (locked.embeddingCheckpoint || locked.embeddingDeferred || locked.embeddingSkipped)
+      return false;
     await fs.mkdir(slot, { recursive: true });
     meta = await retainSharedMetadata(source, slot, locked, true);
     try {
@@ -532,6 +536,8 @@ export const publishSharedGraph = async (
     // Embeddings still owed stay with this checkout, which finishes them; a
     // commit graph never changes, so a shared copy would stay short for good.
     !meta.embeddingCheckpoint &&
+    !meta.embeddingDeferred &&
+    !meta.embeddingSkipped &&
     // A migration receipt owns historical vectors in this private slot. Do
     // not replace its graph or strip that evidence before migration finishes.
     !Object.hasOwn(meta, 'legacyVectorSource') &&

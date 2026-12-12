@@ -15,7 +15,34 @@ import { GITNEXUS_MANAGED_PATH_EXCLUDES, isGitNexusManagedPath } from './gitnexu
 
 // Git utilities for repository detection, commit tracking, and diff analysis
 
-const chompGitOutput = (value: Buffer): string => value.toString().replace(/\r?\n$/, '');
+const chompGitOutput = (value: Buffer): string => {
+  const output = value.toString();
+  // Git appends a line terminator. On POSIX a trailing CR can belong to the
+  // actual pathname, so strip CRLF only on Windows.
+  if (process.platform === 'win32' && output.endsWith('\r\n')) return output.slice(0, -2);
+  return output.endsWith('\n') ? output.slice(0, -1) : output;
+};
+export function linkedAnalysisSource(repo: string, source: string): string {
+  const root = realpathSync(source);
+  const gitPath = (cwd: string, flag: string) =>
+    realpathSync(
+      chompGitOutput(
+        execFileSync('git', ['rev-parse', '--path-format=absolute', flag], {
+          cwd,
+          windowsHide: true,
+        }),
+      ),
+    );
+  if (
+    root === realpathSync(repo) ||
+    !lstatSync(path.join(root, '.git')).isFile() ||
+    gitPath(root, '--show-toplevel') !== root ||
+    gitPath(root, '--git-common-dir') !== gitPath(repo, '--git-common-dir')
+  )
+    throw new Error('Expected a linked source worktree of the destination repository');
+  return root;
+}
+
 const GIT_PATH_LIST_MAX_BUFFER = 64 * 1024 * 1024;
 
 /**

@@ -96,6 +96,143 @@ describe('issue #2790: an unusable 2xx body retries like a 5xx', () => {
     expect(calls).toBe(MAX_ATTEMPTS);
   });
 
+  it('spaces fetch starts when a concurrent batch waits for admission', async () => {
+    configureEndpoint('paced.example');
+    process.env.GITNEXUS_EMBEDDING_MIN_INTERVAL_MS = '1000';
+    const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(0);
+      const starts: number[] = [];
+      vi.stubGlobal('fetch', async () => {
+        starts.push(Date.now());
+        return new Response(embeddingsBody(1));
+      });
+      const first = httpEmbed(['first'], {
+        beforeProviderBatch: () => new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const second = httpEmbed(['second']);
+      await vi.advanceTimersByTimeAsync(2500);
+      await Promise.all([first, second]);
+      expect(starts).toHaveLength(2);
+      expect(starts[1] - starts[0]).toBeGreaterThanOrEqual(1000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([0, 1000])(
+    'cancels an in-progress admission check with pacing interval %i',
+    async (interval) => {
+      configureEndpoint('cancel-admission.example');
+      process.env.GITNEXUS_EMBEDDING_MIN_INTERVAL_MS = String(interval);
+      const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+      const fetch = vi.fn(async () => new Response(embeddingsBody(1)));
+      vi.stubGlobal('fetch', fetch);
+      const controller = new AbortController();
+      let failAdmission!: (reason: unknown) => void;
+      const admission = vi.fn(
+        () =>
+          new Promise<void>((_, reject) => {
+            failAdmission = reject;
+          }),
+      );
+      let failure: unknown;
+      const cancelled = httpEmbed(['cancelled'], {
+        signal: controller.signal,
+        beforeProviderBatch: admission,
+      }).catch((error: unknown) => {
+        failure = error;
+      });
+      try {
+        await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+        controller.abort();
+        await vi.waitFor(() =>
+          expect(failure).toMatchObject({
+            name: 'HttpEmbeddingError',
+            message: expect.stringContaining('cancelled'),
+            cause: expect.objectContaining({ name: 'AbortError' }),
+          }),
+        );
+        expect(fetch).not.toHaveBeenCalled();
+        // A cancelled admission must not strand the next paced request.
+        await httpEmbed(['next']);
+        expect(fetch).toHaveBeenCalledTimes(1);
+      } finally {
+        // The underlying metadata read can fail after cancellation; it must not
+        // produce an unhandled rejection or initiate a provider retry.
+        failAdmission?.(new Error('late admission failure'));
+        await cancelled;
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('cancels a queued pacing turn before the previous admission settles', async () => {
+    configureEndpoint('cancel-queued.example');
+    process.env.GITNEXUS_EMBEDDING_MIN_INTERVAL_MS = '1';
+    const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+    const fetch = vi.fn(async () => new Response(embeddingsBody(1)));
+    vi.stubGlobal('fetch', fetch);
+    let finishAdmission!: () => void;
+    const admission = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishAdmission = resolve;
+        }),
+    );
+    const first = httpEmbed(['first'], { beforeProviderBatch: admission });
+    const controller = new AbortController();
+    const queuedAdmission = vi.fn(async () => {});
+    let failure: unknown;
+    let cancelled: Promise<unknown> | undefined;
+    try {
+      await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+      cancelled = httpEmbed(['queued'], {
+        signal: controller.signal,
+        beforeProviderBatch: queuedAdmission,
+      }).catch((error: unknown) => {
+        failure = error;
+      });
+      // Let the second call enter the pacing queue behind the blocked first.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(queuedAdmission).not.toHaveBeenCalled();
+      controller.abort();
+      await vi.waitFor(() =>
+        expect(failure).toMatchObject({
+          name: 'HttpEmbeddingError',
+          message: expect.stringContaining('cancelled'),
+          cause: expect.objectContaining({ name: 'AbortError' }),
+        }),
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      finishAdmission?.();
+      await Promise.allSettled([first, cancelled]);
+    }
+    await httpEmbed(['next']);
+    expect(queuedAdmission).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates a refused retry as cancellation to the batch runner', async () => {
+    configureEndpoint('superseded.example');
+    const fetch = vi.fn(async () => new Response('', { status: 503 }));
+    vi.stubGlobal('fetch', fetch);
+    const beforeProviderBatch = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error('graph A superseded by B'));
+    const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+    await expect(httpEmbed(['hello'], { beforeProviderBatch })).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'graph A superseded by B',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(beforeProviderBatch).toHaveBeenCalledTimes(2);
+  });
+
   it('retries a 200 whose body fails to parse', async () => {
     configureEndpoint('truncated.example');
     let calls = 0;

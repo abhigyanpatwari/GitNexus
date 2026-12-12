@@ -338,6 +338,8 @@ const SPAWN_CLI = [
   // check its real V8 nudge and the zero-fill flag spellings.
   'test/unit/tree-sitter/native-tree-release.test.ts',
   'test/integration/cli-e2e.test.ts',
+  'test/integration/deferred-graph-search.test.ts',
+  'test/integration/analyze-http-embedding-phases.test.ts',
   'test/integration/cli-limit-e2e.test.ts',
   'test/integration/hooks-e2e.test.ts',
   'test/integration/skills-e2e.test.ts',

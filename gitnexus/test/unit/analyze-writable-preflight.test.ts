@@ -564,6 +564,27 @@ describe('hasRetainedAnalysisWork', () => {
 });
 
 describe('preflightAnalyzeStorage', () => {
+  it('uses the destination commit when an optional source path is empty', async () => {
+    const { repo, head } = commitRepo('gx-empty-source-');
+    const git = await import('../../src/storage/git.js');
+    const readCommit = vi.spyOn(git, 'getCurrentCommit');
+    try {
+      await fs.mkdir(path.join(repo, '.gitnexus'));
+      await fs.writeFile(
+        path.join(repo, '.gitnexus', 'gitnexus.json'),
+        JSON.stringify(upToDateMeta({ lastCommit: head })),
+      );
+      await preflightAnalyzeStorage(
+        repo,
+        { repoHasGit: true, sourceWorktree: '' },
+        { options: {} },
+      );
+      expect(readCommit).toHaveBeenCalledWith(repo);
+    } finally {
+      readCommit.mockRestore();
+    }
+  });
+
   it('probes the branch slot as well as the flat slot when the run writes', async () => {
     const { repo } = commitRepo('gx-branch-probe-');
     // A flat slot owned by another branch places `feature` in its own branch slot.

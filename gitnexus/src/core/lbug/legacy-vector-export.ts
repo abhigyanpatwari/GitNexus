@@ -83,6 +83,10 @@ export async function exportLegacyVectors(
   options: LegacyVectorExportOptions,
 ): Promise<string | undefined> {
   options.signal?.throwIfAborted();
+  const root = await embeddingJobDirectory(options.metadataDirectory);
+  const expected = count(await options.query(countQuery));
+  options.signal?.throwIfAborted();
+  if (expected === 0) return undefined;
   if (
     !Number.isSafeInteger(options.bufferPoolBytes) ||
     options.bufferPoolBytes < 8 * 1024 * 1024 ||
@@ -90,9 +94,6 @@ export async function exportLegacyVectors(
     options.threads < 1
   )
     throw new Error('Legacy vector export requires an admitted native pool');
-  const root = await embeddingJobDirectory(options.metadataDirectory);
-  const expected = count(await options.query(countQuery));
-  if (expected === 0) return undefined;
   const catalog = (await options.query("CALL table_info('CodeEmbedding') RETURN *")) as {
     name?: unknown;
     type?: unknown;

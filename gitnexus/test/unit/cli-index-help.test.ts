@@ -185,6 +185,13 @@ describe('CLI help surface', () => {
     expect(untranslated).toEqual([]);
   });
 
+  it('explains in Chinese that deferred vectors require a separate sync command', () => {
+    const result = runHelp('analyze', { GITNEXUS_LANG: 'zh-CN' } as NodeJS.ProcessEnv);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(/向量待后续单独执行\s+gitnexus embeddings sync/);
+  });
+
   it('analyze help localizes custom environment variable help text', () => {
     const result = runHelp('analyze', { GITNEXUS_LANG: 'zh-CN' } as NodeJS.ProcessEnv);
 

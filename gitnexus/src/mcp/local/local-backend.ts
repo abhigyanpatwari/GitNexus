@@ -10,7 +10,7 @@ import {
   resolveDetectChangesScope,
   type DetectChangesSelection,
 } from '../../core/detect-changes-scope.js';
-import { resolveGraphPath } from '../../storage/shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
 import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
@@ -2012,6 +2012,8 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+export class BranchNotIndexedError extends Error {}
+
 /** The line fields of one symbol position in a `trace` result. */
 interface TraceLines {
   startLine?: number | null;
@@ -2765,12 +2767,31 @@ export class LocalBackend {
     // The flat slot's own metadata, not the graph's directory: a shared-store
     // checkout's graph sits in a commit directory whose metadata carries no
     // branch label (#3352).
-    const flatMeta = await loadMeta(handle.storagePath);
+    let flatMeta = await loadMeta(handle.storagePath);
+    const staleFlatLabel =
+      handle.branch === branch && flatMeta?.branch && flatMeta.branch !== branch;
+    if (
+      flatMeta?.branch !== branch &&
+      (staleFlatLabel ||
+        (handle.branch !== branch && !handle.branches?.some((b) => b.branch === branch)))
+    ) {
+      // A running server may have cached this repo before another process
+      // published its first pin. Use the fresh summary on this request.
+      await refreshOnce();
+      const current = this.repos.get(handle.id);
+      if (current?.repoPath === handle.repoPath && current.storagePath === handle.storagePath) {
+        handle = current;
+        // Publication can restamp the flat slot while the registry refresh is in flight.
+        flatMeta = await loadMeta(handle.storagePath);
+      }
+    }
+
     if (flatMeta?.branch && flatMeta.branch === branch) {
       // The disk meta decides routing, so it also supplies the metadata —
       // the cached handle's label/commit/stats can predate the restamp.
       return {
         ...handle,
+        lbugPath: resolveGraphPath(handle.storagePath, flatMeta),
         branch: flatMeta.branch,
         indexedAt: flatMeta.indexedAt ?? handle.indexedAt,
         lastCommit: flatMeta.lastCommit ?? handle.lastCommit,
@@ -2837,7 +2858,7 @@ export class LocalBackend {
     const available = indexed.length > 0 ? indexed.join(', ') : '(workspace only)';
     // Post-#2354 a bare `analyze --branch <X>` refuses to run unless X is
     // checked out, so the guidance must lead with the checkout (#2364 F6).
-    throw new Error(
+    throw new BranchNotIndexedError(
       `Branch "${branch}" is not indexed for "${handle.name}". ` +
         `Indexed branches: ${available}. The workspace index follows the ` +
         `checked-out branch — check out "${branch}" and re-run: gitnexus analyze ` +
@@ -4944,7 +4965,25 @@ export class LocalBackend {
             'Semantic search is unavailable because the graph generation is unverified. Run gitnexus analyze; graph and keyword search remain available.';
         return [];
       }
-      const metadata = await this.readToolMetadata(repo);
+      let metadata = await this.readToolMetadata(repo);
+      let metadataDirectory = path.dirname(repo.lbugPath);
+      const storeRoot = repo.storagePath ? storeRootOfCheckoutSlot(repo.storagePath) : null;
+      if (
+        storeRoot &&
+        path.relative(path.join(storeRoot, 'commits'), path.dirname(metadataDirectory)) === ''
+      ) {
+        // The immutable graph can be shared while vector receipts belong to
+        // this checkout. Only use its receipt if it still names this graph.
+        const checkoutMeta = await loadOptionalMeta(repo.storagePath);
+        if (!checkoutMeta || !metadataMatchesGraph(repo.storagePath, checkoutMeta, repo.lbugPath)) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because the checkout vector receipt is unverified. Graph and keyword search remain available.';
+          return [];
+        }
+        metadata = checkoutMeta;
+        metadataDirectory = repo.storagePath;
+      }
       if (repo.generationUnknown) {
         if (degraded)
           degraded.reason =
@@ -4952,15 +4991,16 @@ export class LocalBackend {
         return [];
       }
       const selection = selectVectorGeneration(
-        path.dirname(repo.lbugPath),
+        metadataDirectory,
         metadata,
         repo.lbugPath,
         getExactScanLimit(),
       );
       if (selection.kind === 'unavailable') {
         if (degraded && selection.reason === 'embedding-pending')
-          degraded.reason =
-            'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+          degraded.reason = metadata?.embeddingDeferred
+            ? 'Embeddings are pending for this graph. Graph and keyword search remain available.'
+            : 'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
         else if (degraded && selection.reason !== 'embeddings-unavailable')
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];
@@ -4973,7 +5013,7 @@ export class LocalBackend {
         const { searchVectorGeneration } =
           await import('../../core/embeddings/vector-generation-search.js');
         const chunks = await searchVectorGeneration(
-          { metadataDirectory: path.dirname(repo.lbugPath), metadata, graphPath: repo.lbugPath },
+          { metadataDirectory, metadata, graphPath: repo.lbugPath },
           async () => {
             const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
             const queryVec = await embedQuery(query);

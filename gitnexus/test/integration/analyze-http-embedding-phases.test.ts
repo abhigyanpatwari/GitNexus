@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:http';
-import { execFileSync, fork } from 'node:child_process';
+import { execFile, execFileSync, fork } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import { loadMeta } from '../../src/storage/repo-manager.js';
@@ -41,31 +42,37 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
     accepted.push(...input);
     response.setHeader('content-type', 'application/json');
     response.end(
-      JSON.stringify({ data: input.map((_text, index) => ({ index, embedding: [1, 0, 0, 0] })) }),
+      JSON.stringify({
+        data: input.map((text, index) => ({
+          index,
+          embedding: text.includes('disjoint-query') ? [-1, 0, 0, 0] : [1, 0, 0, 0],
+        })),
+      }),
     );
   });
   await new Promise<void>((resolve) => provider.listen(0, '127.0.0.1', resolve));
   const providerAddress = provider.address();
   if (!providerAddress || typeof providerAddress === 'string') throw new Error('No provider port');
+  const env = {
+    ...process.env,
+    GITNEXUS_HOME: path.join(root, 'home'),
+    GITNEXUS_SHARED_STORE: 'off',
+    GITNEXUS_SERVER_ANALYZE_HEAP_MB: '512',
+    GITNEXUS_WORKER_POOL_SIZE: '1',
+    GITNEXUS_LBUG_BUFFER_POOL_SIZE: String(256 * 1024 ** 2),
+    GITNEXUS_EMBEDDING_URL: `http://127.0.0.1:${providerAddress.port}/v1`,
+    GITNEXUS_EMBEDDING_MODEL: 'http-phase-fixture',
+    GITNEXUS_EMBEDDING_DIMS: '4',
+    GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '1',
+    GITNEXUS_EMBEDDING_SUB_BATCH_SIZE: '8',
+  };
   const child = fork(
     fileURLToPath(new URL('../helpers/analysis-http-server.mjs', import.meta.url)),
     [],
     {
       execArgv: ['--max-old-space-size=1024'],
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: {
-        ...process.env,
-        GITNEXUS_HOME: path.join(root, 'home'),
-        GITNEXUS_SHARED_STORE: 'off',
-        GITNEXUS_SERVER_ANALYZE_HEAP_MB: '512',
-        GITNEXUS_WORKER_POOL_SIZE: '1',
-        GITNEXUS_LBUG_BUFFER_POOL_SIZE: String(256 * 1024 ** 2),
-        GITNEXUS_EMBEDDING_URL: `http://127.0.0.1:${providerAddress.port}/v1`,
-        GITNEXUS_EMBEDDING_MODEL: 'http-phase-fixture',
-        GITNEXUS_EMBEDDING_DIMS: '4',
-        GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '1',
-        GITNEXUS_EMBEDDING_SUB_BATCH_SIZE: '8',
-      },
+      env,
     },
   );
   let output = '';
@@ -84,7 +91,9 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
     const request = async (route: string, body?: unknown) => {
       const response = await fetch(`http://127.0.0.1:${port}${route}`, {
         method: body === undefined ? 'GET' : 'POST',
-        headers: { 'content-type': 'application/json' },
+        // Avoid reusing a socket the fixture server may have closed during
+        // a long-running analysis between requests. Do not retry POSTs.
+        headers: { 'content-type': 'application/json', connection: 'close' },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       const value = (await response.json()) as Record<string, any>;
@@ -114,6 +123,12 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
       enrich: false,
     });
     expect(JSON.stringify(keyword)).toContain('alpha000');
+    const pending = await request('/api/search?repo=repo', {
+      query: 'alpha000',
+      mode: 'semantic',
+      enrich: false,
+    });
+    expect(pending).toMatchObject({ results: [], vectorStatus: 'pending' });
     releaseOutage();
     await until(async () => (await poll()).status === 'failed');
     expect(accepted).toHaveLength(64);
@@ -133,6 +148,13 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
       enrich: false,
     });
     expect(JSON.stringify(semantic)).toContain('alpha');
+    const empty = await request('/api/search?repo=repo&branch=main', {
+      query: 'disjoint-query',
+      mode: 'semantic',
+      enrich: false,
+    });
+    expect(empty.results).toEqual([]);
+    expect(empty.vectorStatus).toBeUndefined();
     const paidInputs = accepted.length;
     const generation = (await loadMeta(slot))?.graphGeneration;
     const cached = await request('/api/analyze', { path: repo, embeddings: true });
@@ -143,6 +165,38 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
     });
     expect(accepted).toHaveLength(paidInputs);
     expect((await loadMeta(slot))?.graphGeneration).toEqual(generation);
+    git('switch', '-qc', 'feature');
+    await fs.writeFile(path.join(repo, 'a.ts'), 'export function featureInvoice() { return 3; }');
+    git('add', 'a.ts');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'feature graph');
+    // Keep the test runner and its local embedding provider responsive
+    // while the child publishes the branch graph.
+    await promisify(execFile)(
+      process.execPath,
+      [
+        '--max-old-space-size=512',
+        fileURLToPath(new URL('../../dist/cli/index.js', import.meta.url)),
+        'analyze',
+        repo,
+        '--index-only',
+        '--branch',
+        'feature',
+        '--defer-embeddings',
+        '--resource-budget',
+        '4096',
+        '--workers',
+        '1',
+      ],
+      { env, timeout: 60000 },
+    );
+    const branchSearch = { query: 'alpha000', mode: 'semantic', enrich: false };
+    expect(await request('/api/search?repo=repo&branch=feature', branchSearch)).toMatchObject({
+      results: [],
+      vectorStatus: 'pending',
+    });
+    expect(
+      JSON.stringify(await request('/api/search?repo=repo&branch=main', branchSearch)),
+    ).toContain('alpha');
   } finally {
     releaseOutage();
     try {

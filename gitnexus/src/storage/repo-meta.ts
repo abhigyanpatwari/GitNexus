@@ -131,6 +131,13 @@ export interface RepoMeta {
     /** Digest of covered content, including uncommitted source changes. */
     coveredContent: string;
   };
+  /** Published atomically with a graph awaiting separately scheduled vectors. */
+  embeddingDeferred?: true;
+  embeddingSkipped?: { reason: 'node-limit'; nodeCount: number; nodeLimit: number };
+  /** Expected vector space while a deferred generation awaits publication. */
+  deferredVectorIdentity?: string;
+  /** Private worker only: compatible completed groups from an interrupted online store. */
+  snapshotReuse?: { artifactIdentity: string } & ({ spaceKey: string } | { jobIdentity: string });
   /** Checkout-owned durable work. Progress lives in its bounded journal. */
   embeddingJob?: {
     version: 1;

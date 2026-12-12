@@ -81,6 +81,24 @@ async function contents(metadata: RepoMeta) {
   }
 }
 
+it('reconciles only the metadata mirror of the locked analysis slot', async () => {
+  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+  const current = await meta();
+  const stale = { ...current, indexedAt: '2000-01-01T00:00:00.000Z' };
+  const sibling = path.join(slot, 'branches', 'other');
+  const mirror = (dir: string) => path.join(dir, 'meta.json');
+  await fs.mkdir(sibling, { recursive: true });
+  await saveMeta(sibling, { ...current, branch: 'other' });
+  await fs.writeFile(mirror(sibling), JSON.stringify({ ...stale, branch: 'other' }));
+  const siblingMirror = await fs.readFile(mirror(sibling), 'utf8');
+  await fs.writeFile(mirror(slot), JSON.stringify(stale));
+
+  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+
+  expect(JSON.parse(await fs.readFile(mirror(slot), 'utf8'))).toEqual(await meta());
+  expect(await fs.readFile(mirror(sibling), 'utf8')).toBe(siblingMirror);
+}, 120_000);
+
 it('keeps automatic plain graph analysis on its existing publication path', async () => {
   const beforeWork = vi.fn(() => {
     throw new Error('Unexpected process handoff');
@@ -121,6 +139,26 @@ it('does not return up to date past an embedding checkpoint it will not resume',
   expect(rerun.alreadyUpToDate).not.toBe(true);
   expect((await meta()).embeddingCheckpoint).toBeUndefined();
 }, 120_000);
+
+it.each(['auto', 'inline'] as const)(
+  'publishes a generation when an unchanged legacy graph first defers embeddings (%s)',
+  async (graphPublication) => {
+    await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+    expect((await meta()).graphGeneration).toBeUndefined();
+    const result = await runFullAnalysis(
+      repo,
+      { ...options, graphPublication, deferEmbeddings: true },
+      callbacks,
+    );
+    expect(result.rebuildReasons).toContain('defer-embeddings');
+    const published = await meta();
+    expect(published.embeddingDeferred).toBe(true);
+    expect(published.graphGeneration?.id).toMatch(/^[a-f0-9]{32}$/);
+    expect(published.deferredVectorIdentity).toMatch(/^[a-f0-9]{64}$/);
+    expect(await contents(published)).toContain('alpha');
+  },
+  120_000,
+);
 
 it.each([128, 1024])(
   'keeps a small graph cache within a %i MiB ceiling',

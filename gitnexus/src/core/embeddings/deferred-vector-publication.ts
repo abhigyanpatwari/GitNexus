@@ -1,0 +1,224 @@
+import path from 'node:path';
+import { stat } from 'node:fs/promises';
+import type { RepoMeta } from '../../storage/repo-meta.js';
+import {
+  INDEX_METADATA_FILE,
+  isMissingFilesystemError,
+  loadMeta,
+  saveMeta,
+} from '../../storage/repo-manager.js';
+import { acquireAnalysisSlotLock } from '../../storage/analysis-slot-lock.js';
+import {
+  acquireIndexLock,
+  requireExclusiveIndexLock,
+  type IndexLockHandle,
+} from '../../storage/index-lock.js';
+import { embeddingJobDirectory, writeEmbeddingJobRecord } from '../../storage/embedding-job.js';
+import { logger } from '../logger.js';
+import {
+  captureDeferredSources,
+  copySnapshotFile,
+  deferredSnapshotPath,
+  deferredSnapshotSourcePath,
+} from '../../storage/deferred-embedding-snapshot.js';
+import { reclaimAnalysisArtifacts } from '../../storage/analysis-artifact-cleanup.js';
+import { assertLbugPublicationReady } from '../lbug/publication.js';
+import { retainSharedVectorArtifact } from '../../storage/shared-vector-artifact.js';
+import { readPreparedAnalysis, syncPublishedMetadata } from '../analysis-publication.js';
+import { embeddingVectorIdentity } from './embedding-job-identity.js';
+import { isDeepStrictEqual } from 'node:util';
+import { prepareSnapshotReuse } from './deferred-vector-reuse.js';
+import { resolveEmbeddingIdentity } from './embedding-identity.js';
+
+export function requireGraphGeneration(expected: string, actual: string | undefined): void {
+  if (actual !== expected)
+    throw new Error(`Embedding graph ${expected} superseded by ${actual ?? 'unpublished graph'}`);
+}
+
+/** The caller holds the online slot on admission. The snapshot has its own
+ * journal/graph/source and lock, so retries resume even after process death. */
+export async function syncDeferredVectors(
+  slot: string,
+  meta: RepoMeta,
+  graphPath: string,
+  online: IndexLockHandle,
+  compute: (
+    directory: string,
+    graph: string,
+    beforeProviderBatch: () => Promise<void>,
+  ) => Promise<RepoMeta>,
+  signal?: AbortSignal,
+): Promise<RepoMeta> {
+  const generation = meta.graphGeneration?.id;
+  if (!generation) throw new Error('Deferred embeddings require a published graph');
+  const identity = embeddingVectorIdentity(resolveEmbeddingIdentity());
+  if (meta.deferredVectorIdentity && identity !== meta.deferredVectorIdentity)
+    throw new Error('Deferred embedding model identity mismatch');
+  const snapshot = deferredSnapshotPath(slot, generation);
+  if (!meta.deferredVectorIdentity) {
+    // Upgrade a pending graph published before snapshots existed. A mismatch
+    // must fail closed when the old checkout's exact bytes are unavailable.
+    await captureDeferredSources(slot, generation, meta);
+    meta = { ...meta, deferredVectorIdentity: identity };
+    await saveMeta(slot, meta);
+    await syncPublishedMetadata(slot, meta);
+  }
+  await embeddingJobDirectory(snapshot);
+  // Never wait behind a duplicate worker while holding the online writer lock.
+  const lease = await acquireIndexLock(snapshot, { timeoutMs: 1, sweep: false });
+  try {
+    requireExclusiveIndexLock(lease, 'Cannot lock deferred embedding snapshot');
+    let privateMeta = await loadMeta(snapshot);
+    if (!privateMeta) {
+      await assertLbugPublicationReady(graphPath);
+      await copySnapshotFile(graphPath, path.join(snapshot, 'lbug'));
+      if (meta.vectorGeneration)
+        await retainSharedVectorArtifact(slot, snapshot, meta.vectorGeneration);
+      privateMeta = {
+        ...meta,
+        repoPath: deferredSnapshotSourcePath(snapshot, generation),
+        storagePath: snapshot,
+        graphPath: 'lbug',
+        embeddingJob: undefined,
+        embeddingCheckpoint: undefined,
+        embeddingDeferred: undefined,
+        ...(await prepareSnapshotReuse(slot, snapshot, meta)),
+      };
+      await saveMeta(snapshot, privateMeta);
+      await syncPublishedMetadata(snapshot, privateMeta);
+    }
+    requireGraphGeneration(generation, privateMeta.graphGeneration?.id);
+    // Metadata is atomically replaced. Avoid parsing the full file-hash map
+    // for every paid batch while the published generation has not changed.
+    const checked = new Map<string, string>();
+    const checkSlot = async (directory: string, branchOwner?: string) => {
+      let signature: string | undefined;
+      try {
+        const s = await stat(path.join(directory, INDEX_METADATA_FILE), { bigint: true });
+        signature = `${s.ino}:${s.ctimeNs}`;
+        if (checked.get(directory) === signature) return;
+      } catch (error) {
+        if (!isMissingFilesystemError(error)) throw error;
+      }
+      const latest = await loadMeta(directory);
+      if (!branchOwner || latest?.branch === branchOwner) {
+        requireGraphGeneration(generation, latest?.graphGeneration?.id);
+        if (latest?.embeddingSkipped) throw new Error('Embeddings skipped for this graph');
+      }
+      if (signature) checked.set(directory, signature);
+    };
+    const beforeProviderBatch = async () => {
+      await checkSlot(slot);
+      if (meta.branch && path.basename(path.dirname(slot)) === 'branches')
+        await checkSlot(path.dirname(path.dirname(slot)), meta.branch);
+    };
+    const recordAttempt = (state: 'running' | 'failed') =>
+      writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+        version: 1,
+        graphGeneration: generation,
+        vectorIdentity: identity,
+        state,
+      });
+    signal?.throwIfAborted();
+    // Only an admitted worker can reset the previous failure; a contender
+    // which cannot acquire this lease must leave the receipt untouched.
+    await recordAttempt('running');
+    online.release();
+    let outcome: { completed: RepoMeta } | { failure: unknown };
+    try {
+      outcome = {
+        completed: await compute(snapshot, path.join(snapshot, 'lbug'), beforeProviderBatch),
+      };
+    } catch (error) {
+      outcome = { failure: error };
+    }
+    const publication = await acquireAnalysisSlotLock(slot, { sweep: false });
+    try {
+      requireExclusiveIndexLock(publication, 'Cannot lock target for vector publication');
+      const current = await loadMeta(slot);
+      if (meta.branch && path.basename(path.dirname(slot)) === 'branches') {
+        const flat = await loadMeta(path.dirname(path.dirname(slot)));
+        if (flat?.branch === meta.branch)
+          requireGraphGeneration(generation, flat.graphGeneration?.id);
+      }
+      const prepared = await readPreparedAnalysis(slot);
+      requireGraphGeneration(generation, prepared?.id ?? current?.graphGeneration?.id);
+      if (!current || current.incrementalInProgress || current.graphWriteCollapsed || prepared)
+        throw new Error('Cannot publish vectors to an incomplete graph');
+      if ('failure' in outcome) {
+        if (
+          !signal?.aborted &&
+          current.embeddingDeferred &&
+          !current.embeddingSkipped &&
+          current.deferredVectorIdentity === identity &&
+          isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
+        ) {
+          // The failure belongs only to this still-current generation. Do not
+          // expose raw provider errors or mask the actual worker exception if
+          // the optional status receipt cannot be persisted.
+          try {
+            await recordAttempt('failed');
+          } catch {
+            logger.warn('Could not persist deferred embedding attempt status');
+          }
+        }
+        throw outcome.failure;
+      }
+      const completed = outcome.completed;
+      const vector = completed?.vectorGeneration;
+      if (
+        !completed?.capabilities ||
+        !vector ||
+        vector.graphGeneration !== generation ||
+        vector.vectorIdentity !== identity ||
+        !isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
+      )
+        throw new Error(
+          'Deferred vector publication no longer matches the graph or model identity',
+        );
+      if (!current.embeddingDeferred) {
+        if (current.vectorGeneration?.identity === vector.identity) return current;
+        throw new Error('Deferred vector publication has been replaced');
+      }
+      if (current.deferredVectorIdentity !== identity)
+        throw new Error(
+          'Deferred vector publication no longer matches the graph or model identity',
+        );
+      // The private phase has closed and verified the sealed native database.
+      // Retain it durably before changing the online metadata pointer.
+      await retainSharedVectorArtifact(snapshot, slot, vector);
+      const published: RepoMeta = {
+        ...current,
+        vectorGeneration: vector,
+        embeddingDims: vector.dimensions,
+        legacyVectorSource:
+          completed.legacyVectorSource || current.legacyVectorSource !== meta.legacyVectorSource
+            ? current.legacyVectorSource
+            : undefined,
+        embeddingDeferred: undefined,
+        deferredVectorIdentity: undefined,
+        embeddingJob: undefined,
+        embeddingCheckpoint: undefined,
+        capabilities: {
+          ...completed.capabilities,
+          ...current.capabilities,
+          vectorSearch: completed.capabilities.vectorSearch,
+        },
+        stats: { ...current.stats, embeddings: vector.chunks },
+      };
+      await saveMeta(slot, published);
+      await syncPublishedMetadata(slot, published);
+      return published;
+    } finally {
+      lease.release();
+      try {
+        const current = await loadMeta(slot);
+        if (!publication.lockFree && current) await reclaimAnalysisArtifacts(slot, current);
+      } finally {
+        publication.release();
+      }
+    }
+  } finally {
+    lease.release();
+  }
+}

@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -25,7 +26,27 @@ import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import {
   acquireAnalysisSlotLock,
   sharedMemberGatePath,
+  sharedMemberRetirementLock,
 } from '../../src/storage/analysis-slot-lock.js';
+
+import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
+import { writeEmbeddingJobRecord } from '../../src/storage/embedding-job.js';
+import { pinDeferredVector } from '../../src/storage/deferred-vector-readers.js';
+import {
+  captureDeferredSources,
+  deferredSnapshotPath,
+  deferredSnapshotSourcePath,
+  removeIdleBranchDirectory,
+} from '../../src/storage/deferred-embedding-snapshot.js';
+
+it('resolves captured sources from either the online slot or the snapshot itself', () => {
+  const slot = path.resolve('store/checkouts/owner');
+  const generation = 'a'.repeat(32);
+  const snapshot = deferredSnapshotPath(slot, generation);
+  const source = path.join(snapshot, 'source');
+  expect(deferredSnapshotSourcePath(slot, generation)).toBe(source);
+  expect(deferredSnapshotSourcePath(snapshot, generation)).toBe(source);
+});
 
 it('reports named slot-local generations as private and commit graphs as shared', () => {
   const slot = path.resolve('store/checkouts/owner');
@@ -109,6 +130,28 @@ describe('shared-store logical generations', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  it('requires an own indexed fingerprint when capturing deferred sources', async () => {
+    const relative = 'constructor';
+    const content = 'source fixture';
+    const id = 'a'.repeat(32);
+    await fs.writeFile(path.join(repo, relative), content);
+    const files = new Set([relative]);
+    await expect(
+      captureDeferredSources(slot, id, metadata({ fileHashes: {} }), files),
+    ).rejects.toThrow(`Missing indexed fingerprint: ${relative}`);
+    await expect(fs.stat(deferredSnapshotPath(slot, id))).rejects.toMatchObject({ code: 'ENOENT' });
+    const fingerprint = createHash('sha256').update(content).digest('hex');
+    await captureDeferredSources(
+      slot,
+      id,
+      metadata({ fileHashes: { [relative]: fingerprint } }),
+      files,
+    );
+    expect(
+      await fs.readFile(path.join(deferredSnapshotSourcePath(slot, id), relative), 'utf8'),
+    ).toBe(content);
+  });
+
   it('shares modern graph facts independently of logical IDs and separate vector work', () => {
     const a = modern({ stats: { embeddings: 0 } });
     const b = modern({
@@ -149,6 +192,14 @@ describe('shared-store logical generations', () => {
     expect(copy).not.toHaveBeenCalled();
   });
 
+  it('keeps a deferred generation in the slot that owns the outstanding work', async () => {
+    const graph = path.join(slot, generation);
+    await fs.writeFile(graph, 'pending graph');
+    await saveMeta(slot, modern({ graphPath: generation, embeddingDeferred: true }));
+    await publishSharedGraph(layout, repo, head, () => {});
+    expect(resolveGraphPath(slot)).toBe(graph);
+  });
+
   it('keeps the private graph while historical vectors still belong to its migration', async () => {
     const graph = path.join(slot, generation);
     await fs.writeFile(graph, 'graph with preserved legacy vectors');
@@ -165,6 +216,517 @@ describe('shared-store logical generations', () => {
     expect(await fs.readFile(graph, 'utf8')).toBe('graph with preserved legacy vectors');
   });
 
+  function readyVectors(): RepoMeta {
+    return modern({
+      graphPath: generation,
+      deferredVectorIdentity: 'c'.repeat(64),
+      vectorGeneration: {
+        version: 1,
+        identity: 'b'.repeat(64),
+        graphGeneration: 'a'.repeat(32),
+        vectorIdentity: 'c'.repeat(64),
+        inputIdentity: 'd'.repeat(64),
+        dimensions: 4,
+        nodes: 1,
+        chunks: 1,
+        indexKind: 'exact',
+      },
+    });
+  }
+
+  it.each(['flat', 'branch'])(
+    'excludes readers during an explicit vector drop (%s)',
+    async (kind) => {
+      const dir = kind === 'flat' ? slot : path.join(slot, 'branches', 'feature');
+      const meta = readyVectors();
+      const payload = await writeVector(dir);
+      await writeEmbeddingJobRecord(path.dirname(payload), 'job.json', {
+        version: 1,
+        identity: path.basename(path.dirname(payload)),
+      });
+      await saveMeta(dir, meta);
+      const drop = () => reclaimAnalysisArtifacts(dir, meta, undefined, undefined, true);
+      const held = await pinDeferredVector(dir, meta, async () => {});
+      expect(held).toBeDefined();
+      try {
+        await expect(drop()).rejects.toThrow(/readers are still active/);
+        expect(await fs.readFile(payload, 'utf8')).toBe('sealed vector filesystem fixture');
+      } finally {
+        await held?.();
+      }
+      await fs.rmdir(path.join(dir, 'embedding-readers'));
+      const open = vi.fn(async () => {});
+      const remove = fs.rm.bind(fs);
+      vi.spyOn(fs, 'rm').mockImplementation(async (file, opts) => {
+        if (file === payload) {
+          const reader = await pinDeferredVector(dir, meta, open);
+          await reader?.();
+        }
+        return remove(file, opts);
+      });
+      await drop();
+      expect(open).not.toHaveBeenCalled();
+      await expect(fs.stat(payload)).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
+
+  it('preserves the deferred snapshot when an explicit drop refuses active readers', async () => {
+    const ready = readyVectors();
+    await saveMeta(slot, ready);
+    const held = await pinDeferredVector(slot, ready, async () => {});
+    expect(held).toBeDefined();
+    try {
+      const pending: RepoMeta = { ...ready, embeddingDeferred: true };
+      await saveMeta(slot, pending);
+      const id = pending.graphGeneration!.id;
+      const snapshot = deferredSnapshotPath(slot, id);
+      await fs.mkdir(snapshot);
+      await writeEmbeddingJobRecord(snapshot, 'snapshot.json', {
+        version: 1,
+        generation: id,
+        stagingId: id,
+      });
+      await expect(
+        reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true),
+      ).rejects.toThrow(/readers are still active/);
+      expect((await fs.stat(snapshot)).isDirectory()).toBe(true);
+      expect((await loadMeta(slot))?.embeddingDeferred).toBe(true);
+    } finally {
+      await held?.();
+    }
+  });
+
+  it('refuses explicit vector drop before deleting snapshots if a deferred worker is active', async () => {
+    const pending: RepoMeta = { ...readyVectors(), embeddingDeferred: true };
+    await saveMeta(slot, pending);
+    const idleId = '0'.repeat(32);
+    const activeId = pending.graphGeneration!.id;
+    const idle = deferredSnapshotPath(slot, idleId);
+    const active = deferredSnapshotPath(slot, activeId);
+    for (const [id, snapshot] of [
+      [idleId, idle],
+      [activeId, active],
+    ]) {
+      await fs.mkdir(snapshot);
+      await writeEmbeddingJobRecord(snapshot, 'snapshot.json', {
+        version: 1,
+        generation: id,
+        stagingId: id,
+      });
+      await fs.writeFile(path.join(snapshot, 'paid-vectors-fixture'), 'retained work');
+    }
+    const lease = await acquireIndexLock(active, { sweep: false });
+    try {
+      await expect(
+        reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true),
+      ).rejects.toThrow(/worker.*active|snapshot.*in use/i);
+      for (const snapshot of [idle, active])
+        expect(await fs.readFile(path.join(snapshot, 'paid-vectors-fixture'), 'utf8')).toBe(
+          'retained work',
+        );
+    } finally {
+      lease.release();
+    }
+    await reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true);
+    for (const snapshot of [idle, active])
+      await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not report a successful explicit drop for an unverified snapshot owner', async () => {
+    const pending: RepoMeta = { ...readyVectors(), embeddingDeferred: true };
+    await saveMeta(slot, pending);
+    const snapshot = deferredSnapshotPath(slot, pending.graphGeneration!.id);
+    await fs.mkdir(snapshot);
+    await fs.writeFile(path.join(snapshot, 'snapshot.json'), 'invalid receipt');
+    await expect(
+      reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true),
+    ).rejects.toThrow();
+    expect((await fs.stat(snapshot)).isDirectory()).toBe(true);
+  });
+
+  it('keeps a retired branch absent while probing a previously listed pin', async () => {
+    const branch = path.join(slot, 'branches', 'retired');
+    const dir = path.join(branch, 'embedding-readers');
+    await fs.mkdir(dir, { recursive: true });
+    const pin = `shared-${'b'.repeat(64)}-${'a'.repeat(36)}`;
+    await fs.writeFile(path.join(dir, pin), '');
+    const locks = await import('../../src/storage/file-lock.js');
+    const acquire = locks.acquireFileLock;
+    vi.spyOn(locks, 'acquireFileLock').mockImplementationOnce(async (file, options) => {
+      expect(path.basename(file)).toBe(pin);
+      await fs.rm(branch, { recursive: true });
+      return acquire(file, options);
+    });
+    const { activeDeferredReaders } = await import('../../src/storage/deferred-vector-readers.js');
+    await expect(activeDeferredReaders(branch)).resolves.toEqual([]);
+    await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retains the branch when final path validation disagrees after reader inspection', async () => {
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const readers = await import('../../src/storage/deferred-vector-readers.js');
+    vi.spyOn(readers, 'activeDeferredReaders').mockImplementationOnce(async () => {
+      vi.spyOn(fs, 'realpath').mockResolvedValueOnce(path.join(root, 'different-directory'));
+      return [];
+    });
+    await expect(removeIdleBranchDirectory(branch)).rejects.toThrow(/directory changed/i);
+    expect((await fs.stat(branch)).isDirectory()).toBe(true);
+  });
+
+  it('declines a new reader after branch cleanup finishes scanning pins', async () => {
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const meta = readyVectors();
+    await saveMeta(branch, meta);
+    const held = await pinDeferredVector(branch, meta, async () => {});
+    expect(held).toBeDefined();
+    try {
+      await expect(removeIdleBranchDirectory(branch)).rejects.toThrow(/in use/i);
+    } finally {
+      await held?.();
+    }
+    const open = vi.fn(async () => {});
+    const rm = fs.rm.bind(fs);
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
+      if (target === branch) {
+        const release = await pinDeferredVector(branch, meta, open);
+        await release?.();
+      }
+      return rm(target, opts);
+    });
+    try {
+      await removeIdleBranchDirectory(branch);
+      expect(open).not.toHaveBeenCalled();
+      await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not recreate a branch that disappears before its cleanup obtains admission', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    const branch = path.join(slot, 'branches', 'disappearing');
+    await fs.mkdir(branch, { recursive: true });
+    const admission = await import('../../src/storage/analysis-slot-lock.js');
+    const acquire = admission.acquireBranchAdmissionLock;
+    vi.spyOn(admission, 'acquireBranchAdmissionLock').mockImplementationOnce(async (...args) => {
+      await fs.rm(branch, { recursive: true });
+      return acquire(...args);
+    });
+    await removeIdleBranchDirectory(branch);
+    await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps the branch while an existing writer owns its workload lock', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    const branch = path.join(slot, 'branches', 'busy');
+    const writer = await acquireAnalysisSlotLock(branch, { sweep: false });
+    try {
+      await expect(removeIdleBranchDirectory(branch)).rejects.toThrow(/timed out/i);
+      expect((await fs.stat(branch)).isDirectory()).toBe(true);
+    } finally {
+      writer.release();
+    }
+    await removeIdleBranchDirectory(branch);
+    await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['local', 'shared'])(
+    'blocks a new %s branch writer after its previous slot has been removed',
+    async (kind) => {
+      vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+      const member = kind === 'shared' ? slot : path.join(root, 'local-slot');
+      const branch = path.join(member, 'branches', 'feature');
+      await fs.mkdir(branch, { recursive: true });
+      const remove = fs.rm.bind(fs);
+      let admission: string | undefined;
+      const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        await remove(target, options);
+        if (String(target) !== branch) return;
+        // The old file lock has been unlinked by the recursive rm, but cleanup
+        // has not yet returned. A second process must not recreate the slot.
+        const moduleUrl = new URL('../../src/storage/analysis-slot-lock.ts', import.meta.url).href;
+        const { stdout } = await promisify(execFile)(process.execPath, [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '--eval',
+          `import { acquireAnalysisSlotLock } from ${JSON.stringify(moduleUrl)};
+           const lock = await acquireAnalysisSlotLock(${JSON.stringify(branch)}, { timeoutMs: 1, sweep: false }).catch(() => null);
+           console.log(lock ? 'admitted' : 'blocked');
+           lock?.release();`,
+        ]);
+        admission = stdout.trim();
+      });
+      try {
+        await removeIdleBranchDirectory(branch);
+        expect(admission).toBe('blocked');
+        await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        spy.mockRestore();
+      }
+      const next = await acquireAnalysisSlotLock(branch, { timeoutMs: 1000, sweep: false });
+      next.release();
+    },
+  );
+
+  it('declines a previously selected vector after the live graph records a node-limit skip', async () => {
+    const meta = readyVectors();
+    await saveMeta(slot, {
+      ...meta,
+      embeddingSkipped: { reason: 'node-limit', nodeCount: 42, nodeLimit: 1 },
+    });
+    const open = vi.fn(async () => {});
+    await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('declines a previously selected vector when the live graph write has collapsed', async () => {
+    const meta = readyVectors();
+    await saveMeta(slot, {
+      ...meta,
+      graphWriteCollapsed: { expected: 100, persisted: 1 },
+    });
+    const open = vi.fn(async () => {});
+    await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the artifact on a read-only mount when the graph stays the same', async () => {
+    const meta = readyVectors();
+    await saveMeta(slot, meta);
+    const mkdir = fs.mkdir.bind(fs);
+    const spy = vi.spyOn(fs, 'mkdir').mockImplementation(async (target, opts) => {
+      if (target === path.join(slot, 'embedding-readers'))
+        throw Object.assign(new Error('read only'), { code: 'EROFS' });
+      return mkdir(target, opts);
+    });
+    const missing = Object.assign(new Error('retired vector file'), { code: 'ENOENT' });
+    try {
+      await expect(
+        pinDeferredVector(slot, meta, async () => {
+          throw missing;
+        }),
+      ).rejects.toBe(missing);
+      const replaceArtifact = () =>
+        saveMeta(slot, {
+          ...meta,
+          vectorGeneration: { ...meta.vectorGeneration!, artifactIdentity: 'e'.repeat(64) },
+        });
+      const stable = await pinDeferredVector(slot, meta, async () => {});
+      expect(stable).toBeDefined();
+      await stable?.();
+      await expect(pinDeferredVector(slot, meta, replaceArtifact)).resolves.toBeUndefined();
+      await saveMeta(slot, meta);
+      await expect(
+        pinDeferredVector(slot, meta, async () => {
+          await replaceArtifact();
+          throw missing;
+        }),
+      ).resolves.toBeUndefined();
+      await saveMeta(slot, meta);
+      await expect(
+        pinDeferredVector(slot, meta, async () => {
+          await saveMeta(slot, { ...meta, graphWriteCollapsed: { expected: 100, persisted: 1 } });
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('finishes the orphan scan when a listed branch disappears during inspection', async () => {
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
+    const inspect = workers.hasActiveDeferredWorker;
+    const spy = vi
+      .spyOn(workers, 'hasActiveDeferredWorker')
+      .mockImplementation(async (directory) => {
+        if (directory === branch) await fs.rm(branch, { recursive: true });
+        return inspect(directory);
+      });
+    try {
+      expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([slot]);
+      expect(spy).toHaveBeenCalledWith(branch);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['before', 'after'])(
+    'skips an orphan member that disappears %s the worker probe during the retained-work scan',
+    async (timing) => {
+      await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+      const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
+      const inspect = workers.hasActiveDeferredWorker;
+      const spy = vi
+        .spyOn(workers, 'hasActiveDeferredWorker')
+        .mockImplementation(async (directory) => {
+          if (directory === slot && timing === 'before') await fs.rm(slot, { recursive: true });
+          const active = await inspect(directory);
+          if (directory === slot && timing === 'after') await fs.rm(slot, { recursive: true });
+          return active;
+        });
+      const locks = await import('../../src/storage/index-lock.js');
+      const lockSpy = vi.spyOn(locks, 'acquireIndexLock');
+      try {
+        const result = await reclaimSharedStore(layout.root, { gc: true });
+        expect(result.droppedMembers).toEqual([]);
+        expect(result.storeRemoved).toBe(true);
+        expect(spy).toHaveBeenCalledWith(slot);
+        expect(lockSpy).not.toHaveBeenCalledWith(slot, expect.anything());
+        await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        lockSpy.mockRestore();
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it('does not recreate an orphan member that disappears before acquiring its gate', async () => {
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const locks = await import('../../src/storage/index-lock.js');
+    const acquire = locks.acquireIndexLock;
+    const gate = sharedMemberGatePath(layout.root, slot);
+    const spy = vi
+      .spyOn(locks, 'acquireIndexLock')
+      .mockImplementation(async (directory, options) => {
+        if (directory === gate) await fs.rm(slot, { recursive: true });
+        return acquire(directory, options);
+      });
+    try {
+      const result = await reclaimSharedStore(layout.root, { gc: true });
+      expect(result.droppedMembers).toEqual([]);
+      expect(result.storeRemoved).toBe(true);
+      expect(spy).toHaveBeenCalledWith(gate, expect.anything());
+      expect(spy).not.toHaveBeenCalledWith(slot, expect.anything());
+      await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['flat', 'branch'])(
+    'aborts collection if retained-work evidence is missing inside a still-present %s',
+    async (kind) => {
+      await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+      const target = kind === 'flat' ? slot : path.join(slot, 'branches', 'feature');
+      await fs.mkdir(target, { recursive: true });
+      const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
+      const inspect = workers.hasActiveDeferredWorker;
+      const missing = Object.assign(new Error('missing snapshot entry'), { code: 'ENOENT' });
+      const spy = vi
+        .spyOn(workers, 'hasActiveDeferredWorker')
+        .mockImplementation(async (directory) => {
+          if (directory === target) throw missing;
+          return inspect(directory);
+        });
+      try {
+        await expect(reclaimSharedStore(layout.root, { gc: true })).rejects.toBe(missing);
+        expect((await fs.stat(slot)).isDirectory()).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it.each(['flat', 'branch'])(
+    'keeps deferred reader admission closed during orphan member retirement (%s)',
+    async (kind) => {
+      const directory = kind === 'flat' ? slot : path.join(slot, 'branches', 'feature');
+      await fs.mkdir(directory, { recursive: true });
+      const meta = { ...readyVectors(), repoPath: path.join(root, 'removed-checkout') };
+      await saveMeta(slot, kind === 'flat' ? meta : metadata({ repoPath: meta.repoPath }));
+      if (kind === 'branch') await saveMeta(directory, meta);
+
+      const open = vi.fn(async () => {});
+      const release = await pinDeferredVector(directory, meta, open);
+      expect(release).toBeDefined();
+      try {
+        expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([]);
+      } finally {
+        await release?.();
+      }
+      open.mockClear();
+
+      const rm = fs.rm.bind(fs);
+      let checked = false;
+      const retirement = sharedMemberRetirementLock(layout.root, slot);
+      const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (target === slot) {
+          checked = true;
+          const reader = await pinDeferredVector(directory, meta, open);
+          await reader?.();
+        }
+        await rm(target, options);
+        if (target === slot || target === layout.root)
+          expect((await fs.stat(retirement)).isFile()).toBe(true);
+      });
+      try {
+        expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([
+          slot,
+        ]);
+        expect(checked).toBe(true);
+        expect(open).not.toHaveBeenCalled();
+        await expect(fs.stat(retirement)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it('does not recreate a member retired after reader admission but before pin creation', async () => {
+    const meta = { ...readyVectors(), repoPath: path.join(root, 'removed-checkout') };
+    await saveMeta(slot, meta);
+    const open = vi.fn(async () => {});
+    const mkdir = fs.mkdir.bind(fs);
+    const spy = vi.spyOn(fs, 'mkdir').mockImplementation(async (directory, options) => {
+      if (directory === path.join(slot, 'embedding-readers')) {
+        const collected = await reclaimSharedStore(layout.root, { gc: true });
+        expect(collected.droppedMembers).toEqual([slot]);
+        expect(collected.storeRemoved).toBe(true);
+      }
+      return mkdir(directory, options);
+    });
+    try {
+      await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+      expect(open).not.toHaveBeenCalled();
+      expect(spy).toHaveBeenCalledWith(path.join(slot, 'embedding-readers'), {
+        mode: 0o700,
+        recursive: false,
+      });
+      await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('retires an orphan even when the member index lock has no filesystem directory', async () => {
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const locks = await import('../../src/storage/index-lock.js');
+    const acquire = locks.acquireIndexLock;
+    const gate = sharedMemberGatePath(layout.root, slot);
+    await expect(fs.stat(gate)).rejects.toMatchObject({ code: 'ENOENT' });
+    const spy = vi
+      .spyOn(locks, 'acquireIndexLock')
+      .mockImplementation((directory, options) =>
+        acquire(directory === gate ? path.join(root, 'socket-lock-fixture') : directory, options),
+      );
+    try {
+      const result = await reclaimSharedStore(layout.root, { gc: true });
+      expect(result.droppedMembers).toEqual([slot]);
+      expect((await fs.stat(gate)).isDirectory()).toBe(true);
+      await expect(fs.stat(sharedMemberRetirementLock(layout.root, slot))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('does not collect an orphan member while a branch writer owns its lock', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
     const branch = path.join(slot, 'branches', 'feature');
@@ -177,6 +739,39 @@ describe('shared-store logical generations', () => {
       lock.release();
     }
     expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([slot]);
+  });
+
+  it('defers orphan GC while branch cleanup is about to acquire its workload lock', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const locks = await import('../../src/storage/index-lock.js');
+    const acquire = locks.acquireIndexLock;
+    let droppedDuringCleanup: string[] | undefined;
+    let ranGc = false;
+    const spy = vi
+      .spyOn(locks, 'acquireIndexLock')
+      .mockImplementation(async (directory, options) => {
+        if (directory === branch && !ranGc) {
+          // The cleaner has revalidated the branch but has not yet opened its
+          // file-backed workload lock. Run GC at exactly that boundary.
+          ranGc = true;
+          droppedDuringCleanup = (await reclaimSharedStore(layout.root, { gc: true }))
+            .droppedMembers;
+        }
+        return acquire(directory, options);
+      });
+    try {
+      await removeIdleBranchDirectory(branch);
+      expect(droppedDuringCleanup).toEqual([]);
+      await expect(fs.lstat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+    const collected = await reclaimSharedStore(layout.root, { gc: true });
+    expect(collected.droppedMembers).toEqual([slot]);
+    expect(collected.storeRemoved).toBe(true);
   });
 
   it('admits new branch writers under the member gate, then releases it for sibling work', async () => {
@@ -453,7 +1048,7 @@ describe('shared-store logical generations', () => {
     expect((await requireMeta(next.checkoutSlot)).embeddingCheckpoint).toBeUndefined();
   });
 
-  it.each(['embeddingJob', 'legacyVectorSource'] as const)(
+  it.each(['embeddingJob', 'legacyVectorSource', 'embeddingDeferred'] as const)(
     "refuses to strand this checkout's %s during adoption",
     async (field) => {
       const source = path.join(repo, '.gitnexus');
@@ -464,7 +1059,8 @@ describe('shared-store logical generations', () => {
         identity: 'b'.repeat(64),
         graphGeneration: 'a'.repeat(32),
       };
-      const retained = field === 'embeddingJob' ? job : 'b'.repeat(64);
+      const retained =
+        field === 'embeddingJob' ? job : field === 'embeddingDeferred' ? true : 'b'.repeat(64);
       await saveMeta(
         source,
         modern({ storagePath: source, graphPath: generation, [field]: retained }),

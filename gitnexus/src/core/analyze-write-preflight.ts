@@ -274,12 +274,15 @@ export const isStorageWriteRefusal = (err: unknown): err is Error =>
  */
 export async function preflightAnalyzeStorage(
   repoPath: string,
-  slot: Parameters<typeof resolveAnalyzePreflightDirs>[1] & { repoHasGit: boolean },
+  slot: Parameters<typeof resolveAnalyzePreflightDirs>[1] & {
+    repoHasGit: boolean;
+    sourceWorktree?: string;
+  },
   writeNeed: Pick<EvaluateAnalyzeWriteNeedInput, 'options' | 'processDetectionBudget'>,
 ): Promise<void> {
   const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, slot);
   const existingMeta = await loadMeta(metaDir).catch(() => null);
-  const currentCommit = slot.repoHasGit ? getCurrentCommit(repoPath) : '';
+  const currentCommit = slot.repoHasGit ? getCurrentCommit(slot.sourceWorktree || repoPath) : '';
   const verdict = evaluateAnalyzeWriteNeed({
     ...writeNeed,
     currentCommit,

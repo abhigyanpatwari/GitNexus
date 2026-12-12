@@ -300,6 +300,34 @@ describe('status branch rendering (#2106)', () => {
     });
   });
 
+  it.each([false, true])(
+    'reports deferred vector work without making the graph stale (json=%s)',
+    async (json) => {
+      (loadMeta as any).mockResolvedValue({
+        ...baseRepo.meta,
+        graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
+        graphPath: 'lbug.generation.' + 'a'.repeat(32),
+        embeddingDeferred: true,
+      });
+      (getCurrentBranch as any).mockReturnValue('main');
+      (getCurrentCommit as any).mockReturnValue('headsha0');
+      await statusCommand({ json });
+      if (json)
+        expect(JSON.parse(output())).toMatchObject({
+          index: {
+            embeddingProgress: { phase: 'deferred' },
+            graphStatus: 'up-to-date',
+            graphIncompleteReasons: [],
+          },
+          status: 'up-to-date',
+        });
+      else {
+        expect(output()).toContain('Embedding progress: {"phase":"deferred"}');
+        expect(output()).toContain('up-to-date');
+      }
+    },
+  );
+
   it('reports a dirty working tree as stale in --json even when the commit matches', async () => {
     (loadMeta as any).mockResolvedValue(baseRepo.meta);
     (getCurrentBranch as any).mockReturnValue('main');

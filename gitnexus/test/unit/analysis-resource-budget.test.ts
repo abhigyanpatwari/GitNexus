@@ -485,6 +485,30 @@ describe('vector pool budget scaling', () => {
     );
   });
 
+  it('admits only native vector pools for a legacy export without generating embeddings', () => {
+    const request = {
+      effectiveMemoryBytes: 8192 * MIB,
+      availableCpus: 8,
+      totalMb: 2048,
+      mainHeapMb: 512,
+      workers: 1,
+      graphPoolBytes: 256 * MIB,
+      modelMemoryMb: 2048,
+      includeEmbeddings: false,
+      includeVectorExport: true,
+    };
+    const budget = resolveAnalysisResourceBudget(request);
+    expect(budget.embedding.vectorPoolBytes).toBe(256 * MIB);
+    expect(budget.embedding.modelBytes).toBe(0);
+    expect(budget.embedding.modelHeapMb).toBe(0);
+    expect(budget.embedding.queueBytes).toBe(0);
+    expect(budget.embedding.reservedBytes).toBeGreaterThan(budget.mainHeapMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+    expect(() => resolveAnalysisResourceBudget({ ...request, includeEmbeddings: true })).toThrow(
+      'cannot admit',
+    );
+  });
+
   it.each([
     ['local', 2048],
     ['HTTP', 0],
