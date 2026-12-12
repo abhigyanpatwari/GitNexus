@@ -13,6 +13,7 @@ import type {
 } from '../../route-extractors/fetch-wrapper.js';
 import type { FetchMountEvidence } from '../../workers/parse-worker.js';
 import { stripLeadingTemplatePrefix } from '../../route-extractors/route-path.js';
+import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { fetchWrapperMethodForFile } from '../fetch-wrapper-syntax.js';
 import {
   readFetchUrlExpression,
@@ -2043,6 +2044,12 @@ export function createFetchWrapperContext(
     const id = stableBinding(identifier);
     return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
   };
+  const requestOption = (options: Node, key: string) => {
+    const value = optionValue(options, key);
+    return value?.type === 'shorthand_property_identifier' || value?.type === 'identifier'
+      ? literalInitializer(value)
+      : value;
+  };
   // Every value the binding can hold is fetch. A parameter default or a conditional with
   // another arm can call a different function with the same arguments.
   const directFetchAlias = (callee: Node | null): boolean =>
@@ -2107,10 +2114,13 @@ export function createFetchWrapperContext(
       for (const call of allCalls) {
         const first = firstNamed(call.childForFieldName('arguments'));
         const options = first?.type === 'object' ? first : undefined;
-        const argument = options ? optionValue(options, 'url') : first;
+        const argument = options ? requestOption(options, 'url') : first;
         if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
-        const fetchURL = argument.text.slice(1, -1);
-        if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
+        const fetchURL =
+          options && argument.type === 'string'
+            ? decodeStringLiteral(argument.text)
+            : argument.text.slice(1, -1);
+        if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
         const callee = call.childForFieldName('function');
         const functionName = calleeName(callee);
         if (!functionName) continue;
@@ -2119,7 +2129,7 @@ export function createFetchWrapperContext(
           : targetOf(callee, !deferredCalls.has(call));
         const base = urlBase(argument);
         const owner = options && appMethodAt(call, bindings);
-        const method = options && optionValue(options, 'method');
+        const method = options && requestOption(options, 'method');
         calls.push({
           filePath,
           functionName,
@@ -2129,7 +2139,9 @@ export function createFetchWrapperContext(
           ...(options && {
             optionsCall: isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
             httpMethod:
-              method?.type === 'string' ? method.text.slice(1, -1).toUpperCase() : undefined,
+              method?.type === 'string'
+                ? decodeStringLiteral(method.text)?.toUpperCase()
+                : undefined,
           }),
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,

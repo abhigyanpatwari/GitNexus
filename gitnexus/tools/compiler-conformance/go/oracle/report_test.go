@@ -10,6 +10,26 @@ import (
 	"testing"
 )
 
+func TestQuotedModuleAndWorkspacePaths(t *testing.T) {
+	if got := parseGoMod(`module "example.org/\x61pp" // quoted`); got != "example.org/app" {
+		t.Fatalf("module path %q", got)
+	}
+	use := parseGoWork("root", `use "./mod\x20dir"
+use (
+    "./with spaces" // local
+    "./nested//dir"
+)
+`)
+	for _, name := range []string{"root/mod dir", "root/with spaces", "root/nested/dir"} {
+		if !use[name] {
+			t.Errorf("missing %q in %v", name, use)
+		}
+	}
+	if len(use) != 3 {
+		t.Errorf("unexpected workspace entries %v", use)
+	}
+}
+
 func TestRemovedSourceAbortsReport(t *testing.T) {
 	dir := t.TempDir()
 	for name, source := range map[string]string{

@@ -3,7 +3,7 @@ import type { LexicalBindings } from '../../route-extractors/lexical-bindings.js
 import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 
 /** Compare the runtime property name, including escaped and shorthand overrides. */
-function optionKey(field: SyntaxNode): string | undefined {
+export function optionKey(field: SyntaxNode): string | undefined {
   const key =
     field.type === 'shorthand_property_identifier'
       ? field
@@ -32,7 +32,10 @@ export function optionValue(options: SyntaxNode, name: string): SyntaxNode | und
     if (field.type === 'comment') continue;
     const key = optionKey(field);
     if (key === undefined) break;
-    if (key === name) return field.childForFieldName('value') ?? undefined;
+    if (key === name) {
+      if (field.type === 'shorthand_property_identifier') return field;
+      return field.childForFieldName('value') ?? undefined;
+    }
   }
   return undefined;
 }

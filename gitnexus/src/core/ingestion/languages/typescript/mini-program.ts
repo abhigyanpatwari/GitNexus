@@ -5,6 +5,7 @@ import type { LexicalBindings } from '../../route-extractors/lexical-bindings.js
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { generateId } from '../../../../lib/utils.js';
 import { EnclosingCallableIndex } from '../../enclosing-callable.js';
+import { optionKey } from './request-options.js';
 
 interface NamedSite {
   name: string;
@@ -46,11 +47,17 @@ export function miniProgramFacts(
     const fn = call.childForFieldName('function');
     if (fn?.text === 'App' && globalCall(call, 'App', bindings)) {
       registered = true;
+      // Resolve overrides within one object before considering separate App registrations.
+      const effective = new Map<string, NamedSite>();
       for (const field of call.childForFieldName('arguments')?.namedChild(0)?.namedChildren ?? []) {
-        const name = field.childForFieldName('name');
-        if (field.type === 'method_definition' && name?.type === 'property_identifier')
-          appMethods.push({ name: name.text, line: field.startPosition.row + lineOffset });
+        if (field.type === 'comment') continue;
+        const name = optionKey(field);
+        if (name === undefined) effective.clear();
+        else if (field.type === 'method_definition')
+          effective.set(name, { name, line: field.startPosition.row + lineOffset });
+        else effective.delete(name);
       }
+      for (const site of effective.values()) appMethods.push(site);
     }
     const receiver = fn?.childForFieldName('object');
     const name = fn?.childForFieldName('property');

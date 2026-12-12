@@ -84,6 +84,8 @@ export function refineGoImportedReferences(
     const targets = evidence.get(file.filePath).namespaces;
     if (targets.size === 0) continue;
     for (const site of file.referenceSites) {
+      // Preserve the conversion pass's exact ReferenceSite and its associated type evidence.
+      if (replacements.has(site)) continue;
       const typed = constantReceiver(site, targets, modules, indexes);
       if (typed) replacements.set(site, typed);
     }

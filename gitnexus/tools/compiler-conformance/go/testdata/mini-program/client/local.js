@@ -10,3 +10,4 @@ override({ url: '/v1/items', method: 'GET' });
 function fake(wx) {
   wx.request({ url: '/v1/items' });
 }
+fake({ request });

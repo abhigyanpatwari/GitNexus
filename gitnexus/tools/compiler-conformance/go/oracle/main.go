@@ -216,24 +216,12 @@ func normSlash(p string) string {
 
 func parseGoMod(content string) string {
 	for _, line := range strings.Split(content, "\n") {
-		if idx := strings.Index(line, "//"); idx >= 0 {
-			line = line[:idx]
-		}
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "module") {
+		line = stripGoComment(line)
+		if !strings.HasPrefix(line, "module ") && !strings.HasPrefix(line, "module\t") {
 			continue
 		}
 		rest := strings.TrimSpace(strings.TrimPrefix(line, "module"))
-		if rest == "" {
-			continue
-		}
-		if len(rest) >= 2 && ((rest[0] == '"' && rest[len(rest)-1] == '"') || (rest[0] == '`' && rest[len(rest)-1] == '`')) {
-			return rest[1 : len(rest)-1]
-		}
-		fields := strings.Fields(rest)
-		if len(fields) > 0 {
-			return unquoteToken(fields[0])
-		}
+		return unquoteToken(rest)
 	}
 	return ""
 }
@@ -259,8 +247,10 @@ func (w *workspace) languageVersion(modDir string) string {
 }
 
 func unquoteToken(s string) string {
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '`' && s[len(s)-1] == '`')) {
-		return s[1 : len(s)-1]
+	if strings.HasPrefix(s, "\"") || strings.HasPrefix(s, "`") {
+		if value, err := strconv.Unquote(s); err == nil {
+			return value
+		}
 	}
 	return s
 }
@@ -274,8 +264,17 @@ func addGoWorkUseToken(use map[string]bool, workDir, tok string) {
 }
 
 func stripGoComment(raw string) string {
-	if idx := strings.Index(raw, "//"); idx >= 0 {
-		raw = raw[:idx]
+	for i := 0; i < len(raw); i++ {
+		if strings.HasPrefix(raw[i:], "//") {
+			return strings.TrimSpace(raw[:i])
+		}
+		if raw[i] == '"' || raw[i] == '`' {
+			quoted, err := strconv.QuotedPrefix(raw[i:])
+			if err != nil {
+				break
+			}
+			i += len(quoted) - 1
+		}
 	}
 	return strings.TrimSpace(raw)
 }
@@ -286,10 +285,10 @@ func parseGoWorkUseStart(use map[string]bool, workDir, rest string) bool {
 		if after != "" {
 			addGoWorkUseToken(use, workDir, after)
 		}
-		return !strings.Contains(rest, ")")
+		return !strings.HasSuffix(rest, ")")
 	}
-	if fields := strings.Fields(rest); len(fields) > 0 {
-		addGoWorkUseToken(use, workDir, fields[0])
+	if rest != "" {
+		addGoWorkUseToken(use, workDir, rest)
 	}
 	return false
 }
@@ -307,9 +306,8 @@ func parseGoWork(workDir, content string) map[string]bool {
 				inBlock = false
 				continue
 			}
-			for _, tok := range strings.Fields(line) {
-				addGoWorkUseToken(use, workDir, tok)
-			}
+			// A use block contains one path per line, possibly quoted with spaces.
+			addGoWorkUseToken(use, workDir, line)
 			continue
 		}
 		if strings.HasPrefix(line, "use") {

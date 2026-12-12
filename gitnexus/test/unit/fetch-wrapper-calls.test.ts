@@ -56,6 +56,32 @@ for (const [name, grammar, provider] of grammars) {
       expect(extract(source)).toMatchObject([{ fetchURL: '/new', httpMethod: 'POST' }]);
     });
 
+    it('decodes escaped request literals and resolves shorthand options by binding', () => {
+      const source = String.raw`
+        const url = '/item\x73';
+        const method = 'P\u004fST';
+        wx.request({ url, method });
+        wx.request({ url: '/second', method: 'P\x55T' });
+      `;
+      expect(extract(source)).toMatchObject([
+        { fetchURL: '/items', httpMethod: 'POST' },
+        { fetchURL: '/second', httpMethod: 'PUT' },
+      ]);
+    });
+
+    it('retains the last method of an App literal and respects later value overrides', () => {
+      const { context: app } = context(
+        `App({
+        refresh() {},
+        reset() {},
+        refresh() {},
+        reset: false
+      })`,
+        'app.js',
+      );
+      expect(app.miniProgram()?.appMethods).toEqual([{ name: 'refresh', line: 3 }]);
+    });
+
     it.each([
       'options.url = "/other"',
       'options["method"] = "POST"',
