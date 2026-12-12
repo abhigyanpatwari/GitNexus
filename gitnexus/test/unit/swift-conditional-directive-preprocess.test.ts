@@ -215,8 +215,8 @@ describe('Swift conditional-directive preprocessing', () => {
   });
 
   it('blanks a nested #if/#elseif/#else group and no directive-looking text in a string or comment', () => {
-    // swiftc 6.4 prints `none` (no flag), `A` (-D A) or `C` (-D C) for this type, and
-    // reads the `#if` lines in the string and the comment as text.
+    // The compiler selects a branch according to the flags. The directive-like
+    // lines inside the string and comment remain ordinary text.
     const source = [
       'struct Box {',
       '    let text = """',

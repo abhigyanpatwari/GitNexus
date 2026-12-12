@@ -16,6 +16,8 @@ function unwrapsElement(subscript: SyntaxNode): boolean {
 // The subscript capture can carry a single unwrap token. A further optional layer
 // requires another unwrap before the array can supply an element.
 function indexedArray(type: string) {
+  // swiftArraySpelling already accepts a single wrapper, e.g. [Item]? or
+  // Optional<Array<Item>>. Only a second wrapper needs the refusal below.
   const direct = swiftArraySpelling(type);
   if (direct) return direct;
   let inner = swiftOptionalSpelling(type);

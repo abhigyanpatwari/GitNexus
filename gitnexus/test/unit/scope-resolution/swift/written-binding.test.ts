@@ -6,6 +6,7 @@ import { extractParsedFile } from '../../../../src/core/ingestion/scope-extracto
 import { qualifySwiftArrayBindings } from '../../../../src/core/ingestion/languages/swift/array-identity.js';
 import { normalizeSwiftTypeName } from '../../../../src/core/ingestion/languages/swift/interpret.js';
 import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
+import { swiftOptionalIndexAllowed } from '../../../../src/core/ingestion/languages/swift/optional-index.js';
 import { swiftInitializerType } from '../../../../src/core/ingestion/languages/swift/binding-initializer.js';
 
 function initializer(source: string, declaration: string): string | undefined {
@@ -28,6 +29,22 @@ it('preserves the qualification of a function result inside an array', () => {
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
   'Swift written initializer types',
   () => {
+    it.each([
+      ['[Int]?', 'items?[0]', true],
+      ['Array<Int>?', 'items![0]', true],
+      ['Optional<[Int]>', 'items?[0]', true],
+      ['Swift.Optional<Array<Int>>', 'items?[0]', true],
+      ['[Int]?', 'items[0]', false],
+      ['[Int]??', 'items?[0]', false],
+      ['Optional<Optional<[Int]>>', 'items?[0]', false],
+    ] as const)('checks the optional container %s at %s', (type, access, allowed) => {
+      const source = `func read(_ items: ${type}) { _ = ${access} }`;
+      const root = getSwiftParser().parse(source).rootNode;
+      const [subscript] = root.descendantsOfType('call_expression');
+      expect(subscript?.text).toBe(access);
+      expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
+    });
+
     it.each([
       ['', 'Other'],
       ['import Other\n', 'Other'],
