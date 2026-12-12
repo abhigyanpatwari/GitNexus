@@ -11,7 +11,10 @@
 
 import { describe, it, expect } from 'vitest';
 import type { SymbolDefinition } from 'gitnexus-shared';
-import { narrowOverloadCandidates } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
+import {
+  narrowOverloadCandidates,
+  narrowOverloadCandidatesOrUnknown,
+} from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): SymbolDefinition => ({
   nodeId: overrides.nodeId,
@@ -177,10 +180,70 @@ describe('narrowOverloadCandidates — type narrowing', () => {
     expect(result.map((d) => d.nodeId).sort()).toEqual(['m:int', 'm:string']);
   });
 
+  it('distinguishes unresolved survivors from a proven conversion tie', () => {
+    const candidates = [byInt, byString];
+    const rank = (scores: readonly number[]) =>
+      narrowOverloadCandidatesOrUnknown(candidates, 1, ['input'], {
+        conversionRankFn: (_, param) => scores[param === 'int' ? 0 : 1],
+      });
+    expect(rank([Number.NaN, Number.NaN])).toBeUndefined();
+    expect(rank([2, Number.NaN])).toBeUndefined();
+    expect(rank([Infinity, Number.NaN])).toBeUndefined();
+    expect(rank([2, 2])).toEqual(candidates);
+  });
+
+  it('retains an unresolved candidate without authorizing a selection', () => {
+    const hooks = {
+      conversionRankFn: (_: string, param: string) => (param === 'int' ? Infinity : Number.NaN),
+    };
+    for (const defs of [[byString], [byInt, byString], [byString, byInt]]) {
+      expect(narrowOverloadCandidates(defs, 1, ['input'], hooks)).toEqual([byString]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 1, ['input'], hooks)).toBeUndefined();
+    }
+  });
+
   it('retains an unknown parameter slot alongside an exact typed match', () => {
     const unknown = { ...byInt, nodeId: 'm:unknown', parameterTypes: [''] };
     const result = narrowOverloadCandidates([byInt, unknown, byString], 1, ['int']);
     expect(result.map((d) => d.nodeId)).toEqual(['m:int', 'm:unknown']);
+  });
+
+  it.each([Infinity, 1])('keeps a missing parameter unresolved with hook rank %s', (rank) => {
+    const partial = { ...byInt, parameterTypes: [''] };
+    const hooks = { conversionRankFn: () => rank };
+    expect(narrowOverloadCandidates([partial], 1, ['int'], hooks)).toEqual([partial]);
+    expect(narrowOverloadCandidatesOrUnknown([partial], 1, ['int'], hooks)).toBeUndefined();
+    expect(narrowOverloadCandidatesOrUnknown([byInt], 1, ['int'], hooks)).toEqual([byInt]);
+  });
+
+  it('keeps an unresolved known slot when constraints leave only the partial candidate', () => {
+    const ranked = mkDef({
+      nodeId: 'm:ranked',
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['long', 'long'],
+      templateConstraints: { enabled: false },
+    });
+    const partial = { ...ranked, nodeId: 'm:partial', parameterTypes: ['', 'T'] };
+    const args = ['int', 'int'];
+    const hooks = {
+      conversionRankFn: (_: string, parameter: string) => {
+        if (!parameter) return Infinity;
+        return parameter === 'T' ? Number.NaN : 1;
+      },
+      constraintCompatibility: (_: unknown, def: SymbolDefinition) =>
+        def === ranked ? ('incompatible' as const) : ('compatible' as const),
+    };
+    for (const defs of [[ranked, partial], [partial, ranked], [partial]]) {
+      expect(narrowOverloadCandidates(defs, 2, args, hooks)).toEqual([partial]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, args, hooks)).toBeUndefined();
+    }
+    expect(
+      narrowOverloadCandidatesOrUnknown([partial, ranked], 2, args, {
+        ...hooks,
+        constraintCompatibility: (_, def) => (def === partial ? 'incompatible' : 'compatible'),
+      }),
+    ).toEqual([ranked]);
   });
 
   it('does not let an unknown parameter slot hide a viable conversion overload', () => {

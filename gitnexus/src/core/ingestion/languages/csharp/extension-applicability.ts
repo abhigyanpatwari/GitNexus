@@ -92,6 +92,16 @@ function fieldArgument(
   };
 }
 
+/** Erase an annotation only after proving the named argument type is a reference.
+ * A nullable value type has different overload and boxing behavior. */
+function argumentType(type: string, caller: ScopeId, scopes: ScopeResolutionIndexes): string {
+  if (!type.endsWith('?')) return type;
+  const name = type.slice(0, -1);
+  if (name === 'string' || name === 'object') return name;
+  const def = conversionType(caller, name, scopes, false);
+  return def && nullFit(def, scopes) === 'yes' ? name : type;
+}
+
 export function actualArguments(
   args: readonly ExtensionArgument[],
   caller: ScopeId,
@@ -109,7 +119,7 @@ export function actualArguments(
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
     return {
       ...arg,
-      type: binding?.declaredSpelling ?? binding?.rawName ?? arg.type,
+      type: argumentType(binding?.declaredSpelling ?? binding?.rawName ?? arg.type, caller, scopes),
       storage: arg.mode && path ? bindingStorage(binding, arg.variable, path, scopes) : undefined,
       nonConstant: arg.nonConstant || binding?.source === 'parameter-annotation',
     };

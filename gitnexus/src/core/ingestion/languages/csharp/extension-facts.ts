@@ -295,6 +295,18 @@ export function recordExtensionDeclaration(
   if (scalar !== undefined) facts.nonInvocable[nodePosition(name)] = scalar;
 }
 
+/** Null suppression and parentheses do not change an argument's static type.
+ * Other postfix expressions, including increments, are not plain variables. */
+function argumentVariable(expr: SyntaxNode | undefined): SyntaxNode | undefined {
+  while (
+    expr?.type === 'parenthesized_expression' ||
+    (expr?.type === 'postfix_unary_expression' && expr.lastChild?.text === '!')
+  ) {
+    expr = expr.namedChildren.find((part) => part.type !== 'comment');
+  }
+  return expr?.type === 'identifier' ? expr : undefined;
+}
+
 /** A using declaration or ref readonly alias permits an explicit in argument. */
 export function localStorage(type: SyntaxNode): ReferenceStorage {
   const declaration = type.parent?.parent;
@@ -370,7 +382,8 @@ export function recordExtensionCall(
     if (label) value.name = label.text;
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
-    if (expr?.type === 'identifier') applyLocalArgument(value, expr, localReference);
+    const variable = argumentVariable(expr);
+    if (variable) applyLocalArgument(value, variable, localReference);
     if (expr?.type === 'declaration_expression' && mode?.type === 'out')
       applyOutDeclaration(value, expr);
     if (expr?.type === 'integer_literal') value.integer = expr.text;

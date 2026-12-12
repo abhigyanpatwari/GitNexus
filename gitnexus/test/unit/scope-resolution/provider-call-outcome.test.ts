@@ -196,6 +196,52 @@ function fixture(
   };
 }
 
+it('records unresolved free-call conversion evidence without reporting a tie', () => {
+  const f = fixture();
+  const candidates = [
+    { ...f.first, parameterCount: 1, parameterTypes: ['other'] },
+    { ...f.second, parameterCount: 1, parameterTypes: ['unknown-rank'] },
+  ];
+  const site = { ...f.site, argumentTypes: ['input'] };
+  const parsed = { ...f.parsed, referenceSites: [site] };
+  const bindings: unknown[] = [];
+  emitFreeCallFallback(
+    f.context.graph,
+    f.context.scopes,
+    [parsed],
+    f.context.nodeLookup,
+    { bySourceScope: new Map() },
+    f.handled,
+    f.context.model,
+    buildWorkspaceResolutionIndex([parsed]),
+    {
+      resolveOrdinaryCallables: () => ({
+        callables: [...candidates, { ...f.first, nodeId: 'def:zero', parameterCount: 0 }],
+        nonCallableFound: false,
+        blockScopeDeclFound: false,
+      }),
+      resolveAdlCandidates: () => [],
+      conversionRankFn: (_, param) => (param === 'other' ? Infinity : Number.NaN),
+      recordSourceBinding: (_, binding) => bindings.push(binding),
+      recordResolutionOutcome: (outcome) => f.outcomes.push(outcome),
+    },
+  );
+  expect(bindings).toContainEqual(
+    expect.objectContaining({
+      status: 'unresolved',
+      basis: 'overload-unknown',
+      targetDefIds: [f.second.nodeId],
+    }),
+  );
+  expect(f.outcomes).toContainEqual(
+    expect.objectContaining({
+      kind: 'suppressed',
+      reason: 'overload-unknown',
+      candidateIds: [f.second.nodeId],
+    }),
+  );
+});
+
 function receiverFixture() {
   const owners: SymbolDefinition[] = ['First', 'Second'].map((name) => ({
     nodeId: `def:${name}`,
@@ -285,6 +331,87 @@ function receiverFixture() {
   };
   return { ...f, owners, implementations, run };
 }
+
+it.each([false, true])(
+  'withholds a receiver edge for an unresolved rank in either declaration order (%s)',
+  (reverse) => {
+    const other: SymbolDefinition = {
+      nodeId: 'def:alternative',
+      qualifiedName: 'Owner.choose',
+      type: 'Method',
+      filePath: 'owner.ts',
+      ownerId: 'def:owner',
+      parameterCount: 1,
+      parameterTypes: ['other'],
+    };
+    const zero = { ...other, nodeId: 'def:zero', parameterCount: 0, parameterTypes: [] };
+    const f = fixture([other, zero]);
+    const scope: Scope = {
+      ...f.scope,
+      bindings: new Map([['Owner', [{ def: f.owner, origin: 'local' }]]]),
+      typeBindings: new Map([
+        [
+          'service',
+          { rawName: 'Owner', declaredAtScope: f.scope.id, source: 'parameter-annotation' },
+        ],
+      ]),
+    };
+    const mkSite = (arg: string, line: number): ReferenceSite => ({
+      ...f.site,
+      callForm: 'member',
+      explicitReceiver: { name: 'service' },
+      argumentTypes: [arg],
+      atRange: { ...f.site.atRange, startLine: line, endLine: line },
+    });
+    const sites = [
+      mkSite('undeduced', 3),
+      mkSite('int', 4),
+      { ...mkSite('int', 5), arity: 2, argumentTypes: ['int', 'int'] },
+    ];
+    const parsed = { ...f.parsed, scopes: [f.moduleScope, scope], referenceSites: sites };
+    const scopes = {
+      ...f.context.scopes,
+      scopeTree: buildScopeTree(parsed.scopes),
+      referenceSites: sites,
+    };
+    const { graph, model, nodeLookup } = f.context;
+    for (const def of reverse ? [other, zero, f.member] : [f.member, zero, other])
+      model.methods.register(f.owner.nodeId, 'choose', def);
+    const outcomes: ResolutionOutcome[] = [];
+    const selected: string[] = [];
+    emitReceiverBoundCalls(
+      graph,
+      scopes,
+      [parsed],
+      nodeLookup,
+      new Set(),
+      {
+        isSuperReceiver: () => false,
+        arityCompatibility: () => 'compatible',
+        conversionRankFn: (_, param) => (param === 'other' ? Number.NaN : Infinity),
+      },
+      buildWorkspaceResolutionIndex([parsed]),
+      model,
+      {
+        onSelectedCall: (_site, def) => {
+          if (def) selected.push(def.nodeId);
+        },
+        recordResolutionOutcome: (outcome) => outcomes.push(outcome),
+      },
+    );
+    expect(selected).toEqual([f.member.nodeId]);
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        reason: 'overload-unknown',
+        candidateIds: [other.nodeId],
+      }),
+    );
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({ kind: 'suppressed', reason: 'overload-inapplicable' }),
+    );
+  },
+);
 
 describe('provider call outcomes', () => {
   it.each(['recordSourceBinding', 'onSelectedCall'] as const)(

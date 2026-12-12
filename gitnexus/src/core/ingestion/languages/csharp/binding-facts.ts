@@ -8,6 +8,7 @@ import { canonicalName, isCsharpNativeInteger } from './identifiers.js';
 export interface InvocationFacts {
   /** A null input preserves an implicit conversion whose full signature is unknown. */
   implicitNativeInputs?: (string | null)[];
+  hasImplicitConversion?: true;
   partial?: boolean;
   implicitDefaultConstructor?: true;
   abstract?: true;
@@ -104,8 +105,16 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
     (child) => child.type === 'partial' || (child.type === 'modifier' && child.text === 'partial'),
   );
   const inputs = implicitNativeInputs(decl, parametersOf);
+  const hasImplicitConversion = decl
+    .childForFieldName('body')
+    ?.namedChildren.some(
+      (member) =>
+        member.type === 'conversion_operator_declaration' &&
+        member.children.some((token) => token.text === 'implicit'),
+    );
   return {
     partial,
+    ...(hasImplicitConversion && { hasImplicitConversion: true }),
     ...(partial && collectModifierTexts(decl).has('abstract') && { abstract: true }),
     topLevelVisibility: topLevelVisibility(decl),
     ...(decl.namedChildren.some((node) => node.type === 'type_parameter_list') && {
