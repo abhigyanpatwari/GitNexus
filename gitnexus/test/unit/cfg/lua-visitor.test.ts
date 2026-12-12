@@ -176,4 +176,53 @@ describe.skipIf(luaGate.skip)('Lua CFG visitor & LuaHarvester (Workstream D)', (
     expect(bareStmt.uses).not.toContain(labelKeyIdx);
     expect(bareStmt.uses).toContain(valIdx);
   });
+
+  it('scopes goto labels per lexical block (shadowed inner ::L:: never hijacks outer goto)', () => {
+    const src = [
+      'function scoped(cond)',
+      '  ::L::',
+      '  do',
+      '    if cond then goto L end',
+      '    ::L::',
+      '    if not cond then goto outerOnly end',
+      '  end',
+      '  if cond then goto L end',
+      '  ::outerOnly::',
+      '  return 1',
+      'end',
+    ].join('\n');
+
+    const [cfg] = harness.cfgsOf(src);
+    const outerLabelIdx = cfg.blocks.findIndex((b) => b.startLine === 2 && b.text === '::L::');
+    const innerLabelIdx = cfg.blocks.findIndex((b) => b.startLine === 5 && b.text === '::L::');
+    const outerOnlyLabelIdx = cfg.blocks.findIndex(
+      (b) => b.startLine === 9 && b.text === '::outerOnly::',
+    );
+    const innerGotoL = cfg.blocks.findIndex((b) => b.startLine === 4 && b.text === 'goto L');
+    const innerGotoOuter = cfg.blocks.findIndex(
+      (b) => b.startLine === 6 && b.text === 'goto outerOnly',
+    );
+    const outerGotoL = cfg.blocks.findIndex((b) => b.startLine === 8 && b.text === 'goto L');
+
+    expect(outerLabelIdx).toBeGreaterThanOrEqual(0);
+    expect(innerLabelIdx).toBeGreaterThanOrEqual(0);
+    expect(outerOnlyLabelIdx).toBeGreaterThanOrEqual(0);
+
+    // Inner forward `goto L` resolves to the inner `::L::`.
+    expect(cfg.edges.some((e) => e.from === innerGotoL && e.to === innerLabelIdx)).toBe(true);
+    expect(cfg.edges.some((e) => e.from === innerGotoL && e.to === outerLabelIdx)).toBe(false);
+
+    // Inner forward `goto outerOnly` falls back to the enclosing outer `::outerOnly::`.
+    expect(cfg.edges.some((e) => e.from === innerGotoOuter && e.to === outerOnlyLabelIdx)).toBe(
+      true,
+    );
+
+    // Outer backward `goto L` after `do ... end` resolves to the outer `::L::`, never the inner one.
+    expect(cfg.edges.some((e) => e.from === outerGotoL && e.to === outerLabelIdx)).toBe(true);
+    expect(cfg.edges.some((e) => e.from === outerGotoL && e.to === innerLabelIdx)).toBe(false);
+
+    // Jumping from an outer block into an exited inner block's label fails closed.
+    const illegal = ['function badJump()', '  do ::inner:: end', '  goto inner', 'end'].join('\n');
+    expect(() => harness.cfgsOf(illegal)).toThrow(UnsupportedLuaCfg);
+  });
 });

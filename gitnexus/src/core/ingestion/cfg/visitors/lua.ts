@@ -40,9 +40,18 @@ const CONTROL_STMT_TYPES = new Set([
   'label_statement',
 ]);
 
+interface LabelScope {
+  readonly parent: LabelScope | null;
+  readonly labels: Map<string, number>;
+}
+
 class LuaCfgWalk {
-  private readonly labelBlocks = new Map<string, number>();
-  private readonly pendingGotos: { readonly from: number; readonly label: string }[] = [];
+  private currentLabelScope: LabelScope | null = null;
+  private readonly pendingGotos: {
+    readonly from: number;
+    readonly label: string;
+    readonly scope: LabelScope;
+  }[] = [];
 
   constructor(
     private readonly builder: CfgBuilder,
@@ -71,37 +80,44 @@ class LuaCfgWalk {
   visitBlock(block: SyntaxNode | null | undefined): SeqResult {
     if (!block) return null;
     return this.builder.withNesting(() => {
-      const stmts = this.statementsOf(block);
-      let seq: SeqResult = null;
-      let currentBlockIdx: number | null = null;
+      const prevLabelScope = this.currentLabelScope;
+      const blockLabelScope: LabelScope = { parent: prevLabelScope, labels: new Map() };
+      this.currentLabelScope = blockLabelScope;
+      try {
+        const stmts = this.statementsOf(block);
+        let seq: SeqResult = null;
+        let currentBlockIdx: number | null = null;
 
-      const flushOpenBlock = (): void => {
-        if (currentBlockIdx !== null) {
-          seq = this.append(seq, { entry: currentBlockIdx, exits: [currentBlockIdx] });
-          currentBlockIdx = null;
-        }
-      };
+        const flushOpenBlock = (): void => {
+          if (currentBlockIdx !== null) {
+            seq = this.append(seq, { entry: currentBlockIdx, exits: [currentBlockIdx] });
+            currentBlockIdx = null;
+          }
+        };
 
-      for (const stmt of stmts) {
-        if (CONTROL_STMT_TYPES.has(stmt.type) || this.isUnshadowedErrorCall(stmt)) {
-          flushOpenBlock();
-          const lowered = this.visitControlStatement(stmt);
-          seq = this.append(seq, lowered);
-          continue;
+        for (const stmt of stmts) {
+          if (CONTROL_STMT_TYPES.has(stmt.type) || this.isUnshadowedErrorCall(stmt)) {
+            flushOpenBlock();
+            const lowered = this.visitControlStatement(stmt);
+            seq = this.append(seq, lowered);
+            continue;
+          }
+
+          const facts = this.harvest.harvestStatement(stmt);
+          const startLine = stmt.startPosition.row + 1;
+          const endLine = stmt.endPosition.row + 1;
+          if (currentBlockIdx === null) {
+            currentBlockIdx = this.builder.newBlock(startLine, endLine, stmt.text, 'normal', facts);
+          } else {
+            this.builder.extendBlock(currentBlockIdx, endLine, stmt.text, facts);
+          }
         }
 
-        const facts = this.harvest.harvestStatement(stmt);
-        const startLine = stmt.startPosition.row + 1;
-        const endLine = stmt.endPosition.row + 1;
-        if (currentBlockIdx === null) {
-          currentBlockIdx = this.builder.newBlock(startLine, endLine, stmt.text, 'normal', facts);
-        } else {
-          this.builder.extendBlock(currentBlockIdx, endLine, stmt.text, facts);
-        }
+        flushOpenBlock();
+        return seq;
+      } finally {
+        this.currentLabelScope = prevLabelScope;
       }
-
-      flushOpenBlock();
-      return seq;
     });
   }
 
@@ -161,8 +177,8 @@ class LuaCfgWalk {
           stmt.endPosition.row + 1,
           stmt.text,
         );
-        if (labelId) {
-          this.labelBlocks.set(labelId, blk);
+        if (labelId && this.currentLabelScope) {
+          this.currentLabelScope.labels.set(labelId, blk);
         }
         return { entry: blk, exits: [blk] };
       }
@@ -173,10 +189,10 @@ class LuaCfgWalk {
           stmt.endPosition.row + 1,
           stmt.text,
         );
-        if (!labelId) {
+        if (!labelId || !this.currentLabelScope) {
           throw new UnsupportedLuaCfg('goto statement missing label identifier');
         }
-        this.pendingGotos.push({ from: blk, label: labelId });
+        this.pendingGotos.push({ from: blk, label: labelId, scope: this.currentLabelScope });
         return { entry: blk, exits: [] };
       }
       default:
@@ -352,7 +368,16 @@ class LuaCfgWalk {
 
   resolvePendingGotos(): void {
     for (const g of this.pendingGotos) {
-      const target = this.labelBlocks.get(g.label);
+      let target: number | undefined;
+      let scope: LabelScope | null = g.scope;
+      while (scope !== null) {
+        const hit = scope.labels.get(g.label);
+        if (hit !== undefined) {
+          target = hit;
+          break;
+        }
+        scope = scope.parent;
+      }
       if (target === undefined) {
         throw new UnsupportedLuaCfg(`Unresolved Lua goto label '${g.label}'`);
       }
