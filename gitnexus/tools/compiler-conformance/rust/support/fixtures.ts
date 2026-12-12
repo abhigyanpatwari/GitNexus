@@ -84,7 +84,7 @@ function toTestOptions(timeoutOrOpts?: SuiteTimeout): { timeout: number } | unde
 function makeSuiteRunner<T extends typeof nodeIt | typeof nodeDescribe>(base: T) {
   const isTestRunner = base === nodeIt;
   const wrapHandler = (handler: (...a: unknown[]) => unknown) =>
-    isTestRunner ? () => runWithSoftAssertions(() => handler()) : handler;
+    isTestRunner ? (...args: unknown[]) => runWithSoftAssertions(() => handler(...args)) : handler;
 
   const fn = ((...args: unknown[]) => {
     if (isTestRunner && args.length > 0 && typeof args[args.length - 1] === 'function') {
