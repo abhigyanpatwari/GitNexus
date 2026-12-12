@@ -7,6 +7,7 @@
  * registry drop; a failed rm keeps the summary so a later clean can retry.
  */
 
+import { randomUUID } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { BRANCHES_DIR, branchSlug } from './branch-index.js';
@@ -216,7 +217,10 @@ export const listStaleBranchSlots = async (
 
   if (recorded.length === 0 && diskDirs.length === 0) return [];
 
-  const heads = input.heads !== undefined ? input.heads : listLocalHeads(input.repoPath);
+  const heads =
+    input.heads !== undefined
+      ? input.heads
+      : listLocalHeads(input.repoPath, { scrubLocalEnv: true });
   const live = heads === null ? null : new Set(heads);
 
   const pending: Array<Omit<StaleBranchSlot, 'sizeBytes'>> = [];
@@ -453,7 +457,31 @@ const removeValidatedSlotDir = async (
       const preRmSlot = await classifySlotRoot(dir, preRmGate.realBranches);
       if (preRmSlot.kind === 'missing') return null;
       if (preRmSlot.kind === 'dir') {
-        await fs.rm(dir, { recursive: true, force: true });
+        // Atomically move the slot out of branches/ before recursive deletion so a
+        // file-backed analyze.lock inside `dir` is never unlinked while `dir` still exists.
+        const tomb = path.join(storagePath, `.pruning-${path.basename(dir)}-${randomUUID()}`);
+        try {
+          await fs.rename(dir, tomb);
+        } catch (err) {
+          if (isMissingFilesystemError(err)) return null;
+          // Fail closed: never fall back to in-place recursive removal of `dir`.
+          return keepRegistryFailure(toError(err));
+        }
+        try {
+          await fs.rm(tomb, { recursive: true, force: true });
+        } catch (err) {
+          deleteError = toError(err);
+          // Best-effort restore so a subsequent prune/clean can still discover and retry it.
+          try {
+            await fs.rename(tomb, dir);
+          } catch {
+            /* keep failure and registry row even if restore fails */
+          }
+          return keepRegistryFailure(deleteError);
+        }
+        if (await slotPathExists(tomb)) {
+          return keepRegistryFailure(new Error(`Could not remove branch index: ${tomb}`));
+        }
       } else {
         await fs.unlink(dir);
       }
@@ -488,6 +516,10 @@ export interface RemoveBranchSlotInput {
   branch: string;
   /** Slot directory to remove, or `null` for a registry-only row. */
   dir: string | null;
+  /** Fail closed on corrupt/unreadable registry.json during the locked update. */
+  strictRegistry?: boolean;
+  /** Verify the registry entry's storagePath still matches before mutating. */
+  expectedStoragePath?: string;
 }
 
 export interface RemoveBranchSlotResult {
@@ -506,20 +538,62 @@ const rmdirEmptyBranches = async (storagePath: string): Promise<boolean> => {
   }
 };
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const TOMB_UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+
+const reconcileSlotTombstones = async (
+  storagePath: string,
+  slotDir: string,
+): Promise<RemoveBranchSlotResult | null> => {
+  const tombPattern = new RegExp(
+    `^\\.pruning-${escapeRegExp(path.basename(slotDir))}-${TOMB_UUID_PATTERN}$`,
+    'i',
+  );
+  let entries: string[];
+  try {
+    entries = await fs.readdir(storagePath);
+  } catch (err) {
+    if (isMissingFilesystemError(err)) return null;
+    return keepRegistryFailure(toError(err));
+  }
+  for (const name of entries) {
+    if (!tombPattern.test(name)) continue;
+    const tombPath = path.join(storagePath, name);
+    let rmError: Error | undefined;
+    try {
+      await fs.rm(tombPath, { recursive: true, force: true });
+    } catch (err) {
+      rmError = toError(err);
+    }
+    if (await slotPathExists(tombPath)) {
+      return keepRegistryFailure(
+        rmError ?? new Error(`Could not remove branch index tombstone: ${tombPath}`),
+      );
+    }
+  }
+  return null;
+};
+
 export const removeBranchSlot = async (
   input: RemoveBranchSlotInput,
 ): Promise<RemoveBranchSlotResult> => {
-  const { repoPath, storagePath, branch, dir } = input;
+  const { repoPath, storagePath, branch, dir, strictRegistry, expectedStoragePath } = input;
   if (dir !== null) {
     const slotDirError = await removeValidatedSlotDir(storagePath, dir);
     if (slotDirError) return slotDirError;
   }
 
-  const dropRegistry =
-    dir === null || isSameNormalizedPath(dir, slotDirForBranch(storagePath, branch));
+  const canonicalSlotDir = slotDirForBranch(storagePath, branch);
+  const tombError = await reconcileSlotTombstones(storagePath, canonicalSlotDir);
+  if (tombError) return tombError;
+
+  const dropRegistry = dir === null || isSameNormalizedPath(dir, canonicalSlotDir);
   if (dropRegistry) {
     try {
-      await removeBranchIndex(repoPath, branch);
+      await removeBranchIndex(repoPath, branch, {
+        strict: strictRegistry,
+        expectedStoragePath,
+      });
     } catch (err) {
       return keepRegistryFailure(toError(err));
     }

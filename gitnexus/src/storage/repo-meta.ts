@@ -651,6 +651,13 @@ export interface RepoMeta {
    */
   branch?: string;
   /**
+   * Provenance for a per-branch sub-index under `branches/<slug>/` (absent on
+   * flat workspace slots): `true` when intentionally indexed with an explicit
+   * `--branch` label on a detached HEAD or non-git checkout, `false` when indexed
+   * on an attached branch ref, or `undefined` for pre-upgrade metadata.
+   */
+  detached?: boolean;
+  /**
    * The parse-cache chunk keys this branch's index needs (#2106 R6). The
    * parse-cache and durable parsedfile store live ONCE at the repo root and are
    * shared across branches; recording each branch's live chunk keys lets the

@@ -1316,6 +1316,7 @@ const registerRepoUnlocked = async (
   const summary: BranchSummary | null = opts?.branch
     ? {
         branch: opts.branch,
+        ...(meta.detached !== undefined ? { detached: meta.detached } : {}),
         indexedAt: meta.indexedAt,
         lastCommit: meta.lastCommit,
         stats: meta.stats,
@@ -1469,12 +1470,36 @@ export const setShareOptOut = async (repoPath: string, optOut: boolean): Promise
  * primary entry is left intact; an empty `branches[]` is dropped to keep the
  * registry shape legacy-clean.
  */
-const removeBranchIndexUnlocked = async (repoPath: string, branch: string): Promise<boolean> => {
+export interface RemoveBranchIndexOptions {
+  /** Fail closed on corrupt/unreadable registry.json instead of treating it as empty. */
+  strict?: boolean;
+  /** Require the matched registry entry's storagePath to match this path before mutating. */
+  expectedStoragePath?: string;
+}
+
+const removeBranchIndexUnlocked = async (
+  repoPath: string,
+  branch: string,
+  options?: RemoveBranchIndexOptions,
+): Promise<boolean> => {
   const resolved = canonicalizePath(repoPath);
-  const entries = await readRegistry();
+  const entries = options?.strict
+    ? ((await readRegistryStrictIfPresent()) ?? [])
+    : await readRegistry();
   const idx = entries.findIndex((e) => registryPathEquals(canonicalizePath(e.path), resolved));
   if (idx < 0) return false;
   const entry = entries[idx];
+  if (
+    options?.expectedStoragePath !== undefined &&
+    !registryPathEquals(
+      canonicalizePath(entry.storagePath),
+      canonicalizePath(options.expectedStoragePath),
+    )
+  ) {
+    throw new Error(
+      `Registry storage identity mismatch for ${repoPath}: expected ${options.expectedStoragePath}, found ${entry.storagePath}.`,
+    );
+  }
   const before = entry.branches?.length ?? 0;
   if (!entry.branches || before === 0) return false;
   const remaining = entry.branches.filter((b) => b.branch !== branch);
@@ -1486,8 +1511,11 @@ const removeBranchIndexUnlocked = async (repoPath: string, branch: string): Prom
   return true;
 };
 
-export const removeBranchIndex = async (repoPath: string, branch: string): Promise<boolean> =>
-  withRegistryLock(() => removeBranchIndexUnlocked(repoPath, branch));
+export const removeBranchIndex = async (
+  repoPath: string,
+  branch: string,
+  options?: RemoveBranchIndexOptions,
+): Promise<boolean> => withRegistryLock(() => removeBranchIndexUnlocked(repoPath, branch, options));
 
 /**
  * Record that the flat workspace slot now serves `branch` (#2354).

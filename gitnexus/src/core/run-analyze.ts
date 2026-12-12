@@ -2073,8 +2073,20 @@ async function runFullAnalysisInner(
   // (#2658). `storagePath` is ALWAYS the flat `.gitnexus`; `placement.branch`
   // selects a `branches/<slug>/` sub-slot only for an explicit `--branch` that
   // does not own the flat slot. See resolveWriteTarget for the full contract.
-  const { storagePath, repoHasGit, currentCommit, branchLabel, placement, lbugPath, metaDir } =
-    writeTarget;
+  const {
+    storagePath,
+    repoHasGit,
+    currentCommit,
+    checkedOutBranch,
+    rejectedDetectedBranch,
+    branchLabel,
+    placement,
+    lbugPath,
+    metaDir,
+  } = writeTarget;
+  const isDetachedExplicitBranch = Boolean(
+    placement.branch && checkedOutBranch === null && rejectedDetectedBranch === null,
+  );
   // Content-addressed caches live once per shared store (#3352), else in the
   // flat slot shared by its branch slots (#2106 KTD7).
   const cacheRoot = writeTarget.sharedStore?.cachesDir ?? storagePath;
@@ -3167,13 +3179,35 @@ async function runFullAnalysisInner(
       // later read on a host where it loads — which is a legitimate, common
       // state, and the invariant `analyzer-identity-cli.test.ts` pins.
       if (((!dirty && !indexedContentChanged) || dirtySnapshotMatches) && !healUnregistered) {
+        let detachedUpdated = false;
+        const desiredDetached = placement.branch
+          ? isDetachedExplicitBranch
+            ? true
+            : checkedOutBranch !== null
+              ? false
+              : existingMeta.detached
+          : undefined;
+        if (
+          placement.branch &&
+          desiredDetached !== undefined &&
+          existingMeta.detached !== desiredDetached
+        ) {
+          existingMeta.detached = desiredDetached;
+          await saveMeta(metaDir, existingMeta);
+          detachedUpdated = true;
+        }
         const processDetectionStamp =
           existingMeta.processDetection ?? toProcessDetectionStamp(processDetectionBudget);
-        if (options.registryName) {
+        // Respect #1169: only refresh registry metadata on the fast path when
+        // already registered (or `--name` was explicitly provided), never self-healing
+        // an unregistered/half-finalized index.
+        if (options.registryName || (detachedUpdated && (await isRepoRegistered(repoPath)))) {
           await registerRepo(repoPath, existingMeta, {
             name: options.registryName,
-            onRename: (previousName, nextName) =>
-              log(`Registry name changed: "${previousName}" -> "${nextName}".`),
+            onRename: options.registryName
+              ? (previousName, nextName) =>
+                  log(`Registry name changed: "${previousName}" -> "${nextName}".`)
+              : undefined,
             allowDuplicateName: options.allowDuplicateName,
             branch: placement.branch,
             storagePath,
@@ -6043,6 +6077,15 @@ async function runFullAnalysisInner(
       // flat slot and let the next branch analyze overwrite the primary index.
       // Stays absent only when never stamped (fresh detached/non-git repo).
       branch: branchLabel ?? existingMeta?.branch,
+      ...(placement.branch
+        ? isDetachedExplicitBranch
+          ? { detached: true }
+          : checkedOutBranch !== null
+            ? { detached: false }
+            : existingMeta?.detached !== undefined
+              ? { detached: existingMeta.detached }
+              : {}
+        : {}),
       // Captured here (not at registration) so it travels with the
       // on-disk meta.json — sibling-clone fingerprinting works for
       // out-of-tree consumers (group-status, future tooling) without
