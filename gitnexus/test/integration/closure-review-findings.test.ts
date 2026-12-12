@@ -122,11 +122,11 @@ describeIfWorkerBuilt(
           '  val multi =\n    { x: Int -> target(x) }\n  return 1\n}\n',
       );
 
-      expect(edges.some((e) => e.includes('multi') && e.endsWith('-> Function:ml.kt:target'))).toBe(
+      expect(edges.some((e) => e.includes('multi') && e.endsWith('-> Function:ml.kt:target#1~Int'))).toBe(
         true,
       );
       expect(
-        edges.some((e) => e.startsWith('Function:ml.kt:outer ->') && e.endsWith('target')),
+        edges.some((e) => e.startsWith('Function:ml.kt:outer#0 ->') && e.endsWith('target#1~Int')),
       ).toBe(false);
     });
 

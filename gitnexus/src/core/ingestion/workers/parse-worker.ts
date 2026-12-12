@@ -1074,6 +1074,25 @@ const findEnclosingFunctionId = (
   );
 };
 
+function freeFunctionOverloadIdTag(info: MethodInfo): {
+  arityTag: string;
+  parameterShapeTag: string;
+} {
+  const props = buildMethodProps(info);
+  const parameterTypes = props.parameterTypes as string[] | undefined;
+  const parameterShapeTag = parameterShapeIdTag(
+    parameterTypes,
+    props.parameterTypeClasses as ParameterTypeClass[] | undefined,
+  );
+  if (info.graphIdSuffix !== undefined) {
+    return { arityTag: info.graphIdSuffix, parameterShapeTag };
+  }
+  const arity = arityForIdFromInfo(info);
+  let arityTag = arity !== undefined ? `#${arity}` : '';
+  if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
+  return { arityTag, parameterShapeTag };
+}
+
 /** The caller id `current` itself names, or undefined when the climb goes on past it. */
 const enclosingFunctionIdAt = (
   current: SyntaxNode,
@@ -1150,6 +1169,7 @@ const enclosingFunctionIdAt = (
       let arity: number | undefined;
       let encTypeTag = '';
       let graphIdSuffix = standaloneMethodInfo?.graphIdSuffix;
+      let encParameterShapeTag = '';
       if (finalLabel === 'Method' || finalLabel === 'Constructor') {
         if (standaloneMethodInfo) {
           arity = standaloneMethodInfo.parameters.some((p) => p.isVariadic)
@@ -1190,9 +1210,30 @@ const enclosingFunctionIdAt = (
             }
           }
         }
+      } else if (
+        finalLabel === 'Function' &&
+        classInfo === null &&
+        detachedOwnerName === undefined &&
+        objectOwnerName === undefined &&
+        provider.overloadsFreeFunctions === true &&
+        encLang &&
+        provider.methodExtractor?.extractFromNode
+      ) {
+        const info = provider.methodExtractor.extractFromNode(current, {
+          filePath,
+          language: encLang,
+        });
+        if (info) {
+          const overloadTag = freeFunctionOverloadIdTag(info);
+          graphIdSuffix = overloadTag.arityTag;
+          encParameterShapeTag = overloadTag.parameterShapeTag;
+        }
       }
       const arityTag = graphIdSuffix ?? (arity !== undefined ? `#${arity}${encTypeTag}` : '');
-      const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag}`);
+      const result = generateId(
+        finalLabel,
+        `${filePath}:${qualifiedName}${arityTag}${encParameterShapeTag}`,
+      );
       return result;
     }
   }
@@ -2768,7 +2809,9 @@ const processFileGroupFiles = (
         (nodeLabel === 'Function' && enclosingClassId !== null) ||
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
-      if (freeFunctionOverloads) {
+      if (freeFunctionOverloads && defMethodInfo) {
+        arityTag = freeFunctionOverloadIdTag(defMethodInfo).arityTag;
+      } else if (freeFunctionOverloads) {
         const parameterTypes = methodProps.parameterTypes as string[] | undefined;
         if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
       } else if (arityTag && defMethodMap && defMethodInfo) {

@@ -184,6 +184,7 @@ const swiftResolveContainerTypeOwner = (
 };
 
 export const swiftProvider = defineLanguage({
+  overloadsFreeFunctions: true,
   rename: swiftRenameProvider,
   id: SupportedLanguages.Swift,
   extensions: ['.swift'],
