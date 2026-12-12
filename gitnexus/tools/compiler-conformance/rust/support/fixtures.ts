@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,19 +60,63 @@ function formatTitle(template: string, args: unknown[]): string {
   });
 }
 
+const softErrorsStorage = new AsyncLocalStorage<unknown[]>();
+
+async function runWithSoftAssertions(handler: () => unknown): Promise<void> {
+  const errors: unknown[] = [];
+  await softErrorsStorage.run(errors, async () => {
+    await handler();
+  });
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(errors, `${errors.length} soft assertion(s) failed`);
+  }
+}
+
+type SuiteTimeout = number | { timeout?: number };
+
+function toTestOptions(timeoutOrOpts?: SuiteTimeout): { timeout: number } | undefined {
+  if (typeof timeoutOrOpts === 'number') return { timeout: timeoutOrOpts };
+  if (timeoutOrOpts?.timeout !== undefined) return { timeout: timeoutOrOpts.timeout };
+  return undefined;
+}
+
 function makeSuiteRunner<T extends typeof nodeIt | typeof nodeDescribe>(base: T) {
-  const fn = ((...args: Parameters<T>) => (base as (...a: unknown[]) => unknown)(...args)) as T & {
-    each: (rows: readonly unknown[]) => (name: string, cb: (...args: any[]) => unknown) => void;
+  const isTestRunner = base === nodeIt;
+  const wrapHandler = (handler: (...a: unknown[]) => unknown) =>
+    isTestRunner ? () => runWithSoftAssertions(() => handler()) : handler;
+
+  const fn = ((...args: unknown[]) => {
+    if (isTestRunner && args.length > 0 && typeof args[args.length - 1] === 'function') {
+      const handler = args[args.length - 1] as (...a: unknown[]) => unknown;
+      return (base as (...a: unknown[]) => unknown)(...args.slice(0, -1), wrapHandler(handler));
+    }
+    return (base as (...a: unknown[]) => unknown)(...args);
+  }) as T & {
+    each: (
+      rows: readonly unknown[],
+    ) => (name: string, cb: (...args: any[]) => unknown, timeoutOrOpts?: SuiteTimeout) => void;
     skipIf: (cond: boolean) => T;
   };
-  fn.each = (rows: readonly unknown[]) => (name: string, cb: (...args: any[]) => unknown) => {
-    for (const row of rows) {
-      const tuple = Array.isArray(row) ? row : [row];
-      (base as (title: string, handler: () => unknown) => unknown)(formatTitle(name, tuple), () =>
-        cb(...tuple),
-      );
-    }
-  };
+  fn.each =
+    (rows: readonly unknown[]) =>
+    (name: string, cb: (...args: any[]) => unknown, timeoutOrOpts?: SuiteTimeout) => {
+      const opts = toTestOptions(timeoutOrOpts);
+      for (const row of rows) {
+        const tuple = Array.isArray(row) ? row : [row];
+        const title = formatTitle(name, tuple);
+        const handler = wrapHandler(() => cb(...tuple));
+        if (opts) {
+          (base as (t: string, o: { timeout: number }, h: () => unknown) => unknown)(
+            title,
+            opts,
+            handler,
+          );
+        } else {
+          (base as (t: string, h: () => unknown) => unknown)(title, handler);
+        }
+      }
+    };
   fn.skipIf = (cond: boolean) =>
     ((name: string, ...rest: unknown[]) =>
       cond
@@ -157,7 +202,7 @@ function matchesPartial(actual: unknown, expected: unknown): boolean {
   return deepMatches(actual, expected);
 }
 
-function matchesObject(actual: unknown, expected: Record<string, unknown>): boolean {
+function matchesObject(actual: unknown, expected: unknown): boolean {
   return matchesPartial(actual, expected);
 }
 
@@ -169,22 +214,40 @@ function containsValue(actual: unknown, item: unknown): boolean {
   return false;
 }
 
-function createMatchers(actual: unknown, negated: boolean, label?: string) {
+function createMatchers(actual: unknown, negated: boolean, label?: string, soft = false) {
   const prefix = label ? `${label}: ` : '';
+  const runAssertion = (fn: () => void) => {
+    try {
+      fn();
+    } catch (err) {
+      const store = soft ? softErrorsStorage.getStore() : undefined;
+      if (store) {
+        store.push(err);
+        return;
+      }
+      throw err;
+    }
+  };
   const check = (cond: boolean, message: string) => {
-    assert.ok(negated ? !cond : cond, prefix + message);
+    runAssertion(() => {
+      assert.ok(negated ? !cond : cond, prefix + message);
+    });
   };
   return {
     toBe(expected: unknown) {
-      if (negated) assert.notStrictEqual(actual, expected, label);
-      else assert.strictEqual(actual, expected, label);
+      runAssertion(() => {
+        if (negated) assert.notStrictEqual(actual, expected, label);
+        else assert.strictEqual(actual, expected, label);
+      });
     },
     toEqual(expected: unknown) {
-      if (negated) {
-        assert.ok(!deepMatches(actual, expected), label ?? `Expected values not to be equal`);
-      } else if (!deepMatches(actual, expected)) {
-        assert.deepStrictEqual(actual, expected, label);
-      }
+      runAssertion(() => {
+        if (negated) {
+          assert.ok(!deepMatches(actual, expected), label ?? `Expected values not to be equal`);
+        } else if (!deepMatches(actual, expected)) {
+          assert.deepStrictEqual(actual, expected, label);
+        }
+      });
     },
     toBeDefined() {
       check(
@@ -221,22 +284,24 @@ function createMatchers(actual: unknown, negated: boolean, label?: string) {
         `Expected ${String(actual)} to match ${re}`,
       );
     },
-    toMatchObject(expected: Record<string, unknown>) {
+    toMatchObject(expected: Record<string, unknown> | readonly unknown[]) {
       check(
         matchesObject(actual, expected),
         `Expected ${JSON.stringify(actual)} to match ${JSON.stringify(expected)}`,
       );
     },
     toThrow(pattern?: RegExp | string) {
-      assert.ok(typeof actual === 'function', `${prefix}Expected a function for toThrow`);
-      if (negated) {
-        assert.doesNotThrow(actual as () => unknown);
-      } else if (pattern !== undefined) {
-        const re = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
-        assert.throws(actual as () => unknown, re);
-      } else {
-        assert.throws(actual as () => unknown);
-      }
+      runAssertion(() => {
+        assert.ok(typeof actual === 'function', `${prefix}Expected a function for toThrow`);
+        if (negated) {
+          assert.doesNotThrow(actual as () => unknown);
+        } else if (pattern !== undefined) {
+          const re = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
+          assert.throws(actual as () => unknown, re);
+        } else {
+          assert.throws(actual as () => unknown);
+        }
+      });
     },
   };
 }
@@ -249,8 +314,8 @@ export const expect = Object.assign(
   {
     soft(actual: unknown, label?: string) {
       return {
-        ...createMatchers(actual, false, label),
-        not: createMatchers(actual, true, label),
+        ...createMatchers(actual, false, label, true),
+        not: createMatchers(actual, true, label, true),
       };
     },
     arrayContaining(items: readonly unknown[]) {

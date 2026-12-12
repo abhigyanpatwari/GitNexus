@@ -44,7 +44,7 @@ describe('rust-glob-persistence', () => {
 
   before(
     async () => {
-      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-persist-'));
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-test-rust-glob-persist-'));
       const repo = path.join(root, 'source');
       dbPath = path.join(root, 'lbug');
       writeFixtureRepo(repo, sources);
