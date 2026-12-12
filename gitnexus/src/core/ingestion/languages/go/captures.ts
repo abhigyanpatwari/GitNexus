@@ -156,6 +156,13 @@ export function emitGoScopeCaptures(
     }
 
     addGoTypeNameClaims(grouped, nodeMap['@scope.module'] ?? nodeMap['@scope.block']);
+    const typeSpec = nodeMap['@scope.class'];
+    if (typeSpec) {
+      // Type declarations and functions share the type_parameters grammar.
+      // Either can shadow a file import throughout its body.
+      const claims = goFunctionTypeNameClaims(typeSpec);
+      if (claims) grouped[claims.name] = claims;
+    }
 
     if (grouped['@scope.function'] !== undefined) {
       // @scope.function captures function_declaration | method_declaration |

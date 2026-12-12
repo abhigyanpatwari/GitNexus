@@ -395,6 +395,22 @@
       "code": "typecheck",
       "message": "cannot call pointer method Pointer on V",
       "category": "error"
+    },
+    {
+      "file": "rejected.go",
+      "line": 5,
+      "column": 42,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on Address",
+      "category": "error"
+    },
+    {
+      "file": "rejected.go",
+      "line": 6,
+      "column": 44,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on Address",
+      "category": "error"
     }
   ],
   "go-module-visibility-excluded-importer": [
@@ -693,6 +709,16 @@
       "column": 66,
       "code": "typecheck",
       "message": "cannot use value (variable of type int) as Name value in argument to Name.Outer",
+      "category": "error"
+    }
+  ],
+  "go-selector-promotion": [
+    {
+      "file": "rejected/shadow.go",
+      "line": 7,
+      "column": 40,
+      "code": "typecheck",
+      "message": "foreign.Base is not a type",
       "category": "error"
     }
   ],

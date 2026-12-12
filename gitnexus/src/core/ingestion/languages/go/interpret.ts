@@ -83,12 +83,6 @@ function hasGoSpellingLineBreak(text: string): boolean {
 function bracketSuffix(text: string, keyStart: number, allowEmptyKey: boolean): string | undefined {
   const end = matchingGoDelimiter(text, keyStart - 1);
   if (text[end] !== ']' || (!allowEmptyKey && end === keyStart)) return undefined;
-  const suffix = text.slice(end + 1);
-  if (!suffix) return undefined;
-  // The direct map hook historically returns an empty element for a trailing
-  // horizontal space. A bare closing bracket (or final line break) has no value.
-  if (!suffix.trimStart())
-    return goLineTerminators.some((mark) => suffix.endsWith(mark)) ? undefined : '';
   const element = goElementSpelling(text, end + 1);
   if (!element) return undefined;
   return hasGoSpellingLineBreak(element) ? undefined : element.trimEnd();

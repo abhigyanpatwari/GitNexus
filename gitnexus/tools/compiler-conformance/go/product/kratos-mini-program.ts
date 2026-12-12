@@ -15,6 +15,10 @@ it('joins a typed Kratos registration to an imported request wrapper and its app
   });
   const { graph } = await runPipelineFromRepo(project, () => {});
   const post = 'Route:POST /v1/items';
+  assert.equal(
+    graph.getNode('Route:POST /v1/qualified')?.properties.handlerSymbolId,
+    'Function:handlers/list.go:NewItems',
+  );
   const get = 'Route:GET /v1/items';
   for (const route of [get, post]) {
     assert.equal(graph.getNode(route)?.properties.handlerSymbolId, 'Function:routes.go:makeList');

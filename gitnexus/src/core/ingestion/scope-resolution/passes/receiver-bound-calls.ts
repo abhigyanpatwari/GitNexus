@@ -221,10 +221,11 @@ function lastTopLevelDot(text: string): number {
  *  Undefined when a step has no element route. A chain without trailing index
  *  steps returns `returned` unchanged. */
 function elementAfterTrailingIndexSteps(
-  returned: string,
+  returned: string | undefined,
   receiverChain: ReferenceSite['receiverChain'],
   elementTypeOf: ScopeResolver['elementTypeOf'],
 ): string | undefined {
+  if (returned === undefined) return undefined;
   const steps = decodeReceiverChain(receiverChain)?.steps ?? [];
   let type: string | undefined = returned;
   for (let i = steps.length - 1; i >= 0 && steps[i]!.kind === 'index'; i--) {
@@ -2006,10 +2007,21 @@ function emitReceiverBoundCallsInPass(
       // A compound receiver and a local bound to the same chain have the same
       // member, overload and interface-dispatch semantics (#1756, #2813, #2832).
       // Fan-out uses the folded receiver type and its primary edge's confidence.
-      const emitFoldedMember = (owner: SymbolDefinition, spelling: string | undefined): boolean => {
+      const emitFoldedMember = (
+        owner: SymbolDefinition,
+        spelling: string | undefined,
+        addressable?: boolean,
+      ): boolean => {
+        const memberSite =
+          addressable === false
+            ? {
+                ...site,
+                explicitReceiver: { ...site.explicitReceiver, addressable: false as const },
+              }
+            : site;
         const languageResolution =
           provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
-            ? provider.resolveReceiverMember?.(owner, memberName, site, scopes, model)
+            ? provider.resolveReceiverMember?.(owner, memberName, memberSite, scopes, model)
             : undefined;
         if (suppressProviderResult(languageResolution, site, parsed.filePath)) return true;
         providerSelectedMember = languageResolution?.kind === 'resolved';
@@ -2408,14 +2420,14 @@ function emitReceiverBoundCallsInPass(
         // its result: one `elementTypeOf` peel per step, or no type at all.
         const declaredReturn =
           returned === undefined ? undefined : (returned.declaredSpelling ?? returned.rawName);
-        const producedSpelling =
-          declaredReturn === undefined
-            ? undefined
-            : elementAfterTrailingIndexSteps(
-                declaredReturn,
-                site.receiverChain,
-                provider.elementTypeOf,
-              );
+        const projection = returned && producer?.projectIndexedResult?.(returned);
+        const producedSpelling = producer?.projectIndexedResult
+          ? projection?.spelling
+          : elementAfterTrailingIndexSteps(
+              declaredReturn,
+              site.receiverChain,
+              provider.elementTypeOf,
+            );
         // A peeled dotted element (`Outer.Inner[]` → `Outer.Inner`) is a
         // qualified spelling written where the return type was declared, so it
         // takes the provider's qualified route from that declaration, exactly as
@@ -2510,7 +2522,7 @@ function emitReceiverBoundCallsInPass(
         if (
           resolved !== undefined &&
           currentClass !== undefined &&
-          emitFoldedMember(currentClass, resolved.declaredSpelling)
+          emitFoldedMember(currentClass, resolved.declaredSpelling, projection?.addressable)
         ) {
           continue;
         }

@@ -2071,7 +2071,17 @@ export interface ScopeResolver {
   readonly receiverCallSite?: (
     callsite: ReferenceSite,
     scopes: ScopeResolutionIndexes,
-  ) => { readonly name: string; readonly range: ReferenceSite['atRange'] } | undefined;
+  ) =>
+    | {
+        readonly name: string;
+        readonly range: ReferenceSite['atRange'];
+        /** A provider with exact subscript evidence can project a selected result
+         * even when the call has no base receiver for the shared chain codec. */
+        readonly projectIndexedResult?: (
+          result: TypeRef,
+        ) => { spelling: string; addressable: boolean } | undefined;
+      }
+    | undefined;
 
   /** Resolve an unqualified call before implicit-receiver owner pruning.
    * Undefined declines handling; every returned result is authoritative and

@@ -209,7 +209,8 @@ function indexedAddress(current: ReceiverAddress): ReceiverAddress | undefined {
   const element = goIndexedElementType(spelling);
   if (!element) return undefined;
   // Slice elements are addressable. Array elements inherit the array's addressability.
-  const unaddressable = /^map\s*\[/.test(spelling) || (!spelling.startsWith('[]') && lacksAddress);
+  const inheritsAddress = spelling.startsWith('[') && !/^\[\s*\]/.test(spelling);
+  const unaddressable = /^map\s*\[/.test(spelling) || (inheritsAddress && lacksAddress);
   return {
     binding: { ...binding, rawName: normalizeGoReturnType(element), declaredSpelling: element },
     lacksAddress: unaddressable && !element.startsWith('*'),
@@ -232,6 +233,18 @@ function fieldAddress(
   // An explicit pointer field and a promotion through an embedded pointer both supply a dereference.
   const pointer = (binding.declaredSpelling ?? binding.rawName).startsWith('*');
   return { binding, lacksAddress: current.lacksAddress && !field.indirect && !pointer };
+}
+
+/** Function results start as temporary values. Indexing a slice or a
+ * pointer to an array can supply an address even when its source cannot. */
+export function projectGoIndexedResult(binding: TypeRef, depth: number) {
+  let result: ReceiverAddress | undefined = { binding, lacksAddress: true };
+  for (let i = 0; i < depth && result; i++) result = indexedAddress(result);
+  if (!result) return undefined;
+  return {
+    spelling: result.binding.declaredSpelling ?? result.binding.rawName,
+    addressable: !result.lacksAddress,
+  };
 }
 
 function mapElementLacksAddress(

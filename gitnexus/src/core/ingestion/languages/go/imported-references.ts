@@ -108,6 +108,8 @@ function qualifiedEmbed(
 ): ReferenceSite | undefined {
   if (site.kind !== 'inherits' || !site.rawQualifiedName) return undefined;
   const qualifier = site.rawQualifiedName.split('.', 1)[0].trim();
+  if (isNamespaceNameShadowed(qualifier, site.inScope, indexes, false, site.atRange))
+    return { ...site, unresolvedInheritanceBase: true };
   const files = targets.get(qualifier);
   const base =
     files && goNamespaceFilesAreUnique(indexes, files) && isExportedGoName(site.name)

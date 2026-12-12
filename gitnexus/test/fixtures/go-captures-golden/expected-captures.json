@@ -93,7 +93,7 @@
   },
   "go-constructor-type-inference/models/user.go": {
     "captureGroups": 12,
-    "digest": "11b64a43661a469adc9b070cba520618ce487bbbd58e331db3dce97930f6906a"
+    "digest": "cb70f40a3126ac5d224266461633ebef2d11388bedbc74361c9c49b3cd15de13"
   },
   "go-deep-field-chain/cmd/main.go": {
     "captureGroups": 14,
@@ -385,7 +385,7 @@
   },
   "go-qualified-base/base/base.go": {
     "captureGroups": 17,
-    "digest": "9130b5df9871611f0f28e86b7a78219da44c08eb244abc4f45e2aa3b45bfa588"
+    "digest": "59788553fcd08073c28b1961ce577804f90d45396f9119a11a976560216c81f2"
   },
   "go-qualified-base/consumers/local.go": {
     "captureGroups": 20,

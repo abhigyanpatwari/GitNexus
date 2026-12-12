@@ -1,8 +1,9 @@
 import type Parser from 'tree-sitter';
-import { GoRouteBindings } from './route-bindings.js';
+import { GoRouteBindings, type GoRouteBinding } from './route-bindings.js';
+import { handlerDesignator } from '../../route-extractors/go-gin-echo.js';
 import { stringLiteral } from '../../route-extractors/go-shared.js';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
-import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
+import type { ExtractedDecoratorRoute, RouteHandlerReceiver } from '../../workers/parse-worker.js';
 
 const verbs = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
@@ -19,6 +20,7 @@ export function extractKratosRoutes(tree: Parser.Tree, filePath: string, lineOff
   if (!transport) return [];
   const alias = transport.childForFieldName('name')?.text ?? 'http';
   const bindings = new GoRouteBindings(tree.rootNode);
+  const hints = new Map<GoRouteBinding, RouteHandlerReceiver | undefined>();
   const routes: ExtractedDecoratorRoute[] = [];
   for (const call of tree.rootNode.descendantsOfType('call_expression')) {
     const selector = call.childForFieldName('function');
@@ -58,8 +60,7 @@ export function extractKratosRoutes(tree: Parser.Tree, filePath: string, lineOff
       decoratorName: verb,
       source: 'kratos-route',
       lineNumber: call.startPosition.row + lineOffset + 1,
-      ...(handler?.type === 'identifier' &&
-        !bindings.lookup(handler) && { handlerName: handler.text }),
+      ...(handler && handlerDesignator(handler, bindings, hints)),
     });
   }
   return routes;

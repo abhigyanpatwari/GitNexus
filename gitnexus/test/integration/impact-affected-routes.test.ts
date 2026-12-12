@@ -35,6 +35,7 @@ const SEED = [
   `CREATE (m:Method {id:'${HANDLER}', name:'UnfinalizeRoundHandle', filePath:'router/match_handler.go', startLine:4, endLine:7, isExported:true, content:'', description:''})`,
   `CREATE (r:Route {id:'${ROUTE}', name:'/api/v1/admin/seasons/:seasonId/rounds/:roundId/unfinalize', filePath:'router/router.go', method:'POST', handlerSymbolId:'${HANDLER}'})`,
   `MATCH (a:Method {id:'${HANDLER}'}), (b:Method {id:'${SERVICE}'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:0.9, step:0}]->(b)`,
+  `MATCH (h:Method {id:'${HANDLER}'}) CREATE (h)-[:CodeRelation {type:'CALLS', confidence:1.0, step:0}]->(h)`,
   `MATCH (a:Method {id:'${HANDLER}'}), (r:Route {id:'${ROUTE}'}) CREATE (a)-[:CodeRelation {type:'HANDLES_ROUTE', confidence:1.0, reason:'gin-route', step:0}]->(r)`,
   `MATCH (f:File {id:'File:client.js'}), (r:Route {id:'${ROUTE}'}) CREATE (f)-[:CodeRelation {type:'FETCHES', confidence:1.0, reason:'fetch-url-match|via:Function:client.js:request', step:0}]->(r)`,
 ];
@@ -55,7 +56,7 @@ withTestLbugDB(
       expect(result.indirectConsumers).toEqual([{ name: 'load', file: 'page.js', via: 'request' }]);
     });
 
-    it('reads HTTP consumers for a changed handler and a changed callee', async () => {
+    it('reports a recursive handler once alongside its changed callee', async () => {
       const { consumers: result, truncated } = await changedRouteConsumers(
         handle.repoId,
         [SERVICE, HANDLER],

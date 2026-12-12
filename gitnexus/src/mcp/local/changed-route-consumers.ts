@@ -22,7 +22,10 @@ async function findRouteConsumers(
 ): Promise<ConsumerRow[]> {
   const changed = direct ? 'h' : 's';
   const path = direct ? '' : "MATCH (h)-[c:CodeRelation {type:'CALLS'}]->(s)";
-  const relevant = direct ? '' : ' AND (c.reason IS NULL OR c.reason <> $fallback)';
+  // A recursive call is already covered by the direct handler query.
+  const relevant = direct
+    ? ''
+    : ' AND s.id <> h.id AND (c.reason IS NULL OR c.reason <> $fallback)';
   const found = await executeParameterized(
     repoId,
     `

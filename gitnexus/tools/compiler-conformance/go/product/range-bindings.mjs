@@ -98,7 +98,8 @@ test('indexing peels one bracketed type and preserves its element spelling', () 
   }
   assert.equal(goMapValueType('map[]Item'), undefined);
   assert.equal(goMapValueType('map[Key]'), undefined);
-  assert.equal(goMapValueType('map[Key]\t'), '');
+  assert.equal(goMapValueType('map[Key]\t'), undefined);
+  assert.equal(goMapValueType('map[Key]   '), undefined);
   assert.equal(goMapValueType('map[Key]\n'), undefined);
   assert.equal(normalizeGoTypeName('map[Key] /* result */ Item'), 'Item');
 });
