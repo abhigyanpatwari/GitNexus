@@ -1,11 +1,11 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo } from 'react';
 import { Heart } from '@/lib/lucide-icons';
 import { useAppState } from '../hooks/useAppState';
 import { useTranslation } from 'react-i18next';
 import { translateProgressMessage } from '../i18n/progress';
 
 export const StatusBar = () => {
-  const { graph, graphMode, progress, queryReadiness } = useAppState();
+  const { graph, graphMode, progress } = useAppState();
   const { t } = useTranslation(['common', 'graph']);
 
   const nodeCount = graph?.nodes.length ?? 0;
@@ -28,46 +28,27 @@ export const StatusBar = () => {
     return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0];
   }, [graph]);
 
-  let leftStatus: ReactNode = null;
-  if (progress && progress.phase !== 'complete') {
-    leftStatus = (
-      <>
-        <div className="h-1 w-28 overflow-hidden rounded-full bg-elevated">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-accent to-node-interface transition-all duration-300"
-            style={{ width: `${progress.percent}%` }}
-          />
-        </div>
-        <span>{translateProgressMessage(progress.message, t)}</span>
-      </>
-    );
-  } else if (graph && queryReadiness === 'ready') {
-    leftStatus = (
-      <div className="flex items-center gap-1.5" data-testid="status-ready">
-        <span className="h-1.5 w-1.5 rounded-full bg-node-function" />
-        <span>{t('common:progress.ready')}</span>
-      </div>
-    );
-  } else if (graph) {
-    leftStatus = (
-      <div
-        className="flex items-center gap-1.5 text-amber-400"
-        data-testid={`status-query-${queryReadiness}`}
-      >
-        <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-        <span>
-          {queryReadiness === 'checking'
-            ? t('graph:queryFab.checkingReadiness')
-            : t('graph:queryFab.unavailable')}
-        </span>
-      </div>
-    );
-  }
-
   return (
     <footer className="flex items-center justify-between border-t border-dashed border-border-subtle bg-deep px-5 py-2 text-[11px] text-text-muted">
       {/* Left - Status */}
-      <div className="flex items-center gap-4">{leftStatus}</div>
+      <div className="flex items-center gap-4">
+        {progress && progress.phase !== 'complete' ? (
+          <>
+            <div className="h-1 w-28 overflow-hidden rounded-full bg-elevated">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-accent to-node-interface transition-all duration-300"
+                style={{ width: `${progress.percent}%` }}
+              />
+            </div>
+            <span>{translateProgressMessage(progress.message, t)}</span>
+          </>
+        ) : (
+          <div className="flex items-center gap-1.5" data-testid="status-ready">
+            <span className="h-1.5 w-1.5 rounded-full bg-node-function" />
+            <span>{t('common:progress.ready')}</span>
+          </div>
+        )}
+      </div>
 
       {/* Center - Sponsor */}
       <a

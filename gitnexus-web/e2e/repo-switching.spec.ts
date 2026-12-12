@@ -171,15 +171,6 @@ test.describe('Windows path normalization', () => {
         }),
       }),
     );
-    // A Windows server resolves its own repoPath; this POSIX backend cannot, so
-    // map that identity back to the registered repo. Any other identity passes
-    // through unchanged and still fails the readiness check.
-    await page.route(/\/api\/query$/, (route) => {
-      const body = route.request().postDataJSON() as { repo?: string };
-      return route.continue({
-        postData: JSON.stringify(body.repo === windowsPath ? { ...body, repo: repoName } : body),
-      });
-    });
 
     await page.goto(`/?server=${encodeURIComponent(BACKEND_URL)}`);
 

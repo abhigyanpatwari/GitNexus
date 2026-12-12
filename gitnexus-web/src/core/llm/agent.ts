@@ -47,7 +47,6 @@ import {
   normalizeMessageContent,
   normalizeToolCalls,
 } from './deepseek-chat-model';
-import { debugLog } from '../../lib/debug';
 
 /**
  * System prompt for the Graph RAG agent
@@ -171,9 +170,6 @@ BAD:  A[User's Data] --> B(Process & Save)
 GOOD: A["User Data"] --> B["Process and Save"]
 `;
 
-// These Claude models reject a non-default temperature, and saved settings carry 0.1.
-const CLAUDE_WITHOUT_TEMPERATURE = /^claude-(opus-4-[78]|opus-5|sonnet-5|haiku-5|fable-5|mythos)/;
-
 export const createChatModel = (config: ProviderConfig): BaseChatModel => {
   switch (config.provider) {
     case 'openai': {
@@ -224,9 +220,7 @@ export const createChatModel = (config: ProviderConfig): BaseChatModel => {
       return new ChatAnthropic({
         anthropicApiKey: anthropicConfig.apiKey,
         model: anthropicConfig.model,
-        ...(CLAUDE_WITHOUT_TEMPERATURE.test(anthropicConfig.model)
-          ? {}
-          : { temperature: anthropicConfig.temperature ?? 0.1 }),
+        temperature: anthropicConfig.temperature ?? 0.1,
         maxTokens: anthropicConfig.maxTokens ?? 8192,
         streaming: true,
       });
@@ -250,11 +244,14 @@ export const createChatModel = (config: ProviderConfig): BaseChatModel => {
     case 'openrouter': {
       const openRouterConfig = config as OpenRouterConfig;
 
-      debugLog('llm', 'OpenRouter config:', {
-        hasApiKey: !!openRouterConfig.apiKey,
-        model: openRouterConfig.model,
-        baseUrl: openRouterConfig.baseUrl,
-      });
+      // Debug logging
+      if (import.meta.env.DEV) {
+        console.log('🌐 OpenRouter config:', {
+          hasApiKey: !!openRouterConfig.apiKey,
+          model: openRouterConfig.model,
+          baseUrl: openRouterConfig.baseUrl,
+        });
+      }
 
       if (!openRouterConfig.apiKey || openRouterConfig.apiKey.trim() === '') {
         throw new Error('OpenRouter API key is required but was not provided');
@@ -396,7 +393,10 @@ export const createGraphRAGAgent = (
       ? `${BASE_SYSTEM_PROMPT}${CHAT_ONLY_PROMPT_NOTE}`
       : BASE_SYSTEM_PROMPT;
 
-  debugLog('agent', 'system prompt:\n', systemPrompt);
+  // Log the full prompt for debugging
+  if (import.meta.env.DEV) {
+    console.log('🤖 AGENT SYSTEM PROMPT:\n', systemPrompt);
+  }
 
   const agent = createReactAgent({
     llm: model as any,
@@ -540,15 +540,12 @@ export async function* streamAgentResponse(
         data = event;
       }
 
-      // Kept behind the DEV check so production skips the per-event field reads.
+      // DEBUG: Enhanced logging
       if (import.meta.env.DEV) {
         const msgType = (mode === 'messages' && data?.[0]?._getType?.()) || 'n/a';
         const hasContent = mode === 'messages' && data?.[0]?.content;
         const hasToolCalls = mode === 'messages' && data?.[0]?.tool_calls?.length > 0;
-        debugLog(
-          'stream',
-          `[${mode}] type:${msgType} content:${!!hasContent} tools:${hasToolCalls}`,
-        );
+        console.log(`🔄 [${mode}] type:${msgType} content:${!!hasContent} tools:${hasToolCalls}`);
       }
       // Handle 'messages' mode - token-by-token streaming
       if (mode === 'messages') {
@@ -713,7 +710,10 @@ export async function* streamAgentResponse(
       return;
     }
 
-    debugLog('stream', 'stream completed normally, yielding done');
+    // DEBUG: Stream completed normally
+    if (import.meta.env.DEV) {
+      console.log('✅ Stream completed normally, yielding done');
+    }
 
     yield {
       type: 'done',

@@ -45,16 +45,6 @@ const mergeMiniMaxSettings = (
   return merged;
 };
 
-// Former defaults that are saved in existing browsers and no longer served.
-const RETIRED_GEMINI_DEFAULT = 'gemini-2.0-flash';
-const RETIRED_ANTHROPIC_DEFAULT = 'claude-sonnet-4-20250514';
-
-const replaceRetiredModel = <T extends { model?: string }>(
-  settings: T,
-  retired: string,
-  replacement?: string,
-): T => (settings.model === retired ? { ...settings, model: replacement } : settings);
-
 const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings => ({
   ...DEFAULT_LLM_SETTINGS,
   ...parsed,
@@ -66,22 +56,14 @@ const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings =>
     ...DEFAULT_LLM_SETTINGS.azureOpenAI,
     ...parsed?.azureOpenAI,
   },
-  gemini: replaceRetiredModel(
-    {
-      ...DEFAULT_LLM_SETTINGS.gemini,
-      ...parsed?.gemini,
-    },
-    RETIRED_GEMINI_DEFAULT,
-    DEFAULT_LLM_SETTINGS.gemini?.model,
-  ),
-  anthropic: replaceRetiredModel(
-    {
-      ...DEFAULT_LLM_SETTINGS.anthropic,
-      ...parsed?.anthropic,
-    },
-    RETIRED_ANTHROPIC_DEFAULT,
-    DEFAULT_LLM_SETTINGS.anthropic?.model,
-  ),
+  gemini: {
+    ...DEFAULT_LLM_SETTINGS.gemini,
+    ...parsed?.gemini,
+  },
+  anthropic: {
+    ...DEFAULT_LLM_SETTINGS.anthropic,
+    ...parsed?.anthropic,
+  },
   ollama: {
     ...DEFAULT_LLM_SETTINGS.ollama,
     ...parsed?.ollama,
@@ -461,9 +443,14 @@ export const getAvailableModels = (provider: LLMProvider): string[] => {
       // Azure models depend on deployment, so we show common ones
       return ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-4', 'gpt-35-turbo'];
     case 'gemini':
-      return ['gemini-3.6-flash', 'gemini-3.8-flash'];
+      return ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-1.0-pro'];
     case 'anthropic':
-      return ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-4-5'];
+      return [
+        'claude-sonnet-4-20250514',
+        'claude-3-5-sonnet-20241022',
+        'claude-3-5-haiku-20241022',
+        'claude-3-opus-20240229',
+      ];
     case 'ollama':
       return ['llama3.2', 'llama3.1', 'mistral', 'codellama', 'deepseek-coder'];
     case 'minimax':

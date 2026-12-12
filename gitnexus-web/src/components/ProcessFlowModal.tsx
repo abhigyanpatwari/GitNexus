@@ -11,10 +11,6 @@ import mermaid from 'mermaid';
 import DOMPurify from 'dompurify';
 import { ProcessData, generateProcessMermaid } from '../lib/mermaid-generator';
 
-/** What the modal draws and copies: a diagram from chat keeps the AI's own code. */
-const mermaidSource = (process: ProcessData): string =>
-  process.rawMermaid || generateProcessMermaid(process);
-
 interface ProcessFlowModalProps {
   process: ProcessData | null;
   onClose: () => void;
@@ -152,33 +148,31 @@ export const ProcessFlowModal = ({
 
   // Render mermaid diagram
   useEffect(() => {
-    const diagram = diagramRef.current;
-    if (!process || !diagram) return;
-
-    // A pending render may finish after the modal closes or switches diagrams.
-    let active = true;
+    if (!process || !diagramRef.current) return;
 
     const renderDiagram = async () => {
       try {
-        const mermaidCode = mermaidSource(process);
+        // Check if we have raw mermaid code (from AI chat) or need to generate it
+        const mermaidCode = process.rawMermaid
+          ? process.rawMermaid
+          : generateProcessMermaid(process);
         const id = `mermaid-${Date.now()}`;
 
         // Clear previous content
-        diagram.replaceChildren();
+        diagramRef.current!.innerHTML = '';
 
         const { svg } = await mermaid.render(id, mermaidCode);
-        if (!active) return;
-        diagram.innerHTML = DOMPurify.sanitize(svg, {
+        if (!diagramRef.current) return;
+        diagramRef.current!.innerHTML = DOMPurify.sanitize(svg, {
           USE_PROFILES: { svg: true, svgFilters: true },
           ADD_TAGS: ['foreignObject'],
         });
       } catch (error) {
-        if (!active) return;
         console.error('Mermaid render error:', error);
         const errorMessage = error instanceof Error ? error.message : String(error);
         const isSizeError = errorMessage.includes('Maximum') || errorMessage.includes('exceeded');
 
-        diagram.innerHTML = `
+        diagramRef.current!.innerHTML = `
           <div class="text-center p-8">
             <div class="text-red-400 text-sm font-medium mb-2">
               ${isSizeError ? t('graph:processFlow.diagramTooLarge') : t('graph:processFlow.renderError')}
@@ -195,10 +189,7 @@ export const ProcessFlowModal = ({
       }
     };
 
-    void renderDiagram();
-    return () => {
-      active = false;
-    };
+    renderDiagram();
   }, [process, t]);
 
   // Close on escape
@@ -223,7 +214,8 @@ export const ProcessFlowModal = ({
   // Copy mermaid code to clipboard
   const handleCopyMermaid = useCallback(async () => {
     if (!process) return;
-    await navigator.clipboard.writeText(mermaidSource(process));
+    const mermaidCode = generateProcessMermaid(process);
+    await navigator.clipboard.writeText(mermaidCode);
   }, [process]);
 
   // Focus in graph

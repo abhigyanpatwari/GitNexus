@@ -6,7 +6,6 @@
  */
 
 import { useState, useMemo, useCallback, useEffect } from 'react';
-import { escapeCypherString } from 'gitnexus-shared';
 import { useTranslation } from 'react-i18next';
 import {
   GitBranch,
@@ -112,7 +111,7 @@ export const ProcessesPanel = () => {
       // Optimization: Fetch all steps in one query if possible
       const allStepsQuery = `
                 MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
-                WHERE p.id IN [${allProcessIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
+                WHERE p.id IN [${allProcessIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',')}]
                 RETURN s.id AS id, s.name AS name, s.filePath AS filePath, r.step AS stepNumber
             `;
 
@@ -138,8 +137,8 @@ export const ProcessesPanel = () => {
         // Batch query if too many steps
         const edgesQuery = `
                     MATCH (from)-[r:CodeRelation {type: 'CALLS'}]->(to)
-                    WHERE from.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
-                      AND to.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
+                    WHERE from.id IN [${stepIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',')}]
+                      AND to.id IN [${stepIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',')}]
                     RETURN from.id AS fromId, to.id AS toId, r.type AS type
                 `;
 
@@ -185,7 +184,7 @@ export const ProcessesPanel = () => {
       try {
         // Query for process steps
         const stepsQuery = `
-        MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${escapeCypherString(processId)}'})
+        MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${processId.replace(/'/g, "''")}'})
         RETURN s.id AS id, s.name AS name, s.filePath AS filePath, r.step AS stepNumber
         ORDER BY r.step
       `;
@@ -207,8 +206,8 @@ export const ProcessesPanel = () => {
         if (stepIds.length > 0) {
           const edgesQuery = `
           MATCH (from)-[r:CodeRelation {type: 'CALLS'}]->(to)
-          WHERE from.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
-            AND to.id IN [${stepIds.map((id) => `'${escapeCypherString(id)}'`).join(',')}]
+          WHERE from.id IN [${stepIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',')}]
+            AND to.id IN [${stepIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',')}]
           RETURN from.id AS fromId, to.id AS toId, r.type AS type
         `;
 
@@ -276,7 +275,7 @@ export const ProcessesPanel = () => {
       setLoadingProcess(processId);
       try {
         const stepsQuery = `
-                MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${escapeCypherString(processId)}'})
+                MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${processId.replace(/'/g, "''")}'})
                 RETURN s.id AS id
             `;
         const stepsResult = await runQuery(stepsQuery);

@@ -94,7 +94,7 @@ describe('folder upload', () => {
     expect(streamAnalyzeProgress).not.toHaveBeenCalled();
     expect(cancelAnalyze).toHaveBeenCalledWith('job-1');
     // The GitHub form is clean and submittable (phase back to 'input').
-    expect(screen.getByLabelText('GitHub Repository URL')).toBeEnabled();
+    expect(screen.getByRole('textbox')).toBeEnabled();
     expect(screen.queryByTestId('upload-progress')).not.toBeInTheDocument();
   });
 
@@ -113,7 +113,7 @@ describe('folder upload', () => {
 
     expect(screen.queryByText('Request aborted')).not.toBeInTheDocument();
     expect(screen.queryByText('The operation was aborted.')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('GitHub Repository URL')).toBeEnabled();
+    expect(screen.getByRole('textbox')).toBeEnabled();
   });
 
   it('a same-tab click does not abort the in-flight upload', async () => {
@@ -196,7 +196,7 @@ describe('folder upload', () => {
 describe('URL analyze', () => {
   function startGithubAnalyze() {
     render(<RepoAnalyzer variant="onboarding" onComplete={vi.fn()} />);
-    fireEvent.change(screen.getByLabelText('GitHub Repository URL'), {
+    fireEvent.change(screen.getByRole('textbox'), {
       target: { value: 'https://github.com/owner/repo' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Analyze Repository/ }));
