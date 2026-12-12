@@ -29,9 +29,14 @@ const checks = new WeakMap<ScopeResolutionIndexes, SubscriptCheck>();
 const NOMINAL_RESULT = new RegExp(String.raw`^${SWIFT_TYPE_IDENT}(?:\.${SWIFT_TYPE_IDENT})*$`, 'u');
 
 // Platform-sized integers use the native target when the workspace supplies no target triple.
-const NATIVE_INTEGER_WIDTH = new Set<string>(['ia32', 'arm', 'mips', 'mipsel', 'ppc', 's390']).has(
-  process.arch,
-)
+export const NATIVE_INTEGER_WIDTH = new Set<string>([
+  'ia32',
+  'arm',
+  'mips',
+  'mipsel',
+  'ppc',
+  's390',
+]).has(process.arch)
   ? 32
   : 64;
 

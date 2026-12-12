@@ -2,6 +2,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
 import {
   CONDITION_BINDING_NODE_TYPES,
+  adjacentToken,
   binderNamed,
   conditionBinderOf,
   declaredName,
@@ -281,16 +282,18 @@ export function swiftInitializerType(value: SyntaxNode | null): WrittenType | un
 export function conditionInitializer(
   bound: SyntaxNode,
 ): { value: SyntaxNode; unwrap: boolean; annotation?: SyntaxNode } | undefined {
-  const pattern = bound.previousSibling;
   if (!bound.parent || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return undefined;
+  const pattern = adjacentToken(bound, 'previousSibling');
   if (pattern?.type !== 'value_binding_pattern') return undefined;
-  const annotation = bound.nextSibling?.type === 'type_annotation' ? bound.nextSibling : undefined;
-  const after = annotation ? annotation.nextSibling : bound.nextSibling;
+  const next = adjacentToken(bound, 'nextSibling');
+  const annotation = next?.type === 'type_annotation' ? next : undefined;
+  const after = annotation ? adjacentToken(annotation, 'nextSibling') : next;
   const optionalPattern = after?.type === '?';
-  const assign = optionalPattern ? after?.nextSibling : after;
-  const isCase = pattern.previousSibling?.type === 'case';
-  if (assign?.type === '=' && assign.nextSibling) {
-    return { value: assign.nextSibling, unwrap: optionalPattern || !isCase, annotation };
+  const assign = optionalPattern ? adjacentToken(after, 'nextSibling') : after;
+  const isCase = adjacentToken(pattern, 'previousSibling')?.type === 'case';
+  if (assign?.type === '=') {
+    const value = adjacentToken(assign, 'nextSibling');
+    return value ? { value, unwrap: optionalPattern || !isCase, annotation } : undefined;
   }
   const shorthand = !isCase && [',', '{', 'else'].includes(assign?.type ?? '');
   return shorthand ? { value: bound, unwrap: true } : undefined;

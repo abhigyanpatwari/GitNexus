@@ -6,7 +6,7 @@ export const CONDITION_BINDING_NODE_TYPES = new Set([
   'while_statement',
 ]);
 
-function adjacentToken(node: SyntaxNode, direction: 'nextSibling' | 'previousSibling') {
+export function adjacentToken(node: SyntaxNode, direction: 'nextSibling' | 'previousSibling') {
   let token = node[direction];
   while (token?.type === 'comment' || token?.type === 'multiline_comment') token = token[direction];
   return token;

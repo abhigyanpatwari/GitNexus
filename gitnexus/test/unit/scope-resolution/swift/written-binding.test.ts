@@ -3,9 +3,17 @@ import { SupportedLanguages } from '../../../../src/config/supported-languages.j
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { getProvider } from '../../../../src/core/ingestion/languages/index.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
-import { qualifySwiftArrayBindings } from '../../../../src/core/ingestion/languages/swift/array-identity.js';
-import { normalizeSwiftTypeName } from '../../../../src/core/ingestion/languages/swift/interpret.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
+import {
+  qualifySwiftArrayBindings,
+  swiftArrayDeclarations,
+} from '../../../../src/core/ingestion/languages/swift/array-identity.js';
+import {
+  normalizeSwiftTypeName,
+  swiftElementType,
+} from '../../../../src/core/ingestion/languages/swift/interpret.js';
 import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
+import { swiftOptionalIndexAllowed } from '../../../../src/core/ingestion/languages/swift/optional-index.js';
 import { swiftInitializerType } from '../../../../src/core/ingestion/languages/swift/binding-initializer.js';
 
 function initializer(source: string, declaration: string): string | undefined {
@@ -28,6 +36,132 @@ it('preserves the qualification of a function result inside an array', () => {
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
   'Swift written initializer types',
   () => {
+    it('records each one-index overload at its own line and access level', () => {
+      const root = getSwiftParser().parse(`public extension Array {
+  private subscript(_ i: Int) -> Int { 0 }
+  subscript(_ i: Int, by step: Int) -> Int { 0 }
+  internal subscript(_ i: Int, by step: Int /* step */ = 1) -> Int { 0 }
+  subscript(label i: Int) -> Int { 0 }
+  subscript(i: Int, extra: Int...) -> Int { 0 }
+}`).rootNode;
+      expect(root.hasError).toBe(false);
+      expect(swiftArrayDeclarations(root).map(({ access, line }) => [access, line])).toEqual([
+        ['private', 2],
+        ['internal', 4],
+        ['public', 6],
+      ]);
+    });
+
+    it.each([
+      ['[Int]?', 'items?[0]', true],
+      ['Array<Int>?', 'items![0]', true],
+      ['Optional<[Int]>', 'items?[0]', true],
+      ['Swift.Optional<Array<Int>>', 'items?[0]', true],
+      ['[Int]?', 'items[0]', false],
+      ['[Int]??', 'items?[0]', false],
+      ['[Int]??', 'items![0]', false],
+      ['[Int]??', '(items!)![0]', true],
+      ['[Int]???', '(items!)![0]', false],
+      ['[Int]?', '(items!)![0]', false],
+      ['Optional<Optional<[Int]>>', 'items?[0]', false],
+    ] as const)('checks the optional container %s at %s', (type, access, allowed) => {
+      const source = `func read(_ items: ${type}) { _ = ${access} }`;
+      const root = getSwiftParser().parse(source).rootNode;
+      const [subscript] = root.descendantsOfType('call_expression');
+      expect(subscript?.text).toBe(access);
+      expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
+    });
+
+    it.each([
+      ['[Item]??', 'xs!![0].marker()', true],
+      ['[Item]??', 'xs??[0].marker()', true],
+      ['Array<Item>??', 'xs!?[0].marker()', true],
+      ['Optional<Optional<[Item]>>', 'xs!![0].marker()', true],
+      ['[Item]??', 'xs ?? [0].marker()', false],
+      ['[Item]??', 'xs!![0...1].marker()', false],
+      ['[Item]??', 'xs!![0,1].marker()', false],
+      ['[Item]??', 'xs!![offset].marker()', false],
+      ['[Item]???', 'xs!![0].marker()', false],
+      ['[Item]?', 'xs!![0].marker()', false],
+      ['[Item?]??', 'xs!![0].marker()', false],
+    ] as const)('recovers only a complete index on %s in %s', (type, access, valid) => {
+      const source = `func f(label xs: ${type}) { ${access} }`;
+      const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      const marker = file?.referenceSites.find((site) => site.name === 'marker');
+      expect(marker).toBeDefined();
+      const chain = decodeReceiverChain(marker?.receiverChain);
+      if (valid) {
+        expect(chain).toMatchObject({
+          baseReceiverName: 'xs',
+          steps: [{ kind: 'index' }],
+          truncated: false,
+        });
+      } else {
+        expect(chain).toBeUndefined();
+      }
+    });
+
+    it.each([
+      ['let items: [Int: Other] = [:]', 'items[0]', false],
+      ['let items: [Other] = []', 'items[0]', true],
+      ['let items: ([Other]) = []', 'items[0]', true],
+      ['let items: ([Other], Int) = ([], 1)', 'items[0]', false],
+      ['let local: ([Other])? = nil', 'local[0]', false],
+      ['let local: ([Other]?) = nil', 'local[0]', false],
+      ['let local: [Other]? = nil', 'local[0]', false],
+      ['let local: [Other]? = nil', '(local)[0]', false],
+      ['let local: [Other]? = nil', 'local?[0]', true],
+      ['let local: [Other]? = nil', 'local![0]', true],
+      ['', 'self.rows[0]', false],
+      ['', 'rows[0]', false],
+      ['', 'self.rows?[0]', true],
+      ['', 'self.rows![0]', true],
+      ['let rows: [Guest] = []', 'rows[0]', true],
+      ['let rows: [Guest] = []', 'self.rows[0]', false],
+      ['', 'other.rows[0]', true],
+    ] as const)('checks the visible array for %s before %s', (declaration, access, allowed) => {
+      const source = `struct Host {
+        var rows: [Guest]?
+        func read(_ items: [Guest], other: Other) {
+          ${declaration}
+          _ = ${access}
+        }
+      }`;
+      const root = getSwiftParser().parse(source).rootNode;
+      expect(root.hasError).toBe(false);
+      const [subscript] = root.descendantsOfType('call_expression');
+      expect(subscript.text).toBe(access);
+      expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
+    });
+
+    it('retains the inner Array after one index on a variadic array parameter', () => {
+      const file = extractParsedFile(
+        getProvider(SupportedLanguages.Swift),
+        'func f(_ xs: Array<Item>...) { xs[0].marker() }',
+        'main.swift',
+      );
+      const binding = file?.scopes
+        .map((scope) => scope.typeBindings.get('xs'))
+        .find((ref) => ref !== undefined);
+      const parameter = binding?.declaredSpelling ?? binding?.rawName;
+      expect(parameter).toBe('[Array<Item>]');
+      const first = swiftElementType(parameter!, { kind: 'index' });
+      expect(first).toBe('Array<Item>');
+      expect(swiftElementType(first!, { kind: 'index' })).toBe('Item');
+    });
+
+    it('withholds array facts after a parse error even when names were recovered', () => {
+      const source = 'struct Item {}\nfunc read() { _ = 1 + }\nstruct Valid {}';
+      const file = 'Client/Incomplete.swift';
+      expect(getSwiftParser().parse(source).rootNode.hasError).toBe(true);
+      const provider = getProvider(SupportedLanguages.Swift);
+      extractParsedFile(provider, source, file);
+      const facts = provider.collectCaptureSideChannel?.(file);
+      expect(facts).toHaveProperty('nameFacts.declares');
+      expect(facts).not.toHaveProperty('nameFacts.unknown');
+      expect(facts).not.toHaveProperty('arrayDeclarations');
+    });
+
     it.each([
       ['', 'Other'],
       ['import Other\n', 'Other'],

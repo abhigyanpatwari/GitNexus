@@ -11,7 +11,11 @@ import {
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftConditionalLines, swiftInactiveLines } from './conditional-directive-preprocess.js';
 import { splitSwiftImport } from './import-decomposer.js';
-import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+import {
+  swiftArraySpelling,
+  swiftIndexedArraySpelling,
+  swiftOptionalSpelling,
+} from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
 
@@ -67,15 +71,34 @@ interface ArrayDeclaration {
   readonly line: number;
 }
 
-function hasIndexSubscript(node: SyntaxNode): boolean {
-  return (
-    node.childForFieldName('body')?.namedChildren.some((member) => {
-      if (member.type !== 'subscript_declaration') return false;
-      const first = member.namedChildren.find((child) => child.type === 'parameter');
-      const label = first?.childForFieldName('external_name')?.text;
-      return label === undefined || label === '_';
-    }) ?? false
+function omissible(parameter: SyntaxNode): boolean {
+  let token = parameter.nextSibling;
+  while (token?.type === 'comment' || token?.type === 'multiline_comment')
+    token = token.nextSibling;
+  return token?.type === '=' || parameter.children.some((part) => part.type === '...');
+}
+
+function unlabeled(parameter: SyntaxNode): boolean {
+  const label = parameter.childForFieldName('external_name')?.text;
+  return label === undefined || label === '_';
+}
+
+/** A single unlabeled index must supply every non-omissible parameter. */
+function hasIndexSubscript(member: SyntaxNode): boolean {
+  if (member.type !== 'subscript_declaration') return false;
+  const parameters = member.namedChildren.filter((child) => child.type === 'parameter');
+  const required = parameters.filter((parameter) => !omissible(parameter));
+  return required.length === 0
+    ? parameters.some(unlabeled)
+    : required.length === 1 && unlabeled(required[0]);
+}
+
+function subscriptAccess(member: SyntaxNode, extension: SyntaxNode): string {
+  const modifiers = member.namedChildren.find((child) => child.type === 'modifiers');
+  const access = modifiers?.namedChildren.find(
+    (part) => part.type === 'visibility_modifier' && !part.text.includes('('),
   );
+  return access?.text ?? swiftDeclaredAccess(extension);
 }
 
 /** `extension Swift.Array` names the standard type: the compiler keeps the standard
@@ -102,17 +125,22 @@ export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
   ])) {
     const extension = node.childForFieldName('declaration_kind')?.type === 'extension';
     const name = declarationName(node);
-    if (!name || (extension && !hasIndexSubscript(node))) continue;
+    if (!name) continue;
     const owner = node.parent;
-    declarations.push({
-      name,
-      kind: declarationKind(node, extension),
-      access: swiftDeclaredAccess(node),
-      line: node.startPosition.row + 1,
-      ...(owner !== null && owner.type !== 'source_file'
-        ? { scope: syntheticCapture('', owner, '').range }
-        : {}),
-    });
+    const sites = extension
+      ? (node.childForFieldName('body')?.namedChildren.filter(hasIndexSubscript) ?? [])
+      : [node];
+    for (const site of sites) {
+      declarations.push({
+        name,
+        kind: declarationKind(node, extension),
+        access: extension ? subscriptAccess(site, node) : swiftDeclaredAccess(node),
+        line: site.startPosition.row + 1,
+        ...(owner !== null && owner.type !== 'source_file'
+          ? { scope: syntheticCapture('', owner, '').range }
+          : {}),
+      });
+    }
   }
   return declarations;
 }
@@ -569,7 +597,9 @@ export function qualifySwiftArrayBindings(
       const written = ref.declaredSpelling;
       if (!written) return ref;
       const projection = ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element');
-      const array = swiftArraySpelling(projection ? written.slice(0, -'.Element'.length) : written);
+      const array = projection
+        ? swiftArraySpelling(written.slice(0, -'.Element'.length))
+        : swiftIndexedArraySpelling(written);
       if (!array) return optionalValue(ref, written);
       if (!array.arrayHead && !array.optionalHead) return ref;
       const wrapper = array.optionalHead;

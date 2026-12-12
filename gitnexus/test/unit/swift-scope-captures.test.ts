@@ -53,7 +53,7 @@ describe('Swift subscript receiver chains', () => {
   // the call stays a recorded unresolved receiver instead of vanishing.
   const chainOf = (statement: string): string | undefined =>
     emitSwiftScopeCaptures(
-      `func f(repos: [User], i: Int, byName: [String: User]) {\n    ${statement}\n}`,
+      `func f(repos: [User], maybe: [User]?, i: Int, byName: [String: User]) {\n    ${statement}\n}`,
       'chain.swift',
     ).find((capture) => capture['@reference.name']?.text === 'save')?.['@reference.receiver-chain']
       ?.text;
@@ -61,7 +61,8 @@ describe('Swift subscript receiver chains', () => {
   it.each([
     ['repos[0].save()', '2|repos|i'],
     ['repos[0x1].save()', '2|repos|i'],
-    ['repos?[0].save()', '2|repos|i'],
+    ['maybe?[0].save()', '2|maybe|i'],
+    ['repos?[0].save()', '2|repos|i|~'],
     ['repos[i].save()', '2|repos|i|~'],
     ['repos[keyPath: 0].save()', '2|repos|i|~'],
     ['repos[0, 1].save()', '2|repos|i|~'],
@@ -760,6 +761,22 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
     const source = `func f(_ items: [Item], _ guests: [Guest], _ pairs: [(Guest, Int)], _ pair: (Guest, Int), _ maybe: Guest?, _ optionals: [Guest?], _ any: Any, _ groups: [Guest], _ pools: [[Item]]) { ${statement} }`;
     const bound = bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern');
     expect(bound).toEqual([['pattern', type]]);
+  });
+
+  it.each([
+    ['[Guest]?', 'if let items = xs?.first { use(items) }', 'Guest'],
+    ['Optional<[Guest]>', 'if let items = xs?.last { use(items) }', 'Guest'],
+    ['[Guest?]?', 'if let items = xs?.first { use(items) }', 'Guest?'],
+    ['[Guest]?', 'guard let items = xs!.last else { return }; use(items)', 'Guest'],
+    ['[Guest]?', 'xs?.forEach { items in use(items) }', 'Guest'],
+    ['[Guest]?', 'if let items = xs.first { use(items) }', '?'],
+    ['[Guest]?', 'for items in xs { use(items) }', '?'],
+    ['[Guest]??', 'if let items = xs?.first { use(items) }', '?'],
+  ])('respects collection unwrapping for %s in %s', (type, statement, expected) => {
+    const source = `func f(_ items: [Item], _ xs: ${type}) { ${statement} }`;
+    expect(bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern')).toEqual([
+      ['pattern', expected],
+    ]);
   });
 
   // The payload comes from the enum the subject's written type names, not from another

@@ -3,6 +3,7 @@ import { SupportedLanguages } from '../../../../src/config/supported-languages.j
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
 import { isSameNameOptionalBinding } from '../../../../src/core/ingestion/languages/swift/condition-binders.js';
+import { conditionInitializer } from '../../../../src/core/ingestion/languages/swift/binding-initializer.js';
 import {
   swiftPackageDirectory,
   swiftPackageRoots,
@@ -28,6 +29,26 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       const id = condition.childForFieldName('bound_identifier');
       if (!id) throw new Error('missing binding');
       expect(isSameNameOptionalBinding(id)).toBe(expected);
+    });
+
+    it.each([
+      ['if let /* a */ x /* b */ = /* c */ v {}', 'v', true, undefined],
+      ['guard let /* a */ x /* b */ else { return }', 'x', true, undefined],
+      ['if case /* a */ let x /* b */ = /* c */ v {}', 'v', false, undefined],
+      ['if case /* a */ let /* b */ x? /* c */ = /* d */ v {}', 'v', true, undefined],
+      ['if let /* a */ x /* b */ : Int /* c */ = /* d */ v {}', 'v', true, ': Int'],
+    ] as const)('reads the initializer in %s', (body, value, unwrap, annotation) => {
+      const root = getSwiftParser().parse(`func f(_ x: Int?, _ v: Int?) { ${body} }`).rootNode;
+      expect(root.hasError).toBe(false);
+      const [condition] = root.descendantsOfType(['if_statement', 'guard_statement']);
+      const id = condition.childForFieldName('bound_identifier');
+      if (!id) throw new Error('missing binding');
+      const result = conditionInitializer(id);
+      expect([result?.value.text, result?.unwrap, result?.annotation?.text]).toEqual([
+        value,
+        unwrap,
+        annotation,
+      ]);
     });
   },
 );

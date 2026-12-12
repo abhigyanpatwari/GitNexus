@@ -26,6 +26,7 @@ import {
   type PipelineResult,
 } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { NATIVE_INTEGER_WIDTH } from '../../../src/core/ingestion/languages/swift/subscript-eligibility.js';
 import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
@@ -1806,9 +1807,15 @@ func dUnderExtension(d: Holder.Inner.Deep) {
     ],
   },
   reviewFixture('extension', [
-    ...['oneLine', 'qualifiedInner', 'wideInt', 'wideUInt', 'defaultIndex', 'instanceIndex'].map(
-      (source) => requiredTarget(source, 'Good'),
+    ...['oneLine', 'qualifiedInner', 'defaultIndex', 'instanceIndex'].map((source) =>
+      requiredTarget(source, 'Good'),
     ),
+    NATIVE_INTEGER_WIDTH === 32
+      ? compilerRejects('wideInt', 14, 'the literal overflows a 32-bit Int')
+      : requiredTarget('wideInt', 'Good'),
+    NATIVE_INTEGER_WIDTH === 32
+      ? compilerRejects('wideUInt', 15, 'the literal overflows a 32-bit UInt')
+      : requiredTarget('wideUInt', 'Good'),
     requiredTarget('otherInner', 'Bad'),
   ]),
   reviewFixture(
