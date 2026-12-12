@@ -3,8 +3,13 @@ using System.Collections.Generic;
 using Generic = System.Collections.Generic;
 
 public class Custom { }
+public struct Token { }
+public struct Other { }
 public static class Extensions {
     public static string SelectArray(this Custom[] xs) => "custom";
+    public static string Maybe(this Token?[] xs) => "nullable";
+    public static string Plain(this Token[] xs) => "plain";
+    public static string Reference(this object[] xs) => "references";
     public static string Nested(this IEnumerable<string>[] xs) => "nested";
     public static string Sequence(this IEnumerable<object> xs) => "sequence";
     public static string Same(this Generic.IReadOnlyList<int> xs) => "read";
@@ -17,6 +22,9 @@ public static class Extensions {
 }
 public static class Fallback {
     public static string SelectArray(this object xs) => "fallback";
+    public static string Maybe(this object xs) => "fallback";
+    public static string Plain(this object xs) => "fallback";
+    public static string Reference(this object xs) => "fallback";
     public static string Nested(this object xs) => "fallback";
     public static string Sequence(this object xs) => "object";
 }
@@ -38,5 +46,15 @@ public static class Calls {
     public static string PrimitiveArray(int[] xs) => xs.SelectArray();
     public static string NullableArray(int?[] xs) => xs.SelectArray();
     public static string CustomArray(Custom[] xs) => xs.SelectArray();
+    public static string StringArray(string[] xs) => xs.SelectArray();
+    public static string ObjectArray(object[] xs) => xs.SelectArray();
+    public static string NullableIdentity(Token?[] xs) => xs.Maybe();
+    public static string NullableLocal() { Token?[] xs = new Token?[1]; return xs.Maybe(); }
+    public static string AnnotatedReference(Custom?[] xs) => xs.SelectArray();
+    public static string NoLift(Token[] xs) => xs.Maybe();
+    public static string NoUnwrap(Token?[] xs) => xs.Plain();
+    public static string OtherStruct(Other?[] xs) => xs.Maybe();
+    public static string NoBox(Token?[] xs) => xs.Reference();
+    public static string ReferenceArray(string[] xs) => xs.Reference();
     public static void Copy(int[] xs, int[] other) => xs.CopyTo(other, 0);
 }

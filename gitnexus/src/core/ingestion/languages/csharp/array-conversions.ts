@@ -51,7 +51,6 @@ function predefinedElementFit(from: string, to: string, ctx: TypeContext): Fit {
   if (isCsharpReservedTypeKeyword(target)) return 'no';
   // A named declaration rules out an alias of the primitive. An
   // unresolved spelling might still be that same element type.
-  if (from === 'string' || from === 'object') return 'unknown';
   return conversionType(ctx.declaration, target, ctx.scopes, false) ? 'no' : 'unknown';
 }
 
@@ -64,13 +63,16 @@ function elementFit(from: string, to: string, ctx: TypeContext): Fit {
   to = arrayElementIdentity(to, ctx.declaration, ctx.scopes);
   if (isCsharpReservedTypeKeyword(from.replace(/\?$/u, '')))
     return predefinedElementFit(from, to, ctx);
-  const actual = conversionType(ctx.caller, from, ctx.scopes, false);
+  // Resolve the underlying declaration, but keep the nullable value wrapper
+  // for identity. Array elements do not undergo lifting or unwrapping.
+  const actual = conversionType(ctx.caller, from.replace(/\?$/u, ''), ctx.scopes, false);
   if (!actual) return 'unknown';
   if (to === 'object') return referenceElement(actual, ctx.scopes) ? 'yes' : 'no';
-  const formal = conversionType(ctx.declaration, to, ctx.scopes, false);
+  const formal = conversionType(ctx.declaration, to.replace(/\?$/u, ''), ctx.scopes, false);
   if (!formal) return 'unknown';
-  if (actual.nodeId === formal.nodeId) return 'yes';
-  if (!referenceElement(actual, ctx.scopes)) return 'no';
+  if (actual.nodeId === formal.nodeId)
+    return from.endsWith('?') === to.endsWith('?') ? 'yes' : 'no';
+  if (!referenceElement(actual, ctx.scopes) || !referenceElement(formal, ctx.scopes)) return 'no';
   return ctx.scopes.methodDispatch.mroFor(actual.nodeId).includes(formal.nodeId)
     ? 'yes'
     : 'unknown';
