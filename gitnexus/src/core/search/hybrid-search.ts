@@ -8,10 +8,9 @@
  * production search systems.
  */
 
-import { searchFTSFromLbug, type BM25SearchResult, type FTSSearchResponse } from './bm25-index.js';
+import { searchFTSFromLbug, type BM25SearchResult } from './bm25-index.js';
 import type { SemanticSearchResult } from '../embeddings/types.js';
 import type { FtsDisabledReason } from './fts-policy.js';
-import { redactPaths } from './fts-indexes.js';
 import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
 
 /**
@@ -80,21 +79,17 @@ export const mergeWithRRF = (
 
     const existing = merged.get(r.filePath);
     if (existing) {
-      // Found by both methods (or multiple semantic chunks in the same file) - add scores
+      // Found by both methods - add scores
       existing.score += rrfScore;
-      if (!existing.sources.includes('semantic')) {
-        existing.sources.push('semantic');
-      }
+      existing.sources.push('semantic');
+      existing.semanticScore = 1 - r.distance;
 
-      // Preserve metadata from the highest-ranked semantic hit for this file
-      if (existing.semanticScore === undefined) {
-        existing.semanticScore = 1 - r.distance;
-        existing.nodeId = r.nodeId;
-        existing.name = r.name;
-        existing.label = r.label;
-        existing.startLine = r.startLine;
-        existing.endLine = r.endLine;
-      }
+      // Add semantic metadata
+      existing.nodeId = r.nodeId;
+      existing.name = r.name;
+      existing.label = r.label;
+      existing.startLine = r.startLine;
+      existing.endLine = r.endLine;
     } else {
       // Only found by semantic
       merged.set(r.filePath, {
@@ -145,10 +140,9 @@ export const formatHybridResults = (results: HybridSearchResult[]): string => {
 
   const formatted = results.map((r, i) => {
     const sources = r.sources.join(' + ');
-    const location =
-      r.startLine !== undefined ? ` (lines ${r.startLine}-${r.endLine ?? r.startLine})` : '';
+    const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
     const label = r.label ? `${r.label}: ` : 'File: ';
-    const name = r.name || r.filePath.split(/[/\\]/).pop() || r.filePath;
+    const name = r.name || r.filePath.split('/').pop() || r.filePath;
 
     return `[${i + 1}] ${label}${name}
     File: ${r.filePath}${location}
@@ -168,7 +162,6 @@ export const formatHybridResults = (results: HybridSearchResult[]): string => {
  * explicitly disabled for this index (`disabledReason`, #3091), falls back to
  * semantic-only results instead of crashing (#1489). In the disabled case no
  * BM25 query is issued at all.
- * Returns merged results along with keyword-lane availability and diagnostics.
  */
 export const hybridSearch = async (
   query: string,
@@ -180,12 +173,7 @@ export const hybridSearch = async (
     k?: number,
   ) => Promise<SemanticSearchResult[]>,
   disabledReason?: FtsDisabledReason,
-): Promise<{
-  results: HybridSearchResult[];
-  ftsAvailable: boolean;
-  ftsQueryErrors: readonly string[];
-  ftsMissingIndexes: readonly string[];
-}> => {
+): Promise<HybridSearchResult[]> => {
   // Use LadybugDB FTS for fresh BM25 results — skipped entirely when this
   // index recorded an explicit FTS opt-out (`disabledReason`, #3091).
   // If FTS fails (e.g. extension not loaded in MCP process), fall back to
@@ -193,21 +181,13 @@ export const hybridSearch = async (
   // Both lanes share the caller's database session. Drain the sibling before
   // propagating corruption so it cannot query after that session is released.
   const [keyword, semantic] = await Promise.allSettled([
-    (async (): Promise<FTSSearchResponse> => {
+    (async (): Promise<BM25SearchResult[]> => {
       try {
-        return await searchFTSFromLbug(query, limit, undefined, disabledReason);
+        const ftsResponse = await searchFTSFromLbug(query, limit, undefined, disabledReason);
+        return ftsResponse?.results ?? [];
       } catch (error) {
         rethrowSymbolIdentityError(error);
-        return {
-          results: [],
-          ftsAvailable: false,
-          // Only the server log consumes these diagnostics. Do not keep a
-          // stack, nested cause, or arbitrary non-Error rejection value.
-          nonBenignErrors: [
-            (error instanceof Error ? redactPaths(error.message).slice(0, 300) : '') ||
-              'FTS search raised an unexpected error',
-          ],
-        };
+        return [];
       }
     })(),
     semanticSearch(executeQuery, query, limit).catch((error) => {
@@ -217,11 +197,5 @@ export const hybridSearch = async (
   ]);
   if (keyword.status === 'rejected') throw keyword.reason;
   if (semantic.status === 'rejected') throw semantic.reason;
-  const fts = keyword.value;
-  return {
-    results: mergeWithRRF(fts.results, semantic.value, limit),
-    ftsAvailable: fts.ftsAvailable,
-    ftsQueryErrors: fts.nonBenignErrors ?? [],
-    ftsMissingIndexes: fts.missingIndexes ?? [],
-  };
+  return mergeWithRRF(keyword.value, semantic.value, limit);
 };

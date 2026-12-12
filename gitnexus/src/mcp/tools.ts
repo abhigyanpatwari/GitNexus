@@ -7,7 +7,6 @@
 
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { REL_TYPES } from 'gitnexus-shared';
-import { DETECT_CHANGES_SCOPES } from '../core/detect-changes-scope.js';
 import { GUARD_TAINT_LIMITATION } from './taint-limitations.js';
 import {
   CONTEXT_RELATION_TYPES,
@@ -123,7 +122,7 @@ const MUTATING_REPO_OMISSION =
 
 /** Always-on identity+freshness field on query/context/impact/cypher object results (#3291). */
 const HOT_READ_STALENESS_NOTE =
-  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` is this clone's HEAD, not necessarily the default branch, and `unknown` is unmeasurable, not stale. Raw-array cypher, error envelopes, and `@group` calls omit it.";
+  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` means this clone's HEAD, not necessarily the default branch, and `unknown` means unmeasurable, not stale. Raw-array cypher, error envelopes, and `@group` calls omit it.";
 
 const RENAME_PROPERTIES: ToolDefinition['inputSchema']['properties'] = {
   symbol_name: { type: 'string', description: 'Current symbol name to rename' },
@@ -255,7 +254,7 @@ ${HOT_READ_STALENESS_NOTE}`,
           type: 'integer',
           minimum: 1,
           description:
-            'Token budget including hints. Trims list items (see trimmedForBudget); errors if required fields cannot fit. Overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
+            'Maximum estimated tokens in the complete formatted MCP response. Explicit request overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
         },
         repo: {
           type: ['string', 'array'],
@@ -318,7 +317,7 @@ EXAMPLES:
 • Detect diamond inheritance:
   MATCH (d:Class)-[:CodeRelation {type: 'EXTENDS'}]->(b1), (d)-[:CodeRelation {type: 'EXTENDS'}]->(b2), (b1)-[:CodeRelation {type: 'EXTENDS'}]->(a), (b2)-[:CodeRelation {type: 'EXTENDS'}]->(a) WHERE b1 <> b2 RETURN d.name, b1.name, b2.name, a.name
 
-OUTPUT: { markdown, row_count } with a Markdown table. Empty: { markdown: "", row_count: 0 }. A literal | in a column name or a value is written \\|.
+OUTPUT: { markdown, row_count } with a Markdown table. Empty: { markdown: "", row_count: 0 }.
 
 TIPS:
 - All relationships use single CodeRelation table — filter with {type: 'CALLS'} etc.
@@ -364,7 +363,6 @@ COMPLETENESS: epistemic "lower-bound" means incoming is a floor (missed callers/
 INGESTION: graph_integrity reports repository-wide source-reference identity/span checks. "unverified" includes legacy, collapsed or incomplete provenance; DISTINCT output does not prove distinct source sites. "verified" covers ingestion only, not resolution accuracy or completeness.
 - scopeExtractionFiles: files missing scope edges; analyze --force, inspect warnings.
 - receiverTyping: sites with unknown receiver types; corroborate by text search.
-- competingBindings: calls dropped for competing bindings (try/except fallback); corroborate by text search.
 - overloadResolution: unique unresolved overload/implementation sites matched by symbol/declaring owner. Missing/invalid/capped receipts imply lower-bound even at 0; analyze --force.
 - externalBoundary: calls outside indexed code; compatible with "exact", not a defect.
 - dispatchBoundary: DI/interface symbols, not sites. Runtime-proxy gaps may be uncountable (0 with lower-bound).
@@ -430,7 +428,7 @@ ${HOT_READ_STALENESS_NOTE}`,
           type: 'integer',
           minimum: 1,
           description:
-            'Token budget including hints. Trims list items (see trimmedForBudget); errors if required fields cannot fit. Overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
+            'Maximum estimated tokens in the complete formatted MCP response. Explicit request overrides GITNEXUS_MCP_DEFAULT_MAX_TOKENS.',
         },
         repo: {
           type: 'string',
@@ -461,9 +459,8 @@ Mixed diffs count Markdown sections separately. incompatible_calls lists call si
       properties: {
         scope: {
           type: 'string',
-          description:
-            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; untracked indexed sources are reported as omitted when that diff is empty), or "compare"',
-          enum: [...DETECT_CHANGES_SCOPES],
+          description: 'What to analyze: "unstaged" (default), "staged", "all", or "compare"',
+          enum: ['unstaged', 'staged', 'all', 'compare'],
           default: 'unstaged',
         },
         base_ref: {
@@ -552,9 +549,9 @@ Ambiguous symbol_name returns context()'s ranked candidates and totalCandidates 
   {
     name: 'impact',
     description: `Assess the blast radius before changing a symbol. Use target_uid when known, or target with file_path/kind.
-For a hub, start with summaryOnly:true, then fetch needed callers with limit/offset. Leave includeTests:false unless test callers are needed. Risk is still computed. Before editing, review the direct dependents from an upstream walk; use context() for unresolved details.
+For a hub, start with summaryOnly:true, then fetch needed callers with limit/offset. Leave includeTests:false unless test callers are needed. Risk is still computed. Review direct callers before editing; use context() for unresolved details.
 
-CALLGRAPH MODE (default): CALLS/IMPORTS/EXTENDS/IMPLEMENTS. Add HAS_METHOD/HAS_PROPERTY for members or ACCESSES for field usage. Confidence 1.0 is certain; <0.8 is fuzzy. d=1 items (direct dependents upstream, direct dependencies downstream) are DIRECT — REVIEW FIRST, d=2 are LIKELY AFFECTED, d=3 MAY NEED TESTING. Depth is graph distance, not proof of failure; partial or truncated results and dynamic dispatch make the listing a lower bound.
+CALLGRAPH MODE (default): CALLS/IMPORTS/EXTENDS/IMPLEMENTS. Add HAS_METHOD/HAS_PROPERTY for members or ACCESSES for field usage. Confidence 1.0 is certain; <0.8 is fuzzy. d=1 callers/importers WILL BREAK, d=2 are LIKELY AFFECTED, d=3 MAY NEED TESTING.
 
 RISK: risk is the HIGH/CRITICAL edit-gate field: LOW/MEDIUM/HIGH/CRITICAL/UNKNOWN. Upstream zero callers is UNKNOWN with riskNote, never proof of safety; corroborate by text search. Upstream direct dependants set the ranked thresholds: 5 for MEDIUM, 15 for HIGH, 200 for CRITICAL. Transitive processes and modules remain visible in the summary. Downstream empty results describe callees, not safety.
 - riskSharedAxes compares the shared reach counts (direct upstream, direct and total downstream); group mode adds the cross-repo crossing overlay. Never substitute it for \`risk\` when deciding whether to warn.
@@ -571,13 +568,12 @@ COMPLETENESS: epistemic "lower-bound" makes impactedCount a floor (missed caller
 INGESTION: graph_integrity is separate from completeness. "unverified" means source-site distinctness was not fully checked. "verified" covers source-reference identity/span checks at ingestion, not resolution accuracy or completeness.
 - scopeExtractionFiles: files missing scope edges; analyze --force, inspect warnings.
 - receiverTyping: sites with unknown receiver types; corroborate before deletion/rename.
-- competingBindings: calls dropped for competing bindings at any expanded node (test files only with includeTests); corroborate before deletion/rename.
 - overloadResolution: when traversing CALLS, unique unresolved overload/implementation sites in the expanded traversal before pagination. Missing/invalid/capped receipts imply lower-bound even at 0; analyze --force.
 - externalBoundary: calls outside indexed code; compatible with "exact", not a defect.
 - dispatchBoundary: DI/interface symbols, not sites. Runtime-proxy gaps may be uncountable (0 with lower-bound).
 - undecidedSatisfaction: unjudged interface/type pairs without IMPLEMENTS; check dependencies.
 - callableValueReferences counts symbols registering the callable VALUE via USES without a modeled later invocation. Follow registrations/readers; low risk/counts remain floors. Coverage depends on the provider’s captured references; bare callback arguments can be missing. Synthesized property dispatch excludes the whole symbol, so mixed followed/unfollowed registrations can report 0. Zero means no unfollowed registration was proven, not no escapes; a failed probe also reports 0 with lower-bound.
-Older indexes can lack captures/metadata; re-analyze before trusting zero causes or apparently exact coverage.
+Older indexes can lack captures/metadata; re-analyze before trusting zero causes or apparently exact coverage from an older analyzer.
 
 PDG MODE: mode:"pdg" requires analyze --pdg; incompatible with crossDepth/@group. relationTypes/minConfidence filter inter-symbol reach. A statement-anchored slice uses a 1-based line inside the target; omit line for whole-symbol dependence.
 Every PDG result carries pdgResultVersion:3, risk:"UNKNOWN", and target metadata when resolved. Successful results include mode:"pdg", affectedStatements/affectedStatementCount, interproceduralByDepth/pdgInterprocedural, compatibility byDepth/byDepthCounts, and diagnostics. Missing-layer/degraded results keep UNKNOWN plus note/remediation; empty buckets are not safe zeros. truncatedByReasons lists simultaneous bounds while truncatedBy stays scalar.
@@ -981,7 +977,7 @@ WHEN TO USE: Debugging "how does A reach B?" — answers in one call what would 
 
 Traverses CALLS edges plus HAS_METHOD (class → member) edges, so a trace can descend from a class into its methods. Each hop's edge type is reported in edges[], so call hops and containment hops remain distinguishable.
 
-Returns: ordered hops with file:line, and an aligned edges[] of edge type + confidence. On a single-repo no_path result, furthest is the last node discovered, or null. If truncated is true, a path may still exist: suggestion says whether maxDepth left a frontier unexplored or a traversal cap was reached. Without that flag, the search exhausted the reachable indexed nodes under the selected settings.
+Returns: ordered hops with file:line, and an aligned edges[] of edge type + confidence. When no path exists, reports the furthest reachable node so you know where the chain breaks (and truncated: true if a traversal cap was hit first).
 
 Handles disambiguation: an ambiguous from/to name returns status "ambiguous" with role ("from" or "to"), ranked candidates and totalCandidates — the TRUE match count, not candidates[].length — plus candidatesTruncated:true and a "(showing M)" suffix on message when candidates[] is the shorter window. Re-call with from_uid/to_uid.
 
@@ -1236,8 +1232,8 @@ for (const tool of [...GITNEXUS_TOOLS, REFRESH_INDEX_TOOL]) {
   tool.inputSchema.properties.branch = {
     type: 'string',
     description:
-      'Optional pinned branch index (multi-branch repos). ' +
-      'Omit for the workspace index (follows the working tree). ' +
+      'Optional: scope to a pinned branch index (multi-branch repos, #2106). ' +
+      'Omit for the workspace index, which follows the checked-out working tree. ' +
       'Ignored in group mode.',
   };
 }

@@ -11,8 +11,6 @@ import type {
   SidecarResponse,
 } from '../../src/core/embeddings/embedding-sidecar-protocol.js';
 import { resolveEmbeddingConfig } from '../../src/core/embeddings/config.js';
-import { _captureLogger } from '../../src/core/logger.js';
-import { EMBEDDING_PROBE_TIMEOUT_MS } from '../../src/core/embeddings/embedding-probe-timeout.js';
 
 const embeddingsDir = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -145,74 +143,6 @@ describe('embedding sidecar client', () => {
     expect(first).toHaveLength(1);
     expect(second).toHaveLength(1);
     expect(forkMock).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(
-    (['dml', 'cuda'] as const).flatMap((requested) =>
-      (['forceDevice', 'embeddingConfig'] as const).map((via) => ({ requested, via })),
-    ),
-  )(
-    'accepts CPU fallback for the original $requested request via $via without permitting a device switch',
-    async ({ requested, via }) => {
-      const { ensureEmbeddingSidecar } =
-        await import('../../src/core/embeddings/embedding-sidecar-client.js');
-      await expect(
-        ensureEmbeddingSidecar(
-          via === 'forceDevice'
-            ? { forceDevice: requested }
-            : { embeddingConfig: { device: requested } },
-        ),
-      ).resolves.toEqual({ device: 'cpu' });
-      await expect(ensureEmbeddingSidecar({ forceDevice: requested })).resolves.toEqual({
-        device: 'cpu',
-      });
-      const other = requested === 'dml' ? 'cuda' : 'dml';
-      await expect(ensureEmbeddingSidecar({ forceDevice: other })).rejects.toThrow('cannot switch');
-      expect(forkMock).toHaveBeenCalledOnce();
-    },
-  );
-
-  it('surfaces a sidecar validation warning without completing its pending init request', async () => {
-    const cap = _captureLogger();
-    try {
-      forkMock.mockImplementation(() => {
-        const child = new FakeChild();
-        children.push(child);
-        child.respond = (msg) => {
-          if (msg.type === 'init') {
-            child.emit('message', {
-              id: msg.id,
-              type: 'warning',
-              message: 'DirectML validation failed; falling back to CPU.',
-            });
-            return { id: msg.id, type: 'ready', device: 'cpu' };
-          }
-          return FakeChild.prototype.respond.call(child, msg);
-        };
-        return child as unknown as ChildProcess;
-      });
-      const { ensureEmbeddingSidecar, sidecarEmbedBatch } =
-        await import('../../src/core/embeddings/embedding-sidecar-client.js');
-      await expect(ensureEmbeddingSidecar({ forceDevice: 'dml' })).resolves.toEqual({
-        device: 'cpu',
-      });
-      await expect(sidecarEmbedBatch(['real code'])).resolves.toHaveLength(1);
-      expect(cap.records()).toContainEqual(
-        expect.objectContaining({
-          level: 40,
-          sidecar: true,
-          msg: 'DirectML validation failed; falling back to CPU.',
-        }),
-      );
-    } finally {
-      cap.restore();
-    }
-  });
-
-  it('does not accept an unexpected CPU device for a WASM-only request', async () => {
-    const { ensureEmbeddingSidecar } =
-      await import('../../src/core/embeddings/embedding-sidecar-client.js');
-    await expect(ensureEmbeddingSidecar({ forceDevice: 'wasm' })).rejects.toThrow('cannot switch');
   });
 
   it('reserves lazily, pins the admitted config, and reuses a compatible warm model', async () => {
@@ -611,129 +541,24 @@ describe('embedding sidecar client', () => {
     delete process.env.HF_MAX_ATTEMPTS;
     // 3 attempts × 5 min plus 2s + 4s exponential backoff, plus IPC slack.
     expect(sidecarInitTimeoutMs()).toBe(
-      (5 * 60 * 1_000 * 3 + 2_000 + 4_000) * 3 +
-        2 * EMBEDDING_PROBE_TIMEOUT_MS +
-        SIDECAR_INIT_IPC_SLACK_MS,
+      5 * 60 * 1_000 * 3 + 2_000 + 4_000 + SIDECAR_INIT_IPC_SLACK_MS,
     );
     expect(sidecarInitTimeoutMs()).toBeGreaterThan(15_000);
 
     process.env.HF_DOWNLOAD_TIMEOUT_MS = '120000';
     process.env.HF_MAX_ATTEMPTS = '2';
-    expect(sidecarInitTimeoutMs()).toBe(
-      (240_000 + 2_000) * 3 + 2 * EMBEDDING_PROBE_TIMEOUT_MS + SIDECAR_INIT_IPC_SLACK_MS,
-    );
-    expect(sidecarInitTimeoutMs('cpu')).toBe(240_000 + 2_000 + SIDECAR_INIT_IPC_SLACK_MS);
-    expect(sidecarInitTimeoutMs('wasm')).toBe(sidecarInitTimeoutMs('cpu'));
+    expect(sidecarInitTimeoutMs()).toBe(240_000 + 2_000 + SIDECAR_INIT_IPC_SLACK_MS);
 
     process.env.HF_DOWNLOAD_TIMEOUT_MS = String(60 * 60 * 1_000);
     process.env.HF_MAX_ATTEMPTS = '1';
-    expect(sidecarInitTimeoutMs()).toBe(
-      30 * 60 * 1_000 * 3 + 2 * EMBEDDING_PROBE_TIMEOUT_MS + SIDECAR_INIT_IPC_SLACK_MS,
-    );
+    expect(sidecarInitTimeoutMs()).toBe(30 * 60 * 1_000 + SIDECAR_INIT_IPC_SLACK_MS);
 
     process.env.HF_DOWNLOAD_TIMEOUT_MS = '120000';
     process.env.HF_MAX_ATTEMPTS = '9.5';
     expect(sidecarInitTimeoutMs()).toBe(
-      (120_000 * 9 + 2_000 * (2 ** 8 - 1)) * 3 +
-        2 * EMBEDDING_PROBE_TIMEOUT_MS +
-        SIDECAR_INIT_IPC_SLACK_MS,
+      120_000 * 9 + 2_000 * (2 ** 8 - 1) + SIDECAR_INIT_IPC_SLACK_MS,
     );
   });
-
-  it.each(['dml', 'cuda'] as const)(
-    'lets the complete %s fallback sequence finish after one download budget',
-    async (forceDevice) => {
-      vi.useFakeTimers();
-      process.env.HF_DOWNLOAD_TIMEOUT_MS = '100';
-      process.env.HF_MAX_ATTEMPTS = '1';
-      const client = await import('../../src/core/embeddings/embedding-sidecar-client.js');
-      forkMock.mockImplementationOnce(() => {
-        const child = new FakeChild();
-        children.push(child);
-        child.respond = (msg) => {
-          if (msg.type === 'init') {
-            // GPU load, CPU-reference load and two sequential probes. This
-            // exceeds the original parent's single-load deadline.
-            setTimeout(
-              () => child.emit('message', { id: msg.id, type: 'ready', device: 'cpu' }),
-              200 + 2 * EMBEDDING_PROBE_TIMEOUT_MS,
-            );
-          }
-          return undefined;
-        };
-        return child as unknown as ChildProcess;
-      });
-      const pending = client.ensureEmbeddingSidecar({ forceDevice });
-      await vi.advanceTimersByTimeAsync(100 + client.SIDECAR_INIT_IPC_SLACK_MS + 1);
-      expect(children[0].kill).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(200 + 2 * EMBEDDING_PROBE_TIMEOUT_MS);
-      await expect(pending).resolves.toEqual({ device: 'cpu' });
-    },
-  );
-
-  it('bounds an initialization sequence that never becomes ready', async () => {
-    vi.useFakeTimers();
-    process.env.HF_DOWNLOAD_TIMEOUT_MS = '100';
-    process.env.HF_MAX_ATTEMPTS = '1';
-    const client = await import('../../src/core/embeddings/embedding-sidecar-client.js');
-    forkMock.mockImplementationOnce(() => {
-      const child = new FakeChild();
-      children.push(child);
-      child.respond = () => undefined;
-      return child as unknown as ChildProcess;
-    });
-    const pending = client.ensureEmbeddingSidecar({ forceDevice: 'dml' });
-    const assertion = expect(pending).rejects.toThrow(/timed out/i);
-    await vi.advanceTimersByTimeAsync(client.sidecarInitTimeoutMs('dml') + 1);
-    await assertion;
-    expect(children[0].kill).toHaveBeenCalled();
-    expect(client.getSidecarDevice()).toBeNull();
-  });
-
-  it.each([true, false])(
-    'requires confirmed sidecar exit after failed validation (closes: %s)',
-    async (closes) => {
-      vi.useFakeTimers();
-      const client = await import('../../src/core/embeddings/embedding-sidecar-client.js');
-      forkMock.mockImplementationOnce(() => {
-        const child = new FakeChild();
-        children.push(child);
-        child.respond = (msg) => ({
-          id: msg.id,
-          type: 'error',
-          message: 'Embedding validation probe timed out',
-        });
-        child.kill.mockImplementation(() => true);
-        return child as unknown as ChildProcess;
-      });
-      const pending = client.ensureEmbeddingSidecar({ forceDevice: 'dml' });
-      const assertion = expect(pending).rejects.toThrow(
-        closes ? 'probe timed out' : 'has not released',
-      );
-      await vi.advanceTimersByTimeAsync(0);
-      expect(children[0].kill).toHaveBeenCalledWith('SIGKILL');
-      expect(client.getSidecarDevice()).toBeNull();
-      if (closes) {
-        const otherWaiter = expect(
-          client.ensureEmbeddingSidecar({ forceDevice: 'cpu' }),
-        ).rejects.toThrow('probe timed out');
-        expect(forkMock).toHaveBeenCalledOnce();
-        children[0].emit('close', null, 'SIGKILL');
-        await assertion;
-        await otherWaiter;
-        await expect(client.ensureEmbeddingSidecar({ forceDevice: 'cpu' })).resolves.toEqual({
-          device: 'cpu',
-        });
-        expect(forkMock).toHaveBeenCalledTimes(2);
-      } else {
-        await vi.advanceTimersByTimeAsync(5_001);
-        await assertion;
-        await expect(client.ensureEmbeddingSidecar({ forceDevice: 'cpu' })).rejects.toThrow();
-        expect(forkMock).toHaveBeenCalledOnce();
-        children[0].emit('close', null, 'SIGKILL');
-      }
-    },
-  );
 
   it('clears the reap wait timeout once the child closes', async () => {
     vi.useFakeTimers();

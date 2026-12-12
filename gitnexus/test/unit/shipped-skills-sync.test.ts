@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { RENAMED_SKILL_DIRS } from '../../src/cli/setup.js';
 import { STANDARD_SKILL_CATALOG, type StandardSkillName } from '../../src/cli/standard-skills.js';
-import { getResourceDefinitions, getResourceTemplates } from '../../src/mcp/resources.js';
 
 // The engineering skill family is authored once under .claude/skills/ and
 // shipped as byte-identical copies through the npm package's skills/ directory
@@ -115,37 +114,16 @@ describe.each(STANDARD_SKILL_NAMES)('standard skill distribution for %s', (name)
 });
 
 describe('intended standard-skill improvements stay in every applicable copy', () => {
-  it.each([
-    'gitnexus-exploring',
-    'gitnexus-debugging',
-    'gitnexus-impact-analysis',
-    'gitnexus-refactoring',
-  ] as const)('binds MCP call examples to the repository in %s', (name) => {
-    for (const file of standardSkillCopies(name)) {
-      const content = fs.readFileSync(file, 'utf-8');
-      const calls = content.match(
-        /\b(?:query|context|trace|cypher|impact|rename|detect_changes)\(\{[^}]*\}\)/g,
-      );
-      expect(calls?.length, file).toBeGreaterThan(0);
-      for (const call of calls ?? []) {
-        expect(call, file).toContain('repo: "my-app"');
-      }
+  it('ships byte-identical refactoring guidance in every distribution', () => {
+    const canonical = fs.readFileSync(
+      path.join(REPO_ROOT, '.claude', 'skills', 'gitnexus-refactoring', 'SKILL.md'),
+    );
+    const copies = standardSkillCopies('gitnexus-refactoring');
+    expect(copies).toHaveLength(4);
+    for (const file of copies) {
+      expect(fs.readFileSync(file).equals(canonical), file).toBe(true);
     }
   });
-
-  it.each(['gitnexus-refactoring', 'gitnexus-impact-analysis'] as const)(
-    'ships byte-identical %s guidance in every distribution',
-    (name) => {
-      const canonical = fs.readFileSync(
-        path.join(REPO_ROOT, '.claude', 'skills', name, 'SKILL.md'),
-      );
-      const copies = standardSkillCopies(name);
-      expect(copies).toHaveLength(4);
-      for (const file of copies) {
-        expect(fs.readFileSync(file).equals(canonical), file).toBe(true);
-      }
-    },
-  );
 
   it('documents the PDG analyze flag in every CLI copy', () => {
     for (const file of standardSkillCopies('gitnexus-cli')) {
@@ -176,7 +154,7 @@ describe('intended standard-skill improvements stay in every applicable copy', (
       'node .gitnexus/run.cjs impact <symbol> --direction upstream --repo .',
       'node .gitnexus/run.cjs detect-changes --scope all --repo .',
       'replace `node .gitnexus/run.cjs` with `npx gitnexus`',
-      'detect_changes({scope: "all", repo: "my-app"})',
+      'detect_changes({scope: "all"})',
     ];
     for (const file of standardSkillCopies('gitnexus-impact-analysis')) {
       const content = fs.readFileSync(file, 'utf-8');
@@ -191,8 +169,8 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // This assertion exists because its absence let real drift ship: the canonical
   // `.claude/` copy lost the UNKNOWN block while the plugin mirror kept it, and
   // this suite passed 54/54 with the two copies contradicting each other. The
-  // byte-identical check above preserves the guidance across distributions.
-  // Keep these assertions to pin the policy all copies must carry.
+  // byte-identical checks do not cover impact-analysis, so a fragment
+  // that is not listed here is a fragment nothing protects.
   it('keeps the UNKNOWN-risk guidance in every impact-analysis copy', () => {
     const required = [
       '| UNKNOWN | Empty upstream walk',
@@ -275,9 +253,6 @@ describe('intended standard-skill improvements stay in every applicable copy', (
       '`tool_map`',
       '`group_list`',
       '`group_sync`',
-      '`read_file`',
-      '`grep`',
-      '`refresh_index`',
       '`TAINT_PATH`',
       'Cross-repo (experimental)',
       'Read `gitnexus://repo/{name}/schema` before writing Cypher',
@@ -285,89 +260,6 @@ describe('intended standard-skill improvements stay in every applicable copy', (
     for (const file of standardSkillCopies('gitnexus-guide')) {
       const content = fs.readFileSync(file, 'utf-8');
       for (const fragment of required) expect(content).toContain(fragment);
-    }
-  });
-
-  // #2976: guide resource table must list every MCP definition/template URI, or
-  // agents miss supported families when the runtime surface grows.
-  it('lists every MCP resource family in every gitnexus-guide copy (#2976)', () => {
-    const uris = [
-      ...getResourceDefinitions().map((entry) => entry.uri),
-      ...getResourceTemplates().map((entry) => entry.uriTemplate),
-    ];
-    expect(uris.length).toBeGreaterThan(0);
-    for (const file of standardSkillCopies('gitnexus-guide')) {
-      const content = fs.readFileSync(file, 'utf-8');
-      for (const uri of uris) {
-        expect(content, `${file} missing ${uri}`).toContain(`\`${uri}\``);
-      }
-      expect(content).toContain('### Side effects (mutating / publishing tools)');
-    }
-  });
-
-  // #2976: guide side-effect table must name every mutating MCP surface we document.
-  it('lists mutating MCP tools in every gitnexus-guide side-effects table (#2976)', () => {
-    const required = [
-      '| `group_sync` |',
-      '| `rename` with `dry_run: false` |',
-      '| `refresh_index` |',
-      'GITNEXUS_MCP_ENABLE_REFRESH=1',
-      'Default `dry_run` is **false**',
-      'dry_run: true',
-      'Not available via `gitnexus serve`',
-      'Index, status, clean/remove, wiki, group CLI',
-      'CLI `analyze` / `clean` / `remove` / `wiki`',
-    ];
-    for (const file of standardSkillCopies('gitnexus-guide')) {
-      const content = fs.readFileSync(file, 'utf-8');
-      expect(content).toContain('### Side effects (mutating / publishing tools)');
-      for (const fragment of required) {
-        expect(content, `${file} missing ${fragment}`).toContain(fragment);
-      }
-    }
-  });
-
-  // #2976: CLI skill must warn on write/delete/publish and use runtime embedding keys.
-  it('documents side effects, provenance, and embedding keys in every gitnexus-cli copy (#2976)', () => {
-    const required = [
-      'Execution provenance (floating vs pinned)',
-      'gitnexus@latest',
-      'gitnexus@<package.json version>',
-      'preserveHttpEntry',
-      'Cursor / Claude Code only',
-      'Inspect the configured MCP launcher',
-      'may still fall back',
-      '**Side effect:** writes the knowledge-graph index (LadybugDB)',
-      'GITNEXUS_STORAGE_PATH',
-      'GITNEXUS_STORAGE_ROOT',
-      '### clean — Delete the index',
-      "**Side effect (destructive):** deletes the repo's index storage",
-      "### remove — Delete a registered repo's index by name/path",
-      'Unlike `clean`, the target is any registered alias/name/absolute path',
-      "**Side effect:** writes wiki output under the repo's **index storage** path",
-      'GITNEXUS_STORAGE_PATH',
-      '**Side effect (publication):**',
-      'interactive TTY',
-      'default Yes',
-      'Actually delete (required); without it, preview only',
-      'ambiguous',
-      '### group sync — Rebuild multi-repo contracts',
-      'contracts.json',
-      'bridge.lbug',
-      'GITNEXUS_EMBEDDING_URL',
-      'GITNEXUS_EMBEDDING_MODEL',
-      'GITNEXUS_EMBEDDING_API_KEY',
-      'GITNEXUS_EMBEDDING_DIMS',
-      'GITNEXUS_EMBEDDING_MODEL_ID',
-      'LadybugDB',
-    ];
-    for (const file of standardSkillCopies('gitnexus-cli')) {
-      const content = fs.readFileSync(file, 'utf-8');
-      for (const fragment of required) {
-        expect(content, `${file} missing ${fragment}`).toContain(fragment);
-      }
-      expect(content).not.toContain('OPENAI_API_KEY');
-      expect(content).not.toMatch(/KuzuDB/i);
     }
   });
 
@@ -476,10 +368,10 @@ describe('intended standard-skill improvements stay in every applicable copy', (
     for (const file of standardSkillCopies('gitnexus-refactoring')) {
       const content = fs.readFileSync(file, 'utf-8');
       expect(content).toContain(
-        'rename({symbol_name: "oldName", new_name: "newName", repo: "my-app", dry_run: true})',
+        'rename({symbol_name: "oldName", new_name: "newName", dry_run: true})',
       );
       expect(content).toContain(
-        'rename({..., repo: "my-app", dry_run: false, plan_token: "<token from preview>"})',
+        'rename({..., dry_run: false, plan_token: "<token from preview>"})',
       );
     }
   });

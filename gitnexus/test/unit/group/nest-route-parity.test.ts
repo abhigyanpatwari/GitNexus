@@ -2,7 +2,7 @@
  * Parity guard for the two NestJS route layers.
  *
  * GitNexus reads `@Controller` / `@Get` decorators for two consumers: the
- * indexer's `languages/typescript/nest.ts` (which mints graph `Route` nodes) and
+ * indexer's `route-extractors/nest.ts` (which mints graph `Route` nodes) and
  * the group layer's `http-patterns/node.ts` (which mints cross-repo HTTP
  * contracts). They used to be two independent tree-sitter scans, and that is
  * the shape #2265 already showed to be a slow leak: there the group query
@@ -30,7 +30,7 @@ import {
   TYPESCRIPT_HTTP_PLUGIN,
 } from '../../../src/core/group/extractors/http-patterns/node.js';
 import type { HttpLanguagePlugin } from '../../../src/core/group/extractors/http-patterns/types.js';
-import { extractNestRoutes } from '../../../src/core/ingestion/languages/typescript/nest.js';
+import { extractNestRoutes } from '../../../src/core/ingestion/route-extractors/nest.js';
 import { normalizeExtractedRoutePath } from '../../../src/core/ingestion/route-extractors/route-path.js';
 
 // Compiled tree-sitter queries are grammar-bound, so a plugin must be driven
@@ -124,25 +124,6 @@ export abstract class BaseVenuesController {
     expect(ingestionPairs(src)).toEqual(groupPairs(src));
   });
 
-  it('pins a route inherited from a same-file base class', () => {
-    // The base class has no @Controller, so a scan that reads one class at a
-    // time reports nothing for it and nothing for the empty subclass. NestJS
-    // serves the handler under the subclass prefix.
-    const src = `
-import { Controller, Get } from '@nestjs/common';
-
-abstract class BaseHealth {
-  @Get('ping')
-  ping() {}
-}
-
-@Controller('health')
-export class HealthController extends BaseHealth {}
-`;
-    expect(groupPairs(src)).toEqual(['GET /health/ping']);
-    expect(ingestionPairs(src)).toEqual(groupPairs(src));
-  });
-
   it('pins the object-form @Controller({ path }) — the documented versioning shape', () => {
     // The old group query required a positional `(string)`/`(template_string)`
     // argument, so `@Controller({ path: 'cats', version: '1' })` — the form the
@@ -152,22 +133,6 @@ import { Controller, Get } from '@nestjs/common';
 
 @Controller({ path: 'venues', version: '1' })
 export class VenuesController {
-  @Get('list')
-  list() {}
-}
-`;
-    expect(groupPairs(src)).toEqual(['GET /venues/list']);
-    expect(ingestionPairs(src)).toEqual(groupPairs(src));
-  });
-
-  it('pins a controller written without a name', () => {
-    // Without a name, `export default class` parses as a `class` node: the old
-    // group query and the indexer both looked at declaration nodes only.
-    const src = `
-import { Controller, Get } from '@nestjs/common';
-
-@Controller('venues')
-export default class {
   @Get('list')
   list() {}
 }
@@ -301,62 +266,6 @@ export class RootController {
 
     expect(groupPairs(src)).toEqual(expected);
     expect(ingestionPairs(src)).toEqual(expected);
-  });
-
-  it('reports a route inherited from another file on the controller file', () => {
-    // One file at a time, neither file has this route: the base class has no
-    // prefix and the controller has no handler. The project scan joins them
-    // from the facts ingestion resolves, with the function ingestion uses. A
-    // detection names a symbol of its own file and the handler is declared in
-    // the other one, so it names none.
-    const files = {
-      'crud.ts': `
-import { Get } from '@nestjs/common';
-
-export abstract class Crud {
-  @Get(':id')
-  findOne() {}
-}
-`,
-      'users.controller.ts': `
-import { Controller } from '@nestjs/common';
-import { Crud } from './crud';
-
-@Controller('users')
-export class UsersController extends Crud {}
-`,
-    };
-    const scan = TS.plugin.projectScan;
-    if (!scan) throw new Error('the TypeScript plugin has no project scan');
-    const detections = scan.resolve(
-      Object.entries(files).map(([filePath, source]) =>
-        scan.collect({ filePath, tree: TS.parser.parse(source) }),
-      ),
-    );
-
-    expect(
-      detections.map(({ filePath, detections: found }) => ({
-        filePath,
-        found: found.filter((d) => d.framework === 'nest'),
-      })),
-    ).toEqual([
-      {
-        filePath: 'users.controller.ts',
-        found: [
-          {
-            role: 'provider',
-            framework: 'nest',
-            method: 'GET',
-            path: '/users/:id',
-            name: null,
-            line: 6,
-            confidence: 0.8,
-          },
-        ],
-      },
-    ]);
-    // The per-file scan stays what it was: nothing for either file.
-    for (const source of Object.values(files)) expect(groupPairs(source)).toEqual([]);
   });
 
   it('carries the handler name, 1-based line and provider confidence onto the detection', () => {

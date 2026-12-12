@@ -28,7 +28,6 @@
  *     opposite conclusion about whether the gap is reducible.
  */
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
-import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 import { it, expect, beforeAll, vi } from 'vitest';
 import path from 'node:path';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
@@ -217,7 +216,6 @@ withTestLbugDB(
       await saveMeta(path.dirname(h.dbPath), {
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
-        competingBindingDrops: summarizeCompetingBindingDrops([]),
       } as any);
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {

@@ -38,8 +38,7 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   loadVectorExtension: vi.fn().mockResolvedValue(true),
 }));
 
-vi.mock('../../src/core/lbug/lbug-config.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/core/lbug/lbug-config.js')>()),
+vi.mock('../../src/core/lbug/lbug-config.js', () => ({
   createLbugDatabase: vi.fn(),
   toNativeSafePath: vi.fn((p: string) => p),
   LBUG_MAX_DB_SIZE: 1024,
@@ -69,9 +68,10 @@ import { createLbugDatabase } from '../../src/core/lbug/lbug-config.js';
 const { closeLbug } = await import('../../src/core/lbug/pool-adapter.js');
 
 const mockInit = vi.fn().mockResolvedValue(undefined);
+const mockClose = vi.fn().mockResolvedValue(undefined);
 
 function makeMockDb() {
-  return { init: mockInit, close: vi.fn().mockResolvedValue(undefined), _isClosed: false } as any;
+  return { init: mockInit, close: mockClose, _isClosed: false } as any;
 }
 
 // Path-aware default sidecar state for the pool tests: `.shadow` absent,
@@ -102,12 +102,14 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
       throw ENOENT_STAT;
     });
     mockInit.mockReset();
+    mockClose.mockReset();
     connectionQueryMock.mockReset();
     connectionQueryMock.mockResolvedValue({
       getAll: vi.fn().mockResolvedValue([]),
       close: vi.fn(),
     });
     mockInit.mockResolvedValue(undefined);
+    mockClose.mockResolvedValue(undefined);
     (fs.stat as any).mockImplementation(async (p: string) => statTinyOrphanWal(p));
     (fs.rename as any).mockResolvedValue(undefined);
   });
@@ -195,33 +197,6 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     expect(writableDb.close).toHaveBeenCalled();
     expect(fs.rename).not.toHaveBeenCalled();
   });
-
-  it.each([
-    ['Error', new Error('Buffer pool is full')],
-    ['plain object', { message: 'Buffer pool is full' }],
-  ])(
-    'reports writable CHECKPOINT exhaustion as a writer failure (%s)',
-    async (_label, engineError) => {
-      const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
-      const writableDb = makeMockDb();
-      connectionQueryMock
-        .mockRejectedValueOnce(new Error("Couldn't replay shadow pages under read-only mode"))
-        .mockResolvedValueOnce({ getAll: vi.fn().mockResolvedValue([]), close: vi.fn() })
-        .mockRejectedValueOnce(engineError);
-      vi.mocked(createLbugDatabase)
-        .mockReturnValueOnce(makeMockDb())
-        .mockReturnValueOnce(writableDb);
-
-      const failure = initLbug('test-writer-pool-full', '/tmp/test-writer-pool-full/lbug');
-      await expect(failure).rejects.toMatchObject({
-        message: expect.stringMatching(/writer buffer pool.*Buffer pool is full/),
-        cause: engineError,
-      });
-      expect(connectionQueryMock).toHaveBeenLastCalledWith('CHECKPOINT');
-      expect(writableDb.close).toHaveBeenCalled();
-      expect(createLbugDatabase).toHaveBeenCalledTimes(2);
-    },
-  );
 
   it('quarantines WAL and reopens read-only when the Ladybug shadow sidecar is missing', async () => {
     const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
@@ -364,12 +339,14 @@ describe('Pool-adapter missing-shadow quarantine: TOCTOU + permission classifica
       throw ENOENT_STAT;
     });
     mockInit.mockReset();
+    mockClose.mockReset();
     connectionQueryMock.mockReset();
     connectionQueryMock.mockResolvedValue({
       getAll: vi.fn().mockResolvedValue([]),
       close: vi.fn(),
     });
     mockInit.mockResolvedValue(undefined);
+    mockClose.mockResolvedValue(undefined);
     (fs.stat as any).mockImplementation(async (p: string) => statTinyOrphanWal(p));
     (fs.rename as any).mockResolvedValue(undefined);
   });

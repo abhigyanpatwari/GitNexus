@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import posixpath
-import statistics
 from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -22,21 +21,6 @@ MAX_FINDINGS = 100
 SEVERITIES = ("critical", "high", "medium", "low")
 BLOCKING_SEVERITIES = frozenset({"critical", "high"})
 SEVERITY_WEIGHT = {"critical": 8.0, "high": 5.0, "medium": 2.0, "low": 1.0}
-# Identifies the matching rule a score was produced under. Bump it whenever a
-# change alters which findings match which labels (or how a match is weighted),
-# so rows scored under the old rule are re-run instead of compared against rows
-# scored under the new one. Rows that predate the stamp carry no value and fail
-# the comparator-reuse gate.
-REVIEW_SCORING_POLICY = "span-cap-v1"
-# A finding only counts as locating a label if it is about as narrow as the
-# label. Without this, one finding spanning a whole file overlaps every label in
-# it and is scored like a precise review. The floor keeps a function-sized
-# finding eligible for a one-line label; the factor scales with wide labels.
-MAX_SPAN_FACTOR = 3
-MIN_SPAN_CAP = 30
-# Above any real source file, and low enough that span arithmetic (the float
-# median) cannot overflow on a line number with hundreds of digits.
-MAX_LINE_NUMBER = 10_000_000
 
 
 @dataclass(frozen=True)
@@ -81,8 +65,8 @@ def _relative_path(value: Any, label: str) -> str:
 
 
 def _positive_int(value: Any, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_LINE_NUMBER:
-        raise ValueError(f"{label} must be a positive integer no greater than {MAX_LINE_NUMBER}")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{label} must be a positive integer")
     return value
 
 
@@ -221,17 +205,8 @@ def _overlaps(actual: ReviewFinding, expected: ExpectedFinding) -> bool:
     return actual.line <= expected.line_end and actual.end_line >= expected.line_start
 
 
-def _span(start: int, end: int) -> int:
-    return end - start + 1
-
-
-def _within_span_cap(actual: ReviewFinding, expected: ExpectedFinding) -> bool:
-    cap = max(MAX_SPAN_FACTOR * _span(expected.line_start, expected.line_end), MIN_SPAN_CAP)
-    return _span(actual.line, actual.end_line) <= cap
-
-
 def _match_score(actual: ReviewFinding, expected: ExpectedFinding) -> tuple[int, int, int] | None:
-    if actual.path != expected.path or not _overlaps(actual, expected) or not _within_span_cap(actual, expected):
+    if actual.path != expected.path or not _overlaps(actual, expected):
         return None
     category = int(actual.category == expected.category)
     severity = int(actual.severity == expected.severity)
@@ -331,17 +306,6 @@ def score_review(
         bool(expected)
         and verdict == ("request_changes" if any(item.severity in BLOCKING_SEVERITIES for item in expected) else "comment")
     )
-    spans = sorted(_span(item.line, item.end_line) for item in actual)
-    # Findings that overlap a label on the same path but are too wide to count
-    # as locating it. Under the old any-overlap rule each of these was credit.
-    overbroad = sum(
-        any(
-            item.path == label.path and _overlaps(item, label) and not _within_span_cap(item, label)
-            for label in expected
-        )
-        for item in actual
-    )
-
     def rounded(value: float | None) -> float | None:
         return None if value is None else round(value, 6)
     return {
@@ -358,10 +322,6 @@ def score_review(
         "severity_accuracy": rounded(severity_accuracy),
         "category_accuracy": rounded(category_accuracy),
         "grounded_evidence": rounded(grounded),
-        "scoring_policy": REVIEW_SCORING_POLICY,
-        "finding_span_median": float(statistics.median(spans)) if spans else None,
-        "finding_span_max": spans[-1] if spans else None,
-        "overbroad_findings": overbroad,
         "verdict_correct": correct_verdict,
         "clean_control": not expected,
         "clean_pass": not expected and not actual and verdict == "approve",

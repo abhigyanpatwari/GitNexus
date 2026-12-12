@@ -7,8 +7,6 @@
  */
 
 import fs from 'fs/promises';
-import * as fsSync from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'path';
 import os from 'os';
 import { execFile, execFileSync } from 'child_process';
@@ -144,147 +142,14 @@ function selectedCodingAgents(values: string[] | string | undefined): Set<Editor
 }
 
 /**
- * Detect a Windows batch launcher or a Windows-native LadybugDB installation behind a
- * GitNexus launcher without executing the launcher or loading its addon.
- *
- * Unknown launcher layouts retain the existing resolution behavior.
- */
-function isWindowsNativeLauncher(launcher: string): boolean {
-  try {
-    const resolved = fsSync.realpathSync.native(launcher);
-    const openFlags = fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK;
-    let cliEntry = resolved;
-
-    if (!resolved.endsWith(path.sep + path.join('dist', 'cli', 'index.js'))) {
-      // Windows npm can expose a POSIX shell shim to WSL.
-      // Inspect its target rather than rejecting mounted paths.
-      const fd = fsSync.openSync(resolved, openFlags);
-      let script: string;
-
-      try {
-        if (!fsSync.fstatSync(fd).isFile()) return false;
-        const buffer = Buffer.alloc(8192);
-        const length = fsSync.readSync(fd, buffer, 0, buffer.length, 0);
-        script = buffer.subarray(0, length).toString('utf8');
-      } finally {
-        fsSync.closeSync(fd);
-      }
-
-      // npm's Windows batch shim cannot be launched as a WSL stdio executable.
-      // Check the header as a Linux program may legitimately use a .cmd filename.
-      if (/\.(?:cmd|bat)$/i.test(resolved) && /^@?echo[ \t]+off(?:\r?\n|$)/i.test(script)) {
-        return true;
-      }
-
-      if (
-        !script.startsWith('#!') ||
-        !(
-          script.includes('$basedir/node_modules/gitnexus/dist/cli/index.js') ||
-          script.includes('${basedir}/node_modules/gitnexus/dist/cli/index.js')
-        )
-      ) {
-        return false;
-      }
-
-      // npm's shell shim computes $basedir from the invoked $0, including symlinks.
-      const invokedDirectory = fsSync.realpathSync.native(path.dirname(launcher));
-      cliEntry = fsSync.realpathSync.native(
-        path.join(invokedDirectory, 'node_modules', 'gitnexus', 'dist', 'cli', 'index.js'),
-      );
-    }
-
-    // Resolve dependencies relative to this candidate installation,
-    // not relative to the currently running GitNexus installation.
-    const coreEntry = createRequire(cliEntry).resolve('@ladybugdb/core');
-    const binaryPath = path.join(path.dirname(coreEntry), 'lbugjs.node');
-
-    const fd = fsSync.openSync(binaryPath, openFlags);
-
-    try {
-      if (!fsSync.fstatSync(fd).isFile()) return false;
-      const header = Buffer.alloc(64);
-
-      if (fsSync.readSync(fd, header, 0, header.length, 0) !== header.length) {
-        return false;
-      }
-
-      if (header[0] !== 0x4d || header[1] !== 0x5a) {
-        return false;
-      }
-
-      const peOffset = header.readUInt32LE(60);
-      if (peOffset < header.length) return false;
-
-      const signature = Buffer.alloc(4);
-
-      return (
-        fsSync.readSync(fd, signature, 0, signature.length, peOffset) === signature.length &&
-        signature.equals(Buffer.from([0x50, 0x45, 0, 0]))
-      );
-    } finally {
-      fsSync.closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
-function runningUnderWsl(): boolean {
-  return (
-    process.platform === 'linux' && Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP)
-  );
-}
-
-function isExecutableFile(candidate: string): boolean {
-  try {
-    if (!fsSync.statSync(candidate).isFile()) return false;
-    fsSync.accessSync(candidate, fsSync.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function* wslPathExecutables(command: string): Generator<string> {
-  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
-    let candidate: string;
-    try {
-      // Lexically collapsing '..' across a symlink can select a different installation.
-      const prefix = directory.split(path.sep).includes('..')
-        ? fsSync.realpathSync.native(directory)
-        : directory;
-      candidate = path.resolve(prefix, command);
-    } catch {
-      continue;
-    }
-    if (isExecutableFile(candidate)) yield candidate;
-  }
-}
-
-/**
  * Resolve the absolute path to the `gitnexus` binary if it's installed
  * globally (or via npm -g / yarn global). Returns null when not found.
  */
 function resolveGitnexusBin(): string | null {
-  if (runningUnderWsl()) {
-    let foundWindows = false;
-    for (const candidate of wslPathExecutables('gitnexus')) {
-      if (!isWindowsNativeLauncher(candidate)) return candidate;
-      foundWindows = true;
-    }
-    if (foundWindows) {
-      throw new Error(
-        'Only Windows-native GitNexus installations were found under WSL. ' +
-          'Install GitNexus using Linux npm and a Linux-owned npm prefix, ' +
-          'then run gitnexus setup again.',
-      );
-    }
-    return null;
-  }
-
-  const isWin = process.platform === 'win32';
   try {
-    const output = execFileSync(isWin ? 'where' : 'which', ['gitnexus'], {
+    const isWin = process.platform === 'win32';
+    const cmd = isWin ? 'where' : 'which';
+    const output = execFileSync(cmd, ['gitnexus'], {
       encoding: 'utf-8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -292,10 +157,20 @@ function resolveGitnexusBin(): string | null {
     });
     const lines = output
       .split('\n')
-      .map((line) => line.trim())
+      .map((l) => l.trim())
       .filter(Boolean);
-    if (isWin) return lines.find((line) => /\.(cmd|bat)$/i.test(line)) ?? null;
-    return lines[0] ?? null;
+
+    if (isWin) {
+      // On Windows, npm global installs can surface multiple launchers for the
+      // same package (e.g. a POSIX shell shim plus .cmd/.bat wrappers). Claude
+      // and the other MCP hosts need a directly spawnable command path, so only
+      // accept the Windows wrapper. If it is missing, fall back to the slower
+      // npx entry instead of persisting a non-spawnable shim path.
+      const cmdLine = lines.find((l) => /\.(cmd|bat)$/i.test(l));
+      return cmdLine || null;
+    }
+
+    return lines[0] || null;
   } catch {
     return null;
   }
@@ -360,8 +235,6 @@ async function mergeJsoncFile(
   value: unknown,
   options?: { preserveHttpEntry?: boolean },
 ): Promise<boolean | 'preserved-http'> {
-  const resolveValue = () => (typeof value === 'function' ? value() : value);
-
   let raw: string;
   try {
     raw = await fs.readFile(filePath, 'utf-8');
@@ -377,7 +250,7 @@ async function mergeJsoncFile(
   if (raw.trim().length === 0) {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const formattingOptions = { tabSize: 2, insertSpaces: true };
-    const edits = modify('{}', keyPath, resolveValue(), { formattingOptions });
+    const edits = modify('{}', keyPath, value, { formattingOptions });
     const result = applyEdits('{}', edits);
     await fs.writeFile(filePath, result, 'utf-8');
     return true;
@@ -397,7 +270,7 @@ async function mergeJsoncFile(
       return 'preserved-http';
     }
     const formattingOptions = detectIndentation(raw);
-    const edits = modify(raw, keyPath, resolveValue(), { formattingOptions });
+    const edits = modify(raw, keyPath, value, { formattingOptions });
     const result = applyEdits(raw, edits);
     await fs.writeFile(filePath, result, 'utf-8');
     return true;
@@ -462,7 +335,7 @@ async function setupCursor(result: SetupResult): Promise<void> {
 
   const { file: mcpPath, keyPath } = mcpTarget('cursor');
   try {
-    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry, {
+    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry(), {
       preserveHttpEntry: true,
     });
     if (ok === 'preserved-http') {
@@ -487,7 +360,7 @@ async function setupClaudeCode(result: SetupResult): Promise<void> {
   // Claude Code stores MCP config in ~/.claude.json ($CLAUDE_CONFIG_DIR/.claude.json when set)
   const { file: mcpPath, keyPath } = mcpTarget('claude');
   try {
-    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry, {
+    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry(), {
       preserveHttpEntry: true,
     });
     if (ok === 'preserved-http') {
@@ -1231,74 +1104,17 @@ async function installDroidSkills(result: SetupResult): Promise<void> {
 /**
  * Build a TOML section for Codex MCP config (~/.codex/config.toml).
  */
-function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
+function getCodexMcpTomlSection(): string {
+  const entry = getMcpEntry();
   const command = JSON.stringify(entry.command);
   const args = `[${entry.args.map((arg) => JSON.stringify(arg)).join(', ')}]`;
   return `[${getEditorTargets().codex.tomlSection}]\ncommand = ${command}\nargs = ${args}\n`;
 }
 
-// A stored shell command and Node can interpret a parent segment on opposite sides
-// of a symlink. Keep that command untouched and show an unambiguous replacement.
-function hasAmbiguousWslLauncherDirectory(command: string): boolean {
-  if (!runningUnderWsl() || !path.isAbsolute(command) || !command.split(path.sep).includes('..')) {
-    return false;
-  }
-  const directory = path.dirname(command);
-  try {
-    return (
-      fsSync.realpathSync.native(directory) !== fsSync.realpathSync.native(path.resolve(directory))
-    );
-  } catch {
-    return true;
-  }
-}
-
-function wslCodexLauncherKind(command: string): 'windows' | 'compatible' | 'missing' | undefined {
-  if (!runningUnderWsl() || !command.trim()) return;
-  if (path.posix.isAbsolute(command)) {
-    if (isWindowsNativeLauncher(command)) return 'windows';
-    return isExecutableFile(command) ? 'compatible' : 'missing';
-  }
-  if (path.win32.isAbsolute(command)) return 'windows';
-  // Codex owns the working directory for a relative path with a slash.
-  if (command.includes('/')) return;
-  const first = wslPathExecutables(command).next();
-  if (first.done) return 'missing';
-  return isWindowsNativeLauncher(first.value) ? 'windows' : 'compatible';
-}
-
-function validateExistingCodexMcpServer(
-  server: Record<string, unknown>,
-  expectedCommand: string,
-  setLauncher: string,
-): void {
-  const command = typeof server.command === 'string' ? server.command : '';
-  if (!command.trim() && !hasCodexHttpUrl(server)) {
-    throw new Error(`The existing gitnexus MCP entry has no command or URL. ${setLauncher}`);
-  }
-  if (hasAmbiguousWslLauncherDirectory(command)) {
-    throw new Error(
-      `The existing stdio command contains '..' and cannot be verified unambiguously. Shell and Node path resolution can launch different installations. ${setLauncher}`,
-    );
-  }
-  const kind = wslCodexLauncherKind(command);
-  if (kind === 'missing') {
-    throw new Error('The saved stdio command is missing or is not executable. ' + setLauncher);
-  }
-  if (command !== expectedCommand && kind === 'windows') {
-    throw new Error(
-      `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
-    );
-  }
-}
-
 /**
  * Append GitNexus MCP server config to Codex's config.toml if missing.
  */
-async function upsertCodexConfigToml(
-  configPath: string,
-  entry: ReturnType<typeof getMcpEntry>,
-): Promise<boolean> {
+async function upsertCodexConfigToml(configPath: string): Promise<void> {
   let existing = '';
   try {
     existing = await fs.readFile(configPath, 'utf-8');
@@ -1310,73 +1126,34 @@ async function upsertCodexConfigToml(
     existing = '';
   }
 
-  const server = codexMcpServer(existing);
-  const setLauncher = `Set command to ${JSON.stringify(entry.command)} and args to ${JSON.stringify(entry.args)} in ${configPath}.`;
-  if (server) {
-    validateExistingCodexMcpServer(server, entry.command, setLauncher);
-    return false;
+  if (existing.includes(`[${getEditorTargets().codex.tomlSection}]`)) {
+    return;
   }
 
-  const section = getCodexMcpTomlSection(entry);
+  const section = getCodexMcpTomlSection();
   const nextContent = existing.trim().length > 0 ? `${existing.trimEnd()}\n\n${section}` : section;
-
-  // TOML forbids extending an inline mcp_servers table with a new section.
-  try {
-    parseToml(nextContent);
-  } catch {
-    throw new Error(
-      `Could not append the gitnexus MCP entry to this TOML configuration. ${setLauncher}`,
-    );
-  }
 
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, `${nextContent.trimEnd()}\n`, 'utf-8');
-  return true;
 }
 
-function codexMcpServer(raw: string): Record<string, unknown> | undefined {
-  const servers = parseToml(raw).mcp_servers;
-  if (!servers || typeof servers !== 'object') return;
-  const entry = (servers as Record<string, unknown>).gitnexus;
-  if (entry && typeof entry === 'object') return entry as Record<string, unknown>;
-}
-
-function hasCodexHttpUrl(server: Record<string, unknown> | undefined): boolean {
-  return typeof server?.url === 'string' && server.url.trim().length > 0;
-}
-
-async function existingCodexMcpStatus(configPath: string): Promise<string | undefined> {
+async function codexHasHttpMcpEntry(configPath: string): Promise<boolean> {
   let raw: string;
   try {
     raw = await fs.readFile(configPath, 'utf-8');
   } catch (err) {
-    if (isEnoent(err)) return;
+    if (isEnoent(err)) return false;
     throw err;
   }
-  const server = codexMcpServer(raw);
-  if (!server) return;
-  if (hasCodexHttpUrl(server)) return 'Codex (existing HTTP MCP entry kept)';
-  // A pinned WSL launcher can belong to an installation outside the current PATH.
-  const command = server.command;
-  if (
-    typeof command === 'string' &&
-    !hasAmbiguousWslLauncherDirectory(command) &&
-    wslCodexLauncherKind(command) === 'compatible'
-  ) {
-    return 'Codex (existing MCP entry kept)';
-  }
-}
-
-function getCodexErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return `Codex: ${err.message}`;
-  }
-
-  if (typeof err === 'string') {
-    return `Codex: ${err}`;
-  }
-
-  return 'Codex: unexpected error';
+  const config = parseToml(raw);
+  const servers = config.mcp_servers;
+  if (servers === null || typeof servers !== 'object') return false;
+  const entry = (servers as Record<string, unknown>).gitnexus;
+  return (
+    entry !== null &&
+    typeof entry === 'object' &&
+    typeof (entry as Record<string, unknown>).url === 'string'
+  );
 }
 
 async function setupCodex(result: SetupResult): Promise<void> {
@@ -1388,31 +1165,21 @@ async function setupCodex(result: SetupResult): Promise<void> {
   }
 
   try {
-    const existing = await existingCodexMcpStatus(configPath);
-    if (existing) {
-      result.configured.push(existing);
+    if (await codexHasHttpMcpEntry(configPath)) {
+      result.configured.push('Codex (existing HTTP MCP entry kept)');
       return;
     }
   } catch (err) {
     result.errors.push(
       err instanceof TomlError
         ? `Codex: invalid config.toml (line ${err.line}, column ${err.column}); MCP entry unchanged`
-        : getCodexErrorMessage(err),
+        : `Codex: ${err instanceof Error ? err.message : String(err)}`,
     );
     return;
   }
 
-  // Resolve the launcher before attempting the Codex CLI fallback.
-  // An incompatible local installation is not a missing Codex executable.
-  let entry: ReturnType<typeof getMcpEntry>;
   try {
-    entry = getMcpEntry();
-  } catch (err) {
-    result.errors.push(getCodexErrorMessage(err));
-    return;
-  }
-
-  try {
+    const entry = getMcpEntry();
     const codexArgs = ['mcp', 'add', 'gitnexus', '--', entry.command, ...entry.args];
     if (process.platform === 'win32') {
       // `codex` is a `.cmd` shim, so Windows needs a shell (CVE-2024-27980). With
@@ -1434,12 +1201,10 @@ async function setupCodex(result: SetupResult): Promise<void> {
   }
 
   try {
-    const changed = await upsertCodexConfigToml(configPath, entry);
-    result.configured.push(
-      changed ? 'Codex (MCP added to active config.toml)' : 'Codex (existing MCP entry kept)',
-    );
-  } catch (err) {
-    result.errors.push(getCodexErrorMessage(err));
+    await upsertCodexConfigToml(configPath);
+    result.configured.push('Codex (MCP added to active config.toml)');
+  } catch (err: any) {
+    result.errors.push(`Codex: ${err.message}`);
   }
 }
 
@@ -1733,10 +1498,6 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
   if (selected.has('codex')) await setupCodex(result);
   if (selected.has('droid')) await setupDroid(result);
 
-  // Capture MCP configuration results before installing skills and hooks.
-  const mcpConfigured = [...result.configured];
-  const mcpConfigurationFailed = mcpConfigured.length === 0 && result.errors.length > 0;
-
   // Install global skills for platforms that support them
   if (selected.has('claude')) {
     await installClaudeCodeSkills(result);
@@ -1788,17 +1549,19 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
 
   console.log('');
   console.log('  Summary:');
-  console.log(`    MCP configured for: ${mcpConfigured.join(', ') || 'none'}`);
+  console.log(
+    `    MCP configured for: ${result.configured.filter((c) => !c.includes('skills')).join(', ') || 'none'}`,
+  );
   console.log(
     `    Skills installed to: ${result.configured.filter((c) => c.includes('skills')).length > 0 ? result.configured.filter((c) => c.includes('skills')).join(', ') : 'none'}`,
   );
   const configurationSucceeded = result.configured.length > 0;
-  if (explicitSelection && (!configurationSucceeded || mcpConfigurationFailed)) {
+  if (explicitSelection && !configurationSucceeded) {
     process.stderr.write('None of the explicitly selected coding agents were configured.\n');
     process.exitCode = 1;
   }
   console.log('');
-  if (mcpConfigured.length > 0) {
+  if (configurationSucceeded) {
     console.log('  Next steps:');
     console.log('    1. cd into any git repo');
     console.log('    2. Run: gitnexus analyze');

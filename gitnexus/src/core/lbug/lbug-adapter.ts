@@ -8,8 +8,8 @@ import path from 'path';
 import lbug from '@ladybugdb/core';
 import { closeQueryResults } from './query-result-utils.js';
 import { chunk } from '../../lib/utils.js';
-import { LBUG_QUERY_BATCH_SIZE, warnIfQueryTextUnbounded } from './query-batch.js';
-import { escapeCypherString } from 'gitnexus-shared';
+import { warnIfQueryTextUnbounded } from './query-batch.js';
+import { escapeCypherString } from './cypher-escape.js';
 import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
 import { isWalDriverActive } from './wal-driver-state.js';
@@ -33,7 +33,6 @@ import {
 // measured figures live in #2802; they were environment-bound, this is not.
 import { streamAllCSVsToDisk, type StreamedCSVResult } from './csv-generator.js';
 import type { GraphEmitManifest } from './graph-emit-sink.js';
-import { getNodeTableColumnNames } from './node-table-layout.js';
 import type { PdgEmitManifest } from './pdg-emit-sink.js';
 import { PDG_EDGE_TYPES } from './pdg-emit-sink.js';
 import { getNodeLabel as deriveNodeLabel, type WriteStreamFactory } from './rel-pair-routing.js';
@@ -69,8 +68,6 @@ import {
   isWalCorruptionError,
   throwIfStorageVersionMismatch,
   bufferPoolExhaustionRemedy,
-  withReadBufferPoolRemedy,
-  withWritableRecoveryPoolContext,
   openLbugConnection,
   sleep,
   toNativeSafePath,
@@ -717,7 +714,7 @@ const recoverReadOnlyViaWritableOpen = async (
           ' or re-run `gitnexus analyze` on a writable filesystem to rebuild the index.',
       );
     }
-    throw withWritableRecoveryPoolContext(openErr);
+    throw openErr;
   }
   let missingShadowError: unknown;
   let probeSucceeded = false;
@@ -736,7 +733,7 @@ const recoverReadOnlyViaWritableOpen = async (
     if (!probeSucceeded && isMissingShadowSidecarError(err)) {
       missingShadowError = err;
     } else {
-      throw withWritableRecoveryPoolContext(err);
+      throw err;
     }
   } finally {
     await closeLbugConnection(writable);
@@ -862,10 +859,7 @@ export const withLbugDb = async <T>(
       // reopen cycle would only add 4-5s of tail latency without changing
       // the outcome (both layers consult the same isDbBusyError matcher).
       if (!isDbBusyError(err) || isOpenRetryExhausted(err) || attempt === DB_LOCK_RETRY_ATTEMPTS) {
-        // Read-only opens here are hintless. Exhaustion in writable recovery
-        // or a separately reserved vector pool comes back marked so the
-        // reader-pool remedy is not attached.
-        throw readOnly ? withReadBufferPoolRemedy(err) : err;
+        throw err;
       }
       // Close stale connection inside the session lock to prevent race conditions
       // with concurrent operations that might acquire the lock between cleanup steps
@@ -1826,10 +1820,6 @@ const TABLES_WITH_EXPORTED = new Set<string>([
 
 export const getCopyQuery = (table: NodeTableName, filePath: string): string => {
   const t = escapeTableName(table);
-  const layoutColumns = getNodeTableColumnNames(table);
-  if (layoutColumns) {
-    return `COPY ${t}(${layoutColumns.join(', ')}) FROM "${filePath}" ${COPY_CSV_OPTS}`;
-  }
   if (table === 'File') {
     return `COPY ${t}(id, name, filePath, content) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
@@ -1866,8 +1856,14 @@ export const getCopyQuery = (table: NodeTableName, filePath: string): string => 
   if (table === 'Method') {
     return `COPY ${t}(id, name, filePath, startLine, endLine, isExported, content, description, parameterCount, returnType) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
+  if (table === 'Function') {
+    return `COPY ${t}(id, name, filePath, startLine, endLine, isExported, content, description, convexEndpointFactory) FROM "${filePath}" ${COPY_CSV_OPTS}`;
+  }
   if (table === 'Property') {
     return `COPY ${t}(id, name, filePath, startLine, endLine, content, description, declaredType, isDetail) FROM "${filePath}" ${COPY_CSV_OPTS}`;
+  }
+  if (table === 'Const') {
+    return `COPY ${t}(id, name, filePath, startLine, endLine, content, description, convexEndpointFactory) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
   // TypeScript/JS code element tables have isExported; multi-language tables do not
   if (TABLES_WITH_EXPORTED.has(table)) {
@@ -3664,34 +3660,10 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
     SPRING_AUTO_CONFIGURATION_REASONS,
   );
 
-type RouteConsumerCount = { id: string; count: number };
-
-async function updateRouteConsumerCountBatch(batch: readonly RouteConsumerCount[]): Promise<void> {
-  const [updated] = await executePrepared(
-    'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
-      'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
-    { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
-  );
-  if (Number(updated?.n) !== batch.length) {
-    throw new Error('A stored Route disappeared while updating its consumer count');
-  }
-}
-
-/** A route count can change while all the other rows owned by its file stay current. */
-export async function updateRouteConsumerCounts(
-  changes: readonly RouteConsumerCount[],
-): Promise<void> {
-  let completed = Promise.resolve();
-  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
-    completed = completed.then(() => updateRouteConsumerCountBatch(batch));
-  }
-  await completed;
-}
-
 /** These edge sets are always recomputed together. Scan CodeRelation once. */
 export const deleteGlobalResolutionEdges = () =>
   deleteRelationshipsWhere(
-    `r.type IN ['INJECTS', 'ADVISED_BY', 'FETCHES'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
+    `r.type IN ['INJECTS', 'ADVISED_BY'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
     'global resolution',
     'incremental',
     'duplicate resolution edges',

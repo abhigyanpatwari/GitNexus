@@ -152,10 +152,7 @@ describe('RETAINED_REL_TYPES tracks its readers', () => {
     // rather than a crash. So derive the required set from the source and
     // compare.
     const { execFileSync } = await import('node:child_process');
-    const { fileURLToPath } = await import('node:url');
-    // fileURLToPath, not `.pathname`: the URL form keeps percent-encoding, so a
-    // checkout path containing a space reached grep as `%20` and matched nothing.
-    const srcDir = fileURLToPath(new URL('../../src/', import.meta.url));
+    const srcDir = new URL('../../src/', import.meta.url).pathname;
 
     // Every literal `iterRelationshipsByType('X')` reachable while streaming is
     // armed. `git grep -h` over src/ excluding tests; the sink itself is

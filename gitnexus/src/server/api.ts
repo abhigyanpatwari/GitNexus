@@ -18,6 +18,8 @@ import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
 import { resolveGraphPath } from '../storage/shared-store.js';
 import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
+import { deferredFailure, selectVectorGeneration } from '../storage/vector-generation.js';
+import { getExactScanLimit } from '../core/platform/capabilities.js';
 import { readIndexCapabilities } from '../storage/index-capabilities.js';
 import {
   reclaimAfterSlotRemoval,
@@ -57,14 +59,14 @@ import { isValidQueryParams } from '../core/lbug/query-params.js';
 import { NODE_TABLES, type GraphNode, type GraphRelationship } from 'gitnexus-shared';
 import { searchFTSFromLbug } from '../core/search/bm25-index.js';
 import { hybridSearch } from '../core/search/hybrid-search.js';
-import { ftsDegradedWarning, redactPaths } from '../core/search/fts-indexes.js';
+import { ftsDegradedWarning } from '../core/search/fts-indexes.js';
 import {
   checkoutIsDirectory,
   contentRetentionFromMeta,
   isFullSourceAvailable,
 } from '../core/content-retention.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../core/search/fts-policy.js';
-import { LocalBackend } from '../mcp/local/local-backend.js';
+import { BranchNotIndexedError, LocalBackend } from '../mcp/local/local-backend.js';
 import { installServeMcpAuth, mountMCPEndpoints } from './mcp-http.js';
 import { fileURLToPath } from 'url';
 import { isTerminalJobStatus, JobManager } from './analyze-job.js';
@@ -755,24 +757,6 @@ const sendSourceUnavailable = (
 };
 
 /**
- * Parse an optional 0-based `/api/file` line bound. Absent means "not
- * given"; anything else must be a plain non-negative safe integer. `Number()`
- * alone let `-2` through, and `Array.prototype.slice` reads a negative end
- * as an offset from the end of the file. Digit strings past
- * `Number.MAX_SAFE_INTEGER` are rejected too: they would round, or become
- * `Infinity` and serialize as `null` in the response metadata.
- */
-const parseLineParam = (value: unknown, name: 'startLine' | 'endLine'): number | undefined => {
-  if (value === undefined) return undefined;
-  const raw = assertString(value, name).trim();
-  const parsed = /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : Number.NaN;
-  if (!Number.isSafeInteger(parsed)) {
-    throw new BadRequestError(`Parameter "${name}" must be a non-negative integer`);
-  }
-  return parsed;
-};
-
-/**
  * Handle a GET /api/file request body. Extracted from createServer's route
  * registration so it can be unit-tested without spinning up an HTTP server
  * — calling app.get(...) inside a test triggers CodeQL's
@@ -836,29 +820,24 @@ export const handleFileRequest = async (
       return;
     }
 
-    // Optional line-range support: ?startLine=10&endLine=50 (0-indexed,
-    // inclusive). Validated after the path checks but before readFile, so a
-    // bad range never reads the file's content.
-    const startLine = parseLineParam(req.query.startLine, 'startLine');
-    const endLine = parseLineParam(req.query.endLine, 'endLine');
-    if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
-      throw new BadRequestError('Parameter "endLine" must be greater than or equal to "startLine"');
-    }
-
     const raw = await fs.readFile(realFull, 'utf-8');
 
-    if (startLine !== undefined || endLine !== undefined) {
+    // Optional line-range support: ?startLine=10&endLine=50
+    // Returns only the requested slice (0-indexed), plus metadata.
+    const startLine = req.query.startLine !== undefined ? Number(req.query.startLine) : undefined;
+    const endLine = req.query.endLine !== undefined ? Number(req.query.endLine) : undefined;
+
+    if (startLine !== undefined && Number.isFinite(startLine)) {
       const lines = raw.split('\n');
-      const start = startLine ?? 0;
-      const end = Math.min(lines.length, endLine === undefined ? lines.length : endLine + 1);
-      // The returned [startLine, endLine] is the inclusive range actually
-      // served, so an empty slice (start past the end of the file) reports
-      // endLine = startLine - 1 instead of a contradictory range.
-      const served = Math.max(start, end);
+      const start = Math.max(0, startLine);
+      const end =
+        endLine !== undefined && Number.isFinite(endLine)
+          ? Math.min(lines.length, endLine + 1)
+          : lines.length;
       res.json({
-        content: lines.slice(start, served).join('\n'),
+        content: lines.slice(start, end).join('\n'),
         startLine: start,
-        endLine: served - 1,
+        endLine: end - 1,
         totalLines: lines.length,
       });
     } else {
@@ -1529,9 +1508,18 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
       if (respondIfAnalysisPending(entry, res)) return;
-      const lbugPath = resolveGraphPath(entry.storagePath);
+      const rawBranch = req.query.branch ?? req.body.branch;
+      const branch =
+        rawBranch === undefined
+          ? undefined
+          : validateBranchName(assertString(rawBranch, 'branch'), 'branch');
+      const scoped = branch ? await backend.resolveRepo(entry.path, branch) : undefined;
+      const flatGraph = resolveGraphPath(entry.storagePath);
+      const lbugPath = scoped?.lbugPath ?? flatGraph;
+      // Even when the flat graph file is shared, vector receipts belong to this checkout.
+      const metadataDirectory = lbugPath === flatGraph ? entry.storagePath : path.dirname(lbugPath);
       const parsedLimit = Number(req.body.limit ?? 10);
-      const { ftsDisabledReason, skipFts } = await loadFtsSession(entry.storagePath);
+      const { ftsDisabledReason, skipFts } = await loadFtsSession(metadataDirectory);
       const limit = Number.isFinite(parsedLimit)
         ? Math.max(1, Math.min(100, Math.trunc(parsedLimit)))
         : 10;
@@ -1543,27 +1531,57 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         async () => {
           let searchResults: any[];
           let ftsAvailable: boolean | undefined;
-          let ftsQueryErrors: readonly string[] = [];
-          let ftsMissingIndexes: readonly string[] = [];
-          const metadata = mode === 'bm25' ? null : await loadMeta(entry.storagePath);
-          // Legacy graphs also need the vector-space gate: omitting the
-          // snapshot would let old unchecked GPU vectors bypass validation.
-          const snapshot = { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath };
-          const semanticReady =
-            mode !== 'bm25' && (await import('../core/embeddings/embedder.js')).isEmbedderReady();
-          const semanticWarning =
-            mode !== 'bm25' && !semanticReady
-              ? 'Semantic search unavailable: the embedder is not ready.'
+          const metadata = mode === 'bm25' ? null : await loadMeta(metadataDirectory);
+          const snapshot =
+            metadata &&
+            (metadata.graphGeneration || metadata.vectorGeneration || metadata.embeddingJob)
+              ? { metadataDirectory, metadata, graphPath: lbugPath }
               : undefined;
+          const selection = selectVectorGeneration(
+            metadataDirectory,
+            metadata,
+            lbugPath,
+            getExactScanLimit(),
+          );
+          const status: {
+            vectorStatus?: 'pending' | 'failed' | 'skipped';
+            vectorError?: string;
+            vectorSkip?: unknown;
+          } = {};
+          if (selection.kind === 'unavailable') {
+            if (selection.reason === 'embedding-node-limit') {
+              status.vectorStatus = 'skipped';
+              status.vectorSkip = metadata?.embeddingSkipped;
+            } else if (selection.reason === 'embedding-pending') {
+              status.vectorError = await deferredFailure(metadataDirectory, metadata);
+              status.vectorStatus = status.vectorError ? 'failed' : 'pending';
+            }
+          }
+          if (mode === 'semantic' && status.vectorStatus)
+            return { searchResults: [], ftsAvailable: undefined, ...status };
+          const semanticReady =
+            mode !== 'bm25' &&
+            !status.vectorStatus &&
+            (await import('../core/embeddings/embedder.js')).isEmbedderReady();
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
-            return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
-              (await import('../mcp/core/embedder.js')).embedQuery(input),
+            return semanticSearch(
+              execute,
+              text,
+              count,
+              undefined,
+              snapshot,
+              snapshot
+                ? async (input) => (await import('../mcp/core/embedder.js')).embedQuery(input)
+                : undefined,
             );
           };
 
           if (mode === 'semantic') {
-            searchResults = semanticReady ? await semanticLane(executeQuery, query, limit) : [];
+            if (!semanticReady) {
+              return { searchResults: [] as any[], ftsAvailable: undefined };
+            }
+            searchResults = await semanticLane(executeQuery, query, limit);
             // Normalize semantic results to HybridSearchResult shape
             searchResults = searchResults.map((r: any, i: number) => ({
               ...r,
@@ -1571,33 +1589,38 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               rank: i + 1,
               sources: ['semantic'],
             }));
-          } else if (!semanticReady) {
-            // Both an explicit BM25 request and a hybrid fallback use only keyword search.
+          } else if (mode === 'bm25') {
             const ftsResponse = await searchFTSFromLbug(query, limit, undefined, ftsDisabledReason);
             ftsAvailable = ftsResponse.ftsAvailable;
-            ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
-            ftsMissingIndexes = ftsResponse.missingIndexes ?? [];
             searchResults = ftsResponse.results.map((r: any, i: number) => ({
               ...r,
               rank: i + 1,
               sources: ['bm25'],
             }));
           } else {
-            const hybrid = await hybridSearch(
-              query,
-              limit,
-              executeQuery,
-              semanticLane,
-              ftsDisabledReason,
-            );
-            searchResults = hybrid.results;
-            ftsAvailable = hybrid.ftsAvailable;
-            ftsQueryErrors = hybrid.ftsQueryErrors;
-            ftsMissingIndexes = hybrid.ftsMissingIndexes;
+            // hybrid (default)
+            if (semanticReady) {
+              searchResults = await hybridSearch(
+                query,
+                limit,
+                executeQuery,
+                semanticLane,
+                ftsDisabledReason,
+              );
+              if (ftsDisabledReason) ftsAvailable = false;
+            } else {
+              const ftsResponse = await searchFTSFromLbug(
+                query,
+                limit,
+                undefined,
+                ftsDisabledReason,
+              );
+              ftsAvailable = ftsResponse.ftsAvailable;
+              searchResults = ftsResponse.results;
+            }
           }
 
-          const diagnostics = { ftsAvailable, ftsQueryErrors, ftsMissingIndexes, semanticWarning };
-          if (!enrich) return { searchResults, ...diagnostics };
+          if (!enrich) return { searchResults, ftsAvailable, ...status };
 
           // Server-side enrichment: add connections, cluster, processes per result
           // Uses parameterized queries to prevent Cypher injection via nodeId
@@ -1683,41 +1706,27 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }),
           );
 
-          return { searchResults: enriched, ...diagnostics };
+          return { searchResults: enriched, ftsAvailable, ...status };
         },
         readOnlyFtsOptions(skipFts),
       );
       const response: any = { results: results.searchResults ?? results };
-      if (results.ftsQueryErrors?.length && !ftsDisabledReason) {
-        logger.warn(
-          { errors: results.ftsQueryErrors.map(redactPaths) },
-          'HTTP search keyword lane reported FTS query errors',
-        );
-        response.warning = results.ftsAvailable
-          ? 'FTS keyword search partially failed; some keyword matches may be missing. See server logs for details.'
-          : 'FTS keyword search failed; results do not include keyword matches. See server logs for details.';
-      } else if (results.ftsAvailable === false) {
+      if (results.vectorSkip) response.vectorSkip = results.vectorSkip;
+      if (results.vectorStatus) response.vectorStatus = results.vectorStatus;
+      if (results.vectorError) response.vectorError = results.vectorError;
+      if (results.ftsAvailable === false) {
         response.warning = ftsDegradedWarning(undefined, ftsDisabledReason);
-      }
-      if (
-        !ftsDisabledReason &&
-        results.ftsMissingIndexes?.length &&
-        (results.ftsAvailable || results.ftsQueryErrors?.length)
-      ) {
-        const missingIndexes = results.ftsMissingIndexes.join(', ');
-        const repairWarning =
-          'FTS keyword search is incomplete: missing configured indexes (' +
-          missingIndexes +
-          '). Results may be missing matches from those node types. Run `gitnexus analyze --repair-fts`.';
-        response.warning = [response.warning, repairWarning].filter(Boolean).join(' ');
-      }
-      if (results.semanticWarning) {
-        response.warning = [response.warning, results.semanticWarning].filter(Boolean).join(' ');
       }
       res.json(response);
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
-      res.status(500).json(httpErrorBody(err, 'Search failed'));
+      const status =
+        err instanceof BranchNotIndexedError
+          ? 404
+          : err instanceof InvalidBranchError
+            ? 400
+            : statusFromError(err);
+      res.status(status).json(httpErrorBody(err, 'Search failed'));
     }
   });
 
@@ -2193,13 +2202,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           return;
         }
 
-        let job;
-        try {
-          job = embedJobManager.createJob({ repoPath: storagePath });
-        } catch (err) {
-          releaseRepoLock(repoLockPath);
-          throw err;
-        }
+        const job = embedJobManager.createJob({ repoPath: storagePath });
         embedJobManager.updateJob(job.id, {
           repoName: entry.name,
           status: 'analyzing' as any,

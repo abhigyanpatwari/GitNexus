@@ -30,10 +30,3 @@ vi.mock('../../src/core/analysis-host-resources.js', async (importOriginal) => (
   ...(await importOriginal<typeof import('../../src/core/analysis-host-resources.js')>()),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
 }));
-
-// CLI tests run against mocked repository paths; the pre-lock storage probe
-// would touch the real filesystem there.
-vi.mock('../../src/core/analyze-write-preflight.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/core/analyze-write-preflight.js')>()),
-  preflightAnalyzeStorage: vi.fn(async () => undefined),
-}));

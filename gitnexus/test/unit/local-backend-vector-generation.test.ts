@@ -1,28 +1,18 @@
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
-import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   parameterized: vi.fn(),
   embed: vi.fn(),
   metadata: vi.fn(),
-  init: vi.fn(),
-  owned: vi.fn(),
-  identity: vi.fn(),
 }));
 vi.mock('../../src/core/lbug/pool-adapter.js', async (original) => ({
   ...(await original<typeof import('../../src/core/lbug/pool-adapter.js')>()),
   executeQuery: mocks.query,
   executeParameterized: mocks.parameterized,
-  initLbug: mocks.init,
   ensureVectorExtension: vi.fn().mockResolvedValue(false),
-}));
-vi.mock('../../src/storage/vector-generation.js', async (original) => ({
-  ...(await original<typeof import('../../src/storage/vector-generation.js')>()),
-  assertOwnedVectorGeneration: mocks.owned,
 }));
 vi.mock('../../src/storage/repo-manager.js', async (original) => ({
   ...(await original<typeof import('../../src/storage/repo-manager.js')>()),
@@ -31,9 +21,6 @@ vi.mock('../../src/storage/repo-manager.js', async (original) => ({
 vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: mocks.embed,
   getEmbeddingDims: () => 4,
-}));
-vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
-  resolveEmbeddingIdentity: mocks.identity,
 }));
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 
@@ -55,103 +42,16 @@ interface Reader {
     degraded?: { reason?: string; embeddingDims?: number },
   ): Promise<unknown[]>;
   lastObservedPoolState: Map<string, { metadata: RepoMeta }>;
-  readToolMetadata(repo: { generationUnknown?: boolean }): Promise<RepoMeta | null>;
+  readToolMetadata(repo: { generationUnknown?: boolean }): Promise<RepoMeta>;
 }
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.query.mockReset().mockResolvedValue([]);
   mocks.parameterized.mockResolvedValue([]);
   mocks.metadata.mockResolvedValue(metadata);
-  mocks.init.mockResolvedValue(undefined);
-  mocks.owned.mockResolvedValue(undefined);
-  mocks.identity.mockReturnValue({
-    provider: 'local',
-    model: 'model',
-    dimensions: 4,
-    runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
-  });
 });
 
 describe('MCP generation gate', () => {
-  it('routes a ready pre-validation publication through the shared identity gate before inference', async () => {
-    const backend = new LocalBackend() as unknown as Reader;
-    const oldVectorIdentity = createHash('sha256')
-      .update(JSON.stringify(['local', 'model', 4]))
-      .digest('hex');
-    const ready: RepoMeta = {
-      ...metadata,
-      embeddingJob: undefined,
-      vectorGeneration: {
-        version: 1,
-        identity: 'a'.repeat(64),
-        graphGeneration: generation,
-        vectorIdentity: oldVectorIdentity,
-        inputIdentity: 'c'.repeat(64),
-        dimensions: 4,
-        nodes: 1,
-        chunks: 1,
-        indexKind: 'exact',
-      },
-    };
-    vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(ready);
-    const { selectVectorGeneration } = await import('../../src/storage/vector-generation.js');
-    expect(selectVectorGeneration(path.dirname(graphPath), ready, graphPath, 100).kind).toBe(
-      'ready',
-    );
-    expect(await backend.semanticSearch({ lbugPath: graphPath }, 'hello', 5)).toEqual([]);
-    expect(mocks.embed).not.toHaveBeenCalled();
-    expect(mocks.query).not.toHaveBeenCalled();
-    expect(mocks.parameterized).not.toHaveBeenCalled();
-    expect(mocks.init).not.toHaveBeenCalled();
-    expect(mocks.owned).not.toHaveBeenCalled();
-  });
-  // An unverified-count marker records the run that wrote it, not the legacy
-  // rows that run reused by content hash, so its runtime proves nothing.
-  it.each(['missing', 'unvalidated', 'unverified-count'] as const)(
-    'explains rejected %s legacy metadata before embedding a CPU-fallback query',
-    async (kind) => {
-      const backend = new LocalBackend() as unknown as Reader;
-      const legacy: RepoMeta | null =
-        kind === 'missing'
-          ? null
-          : {
-              repoPath: '/repo',
-              lastCommit: 'abc',
-              indexedAt: 'now',
-              stats: { embeddings: 1 },
-              embeddingDims: 4,
-              ...(kind === 'unverified-count'
-                ? {
-                    embeddingCheckpoint: {
-                      at: 'now',
-                      nodesProcessed: 1,
-                      totalNodes: 1,
-                      chunksProcessed: 1,
-                      ...mocks.identity(),
-                      kind,
-                      pendingNodeIds: [],
-                    },
-                  }
-                : {}),
-            };
-      vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(legacy);
-      mocks.query.mockResolvedValueOnce([{ cnt: 1 }]);
-      const degraded: { reason?: string } = {};
-      expect(
-        await backend.semanticSearch(
-          { lbugPath: path.join('/repo/.gitnexus', 'lbug') },
-          'hello',
-          5,
-          degraded,
-        ),
-      ).toEqual([]);
-      expect(degraded.reason).toContain('validation changed');
-      expect(mocks.embed).not.toHaveBeenCalled();
-      // Only the row-count probe ran: rows exist, so the refusal is truthful.
-      expect(mocks.query).toHaveBeenCalledOnce();
-      expect(mocks.query.mock.calls[0][1]).toContain('COUNT(*)');
-    },
-  );
   it.each([undefined, 'interrupted', 'partial'] as const)(
     'retains bounded legacy checkpoint %s metadata and skips query embedding',
     async (kind) => {
@@ -178,9 +78,9 @@ describe('MCP generation gate', () => {
       });
       const repo = { lbugPath: path.join('/repo/.gitnexus', 'lbug'), generationUnknown: false };
       const snapshot = await backend.readToolMetadata(repo);
-      expect(snapshot?.embeddingCheckpoint).toMatchObject({ model: 'model', dimensions: 4, kind });
-      expect(snapshot?.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
-      expect(snapshot?.embeddingCheckpoint?.recovery).toBeUndefined();
+      expect(snapshot.embeddingCheckpoint).toMatchObject({ model: 'model', dimensions: 4, kind });
+      expect(snapshot.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
+      expect(snapshot.embeddingCheckpoint?.recovery).toBeUndefined();
       const degraded: { reason?: string; embeddingDims?: number } = {};
       expect(await backend.semanticSearch(repo, 'hello', 5, degraded)).toEqual([]);
       expect(degraded.reason).toContain('embeddings are pending');
@@ -189,11 +89,9 @@ describe('MCP generation gate', () => {
     },
   );
   it.each(['present', 'empty', 'failed'] as const)(
-    'checks live HTTP legacy vectors before embedding with an unverified count: %s',
+    'checks live vectors before embedding with an unverified count: %s',
     async (count) => {
       const backend = new LocalBackend() as unknown as Reader;
-      const provider = `http:${'a'.repeat(64)}`;
-      mocks.identity.mockReturnValue({ provider, model: 'model', dimensions: 4 });
       mocks.metadata.mockResolvedValue({
         repoPath: '/repo',
         lastCommit: 'abc',
@@ -206,7 +104,7 @@ describe('MCP generation gate', () => {
           totalNodes: 1,
           chunksProcessed: 1,
           model: 'model',
-          provider,
+          provider: 'local',
           dimensions: 4,
           kind: 'unverified-count',
           pendingNodeIds: [],
@@ -222,8 +120,8 @@ describe('MCP generation gate', () => {
       mocks.parameterized.mockResolvedValue([{ name: 'hello', filePath: 'src/example.ts' }]);
       const repo = { lbugPath: path.join('/repo/.gitnexus', 'lbug'), generationUnknown: false };
       const snapshot = await backend.readToolMetadata(repo);
-      expect(snapshot?.embeddingCheckpoint?.kind).toBe('unverified-count');
-      expect(snapshot?.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
+      expect(snapshot.embeddingCheckpoint?.kind).toBe('unverified-count');
+      expect(snapshot.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
       const results = await backend.semanticSearch(repo, 'hello', 5);
       expect(mocks.query.mock.calls[0][1]).toContain('COUNT(*)');
       if (count === 'present') {

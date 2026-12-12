@@ -438,7 +438,7 @@ func (s *Server) Start() {}
           undefined,
           undefined,
           undefined,
-          { resolveDetachedOwnerName: goProvider.resolveDetachedOwnerName },
+          goProvider.resolveDetachedOwnerName,
         ),
       ).toEqual({ className: 'Server' });
     });

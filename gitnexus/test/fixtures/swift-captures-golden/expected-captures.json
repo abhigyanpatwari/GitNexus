@@ -96,8 +96,8 @@
     "digest": "cb40d6eee9315b77bb6f1b1f82644a3636e7ef9aa30cf5edddd55d845b832486"
   },
   "swift-for-loop-inference/App.swift": {
-    "captureGroups": 6,
-    "digest": "3cc11f21b6c5b8ec712c419c289736749dd0b6e4710c2fe4de3a3f1b59a854a7"
+    "captureGroups": 5,
+    "digest": "3b2bb68ff42fb763aaff8228fe37217ac2e49d7d318a1442e547ae5b44d98fd1"
   },
   "swift-for-loop-inference/Models.swift": {
     "captureGroups": 11,
@@ -246,10 +246,6 @@
   "swift-nested-packages/Features/Other/Sources/Net/Use.swift": {
     "captureGroups": 8,
     "digest": "bbb3d04da1054e094206650be5d36a5ceb0958b8d6e8660dd00e589c5df4ea58"
-  },
-  "swift-nested-tail-collision/Models.swift": {
-    "captureGroups": 15,
-    "digest": "9a2ddf867768fa6acb2d79435bd4ed03778c05f24844ed04a9496b7f27b83d76"
   },
   "swift-overload-dispatch/App.swift": {
     "captureGroups": 8,

@@ -26,13 +26,6 @@
  *
  * API:
  *   POST /tool/:name   — Call a tool. Body is JSON arguments. Returns formatted text.
- *   POST /reindex      — Opt-in index refresh. Requires an auth token, rejects browser
- *                        (Origin) requests, and requires GITNEXUS_MCP_ENABLE_REFRESH=1.
- *                        `repo` accepts a case-insensitive registered name or an exact checkout path.
- *                        If a name matches multiple checkouts, even with different casing, the
- *                        server returns 409 with candidate paths. Pass one of those paths to retry.
- *                        Success returns status, repo, duration_ms, indexedAt, lastCommit,
- *                        staleness, and stats.
  *   GET  /health       — Health check. Returns {"status":"ok","repos":[...]}
  *   POST /shutdown     — Graceful shutdown.
  */
@@ -46,7 +39,6 @@ import path from 'node:path';
 import { parseEnv } from 'node:util';
 import {
   LocalBackend,
-  reindexCheckoutKey,
   type RepoListing,
   type ListReposPagination,
 } from '../mcp/local/local-backend.js';
@@ -54,9 +46,6 @@ import { logger } from '../core/logger.js';
 import { cliInfo, cliWarn, cliError } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { formatSymbolLine } from './format-symbol.js';
-import { IntegerOptionError, parseIntegerOption } from './int-option.js';
-import { MCP_REFRESH_TOOL, resolveMcpRefreshMode } from '../mcp/refresh-policy.js';
-import { RegistryAmbiguousTargetError } from '../storage/repo-manager.js';
 
 export { formatDetectChangesResult } from './detect-changes-format.js';
 
@@ -64,37 +53,6 @@ export interface EvalServerOptions {
   port?: string;
   host?: string;
   idleTimeout?: string;
-}
-
-export function parseEvalServerNumericOptions(
-  options?: Pick<EvalServerOptions, 'port' | 'idleTimeout'>,
-): { port: number; idleTimeoutSec: number } {
-  const rawPort = options?.port ?? '4848';
-  // Port 0 asks the OS for a free port; the READY line reports the bound one.
-  const port = parseIntegerOption(rawPort, '--port', { minimum: 0 });
-  if (port > 65535) {
-    throw new IntegerOptionError(
-      '--port',
-      0,
-      `Invalid --port value: "${rawPort}". Must be an integer between 0 and 65535.`,
-    );
-  }
-
-  const idleTimeoutSec = parseIntegerOption(options?.idleTimeout ?? '0', '--idle-timeout', {
-    minimum: 0,
-    scale: 1000,
-  });
-  // setTimeout clamps delays above 2^31-1 ms to 1 ms, which would shut the server down at once.
-  const maxIdleTimeoutSec = Math.floor(0x7fffffff / 1000);
-  if (idleTimeoutSec > maxIdleTimeoutSec) {
-    throw new IntegerOptionError(
-      '--idle-timeout',
-      0,
-      `--idle-timeout must be at most ${maxIdleTimeoutSec} seconds`,
-    );
-  }
-
-  return { port, idleTimeoutSec };
 }
 
 /**
@@ -213,388 +171,6 @@ export function isEvalServerBearerAuthorized(
   const sameLength = supplied?.length === expected.length;
   const candidate = sameLength && supplied ? supplied : Buffer.alloc(expected.length);
   return crypto.timingSafeEqual(candidate, expected) && sameLength;
-}
-
-export function rejectUnauthorizedRequest(
-  authorization: string | string[] | undefined,
-  authToken: string | undefined,
-  res: Pick<http.ServerResponse, 'setHeader' | 'writeHead' | 'end'>,
-): boolean {
-  if (isEvalServerBearerAuthorized(authorization, authToken)) return false;
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('WWW-Authenticate', 'Bearer');
-  res.writeHead(401);
-  res.end(JSON.stringify({ error: 'Unauthorized' }));
-  return true;
-}
-
-export interface ReindexInFlightTracker {
-  readonly active: number;
-  begin(): () => void;
-}
-
-export function createReindexInFlightTracker(): ReindexInFlightTracker {
-  let active = 0;
-  return {
-    get active() {
-      return active;
-    },
-    begin() {
-      active++;
-      let ended = false;
-      return () => {
-        if (ended) return;
-        ended = true;
-        active--;
-      };
-    },
-  };
-}
-
-export function reindexErrorStatus(error: string): number {
-  if (/already running/i.test(error)) return 409;
-  if (/multiple registered repos match/i.test(error)) return 409;
-  if (/unknown repo|no repository found|repository .*not found/i.test(error)) return 404;
-  if (/refresh limit|GITNEXUS_MCP_REFRESH_MAX_FILES/i.test(error)) return 422;
-  return 500;
-}
-
-type ReindexTargetResolution =
-  | { kind: 'ok'; target: string }
-  | { kind: 'ambiguous'; candidates: { name: string; path: string }[] }
-  | { kind: 'unknown' };
-
-type ReindexTarget = Pick<RepoListing, 'name' | 'path'>;
-
-function indexReindexTargets(repos: ReindexTarget[]) {
-  const byName = new Map<string, ReindexTarget[]>();
-  for (const repo of repos) {
-    const name = repo.name.toLowerCase();
-    const named = byName.get(name);
-    if (named) named.push(repo);
-    else byName.set(name, [repo]);
-  }
-  let byPath: Map<string, ReindexTarget> | undefined;
-  const resolve = (repoParam: string): ReindexTargetResolution => {
-    if (path.isAbsolute(repoParam) || repoParam.includes('/') || repoParam.includes('\\')) {
-      if (!byPath) {
-        byPath = new Map();
-        for (const repo of repos) {
-          const key = reindexCheckoutKey(repo.path);
-          if (!byPath.has(key)) byPath.set(key, repo);
-        }
-      }
-      const match = byPath.get(reindexCheckoutKey(repoParam));
-      if (match) return { kind: 'ok', target: match.path };
-    }
-    const named = byName.get(repoParam.toLowerCase());
-    if (!named) return { kind: 'unknown' };
-    if (named.length === 1) return { kind: 'ok', target: named[0].path };
-    return { kind: 'ambiguous', candidates: named.map(({ name, path }) => ({ name, path })) };
-  };
-  return { resolve, repos };
-}
-
-// Calls may share a validation only if they arrive before it reads the registry.
-// A later caller waits for the next batch so it observes intervening registrations.
-type ReindexTargetBatch = Promise<ReturnType<typeof indexReindexTargets>>;
-const reindexBatches = new WeakMap<
-  LocalBackend,
-  { tail: Promise<void>; queued?: ReindexTargetBatch }
->();
-
-function getReindexTargets(backend: LocalBackend): ReindexTargetBatch {
-  const batches = reindexBatches.get(backend) ?? { tail: Promise.resolve(), queued: undefined };
-  if (batches.queued !== undefined) return batches.queued;
-
-  const next = batches.tail.then(async () => {
-    batches.queued = undefined;
-    return indexReindexTargets(await backend.listReindexTargets());
-  });
-  batches.queued = next;
-  const finish = () => {
-    if (batches.queued === undefined && batches.tail === settled) reindexBatches.delete(backend);
-  };
-  const settled = next.then(finish, finish);
-  batches.tail = settled;
-  reindexBatches.set(backend, batches);
-  return next;
-}
-
-export async function reindexRepository(
-  backend: LocalBackend,
-  body: string,
-  refreshEnabled: boolean,
-  tracker: ReindexInFlightTracker = createReindexInFlightTracker(),
-): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  if (!refreshEnabled) {
-    return {
-      statusCode: 403,
-      payload: {
-        error: 'Reindex is disabled. Set GITNEXUS_MCP_ENABLE_REFRESH=1 to enable it.',
-      },
-    };
-  }
-
-  let args: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(body);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Request body must be a JSON object.');
-    }
-    args = parsed as Record<string, unknown>;
-  } catch {
-    return { statusCode: 400, payload: { error: 'Invalid JSON body' } };
-  }
-  const unsupported = Object.keys(args).find((key) => key !== 'repo');
-  if (unsupported !== undefined) {
-    return {
-      statusCode: 400,
-      payload: { error: `The ${unsupported} option is not supported yet.` },
-    };
-  }
-  if (typeof args.repo !== 'string' || !args.repo.trim()) {
-    return { statusCode: 400, payload: { error: 'A string "repo" is required.' } };
-  }
-
-  const repo = args.repo;
-  let endRefresh: (() => void) | undefined;
-  try {
-    // This callback releases the discovery snapshot as soon as dispatch returns.
-    const dispatch = await getReindexTargets(backend).then((snapshot) => {
-      const target = snapshot.resolve(repo);
-      if (target.kind === 'unknown') {
-        return { statusCode: 404, payload: { error: `Unknown repository: ${repo}` } };
-      }
-      if (target.kind === 'ambiguous') {
-        return {
-          statusCode: 409,
-          payload: {
-            error: `Multiple registered repositories are named "${repo}". Pass the exact checkout path of one of them as "repo".`,
-            candidates: target.candidates,
-          },
-        };
-      }
-      endRefresh = tracker.begin();
-      const running = backend.callTool(
-        MCP_REFRESH_TOOL,
-        { repo: target.target },
-        { reindexTargets: snapshot.repos },
-      );
-      return { running };
-    });
-    if ('running' in dispatch) return formatReindexResult(await dispatch.running);
-    return dispatch;
-  } finally {
-    endRefresh?.();
-  }
-}
-
-function formatReindexResult(result: any): {
-  statusCode: number;
-  payload: Record<string, unknown>;
-} {
-  if (result && typeof result === 'object' && typeof result.error === 'string') {
-    return { statusCode: reindexErrorStatus(result.error), payload: { error: result.error } };
-  }
-  return {
-    statusCode: 200,
-    payload: {
-      status: result.status,
-      repo: result.repo,
-      duration_ms: result.durationMs,
-      indexedAt: result.indexedAt,
-      lastCommit: result.lastCommit,
-      staleness: result.staleness,
-      stats: result.stats,
-    },
-  };
-}
-
-class ReindexBodyReadError extends Error {
-  constructor(
-    readonly statusCode: 408 | 413,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-function readBoundedBody(
-  req: http.IncomingMessage,
-  bodyTimeoutMs = 10_000,
-  maxBodyBytes = 65_536,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let size = 0;
-    const chunks: Buffer[] = [];
-    const cleanup = () => {
-      clearTimeout(timer);
-      req.removeListener('data', onData);
-      req.removeListener('end', onEnd);
-      req.removeListener('error', onError);
-      req.removeListener('aborted', onAborted);
-    };
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const onData = (chunk: Buffer | string) => {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      size += buffer.length;
-      if (size > maxBodyBytes) {
-        fail(new ReindexBodyReadError(413, 'Request body exceeds the allowed size.'));
-        return;
-      }
-      chunks.push(buffer);
-    };
-    const onEnd = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(Buffer.concat(chunks).toString('utf8'));
-    };
-    const onError = (error: Error) => fail(error);
-    const onAborted = () => fail(new Error('Request body was interrupted.'));
-    const timer = setTimeout(
-      () => fail(new ReindexBodyReadError(408, 'Timed out while reading request body.')),
-      bodyTimeoutMs,
-    );
-
-    const contentLength = Number(req.headers['content-length']);
-    if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
-      fail(new ReindexBodyReadError(413, 'Request body exceeds the allowed size.'));
-      return;
-    }
-    req.on('data', onData);
-    req.on('end', onEnd);
-    req.on('error', onError);
-    req.on('aborted', onAborted);
-  });
-}
-
-type ReindexRequestResponse = Pick<http.ServerResponse, 'setHeader' | 'writeHead' | 'end'>;
-
-interface ReindexRequestDeps {
-  backend: LocalBackend;
-  authToken?: string;
-  refreshEnabled: boolean | (() => boolean);
-  tracker: ReindexInFlightTracker;
-  onAccepted?: () => void;
-  onSettled?: () => void;
-  bodyTimeoutMs?: number;
-  maxBodyBytes?: number;
-}
-
-function sendReindexJson(
-  res: ReindexRequestResponse,
-  statusCode: number,
-  payload: Record<string, unknown>,
-): void {
-  res.setHeader('Content-Type', 'application/json');
-  res.writeHead(statusCode);
-  res.end(JSON.stringify(payload));
-}
-
-function checkReindexGate(
-  req: http.IncomingMessage,
-  res: ReindexRequestResponse,
-  deps: ReindexRequestDeps,
-): { allowed: true; refreshEnabled: boolean } | { allowed: false } {
-  const headers = req.headers as NodeJS.Dict<string | string[]>;
-  if (Object.hasOwn(headers, 'origin') || Object.hasOwn(headers, 'Origin')) {
-    sendReindexJson(res, 403, { error: 'Browser requests are not allowed for /reindex.' });
-    return { allowed: false };
-  }
-  if (!deps.authToken) {
-    sendReindexJson(res, 403, {
-      error:
-        '/reindex requires an auth token. Configure GITNEXUS_AUTH_TOKEN in the environment, .env.local, or .env.',
-    });
-    return { allowed: false };
-  }
-  if (rejectUnauthorizedRequest(req.headers.authorization, deps.authToken, res)) {
-    return { allowed: false };
-  }
-
-  let refreshEnabled: boolean;
-  try {
-    refreshEnabled =
-      typeof deps.refreshEnabled === 'function' ? deps.refreshEnabled() : deps.refreshEnabled;
-  } catch (error) {
-    sendReindexJson(res, 500, {
-      error: error instanceof Error ? error.message : 'Unable to resolve reindex opt-in setting.',
-    });
-    return { allowed: false };
-  }
-  if (!refreshEnabled) {
-    sendReindexJson(res, 403, {
-      error: 'Reindex is disabled. Set GITNEXUS_MCP_ENABLE_REFRESH=1 to enable it.',
-    });
-    return { allowed: false };
-  }
-  return { allowed: true, refreshEnabled };
-}
-
-async function readReindexBodyOrRespond(
-  req: http.IncomingMessage,
-  res: ReindexRequestResponse,
-  deps: ReindexRequestDeps,
-): Promise<string | undefined> {
-  try {
-    return await readBoundedBody(req, deps.bodyTimeoutMs, deps.maxBodyBytes);
-  } catch (error) {
-    if (error instanceof ReindexBodyReadError) {
-      if (error.statusCode === 408 || error.statusCode === 413) {
-        res.setHeader('Connection', 'close');
-      }
-      sendReindexJson(res, error.statusCode, { error: error.message });
-      return undefined;
-    }
-    sendReindexJson(res, 400, {
-      error: error instanceof Error ? error.message : 'Unable to read request body.',
-    });
-    return undefined;
-  }
-}
-
-export async function handleReindexRequest(
-  req: http.IncomingMessage,
-  res: ReindexRequestResponse,
-  deps: ReindexRequestDeps,
-): Promise<void> {
-  const gate = checkReindexGate(req, res, deps);
-  if (!gate.allowed) return;
-
-  const endWork = deps.tracker.begin();
-  try {
-    deps.onAccepted?.();
-
-    const body = await readReindexBodyOrRespond(req, res, deps);
-    if (body === undefined) return;
-
-    try {
-      const result = await reindexRepository(deps.backend, body, gate.refreshEnabled);
-      sendReindexJson(res, result.statusCode, result.payload);
-    } catch (error) {
-      if (error instanceof RegistryAmbiguousTargetError) {
-        sendReindexJson(res, 409, {
-          error: error.message,
-          candidates: error.matches.map(({ name, path }) => ({ name, path })),
-        });
-        return;
-      }
-      sendReindexJson(res, 500, {
-        error: error instanceof Error ? error.message : 'Index refresh failed.',
-      });
-    }
-  } finally {
-    endWork();
-    deps.onSettled?.();
-  }
 }
 
 // ─── Text Formatters ──────────────────────────────────────────────────
@@ -1213,16 +789,8 @@ export function getNextStepHint(toolName: string, result?: any): string {
 // ─── Server ───────────────────────────────────────────────────────────
 
 export async function evalServerCommand(options?: EvalServerOptions): Promise<void> {
-  let numericOptions: ReturnType<typeof parseEvalServerNumericOptions>;
-  try {
-    numericOptions = parseEvalServerNumericOptions(options);
-  } catch (error) {
-    if (!(error instanceof IntegerOptionError)) throw error;
-    const value = error.flag === '--port' ? options?.port : options?.idleTimeout;
-    cliError(error.message, { flag: error.flag, value });
-    process.exit(1);
-  }
-  const { port, idleTimeoutSec } = numericOptions;
+  const port = parseInt(options?.port || '4848');
+  const idleTimeoutSec = parseInt(options?.idleTimeout || '0');
 
   const rawHost = options?.host ?? '127.0.0.1';
   const host = await resolveEvalServerBindHost(rawHost);
@@ -1284,16 +852,11 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
   );
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  const reindexTracker = createReindexInFlightTracker();
 
   function resetIdleTimer() {
     if (idleTimeoutSec <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(async () => {
-      if (reindexTracker.active > 0) {
-        resetIdleTimer();
-        return;
-      }
       logger.info({ idleTimeoutSec }, 'GitNexus eval-server: idle timeout reached, shutting down');
       await backend.disconnect();
       process.exit(0);
@@ -1309,19 +872,13 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
   const shutdownToken = crypto.randomBytes(24).toString('hex');
 
   const server = http.createServer(async (req, res) => {
-    if (req.method === 'POST' && req.url === '/reindex') {
-      await handleReindexRequest(req, res, {
-        backend,
-        authToken,
-        refreshEnabled: resolveMcpRefreshMode,
-        tracker: reindexTracker,
-        onAccepted: resetIdleTimer,
-        onSettled: resetIdleTimer,
-      });
+    if (!isEvalServerBearerAuthorized(req.headers.authorization, authToken)) {
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.writeHead(401);
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;
     }
-
-    if (rejectUnauthorizedRequest(req.headers.authorization, authToken, res)) return;
 
     resetIdleTimer();
 
@@ -1393,7 +950,7 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
       // 404
       res.setHeader('Content-Type', 'text/plain');
       res.writeHead(404);
-      res.end('Not found. Use POST /tool/:name, POST /reindex, or GET /health');
+      res.end('Not found. Use POST /tool/:name or GET /health');
     } catch (err: any) {
       res.setHeader('Content-Type', 'text/plain');
       res.writeHead(500);
@@ -1471,7 +1028,6 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
       `  POST /tool/context  — 360-degree symbol view`,
       `  POST /tool/impact   — blast radius analysis`,
       `  POST /tool/cypher   — raw Cypher query`,
-      `  POST /reindex       — opt-in index refresh`,
       `  GET  /health        — health check`,
       `  POST /shutdown      — graceful shutdown`,
     ];
@@ -1491,7 +1047,6 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
         'POST /tool/context',
         'POST /tool/impact',
         'POST /tool/cypher',
-        'POST /reindex',
         'GET  /health',
         'POST /shutdown',
       ],

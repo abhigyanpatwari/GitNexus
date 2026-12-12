@@ -28,7 +28,6 @@ from typing import Any
 
 from .evolution import CANDIDATE_ARMS, EVIDENCE_MAX_AGE_DAYS
 from .proposer_sandbox import SandboxError
-from .review_scoring import REVIEW_SCORING_POLICY
 from .runner_sessions import MAX_TRANSCRIPT_BYTES, PARENT_EVENT_STREAM_SOURCE
 from .runtime_mounts import CE_ARMS
 from .task_assets import COPY_CHUNK_BYTES, _write_all
@@ -204,12 +203,6 @@ def row_is_reusable_comparator(row: Mapping[str, Any], expected: ComparatorReuse
         if not isinstance(row.get("review_score"), dict):
             return False
         if row.get("review_weighted_f1") is None:
-            return False
-        # A score is only comparable to one produced by the same matching rule.
-        # A row scored before the policy was stamped (or under another policy)
-        # would otherwise be compared against a candidate scored under today's
-        # rule, so it is re-run instead of reused.
-        if row.get("review_scoring_policy") != REVIEW_SCORING_POLICY:
             return False
 
     artifacts = row.get("transcript_artifacts")

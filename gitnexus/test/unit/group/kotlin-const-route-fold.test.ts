@@ -498,57 +498,6 @@ class OrderController : OrderApi {
     ).toEqual(['GET /orders']);
   });
 
-  it.each([
-    ['', '@RequestMapping("/api")', '/api', '/api/'],
-    ['@RequestMapping("/api")', '', '/api', '/api/'],
-    ['@RequestMapping("/api")', '@RequestMapping("/api")', '/api', '/api/'],
-    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api/orders', '/api/orders/'],
-    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api/orders/', '/api/orders/'],
-    ['', '', '/', '/'],
-  ])(
-    'preserves inherited empty mappings for interface %s and controller %s',
-    (interfaceMapping, controllerMapping, emptyPath, slashPath) => {
-      const files = {
-        'src/OrderApi.kt': `package com.example.app
-
-${interfaceMapping}
-interface OrderApi {
-    @GetMapping("")
-    fun list()
-
-    @PostMapping("/")
-    fun create()
-}
-`,
-        'src/OrderController.kt': `package com.example.app
-
-@RestController
-${controllerMapping}
-class OrderController : OrderApi {
-    override fun list() {}
-    override fun create() {}
-}
-`,
-      };
-      const detections = runProjectScan(
-        plugin,
-        Object.entries(files).map(([filePath, source]) => ({
-          filePath,
-          tree: parseSource(new Parser(), source),
-        })),
-      );
-      expect(
-        detections
-          .flatMap((file) =>
-            file.detections
-              .filter((detection) => detection.role === 'provider')
-              .map((detection) => `${detection.method} ${detection.path}`),
-          )
-          .sort(),
-      ).toEqual([`GET ${emptyPath}`, `POST ${slashPath}`]);
-    },
-  );
-
   it('still suppresses a NON-empty array whose only element is a constant', async () => {
     // The control for the empty `arrayOf()` case: an array that DOES designate
     // a prefix still suppresses when that prefix is unknowable.
@@ -825,30 +774,15 @@ class OrderController {
     ).toEqual(['GET /api/v1/orders']);
   });
 
-  it('preserves a trailing slash on the prefix for literal and folded empty paths', async () => {
-    const paths = await providers({
-      'src/main/kotlin/r/KtCtl.kt': `package r
-import org.springframework.web.bind.annotation.*
-@RestController
-@RequestMapping(path = ["/kt/"])
-class KtCtl {
-    @GetMapping("")
-    fun kotlinEmpty() {}
-    @DeleteMapping("/")
-    fun kotlinSlash() {}
-    @PutMapping(KtPaths.EMPTY)
-    fun kotlinConst() {}
-}
-object KtPaths {
-    const val EMPTY = ""
-}`,
-    });
-    expect(paths).toEqual(['DELETE /kt/', 'GET /kt/', 'PUT /kt/']);
-  });
-
   it('treats a constant that folds to "" as the class prefix itself', async () => {
-    // Literal and folded empty paths both map to the controller prefix.
-    // A deliberately explicit slash (unlike an empty path) is preserved.
+    // `const val ROOT = ""` is Spring's idiom for "the collection root", and
+    // `joinPath` resolves it against the class prefix exactly as it resolves the
+    // literal `@PostMapping("")` beside it. The fold used to collapse `''` into
+    // the skip floor, so the two annotations below — the same path, written two
+    // ways — disagreed: the literal published `POST /api`, the constant
+    // published nothing. Asserting BOTH in one class is the point; a test on the
+    // constant alone would pass against any chosen convention rather than
+    // pinning the two spellings together.
     expect(
       await providers({
         [CONSTS]: `package com.example.app.api
@@ -869,13 +803,10 @@ class OrderController {
 
     @PostMapping("")
     fun create() {}
-
-    @DeleteMapping("/")
-    fun remove() {}
 }
 `,
       }),
-    ).toEqual(['DELETE /api/', 'GET /api', 'POST /api']);
+    ).toEqual(['GET /api/', 'POST /api/']);
   });
 
   it('serves the same route whichever of two same-named objects is declared first', async () => {

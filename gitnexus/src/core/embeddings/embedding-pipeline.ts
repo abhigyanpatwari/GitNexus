@@ -52,7 +52,7 @@ import { rankExactEmbeddingRows, type ExactEmbeddingRow } from './exact-search.j
 import { EMBEDDING_COUNT_CYPHER } from '../embedding-count.js';
 import { EMBEDDING_TABLE_NAME, EMBEDDING_INDEX_NAME, STALE_HASH_SENTINEL } from '../lbug/schema.js';
 import { loadVectorExtension, createVectorIndex } from '../lbug/lbug-adapter.js';
-import { escapeCypherString } from 'gitnexus-shared';
+import { escapeCypherString } from '../lbug/cypher-escape.js';
 import type { ExtensionInstallPolicy } from '../lbug/extension-loader.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
 import { logger } from '../logger.js';

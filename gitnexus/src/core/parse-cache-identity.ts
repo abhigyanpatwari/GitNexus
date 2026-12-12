@@ -37,7 +37,6 @@ export const PARSE_CACHE_BASE_FILES = [
   'core/analysis-features.ts',
   'core/embeddings/line-index.ts',
   'config/ignore-service.ts',
-  'config/declared-source-paths.ts',
   'config/repo-control-file.ts',
   'types/pipeline.ts',
   'storage/parse-cache.ts',
@@ -49,14 +48,11 @@ export const PARSE_CACHE_BASE_FILES = [
 
 /** Non-grammar parser dependencies; grammar names come from the runtime loader registry. */
 export const PARSE_CACHE_PACKAGE_INPUTS = [
-  '@babel/parser',
   'tree-sitter',
   'node-gyp-build',
   'js-yaml',
   'smol-toml',
-  'fast-xml-parser',
   'glob',
-  'minimatch',
   'ignore',
 ] as const;
 

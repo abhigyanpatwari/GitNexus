@@ -581,13 +581,6 @@ describe('extractMixedChain', () => {
       expected: { chain: [call('GetUser')], baseReceiverName: 'i++' },
     },
     {
-      label: 'C# limits postfix operator checks beneath nested parentheses',
-      language: CSharp,
-      code: 'class A { void M() { (((svc!))).GetUser().Save(); } }',
-      member: 'Save',
-      expected: { chain: [call('GetUser')], baseReceiverName: 'svc!' },
-    },
-    {
       label: 'Swift parenthesized await',
       language: Swift,
       code: 'func f() async { (await svc.getUserAsync()).save() }',

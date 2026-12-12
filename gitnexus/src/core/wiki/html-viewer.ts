@@ -20,6 +20,15 @@ interface ModuleTreeNode {
  * Generate the wiki HTML viewer (index.html) from existing markdown pages.
  */
 export async function generateHTMLViewer(wikiDir: string, projectName: string): Promise<string> {
+  // Load module tree
+  let moduleTree: ModuleTreeNode[] = [];
+  try {
+    const raw = await fs.readFile(path.join(wikiDir, 'module_tree.json'), 'utf-8');
+    moduleTree = JSON.parse(raw);
+  } catch {
+    /* will show empty nav */
+  }
+
   // Load meta
   let meta: Record<string, unknown> | null = null;
   try {
@@ -27,19 +36,6 @@ export async function generateHTMLViewer(wikiDir: string, projectName: string): 
     meta = JSON.parse(raw);
   } catch {
     /* no meta */
-  }
-
-  // The saved review tree can describe pages that have yet to be generated.
-  let moduleTree: ModuleTreeNode[] = [];
-  if (Array.isArray(meta?.moduleTree)) {
-    moduleTree = meta.moduleTree;
-  } else {
-    try {
-      const raw = await fs.readFile(path.join(wikiDir, 'module_tree.json'), 'utf-8');
-      moduleTree = JSON.parse(raw);
-    } catch {
-      /* will show empty nav */
-    }
   }
 
   // Read all markdown files into a { slug: content } map

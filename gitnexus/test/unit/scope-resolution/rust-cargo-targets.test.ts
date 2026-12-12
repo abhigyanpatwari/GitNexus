@@ -68,21 +68,7 @@ describe('Cargo manifest target metadata', () => {
     const imports = emitRustScopeCaptures(`use ${keyword}::*;`, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);
-    // A private glob republishes only within its module (`self`).
-    expect(imports).toEqual([
-      { kind: 'wildcard', targetRaw: keyword, restrictedVisibility: 'self' },
-    ]);
-  });
-
-  it.each([
-    ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
-    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
-    ['use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'self' }]],
-  ])('preserves each glob re-export visibility: %s', (src, expected) => {
-    const imports = emitRustScopeCaptures(src, 'fixture.rs')
-      .map(interpretRustImport)
-      .filter((entry) => entry !== null);
-    expect(imports).toEqual(expected);
+    expect(imports).toEqual([{ kind: 'wildcard', targetRaw: keyword }]);
   });
   const files = new Set([
     'src/lib.rs',
@@ -292,26 +278,6 @@ describe('Rust module membership', () => {
   ])('does not mistake unknown or shadowed expansion for a builtin: %s', async (source) => {
     const dir = fixture({ 'Cargo.toml': PACKAGE, 'src/lib.rs': source, 'tests/helper.rs': '' });
     expect(await loadRustCargoTargets(dir)).toBeUndefined();
-  });
-
-  // A glob shadows `println!` or a derive only with a macro its in-crate target,
-  // or a glob there, supplies; an unknown target may supply one.
-  it.each([
-    ['pub fn helper() {}', '', true],
-    ['', '', true],
-    ['pub use crate::n::*;', 'pub fn x() {}', true],
-    ['pub use custom::println;', '', false],
-    ['pub use custom::Debug;', '', false],
-    ['pub use custom::*;', '', false],
-    ['pub use crate::n::*;', 'pub use custom::println;', false],
-  ])('a glob of m.rs %j (n.rs %j) keeps Cargo metadata: %s', async (m, n, loads) => {
-    const dir = fixture({
-      'Cargo.toml': PACKAGE,
-      'src/lib.rs': 'mod m; mod n; use m::*; #[derive(Debug)] struct S; fn f() { println!(); }',
-      'src/m.rs': m,
-      'src/n.rs': n,
-    });
-    expect((await loadRustCargoTargets(dir)) !== undefined).toBe(loads);
   });
 
   it('does not assume a child-module macro is std when its parent shadows that name', async () => {

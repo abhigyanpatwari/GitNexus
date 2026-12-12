@@ -55,37 +55,6 @@ describe('filesystem-walker', () => {
       expect(paths.some((p) => p.includes('src/utils.ts'))).toBe(true);
     });
 
-    it.each(['regular entry', 'failed lstat'])(
-      'rejects ENOENT on a previously indexed path that is not a verified link (%s)',
-      async (entry) => {
-        const relative = 'src/index.ts';
-        const absolute = path.join(tmpDir, relative);
-        const missing = Object.assign(new Error('fixture entry missing'), { code: 'ENOENT' });
-        const stat = fs.stat;
-        const lstat = fs.lstat;
-        const statSpy = vi
-          .spyOn(fs, 'stat')
-          .mockImplementation((target, options) =>
-            target === absolute ? Promise.reject(missing) : stat(target, options),
-          );
-        const lstatSpy = vi
-          .spyOn(fs, 'lstat')
-          .mockImplementation((target, options) =>
-            target === absolute && entry === 'failed lstat'
-              ? Promise.reject(missing)
-              : lstat(target, options),
-          );
-        try {
-          await expect(
-            walkRepositoryPaths(tmpDir, undefined, { failStatForPaths: new Set([relative]) }),
-          ).rejects.toBe(missing);
-        } finally {
-          lstatSpy.mockRestore();
-          statSpy.mockRestore();
-        }
-      },
-    );
-
     it('discovers nested files', async () => {
       const files = await walkRepositoryPaths(tmpDir);
       const paths = files.map((f) => f.path.replace(/\\/g, '/'));

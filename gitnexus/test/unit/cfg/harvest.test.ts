@@ -691,16 +691,6 @@ describe('M3 U1 — taint-site harvest: member reads', () => {
       { kind: 'member-read', object: bindingIdx(cfg, 'req'), property: 'body' },
     ]);
   });
-
-  it('a read past the property is marked deeper, also when deduped with a plain read', () => {
-    const nested = cfgOf(`function f(req) { exec(req.body.cmd); }`);
-    const read = siteFact(nested, 1).sites?.find((s) => s.kind === 'member-read');
-    expect(read).toMatchObject({ property: 'body', deeper: true });
-    const both = cfgOf(`function f(req) { exec(req.body + req.body.cmd); }`);
-    const reads = (siteFact(both, 1).sites ?? []).filter((s) => s.kind === 'member-read');
-    expect(reads).toHaveLength(1);
-    expect(reads[0].deeper).toBe(true);
-  });
 });
 
 describe('M3 U1 — taint-site harvest: templates, callbacks, statement granularity', () => {

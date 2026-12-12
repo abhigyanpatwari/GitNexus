@@ -33,40 +33,9 @@ async function makeRepo(): Promise<string> {
 afterEach(async () => {
   await Promise.all(loops.splice(0).map((loop) => loop.close()));
   await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
-  vi.unstubAllEnvs();
 });
 
 describe('watch filesystem integration', () => {
-  it('watches a newly declared build-module child and ignores neighboring outputs', async () => {
-    const repo = await makeRepo();
-    const owner = path.join(repo, 'src/build.rs');
-    const child = 'src/build/proof.rs';
-    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
-    await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; fn main() {}\n');
-    await fs.writeFile(owner, '// No modules yet.\n');
-    await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
-    await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod unrelated {}\n');
-    const batches: string[][] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
-    await fs.writeFile(owner, 'mod proof;\n');
-    await waitFor(() => batches.flat().includes('src/build.rs'));
-    await fs.writeFile(path.join(repo, child), 'pub fn edited() {}\n');
-    await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod generated {}\n');
-    await waitFor(() => batches.flat().includes(child));
-    expect(batches.flat()).not.toContain('src/build/output.rs');
-  });
-
   it('fails startup and closes the watcher when the initial analysis fails', async () => {
     const repo = await makeRepo();
     const onError = vi.fn();
@@ -82,45 +51,6 @@ describe('watch filesystem integration', () => {
       ),
     ).rejects.toThrow('initial analysis failed');
     expect(onError).not.toHaveBeenCalled();
-  });
-
-  it('updates declared children when an owner symlink target is edited or replaced', async () => {
-    const repo = await makeRepo();
-    const owner = path.join(repo, 'src/build.rs');
-    const first = 'src/build/first.rs';
-    const second = 'src/build/second.rs';
-    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
-    await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; fn main() {}\n');
-    await fs.writeFile(path.join(repo, 'decls.rs'), '// Empty module.\n');
-    await fs.writeFile(path.join(repo, 'other.rs'), 'mod second;\n');
-    await fs.symlink('../decls.rs', owner);
-    for (const child of [first, second])
-      await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
-    const batches: string[][] = [];
-    loops.push(
-      await startWatchFileLoop(
-        repo,
-        30,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-      ),
-    );
-    await fs.writeFile(path.join(repo, 'decls.rs'), 'mod first;\n');
-    await waitFor(() => batches.flat().includes('decls.rs'));
-    await fs.writeFile(path.join(repo, first), 'pub fn selected_first() {}\n');
-    await waitFor(() => batches.flat().includes(first));
-    const marker = batches.length;
-    await fs.symlink('../other.rs', owner + '.new');
-    await fs.rename(owner + '.new', owner);
-    await waitFor(() => batches.slice(marker).flat().includes('src/build.rs'));
-    await fs.writeFile(path.join(repo, first), 'pub fn retired() {}\n');
-    await fs.writeFile(path.join(repo, second), 'pub fn selected_second() {}\n');
-    await waitFor(() => batches.slice(marker).flat().includes(second));
-    expect(batches.slice(marker).flat()).not.toContain(first);
   });
 
   it('never enqueues analyzer-owned .gitnexus writes created by the initial refresh', async () => {
@@ -260,101 +190,6 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(repo, 'blocked.ts'), 'export const blocked = 2;', 'utf8');
     await waitFor(() => batches.flat().includes('blocked.ts'));
   });
-
-  it.each([
-    { mode: 'environment default', env: undefined, noGitignore: undefined },
-    { mode: 'explicit false overriding the environment', env: '1', noGitignore: false },
-  ])(
-    'reloads nested gitignore coverage with $mode',
-    async ({ env, noGitignore }) => {
-      vi.stubEnv('GITNEXUS_NO_GITIGNORE', env);
-      const repo = await makeRepo();
-      await fs.writeFile(path.join(repo, '.gitignore'), 'scratch/\n');
-      await fs.mkdir(path.join(repo, 'pkg', 'scratch'), { recursive: true });
-      const nestedIgnore = path.join(repo, 'pkg', '.gitignore');
-      await fs.writeFile(nestedIgnore, '!scratch/\n/.gitignore\nblocked.ts\n');
-      const batches: string[][] = [];
-      const loop = await startWatchFileLoop(
-        repo,
-        25,
-        async (paths) => {
-          batches.push([...paths]);
-        },
-        (error) => {
-          throw error;
-        },
-        undefined,
-        undefined,
-        noGitignore,
-      );
-      loops.push(loop);
-
-      await fs.writeFile(path.join(repo, 'pkg', 'blocked.ts'), 'export const blocked = 1;');
-      await fs.writeFile(path.join(repo, 'pkg', 'scratch', 'one.ts'), 'export const one = 1;');
-      await waitFor(() => batches.flat().includes('pkg/scratch/one.ts'));
-      expect(batches.flat()).not.toContain('pkg/blocked.ts');
-
-      const controlEvents = () =>
-        batches.flat().filter((entry) => entry === 'pkg/.gitignore').length;
-
-      await fs.writeFile(nestedIgnore, '!scratch/\n/.gitignore\n');
-      await waitFor(() => controlEvents() === 1);
-      await fs.writeFile(path.join(repo, 'pkg', 'blocked.ts'), 'export const blocked = 2;');
-      await waitFor(() => batches.flat().includes('pkg/blocked.ts'));
-
-      await fs.unlink(nestedIgnore);
-      await waitFor(() => controlEvents() === 2);
-      await fs.writeFile(path.join(repo, 'pkg', 'scratch', 'two.ts'), 'export const two = 2;');
-      await fs.writeFile(path.join(repo, 'pkg', 'marker.ts'), 'export const marker = 1;');
-      await waitFor(() => batches.flat().includes('pkg/marker.ts'));
-      expect(batches.flat()).not.toContain('pkg/scratch/two.ts');
-
-      await fs.writeFile(nestedIgnore, '!scratch/\n');
-      await waitFor(() => controlEvents() === 3);
-      await fs.writeFile(path.join(repo, 'pkg', 'scratch', 'two.ts'), 'export const two = 3;');
-      await waitFor(() => batches.flat().includes('pkg/scratch/two.ts'));
-    },
-    15_000,
-  );
-
-  it('does not refresh for Git ignore edits when Git ignore rules are disabled', async () => {
-    vi.stubEnv('GITNEXUS_NO_GITIGNORE', '1');
-    const repo = await makeRepo();
-    await fs.mkdir(path.join(repo, 'pkg'));
-    const rootIgnore = path.join(repo, '.gitignore');
-    const nestedIgnore = path.join(repo, 'pkg', '.gitignore');
-    const nexusIgnore = path.join(repo, '.gitnexusignore');
-    await fs.writeFile(rootIgnore, 'ignored-by-git.ts\n');
-    await fs.writeFile(nestedIgnore, 'ignored-by-git.ts\n');
-    await fs.writeFile(nexusIgnore, '!**/.gitignore\nblocked.ts\n');
-
-    const batches: string[][] = [];
-    const loop = await startWatchFileLoop(
-      repo,
-      25,
-      async (paths) => {
-        batches.push([...paths]);
-      },
-      (error) => {
-        throw error;
-      },
-    );
-    loops.push(loop);
-
-    await fs.writeFile(rootIgnore, 'still-ignored-by-git.ts\n');
-    await fs.writeFile(nestedIgnore, 'still-ignored-by-git.ts\n');
-    await fs.writeFile(path.join(repo, 'still-ignored-by-git.ts'), 'export {};');
-    await waitFor(() => batches.flat().includes('still-ignored-by-git.ts'));
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await loop.waitForIdle();
-    expect(batches.flat()).not.toContain('.gitignore');
-    expect(batches.flat()).not.toContain('pkg/.gitignore');
-
-    await fs.writeFile(nexusIgnore, '');
-    await waitFor(() => batches.flat().includes('.gitnexusignore'));
-    await fs.writeFile(path.join(repo, 'blocked.ts'), 'export {};');
-    await waitFor(() => batches.flat().includes('blocked.ts'));
-  }, 15_000);
 
   it('reports writes issued the instant a gitignore reload re-arms the watcher', async () => {
     const repo = await makeRepo();

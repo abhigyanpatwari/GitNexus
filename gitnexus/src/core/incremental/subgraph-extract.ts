@@ -126,8 +126,6 @@ export const isGraphWideRelationship = (relationship: GraphRelationship): boolea
   relationship.type === 'TAINT_PATH' ||
   relationship.type === 'CALL_SUMMARY' ||
   relationship.type === 'INJECTS' ||
-  // A third route can break or create a tie between unchanged fetch and route files.
-  relationship.type === 'FETCHES' ||
   // Spring pointcut matching (#2416) is repository-wide. A third-file change
   // can alter annotation-name visibility or the set matched by a wildcard,
   // even when neither endpoint file changed.

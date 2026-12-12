@@ -37,9 +37,12 @@ describe('api read-only endpoint wiring', () => {
 
   it('/api/search opens read-only', async () => {
     const source = await readSource();
-    // Anchor on the enriched search response immediately before the DB-open options.
+    // The /api/search handler ends its withLbugDb callback with
+    // `return { searchResults: enriched, ftsAvailable };` immediately before
+    // the closing brace + options object. Match that suffix to confirm the
+    // search call site, not /api/query.
     expect(source).toMatch(
-      /searchResults: enriched,[^}]*\};\s*\},\s*(?:\{\s*readOnly:\s*true|readOnlyFtsOptions\()/,
+      /searchResults: enriched, ftsAvailable[\s\S]{0,80}(?:readOnly:\s*true|readOnlyFtsOptions\()/,
     );
   });
 

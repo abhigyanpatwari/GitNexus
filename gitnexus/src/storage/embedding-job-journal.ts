@@ -61,17 +61,6 @@ const integer = (value: unknown): value is number =>
 const filename = (unit: number): string => `failed-${String(unit).padStart(16, '0')}.json`;
 const clone = <T>(value: T): T => structuredClone(value);
 
-/** True when a record was removed, false when none existed. */
-async function removeRecord(file: string): Promise<boolean> {
-  try {
-    await fs.unlink(file);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
 export const embeddingInputFailureKey = (nodeId: string): string =>
   createHash('sha256').update(nodeId).digest('hex');
 
@@ -186,13 +175,6 @@ function validateState(
 export class EmbeddingJobJournal {
   private busy = false;
   private uncertain = false;
-  /**
-   * True only while the active unit was begun by this instance. A unit found
-   * active by recover() may follow an acknowledgement whose unlink landed but
-   * whose directory fsync did not, so its retry cannot tell from ENOENT alone
-   * that no removal still needs a durability barrier.
-   */
-  private begunHere = false;
   /** Failed units are attempted at most once per invocation, even if readdir sees a replacement. */
   readonly attempt = randomUUID();
 
@@ -339,7 +321,6 @@ export class EmbeddingJobJournal {
 
   async begin(intent: EmbeddingUnitIntent): Promise<void> {
     const requested = clone(intent);
-    this.begunHere = false;
     await this.mutate(async (next) => {
       if (next.active || next.phase !== 'embedding')
         throw new Error('Embedding job already active or complete');
@@ -361,7 +342,6 @@ export class EmbeddingJobJournal {
       }
       next.active = requested;
     });
-    this.begunHere = true;
   }
 
   /** Call only after the vector store has verified this unit's committed receipts. */
@@ -380,12 +360,8 @@ export class EmbeddingJobJournal {
         throw new Error('Invalid embedding unit acknowledgement');
       // If the process dies after unlink, the still-active intent owns replay.
       this.uncertain = true;
-      // Only a failed-unit record needs removing: a retried unit's own record, or
-      // one left by a crash inside fail(). A unit begun here with no record
-      // leaves the directory unchanged and needs no fsync. A recovered unit
-      // always syncs: an earlier attempt may have unlinked without one.
-      const removed = await removeRecord(path.join(this.directory, filename(active.start.unit)));
-      if (removed || !this.begunHere) await syncEmbeddingJobDirectory(this.directory);
+      await fs.rm(path.join(this.directory, filename(active.start.unit)), { force: true });
+      await syncEmbeddingJobDirectory(this.directory);
       if (result.reusedNodes === active.nodes) next.reusedUnits++;
       else next.completedUnits++;
       next.reusedNodes += result.reusedNodes;

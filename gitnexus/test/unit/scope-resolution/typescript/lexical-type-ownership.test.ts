@@ -1,83 +1,16 @@
-import { assert, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   javascriptProvider,
   typescriptProvider,
 } from '../../../../src/core/ingestion/languages/typescript.js';
 import { lookupLexicalName } from 'gitnexus-shared';
-import { finalizeScopeModel } from '../../../../src/core/ingestion/finalize-orchestrator.js';
-import { bindsTypeParameter } from '../../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 
 describe('lexical type fact ownership', () => {
-  it.each([
-    'class Service { [key]<Item>(item: Item): Item { return item; } }',
-    'interface Service { [key]<Item>(item: Item): Item }',
-    'abstract class Service { abstract [key]<Item>(item: Item): Item }',
-  ])('binds the generic parameter inside the computed method only: %s', (declaration) => {
-    const parsed = extractParsedFile(
-      typescriptProvider,
-      'declare const key: unique symbol; interface Item {}\n' + declaration + '\nlet outer: Item;',
-      'app.ts',
-    )!;
-    const indexes = finalizeScopeModel([parsed]);
-    const sites = parsed.referenceSites.filter(
-      (site) => site.kind === 'type-reference' && site.name === 'Item',
-    );
-    expect(sites.map((site) => bindsTypeParameter(site.inScope, 'Item', indexes))).toEqual([
-      true,
-      true,
-      false,
-    ]);
-  });
-
   describe.each([
     { provider: typescriptProvider, extension: 'ts' },
     { provider: javascriptProvider, extension: 'js' },
   ])('$extension inferred writes', ({ provider, extension }) => {
-    it.each([
-      ['own receiver guard', 'while (box?.run()) { var box = {}; box.run = handler; }', true],
-      [
-        'another entry path',
-        'while (again || box?.run()) { var box = {}; box.run = handler; }',
-        false,
-      ],
-      [
-        'literal allocation',
-        'while (again) { /* fresh */ var box = { marker: 1 }; box.run = handler; }',
-        true,
-      ],
-      [
-        'initializer call',
-        'while (again) { var box = { marker: box?.run() }; box.run = handler; }',
-        false,
-      ],
-      [
-        'a call before allocation',
-        'while (again) { box?.run(); var box = {}; box.run = handler; }',
-        false,
-      ],
-      [
-        'independently initialized guard',
-        'while (box?.run()) { var box = {}; box.run = handler; }',
-        false,
-        'box = {};',
-      ],
-    ] as const)(
-      'records the loop range of a receiver with %s',
-      (_case, loop, perIteration, setup = '') => {
-        const source = ['function f(again, handler) {', setup, loop, '}'].join('\n');
-        const parsed = extractParsedFile(provider, source, `app.${extension}`);
-        assert.isDefined(parsed);
-        const loopRange = { startLine: 3, startCol: 0, endLine: 3, endCol: loop.length };
-        const definitions = parsed.localDefs.filter((def) => def.qualifiedName === 'box');
-        expect(definitions.map((def) => [def.freshObject, def.freshObjectLoop])).toEqual([
-          [true, perIteration ? loopRange : undefined],
-        ]);
-        const writes = parsed.referenceSites.filter((site) => site.propertyKey === 'run');
-        expect(writes.map((site) => site.propertyOwner?.loop)).toEqual([loopRange]);
-      },
-    );
-
     it.each([
       {
         shape: 'an unresolved assignment',
@@ -246,6 +179,26 @@ class Service {
       expect(loop.typeBindings.get('user')?.rawName).toBe('this.users');
     },
   );
+
+  it('marks an exported ambient class without exporting ambient module members', () => {
+    const parsed = extractParsedFile(
+      typescriptProvider,
+      `
+export declare class AmbientBase { method(): string; }
+declare module 'external' { export class Nested { method(): string; } }
+export namespace Container { export class Inside {} }
+`,
+      'ambient.ts',
+    )!;
+    const verdicts = new Map(
+      parsed.localDefs
+        .filter((def) => def.type === 'Class')
+        .map((def) => [def.qualifiedName, def.isExported]),
+    );
+    expect(verdicts.get('AmbientBase')).toBe(true);
+    expect(verdicts.get('Nested')).toBe(false);
+    expect(verdicts.get('Inside')).toBe(false);
+  });
 
   it.each([
     {

@@ -7,10 +7,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { CLI_SPAWN_PREFIX, tsxLoaderUrl } from '../../helpers/cli-entry.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
-import { packageVersion } from '../../../src/core/package-version.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '../../..');
-const installedVersion = packageVersion();
 const tempDirs: string[] = [];
 
 function tempHome(): string {
@@ -35,6 +33,7 @@ function seededCache(home: string): string {
 function localeEnv(home: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
+    npm_config_registry: 'https://registry.npmjs.org',
     GITNEXUS_HOME: home,
     CI: '',
     GITNEXUS_NO_UPDATE_NOTIFIER: '',
@@ -197,55 +196,69 @@ globalThis.fetch = async () => {
     });
   }, 120_000);
 
-  it('prints the localized notice on a forced-TTY stderr and keeps stdout clean', () => {
-    const home = tempHome();
-    fs.writeFileSync(
-      path.join(home, 'update-check.json'),
-      `${JSON.stringify({
-        lastCheckAt: new Date().toISOString(),
-        registry: 'https://registry.npmjs.org',
-        latestVersion: '99.0.0',
-      })}\n`,
-    );
-    const project = path.join(home, 'project');
-    const installedPackage = path.join(project, 'node_modules', 'gitnexus');
-    fs.mkdirSync(installedPackage, { recursive: true });
-    fs.cpSync(path.join(repoRoot, 'src'), path.join(installedPackage, 'src'), {
-      recursive: true,
-    });
-    fs.copyFileSync(
-      path.join(repoRoot, 'package.json'),
-      path.join(installedPackage, 'package.json'),
-    );
-    fs.symlinkSync(
-      path.join(repoRoot, 'node_modules'),
-      path.join(installedPackage, 'node_modules'),
-      'dir',
-    );
+  it.each([
+    { installedVersion: '1.2.3', showsNotice: true },
+    { installedVersion: '1.2.3-rc.1', showsNotice: false },
+  ])(
+    'handles the forced-TTY update notice for $installedVersion',
+    ({ installedVersion, showsNotice }) => {
+      const home = tempHome();
+      fs.writeFileSync(
+        path.join(home, 'update-check.json'),
+        `${JSON.stringify({
+          lastCheckAt: new Date().toISOString(),
+          registry: 'https://registry.npmjs.org',
+          latestVersion: '99.0.0',
+        })}\n`,
+      );
+      const project = path.join(home, 'project');
+      const installedPackage = path.join(project, 'node_modules', 'gitnexus');
+      fs.mkdirSync(installedPackage, { recursive: true });
+      fs.cpSync(path.join(repoRoot, 'src'), path.join(installedPackage, 'src'), {
+        recursive: true,
+      });
+      const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+      fs.writeFileSync(
+        path.join(installedPackage, 'package.json'),
+        JSON.stringify({ ...manifest, version: installedVersion }),
+      );
+      fs.symlinkSync(
+        path.join(repoRoot, 'node_modules'),
+        path.join(installedPackage, 'node_modules'),
+        'dir',
+      );
 
-    const preload = path.join(home, 'force-tty.mjs');
-    fs.writeFileSync(
-      preload,
-      `Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });\n`,
-    );
+      const preload = path.join(home, 'force-tty.mjs');
+      fs.writeFileSync(
+        preload,
+        `Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });\n`,
+      );
 
-    const result = spawnSync(
-      process.execPath,
-      [path.join(installedPackage, 'src', 'cli', 'index.ts'), 'list'],
-      {
-        cwd: project,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...localeEnv(home),
-          NODE_OPTIONS: `--import ${tsxLoaderUrl()} --import ${pathToFileURL(preload).href}`.trim(),
+      const result = spawnSync(
+        process.execPath,
+        [path.join(installedPackage, 'src', 'cli', 'index.ts'), 'list'],
+        {
+          cwd: project,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...localeEnv(home),
+            NODE_OPTIONS:
+              `--import ${tsxLoaderUrl()} --import ${pathToFileURL(preload).href}`.trim(),
+          },
         },
-      },
-    );
+      );
 
-    expect(result.stderr).toContain(
-      `GitNexus 99.0.0 is available (you are running ${installedVersion}).`,
-    );
-    expect(result.stdout).not.toContain('99.0.0 is available');
-  });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain(`GitNexus List (${installedVersion})`);
+      if (showsNotice) {
+        expect(result.stderr).toContain(
+          `GitNexus 99.0.0 is available (you are running ${installedVersion}).`,
+        );
+      } else {
+        expect(result.stderr).not.toContain('99.0.0 is available');
+      }
+      expect(result.stdout).not.toContain('99.0.0 is available');
+    },
+  );
 });

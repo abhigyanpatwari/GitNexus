@@ -14,7 +14,6 @@ import {
 
 const executeQueryMock = vi.fn();
 const embedQueryMock = vi.fn();
-const selectMock = vi.fn();
 
 vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/core/lbug/pool-adapter.js')>()),
@@ -23,18 +22,6 @@ vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => ({
 vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: (...args: unknown[]) => embedQueryMock(...args),
   getEmbeddingDims: () => 384,
-}));
-
-vi.mock('../../src/storage/vector-generation.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../src/storage/vector-generation.js')>()),
-  selectVectorGeneration: (...args: unknown[]) => selectMock(...args),
-}));
-// A published generation embeds the query through the callback it is handed.
-vi.mock('../../src/core/embeddings/vector-generation-search.js', () => ({
-  searchVectorGeneration: async (_snapshot: unknown, embed: () => Promise<unknown>) => {
-    await embed();
-    return [];
-  },
 }));
 
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
@@ -64,15 +51,9 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
   beforeEach(() => {
     executeQueryMock.mockReset().mockResolvedValue([{ cnt: 5 }]);
     embedQueryMock.mockReset();
-    selectMock.mockReset().mockReturnValue({ kind: 'legacy' });
   });
 
-  // Local query embedding happens only on a published generation: unproven
-  // local legacy vectors are refused before any model call.
-  const publishedGeneration = () => selectMock.mockReturnValue({ kind: 'ready' });
-
   it('warns once with the actionable message and returns [] on a pruned stack', async () => {
-    publishedGeneration();
     embedQueryMock.mockRejectedValue(new Error(localEmbeddingStackMissingMessage()));
     const backend = new LocalBackend();
     const cap = _captureLogger();
@@ -90,7 +71,6 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
   });
 
   it('stashes sidecar-abort text for query() warnings', async () => {
-    publishedGeneration();
     embedQueryMock.mockRejectedValue(new Error(LOCAL_EMBEDDING_SIDECAR_ABORT_LEAD));
     const backend = new LocalBackend();
     const cap = _captureLogger();
@@ -107,7 +87,6 @@ describe('LocalBackend.semanticSearch — missing-stack warning (#2372)', () => 
   });
 
   it('stays silent for an unrelated error', async () => {
-    publishedGeneration();
     embedQueryMock.mockRejectedValue(new Error('some unrelated failure'));
     const backend = new LocalBackend();
     const cap = _captureLogger();

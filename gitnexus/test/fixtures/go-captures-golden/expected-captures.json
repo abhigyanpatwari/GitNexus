@@ -171,10 +171,6 @@
     "captureGroups": 23,
     "digest": "a10c68642a9f4390765ea4679edeb38af54414e0d05d53f54161c3ff74976090"
   },
-  "go-interface-decorator-dispatch/repo.go": {
-    "captureGroups": 114,
-    "digest": "d24cd94ac15ac4984ccc68bf0dbf22640b3ac0109e413446a3b3c4eccba28061"
-  },
   "go-interface-field-dispatch/internal/handlers/orders.go": {
     "captureGroups": 22,
     "digest": "014b586417e7951ec678f34722bc11b07e3f176505d6d61995ccdde8c69e2750"

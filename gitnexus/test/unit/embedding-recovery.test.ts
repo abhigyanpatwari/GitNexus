@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -36,9 +36,7 @@ const checkpoint = () => ({
 
 let dir: string;
 beforeEach(() => {
-  // realpath: on macOS os.tmpdir() is a /var symlink to /private/var, and the
-  // recovery reader returns canonical paths (see vendored-extension-path.test.ts).
-  dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'gnx-embedding-recovery-')));
+  dir = mkdtempSync(path.join(os.tmpdir(), 'gnx-embedding-recovery-'));
   writeFileSync(path.join(dir, stagingFile), 'stage');
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));

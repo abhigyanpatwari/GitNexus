@@ -91,20 +91,6 @@ codex plugin marketplace add abhigyanpatwari/GitNexus
 
 > **Codex notes:** SessionStart is intentionally not registered — Codex reads [AGENTS.md natively](https://developers.openai.com/codex/guides/agents-md), which already carries the GitNexus context block. Newly installed hooks need a one-time approval in Codex via `/hooks` before they run. Pick **one** install route (`gitnexus setup -c codex` **or** the plugin): plugin hooks load alongside `~/.codex/hooks.json`, so installing both can fire duplicate hooks per tool call.
 
-#### Codex can read resources but reports `unsupported call`
-
-In a fresh Codex session, ask it to discover the GitNexus `list_repos` tool and call it with `{}`. Even an empty repository list confirms that Codex reached the tool. Reading `gitnexus://repo/{name}/context` exercises a separate MCP request.
-
-To capture the tool name and dispatch result, run this from your repository:
-
-```bash
-codex exec --json "Discover the GitNexus list_repos tool and call it with {}."
-```
-
-Look for a completed `mcp_tool_call` event with server `gitnexus` and tool `list_repos`. If Codex reports `unsupported call`, include the exact rejected name, your Codex and GitNexus versions, and the model/provider in the issue. Share only the relevant redacted event or error line.
-
-If you use a Responses API proxy, check how it forwards the discovered tool. With Codex CLI 0.153.4, discovery returned `list_repos` in namespace `mcp__gitnexus`. A function call carrying that namespace and name reached GitNexus. Sending `mcp__gitnexus__list_repos` as a single function name produced `unsupported call` before dispatch.
-
 ### Factory (Droid) (full support — MCP + skills + hooks)
 
 `gitnexus setup -c droid` writes the MCP server to `~/.factory/mcp.json` and installs skills to
@@ -337,7 +323,7 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
-gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
+gitnexus trace <from> <to>       # Shortest directed path between two symbols
 gitnexus detect-changes          # Map the working-tree diff to affected symbols and execution flows
 gitnexus check                   # Read-only structural checks against the indexed graph
 gitnexus cypher "<query>"        # Run a raw Cypher query against the knowledge graph
@@ -535,17 +521,14 @@ entirely (logged as `skipping package with N files`) and every file in them is
 marked visibility-incomplete. `GITNEXUS_MAX_INJECTED_SIBLINGS` does not lift
 that skip — including at `0`.
 
-## Import Storage
+## Wildcard Import Storage
 
-Imports that name no single file are stored once per statement and once per
-imported file list, not once per importing file and imported file: a Java
-on-demand import (`import pkg.*;`) and a Swift module import (`import X`).
-This changes memory use only; the graph is the same. Set
+For Java, an on-demand import (`import pkg.*;`) is stored once per statement
+and once per package, not once per importing file and package file. This
+changes memory use only; the graph is the same. Set
 `GITNEXUS_DISABLE_IMPORT_GROUPS=1` to store one import edge per imported file
 again, for example to compare memory or to rule the grouped form out while
-investigating a result. The flag changes in-memory storage only: the persisted
-`IMPORTS` edges of a Swift `import X`, which keep only the module files the
-importer reaches, are the same with and without it.
+investigating a result.
 
 ```bash
 export GITNEXUS_DISABLE_IMPORT_GROUPS=1
@@ -609,10 +592,6 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
   LadybugDB native binary ships as a prebuild against that floor, so on an older host it cannot
   load and reinstalling does not help — see
   [Linux: `GLIBC_2.34' not found`](#linux-glibc_234-not-found).
-- **macOS and Linux: OpenSSL 3** (`libssl.3.dylib` / `libcrypto.3.dylib` on macOS,
-  `libssl.so.3` / `libcrypto.so.3` on Linux). The LadybugDB native binary loads these libraries
-  from the host. See
-  [macOS/Linux: missing shared library (OpenSSL 3)](#macoslinux-missing-shared-library-openssl-3).
 - **Windows, for full-text search:** the Microsoft Visual C++ 2015-2022 Redistributable (x64) _and_
   OpenSSL 3 (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) resolvable on `PATH` — see
   [Windows: full-text search unavailable](#windows-full-text-search-unavailable).
@@ -734,61 +713,6 @@ pnpm add -g --allow-build=@ladybugdb/core --allow-build=gitnexus --allow-build=t
 gitnexus serve
 ```
 
-### WSL: Windows native binary (invalid ELF header)
-
-When Linux Node.js under WSL attempts to load a Windows-built LadybugDB
-native binary (`lbugjs.node`), the load can fail with `invalid ELF header`.
-
-This can happen when WSL inherits Windows npm executable paths or when
-Windows and Linux share the same `node_modules` directory.
-
-A non-interactive WSL launch used by an MCP client may resolve a different
-executable than your interactive Linux shell.
-
-Inside WSL, check the selected executables and npm installation prefix:
-
-```bash
-command -v node
-node -p process.platform
-command -v npm
-npm config get prefix
-command -v gitnexus
-```
-
-From Windows PowerShell, you can also inspect non-interactive resolution:
-
-```powershell
-wsl.exe bash -lc 'command -v node; node -p process.platform; command -v npm; npm config get prefix; command -v gitnexus'
-```
-
-Use the same WSL distribution and user as your MCP configuration when
-comparing these results.
-
-If `command -v gitnexus` prints nothing, GitNexus is not available on
-that shell's `PATH`. The command exits with status 1.
-
-Ensure Node.js and npm belong to Linux and npm uses a Linux-owned
-installation prefix before installing GitNexus inside WSL:
-
-```bash
-npm install -g gitnexus
-hash -r
-command -v gitnexus
-```
-
-If GitNexus still resolves to a Windows installation, place the Linux npm
-global executable directory before Windows npm directories on `PATH`,
-or configure the MCP launch command to use the Linux installation explicitly.
-
-Do not attempt to repair the Windows native addon from Linux. Keep separate
-Windows and Linux installations and independently installed dependencies.
-Do not share `node_modules` between operating systems.
-
-A Windows-mounted path alone does not establish binary incompatibility,
-and `invalid ELF header` can also have other causes.
-
-See [#1220](https://github.com/abhigyanpatwari/GitNexus/issues/1220).
-
 ### Linux: `GLIBC_2.34' not found`
 
 ```
@@ -809,33 +733,6 @@ newer C library:
 
 `gitnexus doctor` reports the required and detected glibc versions when this happens
 ([#2672](https://github.com/abhigyanpatwari/GitNexus/issues/2672)).
-
-### macOS/Linux: missing shared library (OpenSSL 3)
-
-```
-LadybugDB native binary (lbugjs.node) exists but failed to load:
-  dlopen(.../lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib
-```
-
-On Linux the loader reports `libssl.so.3: cannot open shared object file: No such file or directory`.
-Either loader can also name the corresponding `libcrypto` library. The LadybugDB addon links both
-libraries from the host. On macOS it looks in the Homebrew (`/opt/homebrew/opt/openssl@3/lib`,
-`/usr/local/opt/openssl@3/lib`) and MacPorts (`/opt/local/lib`) locations. Homebrew's `openssl@4`
-does not supply the OpenSSL 3 libraries.
-
-**Reinstalling does not help** — every download delivers the same prebuilt binary. Install the
-runtime instead:
-
-- macOS (Homebrew): `brew install openssl@3`
-- macOS (MacPorts): `sudo port install openssl3`
-- Linux: install your distribution's OpenSSL 3 runtime package. Examples include `libssl3` on
-  Debian 12 and Ubuntu 22.04, `libssl3t64` on Ubuntu 24.04+, and `openssl-libs` on
-  RHEL/Rocky/Alma 9+ and Fedora.
-
-For other library names, install the package that supplies the named file. If it is already
-installed in a nonstandard directory, add that directory to `LD_LIBRARY_PATH` on Linux or
-`DYLD_LIBRARY_PATH` on macOS. `gitnexus doctor` reports the library named by the loader
-([#4280](https://github.com/abhigyanpatwari/GitNexus/issues/4280)).
 
 ### Windows: full-text search unavailable
 
@@ -964,12 +861,9 @@ workers, not a worker bug (#2649).
 
 If analyze says the repository doesn't fit, do what the message says:
 
-- **Resource admission sized the main heap.** The warning reports any explicit
-  `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in whole MiB. Lower its value
-  in bytes or unset it for automatic pool sizing. To request a larger main
-  heap, use `--memory-budget` and raise `--resource-budget` if needed.
-- **A Node flag pins the heap.** Remove `--max-old-space-size` from
-  `NODE_OPTIONS` or the Node command line and rerun analyze.
+- **The machine has more memory to give** (a `NODE_OPTIONS`
+  `--max-old-space-size` pin from your environment is holding analyze back):
+  re-run without the pin — no flags needed.
 - **The machine is the ceiling**: shrink the scope (exclude generated or
   vendored directories, below) or use a machine with more RAM.
 

@@ -73,7 +73,7 @@
       "nonNullAssert": "N/A",
       "awaitParen": "RESOLVES",
       "explicitTypeArgs": "N/A",
-      "indexElement": "RESOLVES",
+      "indexElement": "VISIBLE-GAP",
       "fieldReceiverCall": "RESOLVES",
       "decoratedReceiverBase": "N/A",
       "decoratedFieldType": "N/A"
@@ -170,7 +170,7 @@
       "nonNullAssert": "RESOLVES",
       "awaitParen": "RESOLVES",
       "explicitTypeArgs": "N/A",
-      "indexElement": "RESOLVES",
+      "indexElement": "VISIBLE-GAP",
       "fieldReceiverCall": "RESOLVES",
       "decoratedReceiverBase": "N/A",
       "decoratedFieldType": "RESOLVES"
@@ -194,7 +194,7 @@
       "nonNullAssert": "RESOLVES",
       "awaitParen": "RESOLVES",
       "explicitTypeArgs": "RESOLVES",
-      "indexElement": "RESOLVES",
+      "indexElement": "VISIBLE-GAP",
       "fourHopChain": "RESOLVES",
       "fieldReceiverCall": "RESOLVES",
       "decoratedReceiverBase": "N/A",
@@ -202,38 +202,38 @@
     }
   },
   "countArm": {
-    "callDrops": 188,
-    "totalDropsAllKinds": 222,
+    "callDrops": 176,
+    "totalDropsAllKinds": 210,
     "bySiteKind": {
-      "call": 188,
+      "call": 176,
       "read": 34
     },
     "callDropsByExtension": {
       ".java": 63,
-      ".py": 25,
+      ".py": 24,
       ".R": 21,
-      ".ts": 25,
+      ".ts": 20,
       ".zig": 10,
       ".kt": 8,
-      ".js": 7,
       ".tsx": 6,
       ".php": 6,
       ".rs": 6,
       ".cs": 5,
       ".go": 4,
+      ".js": 1,
       ".swift": 1,
       ".dart": 1
     },
     "callDropsByShape": {
       "chain-field": 64,
-      "no-chain": 47,
+      "no-chain": 41,
       "<<unclassified>>": 36,
       "chain-call": 34,
-      "chain-unwrap": 7
+      "chain-unwrap": 1
     },
     "callDropsByOrigin": {
-      "unknown": 74,
-      "in-program": 67,
+      "unknown": 69,
+      "in-program": 60,
       "<<unclassified>>": 25,
       "external": 22
     }

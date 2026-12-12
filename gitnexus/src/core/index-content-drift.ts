@@ -102,10 +102,6 @@ export const detectIndexContentDrift = async (
   try {
     const scanned = await walkRepositoryPaths(repoPath, undefined, {
       quiet: true,
-      // With a recorded policy, omissions are evidence of removed coverage
-      // only if the walk could enumerate every included directory.
-      failOnEnumerationError: coverage !== undefined,
-      failStatForPaths: coverage === undefined ? undefined : new Set(Object.keys(recorded)),
       maxFileSizeBytes: coverage?.maxFileSizeBytes,
       // Replay the analyze-time list; an index without one covered no dot
       // directories, whatever the current environment says.
@@ -118,20 +114,16 @@ export const detectIndexContentDrift = async (
     // Legacy indexes have `fileHashes` but no `indexCoverage`. A later default
     // cap would omit a still-present hashed file and call it deleted. Recorded
     // paths that still exist stay in the coverage set even if this walk skipped
-    // them for size. When the recorded policy is available, the scan already
-    // uses the original cap. A readable path outside that scan has left the
-    // coverage set (for example because it now matches .gitnexusignore).
+    // them for size.
     const recovered = new Set<string>();
-    if (coverage === undefined) {
-      for (const rel of recordedSet) {
-        if (scannedSet.has(rel)) continue;
-        try {
-          await access(path.join(repoPath, rel), fsConstants.R_OK);
-          recovered.add(rel);
-          scannedSet.add(rel);
-        } catch {
-          // Missing or unreadable: stays deleted / changed below.
-        }
+    for (const rel of recordedSet) {
+      if (scannedSet.has(rel)) continue;
+      try {
+        await access(path.join(repoPath, rel), fsConstants.R_OK);
+        recovered.add(rel);
+        scannedSet.add(rel);
+      } catch {
+        // Missing or unreadable: stays deleted / changed below.
       }
     }
 

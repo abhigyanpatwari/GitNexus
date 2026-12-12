@@ -34,14 +34,14 @@ describe('generateGitNexusContent keeps the risk: UNKNOWN policy unconditional (
         'never use `riskSharedAxes` to waive a HIGH/CRITICAL `risk` warning',
       );
       expect(content).toContain(
-        'The index may miss plain-object property access, dynamic dispatch, or cross-language calls.',
+        'callers are not resolvable by the index (plain-object property access, dynamic dispatch, cross-language calls)',
       );
-      expect(content).toContain(
-        "Read `impact`'s `riskNote` and confirm with text search before edits/deletes; zero alone is inconclusive.",
-      );
+      expect(content).toContain('`impact` pairs `UNKNOWN` with a `riskNote` saying so');
 
       expect(content).toContain('never read `UNKNOWN` as an all-clear');
-      expect(content).toContain('as an all-clear: verify it by other means');
+      expect(content).toContain(
+        'it means the walk could not answer, which is the one verdict that requires confirming by other means',
+      );
     },
   );
 

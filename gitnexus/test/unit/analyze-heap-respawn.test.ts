@@ -53,10 +53,6 @@ vi.mock('os', async () => {
 vi.mock('../../src/core/analysis-host-resources.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/core/analysis-host-resources.js')>()),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
-  // Ignore the checkout's own index: a pending embedding job there would charge
-  // the embedding reservations and change every admitted heap below.
-  analysisMayEmbed: async (_repoPath: string, options: { embeddings?: boolean }) =>
-    Boolean(options.embeddings),
 }));
 
 // The admission expectations below describe a host with 4 KiB pages.
@@ -109,17 +105,16 @@ const setStreamIsTTY = (stream: NodeJS.WriteStream, value: boolean): (() => void
 
 // Admission on the mocked 16 GiB host (constrainedMemory 0) with the
 // supervisor reservation pinned to 192 MiB. The
-// family ceiling is 75% of RAM. These runs cannot embed, so no vector pool,
-// model or queue is charged, and the main heap takes what one parser worker
-// (512 MiB heap plus 128 MiB native) leaves.
+// family ceiling is 75% of RAM, and the main heap takes what the always-counted
+// embedding reservations leave, which exceed the one-worker parse reservation.
 const ADMITTED_TOTAL_MB = Math.floor(16384 * 0.75); // 12288
 const ADMITTED_MAIN_MB =
   ADMITTED_TOTAL_MB -
   (Math.ceil(ADMITTED_TOTAL_MB * 0.12) + // headroom 1475
     192 + // supervisor floor
     Math.floor(ADMITTED_TOTAL_MB * 0.15) + // graph pool 1843
-    512 + // parser worker heap
-    128); // parser worker native -> 8138
+    Math.floor(ADMITTED_TOTAL_MB / 8) + // vector pool 1536
+    Math.floor(ADMITTED_TOTAL_MB / 32)); // embedding queues 384 -> 6858
 // The respawn gives that heap as old space plus three 128 MiB semi-spaces.
 const ADMITTED_OLD_SPACE_FLAG = `--max-old-space-size=${ADMITTED_MAIN_MB - 3 * 128}`;
 

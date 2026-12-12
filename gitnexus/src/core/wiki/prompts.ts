@@ -120,14 +120,14 @@ Write a clear overview of this project: what it does, how it's architected, and 
 // ─── Template Substitution Helper ─────────────────────────────────────
 
 /**
- * Replace {{PLACEHOLDER}} tokens in a template string. Only the template's own
- * placeholders are replaced, each once: a value that happens to contain
- * `{{NAME}}` (a README, a module summary) is inserted as written.
+ * Replace {{PLACEHOLDER}} tokens in a template string.
  */
 export function fillTemplate(template: string, vars: Record<string, string>): string {
-  return template.replaceAll(/\{\{(\w+)\}\}/g, (match, key: string) =>
-    Object.hasOwn(vars, key) ? vars[key] : match,
-  );
+  let result = template;
+  for (const [key, value] of Object.entries(vars)) {
+    result = result.replaceAll(`{{${key}}}`, value);
+  }
+  return result;
 }
 
 // ─── Formatting Helpers ───────────────────────────────────────────────

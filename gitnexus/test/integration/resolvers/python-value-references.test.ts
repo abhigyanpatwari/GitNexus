@@ -290,23 +290,14 @@ def imported_reader():
 `,
   });
 
-  it('fails closed for the known imported_reader lookup limit', () => {
-    expect(
-      getRelationships(result(), 'ACCESSES').filter((edge) => edge.source === 'imported_reader'),
-    ).toEqual([]);
-  });
-
-  it('resolves a module variable that another function rebinds through global', () => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: 'global_reader',
-          target: 'X',
-          targetFilePath: 'global_write.py',
-        }),
-      ]),
-    );
-  });
+  it.each(['global_reader', 'imported_reader'])(
+    'fails closed for the known %s lookup limit',
+    (source) => {
+      expect(
+        getRelationships(result(), 'ACCESSES').filter((edge) => edge.source === source),
+      ).toEqual([]);
+    },
+  );
 
   it('resolves the module constant despite a sibling method local with the same name', () => {
     expect(getRelationships(result(), 'ACCESSES')).toEqual(
@@ -330,142 +321,6 @@ def imported_reader():
         }),
       ]),
     );
-  });
-});
-
-describe('Python reads of names rebound through global', () => {
-  const result = useFixture('python-global-writes', {
-    'counter.py': `COUNTER = 0
-def bump():
-    global COUNTER
-    COUNTER = COUNTER + 1
-def report():
-    return COUNTER + 1
-`,
-    'installed.py': `def install():
-    global INSTALLED
-    INSTALLED = 1
-def installed_reader():
-    return INSTALLED + 1
-`,
-    'values.py': `Y = 1
-`,
-    'imported_global.py': `from values import Y
-def rebind():
-    global Y
-    Y = 2
-def imported_global_reader():
-    return Y + 1
-`,
-    'receiver.py': `class Foo:
-    def save(self):
-        pass
-class Bar:
-    def save(self):
-        pass
-current = Foo()
-stable = Foo()
-def swap():
-    global current
-    current = Bar()
-def persist():
-    current.save()
-def persist_stable():
-    stable.save()
-`,
-    'remote.py': `from counter import COUNTER
-def remote_reader():
-    return COUNTER + 1
-`,
-    'class_body.py': `MODE = 'a'
-class Config:
-    global MODE
-    MODE = 'b'
-def mode_reader():
-    return MODE
-`,
-    'deleted.py': `FLAG = 1
-class Purge:
-    global FLAG
-    del FLAG
-def flag_reader():
-    return FLAG
-`,
-    'typed.py': `from receiver import Foo, Bar
-declared: Foo = Foo()
-other = Foo()
-alias = other
-(walrus := Foo())
-[(comp := Foo()) for _ in range(1)]
-def refresh():
-    global declared, alias, walrus, comp
-    declared = Foo()
-    alias = Bar()
-    walrus = Bar()
-    comp = Bar()
-def use_declared():
-    declared.save()
-def use_alias():
-    alias.save()
-def use_walrus():
-    walrus.save()
-def use_comp():
-    comp.save()
-`,
-  });
-
-  const accessesFrom = (source: string) =>
-    getRelationships(result(), 'ACCESSES').filter((edge) => edge.source === source);
-
-  it('links readers in other functions and the writer to the module variable', () => {
-    for (const source of ['report', 'bump']) {
-      expect(accessesFrom(source)).toEqual([
-        expect.objectContaining({ target: 'COUNTER', targetFilePath: 'counter.py' }),
-      ]);
-    }
-  });
-
-  it('does not assume a deferred global installer has run', () => {
-    expect(accessesFrom('installed_reader')).toEqual([]);
-  });
-
-  it('does not link through an import that a function rebinds through global', () => {
-    expect(accessesFrom('imported_global_reader')).toEqual([]);
-  });
-
-  it('keeps receiver typing fail-closed for a global that a function rebinds', () => {
-    const saves = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'save');
-    // Control: without a rebinding function the module-level type resolves.
-    expect(saves.filter((edge) => edge.source === 'persist_stable')).toHaveLength(1);
-    expect(saves.filter((edge) => edge.source === 'persist')).toEqual([]);
-  });
-
-  // The global write adds a second module Variable def, so this import meets
-  // the same known limit as `imported_reader` (a variable assigned twice).
-  it('fails closed for an import of a global-written variable', () => {
-    expect(accessesFrom('remote_reader')).toEqual([]);
-  });
-
-  it('links readers of a module variable that a class body rebinds through global', () => {
-    expect(accessesFrom('mode_reader')).toEqual([
-      expect.objectContaining({ target: 'MODE', targetFilePath: 'class_body.py' }),
-    ]);
-  });
-
-  it('does not link past a module variable that a class body deletes through global', () => {
-    expect(accessesFrom('flag_reader')).toEqual([]);
-  });
-
-  it('keeps a declared type but withholds alias and walrus inference for global writes', () => {
-    const targets = (source: string) =>
-      getRelationships(result(), 'CALLS')
-        .filter((edge) => edge.source === source && edge.target === 'save')
-        .map((edge) => edge.rel.targetId);
-    expect(targets('use_declared')).toEqual([expect.stringContaining('Foo.save')]);
-    expect(targets('use_alias')).toEqual([]);
-    expect(targets('use_walrus')).toEqual([]);
-    // A comprehension walrus binds the enclosing module variable.
-    expect(targets('use_comp')).toEqual([]);
   });
 });
 

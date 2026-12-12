@@ -707,10 +707,6 @@
     "captureGroups": 11,
     "digest": "a087e73fdbaa76cb2336f1226f795db436a20fce29a5be66df24020f0a7ee255"
   },
-  "python-nested-tail-collision/models.py": {
-    "captureGroups": 19,
-    "digest": "17afadd8bc0d7630fd81fdee3e5412bdbbcf8f65a0db60bf73d1fa1d4b7a4c8c"
-  },
   "python-nullable-chain/app.py": {
     "captureGroups": 37,
     "digest": "ef7df5fa233520dd7cfa6549a0251147b57e574a4a6e7745ad95cf0c89e2dc18"
@@ -862,14 +858,6 @@
   "python-same-name-collision/router.py": {
     "captureGroups": 11,
     "digest": "c5e443c94c5b3f544d0ecf9f56654b8424466fc5709b8205c9a11f7e5b24c224"
-  },
-  "python-self-return-type/app.py": {
-    "captureGroups": 51,
-    "digest": "92370e15c35a6635fb3f35cf807132fd75d9853f56b491811c0a8845fafd5de9"
-  },
-  "python-self-return-type/builder.py": {
-    "captureGroups": 45,
-    "digest": "e8bf1e0a0cfffde24a7cb9394b427a3bb988469f3bac54dcd2fe979b2840592f"
   },
   "python-self-this-resolution/models/repo.py": {
     "captureGroups": 8,

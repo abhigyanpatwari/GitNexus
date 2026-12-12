@@ -4,13 +4,8 @@ import {
   checkpointKind,
   decideEmbeddingResume,
   nextAttemptCount,
-  embeddingCheckpointIdentity,
-  mintInterruptedCheckpoint,
-  mintPartialCheckpoint,
-  mintUnverifiedCountCheckpoint,
 } from '../../src/core/embedding-checkpoint.js';
 import type { EmbeddingCheckpoint } from '../../src/core/embedding-checkpoint.js';
-import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 /**
  * ── #2790 review: ONE owner of `RepoMeta.embeddingCheckpoint` ──────────
@@ -41,58 +36,6 @@ describe('checkpointKind', () => {
   it('defaults an absent kind to interrupted, so pre-#2790 markers keep the strict path', () => {
     expect(checkpointKind(checkpoint({ kind: undefined }))).toBe('interrupted');
   });
-});
-
-describe('checkpoint runtime provenance', () => {
-  const progress = { nodesProcessed: 1, totalNodes: 2, chunksProcessed: 1 };
-  const writers = [
-    {
-      kind: 'interrupted',
-      mint: (value: typeof identity) => mintInterruptedCheckpoint(value, progress, ['pending']),
-    },
-    {
-      kind: 'partial',
-      mint: (value: typeof identity) =>
-        mintPartialCheckpoint(value, { ...progress, failedNodeIds: ['pending'] }, undefined),
-    },
-    {
-      kind: 'unverified-count',
-      mint: (value: typeof identity) => mintUnverifiedCountCheckpoint(value, progress),
-    },
-  ];
-  it.each(writers)(
-    'preserves recorded validation through a persisted $kind marker and legacy export',
-    ({ mint }) => {
-      for (const source of [
-        identity,
-        foreign,
-        { ...foreign, runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION },
-      ]) {
-        const persisted = JSON.parse(JSON.stringify(mint(source))) as EmbeddingCheckpoint;
-        expect(embeddingCheckpointIdentity(persisted)).toEqual(source);
-        expect(embeddingCheckpointIdentity(persisted)).not.toHaveProperty('pendingNodeIds');
-        expect(embeddingCheckpointIdentity(persisted)).not.toHaveProperty('at');
-        if (!('runtimeVersion' in source)) expect(persisted).not.toHaveProperty('runtimeVersion');
-      }
-    },
-  );
-
-  it.each([undefined, 'earlier-validation'])(
-    'does not resume interrupted vectors with %s validation in the current local space',
-    (runtimeVersion) => {
-      const local = { ...foreign, runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION };
-      const marker = mintInterruptedCheckpoint({ ...foreign, runtimeVersion }, progress, [
-        'pending',
-      ]);
-      expect(decideEmbeddingResume(marker, local)).toMatchObject({
-        action: 'abort',
-        error: expect.stringContaining('runtime validation differs'),
-      });
-      expect(
-        decideEmbeddingResume(mintInterruptedCheckpoint(local, progress, ['pending']), local),
-      ).toMatchObject({ action: 'resume' });
-    },
-  );
 });
 
 describe('decideEmbeddingResume — identity gate', () => {

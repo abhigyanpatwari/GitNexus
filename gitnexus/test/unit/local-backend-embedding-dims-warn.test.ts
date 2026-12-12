@@ -46,16 +46,6 @@ vi.mock('../../src/mcp/core/embedder.js', () => ({
   getEmbeddingDims: () => getEmbeddingDimsMock(),
 }));
 
-// Unproven local legacy vectors are refused before any model call; the
-// in-graph legacy reader still serves HTTP providers, so it is pinned under one.
-vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
-  resolveEmbeddingIdentity: () => ({
-    provider: `http:${'a'.repeat(64)}`,
-    model: 'm',
-    dimensions: 3,
-  }),
-}));
-
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import type { RepoMeta } from '../../src/storage/repo-manager.js';
 

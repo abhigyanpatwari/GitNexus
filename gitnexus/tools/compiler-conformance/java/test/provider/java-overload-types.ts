@@ -165,20 +165,4 @@ describe('Java overload invocation phases and specificity (JLS 15.12.2)', () => 
       'unknown',
     );
   });
-
-  for (const [from, to, verdict] of [
-    ['RuntimeException', 'Exception', 'yes'],
-    ['RuntimeException', 'Throwable', 'yes'],
-    ['Error', 'java.io.Serializable', 'yes'],
-    ['java.io.IOException', 'Exception', 'yes'],
-    ['java.io.Closeable', 'AutoCloseable', 'yes'],
-    ['Exception', 'RuntimeException', 'no'],
-    ['Error', 'Exception', 'no'],
-    ['java.io.IOException', 'RuntimeException', 'no'],
-    ['AutoCloseable', 'java.io.Closeable', 'no'],
-  ] as const) {
-    it(`answers ${verdict} for platform subtype ${from} of ${to}`, () => {
-      assert.equal(javaSubtype(type(from), type(to), relations), verdict);
-    });
-  }
 });

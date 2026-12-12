@@ -228,45 +228,6 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     );
   });
 
-  // ── a blank --name ─────────────────────────────────────────────────
-  //
-  // The flag reached the registry as is. A blank name there makes the strict
-  // reader refuse the whole registry, so the next analyze of any repo fails.
-
-  it.each(['', ' ', '\t', ' \r\n '])('rejects a blank --name %j before analysis', async (name) => {
-    const { analyzeCommand } = await import('../../src/cli/analyze.js');
-
-    await analyzeCommand(dir, { name });
-
-    expect(process.exitCode).toBe(1);
-    expect(runFullAnalysisMock).not.toHaveBeenCalled();
-    expect(cliErrorMock).toHaveBeenCalledTimes(1);
-    expect(cliErrorMock).toHaveBeenCalledWith('  --name must not be empty.\n');
-  });
-
-  it('rejects a blank --name even when .gitnexusrc holds a usable name', async () => {
-    // The flag wins over the config, so the config's name is not what would be written.
-    await writeRc({ name: 'from-config' });
-    const { analyzeCommand } = await import('../../src/cli/analyze.js');
-
-    await analyzeCommand(dir, { name: '' });
-
-    expect(process.exitCode).toBe(1);
-    expect(runFullAnalysisMock).not.toHaveBeenCalled();
-    expect(cliErrorMock).toHaveBeenCalledWith('  --name must not be empty.\n');
-  });
-
-  it('hands a usable --name to the analysis as it was typed', async () => {
-    const { analyzeCommand } = await import('../../src/cli/analyze.js');
-
-    await analyzeCommand(dir, { name: 'api' });
-
-    expect(process.exitCode).not.toBe(1);
-    expect(cliErrorMock).not.toHaveBeenCalled();
-    expect(runFullAnalysisMock).toHaveBeenCalledTimes(1);
-    expect(runFullAnalysisMock.mock.calls[0]?.[1]).toMatchObject({ registryName: 'api' });
-  });
-
   it('does not auto-detect the branch when config skips context generation (#1996)', async () => {
     await writeRc({ skipAgentsMd: true });
     const { analyzeCommand } = await import('../../src/cli/analyze.js');

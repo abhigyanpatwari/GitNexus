@@ -246,12 +246,6 @@ if (process.argv.includes('--check')) {
         `  ~3x its nominal budget on the main thread before draining.\n` +
         `  See roundFileBytes in pipeline-phases/parse-round-budget.ts.`,
     );
-  } else if (enc.cjkRounds !== baselines.cjk_rounds || enc.asciiRounds !== baselines.ascii_rounds) {
-    failed = true;
-    console.error(
-      `\nFAIL encoding rounds: CJK ${enc.cjkRounds} (expected ${baselines.cjk_rounds}), ` +
-        `ASCII ${enc.asciiRounds} (expected ${baselines.ascii_rounds}).`,
-    );
   }
 
   // SHAPE — the floor. Without it every arm below is a ceiling over nothing:

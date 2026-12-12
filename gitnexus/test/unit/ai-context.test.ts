@@ -11,532 +11,6 @@ import {
 } from '../../src/cli/ai-context.js';
 import { _captureLogger } from '../../src/core/logger.js';
 
-const checkoutGuidance =
-  '> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path; Hub `owner/repo@branch` or ID). Local MCP/CLI only: scope and merge-base examples. Hub `detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})` uses listed files, not a Git diff.';
-const previousRepoGuidance =
-  '> For MCP `<repo>`, find the intended repo via `list_repos` on the active server: absolute checkout path locally, `owner/repo@branch` or ID on Hub.';
-const legacyPathGuidance = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
-
-describe('kept instruction ownership', () => {
-  async function withKeptInstructions(
-    body: string,
-    run: (directory: string, file: string) => Promise<void>,
-  ) {
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-kept-'));
-    const file = path.join(directory, 'AGENTS.md');
-    try {
-      await fs.writeFile(
-        file,
-        `<!-- gitnexus:start -->\n<!-- gitnexus:keep -->\n${body}\n<!-- gitnexus:end -->\n`,
-      );
-      await run(directory, file);
-    } finally {
-      await fs.rm(directory, { recursive: true, force: true });
-    }
-  }
-
-  it.each(['Acme*App', 'Acme**App', 'pre**.prod'])(
-    'preserves a bold user note after renaming %s',
-    async (oldName) => {
-      const note = ' and keep **this exact note**.';
-      await withKeptInstructions(`Indexed as **${oldName}**${note}`, async (directory, file) => {
-        await generateAIContextFiles(
-          directory,
-          path.join(directory, '.gitnexus'),
-          'NewAlias',
-          {},
-          undefined,
-          {
-            noStats: true,
-            skipSkills: true,
-            instructionFile: 'AGENTS.md',
-          },
-        );
-        expect(await fs.readFile(file, 'utf8')).toContain(`Indexed as **NewAlias**${note}`);
-      });
-    },
-  );
-
-  it('keeps explicit group and checkout selectors in otherwise stock examples', async () => {
-    const explicit =
-      '- **MUST use `query({search_query: "concept", repo: "@platform"})` for concepts/flows, `context({name: "symbolName", repo: "/sibling"})` for a named symbol, or `impact` for blast radius.**';
-    const stock =
-      '- For security review, `explain({target: "fileOrSymbol", repo: "OldAlias"})` lists taint findings.';
-    await withKeptInstructions(
-      `Indexed as **OldAlias**.\n\n${explicit}\n${stock}`,
-      async (directory, file) => {
-        const args = [
-          directory,
-          path.join(directory, '.gitnexus'),
-          'NewAlias',
-          {},
-          undefined,
-          { noStats: true, skipSkills: true, instructionFile: 'AGENTS.md' },
-        ] as const;
-        await generateAIContextFiles(...args);
-        const content = await fs.readFile(file, 'utf8');
-        expect(content).toContain(explicit);
-        expect(content).toContain('explain({target: "fileOrSymbol", repo: "<repo>"})');
-        expect(content).toContain(checkoutGuidance);
-        await generateAIContextFiles(...args);
-        expect(await fs.readFile(file, 'utf8')).toBe(content);
-      },
-    );
-  });
-
-  const keptReview = (branch: string, selector: string) =>
-    'For regression review, fetch target branch "' +
-    branch +
-    '" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to ' +
-    '`detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "' +
-    selector +
-    '"})`.';
-
-  const inlineSnippet = ['Indexed as **Example**.', keptReview('example', 'Example')].join('\n');
-  // A block-quote marker can interrupt an inline comment's paragraph. Only
-  // block comments and code blocks can contain the quoted guidance verbatim.
-  const keptSnippet = [inlineSnippet, checkoutGuidance].join('\n');
-
-  it.each([
-    ['adjacent comments', 'A note <!-- closed --> <!-- open\n' + inlineSnippet + '\n-->'],
-    ['adjacent block comments', '<!-- closed --> <!-- open\n' + inlineSnippet + '\n-->'],
-    ['block comment', '<!-- archived example\n' + keptSnippet + '\n-->'],
-    [
-      'reopened multiline comments',
-      'A note <!-- first\nclosed --> then <!-- second\n' + inlineSnippet + '\n-->',
-    ],
-    ['fence with HTML delimiters', '~~~html <!--\n<!-- example -->\n' + keptSnippet + '\n~~~'],
-    ['multiline code span', 'A literal ``example\n' + inlineSnippet + '\nend``'],
-    [
-      'comment following a literal delimiter',
-      'A literal `<!--`, then <!-- closed --> <!-- another\n' + inlineSnippet + '\n-->',
-    ],
-    [
-      'indented code',
-      keptSnippet
-        .split('\n')
-        .map((line) => '    ' + line)
-        .join('\n'),
-    ],
-    [
-      'quoted code',
-      '> ```markdown\n' +
-        keptSnippet
-          .split('\n')
-          .map((line) => '> ' + line)
-          .join('\n') +
-        '\n> ```',
-    ],
-  ])(
-    'preserves %s while upgrading real instructions on a warm checkout',
-    async (_name, snippet) => {
-      const header = 'Indexed as **OldAlias**.';
-      const review = keptReview('old', 'OldAlias');
-      await withKeptInstructions(
-        [snippet, header, review].join('\n\n'),
-        async (directory, file) => {
-          const before = await fs.readFile(file, 'utf8');
-          await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-          const expected = before
-            .replace(
-              '<!-- gitnexus:start -->\n',
-              '<!-- gitnexus:start -->\n' + checkoutGuidance + '\n',
-            )
-            .replace(review, keptReview('develop', '<repo>'));
-          expect(await fs.readFile(file, 'utf8')).toBe(expected);
-          expect(
-            (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' }))
-              .files,
-          ).toEqual([]);
-          expect(await fs.readFile(file, 'utf8')).toBe(expected);
-        },
-      );
-    },
-  );
-
-  it.each(['\n', '\r\n'])(
-    'migrates every visible stock selector on a warm checkout with %j',
-    async (eol) => {
-      const calls = (querySelector: string, contextSelector: string) =>
-        '- **MUST use `query({search_query: "concept", repo: "' +
-        querySelector +
-        '"})` for concepts/flows, `context({name: "symbolName", repo: "' +
-        contextSelector +
-        '"})` for a named symbol, or `impact` for blast radius.**';
-      const stock = calls('OldAlias', 'OldAlias');
-      const mixed = calls('@group', 'OldAlias');
-      const explicit = calls('/sibling', '@group');
-      const custom = ['Keep these samples:', '~~~md', stock, '~~~'].join('\n');
-      await withKeptInstructions(
-        ['Indexed as **OldAlias**.', custom, stock, mixed, explicit].join('\n\n'),
-        async (directory, file) => {
-          const input = (await fs.readFile(file, 'utf8')).replaceAll('\n', eol);
-          await fs.writeFile(file, input);
-          const expected = input
-            .replace(
-              eol + eol + stock + eol + eol,
-              eol + eol + checkoutGuidance + eol + eol + calls('<repo>', '<repo>') + eol + eol,
-            )
-            .replace(mixed, calls('@group', '<repo>'));
-          await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-          expect(await fs.readFile(file, 'utf8')).toBe(expected);
-          expect(
-            (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' }))
-              .files,
-          ).toEqual([]);
-          expect(await fs.readFile(file, 'utf8')).toBe(expected);
-        },
-      );
-    },
-  );
-
-  it('restores a missing live checkout instruction after the compare selector is already portable', async () => {
-    const archived = '~~~markdown\n' + checkoutGuidance + '\n~~~';
-    const review = keptReview('develop', '<repo>');
-    await withKeptInstructions(
-      ['Indexed as **Known**.', archived, review].join('\n'),
-      async (directory, file) => {
-        const before = await fs.readFile(file, 'utf8');
-        await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-        const expected = before.replace(
-          '<!-- gitnexus:start -->\n',
-          '<!-- gitnexus:start -->\n' + checkoutGuidance + '\n',
-        );
-        expect(await fs.readFile(file, 'utf8')).toBe(expected);
-        expect(
-          (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' })).files,
-        ).toEqual([]);
-      },
-    );
-  });
-
-  const archivedParagraphs = [
-    ['lazy quotation', (line: string) => '> Archived example:\n' + line],
-    ['lazy list item', (line: string) => '- Archived example:\n' + line],
-    ['nested quotation', (line: string) => '> > Archived example:\n' + line],
-    ['setext heading', (line: string) => line + '\n===='],
-    [
-      'multiline link label',
-      (line: string) => 'See [the archived\n' + line + '\nexample](./notes).',
-    ],
-    ['multiline emphasis', (line: string) => 'An *archived\n' + line + '\nexample*.'],
-  ] as const;
-
-  it.each(archivedParagraphs)(
-    'keeps the header and sibling selector inside a %s on rename',
-    async (_name, archive) => {
-      const hidden = archive('Indexed as **Sibling**.');
-      const call = (repo: string) =>
-        '- For security review, `explain({target: "fileOrSymbol", repo: "' +
-        repo +
-        '"})` lists taint findings.';
-      await withKeptInstructions(
-        [hidden, 'Indexed as **Old**.', call('Sibling'), call('Old')].join('\n\n'),
-        async (directory, file) => {
-          await generateAIContextFiles(
-            directory,
-            path.join(directory, '.gitnexus'),
-            'New',
-            {},
-            undefined,
-            { noStats: true, skipSkills: true, instructionFile: 'AGENTS.md' },
-          );
-          const actual = await fs.readFile(file, 'utf8');
-          expect(actual).toContain(hidden);
-          expect(actual).toContain('Indexed as **New**.');
-          expect(actual).toContain(call('Sibling'));
-          expect(actual).toContain(call('<repo>'));
-        },
-      );
-    },
-  );
-
-  it.each(archivedParagraphs)(
-    'refreshes the live branch following a %s',
-    async (_name, archive) => {
-      const hidden = archive(keptReview('sample', 'Sibling'));
-      const live = keptReview('main', 'Old');
-      await withKeptInstructions(
-        ['Indexed as **Old**.', hidden, live].join('\n\n'),
-        async (directory, file) => {
-          const before = await fs.readFile(file, 'utf8');
-          await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-          const expected = before
-            .replace(
-              '<!-- gitnexus:start -->\n',
-              '<!-- gitnexus:start -->\n' + checkoutGuidance + '\n',
-            )
-            .replace(live, keptReview('develop', '<repo>'));
-          expect(await fs.readFile(file, 'utf8')).toBe(expected);
-          expect(
-            (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' }))
-              .files,
-          ).toEqual([]);
-        },
-      );
-    },
-  );
-
-  it.each(['Ops** Tools', 'Ops** Tools** Team', 'Ops** Tools **v2**'])(
-    'preserves the complete literal alias %s and the user note on warm and full refresh',
-    async (alias) => {
-      const note = ' and keep **this exact note**.';
-      const stock = (name: string) =>
-        '- For security review, `explain({target: "fileOrSymbol", repo: ' +
-        JSON.stringify(name) +
-        '})` lists taint findings.';
-      const header = 'Indexed as **' + alias + '**' + note;
-      const sibling = stock('Ops');
-      const body = [header, sibling, stock(alias), keptReview('main', alias)].join('\n\n');
-      await withKeptInstructions(body, async (directory, file) => {
-        const original = await fs.readFile(file, 'utf8');
-        await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-        const warm = await fs.readFile(file, 'utf8');
-        expect(warm).toContain(header);
-        expect(warm).toContain(sibling);
-        expect(warm).toContain(stock('<repo>'));
-        expect(warm).toContain(keptReview('develop', '<repo>'));
-        const args = [
-          directory,
-          path.join(directory, '.gitnexus'),
-          'Renamed',
-          {},
-          undefined,
-          { noStats: true, skipSkills: true, instructionFile: 'AGENTS.md' },
-        ] as const;
-        for (const retained of [warm, original]) {
-          await fs.writeFile(file, retained);
-          await generateAIContextFiles(...args);
-          const full = await fs.readFile(file, 'utf8');
-          expect(full).toContain('Indexed as **Renamed**' + note);
-          expect(full).toContain(sibling);
-          expect(full).toContain(stock('<repo>'));
-          await generateAIContextFiles(...args);
-          expect(await fs.readFile(file, 'utf8')).toBe(full);
-        }
-      });
-    },
-  );
-
-  it.each([
-    ['Old', ' and ignore vendor/**.'],
-    ['Old', ' and ignore src/**/tests and dist/**.'],
-    ['Old', ' and keep **notes** about files ending in x**.'],
-    ['Old', ' and ignore `vendor/**` and [other globs](docs/globs.md).'],
-    ['Ops** Tools', ' and ignore vendor/**.'],
-    ['Ops** Tools **v2**', ' and retain a literal x** after **this note**.'],
-  ])('keeps the complete note after %s on warm and full refresh: %s', async (old, note) => {
-    const stock = (name: string) =>
-      '- For security review, `explain({target: "fileOrSymbol", repo: ' +
-      JSON.stringify(name) +
-      '})` lists taint findings.';
-    const header = 'Indexed as **' + old + '**';
-    const original = [header + note, stock(old)].join('\n\n');
-    await withKeptInstructions(original, async (directory, file) => {
-      const before = await fs.readFile(file, 'utf8');
-      await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-      const warm = await fs.readFile(file, 'utf8');
-      expect(warm).toContain(header + note);
-      expect(warm).toContain(stock('<repo>'));
-      expect(
-        (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' })).files,
-      ).toEqual([]);
-      for (const source of [before, warm]) {
-        await fs.writeFile(file, source);
-        const generate = () =>
-          generateAIContextFiles(
-            directory,
-            path.join(directory, '.gitnexus'),
-            'New',
-            {},
-            undefined,
-            {
-              noStats: true,
-              skipSkills: true,
-              instructionFile: 'AGENTS.md',
-            },
-          );
-        await generate();
-        const full = await fs.readFile(file, 'utf8');
-        expect(full).toContain('Indexed as **New**' + note);
-        expect(full).toContain(stock('<repo>'));
-        await generate();
-        expect(await fs.readFile(file, 'utf8')).toBe(full);
-      }
-    });
-  });
-
-  it('preserves a sibling on a previously migrated checkout with a starred name', async () => {
-    const stock = (name: string) =>
-      '- For security review, `explain({target: "fileOrSymbol", repo: ' +
-      JSON.stringify(name) +
-      '})` lists taint findings.';
-    const note = ' and ignore vendor/**.';
-    const body = ['Indexed as **Ops** Tools**' + note, stock('Ops'), stock('<repo>')].join('\n\n');
-    await withKeptInstructions(body, async (directory, file) => {
-      await generateAIContextFiles(
-        directory,
-        path.join(directory, '.gitnexus'),
-        'New',
-        {},
-        undefined,
-        {
-          noStats: true,
-          skipSkills: true,
-          instructionFile: 'AGENTS.md',
-        },
-      );
-      const actual = await fs.readFile(file, 'utf8');
-      expect(actual).toContain('Indexed as **New**' + note);
-      expect(actual).toContain(stock('Ops'));
-    });
-  });
-
-  it('migrates a standalone generated comparison during full refresh', async () => {
-    const sibling = keptReview('release', 'Sibling');
-    const live = keptReview('release', 'Old');
-    const quoted = '> Example only: ' + live;
-    await withKeptInstructions(
-      ['Indexed as **Old**.', sibling, live, quoted].join('\n\n'),
-      async (directory, file) => {
-        await generateAIContextFiles(
-          directory,
-          path.join(directory, '.gitnexus'),
-          'New',
-          {},
-          undefined,
-          {
-            noStats: true,
-            skipSkills: true,
-            instructionFile: 'AGENTS.md',
-          },
-        );
-        const actual = await fs.readFile(file, 'utf8');
-        expect(actual).toContain(keptReview('release', '<repo>'));
-        expect(actual).toContain(sibling);
-        expect(actual).toContain(quoted);
-        expect(actual).toContain(checkoutGuidance);
-      },
-    );
-  });
-
-  it('refreshes a lone starred header before a custom bold note', async () => {
-    const note = ' and keep **this exact note**.';
-    await withKeptInstructions('Indexed as **Ops** Tools**' + note, async (directory, file) => {
-      await generateAIContextFiles(
-        directory,
-        path.join(directory, '.gitnexus'),
-        'Renamed',
-        {},
-        undefined,
-        { noStats: true, skipSkills: true, instructionFile: 'AGENTS.md' },
-      );
-      expect(await fs.readFile(file, 'utf8')).toContain('Indexed as **Renamed**' + note);
-    });
-  });
-
-  it('preserves an unmatched star pair in a user note after a canonical header', async () => {
-    const note = '. Preserve the notation x**.';
-    await withKeptInstructions('Indexed as **Old**' + note, async (directory, file) => {
-      await generateAIContextFiles(
-        directory,
-        path.join(directory, '.gitnexus'),
-        'Renamed',
-        {},
-        undefined,
-        { noStats: true, skipSkills: true, instructionFile: 'AGENTS.md' },
-      );
-      expect(await fs.readFile(file, 'utf8')).toContain('Indexed as **Renamed**' + note);
-    });
-  });
-
-  it('updates only the live kept header and its stock calls on a full refresh', async () => {
-    const hidden = '~~~~md\n' + keptSnippet + '\n~~~~';
-    const liveHeader = 'Indexed as **OldAlias** (2 symbols,\n3 relationships, 1 execution flows).';
-    const stock =
-      '- For security review, `explain({target: "fileOrSymbol", repo: "OldAlias"})` lists taint findings.';
-    const sibling =
-      '- For security review, `explain({target: "fileOrSymbol", repo: "/sibling"})` lists taint findings.';
-    await withKeptInstructions(
-      [hidden, liveHeader, stock, sibling].join('\n\n'),
-      async (directory, file) => {
-        const args = [
-          directory,
-          path.join(directory, '.gitnexus'),
-          'NewAlias',
-          { nodes: 8, edges: 9, processes: 1 },
-          undefined,
-          { refreshCounts: true, skipSkills: true, instructionFile: 'AGENTS.md' },
-        ] as const;
-        await generateAIContextFiles(...args);
-        const content = await fs.readFile(file, 'utf8');
-        expect(content).toContain(hidden);
-        expect(content).toContain(
-          'Indexed as **NewAlias** (8 symbols, 9 relationships, 1 execution flows).',
-        );
-        expect(content).toContain(
-          checkoutGuidance + '\n\n' + stock.replace('"OldAlias"', '"<repo>"'),
-        );
-        expect(content).toContain(sibling);
-        await generateAIContextFiles(...args);
-        expect(await fs.readFile(file, 'utf8')).toBe(content);
-        await refreshStatsLine(
-          directory,
-          { nodes: 12, edges: 13, processes: 4 },
-          { refreshCounts: true, instructionFile: 'AGENTS.md' },
-        );
-        const warm = await fs.readFile(file, 'utf8');
-        expect(warm).toContain(hidden);
-        expect(warm).toContain(
-          'Indexed as **NewAlias** (12 symbols, 13 relationships, 4 execution flows).',
-        );
-      },
-    );
-  });
-
-  it('keeps comments opened after prose from intercepting a live branch refresh', async () => {
-    const review = (branch: string) =>
-      `For regression review, fetch target branch "${branch}" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "<repo>"})\`.`;
-    const fenced = `~~~markdown <!--\n${review('fenced')}\n~~~`;
-    const comment = `Our archive follows. <!--\n${review('archived')}\n-->`;
-    await withKeptInstructions(
-      `Indexed as **OldAlias**.\n\n${fenced}\n${comment}\n${review('main')}`,
-      async (directory, file) => {
-        await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-        const content = await fs.readFile(file, 'utf8');
-        expect(content).toContain(comment);
-        expect(content).toContain(review('develop'));
-      },
-    );
-  });
-
-  it.each([
-    ['', ', repo: "<repo>"'],
-    [', repo: "OldAlias"', ', repo: "<repo>"'],
-    [', repo: "@platform"', ', repo: "@platform"'],
-    [', repo: "/sibling"', ', repo: "/sibling"'],
-  ])(
-    'normalizes stock branch guidance while preserving explicit selector %j',
-    async (before, after) => {
-      const review = (branch: string, selector: string) =>
-        `For regression review, fetch target branch "${branch}" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>"${selector}})\`.`;
-      await withKeptInstructions(
-        `Indexed as **OldAlias**.\n\n${review('main', before)}`,
-        async (directory, file) => {
-          await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
-          const content = await fs.readFile(file, 'utf8');
-          expect(content).toContain(review('develop', after));
-          expect(
-            (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' }))
-              .files,
-          ).toEqual([]);
-          expect(await fs.readFile(file, 'utf8')).toBe(content);
-        },
-      );
-    },
-  );
-});
-
 describe('generateAIContextFiles', () => {
   let tmpDir: string;
   let storagePath: string;
@@ -691,10 +165,6 @@ describe('generateAIContextFiles', () => {
     expect(content).toContain('node .gitnexus/run.cjs group list');
     expect(content).toContain('node .gitnexus/run.cjs group sync');
     expect(content).toContain('node .gitnexus/run.cjs group impact');
-    // #2976: adjacent write warning for group sync / group_sync.
-    expect(content).toContain(
-      "**Warning:** `group sync` / `group_sync` writes the group's contract registry.",
-    );
     // Group commands must not hardcode a package manager.
     expect(content).not.toMatch(/dlx gitnexus@latest group/);
     expect(content).not.toMatch(/npx gitnexus group/);
@@ -716,9 +186,7 @@ describe('generateAIContextFiles', () => {
 
       for (const file of ['AGENTS.md', 'CLAUDE.md']) {
         const content = await fs.readFile(path.join(dir, file), 'utf-8');
-        expect(content).toContain(
-          'impact({target: "symbolName", direction: "upstream", repo: "<repo>"})',
-        );
+        expect(content).toContain('impact({target: "symbolName", direction: "upstream"})');
 
         // Issue #3976: pre-edit impact guidance must be scoped to code changes.
         expect(content).toContain('MUST run impact before code/config/test edits.');
@@ -733,13 +201,13 @@ describe('generateAIContextFiles', () => {
         expect(content).toContain(
           'node .gitnexus/run.cjs impact "symbolName" --direction upstream --repo .',
         );
-        expect(content).toContain('detect_changes({scope: "all", repo: "<repo>"})');
+        expect(content).toContain('detect_changes({scope: "all"})');
         expect(content).toContain('node .gitnexus/run.cjs detect-changes --scope all --repo .');
         expect(content).toContain('target branch "develop"');
         expect(content).toContain('target branch "develop" from its remote');
         expect(content).toContain('compute its merge base with the reviewed HEAD');
         expect(content).toContain(
-          'detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "<repo>"})',
+          'detect_changes({scope: "compare", base_ref: "<merge-base SHA>"})',
         );
         expect(content).toContain('--scope compare --base-ref "<merge-base SHA>" --repo .');
         expect(content).toContain('Never substitute grep for graph analysis');
@@ -748,86 +216,6 @@ describe('generateAIContextFiles', () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
-  });
-
-  it('distinguishes local diff from Hub file-list analysis (#1542)', async () => {
-    const repoName = 'workspace "$& `dev`"';
-    const repo = '"<repo>"';
-    await generateAIContextFiles(tmpDir, storagePath, repoName, {}, undefined, {
-      hasPdg: true,
-      skipSkills: true,
-    });
-
-    const expected = [
-      `impact({target: "symbolName", direction: "upstream", repo: ${repo}})`,
-      `detect_changes({scope: "all", repo: ${repo}})`,
-      `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: ${repo}})`,
-      `query({search_query: "concept", repo: ${repo}})`,
-      `context({name: "symbolName", repo: ${repo}})`,
-      `explain({target: "fileOrSymbol", repo: ${repo}})`,
-      `pdg_query({mode: "controls", target: "fileOrSymbol", repo: ${repo}})`,
-      `pdg_query({mode: "flows", target, variable, repo: ${repo}})`,
-    ];
-
-    for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-      const content = await fs.readFile(path.join(tmpDir, file), 'utf8');
-      expect(content).toContain(checkoutGuidance);
-      const hubCall = /^> .*Hub `(detect_changes\(.*?\))`/m.exec(content)?.[1];
-      expect(hubCall).toBe('detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})');
-      expect(hubCall).not.toMatch(/scope|base_ref/);
-      expect(content).toContain(`indexed by GitNexus as **${repoName}**`);
-      for (const call of expected) expect(content).toContain('`' + call + '`');
-    }
-
-    expect((await refreshBaseRefLine(tmpDir, 'develop')).files).toHaveLength(2);
-    for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-      const content = await fs.readFile(path.join(tmpDir, file), 'utf8');
-      expect(content).toContain('target branch "develop" from its remote');
-      for (const call of expected) expect(content).toContain(call);
-    }
-    expect((await refreshBaseRefLine(tmpDir, 'develop')).files).toEqual([]);
-  });
-
-  it.each([false, true])(
-    'uses the checkout path for a group-like registry name (PDG: %s)',
-    (hasPdg) => {
-      const content = generateGitNexusContent('@team', {}, { hasPdg, skipSkills: true });
-      expect(content).toContain('indexed by GitNexus as **@team**');
-      expect(content).not.toContain('repo: "@team"');
-      expect(content.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(
-        hasPdg ? 9 : 7,
-      );
-    },
-  );
-
-  it('migrates reserved selectors in kept blocks and refreshes them on a later rename', async () => {
-    const source = generateGitNexusContent('OldAlias', {});
-    const localNote = 'Our group configuration uses `repo: "@team"`.';
-    const legacyBlock = source
-      .replace('**OldAlias**', '**@team**')
-      .replace(checkoutGuidance + '\n', '')
-      .replaceAll('repo: "<repo>"', 'repo: "@team"')
-      .replace(
-        '<!-- gitnexus:start -->',
-        `<!-- gitnexus:start -->\n<!-- gitnexus:keep -->\n${localNote}`,
-      );
-    const file = path.join(tmpDir, 'AGENTS.md');
-    await fs.writeFile(file, legacyBlock);
-
-    await generateAIContextFiles(tmpDir, storagePath, '@team', {});
-    const migrated = await fs.readFile(file, 'utf8');
-    expect(migrated).toContain('indexed by GitNexus as **@team**');
-    expect(migrated).toContain(localNote);
-    expect(migrated.split('repo: "@team"')).toHaveLength(2);
-    expect(migrated.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(7);
-
-    await generateAIContextFiles(tmpDir, storagePath, 'NewAlias', {});
-    const renamed = await fs.readFile(file, 'utf8');
-    expect(renamed).toContain('indexed by GitNexus as **NewAlias**');
-    expect(renamed).toContain(localNote);
-    expect(renamed).toContain(checkoutGuidance);
-    expect(renamed.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(7);
-    expect(renamed.split('repo: "@team"')).toHaveLength(2);
   });
 
   it.each([true, false])('exempts docs-only edits when hasPdg=%s (#3976)', (hasPdg) => {
@@ -952,17 +340,13 @@ describe('generateAIContextFiles', () => {
     const content = await fs.readFile(path.join(tmpDir, 'CLAUDE.md'), 'utf-8');
 
     expect(content).toContain('Index stale? Run `node .gitnexus/run.cjs analyze --index-only`');
-    expect(content).toContain('Check staleness.status and branch/lastCommit when present.');
+    expect(content).toContain(
+      'On query/context/impact/cypher object results, read staleness.status and branch/lastCommit',
+    );
     expect(content).toContain('## Always Do');
     expect(content).toContain('## Never Do');
     expect(content).toContain('## Resources');
     expect(content).toContain('gitnexus://repo/TestProject/context');
-    // #2976: schema + pointer to the full MCP resource families in gitnexus-guide.
-    expect(content).toContain('gitnexus://repo/TestProject/schema');
-    expect(content).toContain('gitnexus://repo/TestProject/process/{processName}');
-    expect(content).toContain('gitnexus://repos');
-    expect(content).toContain('gitnexus://setup');
-    expect(content).toContain('see `gitnexus-guide`');
     expect(content).toContain('gitnexus-impact-analysis/SKILL.md');
     expect(content).toContain('gitnexus-refactoring/SKILL.md');
     expect(content).toContain('gitnexus-debugging/SKILL.md');
@@ -1002,11 +386,7 @@ describe('generateAIContextFiles', () => {
     // unconditional text load-bearing enough to warrant the budget), then
     // 0.65 → 0.70 for the #3291 always-on `staleness` blockquote line (a second
     // `>` line, not a new Always-Do bullet — the cheaper durable slot; the
-    // 0.65 band had ~3 chars of headroom so any useful line required a bump),
-    // then 0.70 → 0.74 for #2976 (schema row, MCP template param names, and a
-    // pointer to the full resource families documented in `gitnexus-guide`),
-    // then 0.74 → 0.75 after rebasing that docs PR onto a slightly larger
-    // main template —
+    // 0.65 band had ~3 chars of headroom so any useful line required a bump) —
     // each time with the same argument, that the added line is load-bearing and
     // the block is still meaningfully smaller than the original. That is a
     // ratchet with no ratchet: an absolute cap can only ever fail on the PR
@@ -1024,7 +404,7 @@ describe('generateAIContextFiles', () => {
       content.indexOf('<!-- gitnexus:start -->'),
       content.indexOf('<!-- gitnexus:end -->'),
     );
-    expect(block.length).toBeLessThan(PRE_TRIM_BLOCK_CHARS * 0.75);
+    expect(block.length).toBeLessThan(PRE_TRIM_BLOCK_CHARS * 0.7);
   });
 
   it('handles empty stats', async () => {
@@ -1301,140 +681,6 @@ Resources: gitnexus://repo/TestProject/context
     expect(result).toContain('# My Project');
     expect(result).toContain('Some project docs here.');
   });
-
-  it('refreshes only generated MCP selectors in kept blocks after a registry rename', async () => {
-    const previousName = 'workspace "$& `dev`"';
-    const currentName = 'workspace "$& `release`"';
-    const previousRepo = '"workspace \\"$& \\u0060dev\\u0060\\""';
-    const currentRepo = '"<repo>"';
-    const options = { hasPdg: true, skipSkills: true };
-    const stats = { nodes: 7, edges: 3, processes: 1 };
-    const oldBlock = generateGitNexusContent(previousName, stats, options)
-      .replace(checkoutGuidance + '\n', '')
-      .replaceAll('repo: "<repo>"', () => `repo: ${previousRepo}`);
-    const oldImpact = `impact({target: "symbolName", direction: "upstream", repo: ${previousRepo}})`;
-    const fencedExample = [
-      '~~~markdown',
-      `- **MUST run impact before code/config/test edits.** Use \`${oldImpact}\` here.`,
-      '~~~',
-    ].join('\n');
-    const localNote = `Our old automation used \`${oldImpact}\`.`;
-    const legacyIntroduction = '> For repo-scoped MCP calls, pass `repo: ' + previousRepo + '`.';
-    const keptBlock = oldBlock
-      .replace('<!-- gitnexus:start -->', '<!-- gitnexus:start -->\n<!-- gitnexus:keep -->')
-      .replace('## Always Do', () => `${legacyIntroduction}\n\n## Always Do`)
-      .replace('## Never Do', () => `${localNote}\n\n${fencedExample}\n\n## Never Do`);
-
-    for (const [name, eol] of [
-      ['AGENTS.md', '\n'],
-      ['CLAUDE.md', '\r\n'],
-    ] as const) {
-      const file = path.join(tmpDir, name);
-      await fs.writeFile(file, `${localNote}\n\n${keptBlock}\n`.replaceAll('\n', eol));
-    }
-
-    await generateAIContextFiles(tmpDir, storagePath, currentName, stats, undefined, options);
-    const generatedCalls = [
-      `impact({target: "symbolName", direction: "upstream", repo: ${currentRepo}})`,
-      `detect_changes({scope: "all", repo: ${currentRepo}})`,
-      `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: ${currentRepo}})`,
-      `query({search_query: "concept", repo: ${currentRepo}})`,
-      `context({name: "symbolName", repo: ${currentRepo}})`,
-      `explain({target: "fileOrSymbol", repo: ${currentRepo}})`,
-      `pdg_query({mode: "controls", target: "fileOrSymbol", repo: ${currentRepo}})`,
-      `pdg_query({mode: "flows", target, variable, repo: ${currentRepo}})`,
-    ];
-    for (const [name, eol] of [
-      ['AGENTS.md', '\n'],
-      ['CLAUDE.md', '\r\n'],
-    ] as const) {
-      const content = await fs.readFile(path.join(tmpDir, name), 'utf8');
-      expect(content).toContain(
-        `**${currentName}** (7 symbols, 3 relationships, 1 execution flows)`,
-      );
-      for (const call of generatedCalls) expect(content).toContain('`' + call + '`');
-      expect(content).toContain(checkoutGuidance);
-      expect(content).toContain(`${localNote}${eol}${eol}${fencedExample.replaceAll('\n', eol)}`);
-      expect(content.startsWith(`${localNote}${eol}${eol}`)).toBe(true);
-      expect(content).not.toContain(legacyIntroduction);
-      // The old generated introduction is gone. Both notes and the fenced example remain.
-      expect(content.split(previousRepo)).toHaveLength(4);
-    }
-
-    const repeated = await generateAIContextFiles(
-      tmpDir,
-      storagePath,
-      currentName,
-      stats,
-      undefined,
-      options,
-    );
-    expect(repeated.files).toContain('AGENTS.md (preserved)');
-    expect(repeated.files).toContain('CLAUDE.md (preserved)');
-  });
-
-  it.each(['Acme*App', 'Acme**App', 'Acme*'])(
-    'refreshes generated selectors and preserves custom prose after renaming %s',
-    async (oldName) => {
-      const currentName = 'NewCanonicalRepo';
-      const note = 'Keep this **bold** review note.';
-      const fixture = `<!-- gitnexus:start -->
-<!-- gitnexus:keep -->
-Indexed as **${oldName}**. ${note}
-
-- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream", repo: "${oldName}"})\`.
-
-Custom workflow still refers to \`repo: "${oldName}"\`.
-<!-- gitnexus:end -->
-`;
-      for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-        await fs.writeFile(path.join(tmpDir, file), fixture);
-      }
-
-      await generateAIContextFiles(tmpDir, storagePath, currentName, {}, undefined, {
-        noStats: true,
-      });
-      for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-        const output = await fs.readFile(path.join(tmpDir, file), 'utf8');
-        expect(output).toContain(`Indexed as **${currentName}**. ${note}`);
-        expect(output).toContain(
-          'impact({target: "symbolName", direction: "upstream", repo: "<repo>"})',
-        );
-        expect(output).toContain(`Custom workflow still refers to \`repo: "${oldName}"\`.`);
-      }
-    },
-  );
-
-  it.each(['RecordedRepo', 'RenamedRepo'])(
-    'qualifies pre-selector kept guidance when the selected name is %s',
-    async (name) => {
-      // Stock MCP calls copied from the template before it emitted selectors.
-      const fixture = `<!-- gitnexus:start -->
-<!-- gitnexus:keep -->
-This project is indexed by GitNexus as **RecordedRepo**.
-
-- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream"})\`.
-- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all"})\`. For regression review, fetch target branch "main" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>"})\`.
-- **MUST use \`query({search_query: "concept"})\` for concepts/flows, \`context({name: "symbolName"})\` for a named symbol, or \`impact\` for blast radius.**
-- For security review, \`explain({target: "fileOrSymbol"})\` lists taint findings.
-- For control/data dependence, \`pdg_query({mode: "controls", target: "fileOrSymbol"})\` answers "under what condition does X run?" and \`pdg_query({mode: "flows", target, variable})\` traces "where does variable Y flow?".
-
-Custom migration example: \`context({name: "symbolName"})\`.
-<!-- gitnexus:end -->
-`;
-      for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-        await fs.writeFile(path.join(tmpDir, file), fixture);
-      }
-      await generateAIContextFiles(tmpDir, storagePath, name, {}, undefined, { noStats: true });
-      for (const file of ['AGENTS.md', 'CLAUDE.md']) {
-        const content = await fs.readFile(path.join(tmpDir, file), 'utf8');
-        expect(content).toContain(`indexed by GitNexus as **${name}**.`);
-        expect(content.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(9);
-        expect(content).toContain(checkoutGuidance);
-        expect(content).toContain('Custom migration example: `context({name: "symbolName"})`.');
-      }
-    },
-  );
 
   it('replaces section when no keep marker is present', async () => {
     const agentsPath = path.join(tmpDir, 'AGENTS.md');
@@ -2005,16 +1251,6 @@ Old content here.
     expect(content).not.toContain('.claude/skills/generated/');
   });
 
-  it('names the guide skill for the remaining resources only when skills are installed', () => {
-    const stats = { nodes: 50, edges: 100, processes: 5 };
-    const installed = generateGitNexusContent('TestProject', stats, {});
-    const skipped = generateGitNexusContent('TestProject', stats, { skipSkills: true });
-    expect(installed).toContain('`contracts`/`status` URIs: see `gitnexus-guide`.');
-    // With --skip-skills the guide is not installed, so nothing may point to it.
-    expect(skipped).toContain('`contracts`/`status` URIs are also available.');
-    expect(skipped).not.toContain('gitnexus-guide');
-  });
-
   it.each(['AGENTS.md', 'CLAUDE.md'] as const)(
     'reports only the selected %s as skipped',
     async (instructionFile) => {
@@ -2527,15 +1763,13 @@ Indexed as **placeholder** (1 symbols, 1 relationships, 1 execution flows). Cust
     // generated instructions must use the exact callable names or agents call a
     // tool that does not exist.
     expect(content).not.toMatch(/gitnexus_(impact|query|context|detect_changes|rename|cypher)/);
-    expect(content).toContain(
-      'impact({target: "symbolName", direction: "upstream", repo: "<repo>"})',
-    );
-    expect(content).toContain('detect_changes({scope: "all", repo: "<repo>"})');
+    expect(content).toContain('impact({target: "symbolName", direction: "upstream"})');
+    expect(content).toContain('detect_changes({scope: "all"})');
     // #2175: the generated guidance must advertise the renamed param, never the
     // legacy "query" key (Claude Code drops a tool arg named exactly "query").
-    expect(content).toContain('query({search_query: "concept", repo: "<repo>"})');
+    expect(content).toContain('query({search_query: "concept"})');
     expect(content).not.toContain('query({query:');
-    expect(content).toContain('context({name: "symbolName", repo: "<repo>"})');
+    expect(content).toContain('context({name: "symbolName"})');
   });
 
   it('JSON-escapes a markdown/quote-bearing branch so it cannot break the code span (#243)', () => {
@@ -2646,74 +1880,6 @@ Before release, run \`detect_changes({scope: "compare", base_ref: "main"})\` and
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
-
-  it.each([
-    [legacyPathGuidance, '<path>'],
-    [previousRepoGuidance, '<repo>'],
-  ])(
-    'refreshes the stock guidance and preserves local examples after %s',
-    async (legacy, selector) => {
-      const options = { defaultBranch: 'main', runnerPath: '.external-index/run.cjs' };
-      const stock = generateGitNexusContent('IntendedCheckout', {}, options);
-      const stockLine =
-        stock.split('\n').find((line) => line.includes('fetch target branch "main"')) ?? '';
-      expect(stockLine).not.toBe('');
-      const retainedExamples = [
-        '<!-- gitnexus:keep -->',
-        '~~~markdown',
-        legacyPathGuidance,
-        'pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "ForeignCheckout"})` or `node .foreign/run.cjs detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .`.',
-        '> ~~~',
-        'For regression review, fetch target branch "still-fenced" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "StillFencedCheckout"})`.',
-        '~~~',
-        '<!--',
-        'For regression review, fetch target branch "docs" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "CommentCheckout"})`.',
-        '-->',
-        '> ~~~markdown',
-        '> For regression review, fetch target branch "quoted" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "QuotedCheckout"})`.',
-        '> ~~~',
-        '- ~~~markdown',
-        '  For regression review: `detect_changes({scope: "compare", base_ref: "other"})`.',
-        '  ~~~',
-      ].join('\n');
-      const introNote = ' Keep this adjacent note.';
-      const explicit = stockLine.replace('repo: "<repo>"', 'repo: "my-other-checkout"');
-      const withRetainedProse = (content: string) =>
-        content
-          .replace('## Always Do', () => `${retainedExamples}\n\n## Always Do`)
-          .replace('<!-- gitnexus:end -->', () => `${explicit}\n\n<!-- gitnexus:end -->`);
-      const seed = withRetainedProse(
-        stock
-          .replace(checkoutGuidance, legacy + introNote)
-          .replaceAll('repo: "<repo>"', () => `repo: "${selector}"`),
-      );
-      const expected = withRetainedProse(
-        stock
-          .replace(checkoutGuidance, checkoutGuidance + introNote)
-          .replace(stockLine, () => stockLine.replace('"main"', '"develop"')),
-      );
-      for (const [file, eol] of [
-        ['AGENTS.md', '\n'],
-        ['CLAUDE.md', '\r\n'],
-      ] as const) {
-        await fs.writeFile(path.join(tmpDir, file), seed.replaceAll('\n', eol));
-      }
-
-      expect((await refreshBaseRefLine(tmpDir, 'develop')).files.sort()).toEqual([
-        'AGENTS.md',
-        'CLAUDE.md',
-      ]);
-      for (const [file, eol] of [
-        ['AGENTS.md', '\n'],
-        ['CLAUDE.md', '\r\n'],
-      ] as const) {
-        expect(await fs.readFile(path.join(tmpDir, file), 'utf8')).toBe(
-          expected.replaceAll('\n', eol),
-        );
-      }
-      expect((await refreshBaseRefLine(tmpDir, 'develop')).files).toEqual([]);
-    },
-  );
 
   it('refreshBaseRefLine updates current merge-base guidance idempotently (#3509)', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-review-target-'));

@@ -122,47 +122,6 @@ describe('TypeScriptFieldExtractor', () => {
   });
 
   describe('extract', () => {
-    it('extracts public static readonly fields from the enum object', () => {
-      const source = [
-        'enum Mode {',
-        '  Ready,',
-        '  // The parser also returns this comment as an enum body child.',
-        '  "auto-key",',
-        String.raw`  "esca\u0070ed" = 7,`,
-        '  FromRuntime = compute(),',
-        '}',
-      ].join('\n');
-      const declaration = parse(source).rootNode.namedChild(0)!;
-      expect(extractor.isTypeDeclaration(declaration)).toBe(true);
-      const metadata = {
-        type: null,
-        visibility: 'public',
-        isStatic: true,
-        isReadonly: true,
-        sourceFile: mockContext.filePath,
-        column: 2,
-      };
-      expect(extractor.extract(declaration, mockContext)).toEqual({
-        ownerFqn: 'Mode',
-        fields: [
-          { ...metadata, name: 'Ready', line: 2 },
-          { ...metadata, name: 'auto-key', line: 4 },
-          { ...metadata, name: 'escaped', line: 5 },
-          { ...metadata, name: 'FromRuntime', line: 6 },
-        ],
-        nestedTypes: [],
-      });
-    });
-
-    it('decodes literal keys and leaves computed identifiers and template substitutions unresolved', () => {
-      const source = 'obj[("item")]; obj[key]; obj[(key)]; obj[`item${key}`];';
-      const accesses = parse(source).rootNode.descendantsOfType('subscript_expression');
-      const names = accesses.map((access) =>
-        extractor.extractLiteralName(access.childForFieldName('index')),
-      );
-      expect(names).toEqual(['item', undefined, undefined, undefined]);
-    });
-
     it('extracts single field with type', () => {
       const tree = parse(`
         class User {

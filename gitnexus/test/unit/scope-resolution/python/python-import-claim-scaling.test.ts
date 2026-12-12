@@ -95,9 +95,9 @@ describe('Python import-claim reconciliation', () => {
       new Set([declaration]),
     );
     expect(result).toEqual([
-      { ...a, kind: 'blocked', competing: true },
+      { ...a, kind: 'blocked' },
       unrelated,
-      { ...b, kind: 'blocked', competing: true },
+      { ...b, kind: 'blocked' },
       declaration,
     ]);
     expect(result[1]).toBe(unrelated);
@@ -137,8 +137,8 @@ describe('Python import-claim reconciliation', () => {
       new Set(),
     );
     expect(result).toEqual([
-      { ...imported, kind: 'blocked', competing: true },
-      { ...store, kind: 'blocked', competing: true },
+      { ...imported, kind: 'blocked' },
+      { ...store, kind: 'blocked' },
     ]);
   });
 

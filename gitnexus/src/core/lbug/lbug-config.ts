@@ -7,8 +7,6 @@ import { execFileSync } from 'child_process';
 import { isMainThread } from 'worker_threads';
 import type lbug from '@ladybugdb/core';
 import { logger } from '../logger.js';
-import { effectiveRamBytes } from '../ingestion/utils/effective-ram.js';
-import { QUERY_MAX_RSS_ENV, resolveQueryRssBudgetBytes } from './query-memory-guard.js';
 
 // ─── Windows non-ASCII path workaround (#1811) ───────────────────────────────
 //
@@ -342,13 +340,10 @@ const resolveCheckpointThreshold = (): number => {
  * on very large working sets for a machine that stays alive: 2 GiB is
  * ~40× the GitNexus self-index, while the native 80%-of-RAM default let a
  * `detect_changes` call grow a 105 MiB on-disk index to 19.5 GiB RSS and
- * OOM-kill the reporter's session. The `min` with 80% of effective RAM
- * (`effectiveRamBytes`: a real cgroup limit when it is smaller than physical
- * RAM) bounds sub-2.5-GiB machines and containers. The 64 MiB floor only
- * keeps the bound from collapsing on tiny machines; it is not enough to open
- * a real index (measured on Linux and macOS: an 82 MiB index needs about
- * 96 MiB, a 1 GiB index about 192 MiB). The hintless read-only default also
- * accounts for the query memory budget, subject to the same 64 MiB floor.
+ * OOM-kill the reporter's session. The `min` with 80% of `os.totalmem()`
+ * keeps sub-2.5-GiB machines at the native-equivalent bound (no regression
+ * there); the 64 MiB floor keeps tiny containers above any plausible
+ * native minimum pool size.
  */
 const DEFAULT_BUFFER_POOL_CAP = 2 * 1024 * 1024 * 1024;
 const BUFFER_POOL_FLOOR = 64 * 1024 * 1024;
@@ -359,8 +354,8 @@ const BUFFER_POOL_FLOOR = 64 * 1024 * 1024;
 // and even the ~1800-file GitNexus checkout needs ≥256 MiB. So the adaptive
 // size never drops a repo below this — a distinct, higher floor than
 // BUFFER_POOL_FLOOR, which only guards defaultBufferPoolSize on tiny-RAM
-// machines. It is still clamped to scaledAnalyzePoolCap, so a machine whose
-// cap is below this floor keeps its cap rather than over-committing.
+// machines. It is still clamped up to defaultBufferPoolSize, so a machine whose
+// default is below this floor keeps its default rather than over-committing.
 const ADAPTIVE_POOL_FLOOR = 256 * 1024 * 1024;
 
 const parseBufferPoolSize = (raw: string | undefined): number | undefined => {
@@ -397,10 +392,9 @@ const LBUG_ASSUMED_FRAME_SIZE = 4096;
  * the budget must cover worst-case granule charging or COPY dies on non-4K
  * hosts with a pool that would be ample on x86. The hintless default
  * (defaultBufferPoolSize — MCP serve, doctor, native-check) is deliberately
- * NOT scaled: the pool grows on demand up to its size (RSS at open is the same
- * for a 384 MiB and a 2 GiB pool; it rises as queries touch pages), so a
- * scaled default would let a long-lived process grow to the scaled size and
- * revert the #2557 OOM cap on every 16 KiB/64 KiB host. If the
+ * NOT scaled: the pool is a native eager allocation committed at DB open
+ * (measured — see POOL_BYTES_PER_ELEMENT below), so scaling the global
+ * default would revert the #2557 OOM cap on every 16 KiB/64 KiB host. If the
  * engine ever charges per-frame (or ships page-size-matched frames), this
  * collapses back to 1 and the scaling disappears.
  *
@@ -413,83 +407,27 @@ export const granuleRatio = (pageSize: number | undefined = getOsPageSize()): nu
   return Math.max(1, Math.floor(pageSize / LBUG_ASSUMED_FRAME_SIZE));
 };
 
-/** The #2557 bound: min(2 GiB, 80% of effective RAM), never below the floor. */
-const ramBoundedPoolCap = (effectiveRam: number): number =>
-  Math.min(DEFAULT_BUFFER_POOL_CAP, Math.max(BUFFER_POOL_FLOOR, Math.floor(effectiveRam * 0.8)));
-
-// Memory a reader needs beyond its buffer pool: the V8 heap, the database's
-// fixed native memory at open, and query scratch. Half the query memory
-// budget, clamped to this range.
-const READ_POOL_HEADROOM_MIN = 256 * 1024 * 1024;
-const READ_POOL_HEADROOM_MAX = 1024 * 1024 * 1024;
-
 /**
- * Hintless read-only pool size for `effectiveRam` bytes of memory and a read
- * query memory budget of `guardBudget` bytes: the #2557 bound, further limited
- * to the budget minus headroom. When the budget is at least 320 MiB (about
- * 430 MiB of effective RAM at the default budget), that leaves at least 256 MiB
- * of it outside one database's pool; below that the 64 MiB floor wins. The
- * bound is per database: each open database has its own pool and its own fixed
- * native memory, and both count against the one budget, so this does not by
- * itself keep a reader under it. With 4 GiB or more of effective RAM and the
- * default budget, the #2557 bound wins, so large hosts keep the 2 GiB default.
- * Pure, so tests can table it without stubs.
- */
-export const defaultReadPoolBytes = (effectiveRam: number, guardBudget: number): number => {
-  const headroom = Math.min(
-    READ_POOL_HEADROOM_MAX,
-    Math.max(READ_POOL_HEADROOM_MIN, Math.floor(guardBudget / 2)),
-  );
-  return Math.min(
-    ramBoundedPoolCap(effectiveRam),
-    Math.max(BUFFER_POOL_FLOOR, guardBudget - headroom),
-  );
-};
-
-/**
- * Which hintless default an open gets. Read-only opens (MCP serve, `serve`,
- * group bridge reads) serve reads, and pooled reads run under the read query
- * memory guard; writable opens (group sync bridge writes,
- * `analyze --repair-fts`, WAL replay, embedding recovery) are outside that
- * guard and must not lose pool memory to it.
- */
-export type BufferPoolAccess = 'read' | 'write';
-
-/**
- * Hintless pool default — any open without a per-run hint. Both kinds are
- * sized from effective RAM (a real cgroup limit when it is smaller than
- * physical RAM), so a process in a small container on a large node does not
- * get a pool sized for the node. Writable opens get the #2557 bound. Read-only
- * pools reserve headroom in the read query budget (`GITNEXUS_QUERY_MAX_RSS_MB`)
- * down to the 64 MiB pool floor. Deliberately UNSCALED (#2557): the pool grows
- * on demand up to its size, so a page-size-scaled default would let a
- * long-lived `gitnexus mcp` on a 16 KiB/64 KiB host grow to 80% of RAM — the
+ * Hintless pool default — MCP serve, doctor, native-check, any open without a
+ * per-run hint. Deliberately UNSCALED (#2557): the pool is an eager native
+ * allocation at DB open, so a page-size-scaled default would hand a
+ * long-lived `gitnexus mcp` on a 16 KiB/64 KiB host up to 80% of RAM — the
  * exact OOM exposure the 2 GiB cap was added to remove.
  */
-const defaultBufferPoolSize = (access: BufferPoolAccess): number => {
-  const ram = effectiveRamBytes();
-  if (access === 'write') return ramBoundedPoolCap(ram);
-  // The resolver returns null only for `0` (guard disabled). The reader is then
-  // still sized against the default budget, so turning the guard off does not
-  // hand a small container a pool sized for the node.
-  const budget =
-    resolveQueryRssBudgetBytes(process.env[QUERY_MAX_RSS_ENV], ram) ??
-    (resolveQueryRssBudgetBytes(undefined, ram) as number);
-  return defaultReadPoolBytes(ram, budget);
-};
+const defaultBufferPoolSize = (): number =>
+  Math.min(DEFAULT_BUFFER_POOL_CAP, Math.max(BUFFER_POOL_FLOOR, Math.floor(os.totalmem() * 0.8)));
 
 /**
  * Upper bound for the ANALYZE-path (hinted) pool: the #2557 cap scaled by the
- * granule ratio, still bounded by 80% of effective RAM. No query-budget term:
- * writes are outside the read query memory guard. Scaling only this bound —
- * and not defaultBufferPoolSize — is what lets the #2631 fix take effect
- * during the bulk COPY without touching hintless opens: with an unscaled cap
- * the min() below would clamp the scaled COPY floor straight back to 2 GiB.
+ * granule ratio, still bounded by 80% of RAM. Scaling only this bound — and
+ * not defaultBufferPoolSize — is what lets the #2631 fix take effect during
+ * the bulk COPY without touching hintless opens: with an unscaled cap the
+ * min() below would clamp the scaled COPY floor straight back to 2 GiB.
  */
 const scaledAnalyzePoolCap = (pageSize: number | undefined): number =>
   Math.min(
     DEFAULT_BUFFER_POOL_CAP * granuleRatio(pageSize),
-    Math.max(BUFFER_POOL_FLOOR, Math.floor(effectiveRamBytes() * 0.8)),
+    Math.max(BUFFER_POOL_FLOOR, Math.floor(os.totalmem() * 0.8)),
   );
 
 /**
@@ -497,13 +435,10 @@ const scaledAnalyzePoolCap = (pageSize: number | undefined): number =>
  * scaledAnalyzePoolCap]. The lower bound keeps LadybugDB's COPY viable
  * (scaled because the granule accounting inflates consumption on non-4K
  * hosts, see granuleRatio); the upper bound means the hint can never exceed
- * the page-size-scaled #2557 cap or 80% of effective RAM — and on a machine
- * whose cap is below the COPY floor (small containers, especially on non-4K
- * hosts: 1 GiB with 64 KiB pages gives 819 MiB against 4 GiB), the cap wins:
- * the pool is never over-committed, and the COPY floor is not honoured. On
- * 4 KiB hosts (ratio 1) the upper bound equals the hintless writable default;
- * the hintless read-only default can sit below it because it also leaves room
- * under the read query memory budget.
+ * the page-size-scaled #2557 cap or 80% of RAM — and on a machine whose cap
+ * is below the COPY floor, the cap wins, so the pool is never over-committed.
+ * On 4 KiB hosts (ratio 1) this is byte-identical to clamping against the
+ * hintless default.
  */
 const clampBufferPool = (bytes: number, pageSize: number | undefined = getOsPageSize()): number =>
   Math.min(
@@ -514,17 +449,17 @@ const clampBufferPool = (bytes: number, pageSize: number | undefined = getOsPage
 /**
  * Buffer-pool bytes to provision per graph element (node + relationship).
  *
- * The fixed 2 GiB default is far larger than most repos' working set, and an
- * oversized pool is not free during analyze — measured: a full
+ * The fixed 2 GiB default is far larger than most repos' working set, and
+ * LadybugDB eagerly commits the pool at DB open — measured: a full
  * `analyze --force` of the GitNexus checkout takes ~51 s with the 2 GiB pool
- * vs ~35 s with the ~414 MiB this factor yields (31% faster). The pool is a
- * page cache over the on-disk index, which scales with node/edge count, so a
- * per-element budget sizes it to the repo. Kept generous so the whole index
- * stays resident (no COPY thrash) and always clamped to at least
- * ADAPTIVE_POOL_FLOOR; tuned by timing a real large-repo `analyze --force` at
- * this factor vs a forced 2 GiB pool (measured with a real analyze, not a
- * build-free bench — see the emit-path COPY timing note in
- * bench/emit-persistence).
+ * vs ~35 s with the ~414 MiB this factor yields (31% faster; the oversized
+ * pool's commit dominates). The pool is a page cache over the on-disk index,
+ * which scales with node/edge count, so a per-element budget sizes it to the
+ * repo. Kept generous so the whole index stays resident (no COPY thrash) and
+ * always clamped to at least ADAPTIVE_POOL_FLOOR; tuned by timing a real
+ * large-repo `analyze --force` at this factor vs a forced 2 GiB pool (the pool
+ * is a native eager allocation, measured with a real analyze, not a build-free
+ * bench — see the emit-path COPY timing note in bench/emit-persistence).
  */
 const POOL_BYTES_PER_ELEMENT = 4 * 1024;
 
@@ -535,8 +470,8 @@ const POOL_BYTES_PER_ELEMENT = 4 * 1024;
  * budget per OS-page-sized granule, so the same graph consumes up to
  * pageSize/4096 × the budget it needs on x86. On 4 KiB hosts the ratio is 1
  * and this is byte-identical to the pre-#2631 behavior. The estimate is never
- * above the page-size-scaled #2557 cap bounded by 80% of effective RAM, never
- * below the scaled COPY-safety floor; the hintless default stays unscaled.
+ * above the page-size-scaled #2557 cap bounded by 80% of RAM, never below the
+ * scaled COPY-safety floor; the hintless default stays unscaled.
  *
  * `pageSize` is a test seam (the pageSizeDoctorLines convention); production
  * callers omit it and get the memoized real OS page size.
@@ -586,54 +521,38 @@ export const setBufferPoolSizeHint = (bytes: number | undefined): void => {
  * `GITNEXUS_LBUG_BUFFER_POOL_SIZE` (bytes) overrides everything; `0` is a
  * deliberate escape hatch that restores LadybugDB's native unbounded
  * 80%-of-RAM default. With no env override, a per-run `setBufferPoolSizeHint`
- * (clamped to [COPY floor, scaledAnalyzePoolCap]) sizes the pool to the repo;
- * otherwise the hintless default for `access` (writable unless the caller says
- * the open is read-only). Resolved at call time (not module load) so tests can
- * stub the env vars, the hint, `os.totalmem`, and `process.constrainedMemory`.
+ * (clamped to [floor, default]) sizes the pool to the repo; otherwise the
+ * default. Resolved at call time (not module load) so tests can stub the env
+ * var, the hint, and `os.totalmem`.
  */
-const resolveBufferManagerSize = (
-  access: BufferPoolAccess = 'write',
-  warnInvalid = true,
-): number => {
+const resolveBufferManagerSize = (): number => {
   const raw = process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE;
   if (raw === undefined) {
     return bufferPoolSizeHint !== undefined
       ? clampBufferPool(bufferPoolSizeHint)
-      : defaultBufferPoolSize(access);
+      : defaultBufferPoolSize();
   }
   const parsed = parseBufferPoolSize(raw);
   if (parsed !== undefined) return parsed;
   // Non-empty but unparseable input: warn the operator and fall back —
   // mirrors the GITNEXUS_WAL_CHECKPOINT_THRESHOLD env path above.
-  if (warnInvalid && raw.trim().length > 0) {
+  if (raw.trim().length > 0) {
     logger.warn(
-      { rawValue: raw, fallback: defaultBufferPoolSize(access) },
+      { rawValue: raw, fallback: defaultBufferPoolSize() },
       `Ignoring invalid GITNEXUS_LBUG_BUFFER_POOL_SIZE=${raw}; expected integer >= 0 (bytes; 0 restores the native 80%-of-RAM default); falling back to the platform default pool size.`,
     );
   }
-  return defaultBufferPoolSize(access);
+  return defaultBufferPoolSize();
 };
 
 /**
- * The pool size the next Database open of kind `access` would get (#2631):
- * env override > clamped hint > unscaled hintless default. Defaults to a
- * writable open, which is what the analyze callers size and diagnose; pass
- * `'read'` for the read-only default that MCP serve and `serve` get. Doctor
- * prints both next to the page-size lines so support triage sees the sizing
- * inputs at a glance. `0` is the pass-through sentinel for LadybugDB's native
- * 80%-of-RAM default — callers must label it, not print "0 MiB".
+ * Doctor-facing view of the pool size the next Database open would get
+ * (#2631): env override > clamped hint > unscaled hintless default. Read-only;
+ * doctor prints it next to the page-size lines so support triage sees the
+ * sizing inputs at a glance. `0` is the pass-through sentinel for LadybugDB's
+ * native 80%-of-RAM default — callers must label it, not print "0 MiB".
  */
-export const getEffectiveBufferPoolSize = (access: BufferPoolAccess = 'write'): number =>
-  resolveBufferManagerSize(access);
-
-/**
- * Both hintless defaults at once, for doctor: an invalid
- * GITNEXUS_LBUG_BUFFER_POOL_SIZE is reported once, not once per kind.
- */
-export const getEffectiveBufferPoolSizes = (): { write: number; read: number } => ({
-  write: resolveBufferManagerSize('write'),
-  read: resolveBufferManagerSize('read', false),
-});
+export const getEffectiveBufferPoolSize = (): number => resolveBufferManagerSize();
 
 /**
  * Matches the engine's buffer-pool exhaustion throw (buffer_manager.cpp:
@@ -676,164 +595,6 @@ export const bufferPoolExhaustionRemedy = (
     ` Set GITNEXUS_LBUG_BUFFER_POOL_SIZE=<bytes> to raise it (e.g. ${4 * 1024 * 1024 * 1024}` +
     ` for 4 GiB); 0 restores LadybugDB's native 80%-of-RAM default.`
   );
-};
-
-/**
- * Remedy for buffer-pool exhaustion on a hintless read-only open or query, or
- * undefined when `message` is not that class. The pool also bounds the memory
- * one open or query can use. A large query can fill the read-only pool,
- * whose budget-based default has a 64 MiB floor. Concurrent reads share
- * the pool, so a retry can succeed once they finish. Callers with an explicit
- * pool reservation must not use it: the env knob it names does not resize
- * those pools.
- *
- * Several error classifiers key on message text (the read-only write
- * rejection, busy/lock, missing-table, WAL, storage-version, timeout). The
- * wording here avoids all of them, so a wrapped error keeps the class of the
- * engine text it carries.
- */
-export const readBufferPoolExhaustionRemedy = (message: string): string | undefined => {
-  if (!BUFFER_POOL_EXHAUSTION_RE.test(message)) return undefined;
-  const pool = resolveBufferManagerSize('read', false);
-  const poolLabel = pool === 0 ? "LadybugDB's native 80%-of-RAM default" : formatMiB(pool);
-  return (
-    `The reader buffer pool (${poolLabel}) filled up. If other reads were running, retry ` +
-    `after they finish; otherwise raise it with GITNEXUS_LBUG_BUFFER_POOL_SIZE=<bytes>, and ` +
-    `keep it and ${QUERY_MAX_RSS_ENV} below the container memory limit.`
-  );
-};
-
-// Errors withReadBufferPoolRemedy must return unchanged: ones it already
-// wrapped and ones from another pool, such as a writable WAL recovery.
-const settledPoolErrors = new WeakSet<object>();
-
-const canMarkPoolError = (err: unknown): err is object =>
-  (typeof err === 'object' && err !== null) || typeof err === 'function';
-
-/**
- * Mark `err` so withReadBufferPoolRemedy leaves it as it is. Used for pools
- * with an explicit reservation, whose size the env knob in the remedy does not
- * change, so an outer read-only wrapper does not add the remedy either.
- */
-export const keepPoolErrorAsIs = <T>(err: T): T => {
-  if (canMarkPoolError(err)) settledPoolErrors.add(err);
-  return err;
-};
-
-export const isPoolErrorSettled = (err: unknown): boolean =>
-  canMarkPoolError(err) && settledPoolErrors.has(err);
-
-/** Use an explicit formatter when an error has no diagnostic message of its own. */
-function customDiagnosticText(err: object, allowValueOf = false): string {
-  const formatter = err.toString;
-  if (formatter === Object.prototype.toString || formatter === Function.prototype.toString)
-    return '';
-  if (typeof formatter === 'function') {
-    const formatted: unknown = Reflect.apply(formatter, err, []);
-    if (!canMarkPoolError(formatted)) return typeof formatted === 'string' ? formatted : '';
-  }
-  if (!allowValueOf) return '';
-  // Ordinary string coercion tries valueOf if toString is missing or returns an object.
-  const fallback: unknown = err.valueOf?.();
-  return typeof fallback === 'string' ? fallback : '';
-}
-
-function objectDiagnosticMessage(err: object): string | undefined {
-  const { message } = err as { message?: unknown };
-  return typeof message === 'string' ? message : undefined;
-}
-
-/**
- * Message text of a thrown value: an Error's message, a plain object's string
- * `message`, a string itself, or a number, boolean or bigint as text. An object
- * may supply a diagnostic through its own formatter. Values without diagnostic
- * text give '' and match no message classifier.
- */
-export const thrownMessage = (err: unknown): string => {
-  if (typeof err === 'string') return err;
-  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
-    return String(err);
-  }
-  if (!canMarkPoolError(err)) return '';
-  try {
-    return objectDiagnosticMessage(err) ?? customDiagnosticText(err);
-  } catch {
-    // A diagnostic getter or formatter must not replace the original failure.
-  }
-  return '';
-};
-
-/**
- * A pooled graph open uses native error text for retry and WAL recovery.
- * A plain object's message is supplemental text for the resulting diagnostic.
- */
-export function pooledOpenErrorText(err: unknown): {
-  engine: string;
-  diagnostic: string;
-  nativeError?: Error;
-} {
-  if (err instanceof Error) {
-    try {
-      const message: unknown = err.message;
-      if (typeof message === 'string')
-        return { engine: message, diagnostic: message, nativeError: err };
-      const engine = String.prototype.valueOf.call(message);
-      return { engine, diagnostic: engine };
-    } catch {
-      // A malformed Error.message must not reach native string classifiers.
-      return { engine: '', diagnostic: '' };
-    }
-  }
-  if (!canMarkPoolError(err)) {
-    const engine = typeof err === 'symbol' ? String(err) : thrownMessage(err);
-    return { engine, diagnostic: engine };
-  }
-
-  let engine = '';
-  try {
-    engine = nativeDiagnosticText(err);
-  } catch {
-    // A failed conversion cannot classify the native failure.
-  }
-
-  let diagnostic = engine;
-  try {
-    diagnostic = objectDiagnosticMessage(err) ?? engine;
-  } catch {
-    // A diagnostic getter cannot replace the native failure.
-  }
-  return { engine, diagnostic };
-}
-
-/** A primitive exhaustion diagnostic needs an object to carry its reservation marker. */
-export const withReservedPoolError = (err: unknown): unknown =>
-  keepPoolErrorAsIs(
-    typeof err === 'string' && BUFFER_POOL_EXHAUSTION_RE.test(err)
-      ? new Error(err, { cause: err })
-      : err,
-  );
-
-/** Preserve native exhaustion text and cause from the temporary writable WAL recovery. */
-export const withWritableRecoveryPoolContext = (err: unknown): unknown => {
-  const message = thrownMessage(err);
-  if (!BUFFER_POOL_EXHAUSTION_RE.test(message)) return err;
-  return keepPoolErrorAsIs(
-    new Error(`The LadybugDB writer buffer pool filled during writable WAL recovery. ${message}`, {
-      cause: err,
-    }),
-  );
-};
-
-/**
- * `err` with the reader-pool remedy appended (engine text first, `err` kept as
- * `cause`), or `err` itself when it is not buffer-pool exhaustion, was already
- * wrapped, or was marked with keepPoolErrorAsIs.
- */
-export const withReadBufferPoolRemedy = (err: unknown): unknown => {
-  if (isPoolErrorSettled(err)) return err;
-  const message = thrownMessage(err);
-  const remedy = readBufferPoolExhaustionRemedy(message);
-  return remedy ? keepPoolErrorAsIs(new Error(`${message} ${remedy}`, { cause: err })) : err;
 };
 
 /**
@@ -1171,20 +932,6 @@ export async function drainLbugResourceReleases(): Promise<void> {
   }
 }
 
-// Only genuine engine text may trigger an operation retry or pooled-open recovery.
-function nativeDiagnosticText(err: unknown): string {
-  // Unbox genuine string messages without calling methods on an arbitrary object.
-  if (err instanceof Error) return String.prototype.valueOf.call(err.message);
-  if (typeof err === 'symbol') return err.toString();
-  if (!canMarkPoolError(err)) return typeof err === 'string' ? err : '';
-
-  const toPrimitive: unknown = Reflect.get(err, Symbol.toPrimitive);
-  if (toPrimitive == null) return customDiagnosticText(err, true);
-  if (typeof toPrimitive !== 'function') return '';
-  const value: unknown = Reflect.apply(toPrimitive, err, ['string']);
-  return typeof value === 'string' ? value : '';
-}
-
 /**
  * Return true when the error message indicates that a LadybugDB write
  * transaction could not proceed due to lock contention — either a file
@@ -1200,13 +947,7 @@ function nativeDiagnosticText(err: unknown): string {
  * import directly from this module — no re-export to keep in sync.
  */
 export const isDbBusyError = (err: unknown): boolean => {
-  let msg: string;
-  try {
-    msg = nativeDiagnosticText(err).toLowerCase();
-  } catch {
-    // A diagnostic that cannot be formatted provides no evidence to retry.
-    return false;
-  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   // `lock` already subsumes `could not set lock`; the broader term is kept
   // because graph-DB transient errors include "deadlock", "lock contention",
   // and the LadybugDB native module's "could not set lock on file" — all of
@@ -1291,9 +1032,7 @@ export function createLbugDatabase(
   // .d.ts declares fewer args than the native constructor accepts.
   return new (lbugModule.Database as any)(
     databasePath,
-    // Existing callers retain the environment/default policy; only the hintless
-    // default depends on whether the open is read-only.
-    options.bufferPoolBytes ?? resolveBufferManagerSize(options.readOnly ? 'read' : 'write'),
+    options.bufferPoolBytes ?? resolveBufferManagerSize(), // Existing callers retain the environment/default policy.
     false, // enableCompression (pinned for v0.16.0)
     options.readOnly ?? false,
     LBUG_MAX_DB_SIZE,

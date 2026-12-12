@@ -604,10 +604,8 @@ export function computeFileResultKey(
   contentHash: string,
   identity: ParseCacheIdentity,
   pdg: boolean | PdgCacheKey = false,
-  parseContext?: string,
 ): string {
-  const key = computeChunkHash([{ filePath, contentHash }], identity, pdg);
-  return parseContext === undefined ? key : sha256Hex(JSON.stringify([key, parseContext]));
+  return computeChunkHash([{ filePath, contentHash }], identity, pdg);
 }
 
 export async function loadParseCacheFiles(

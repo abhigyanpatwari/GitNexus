@@ -27,10 +27,7 @@ it('measures matching phases consecutively while alternating the first arm', asy
         '--output',
         output,
       ],
-      // 36 child processes (a prepare step and five phases, for both arms of three pairs): about a
-      // minute on a developer machine, and more than 90 seconds on a loaded CI runner collecting
-      // coverage, where the old limit ended the run early (#4452).
-      { encoding: 'utf8', timeout: 240_000 },
+      { encoding: 'utf8', timeout: 90_000 },
     );
     expect(result.status, result.stderr || result.error?.message || result.stdout).toBe(0);
     const report = JSON.parse(await readFile(output, 'utf8'));
@@ -51,4 +48,4 @@ it('measures matching phases consecutively while alternating the first arm', asy
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}, 270_000);
+}, 120_000);

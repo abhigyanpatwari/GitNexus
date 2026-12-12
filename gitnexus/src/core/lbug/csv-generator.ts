@@ -25,14 +25,6 @@ import { parseTruthyEnv } from '../ingestion/utils/env.js';
 import { SYMBOL_NODE_LABELS } from '../ingestion/utils/symbol-labels.js';
 import { applyCjkSegmentationIfEnabled } from '../search/cjk-segmentation.js';
 import { isNotebookPath, notebookPythonSnippet } from '../ingestion/ipynb-extractor.js';
-import {
-  CODE_ELEMENT_COLUMNS,
-  getNodeTableCsvHeader,
-  hasNodeTableLayout,
-  MULTI_LANG_BASE_COLUMNS,
-  NODE_TABLE_LAYOUTS,
-  type LayoutTableName,
-} from './node-table-layout.js';
 
 /** Computed once — `RELATION_SCHEMA` is a static template literal. Exported so
  *  the streamed sinks (`GraphEmitSink`, `PdgEmitSink`) share this parse
@@ -304,39 +296,6 @@ export const normalizeFtsText = (text: string): string => text.replace(/[\r\n\t]
 const formatFtsDescription = (description: string): string =>
   isBinaryContent(description) ? '' : normalizeFtsText(applyCjkSegmentationIfEnabled(description));
 
-/**
- * Encode a row from the same ordered layout that owns its DDL, CSV header and
- * COPY column list (#2664).
- */
-export const buildLayoutNodeRow = (
-  table: LayoutTableName,
-  node: GraphNode,
-  content: string,
-): string =>
-  NODE_TABLE_LAYOUTS[table].columns
-    .map((spec) => {
-      const value = node.properties[spec.name as keyof GraphNode['properties']];
-      switch (spec.csvEncoding) {
-        case 'node-id':
-          return escapeCSVField(node.id);
-        case 'number':
-          return escapeCSVNumber(value as number | undefined, -1);
-        case 'boolean':
-          return value ? 'true' : 'false';
-        case 'content':
-          return escapeCSVField(content);
-        case 'description':
-          return escapeCSVField(formatFtsDescription(String(value ?? '')));
-        case 'string':
-          return escapeCSVField(String(value ?? ''));
-        default: {
-          const unknown: never = spec.csvEncoding;
-          throw new Error(`Unsupported CSV column encoding: ${String(unknown)}`);
-        }
-      }
-    })
-    .join(',');
-
 // Labels that get exact source-span content (no ±2 window). Single source of
 // truth in `symbol-labels.ts` — see there for why the exactness depends on the
 // 0-based line invariant. Kept as a named alias to read intent at the use site.
@@ -576,10 +535,10 @@ export const streamAllCSVsToDisk = async (
       'id,name,filePath,content',
     );
     const folderWriter = new BufferedCSVWriter(path.join(csvDir, 'folder.csv'), 'id,name,filePath');
-    const codeElementHeader = CODE_ELEMENT_COLUMNS.join(',');
+    const codeElementHeader = 'id,name,filePath,startLine,endLine,isExported,content,description';
     const functionWriter = new BufferedCSVWriter(
       path.join(csvDir, 'function.csv'),
-      getNodeTableCsvHeader('Function'),
+      `${codeElementHeader},convexEndpointFactory`,
     );
     const classWriter = new BufferedCSVWriter(
       path.join(csvDir, 'class.csv'),
@@ -637,7 +596,8 @@ export const streamAllCSVsToDisk = async (
     );
 
     // Multi-language node types share the same CSV shape (no isExported column)
-    const multiLangHeader = MULTI_LANG_BASE_COLUMNS.join(',');
+    const multiLangHeader = 'id,name,filePath,startLine,endLine,content,description';
+    const constHeader = `${multiLangHeader},convexEndpointFactory`;
     const MULTI_LANG_TYPES = [
       'Protocol',
       'Category',
@@ -665,11 +625,12 @@ export const streamAllCSVsToDisk = async (
       'id,name,filePath,startLine,endLine,content,description,declaredType,isDetail';
     const multiLangWriters = new Map<string, BufferedCSVWriter>();
     for (const t of MULTI_LANG_TYPES) {
-      let header = t === 'Property' ? propertyHeader : multiLangHeader;
-      if (hasNodeTableLayout(t)) header = getNodeTableCsvHeader(t);
       multiLangWriters.set(
         t,
-        new BufferedCSVWriter(path.join(csvDir, `${t.toLowerCase()}.csv`), header),
+        new BufferedCSVWriter(
+          path.join(csvDir, `${t.toLowerCase()}.csv`),
+          t === 'Property' ? propertyHeader : t === 'Const' ? constHeader : multiLangHeader,
+        ),
       );
     }
 
@@ -755,8 +716,7 @@ export const streamAllCSVsToDisk = async (
           pending = methodWriter.addRow(
             [
               escapeCSVField(node.id),
-              // COPY distinguishes a literal empty property key from a missing name.
-              node.properties.name === '' ? '""' : escapeCSVField(node.properties.name),
+              escapeCSVField(node.properties.name || ''),
               escapeCSVField(node.properties.filePath || ''),
               escapeCSVNumber(node.properties.startLine, -1),
               escapeCSVNumber(node.properties.endLine, -1),
@@ -874,10 +834,6 @@ export const streamAllCSVsToDisk = async (
           const writer = codeWriterMap[node.label];
           if (writer) {
             const content = await extractContent(node, contentCache, contentRetention);
-            if (hasNodeTableLayout(node.label)) {
-              pending = writer.addRow(buildLayoutNodeRow(node.label, node, content));
-              break;
-            }
             const row = [
               escapeCSVField(node.id),
               escapeCSVField(node.properties.name || ''),
@@ -890,6 +846,8 @@ export const streamAllCSVsToDisk = async (
             ];
             if (node.label === 'Class') {
               row.push(escapeCSVField(formatCSVStringArray(node.properties.frameworkAnnotations)));
+            } else if (node.label === 'Function') {
+              row.push(escapeCSVField(String(node.properties.convexEndpointFactory ?? '')));
             }
             pending = writer.addRow(row.join(','));
           } else {
@@ -897,10 +855,6 @@ export const streamAllCSVsToDisk = async (
             const mlWriter = multiLangWriters.get(node.label);
             if (mlWriter) {
               const content = await extractContent(node, contentCache, contentRetention);
-              if (hasNodeTableLayout(node.label)) {
-                pending = mlWriter.addRow(buildLayoutNodeRow(node.label, node, content));
-                break;
-              }
               pending = mlWriter.addRow(
                 [
                   escapeCSVField(node.id),
@@ -918,7 +872,9 @@ export const streamAllCSVsToDisk = async (
                         // empty BOOLEAN cell fails the COPY.
                         node.properties.isDetail === true ? 'true' : 'false',
                       ]
-                    : []),
+                    : node.label === 'Const'
+                      ? [escapeCSVField(String(node.properties.convexEndpointFactory ?? ''))]
+                      : []),
                 ].join(','),
               );
             } else {

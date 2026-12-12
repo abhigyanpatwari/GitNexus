@@ -44,8 +44,6 @@ const infrastructure: Record<string, string> = {
     'Ignore-file discovery changes the enumerated source inputs, already included in chunk keys.',
   'core/analyzer-identity.ts:storage/repo-manager.ts':
     'Type-only analyzer receipt contract; parser identity uses independent frames.',
-  'core/ingestion/utils/effective-ram.ts:core/analysis-resource-budget.ts':
-    'The minimum graph pool size is used only to report a reservation in heap warnings.',
   'core/ingestion/finalize-orchestrator.ts:storage/scope-index-store.ts':
     'Post-parse scope-tree persistence; not worker results or ParsedFile extraction.',
   'core/ingestion/scope-resolution/pipeline/run.ts:storage/scope-index-store.ts':

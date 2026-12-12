@@ -120,7 +120,7 @@ export const zhCN = {
   'tool.usage.impact':
     '用法：gitnexus impact <符号名> [--uid <uid>] [--file <路径>] [--kind <类型>] [--direction upstream|downstream]',
   'tool.usage.trace':
-    '用法：gitnexus trace [起点] [终点] [-f|--file <路径>] [--from-file <路径>] [--to-file <路径>] [--from-uid <uid>] [--to-uid <uid>] [--depth <n>]',
+    '用法：gitnexus trace <起点> <终点> [-f|--file <路径>] [--from-file <路径>] [--to-file <路径>] [--from-uid <uid>] [--to-uid <uid>] [--depth <n>]',
   'tool.usage.cypher': '用法：gitnexus cypher <Cypher 查询>',
   'tool.warn.unknownKind':
     "--kind '{{kind}}' 不是已知的符号类型（如 Function、Class、Method），不会用于缩小结果范围。",
@@ -133,8 +133,6 @@ export const zhCN = {
   'tool.detectChanges.keywordCoverage': '调用兼容性检查不完整：{{examples}}',
   'tool.detectChanges.unmappedSource':
     '变更源码文件未映射到符号：{{files}}。请重建索引并检查 diff；仅重试可能无法解决符号缺失或源码范围不匹配。',
-  'tool.detectChanges.omittedUntracked':
-    '相对 HEAD 无已跟踪变更。scope "all" 只覆盖已跟踪路径；未跟踪的源码文件不在此 diff 中（请先暂存或单独审查）：{{files}}。',
   'tool.detectChanges.truncated':
     '列表已截断：一个或多个结果列表未完整显示。计数涵盖全部已观测结果。',
   'tool.detectChanges.truncatedDegraded':
@@ -242,8 +240,7 @@ export const zhCN = {
   'help.command.query.description': '搜索知识图谱中与概念相关的执行流程',
   'help.command.context.description': '查看代码符号的 360 度视图：调用者、被调用者、流程',
   'help.command.impact.description': '影响面分析：修改符号会影响什么',
-  'help.command.trace.description':
-    '查找两个符号之间的最短有向路径（调用与类成员边）；每个端点可用名称或其 --from-uid/--to-uid 指定（单个名称始终作为起点）',
+  'help.command.trace.description': '查找两个符号之间的最短有向路径（调用与类成员边）',
   'help.command.cypher.description': '对知识图谱执行原始 Cypher 查询',
   'help.command.detectChanges.description': '将 git diff hunk 映射到已索引符号和受影响执行流程',
   'help.command.check.description': '对已索引图谱运行结构检查',
@@ -265,6 +262,8 @@ export const zhCN = {
   'help.option.analyze.repairFts': '修复/重建搜索 FTS 索引，不执行完整重新分析',
   'help.option.analyze.embeddings':
     '启用语义搜索的嵌入生成（默认关闭）。可选 [limit] 覆盖 50,000 节点安全上限；传 0 可完全禁用上限。',
+  'help.option.analyze.deferEmbeddings':
+    '先发布图，再异步生成向量。配合 --embeddings <上限> 跳过超限图，0 表示无限额',
   'help.option.analyze.dropEmbeddings':
     '重建时删除现有嵌入。默认情况下，未传 `--embeddings` 的 `analyze` 会保留索引中已有嵌入。',
   'help.option.analyze.skills':
@@ -343,8 +342,6 @@ export const zhCN = {
   'help.option.wiki.timeout': 'LLM 请求超时时间（秒，默认：禁用）',
   'help.option.wiki.retries': '每个请求的最大 LLM 重试次数（默认：3）',
   'help.option.wiki.maxCompletionTokens': '每次 LLM 请求的最大 completion token 数（默认：16384）',
-  'help.option.wiki.contextWindow':
-    '用于裁剪 Wiki 提示词的模型上下文窗口大小（token 数，默认：128000）',
   'help.option.wiki.allowInsecureConnection':
     '允许 http:// LLM base URL 使用的精确主机（逗号分隔；推荐使用 HTTPS）',
   'help.option.wiki.gist': '生成后发布 Wiki 为公开 GitHub Gist',
@@ -386,6 +383,9 @@ export const zhCN = {
   'help.option.evalServer.host':
     '绑定地址或可解析的主机名（默认：127.0.0.1；非回环绑定需要 GITNEXUS_AUTH_TOKEN；主机名解析为 IPv4）',
   'help.option.evalServer.idleTimeout': '空闲 N 秒后自动关闭（0 = 禁用）',
+  'help.option.embeddings.sync.branch': '选择该分支已发布的索引',
+  'help.option.embeddings.sync.generation': '仅为指定的已发布图版本生成向量',
+  'help.option.embeddings.sync.nodeLimit': '对指定的待补齐图版本应用节点上限，0 表示无限额',
   'help.option.embeddings.install.cuda':
     '同时下载 CUDA GPU 二进制文件（运行 onnxruntime-node 的 NuGet postinstall；代理后请设置 GLOBAL_AGENT_HTTPS_PROXY）',
   'help.option.embeddings.install.force': '即使嵌入组件已可解析，也强制安装到运行时目录',

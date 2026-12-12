@@ -56,7 +56,6 @@ describe('parse cache artifact identity', () => {
     'src/core/ingestion/languages/cobol/flow-source.ts',
     'node_modules/gitnexus-shared/src/index.ts',
     'node_modules/gitnexus-shared/dist/index.js',
-    'node_modules/@babel/parser/lib/index.js',
     'node_modules/tree-sitter-javascript/prebuilds/test/binding.node',
     'vendor/tree-sitter-proto/src/node-types.json',
   ])('invalidates for changed input bytes: %s', (relative) => {
@@ -326,8 +325,7 @@ describe('parse cache artifact identity', () => {
     let mutated = false;
     const result = f.resolve({
       onHashedInput: (input) => {
-        // `input.path` is the native path, so it uses `\` on Windows.
-        if (!mutated && input.path.replaceAll('\\', '/').endsWith('core/ingestion/input.ts')) {
+        if (!mutated && input.path.endsWith('core/ingestion/input.ts')) {
           mutated = true;
           f.write('src/core/ingestion/input.ts', 'changed during read');
         }

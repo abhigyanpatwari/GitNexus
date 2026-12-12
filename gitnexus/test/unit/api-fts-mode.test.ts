@@ -649,146 +649,6 @@ describe('POST /api/embed published-phase outcomes', () => {
   });
 });
 
-describe('/api/search search-lane degradation', () => {
-  beforeEach(() => {
-    mocks.loadMeta.mockResolvedValue({});
-    mocks.isEmbedderReady.mockReturnValue(true);
-  });
-
-  it.each([true, false])(
-    'preserves semantic results and reports missing FTS (enrich: %s)',
-    async (enrich) => {
-      mocks.search.mockResolvedValue({ results: [], ftsAvailable: false });
-      const { body } = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
-      expect(body.results).toEqual([
-        expect.objectContaining({ name: 'alpha', sources: ['semantic'] }),
-      ]);
-      expect(body.warning).toMatch(/keyword search degraded/i);
-    },
-  );
-
-  it('reports query failure without exposing the error string or misleading repair advice', async () => {
-    const log = _captureLogger();
-    try {
-      mocks.search.mockRejectedValue(
-        new Error("connection failed at '/tmp/private space/repo'", {
-          cause: new Error('nested diagnostic not for logs'),
-        }),
-      );
-      const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
-      expect(body.results).toHaveLength(1);
-      expect(body.warning).toMatch(/keyword search failed/i);
-      expect(body.warning).not.toMatch(/connection failed|private space|repair-fts/);
-      expect(log.records()).toContainEqual(
-        expect.objectContaining({
-          errors: ["connection failed at '<path>'"],
-          msg: 'HTTP search keyword lane reported FTS query errors',
-        }),
-      );
-      expect(log.text()).not.toMatch(/private space|nested diagnostic/);
-    } finally {
-      log.restore();
-    }
-  });
-
-  it('reports non-benign FTS errors returned as metadata', async () => {
-    mocks.search.mockResolvedValue({
-      results: [],
-      ftsAvailable: false,
-      nonBenignErrors: ['connection reset'],
-    });
-    const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
-    expect(body.results).toHaveLength(1);
-    expect(body.warning).toMatch(/keyword search failed/i);
-  });
-
-  it.each(['hybrid', 'bm25'])('reports partial FTS failure in %s mode', async (mode) => {
-    mocks.search.mockResolvedValue({
-      results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
-      ftsAvailable: true,
-      nonBenignErrors: ['connection reset'],
-    });
-    const { body } = await invoke('/api/search', {}, { mode });
-    expect(body.results).toContainEqual(expect.objectContaining({ filePath: 'keyword.ts' }));
-    expect(body.warning).toMatch(/keyword search partially failed/i);
-    expect(body.warning).not.toContain('connection reset');
-  });
-
-  it.each([
-    { mode: 'hybrid', embedderReady: true, enrich: false, queryErrors: [] },
-    { mode: 'hybrid', embedderReady: false, enrich: true, queryErrors: [] },
-    { mode: 'bm25', embedderReady: false, enrich: false, queryErrors: ['connection reset'] },
-  ])(
-    'reports missing indexes and keeps available results in $mode (embedder $embedderReady)',
-    async ({ mode, embedderReady, enrich, queryErrors }) => {
-      mocks.isEmbedderReady.mockReturnValue(embedderReady);
-      mocks.search.mockResolvedValue({
-        results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
-        ftsAvailable: true,
-        missingIndexes: ['Function.function_fts'],
-        nonBenignErrors: queryErrors,
-      });
-      const { body } = await invoke('/api/search', {}, { mode, enrich });
-      expect(body.results).toContainEqual(expect.objectContaining({ filePath: 'keyword.ts' }));
-      expect(body.warning).toContain('Function.function_fts');
-      expect(body.warning).toContain('gitnexus analyze --repair-fts');
-      if (queryErrors.length) {
-        expect(body.warning).toMatch(/keyword search partially failed/i);
-        expect(body.warning).not.toContain(queryErrors[0]);
-      }
-    },
-  );
-
-  it('distinguishes an unready embedder from a healthy empty semantic query', async () => {
-    mocks.isEmbedderReady.mockReturnValue(false);
-    const unavailable = await invoke('/api/search', {}, { mode: 'semantic' });
-    expect(unavailable.body).toEqual({
-      results: [],
-      warning: expect.stringMatching(/embedder is not ready/i),
-    });
-    expect(mocks.semanticSearch).not.toHaveBeenCalled();
-
-    mocks.isEmbedderReady.mockReturnValue(true);
-    mocks.semanticSearch.mockResolvedValueOnce([]);
-    const healthy = await invoke('/api/search', {}, { mode: 'semantic' });
-    expect(healthy.body).toEqual({ results: [] });
-  });
-
-  it.each([true, false])(
-    'identifies keyword-only matches when hybrid search skips the embedder (enrich: %s)',
-    async (enrich) => {
-      mocks.isEmbedderReady.mockReturnValue(false);
-      const match = { filePath: 'keyword.ts', score: 2, rank: 1 };
-      mocks.search.mockResolvedValue({ results: [match], ftsAvailable: true });
-
-      const { body } = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
-      expect(body.results).toEqual([expect.objectContaining({ ...match, sources: ['bm25'] })]);
-      expect(body.warning).toMatch(/embedder is not ready/i);
-      expect(mocks.semanticSearch).not.toHaveBeenCalled();
-
-      const keyword = await invoke('/api/search', {}, { mode: 'bm25', enrich });
-      expect(keyword.body.results).toEqual(body.results);
-      expect(keyword.body).not.toHaveProperty('warning');
-    },
-  );
-
-  it('reports both unavailable search lanes on an empty hybrid response', async () => {
-    mocks.isEmbedderReady.mockReturnValue(false);
-    mocks.search.mockResolvedValue({ results: [], ftsAvailable: false });
-
-    const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
-    expect(body.results).toEqual([]);
-    expect(body.warning).toMatch(/embedder is not ready/i);
-    expect(body.warning).toMatch(/keyword search degraded/i);
-  });
-
-  it('does not warn on healthy hybrid search when keyword search has no matches', async () => {
-    const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
-    expect(body.results).toHaveLength(1);
-    expect(body).not.toHaveProperty('warning');
-  });
-});
-
 describe('GET /api/search FTS warning redaction', () => {
   afterEach(() => {
     resetExtensionState();
@@ -823,22 +683,13 @@ describe('GET /api/repos catalog validation', () => {
   });
 });
 
-it.each(
-  ['semantic', 'hybrid'].flatMap((mode) =>
-    ['published', 'legacy', 'missing'].map((metadataKind) => ({ mode, metadataKind })),
-  ),
-)(
-  'passes $metadataKind metadata through the vector gate in $mode mode',
-  async ({ mode, metadataKind }) => {
+it.each(['semantic', 'hybrid'])(
+  'searches published vectors in %s mode without requiring a previously loaded model',
+  async (mode) => {
     mocks.isEmbedderReady.mockReturnValue(true);
-    const metadata =
-      metadataKind === 'missing'
-        ? null
-        : metadataKind === 'legacy'
-          ? {}
-          : {
-              graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
-            };
+    const metadata = {
+      graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
+    };
     mocks.loadMeta.mockResolvedValue(metadata);
     await invoke('/api/search', {}, { mode });
     expect(mocks.semanticSearch).toHaveBeenCalledOnce();

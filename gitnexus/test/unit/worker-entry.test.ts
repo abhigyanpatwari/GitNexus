@@ -1,10 +1,8 @@
-import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { workerBundleInputs } from '../../scripts/worker-bundle-inputs.js';
 import { resolveParseWorkerUrl } from '../../src/core/ingestion/workers/worker-entry.js';
 
 describe('parse worker entry selection', () => {
@@ -52,78 +50,5 @@ describe('parse worker entry selection', () => {
     expect(
       resolveParseWorkerUrl(f.url('dist/core/ingestion/pipeline-phases/parse-impl.js').href),
     ).toEqual(compiled);
-  });
-});
-
-it('uses a bundle only while its built inputs and output match byte for byte', () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'worker-receipt-'));
-  const workers = path.join(root, 'dist/core/ingestion/workers');
-  const entry = pathToFileURL(path.join(root, 'dist/core/ingestion/pipeline-phases/parse-impl.js'));
-  const adjacent = pathToFileURL(path.join(workers, 'parse-worker.js'));
-  const bundle = pathToFileURL(path.join(workers, 'parse-worker.bundled.js'));
-  const helper = path.join(workers, 'callable-id.js');
-  const metadata = path.join(workers, 'worker-data.json');
-  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
-  const code = 'export const worker = true;\n';
-  const receipt = {
-    bundle: hash(code),
-    inputs: {
-      'core/ingestion/workers/parse-worker.js': hash('entry'),
-      'core/ingestion/workers/callable-id.js': hash('first'),
-      'core/ingestion/workers/worker-data.json': hash('[]'),
-    },
-  };
-  const output = code + '// gitnexus-worker-receipt ' + JSON.stringify(receipt) + '\n';
-  try {
-    mkdirSync(workers, { recursive: true });
-    writeFileSync(adjacent, 'entry');
-    writeFileSync(helper, 'first');
-    writeFileSync(metadata, '[]');
-    writeFileSync(bundle, output);
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
-    writeFileSync(metadata, '{}');
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
-    writeFileSync(metadata, '[]');
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
-    writeFileSync(helper, 'other');
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
-    writeFileSync(helper, 'first');
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
-    writeFileSync(bundle, output.replace('true', 'null'));
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
-    writeFileSync(bundle, code);
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
-    writeFileSync(bundle, output);
-    rmSync(helper);
-    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-describe('worker bundle input hashes', () => {
-  const root = path.resolve('worker-build');
-  const dist = path.join(root, 'dist');
-  const metadata = { 'dist/z.js': {}, 'dist/a.js': {} };
-  const hashes: [string, string][] = [
-    ['a.js', 'hash-of-a'],
-    ['z.js', 'hash-of-z'],
-  ];
-
-  it('writes the same dependency-ordered receipt for either capture order', () => {
-    for (const entries of [hashes, [...hashes].reverse()]) {
-      const inputs = workerBundleInputs(metadata, new Map(entries), root, dist);
-      expect(JSON.stringify(inputs)).toBe('{"z.js":"hash-of-z","a.js":"hash-of-a"}');
-    }
-  });
-
-  it('requires a digest for every esbuild input and accounts for every captured file', () => {
-    const capture = new Map(hashes);
-    expect(() => workerBundleInputs({ ...metadata, 'dist/c.js': {} }, capture, root, dist)).toThrow(
-      'did not capture the input dist/c.js',
-    );
-    expect(() => workerBundleInputs({ 'dist/a.js': {} }, capture, root, dist)).toThrow(
-      'captured inputs absent from the esbuild metadata',
-    );
   });
 });

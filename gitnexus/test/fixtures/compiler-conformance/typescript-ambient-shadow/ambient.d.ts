@@ -1,1 +1,0 @@
-interface AmbientEntry { value: string }

@@ -122,9 +122,7 @@ const SWIFT_MODELS = `class Address {
 
 class User {
     var address: Address = Address()
-    var first: Address = Address()
     func save() {}
-    func append(_ other: User) {}
 }
 
 class Service {
@@ -135,8 +133,6 @@ class Service {
 class Holder {
     var repo: User = User()
     var users: [User] = []
-    var addresses: [Address] = []
-    var pending: [User]?
 }
 `;
 
@@ -325,83 +321,6 @@ func indexElement(repos: [User]) {
 func fieldIndexElement(holder: Holder) {
     holder.users[0].save()
 }
-
-func genericIndexElement(repos: Array<User>) {
-    repos[0].save()
-}
-
-func optionalIndexElement(repos: [User]?) {
-    repos?[0].save()
-}
-
-func forcedIndexElement(repos: [User]!) {
-    repos![0].save()
-}
-
-func decoyIndexElement(addresses: [Address]) {
-    addresses[0].save()
-}
-
-func dictionaryValue(byName: [String: User]) {
-    byName["a"]?.save()
-}
-
-func partialIndexElement(grid: [[User]]) {
-    grid[0].save()
-}
-
-func rangeIndexElement(repos: [User]) {
-    repos[0..<2].first?.save()
-    repos[(0..<2)].first?.save()
-    repos[((((0..<2))))].first?.save()
-}
-
-func rangeVariableIndexElement(repos: [User]) {
-    let range = 0..<2
-    repos[range].first?.save()
-}
-
-func variableIndexElement(repos: [User], i: Int) {
-    repos[i].save()
-}
-
-extension Array {
-    subscript(keyPath index: Int) -> Address { return Address() }
-}
-
-func labeledIndexElement(repos: [User]) {
-    repos[keyPath: 0].save()
-}
-
-func optionalRangeIndexElement(repos: [User]?) {
-    repos?[0..<2].first?.save()
-}
-
-func fieldDecoyIndexElement(holder: Holder) {
-    holder.addresses[0].save()
-}
-
-func optionalFieldIndexElement(holder: Holder) {
-    holder.pending?[0].save()
-}
-
-func localIndexElement() {
-    let users: [User] = []
-    users[0].save()
-}
-
-func fieldRangeIndexElement(holder: Holder) {
-    holder.users[0..<2].first?.save()
-}
-
-func fieldArrayMethod(holder: Holder) {
-    holder.users.append(User())
-}
-
-func localArrayMethod() {
-    var users: [User] = []
-    users.append(User())
-}
 `,
     },
     rows: [
@@ -422,163 +341,23 @@ func localArrayMethod() {
         drops: [],
       },
       {
-        // `repos[0]` builds `2|repos|i`; `swiftElementType` reads `User` out of `[User]`.
+        // KNOWN GAP. `repos[0]` now builds `2|repos|i`, so the miss is
+        // recorded, but Swift has no `elementTypeOf` hook to read `User` out
+        // of `[User]` yet.
         language: 'swift',
         source: 'indexElement',
         member: 'save',
-        targets: ['Function:models.swift:User.save#0'],
-        drops: [],
+        targets: [],
+        drops: ['main.swift:10'],
       },
       {
-        // A `[User]` property is a type binding with its written spelling, so
-        // the field step hands the index step `[User]` (SWIFT-05).
+        // KNOWN GAP, same hook. The chain is `2|holder|fusers|i`; before this
+        // change the walk read `users` as a method call.
         language: 'swift',
         source: 'fieldIndexElement',
         member: 'save',
-        targets: ['Function:models.swift:User.save#0'],
-        drops: [],
-      },
-      {
-        // KNOWN GAP. Parameter capture keeps `Array<User>` only as `Array`, so
-        // there is no element for `elementTypeOf` to read.
-        language: 'swift',
-        source: 'genericIndexElement',
-        member: 'save',
         targets: [],
-        drops: ['main.swift:18'],
-      },
-      {
-        // An optional container is indexed through `?[` / `![`.
-        language: 'swift',
-        source: 'optionalIndexElement',
-        member: 'save',
-        targets: ['Function:models.swift:User.save#0'],
-        drops: [],
-      },
-      {
-        language: 'swift',
-        source: 'forcedIndexElement',
-        member: 'save',
-        targets: ['Function:models.swift:User.save#0'],
-        drops: [],
-      },
-      {
-        language: 'swift',
-        source: 'decoyIndexElement',
-        member: 'save',
-        targets: ['Function:models.swift:Address.save#0'],
-        drops: [],
-      },
-      {
-        // A dictionary subscript is keyed and yields an optional. The string operand
-        // proves no element, so the chain is minted untypeable and the drop recorded.
-        language: 'swift',
-        source: 'dictionaryValue',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:34'],
-      },
-      {
-        // One index into `[[User]]` is `[User]`, which declares no `save`.
-        language: 'swift',
-        source: 'partialIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:38'],
-      },
-      {
-        // A range subscript yields an `ArraySlice`, whose `first` is a `User?`.
-        // `User` also declares `first: Address`, so reading the range as the
-        // element would emit a wrong `Address.save`; its chain is minted untypeable.
-        language: 'swift',
-        source: 'rangeIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:42', 'main.swift:43', 'main.swift:44'],
-      },
-      {
-        // A range held in a variable is still a range: only an integer-literal
-        // operand proves the subscript selects one element.
-        language: 'swift',
-        source: 'rangeVariableIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:49'],
-      },
-      {
-        // The deliberate cost of that rule: a non-literal operand is ambiguous
-        // without its type, so `repos[i]` stays a recorded unresolved receiver.
-        language: 'swift',
-        source: 'variableIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:53'],
-      },
-      {
-        // A labeled subscript is a user-defined overload (here it returns an
-        // `Address`), not the built-in element index, so it stays uncertain.
-        language: 'swift',
-        source: 'labeledIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:61'],
-      },
-      {
-        // Optional chaining takes the same subscript route, so an optional range
-        // still yields a slice: no `Address.save` through `first`, one drop.
-        language: 'swift',
-        source: 'optionalRangeIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:65'],
-      },
-      {
-        // The element of an `[Address]` field is `Address`, not any `save`.
-        language: 'swift',
-        source: 'fieldDecoyIndexElement',
-        member: 'save',
-        targets: ['Function:models.swift:Address.save#0'],
-        drops: [],
-      },
-      {
-        language: 'swift',
-        source: 'optionalFieldIndexElement',
-        member: 'save',
-        targets: ['Function:models.swift:User.save#0'],
-        drops: [],
-      },
-      {
-        // A local `let` is the same property_declaration node as a field.
-        language: 'swift',
-        source: 'localIndexElement',
-        member: 'save',
-        targets: ['Function:models.swift:User.save#0'],
-        drops: [],
-      },
-      {
-        // A range on a typed field still selects a slice: no `Address.save`
-        // through `first`, one recorded drop.
-        language: 'swift',
-        source: 'fieldRangeIndexElement',
-        member: 'save',
-        targets: [],
-        drops: ['main.swift:82'],
-      },
-      {
-        // `append` on an array-typed field or local is `Array.append`, never the
-        // `append` of the element class `User`.
-        language: 'swift',
-        source: 'fieldArrayMethod',
-        member: 'append',
-        targets: [],
-        drops: ['main.swift:86'],
-      },
-      {
-        language: 'swift',
-        source: 'localArrayMethod',
-        member: 'append',
-        targets: [],
-        drops: [],
+        drops: ['main.swift:14'],
       },
     ],
   },

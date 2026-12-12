@@ -141,51 +141,6 @@ async function fixture(count = 130) {
 }
 
 describe('pending artifacts across graph generations', () => {
-  it('rebuilds unchanged inputs after local validation invalidates an old GPU publication', async () => {
-    const f = await fixture(3);
-    f.provider.mockImplementation(async (texts) => texts.map(() => Float32Array.of(0, 1, 0, 0)));
-    const old = await f.run();
-    const previous = old.metadata.vectorGeneration;
-    if (!previous) throw new Error('Expected old vector publication');
-    const oldFile = path.join(
-      f.root,
-      'embeddings',
-      previous.artifactIdentity ?? previous.identity,
-      'vectors',
-    );
-    const before = createHash('sha256')
-      .update(await fs.readFile(oldFile))
-      .digest('hex');
-    expect((await f.run()).alreadyComplete).toBe(true);
-
-    const { LOCAL_EMBEDDING_VALIDATION_VERSION } =
-      await import('../../src/core/embeddings/embedding-job-identity.js');
-    const cpuCompatible = {
-      provider: 'local',
-      model: 'test',
-      dimensions: 4,
-      runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
-    };
-    f.dependencies.identity.mockReturnValue(cpuCompatible);
-    f.provider.mockClear();
-    f.provider.mockImplementation(async (texts) => texts.map(() => Float32Array.of(1, 0, 0, 0)));
-    const rebuilt = await f.run();
-    expect(rebuilt.phase).toBe('ready');
-    expect(rebuilt.alreadyComplete).toBe(false);
-    expect(rebuilt.state).toMatchObject({ completedNodes: 3, reusedNodes: 0, totalNodes: 3 });
-    expect(f.provider.mock.calls.flatMap(([texts]) => texts)).toHaveLength(3);
-    expect(rebuilt.metadata.vectorGeneration?.vectorIdentity).not.toBe(previous.vectorIdentity);
-    expect(rebuilt.metadata.vectorGeneration?.artifactIdentity).not.toBe(previous.artifactIdentity);
-    expect(
-      createHash('sha256')
-        .update(await fs.readFile(oldFile))
-        .digest('hex'),
-    ).toBe(before);
-
-    f.provider.mockClear();
-    expect((await f.run()).alreadyComplete).toBe(true);
-    expect(f.provider).not.toHaveBeenCalled();
-  });
   it.each(['local', `http:${'a'.repeat(64)}`])(
     'keeps an injected %s provider serial despite the HTTP setting',
     async (provider) => {

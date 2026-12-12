@@ -2,7 +2,7 @@ import path from 'node:path';
 import lbug from '@ladybugdb/core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resolveVendoredVectorPath } from '../../src/core/lbug/vendored-extension-path.js';
-import { escapeCypherString } from 'gitnexus-shared';
+import { escapeCypherString } from '../../src/core/lbug/cypher-escape.js';
 
 /**
  * Unit coverage for probeFtsExtensionLoad (#2374, PR #2375): the doctor FTS

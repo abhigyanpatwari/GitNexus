@@ -174,14 +174,13 @@ describe('indexCommand', () => {
         repoPath: resolvedRepo,
         lastCommit: '',
       }),
-      { storagePath: `${resolvedRepo}/.gitnexus`, recoverBranches: true },
+      { storagePath: `${resolvedRepo}/.gitnexus` },
     );
     expect(process.exitCode).toBeUndefined();
   });
 
   it('rewrites foreign local gitnexus.json ownership on --force adopt', async () => {
     const foreignRepo = path.resolve('/other-repo');
-    const adoptedStoragePath = path.join(resolvedRepo, '.gitnexus');
     mockLoadMeta.mockResolvedValue({
       repoPath: foreignRepo,
       storagePath: `${foreignRepo}/.gitnexus`,
@@ -197,7 +196,7 @@ describe('indexCommand', () => {
       `${resolvedRepo}/.gitnexus`,
       expect.objectContaining({
         repoPath: resolvedRepo,
-        storagePath: adoptedStoragePath,
+        storagePath: `${resolvedRepo}/.gitnexus`,
         lastCommit: 'abc123',
       }),
     );
@@ -205,9 +204,9 @@ describe('indexCommand', () => {
       resolvedRepo,
       expect.objectContaining({
         repoPath: resolvedRepo,
-        storagePath: adoptedStoragePath,
+        storagePath: `${resolvedRepo}/.gitnexus`,
       }),
-      { storagePath: `${resolvedRepo}/.gitnexus`, recoverBranches: true },
+      { storagePath: `${resolvedRepo}/.gitnexus` },
     );
     expect(process.exitCode).toBeUndefined();
   });
@@ -234,7 +233,7 @@ describe('indexCommand', () => {
         repoPath: resolvedRepo,
         lastCommit: '',
       }),
-      { storagePath: `${resolvedRepo}/.gitnexus`, recoverBranches: true },
+      { storagePath: `${resolvedRepo}/.gitnexus` },
     );
     expect(process.exitCode).toBeUndefined();
   });
@@ -250,20 +249,6 @@ describe('indexCommand', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('fails without --force when metadata is missing after storage validation', async () => {
-    const storagePath = path.resolve('/external/index');
-    mockRequireStoragePath.mockResolvedValueOnce(storagePath);
-    mockLoadMeta.mockResolvedValueOnce(null);
-
-    const { indexCommand } = await import('../../src/cli/index-repo.js');
-    await indexCommand(['/repo']);
-
-    expect(mockLoadMeta).toHaveBeenCalledWith(storagePath);
-    expect(mockSaveMeta).not.toHaveBeenCalled();
-    expect(mockRegisterRepo).not.toHaveBeenCalled();
-    expect(process.exitCode).toBe(1);
-  });
-
   it('registers successfully with existing metadata', async () => {
     const { indexCommand } = await import('../../src/cli/index-repo.js');
     await indexCommand(['/repo']);
@@ -272,7 +257,7 @@ describe('indexCommand', () => {
     expect(mockRegisterRepo).toHaveBeenCalledWith(
       resolvedRepo,
       expect.objectContaining({ repoPath: resolvedRepo }),
-      { storagePath: `${resolvedRepo}/.gitnexus`, recoverBranches: true },
+      { storagePath: `${resolvedRepo}/.gitnexus` },
     );
     expect(mockEnsureGitNexusIgnored).toHaveBeenCalledTimes(1);
     expect(mockEnsureGitNexusIgnored).toHaveBeenCalledWith(
@@ -312,7 +297,7 @@ describe('indexCommand', () => {
     expect(mockRegisterRepo).toHaveBeenCalledWith(
       resolvedRepo,
       expect.objectContaining({ repoPath: resolvedRepo }),
-      { storagePath: `${resolvedRepo}/.gitnexus`, recoverBranches: true },
+      { storagePath: `${resolvedRepo}/.gitnexus` },
     );
     expect(mockEnsureGitNexusIgnored).toHaveBeenCalledWith(
       resolvedRepo,

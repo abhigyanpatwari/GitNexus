@@ -2,7 +2,6 @@ import { execFileSync, execSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { access, cp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { setupMiniRepo } from '../helpers/mini-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
@@ -71,15 +70,6 @@ describe('automatic parser identity in the installed distribution', () => {
           absent,
         ).toBe(false);
       }
-      const parseImpl = pathToFileURL(
-        path.join(runtime, 'dist/core/ingestion/pipeline-phases/parse-impl.js'),
-      );
-      const selector = new URL('../workers/worker-entry.js', parseImpl);
-      const { resolveParseWorkerUrl } = await import(selector.href);
-      expect(resolveParseWorkerUrl(parseImpl.href).href).toBe(
-        new URL('../workers/parse-worker.bundled.js', parseImpl).href,
-      );
-
       const installedRequire = createRequire(path.join(runtime, 'package.json'));
       expect(() => installedRequire.resolve('typescript')).toThrow();
       expect(() => installedRequire.resolve('gitnexus-shared')).toThrow();

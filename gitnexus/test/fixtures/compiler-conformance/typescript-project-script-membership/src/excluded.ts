@@ -1,1 +1,0 @@
-class Ignored { hit() {} }

@@ -12,81 +12,16 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
-import { readFileSync } from 'node:fs';
 import path from 'path';
-import { vueProvider } from '../../../src/core/ingestion/languages/vue.js';
-import { extractParsedFile } from '../../../src/core/ingestion/scope-extractor-bridge.js';
-import { decodeReceiverChain } from '../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import {
   getRelationships,
   getNodesByLabel,
   getNodesByLabelFull,
   runPipelineFromRepo,
-  useFixture,
   type PipelineResult,
 } from './helpers.js';
 
 const VUE_SCOPE_FIXTURES = path.resolve(__dirname, '..', '..', 'fixtures', 'vue-scope');
-
-describe('inherited method resolution in Vue scripts', () => {
-  const interfaces = readFileSync(
-    new URL(
-      '../../fixtures/compiler-conformance/typescript-interface-contracts/index.ts',
-      import.meta.url,
-    ),
-    'utf8',
-  );
-  const classes = [
-    'export class Base { read() {} }',
-    'export class Middle extends Base {}',
-    'export class Leaf extends Middle { probe() { return super.read(); } }',
-  ].join('\n');
-  const result = useFixture(
-    'vue-inherited-methods',
-    {
-      'plain.ts': interfaces,
-      'Typed.vue': `<script lang="ts">\n${interfaces}</script>`,
-      'Tsx.vue': `<script lang="tsx">\n${interfaces}</script>`,
-      'Js.vue': `<script>\n${classes}\n</script>`,
-      'Jsx.vue': `<script lang="jsx">\n${classes}\nexport function view() { return <div/>; }\n</script>`,
-    },
-    { skipDerivedGraphPhases: true, workerPoolSize: 1 },
-  );
-
-  it('selects the compiler declaration for both orders of the same interface bases', () => {
-    const { graph } = result();
-    const calls = [...graph.iterRelationshipsByType('CALLS')].filter(
-      (edge) => edge.reason !== 'interface-dispatch',
-    );
-    const overrides = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')];
-    for (const file of ['plain.ts', 'Typed.vue', 'Tsx.vue']) {
-      const suffix = file === 'plain.ts' ? '#1' : '';
-      for (const [caller, derived, owner] of [
-        ['first', 'Joined', 'TextReader'],
-        ['second', 'Flipped', 'Reader'],
-      ]) {
-        const expected = [`Method:${file}:${owner}.read${suffix}`];
-        expect(
-          calls.filter((e) => e.sourceId === `Function:${file}:${caller}`).map((e) => e.targetId),
-        ).toEqual(expected);
-        expect(
-          overrides
-            .filter((e) => e.sourceId === `Interface:${file}:${derived}`)
-            .map((e) => e.targetId),
-        ).toEqual(expected);
-      }
-    }
-  });
-
-  it('resolves super through an intermediate JavaScript class in JS and JSX', () => {
-    const calls = [...result().graph.iterRelationshipsByType('CALLS')];
-    for (const file of ['Js.vue', 'Jsx.vue']) {
-      expect(
-        calls.filter((e) => e.sourceId === `Method:${file}:Leaf.probe`).map((e) => e.targetId),
-      ).toEqual([`Method:${file}:Base.read`]);
-    }
-  });
-});
 
 // ─── Composition API (`<script setup lang="ts">`) ───────────────────────────
 
@@ -571,132 +506,5 @@ describe('F92 — JS-lang script block', () => {
   it('parses <script lang="js"> content and finds functions', () => {
     const funcs = getNodesByLabel(result, 'Function');
     expect(funcs).toContain('greet');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// VUE-01: Array indexed element receiver resolution (repos[0].save())
-// ---------------------------------------------------------------------------
-
-describe('Vue array indexed element resolution (VUE-01)', () => {
-  const files = {
-    'models.ts': `export class User {
-    save(): void {}
-}
-
-export class Address {
-    save(): void {}
-}
-
-export class Store { users: User[] = [new User()]; }
-
-export interface Box<T> {
-    marker?: T;
-    [index: number]: Address;
-}
-
-export class Decoy {
-    static save(): void {}
-}
-`,
-    'App.vue': `<script setup lang="ts">
-import { User, Address, Decoy, type Box } from './models';
-
-function processUsers(repos: User[]) {
-  repos[0].save();
-}
-
-function processBox(box: Box<User>) {
-  box[0].save();
-}
-
-function invalidIndices(repos: User[], key: string) {
-  // @ts-expect-error An array does not accept a boolean index.
-  repos[true].save();
-  // @ts-expect-error This key does not name an array member.
-  repos["absent"].save();
-  // @ts-expect-error A string variable need not contain an array index.
-  repos[key].save();
-}
-
-function processUntyped(repos: any[]) {
-  repos[0].save();
-}
-</script>
-
-<template>
-  <div>App</div>
-</template>
-`,
-    'FromJs.vue': `<script lang="js">
-import { Store } from './models';
-
-export function jsGood() {
-  const store = new Store();
-  store.users[0].save();
-}
-
-export function jsBad() {
-  const store = new Store();
-  // @ts-expect-error An array does not accept a boolean index.
-  store.users[true].save();
-}
-</script>`,
-  };
-  const getResult = useFixture('vue-array-index', files);
-
-  it('retains the invalid index refusal in direct SFC extraction', () => {
-    const parsed = extractParsedFile(vueProvider, files['FromJs.vue'], 'FromJs.vue');
-    const saves = parsed?.referenceSites.filter(
-      (site) => site.kind === 'call' && site.name === 'save',
-    );
-    expect(saves?.map((site) => decodeReceiverChain(site.receiverChain)?.truncated)).toEqual([
-      false,
-      true,
-    ]);
-  });
-
-  it('resolves repos[0].save() to User.save with no decoy edges', () => {
-    const calls = getRelationships(getResult(), 'CALLS').filter((e) => e.source === 'processUsers');
-    expect(calls).toHaveLength(1);
-    expect(calls[0].target).toBe('save');
-    expect(calls[0].targetFilePath).toBe('models.ts');
-    expect(calls[0].rel.targetId).toContain('User.save');
-  });
-
-  it('does not emit spurious edges to Address.save or Decoy.save from array callers', () => {
-    const calls = getRelationships(getResult(), 'CALLS').filter((e) => e.source === 'processUsers');
-    for (const call of calls) {
-      expect(call.rel.targetId).not.toContain('Address.save');
-      expect(call.rel.targetId).not.toContain('Decoy.save');
-    }
-  });
-
-  it('does not use a generic argument as the result of a custom index signature', () => {
-    const calls = getRelationships(getResult(), 'CALLS').filter((e) => e.source === 'processBox');
-    const targets = calls.map((edge) => edge.rel.targetId);
-    expect([[], ['Method:models.ts:Address.save#0']]).toContainEqual(targets);
-  });
-
-  it('leaves invalid array indices unresolved', () => {
-    const calls = getRelationships(getResult(), 'CALLS').filter(
-      (e) => e.source === 'invalidIndices',
-    );
-    expect(calls).toHaveLength(0);
-  });
-
-  it('checks the index in JavaScript SFCs with a typed array field', () => {
-    const calls = getRelationships(getResult(), 'CALLS').filter((edge) => edge.target === 'save');
-    expect(
-      calls.filter((edge) => edge.source === 'jsGood').map((edge) => edge.rel.targetId),
-    ).toEqual(['Method:models.ts:User.save#0']);
-    expect(calls.filter((edge) => edge.source === 'jsBad')).toHaveLength(0);
-  });
-
-  it('leaves untyped array receiver with no call edge to User.save', () => {
-    const calls = getRelationships(getResult(), 'CALLS').filter(
-      (e) => e.source === 'processUntyped',
-    );
-    expect(calls).toHaveLength(0);
   });
 });

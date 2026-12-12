@@ -214,7 +214,7 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         step for step in containment["steps"] if str(step.get("uses", "")).startswith("actions/setup-node@")
     )
     claude_lock = json.loads((repo_root / ".github" / "claude-canary-runtime" / "package-lock.json").read_text())
-    setup_uv = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+    setup_uv = "astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2"
     assert workflow.count(setup_uv) >= 3
     assert workflow.count("version: '0.11.23'") >= 3
     assert workflow.count("uv run --locked --extra dev python -m pytest") >= 3
@@ -293,7 +293,6 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         "tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout",
         "tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes",
         "tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs",
-        "tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path",
         "-q",
         '--junitxml="$JUNIT_REPORT"',
     ]
@@ -346,7 +345,7 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     }
     assert names == {
         f"tests / {platform} (platform-sensitive) {check}/3"
-        for platform in ("windows-latest", "macos-26")
+        for platform in ("windows-latest", "macos-latest")
         for check in (1, 2, 3)
     }
     plan = next(step["run"] for step in jobs["shard-plan"]["steps"] if step.get("id") == "gen")
@@ -362,7 +361,7 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     }
     assert names.isdisjoint(native_names)
     assert set(gate["needs"]) == {"cross-platform", "test-completeness", "scope-resolution-benchmark"}
-    assert gate["if"] == "always() && fromJSON(inputs.plan).release"
+    assert gate["if"] == "always()"
     assert not gate.get("continue-on-error", False)
     assert not jobs["cross-platform"].get("continue-on-error", False)
     assert not jobs["test-completeness"].get("continue-on-error", False)
@@ -421,11 +420,14 @@ def test_test_artifact_retries_cannot_hide_missing_evidence(ci_test_jobs):
             assert step["with"]["name"] and step["with"]["path"]
 
     artifact_names = set()
-    for job in ci_test_jobs.values():
+    for job_name, job in ci_test_jobs.items():
         for step in job.get("steps", []):
             uses = step.get("uses", "")
-            assert not uses.startswith("actions/upload-artifact@"), "Use the evidence uploader"
-            if uses != "./.github/actions/upload-test-artifact":
+            if uses.startswith("actions/upload-artifact@"):
+                # Only the scanner's optional LCOV handoff may bypass the evidence uploader.
+                assert (job_name, step["with"]["name"]) == ("coverage-merge", "sonar-coverage")
+                assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", uses)
+            elif uses != "./.github/actions/upload-test-artifact":
                 continue
             name = step["with"]["name"]
             assert name not in artifact_names, f"Retry could overwrite another job: {name}"
@@ -463,27 +465,13 @@ def test_test_artifact_download_retries_require_a_verified_artifact():
     assert len({step["uses"] for step in (first, second, final)}) == 1
     for step in (first, second, final):
         assert re.fullmatch(r"actions/download-artifact@[a-f0-9]{40}", step["uses"])
-        # Every attempt must verify the same named artifact in the same source run.
+        # Every attempt must fetch and verify the same artifact in this run;
+        # no pattern, alternate run, or relaxed digest check may substitute it.
         assert step["with"] == {
             "name": "${{ inputs.name }}",
             "path": "${{ inputs.path }}",
-            "run-id": "${{ inputs.run-id || github.run_id }}",
-            "github-token": "${{ inputs.run-id && github.token || '' }}",
             "digest-mismatch": "error",
         }
-
-
-@pytest.mark.parametrize(("job", "name"), [
-    ("coverage-merge", "coverage-reports"),
-    ("test-completeness", "execution-pytest-locked"),
-    ("test-completeness", "execution-preflight"),
-])
-def test_reused_artifacts_retry_the_verified_pr_run(ci_test_jobs, job, name):
-    steps = [step for step in ci_test_jobs[job]["steps"]
-             if step.get("with", {}).get("name") == name and "Download verified PR" in step.get("name", "")]
-    assert len(steps) == 1
-    assert steps[0]["uses"] == "./.github/actions/download-test-artifact"
-    assert steps[0]["with"]["run-id"] == "${{ fromJSON(inputs.plan).source }}"
 
 
 @pytest.mark.parametrize("job_name", ["tests", "coverage-merge", "shard-plan", "cross-platform", "native-timings"])

@@ -11,11 +11,6 @@ import { readLegacyEmbeddingSource } from '../../src/storage/legacy-embedding-so
 import { contentHashForNode } from '../../src/core/embeddings/embedding-pipeline.js';
 import { resolveEmbeddingConfig } from '../../src/core/embeddings/config.js';
 import type { EmbeddableNode } from '../../src/core/embeddings/types.js';
-import {
-  embeddingCheckpointIdentity,
-  mintUnverifiedCountCheckpoint,
-} from '../../src/core/embedding-checkpoint.js';
-import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 const roots: string[] = [];
 const pool = 32 * 1024 * 1024;
@@ -80,34 +75,18 @@ async function fixture(rows = 1, prefix = "gn-legacy-export-'") {
   };
 }
 
-it.each(
-  ["gn-legacy-export-'", "gn-legacy-export-路径-'"].flatMap((prefix) =>
-    [undefined, LOCAL_EMBEDDING_VALIDATION_VERSION].map((runtimeVersion) => ({
-      prefix,
-      runtimeVersion,
-    })),
-  ),
-)(
-  'exports a reusable vector table under $prefix with $runtimeVersion validation without provider work',
-  async ({ prefix, runtimeVersion }) => {
+it.each(["gn-legacy-export-'", "gn-legacy-export-路径-'"])(
+  'exports a reusable vector table under %s without provider work',
+  async (prefix) => {
     const f = await fixture(1, prefix);
-    const recordedIdentity = embeddingCheckpointIdentity(
-      mintUnverifiedCountCheckpoint(
-        { ...identity, runtimeVersion },
-        { nodesProcessed: 1, totalNodes: 1, chunksProcessed: 1 },
-      ),
-    );
     const before = await fs.stat(f.file, { bigint: true });
     const copy = vi.spyOn(fs, 'copyFile');
     let store: VectorStore | undefined, source: LegacyVectorSource | undefined;
     try {
-      const id = await exportLegacyVectors({
-        ...f.options,
-        provenance: { ...f.options.provenance, recordedIdentity },
-      });
+      const id = await exportLegacyVectors(f.options);
       expect(id).toMatch(/^[a-f0-9]{64}$/);
       const receipt = await readLegacyEmbeddingSource(f.root, id!);
-      expect(receipt.recordedIdentity).toEqual(recordedIdentity);
+      expect(receipt.recordedIdentity).toEqual(identity);
       expect(copy).not.toHaveBeenCalled();
       expect((await fs.stat(f.file, { bigint: true })).ino).toBe(before.ino);
       expect(await f.query('MATCH (n:File) RETURN n.content AS content')).toEqual([
@@ -144,7 +123,7 @@ it.each(
           path: receipt.path,
           sourceIdentity: receipt.identity,
           recordedIdentity: receipt.recordedIdentity,
-          expectedIdentity: recordedIdentity,
+          expectedIdentity: identity,
           expectedInputIdentity: 'c'.repeat(64),
           config,
           bufferPoolBytes: pool,

@@ -76,8 +76,6 @@ export interface ReferenceSite {
   /** Lexical lookup anchor when it differs from the reference's structural owner. */
   readonly lookupScope?: ScopeId;
   readonly lookupPurpose?: import('./types.js').LookupPurpose;
-  /** The inheritance clause distinguishes extension from implementation at this site. */
-  readonly heritageKind?: 'EXTENDS' | 'IMPLEMENTS';
   /** The name being referenced (e.g., `'save'`, `'User'`, `'count'`). */
   readonly name: string;
   /**
@@ -112,9 +110,9 @@ export interface ReferenceSite {
    * whose `@reference.inherits` anchor spans the whole base gets this for free,
    * and one whose anchor is the bare name simply leaves it absent.
    *
-   * An explicit empty list confirms a bare base and allows its declared
-   * defaults to apply. An absent list can represent a bare base or missing
-   * capture data. Consumers then retain the target without specializing it.
+   * ABSENT MEANS UNKNOWN, never "not generic" — the two are indistinguishable
+   * here, and only the first is safe to act on. Consumers must fail OPEN on
+   * absence (keep the target), matching `SymbolDefinition.typeParameters`.
    */
   readonly typeArguments?: readonly string[];
   /** Source-text range of this reference. */
@@ -143,24 +141,6 @@ export interface ReferenceSite {
    * functions (#2437). Only set for `kind === 'value-ref'`.
    */
   readonly propertyKey?: string;
-  /** RHS of the immediately preceding member assignment for a direct JS/TS call. */
-  readonly precedingMemberWrite?: Range;
-  /**
-   * Object a `value-ref` site is assigned onto, when the source names it
-   * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
-   * connects `x.getUser()` only when `x` binds the same declaration, instead
-   * of every function registered under `getUser`. Absent for object literals.
-   */
-  readonly propertyOwner?: {
-    /** An empty name represents a computed owner that cannot be bound. */
-    readonly name: string;
-    /** A standalone assignment directly in a module or function body. */
-    readonly straightLine?: 'standalone' | 'consecutive';
-    /** A loop can revisit an earlier source position in this scope. */
-    readonly loop?: Range;
-    /** The assigned expression names no function. Its site has an empty name and no nameRange. */
-    readonly unknownValue?: true;
-  };
   /**
    * Inferred argument types at the call site, one per argument. An
    * empty-string entry means "unknown" — consumers narrowing overload

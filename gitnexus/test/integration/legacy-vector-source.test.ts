@@ -198,19 +198,6 @@ describe('verified legacy vector reuse', () => {
     expect(
       await index.legacyReuseGroup(f.options.sourceIdentity, 'Const:large.ts:n50001'),
     ).toBeNull();
-    // A unit's lookup is one native statement, and absent ids are omitted.
-    const ids = Array.from({ length: 64 }, (_, i) => `Const:large.ts:n${49_970 + i}`);
-    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
-    let groups: Awaited<ReturnType<typeof index.legacyReuseGroups>>;
-    try {
-      groups = await index.legacyReuseGroups(f.options.sourceIdentity, ids);
-      expect(execute.mock.calls).toHaveLength(1);
-    } finally {
-      execute.mockRestore();
-    }
-    // The lookup has no ORDER BY, so compare membership, not order.
-    expect([...groups.keys()].sort()).toEqual(ids.slice(0, 31));
-    expect(groups.get(ids[30])).toMatchObject({ contentHash: 'hash', chunks: 1 });
   }, 120_000);
 
   it('relocates chunk spans without treating the last chunk as the whole node range', async () => {
@@ -228,48 +215,6 @@ describe('verified legacy vector reuse', () => {
       sourceEndLine: undefined,
     });
   });
-  it('checks abort before a unit lookup even when no node has a legacy group', async () => {
-    const original = node('File', 'const a = 1;');
-    const f = await fixture(original);
-    const controller = new AbortController();
-    const reuse = await f.open({ signal: controller.signal });
-    controller.abort();
-    const lookup = vi.spyOn(f.store, 'legacyReuseGroups');
-    try {
-      const absent = { ...original, id: 'File:absent.ts' };
-      await expect(
-        reuse.reusableNodes([
-          { nodeId: absent.id, contentHash: f.hash, options: { node: absent } },
-        ]),
-      ).rejects.toThrow(/abort/i);
-      expect(lookup).not.toHaveBeenCalled();
-    } finally {
-      lookup.mockRestore();
-    }
-  });
-
-  it('checks abort again after a unit lookup that finds no legacy group', async () => {
-    const original = node('File', 'const a = 1;');
-    const f = await fixture(original);
-    const controller = new AbortController();
-    const reuse = await f.open({ signal: controller.signal });
-    const lookup = vi.spyOn(f.store, 'legacyReuseGroups').mockImplementation(async () => {
-      controller.abort();
-      return new Map();
-    });
-    try {
-      const absent = { ...original, id: 'File:absent.ts' };
-      await expect(
-        reuse.reusableNodes([
-          { nodeId: absent.id, contentHash: f.hash, options: { node: absent } },
-        ]),
-      ).rejects.toThrow(/abort/i);
-      expect(lookup).toHaveBeenCalledTimes(1);
-    } finally {
-      lookup.mockRestore();
-    }
-  });
-
   it('rejects missing or different provider provenance before touching the database', async () => {
     expect(legacyVectorCompatibility(undefined, identity)).toContain('unknown');
     expect(
@@ -283,19 +228,6 @@ describe('verified legacy vector reuse', () => {
     await expect(
       f.open({ path: '/missing', recordedInputIdentity: 'd'.repeat(64) }),
     ).rejects.toThrow('input provenance differs');
-  });
-  it('retains unchecked legacy vectors rather than importing them into the validated local space', async () => {
-    const { LOCAL_EMBEDDING_VALIDATION_VERSION } =
-      await import('../../src/core/embeddings/embedding-job-identity.js');
-    const validated = { ...identity, runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION };
-    expect(legacyVectorCompatibility(identity, validated)).toContain(
-      'validation provenance differs',
-    );
-    expect(legacyVectorCompatibility(validated, validated)).toBeUndefined();
-    const f = await fixture(node('Const'));
-    await expect(f.open({ path: '/missing', expectedIdentity: validated })).rejects.toThrow(
-      'validation provenance differs',
-    );
   });
   it('validates a whole multi-chunk group, copies bounded batches, and relocates with zero provider calls', async () => {
     const original = node(

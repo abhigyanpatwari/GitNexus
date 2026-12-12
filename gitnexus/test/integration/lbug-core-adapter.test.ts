@@ -529,7 +529,7 @@ withTestLbugDB(
         it('insertNodeToLbug: quoted filePath/name/content round-trip by exact match', async () => {
           const { insertNodeToLbug, executeQuery } =
             await import('../../src/core/lbug/lbug-adapter.js');
-          const { escapeCypherString } = await import('gitnexus-shared');
+          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
 
           const filePath = "src/es'cape-probe.ts";
           const inserted = await insertNodeToLbug('File', {
@@ -556,7 +556,7 @@ withTestLbugDB(
           const { REL_CSV_HEADER, buildRelRow } =
             await import('../../src/core/lbug/csv-generator.js');
           const { NODE_TABLES, REL_TABLE_NAME } = await import('../../src/core/lbug/schema.js');
-          const { escapeCypherString } = await import('gitnexus-shared');
+          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
 
           const quotedFile = "src/we'ird.ts";
           const fnId = `Function:${quotedFile}:fn:1`;
@@ -629,7 +629,7 @@ withTestLbugDB(
             // engine behavior this escaping test must not trip over. Class
             // exercises the same TABLES_WITH_EXPORTED + description branch.
             const adapter = await import('../../src/core/lbug/lbug-adapter.js');
-            const { escapeCypherString } = await import('gitnexus-shared');
+            const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
 
             const filePath = "src/ba'tch.ts";
             await adapter.closeLbug();
@@ -682,7 +682,7 @@ withTestLbugDB(
           // replaces are gone and content bytes must survive unchanged.
           const { insertNodeToLbug, executeQuery } =
             await import('../../src/core/lbug/lbug-adapter.js');
-          const { escapeCypherString } = await import('gitnexus-shared');
+          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
 
           const id = 'File:src/bytes-probe.ts';
           const content = "line1\nC:\\temp\\it's ok\r\nline3";

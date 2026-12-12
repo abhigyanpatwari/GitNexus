@@ -15,13 +15,11 @@
  *     edge only, no `handlerSymbolId` stamp, and no edge sourced on a node that
  *     does not exist.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import type { NodeLabel } from 'gitnexus-shared';
-import * as responseShapes from '../../src/core/ingestion/route-extractors/response-shapes.js';
-import * as middleware from '../../src/core/ingestion/route-extractors/middleware.js';
 import { routesPhase } from '../../src/core/ingestion/pipeline-phases/routes.js';
 import { routeNodeKey } from '../../src/core/ingestion/route-extractors/route-path.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../src/core/ingestion/route-extractors/data-route-table.js';
@@ -39,13 +37,7 @@ interface RunOptions {
   /** Files to materialize in the temp repo, path → contents. */
   readonly files?: Readonly<Record<string, string>>;
   /** Handler definition node to seed into the graph before the phase runs. */
-  readonly handlerNode?: {
-    id: string;
-    label: NodeLabel;
-    filePath: string;
-    /** 0-based, inclusive; the first three lines of the file by default. */
-    lines?: readonly [number, number];
-  };
+  readonly handlerNode?: { id: string; label: NodeLabel; filePath: string };
   readonly routeHandlerSymbols: ReadonlyMap<string, string>;
   readonly extractedRoutes?: readonly unknown[];
   readonly decoratorRoutes?: readonly unknown[];
@@ -69,8 +61,8 @@ async function runRoutesPhase(
       properties: {
         name: 'createOrder',
         filePath: options.handlerNode.filePath,
-        startLine: options.handlerNode.lines?.[0] ?? 0,
-        endLine: options.handlerNode.lines?.[1] ?? 2,
+        startLine: 0,
+        endLine: 2,
       },
     });
   }
@@ -196,176 +188,5 @@ describe('routes phase — definition-level HANDLES_ROUTE', () => {
     expect(handlesRouteSources(dangling.graph, routeNodeId)).toEqual([
       generateId('File', TABLE_FILE),
     ]);
-  });
-});
-
-describe('routes phase — response shape of a route inherited from another file', () => {
-  const BASE = 'src/shared/crud.controller.ts';
-  const TAGS = 'src/tags/tags.controller.ts';
-  const SUMMARY = ['summary(@Res() res) {', '    res.json({ items: [], total: 0 });', '  }'].join(
-    '\n',
-  );
-  const FIRST = 'first(@Res() res) { res.json({ firstKey: 1 }); }';
-  const SECOND = 'second(@Res() res) { res.json({ secondKey: 2 }); }';
-  const BASE_SOURCE = [
-    'export abstract class ReadOnlyController {',
-    "  @Get('summary')",
-    `  ${SUMMARY}`,
-    '',
-    // Two handlers on one line: the line holds the payloads of both.
-    `  @Get('first') ${FIRST} @Get('second') ${SECOND}`,
-    '}',
-    '',
-  ].join('\n');
-  const TAGS_SOURCE = [
-    "@Controller('tags')",
-    'export class TagsController extends ReadOnlyController {',
-    "  @Get('popular')",
-    '  popular(@Res() res) {',
-    '    res.json({ tags: [], days: 7 });',
-    '  }',
-    '}',
-    '',
-  ].join('\n');
-  const files = { [BASE]: BASE_SOURCE, [TAGS]: TAGS_SOURCE };
-
-  /** The range `snippet` covers in the base file: lines from 1, columns from 0. */
-  const rangeOf = (snippet: string) => {
-    const before = BASE_SOURCE.slice(0, BASE_SOURCE.indexOf(snippet)).split('\n');
-    const inside = snippet.split('\n');
-    const startCol = before[before.length - 1].length;
-    return {
-      startLine: before.length,
-      startCol,
-      endLine: before.length + inside.length - 1,
-      endCol: (inside.length === 1 ? startCol : 0) + inside[inside.length - 1].length,
-    };
-  };
-  // What `resolveNestInheritedRoutes` emits: the route is the controller's,
-  // the handler is a method of the base file.
-  const inherited = (handlerName: string, snippet: string) => ({
-    filePath: TAGS,
-    routePath: handlerName,
-    httpMethod: 'GET',
-    decoratorName: 'Get',
-    lineNumber: 2,
-    prefix: 'tags',
-    handlerName,
-    handlerFilePath: BASE,
-    handlerRange: rangeOf(snippet),
-  });
-  const routeId = (handlerName: string): string =>
-    generateId('Route', routeNodeKey('GET', `/tags/${handlerName}`));
-
-  it('reads the keys within the range of the base method and keeps the route in the controller file', async () => {
-    const summaryId = `Method:${BASE}:ReadOnlyController.summary`;
-    const { graph } = await runRoutesPhase({
-      files,
-      handlerNode: { id: summaryId, label: 'Method', filePath: BASE, lines: [2, 4] },
-      routeHandlerSymbols: new Map([[routeNodeKey('GET', '/tags/summary'), summaryId]]),
-      decoratorRoutes: [inherited('summary', SUMMARY)],
-    });
-
-    const route = graph.getNode(routeId('summary'));
-    expect(route?.properties.responseKeys).toEqual(['items', 'total']);
-    expect(route?.properties.filePath).toBe(TAGS);
-    expect(handlesRouteSources(graph, routeId('summary')).sort()).toEqual(
-      [generateId('File', TAGS), summaryId].sort(),
-    );
-  });
-
-  it('reads each controller and declaring file once for multiple inherited routes', async () => {
-    const readFile = vi.spyOn(fs, 'readFile');
-    try {
-      const { repoPath } = await runRoutesPhase({
-        files,
-        routeHandlerSymbols: new Map(),
-        decoratorRoutes: [inherited('first', FIRST), inherited('second', SECOND)],
-      });
-      const paths = readFile.mock.calls.map(([file]) => file);
-      for (const file of [BASE, TAGS]) {
-        expect(
-          paths.filter((input) => input === path.join(repoPath, file)),
-          file,
-        ).toHaveLength(1);
-      }
-    } finally {
-      readFile.mockRestore();
-    }
-  });
-
-  it('reads each body and its controller middleware once across repeated inherited routes', async () => {
-    const aliases = Array.from({ length: 16 }, (_, i) => ({
-      ...inherited('first', FIRST),
-      routePath: 'alias-' + i,
-    }));
-    const routes = [...aliases, inherited('second', SECOND)];
-    const shapeReads = vi.spyOn(responseShapes, 'extractResponseShapes');
-    const middlewareReads = vi.spyOn(middleware, 'extractMiddlewareChain');
-    const splits = vi.spyOn(String.prototype, 'split');
-    try {
-      const { graph } = await runRoutesPhase({
-        files,
-        routeHandlerSymbols: new Map(),
-        decoratorRoutes: routes,
-      });
-      expect(
-        splits.mock.contexts.filter((source) => String(source) === BASE_SOURCE).length,
-      ).toBeLessThanOrEqual(1);
-      expect(shapeReads.mock.calls.map(([body]) => body)).toEqual([FIRST, SECOND]);
-      expect(middlewareReads.mock.calls).toEqual([[TAGS_SOURCE]]);
-      expect(graph.getNode(routeId('alias-0'))?.properties.responseKeys).toEqual(['firstKey']);
-      expect(graph.getNode(routeId('alias-0'))?.properties.responseKeys).not.toBe(
-        graph.getNode(routeId('alias-1'))?.properties.responseKeys,
-      );
-    } finally {
-      splits.mockRestore();
-      middlewareReads.mockRestore();
-      shapeReads.mockRestore();
-    }
-  });
-
-  it('gives each of two handlers on one line the keys of its own body', async () => {
-    // No symbol is resolved here: the range alone says where each body is.
-    const { graph } = await runRoutesPhase({
-      files,
-      routeHandlerSymbols: new Map(),
-      decoratorRoutes: [inherited('first', FIRST), inherited('second', SECOND)],
-    });
-
-    expect({
-      first: graph.getNode(routeId('first'))?.properties.responseKeys,
-      second: graph.getNode(routeId('second'))?.properties.responseKeys,
-    }).toEqual({ first: ['firstKey'], second: ['secondKey'] });
-  });
-
-  it('uses a direct handler range in its own file when the method symbol is unresolved', async () => {
-    const direct = (name: string, snippet: string) => ({
-      ...inherited(name, snippet),
-      filePath: BASE,
-      handlerFilePath: undefined,
-    });
-    const { graph } = await runRoutesPhase({
-      files,
-      routeHandlerSymbols: new Map(),
-      decoratorRoutes: [direct('first', FIRST), direct('second', SECOND)],
-    });
-    expect(graph.getNode(routeId('first'))?.properties.responseKeys).toEqual(['firstKey']);
-    expect(graph.getNode(routeId('second'))?.properties.responseKeys).toEqual(['secondKey']);
-    expect(handlesRouteSources(graph, routeId('first'))).toEqual([generateId('File', BASE)]);
-  });
-
-  it('records no response shape when the file of the base method cannot be read', async () => {
-    // The controller's file answers its own route with other keys. Borrowed
-    // for the inherited route, they would describe a handler that is not its.
-    const { graph } = await runRoutesPhase({
-      files: { [TAGS]: TAGS_SOURCE },
-      routeHandlerSymbols: new Map(),
-      decoratorRoutes: [inherited('summary', SUMMARY)],
-    });
-
-    const route = graph.getNode(routeId('summary'));
-    expect(route?.properties.filePath).toBe(TAGS);
-    expect(route?.properties).not.toHaveProperty('responseKeys');
   });
 });

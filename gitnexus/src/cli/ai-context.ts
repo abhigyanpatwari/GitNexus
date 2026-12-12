@@ -6,7 +6,6 @@
  * CLAUDE.md is for Claude Code which only reads that file.
  */
 
-import { fromMarkdown } from 'mdast-util-from-markdown';
 import { GITNEXUS_DIR } from '../storage/storage-constants.js';
 import { storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import fs from 'fs/promises';
@@ -16,14 +15,7 @@ import { type GeneratedSkillInfo } from './generated-skill.js';
 import { STANDARD_SKILL_CATALOG } from './standard-skills.js';
 import { isEnoent } from './editor-targets.js';
 import { selectedInstructionFiles, type InstructionFile } from './analyze-options.js';
-import {
-  MCP_REPO_SELECTOR,
-  regressionReviewGuidance,
-  renderToolUsagePolicy,
-} from '../mcp/tool-usage-policy.js';
 import { logger } from '../core/logger.js';
-
-export { markdownSafeBranch } from '../mcp/tool-usage-policy.js';
 
 // ESM equivalent of __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -63,13 +55,9 @@ export interface AIContextOptions {
 
 const GITNEXUS_START_MARKER = '<!-- gitnexus:start -->';
 const GITNEXUS_END_MARKER = '<!-- gitnexus:end -->';
-// Recognize literal asterisks in registry aliases before the generated suffix.
-// Plain names also work with custom text after the bold header in lean blocks.
-// The optional counts can wrap across Markdown lines.
+// Matches the template and lean headers, including wrapped Markdown counts.
 const STATS_LINE_PATTERN =
-  /^((?:This project is )?(?:Indexed as|indexed by GitNexus as)) (\*\*[^\r\n]+?\*\*(?=[ \t(]|[.!?;:](?:\s|$)|$))/u;
-const STATS_COUNTS_PATTERN =
-  /^\s+\(\d+\s+symbols,\s+\d+\s+relationships,\s+\d+\s+execution\s+flows\)/u;
+  /^((?:This project is )?(?:Indexed as|indexed by GitNexus as)) (\*\*[^*\n]+\*\*)(\s+\(\d+\s+symbols,\s+\d+\s+relationships,\s+\d+\s+execution\s+flows\))?/m;
 
 /**
  * Find the index of a section marker that occupies its own line.
@@ -132,6 +120,25 @@ async function findGroupsContainingRegistryName(registryName: string): Promise<s
   return hits;
 }
 
+/**
+ * Strip backticks from a branch name before it is embedded in a Markdown
+ * inline-code span (#1996 tri-review P1). validateBranchName already rejects
+ * backticks for CLI/config/auto-detect inputs; this is the last-line defense at
+ * the generation sink so the embedding is provably safe regardless of caller.
+ */
+export function markdownSafeBranch(branch: string): string {
+  return branch.replace(/`/g, '');
+}
+
+function regressionReviewGuidance(defaultBranch: string, runner?: string): string {
+  const safeBranch = markdownSafeBranch(defaultBranch);
+  const target = JSON.stringify(safeBranch);
+  const cliFallback = runner
+    ? ` or \`${runner} detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .\``
+    : '';
+  return `For regression review, fetch target branch ${target} from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>"})\`${cliFallback}.`;
+}
+
 /** Options for {@link generateGitNexusContent} (collapsed from positional
  *  params, #2188 review — six `undefined`s to reach `hasPdg` was the smell). */
 export interface GitNexusContentOptions {
@@ -148,12 +155,15 @@ export interface GitNexusContentOptions {
   runnerPath?: string;
   /** Default target branch for the regression-review guidance (#243, #3509).
    *  This is a target hint only: compare scope must receive the exact merge-base
-   *  SHA, never the moving branch tip. The shared policy quotes the branch
-   *  name in prose after removing backticks with `markdownSafeBranch`. */
+   *  SHA, never the moving branch tip. The value is embedded inside a
+   *  Markdown inline-code span: validateBranchName rejects backticks upstream,
+   *  and `markdownSafeBranch` strips any remaining backtick here as defense in
+   *  depth, so JSON.stringify's quote/escape handling is sufficient and the
+   *  branch cannot break out of the span (#1996 tri-review P1). */
   defaultBranch?: string;
-  /** Whether the index was built with `--pdg` (#2086 M6). Gates the `pdg_query`
-   *  line in the shared policy — false (default) omits it, so a non-pdg index
-   *  doesn't advertise a tool that only returns a "no PDG layer" note. */
+  /** Whether the index was built with `--pdg` (#2086 M6). Gates the pdg_query
+   *  line below — false (default) omits it, so a non-pdg index doesn't advertise
+   *  a tool that only returns a "no PDG layer" note. */
   hasPdg?: boolean;
   /** Whether Route nodes may carry Spring Actuator runtime evidence. */
   hasSpringActuator?: boolean;
@@ -168,13 +178,6 @@ function retainedCommunitySkillRows(section: string, noStats?: boolean): string 
     .map((row) => (noStats ? row.replace(/ \(\d+ symbols\)(?=[ \t]*\|)/, '') : row))
     .join('\n');
 }
-
-const LEGACY_MCP_PATH_SELECTOR = '"<path>"';
-const LEGACY_MCP_PATH_GUIDANCE = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
-const LEGACY_MCP_REPO_GUIDANCE =
-  '> For MCP `<repo>`, find the intended repo via `list_repos` on the active server: absolute checkout path locally, `owner/repo@branch` or ID on Hub.';
-const MCP_CHECKOUT_GUIDANCE =
-  '> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path; Hub `owner/repo@branch` or ID). Local MCP/CLI only: scope and merge-base examples. Hub `detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})` uses listed files, not a Git diff.';
 
 export function generateGitNexusContent(
   projectName: string,
@@ -210,9 +213,6 @@ export function generateGitNexusContent(
         .map((skill) => `| ${skill.agentTableTask} | \`.claude/skills/${skill.name}/SKILL.md\` |`)
         .join('\n');
 
-  // The guide skill is part of that install, so it is named only when skills are present.
-  const guidePointer = skipSkills ? ' are also available' : ': see `gitnexus-guide`';
-
   const tableBody = [standardSkillsRows, generatedRows].filter(Boolean).join('\n');
   const skillsTable = tableBody
     ? `| Task | Read this skill file |
@@ -232,7 +232,8 @@ ${tableBody}`
   // bun-only machine has no npm, npx or pnpm at all, and the npx-only note left
   // it with a bootstrap command it could not run.
   const bootstrapNote =
-    'No runner? `npx`, `bunx`, or `pnpm dlx`: `bunx gitnexus@latest analyze` (#1939).';
+    `No \`${runnerPath}\`? Bootstrap with \`npx\`, \`bunx\`, or \`pnpm dlx\`; ` +
+    'e.g. `bunx gitnexus@latest analyze` (#1939).';
 
   // This block is injected into every user's repo and its total size is capped
   // by test (ai-context.test.ts, #856) — a new bullet or clause has to be paid
@@ -251,28 +252,50 @@ ${tableBody}`
 This project is indexed by GitNexus as **${projectName}**${noStats ? '' : ` (${stats.nodes || 0} symbols, ${stats.edges || 0} relationships, ${stats.processes || 0} execution flows)`}.
 
 > Index stale? Run \`${runner} analyze --index-only\`. ${bootstrapNote}
-> Check staleness.status and branch/lastCommit when present. Re-index only if behind or diverged.
-${MCP_CHECKOUT_GUIDANCE}
+> On query/context/impact/cypher object results, read staleness.status and branch/lastCommit. Re-analyze only for behind or diverged — current is clone HEAD, not main.
 
-${renderToolUsagePolicy({ runner, defaultBranch, hasPdg, hasSpringActuator })}
+## Always Do
+
+- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream"})\` or \`${runner} impact "symbolName" --direction upstream --repo .\`; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.${
+    hasPdg
+      ? ` For unified PDG impact, add \`mode: "pdg"\` with optional \`line: <N>\` — it returns statement-level \`affectedStatements\` over CDG + REACHING_DEF and inter-procedural symbols in \`interproceduralByDepth\`/\`byDepth\`; no-layer/degraded PDG results are UNKNOWN-risk notes (\`--pdg\` layer). CLI equivalent: \`${runner} impact "symbolName" --direction upstream --mode pdg --line <N> --repo .\`.`
+      : ''
+  }
+- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all"})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner)}
+- MUST warn on HIGH/CRITICAL \`risk\` pre-edit; never use \`riskSharedAxes\` to waive a HIGH/CRITICAL \`risk\` warning. Compare File/symbol: MCP File omits axes; Graph-RAG expands File.
+- **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** An empty caller set is not evidence the symbol is unused — it can also mean the callers are not resolvable by the index (plain-object property access, dynamic dispatch, cross-language calls). \`impact\` pairs \`UNKNOWN\` with a \`riskNote\` saying so. Confirm with a text search before treating the symbol as safe to change or delete; do not proceed on the strength of a zero.
+- **MUST use \`query({search_query: "concept"})\` for concepts/flows, \`context({name: "symbolName"})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
+    hasSpringActuator
+      ? '\n- Spring Actuator runtime evidence is enabled. A Route is authoritative only when `runtimeConfirmed === true`; `runtimeSource` is provenance and may also describe conflicts. Snapshot values are never persisted.'
+      : ''
+  }
+- For security review, \`explain({target: "fileOrSymbol"})\` lists taint findings (source→sink flows; needs \`analyze --pdg\`).${
+    hasPdg
+      ? `\n- For control/data dependence, \`pdg_query({mode: "controls", target: "fileOrSymbol"})\` answers "under what condition does X run?" (CDG, incl. guard clauses) and \`pdg_query({mode: "flows", target, variable})\` traces "where does variable Y flow?" (REACHING_DEF). \`--pdg\` layer.`
+      : ''
+  }
+
+## Never Do
+
+- NEVER edit code/config/tests without MCP/CLI impact.
+- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis, and never read \`UNKNOWN\` as an all-clear — it means the walk could not answer, which is the one verdict that requires confirming by other means.
+- NEVER rename symbols with find-and-replace — use \`rename\` with \`dry_run: true\`, review semantic spans and coverage, then apply with \`dry_run: false\` and its \`plan_token\`.
+- NEVER commit before MCP/CLI graph change analysis.
 
 ## Resources
 
 | Resource | Use for |
 | --- | --- |
-| \`gitnexus://repo/${projectName}/context\` | Overview and index freshness |
+| \`gitnexus://repo/${projectName}/context\` | Codebase overview, check index freshness |
 | \`gitnexus://repo/${projectName}/clusters\` | All functional areas |
 | \`gitnexus://repo/${projectName}/processes\` | All execution flows |
-| \`gitnexus://repo/${projectName}/process/{processName}\` | Step-by-step execution trace |
-| \`gitnexus://repo/${projectName}/schema\` | Graph schema for Cypher |
-
-\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs${guidePointer}.
+| \`gitnexus://repo/${projectName}/process/{name}\` | Step-by-step execution trace |
 
 ${
   groupNames && groupNames.length > 0
     ? `## Cross-Repo Groups
 
-This repository is listed under GitNexus **group(s): ${groupNames.join(', ')}** (see \`~/.gitnexus/groups/\`). For cross-repo analysis, use MCP tools \`impact\`, \`query\`, and \`context\` with \`repo\` set to \`@<groupName>\` or \`@<groupName>/<memberPath>\` (paths match keys in that group’s \`group.yaml\`). Use \`group_list\` / \`group_sync\` for membership and sync. From the project root: \`${runner} group list\`, \`${runner} group sync <name>\`, \`${runner} group impact <name> --target <symbol> --repo <group-path>\` (the \`${runnerPath}\` path is repo-root-relative). **Warning:** \`group sync\` / \`group_sync\` writes the group's contract registry.
+This repository is listed under GitNexus **group(s): ${groupNames.join(', ')}** (see \`~/.gitnexus/groups/\`). For cross-repo analysis, use MCP tools \`impact\`, \`query\`, and \`context\` with \`repo\` set to \`@<groupName>\` or \`@<groupName>/<memberPath>\` (paths match keys in that group’s \`group.yaml\`). Use \`group_list\` / \`group_sync\` for membership and sync. From the project root: \`${runner} group list\`, \`${runner} group sync <name>\`, \`${runner} group impact <name> --target <symbol> --repo <group-path>\` (the \`${runnerPath}\` path is repo-root-relative).
 
 `
     : ''
@@ -411,417 +434,6 @@ function stripVolatileCounts(section: string): string {
     .replace(/ \(\d+ symbols\)/g, ' (<count>)');
 }
 
-const LEGACY_MCP_INTRO = /^> For repo-scoped MCP calls, pass `repo: ("(?:[^"\\`]|\\.)*")`\./;
-const MCP_CALL_TAIL = /^(?:, repo: ("(?:[^"\\`]|\\.)*"))?\}\)`/;
-const GENERATED_MCP_EXAMPLES = [
-  [
-    '- **MUST run impact before code/config/test edits.** Use `impact(',
-    ['`impact({target: "symbolName", direction: "upstream"'],
-  ],
-  [
-    '- **MUST analyze changes before commit.** Run `detect_changes(',
-    [
-      '`detect_changes({scope: "all"',
-      'pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>"',
-    ],
-  ],
-  [
-    '- **MUST use `query(',
-    ['`query({search_query: "concept"', 'for concepts/flows, `context({name: "symbolName"'],
-  ],
-  ['- For security review, `explain(', ['`explain({target: "fileOrSymbol"']],
-  ['- `explain(', ['`explain({target: "fileOrSymbol"']],
-  [
-    '- For control/data dependence, `pdg_query(',
-    [
-      '`pdg_query({mode: "controls", target: "fileOrSymbol"',
-      'and `pdg_query({mode: "flows", target, variable',
-    ],
-  ],
-] as const;
-
-const STANDALONE_COMPARE_ARGUMENTS = [
-  'to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>"',
-];
-
-function generatedMcpArguments(line: string): readonly string[] {
-  const example = GENERATED_MCP_EXAMPLES.find(([prefix]) => line.startsWith(prefix));
-  return example?.[1] ?? (GENERATED_REVIEW_LINE.test(line) ? STANDALONE_COMPARE_ARGUMENTS : []);
-}
-
-type LineKind = 'prose' | 'list' | 'quote';
-type MarkdownRoot = ReturnType<typeof fromMarkdown>;
-type MarkdownNode = MarkdownRoot | MarkdownRoot['children'][number];
-
-type AllowInstructionParagraph = (node: MarkdownNode, kind: LineKind) => void;
-
-function visitQuoteParagraphs(
-  block: Extract<MarkdownNode, { type: 'blockquote' }>,
-  allow: AllowInstructionParagraph,
-): void {
-  for (const child of block.children) {
-    if (child.type === 'paragraph') allow(child, 'quote');
-  }
-}
-
-function visitListOpenings(
-  block: Extract<MarkdownNode, { type: 'list' }>,
-  allow: AllowInstructionParagraph,
-): void {
-  for (const item of block.children) {
-    const first = item.children[0];
-    if (first?.type === 'paragraph' && first.position?.start.line === item.position?.start.line) {
-      allow(first, 'list');
-    }
-  }
-}
-
-function instructionLineKinds(tree: MarkdownRoot): Map<number, LineKind> {
-  const lines = new Map<number, LineKind>();
-  function allowParagraph(node: MarkdownNode, kind: LineKind): void {
-    const position = node.position;
-    if (!position) return;
-    const last = kind === 'list' ? position.start.line : position.end.line;
-    for (let n = position.start.line; n <= last; n++) lines.set(n, kind);
-  }
-  // Generated examples are ordinary paragraphs, top-level list-item openings
-  // or explicitly marked introductory quotes. Lazy continuations of a custom
-  // list or quotation retain that container even when their source has no marker.
-  for (const block of tree.children) {
-    if (block.type === 'paragraph') allowParagraph(block, 'prose');
-    if (block.type === 'blockquote') visitQuoteParagraphs(block, allowParagraph);
-    if (block.type === 'list') visitListOpenings(block, allowParagraph);
-  }
-  return lines;
-}
-
-function literalRangeEnd(node: MarkdownNode, section: string, end: number): number {
-  if (node.type !== 'html' || !node.value.startsWith('<!--')) return end;
-  // A CommonMark HTML block ends on the line containing the first close,
-  // but the raw HTML can start another comment on that line.
-  const close = node.value.lastIndexOf('-->');
-  if (close < 0 || !/^[^<]*<!--/.test(node.value.slice(close + 3))) return end;
-  const nextClose = section.indexOf('-->', end);
-  return nextClose === -1 ? section.length : nextClose + 3;
-}
-
-function instructionLiteralRanges(tree: MarkdownRoot, section: string) {
-  const literals: { start: number; end: number }[] = [];
-  function collect(node: MarkdownNode, inline = false): void {
-    const position = node.position;
-    const isLiteral =
-      node.type === 'code' ||
-      node.type === 'html' ||
-      (inline && node.type !== 'text' && position?.start.line !== position?.end.line);
-    const start = position?.start.offset;
-    const end = position?.end.offset;
-    if (isLiteral && start !== undefined && end !== undefined) {
-      literals.push({ start, end: literalRangeEnd(node, section, end) });
-      return;
-    }
-    // One-line code spans may contain the stock MCP example itself.
-    if ('children' in node) {
-      for (const child of node.children) collect(child, inline || node.type === 'paragraph');
-    }
-  }
-  collect(tree);
-  return literals;
-}
-
-function canRewriteInstruction(kind: LineKind | undefined, line: string): boolean {
-  if (!line) return false;
-  if (kind === 'quote') return line.startsWith('> ');
-  if (kind === 'list') return line.startsWith('- ');
-  return kind === 'prose';
-}
-
-/** Visit generated instruction candidates without changing other Markdown bytes. */
-function mapInstructionProse(
-  section: string,
-  update: (line: string, offset: number) => string,
-): string {
-  const tree = fromMarkdown(section);
-  const lines = instructionLineKinds(tree);
-  const literals = instructionLiteralRanges(tree, section);
-  const parts = section.split(/(\r\n|[\r\n])/);
-  let offset = 0;
-  let next = 0;
-  for (let i = 0; i < parts.length; i += 2) {
-    const line = parts[i];
-    const start = offset;
-    offset += line.length + (parts[i + 1]?.length ?? 0);
-    if (!canRewriteInstruction(lines.get(i / 2 + 1), line)) continue;
-    while (next < literals.length && literals[next].end <= start) next++;
-    const literal = literals[next];
-    const editable = literal ? Math.max(0, literal.start - start) : line.length;
-    // A fragment after a literal never starts a stock instruction.
-    if (editable) parts[i] = update(line.slice(0, editable), start) + line.slice(editable);
-  }
-  return parts.join('');
-}
-
-// A kept header can spell a checkout name and an author note in exactly the same
-// Markdown bytes. Save the witnessed name only when a portable selector would
-// remove the evidence needed to distinguish them on a subsequent refresh.
-const RETAINED_HEADER_NAME =
-  /\r?\n<!-- gitnexus:header-name ([A-Za-z0-9+/]+={0,2}) -->(?=\r?\n<!-- gitnexus:end -->$)/;
-
-function rememberHeaderName(section: string, name: string): string {
-  const encoded = Buffer.from(name, 'utf8').toString('base64');
-  return section
-    .replace(RETAINED_HEADER_NAME, '')
-    .replace(
-      /(\r?\n)(<!-- gitnexus:end -->)$/,
-      (_match, eol, end) => `${eol}<!-- gitnexus:header-name ${encoded} -->${eol}${end}`,
-    );
-}
-
-function extendHeaderFromText(
-  source: string,
-  start: number,
-  stop: number,
-  initial: string,
-  boundary: RegExp,
-): string {
-  let project = initial;
-  for (const stars of source.slice(start, stop).matchAll(/\*{2,}/gu)) {
-    if (/^[.!?;:(]/u.test(source.slice(project.length).trimStart())) break;
-    const at = start + stars.index;
-    const end = at + stars[0].length;
-    if (at < project.length || !/[^\s\\/]/u.test(source[at - 1])) continue;
-    if (boundary.test(source.slice(end))) project = source.slice(0, end);
-  }
-  return project;
-}
-
-function unmatchedHeaderProject(source: string, initial: string, boundary: RegExp): string {
-  let project = initial;
-  // An unmatched closing delimiter belongs to the literal name. An opening
-  // delimiter, e.g. "and keep **this note**", belongs to the user's prose.
-  const paragraph = fromMarkdown(source).children[0];
-  if (paragraph?.type !== 'paragraph') return initial;
-  for (const child of paragraph.children) {
-    if (child.type !== 'text') continue;
-    const start = child.position?.start.offset;
-    const stop = child.position?.end.offset;
-    if (start === undefined || stop === undefined) continue;
-    project = extendHeaderFromText(source, start, stop, project, boundary);
-  }
-  return project;
-}
-
-/** Old headers wrote registry names literally between stars, including names containing **. */
-function headerProject(source: string, initial: string, section: string) {
-  if (!source.slice(initial.length).includes('**')) return { project: initial, remember: false };
-  const boundary = /^(?:[ \t(]|[.!?;:](?:\s|$)|$)/u;
-  const matchesHeader = (candidate: string) =>
-    source.startsWith(candidate) && boundary.test(source.slice(candidate.length));
-  const recorded = RETAINED_HEADER_NAME.exec(section)?.[1];
-  if (recorded) {
-    const project = '**' + Buffer.from(recorded, 'base64').toString('utf8') + '**';
-    if (matchesHeader(project)) return { project, remember: true };
-  }
-  const project = unmatchedHeaderProject(source, initial, boundary);
-  // A serialized stock selector retains the exact spelling even if the
-  // name contains balanced emphasis. An explicit sibling only qualifies if
-  // its complete literal also matches the header, including its boundary.
-  let witnessed: string | undefined;
-  let hasPortable = false;
-  const consider = (literal: string | undefined) => {
-    if (!literal) return;
-    try {
-      const name = JSON.parse(literal) as string;
-      if (literal === LEGACY_MCP_PATH_SELECTOR || literal === MCP_REPO_SELECTOR) {
-        hasPortable = true;
-        return;
-      }
-      const candidate = '**' + name + '**';
-      if (matchesHeader(candidate) && candidate.length > (witnessed?.length ?? 0))
-        witnessed = candidate;
-    } catch {
-      // A manually edited non-JSON value cannot establish the previous alias.
-    }
-  };
-  mapInstructionProse(section, (line) => {
-    consider(LEGACY_MCP_INTRO.exec(line)?.[1]);
-    for (const args of generatedMcpArguments(line)) {
-      const start = line.indexOf(args);
-      if (start !== -1) consider(MCP_CALL_TAIL.exec(line.slice(start + args.length))?.[1]);
-    }
-    return line;
-  });
-  // A portable example has already lost its old name. Any shorter literal
-  // still present can be an explicitly selected sibling of that checkout.
-  if (hasPortable && witnessed === initial && project !== initial) witnessed = undefined;
-  return {
-    project: witnessed ?? project,
-    remember: witnessed !== undefined && (witnessed !== initial || witnessed !== project),
-  };
-}
-
-/** The counts can wrap; match their original spelling starting at the first live header. */
-function instructionHeader(section: string) {
-  let header:
-    | {
-        match: [string, string, string, string | undefined];
-        before: string;
-        after: string;
-        remember: boolean;
-      }
-    | undefined;
-  mapInstructionProse(section, (line, offset) => {
-    const match = !header && STATS_LINE_PATTERN.exec(line);
-    if (match) {
-      const prefix = match[1];
-      const { project, remember } = headerProject(line.slice(prefix.length + 1), match[2], section);
-      const projectEnd = offset + prefix.length + 1 + project.length;
-      const counts = STATS_COUNTS_PATTERN.exec(section.slice(projectEnd))?.[0];
-      const end = projectEnd + (counts?.length ?? 0);
-      header = {
-        remember,
-        match: [section.slice(offset, end), prefix, project, counts],
-        before: section.slice(0, offset),
-        after: section.slice(end),
-      };
-    }
-    return line;
-  });
-  return header;
-}
-
-function hasCheckoutGuidance(section: string, guidance = MCP_CHECKOUT_GUIDANCE): boolean {
-  let found = false;
-  mapInstructionProse(section, (line) => {
-    found ||= line.startsWith(guidance);
-    return line;
-  });
-  return found;
-}
-
-/** Preserve explicitly selected siblings and groups in kept instructions. */
-function portableMcpSelector(
-  selector: string | undefined,
-  previousName: string | undefined,
-): string {
-  if (selector === undefined || selector === LEGACY_MCP_PATH_SELECTOR) return MCP_REPO_SELECTOR;
-  if (previousName === undefined) return selector;
-  try {
-    return JSON.parse(selector) === previousName ? MCP_REPO_SELECTOR : selector;
-  } catch {
-    return selector;
-  }
-}
-
-/** Return only the stock prefix, leaving adjacent custom notes untouched. */
-function legacyMcpIntroduction(line: string, previousName: string | undefined): string | undefined {
-  if (line.startsWith(LEGACY_MCP_REPO_GUIDANCE)) return LEGACY_MCP_REPO_GUIDANCE;
-  if (line.startsWith(LEGACY_MCP_PATH_GUIDANCE)) return LEGACY_MCP_PATH_GUIDANCE;
-  const match = LEGACY_MCP_INTRO.exec(line);
-  return match && portableMcpSelector(match[1], previousName) === MCP_REPO_SELECTOR
-    ? match[0]
-    : undefined;
-}
-
-/** Upgrade stock examples without replacing the surrounding kept block. */
-function refreshKeptMcpSelectors(section: string, previousName: string | undefined): string {
-  let needsGuidance = true;
-  mapInstructionProse(section, (line) => {
-    if (line.startsWith(MCP_CHECKOUT_GUIDANCE) || legacyMcpIntroduction(line, previousName)) {
-      needsGuidance = false;
-    }
-    return line;
-  });
-
-  let hasStandalone = false;
-  const migrated = mapInstructionProse(section, (line) => {
-    const legacy = legacyMcpIntroduction(line, previousName);
-    if (legacy) return MCP_CHECKOUT_GUIDANCE + line.slice(legacy.length);
-    let hasStockCall = false;
-    const argumentsToCheck = generatedMcpArguments(line);
-    for (const args of argumentsToCheck) {
-      const callStart = line.indexOf(args);
-      if (callStart < 0) continue;
-      const tailStart = callStart + args.length;
-      const tail = MCP_CALL_TAIL.exec(line.slice(tailStart));
-      if (!tail || portableMcpSelector(tail[1], previousName) !== MCP_REPO_SELECTOR) continue;
-      hasStockCall = true;
-      line = `${line.slice(0, tailStart)}, repo: ${MCP_REPO_SELECTOR}})\`${line.slice(tailStart + tail[0].length)}`;
-    }
-    if (!hasStockCall || !needsGuidance) return line;
-    if (argumentsToCheck === STANDALONE_COMPARE_ARGUMENTS) {
-      hasStandalone = true;
-      return line;
-    }
-    needsGuidance = false;
-    const eol = section.includes('\r\n') ? '\r\n' : '\n';
-    return [MCP_CHECKOUT_GUIDANCE, '', line].join(eol);
-  });
-  return hasStandalone && needsGuidance ? prependCheckoutGuidance(migrated) : migrated;
-}
-
-function prependCheckoutGuidance(section: string): string {
-  return section.replace(
-    /^(<!-- gitnexus:start -->)(\r?\n)/,
-    (_match, marker, eol) => `${marker}${eol}${MCP_CHECKOUT_GUIDANCE}${eol}`,
-  );
-}
-
-// Only generated review line shapes can replace the stock sentence. Prose in
-// quote/list containers and indented examples has a different line prefix.
-const GENERATED_REVIEW_LINE =
-  /^(?:- \*\*MUST analyze changes before commit\.\*\*|For regression review\b|(?:For )?target branch\b|Regression base:|- run detect_changes\()/;
-
-const MERGE_BASE_INTROS = [
-  /(?:For (?:regression review of )?)?target branch "(?:[^"\\]|\\.)*": `git fetch origin -- [^`\n]+`; pass `git merge-base [^`\n]+ HEAD`'s SHA/,
-  /Regression base: (?:PR GitHub `baseRefOid`\/`headRefOid`|exact PR base\/head commits from host metadata); target branch "(?:[^"\\]|\\.)*" via tracking remote\. Fetch both; pass merge-base SHA/,
-  /For regression review, fetch target branch "(?:[^"\\]|\\.)*" from its remote; compute its merge base with the reviewed HEAD and pass that SHA/,
-];
-const MERGE_BASE_CALL =
-  /^ to `detect_changes\(\{scope: "compare", base_ref: "<merge-base SHA>"(?:, repo: ("(?:[^"\\`]|\\.)*"))?\}\)`/;
-const MERGE_BASE_CLI =
-  /^ or `([^`\n]+?) detect-changes --scope compare --base-ref "<merge-base SHA>" --repo \.`/;
-
-function replaceFirstMergeBaseReview(
-  block: string,
-  replacement: (selector?: string, runner?: string) => string,
-): string | undefined {
-  let found = false;
-  const updated = mapInstructionProse(block, (line) => {
-    if (found || !GENERATED_REVIEW_LINE.test(line)) return line;
-    for (const pattern of MERGE_BASE_INTROS) {
-      const intro = pattern.exec(line);
-      if (!intro) continue;
-      const introEnd = intro.index + intro[0].length;
-      const call = MERGE_BASE_CALL.exec(line.slice(introEnd));
-      if (!call) continue;
-      let end = introEnd + call[0].length;
-      const cli = MERGE_BASE_CLI.exec(line.slice(end));
-      end += cli?.[0].length ?? 0;
-      if (line[end] !== '.') continue;
-      found = true;
-      return line.slice(0, intro.index) + replacement(call[1], cli?.[1]) + line.slice(end + 1);
-    }
-    return line;
-  });
-  return found ? updated : undefined;
-}
-
-function replaceFirstInstructionLine(
-  block: string,
-  pattern: RegExp,
-  replacement: (match: string, ...captures: string[]) => string,
-): string | undefined {
-  let found = false;
-  const updated = mapInstructionProse(block, (line) => {
-    if (found || !GENERATED_REVIEW_LINE.test(line)) return line;
-    return line.replace(pattern, (match, ...captures) => {
-      found = true;
-      return replacement(match, ...captures);
-    });
-  });
-  return found ? updated : undefined;
-}
-
 /**
  * Create or update GitNexus section in a file
  * - If file doesn't exist: create with GitNexus content
@@ -887,7 +499,7 @@ async function upsertGitNexusSection(
     );
 
     // If the existing section contains <!-- gitnexus:keep -->, preserve the user's
-    // custom layout while refreshing the stats line and generated MCP selectors.
+    // custom layout and only update the stats line (node/edge/flow counts).
     // This lets teams trim the verbose default template to a lean format without
     // having it overwritten on every `gitnexus analyze`.
     //
@@ -915,29 +527,31 @@ async function upsertGitNexusSection(
       // The parenthetical is optional so a count-free line left by a prior
       // --no-stats run still matches — letting the name refresh, and letting
       // counts return if --no-stats is later dropped.
-      const header = instructionHeader(existingSection);
-      let updatedSection = existingSection;
+      const statsMatch = existingSection.match(STATS_LINE_PATTERN);
 
-      if (header) {
-        const statsPrefix = header.match[1];
-        const customParenthetical = !header.match[3] && /^\s*\(/.test(header.after);
+      if (statsMatch) {
+        const statsPrefix = statsMatch[1];
+        const customParenthetical =
+          !statsMatch[3] &&
+          /^\s*\(/.test(existingSection.slice(statsMatch.index! + statsMatch[0].length));
         const statsLine =
           noStats || customParenthetical
             ? `${statsPrefix} **${projectName}**`
             : `${statsPrefix} **${projectName}** (${newStatsInner})`;
-        updatedSection = header.before + statsLine + header.after;
+        const updatedSection = existingSection.replace(STATS_LINE_PATTERN, () => statsLine);
+        // Background refreshes preserve count-only changes in lean blocks (#2907).
+        if (comparable(updatedSection) === comparable(existingSection)) {
+          return repairLineEndings();
+        }
+        const before = existingContent.substring(0, startIdx);
+        const after = existingContent.substring(endIdx + GITNEXUS_END_MARKER.length);
+        await writeWithLineEnding(filePath, before + updatedSection + after, eol);
+        return 'updated';
       }
-      const previousName = header?.match[2].slice(2, -2);
-      updatedSection = refreshKeptMcpSelectors(updatedSection, previousName);
-      if (header?.remember) updatedSection = rememberHeaderName(updatedSection, projectName);
-      // Background refreshes preserve count-only changes in lean blocks (#2907).
-      if (comparable(updatedSection) === comparable(existingSection)) {
-        return repairLineEndings();
-      }
-      const before = existingContent.substring(0, startIdx);
-      const after = existingContent.substring(endIdx + GITNEXUS_END_MARKER.length);
-      await writeWithLineEnding(filePath, before + updatedSection + after, eol);
-      return 'updated';
+      // Keep marker present but no stats line matched. Section is preserved
+      // unchanged on disk; return a distinct status so callers/CLI output
+      // don't mis-report this as 'updated' (which would imply a write).
+      return repairLineEndings();
     }
 
     // No keep marker — replace existing section with full verbose content,
@@ -1286,9 +900,11 @@ export async function generateAIContextFiles(
  * block — including community-skill rows written by a prior `--skills` run —
  * rather than regenerating (which would drop those rows on a no-`--skills` run).
  *
- * Legacy branch-tip guidance and generated calls tied to a former checkout
- * alias are migrated together. Missing files and unrecognized lines are
- * skipped. A routine up-to-date run writes only when the instructions change.
+ * Legacy blocks that passed the branch tip as `base_ref` are migrated to the
+ * merge-base guidance at the same time. Best-effort: missing files, a
+ * missing/blank block, or a block with no generated regression sentence are
+ * silently skipped. Writes
+ * only when the value actually changes, so a routine up-to-date run is a no-op.
  */
 export async function refreshBaseRefLine(
   repoPath: string,
@@ -1312,44 +928,37 @@ export async function refreshBaseRefLine(
     if (endIdx === -1 || endIdx <= startIdx) continue;
     const blockEnd = endIdx + GITNEXUS_END_MARKER.length;
     const block = content.substring(startIdx, blockEnd);
-    // Use the managed header as evidence of the former generated alias.
-    // Explicit cross-repo references and blocks without a header stay scoped as written.
-    const header = instructionHeader(block);
-    const previousName = header?.match[2].slice(2, -2);
-    let needsCheckoutGuidance = false;
-    const reviewSelector = (selector?: string) => {
-      if (previousName === undefined) return selector;
-      const portable = portableMcpSelector(selector, previousName);
-      needsCheckoutGuidance ||= portable === MCP_REPO_SELECTOR;
-      return portable;
-    };
-    let newBlock =
-      replaceFirstMergeBaseReview(block, (selector, runner) =>
-        regressionReviewGuidance(defaultBranch, runner, reviewSelector(selector)),
-      ) ??
-      replaceFirstInstructionLine(
-        block,
-        /For regression review: `detect_changes\(\{scope: "compare", base_ref: "(?:[^"\\]|\\.)*"\}\)`(?: or `([^`\n]+?) detect-changes --scope compare --base-ref "(?:[^"\\]|\\.)*" --repo \.`)?\./,
-        (_sentence, runner) => regressionReviewGuidance(defaultBranch, runner, reviewSelector()),
-      ) ??
-      replaceFirstInstructionLine(
-        block,
-        /^- run detect_changes\(\{scope: "compare", base_ref: "(?:[^"\\]|\\.)*"\}\)[ \t]*$/,
-        () => `- ${regressionReviewGuidance(defaultBranch, undefined, reviewSelector())}`,
-      ) ??
-      block;
-    if (
-      previousName !== undefined ||
-      hasCheckoutGuidance(newBlock, LEGACY_MCP_PATH_GUIDANCE) ||
-      hasCheckoutGuidance(newBlock, LEGACY_MCP_REPO_GUIDANCE)
-    )
-      newBlock = refreshKeptMcpSelectors(newBlock, previousName);
-    if (needsCheckoutGuidance && !hasCheckoutGuidance(newBlock)) {
-      newBlock = prependCheckoutGuidance(newBlock);
+    // Preserve the runner emitted with the block. Its location follows the
+    // configured storage path, so assuming `.gitnexus/run.cjs` would break the
+    // CLI fallback when migrating guidance generated for an external store.
+    const legacyRunner = block.match(
+      /or `([^`\n]+?) detect-changes --scope compare --base-ref\b/,
+    )?.[1];
+    const mergeBaseGuidance = regressionReviewGuidance(defaultBranch, legacyRunner);
+    let newBlock = block;
+    if (!block.includes(mergeBaseGuidance) && block.includes('base_ref: "<merge-base SHA>"')) {
+      newBlock = block.replace(
+        /(?:(?:For (?:regression review of )?)?target branch "(?:[^"\\]|\\.)*": `git fetch origin -- [^`\n]+`; pass `git merge-base [^`\n]+ HEAD`'s SHA|Regression base: (?:PR GitHub `baseRefOid`\/`headRefOid`|exact PR base\/head commits from host metadata); target branch "(?:[^"\\]|\\.)*" via tracking remote\. Fetch both; pass merge-base SHA|For regression review, fetch target branch "(?:[^"\\]|\\.)*" from its remote; compute its merge base with the reviewed HEAD and pass that SHA) to `detect_changes\(\{scope: "compare", base_ref: "<merge-base SHA>"\}\)`(?: or `[^`\n]+? detect-changes --scope compare --base-ref "<merge-base SHA>" --repo \.\`)?\./,
+        mergeBaseGuidance,
+      );
     }
-    if (header?.remember && previousName !== undefined)
-      newBlock = rememberHeaderName(newBlock, previousName);
-    if (newBlock === block) continue;
+    if (newBlock === block) {
+      // Migrate the legacy generated sentence.
+      newBlock = block.replace(
+        /For regression review: `detect_changes\(\{scope: "compare", base_ref: "(?:[^"\\]|\\.)*"\}\)`(?: or `[^`\n]+? detect-changes --scope compare --base-ref "(?:[^"\\]|\\.)*" --repo \.\`)?\./,
+        mergeBaseGuidance,
+      );
+    }
+    if (newBlock === block) {
+      // Older compact blocks used this exact generated bullet rather than the
+      // prose sentence. Keep the anchor narrow so user-authored compare calls
+      // elsewhere in the managed block remain untouched.
+      newBlock = block.replace(
+        /- run detect_changes\(\{scope: "compare", base_ref: "(?:[^"\\]|\\.)*"\}\)(?=\s*(?:\n|$))/,
+        `- ${mergeBaseGuidance}`,
+      );
+    }
+    if (newBlock === block) continue; // no base_ref line present, or already current
     const newContent = content.substring(0, startIdx) + newBlock + content.substring(blockEnd);
     try {
       await fs.writeFile(filePath, newContent, 'utf-8');
@@ -1416,27 +1025,29 @@ export async function refreshStatsLine(
     if (endIdx === -1 || endIdx <= startIdx) continue;
     const blockEnd = endIdx + GITNEXUS_END_MARKER.length;
     const block = content.substring(startIdx, blockEnd);
-    const header = instructionHeader(block);
-    let newBlock = block;
-    if (header) {
-      const [original, prefix, project, existingCounts] = header.match;
-      // An unrecognized parenthetical may already contain counts.
-      let replacement = original;
-      if (existingCounts !== undefined || !/^\s*\(/.test(header.after)) {
-        if (noStats) replacement = prefix + ' ' + project;
-        else if (existingCounts === undefined)
-          replacement = prefix + ' ' + project + ' (' + counts + ')';
-        else if (options?.refreshCounts) {
-          const values = [stats.nodes, stats.edges ?? 0, stats.processes ?? 0];
-          let i = 0;
-          replacement =
-            prefix + ' ' + project + existingCounts.replace(/\d+/g, () => String(values[i++]));
+    let newBlock = block.replace(
+      STATS_LINE_PATTERN,
+      (
+        match,
+        prefix: string,
+        project: string,
+        existingCounts: string | undefined,
+        offset: number,
+      ) => {
+        // An unrecognized parenthetical may already contain counts. Do not
+        // prepend a second tuple just because the optional capture missed it.
+        if (existingCounts === undefined && /^\s*\(/.test(block.slice(offset + match.length))) {
+          return match;
         }
-      }
-      newBlock = header.before + replacement + header.after;
-    }
-    if (noStats)
-      newBlock = mapInstructionProse(newBlock, (line) => line.replace(skillCountPattern, '$1'));
+        if (noStats) return `${prefix} ${project}`;
+        if (existingCounts === undefined) return `${prefix} ${project} (${counts})`;
+        if (!options?.refreshCounts) return match;
+        const values = [stats.nodes, stats.edges ?? 0, stats.processes ?? 0];
+        let i = 0;
+        return `${prefix} ${project}${existingCounts.replace(/\d+/g, () => String(values[i++]))}`;
+      },
+    );
+    if (noStats) newBlock = newBlock.replace(skillCountPattern, '$1');
     if (newBlock === block) continue;
     const newContent = content.substring(0, startIdx) + newBlock + content.substring(blockEnd);
     try {

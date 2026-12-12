@@ -7,28 +7,11 @@ import {
 describe('incremental resolution groups', () => {
   it('refreshes Java across directories when an unmentioned package type changes or is deleted', () => {
     const javaFiles = ['models/Foo.java', 'generated/Mid.java', 'app/A.java'];
-    const mixed = [...javaFiles, 'models/Other.py', 'models/Other.ts'];
+    const mixed = [...javaFiles, 'models/Other.kt', 'models/Other.ts'];
     for (const changed of ['generated/Mid.java', 'removed/Base.java', 'New.java']) {
       expect(collectResolutionGroupFiles([changed], mixed)).toEqual(new Set(javaFiles));
     }
   });
-
-  it.each([
-    ['C#', ['App/Client.cs', 'App/AppHelper.cs', 'Lib/LibHelper.cs'], 'App/Removed.cs'],
-    [
-      'Kotlin',
-      ['app/Client.kt', 'app/AppHelper.kt', 'lib/LibHelper.kt', 'build.gradle.kts'],
-      'app/Removed.kt',
-    ],
-  ])(
-    'refreshes every %s file when a namespace or package member is changed or deleted',
-    (_label, members, deleted) => {
-      const mixed = [...members, 'models/Foo.java', 'web/app.ts'];
-      for (const changed of [members[1], deleted]) {
-        expect(collectResolutionGroupFiles([changed], mixed)).toEqual(new Set(members));
-      }
-    },
-  );
 
   const files = [
     'pkg/value_linux.go',
@@ -72,9 +55,7 @@ describe('incremental resolution groups', () => {
   it.each([
     ['a Java file', ['web/app.ts', 'models/Foo.java'], true],
     ['a Go file', ['pkg/method.go'], true],
-    ['a C# file', ['web/app.ts', 'App/Client.cs'], true],
-    ['a Kotlin file', ['web/app.ts', 'app/Client.kt'], true],
-    ['only languages without a group', ['web/app.ts', 'models/other.py', 'README.md'], false],
+    ['only languages without a group', ['web/app.ts', 'models/Other.kt', 'README.md'], false],
     ['no files', [], false],
   ])('reports whether a repository with %s has a resolution group', (_label, paths, expected) => {
     expect(hasResolutionGroups(paths)).toBe(expected);

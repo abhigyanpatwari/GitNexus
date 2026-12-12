@@ -89,10 +89,6 @@ describe('Blade/template static route extraction', () => {
     expect(normalizeExtractedRoutePath('orders', '/admin/')).toBe('/admin/orders');
     expect(normalizeExtractedRoutePath('/', 'admin')).toBe('/admin');
     expect(normalizeExtractedRoutePath('/orders', null)).toBe('/orders');
-    expect(normalizeExtractedRoutePath(' //recent///orders/// ', ' ///admin/// ')).toBe(
-      '/admin/recent/orders',
-    );
-    expect(normalizeExtractedRoutePath('///', '/')).toBe('/');
   });
 
   it('links Blade static URL signals to matching route graph nodes without PHP parsing', async () => {

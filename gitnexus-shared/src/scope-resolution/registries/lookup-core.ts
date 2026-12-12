@@ -243,15 +243,9 @@ function walkLexicalChain(
       visited.add(id);
       const scope = ctx.scopes.getScope(id);
       if (scope === undefined) return true;
-      // The scope's own declarations first; then what its imports bring in.
-      let bindings = (scope.bindings.get(name) ?? []).filter((binding) =>
+      const bindings = (scope.bindings.get(name) ?? []).filter((binding) =>
         acceptedKinds.has(binding.def.type),
       );
-      if (bindings.length === 0) {
-        bindings = (ctx.bindingsAt?.(id, name) ?? []).filter((binding) =>
-          acceptedKinds.has(binding.def.type),
-        );
-      }
       if (bindings.length > 0) {
         for (const binding of bindings) recordLexicalHit(perCandidate, binding, depth);
         return true;

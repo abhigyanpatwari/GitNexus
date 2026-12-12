@@ -51,7 +51,7 @@
  * for the full list of invariants downstream consumers rely on.
  */
 
-import type { Range, Scope, ScopeId } from './types.js';
+import type { Scope, ScopeId } from './types.js';
 import type { ParsedImport } from './types.js';
 import type { SymbolDefinition } from './symbol-definition.js';
 import type { ReferenceSite } from './reference-site.js';
@@ -76,10 +76,6 @@ export interface ParsedFile {
    */
   readonly localDefs: readonly SymbolDefinition[];
   readonly referenceSites: readonly ReferenceSite[];
-  /** Unconditional replacements of a local receiver with a new allocation. */
-  readonly propertyOwnerResets?: readonly { declaration: Range; write: Range }[];
-  /** Directly nested loops containing tracked property writes or allocations. */
-  readonly propertyLoopChildren?: readonly { parent: Range; child: Range }[];
   /**
    * Compact, always-on facts for calls through assigned/passed callable
    * values. Optional so hand-built fixtures and providers with no relevant

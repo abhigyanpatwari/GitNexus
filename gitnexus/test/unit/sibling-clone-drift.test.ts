@@ -361,16 +361,11 @@ describe('checkCwdMatch', () => {
 
   it('handles root-level path roots (e.g. "/") in checkCwdMatch', async () => {
     const rootPath = path.resolve('/');
-    // A root has no basename to take a registry name from, so it is given one.
-    await registerRepo(
-      rootPath,
-      {
-        repoPath: rootPath,
-        lastCommit: 'somecommit',
-        indexedAt: new Date().toISOString(),
-      },
-      { name: 'root-repo' },
-    );
+    await registerRepo(rootPath, {
+      repoPath: rootPath,
+      lastCommit: 'somecommit',
+      indexedAt: new Date().toISOString(),
+    });
 
     // Exact match
     const m1 = await checkCwdMatch(rootPath);
@@ -387,16 +382,11 @@ describe('checkCwdMatch', () => {
   if (process.platform === 'win32') {
     it('handles Windows drive-root (e.g. "C:\\") in checkCwdMatch', async () => {
       const rootPath = 'C:\\';
-      // A drive root has no basename to take a registry name from, so it is given one.
-      await registerRepo(
-        rootPath,
-        {
-          repoPath: rootPath,
-          lastCommit: 'somecommit',
-          indexedAt: new Date().toISOString(),
-        },
-        { name: 'drive-root-repo' },
-      );
+      await registerRepo(rootPath, {
+        repoPath: rootPath,
+        lastCommit: 'somecommit',
+        indexedAt: new Date().toISOString(),
+      });
 
       // Exact match
       const m1 = await checkCwdMatch(rootPath);

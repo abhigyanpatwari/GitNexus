@@ -389,21 +389,6 @@ describe('CLI --limit flag E2E', () => {
       expect(limited.markdown ?? '').not.toMatch(/\n[^|]/);
     });
 
-    it('keeps a pipe in a value inside its cell', () => {
-      // A `|` in a value used to end its cell: the row then had more cells than
-      // the header has columns.
-      const result = runJson<CypherTabular>([
-        'cypher',
-        "MATCH (n:Function) RETURN n.name AS name, 'a | b' AS note LIMIT 1",
-        '--repo',
-        'mini-repo',
-      ]);
-      expect(result.row_count).toBe(1);
-      const [header, , row] = (result.markdown ?? '').split('\n');
-      expect(header).toBe('| name | note |');
-      expect(row).toMatch(/^\| \w+ \| a \\\| b \|$/);
-    });
-
     it('returns more rows without --limit (baseline exceeds the limit)', () => {
       const base = runJson<CypherTabular>([
         'cypher',

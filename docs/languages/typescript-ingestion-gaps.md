@@ -40,8 +40,9 @@ Every applicable shape resolves, including four-hop chains, indexed receivers an
 
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/typescript/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/typescript/scope-resolver.ts).
+- [typescript-type-parameters.test.ts](../../gitnexus/test/integration/resolvers/typescript-type-parameters.test.ts).
 - [typescript-callable-alternatives.test.ts](../../gitnexus/test/integration/resolvers/typescript-callable-alternatives.test.ts).
-- Compiler conformance fixtures: [type parameters](../../gitnexus/test/fixtures/lang-resolution/typescript-type-parameters/) and [pnpm workspace imports](../../gitnexus/test/fixtures/lang-resolution/typescript-pnpm-workspace-imports/). Run `npm run test:conformance:typescript` from a built `gitnexus/` checkout.
+- [typescript-workspace-packages.test.ts](../../gitnexus/test/integration/resolvers/typescript-workspace-packages.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

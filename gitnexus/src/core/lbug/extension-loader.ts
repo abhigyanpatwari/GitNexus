@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'node:url';
 import { LBUG_MAX_DB_SIZE } from './lbug-config.js';
-import { escapeCypherString } from 'gitnexus-shared';
+import { escapeCypherString } from './cypher-escape.js';
 import {
   diagnoseExtensionLoad,
   extractExtensionPath,

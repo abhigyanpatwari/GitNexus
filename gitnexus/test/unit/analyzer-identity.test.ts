@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { realpathSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import {
   link,
   mkdir,
@@ -33,23 +33,19 @@ describe('analyzer runner identity', () => {
   it('ignores an unrelated root report created while computing identity', async () => {
     const fixture = await createTempDir();
     try {
-      // realpath: identity resolution canonicalizes paths, and on macOS
-      // os.tmpdir() is a /var symlink to /private/var, so the unresolved
-      // manifest path never matched the one reported to onCacheMissWork.
-      const root = realpathSync(fixture.dbPath);
-      const modulePath = path.join(root, 'src', 'core', 'analyzer.ts');
-      const manifest = path.join(root, 'package.json');
+      const modulePath = path.join(fixture.dbPath, 'src', 'core', 'analyzer.ts');
+      const manifest = path.join(fixture.dbPath, 'package.json');
       await mkdir(path.dirname(modulePath), { recursive: true });
       await writeFile(manifest, '{"name":"fixture-analyzer","version":"1.0.0"}\n');
       await writeFile(modulePath, 'export const analyzer = 1;\n');
-      const options = { cacheDirectory: path.join(root, 'identity-cache') };
+      const options = { cacheDirectory: path.join(fixture.dbPath, 'identity-cache') };
       let created = false;
       const identity = resolveAnalyzerRunnerIdentity(pathToFileURL(modulePath).href, {
         ...options,
         onCacheMissWork: (input) => {
           if (input.kind === 'manifest-read' && input.path === manifest && !created) {
             created = true;
-            writeFileSync(path.join(root, 'test-report.json'), '{}\n');
+            writeFileSync(path.join(fixture.dbPath, 'test-report.json'), '{}\n');
           }
         },
       });

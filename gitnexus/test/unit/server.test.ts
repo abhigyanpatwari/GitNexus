@@ -514,7 +514,7 @@ describe('MCP output budgets', () => {
     }
   });
 
-  it('returns a bounded JSON error when a query result has no list to trim', async () => {
+  it('applies explicit maxTokens to the complete response deterministically and UTF-8 safely', async () => {
     const backend = createMockBackend({
       callTool: vi.fn().mockResolvedValue({ payload: '😀'.repeat(100) }),
     });
@@ -523,136 +523,12 @@ describe('MCP output budgets', () => {
     const first = await callToolThroughServer(backend, 'query', args);
     const second = await callToolThroughServer(backend, 'query', args);
 
-    expect(first.isError).toBe(true);
+    expect(first.isError).toBe(false);
     expect(first.text).toBe(second.text);
     expect(Buffer.byteLength(first.text, 'utf8')).toBeLessThanOrEqual(8 * 4);
-    expect(JSON.parse(first.text)).toHaveProperty('error');
-    expect(first.text).not.toContain(MCP_TRUNCATION_MARKER);
+    expect(first.text.endsWith('\n…')).toBe(true);
+    expect(first.text).not.toContain('\uFFFD');
     expect(backend.callTool).toHaveBeenCalledWith('query', { search_query: 'auth' });
-  });
-
-  it('returns a budgeted context result whose whole text parses as JSON', async () => {
-    const ref = (name: string) => ({ uid: `Function:src/${name}.ts:${name}`, name });
-    const result = {
-      status: 'found',
-      symbol: { uid: 'Function:src/auth.ts:auth', name: 'auth' },
-      incoming: { calls: Array.from({ length: 40 }, (_, i) => ref(`caller${i}`)) },
-      staleness: { status: 'current' },
-    };
-    const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(result) });
-    const { text, isError } = await callToolThroughServer(backend, 'context', {
-      name: 'auth',
-      maxTokens: 400,
-    });
-
-    expect(isError).toBe(false);
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(400 * 4);
-    // The returned item itself must parse, with the next-step hint inside it.
-    const body = JSON.parse(text);
-    expect(body.symbol).toEqual(result.symbol);
-    expect(body.trimmedForBudget.lists['incoming.calls'].total).toBe(40);
-    expect(body.next).toContain('impact({target: "auth"');
-  });
-
-  it('fits an over-budget context result by trimming every list, keeping valid JSON', async () => {
-    const ref = (name: string) => ({ uid: `Function:src/${name}.ts:${name}`, name });
-    const result = {
-      status: 'found',
-      symbol: { uid: 'Function:src/auth.ts:auth', name: 'auth' },
-      incoming: { calls: Array.from({ length: 40 }, (_, i) => ref(`caller${i}`)) },
-      outgoing: { calls: Array.from({ length: 12 }, (_, i) => ref(`callee${i}`)) },
-      processes: Array.from({ length: 30 }, (_, i) => ({ id: `proc_${i}`, name: `Flow ${i}` })),
-      staleness: { status: 'behind', commitsBehind: 3 },
-    };
-    const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(result) });
-    const { text, isError } = await callToolThroughServer(backend, 'context', {
-      name: 'auth',
-      maxTokens: 400,
-    });
-    const hint = getNextStepHint('context', { name: 'auth' }, false, result);
-
-    expect(isError).toBe(false);
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(400 * 4);
-    const body = JSON.parse(text);
-    expect(body.next).toBe(hint);
-    expect(body.symbol).toEqual(result.symbol);
-    expect(body.staleness).toEqual(result.staleness);
-    const kept = body.incoming.calls.length;
-    expect(kept).toBeGreaterThan(0);
-    expect(kept).toBeLessThan(12);
-    expect(body.incoming.calls).toEqual(result.incoming.calls.slice(0, kept));
-    expect(body.outgoing.calls).toEqual(result.outgoing.calls.slice(0, kept));
-    expect(body.trimmedForBudget).toEqual({
-      maxTokens: 400,
-      lists: {
-        processes: { shown: kept, total: 30 },
-        'incoming.calls': { shown: kept, total: 40 },
-        'outgoing.calls': { shown: kept, total: 12 },
-      },
-    });
-  });
-
-  it('fits an over-budget @group context instead of failing', async () => {
-    const ref = (name: string) => ({ uid: `Function:src/${name}.ts:${name}`, name });
-    const member = (repo: string) => ({
-      repoPath: repo,
-      registryName: repo,
-      payload: {
-        status: 'found',
-        symbol: { uid: `Function:${repo}/auth.ts:auth`, name: 'auth' },
-        incoming: { calls: Array.from({ length: 30 }, (_, i) => ref(`${repo}${i}`)) },
-      },
-    });
-    const result = { group: 'g', target: 'auth', results: [member('app'), member('api')] };
-    const args = { name: 'auth', repo: '@g' };
-    const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(result) });
-    const { text, isError } = await callToolThroughServer(backend, 'context', {
-      ...args,
-      maxTokens: 500,
-    });
-    const hint = getNextStepHint('context', args, false, result);
-
-    expect(isError).toBe(false);
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(500 * 4);
-    const body = JSON.parse(text.endsWith(hint) ? text.slice(0, -hint.length) : text);
-    expect(body.results.map((m: { repoPath: string }) => m.repoPath)).toEqual(['app', 'api']);
-    const kept = body.results[0].payload.incoming.calls.length;
-    expect(kept).toBeGreaterThan(0);
-    expect(kept).toBeLessThan(30);
-    expect(body.trimmedForBudget.lists['results[1].payload.incoming.calls']).toEqual({
-      shown: kept,
-      total: 30,
-    });
-  });
-
-  it('fits an over-budget query result and keeps next inside the JSON', async () => {
-    const result = {
-      processes: Array.from({ length: 10 }, (_, i) => ({ id: `proc_${i}`, summary: `Flow ${i}` })),
-      process_symbols: Array.from({ length: 40 }, (_, i) => ({
-        id: `Function:src/s${i}.ts:s${i}`,
-        process_id: `proc_${i % 10}`,
-      })),
-      definitions: Array.from({ length: 25 }, (_, i) => ({ id: `Class:src/d${i}.ts:D${i}` })),
-      staleness: { status: 'current' },
-    };
-    const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(result) });
-    const { text, isError } = await callToolThroughServer(backend, 'query', {
-      search_query: 'auth',
-      maxTokens: 300,
-    });
-
-    expect(isError).toBe(false);
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(300 * 4);
-    const body = JSON.parse(text);
-    expect(body.next).toEqual(expect.any(String));
-    expect(body.staleness).toEqual({ status: 'current' });
-    expect(body.definitions.length).toBeLessThan(25);
-    const shownFlows = new Set(body.processes.map((p: { id: string }) => p.id));
-    for (const symbol of body.process_symbols) expect(shownFlows.has(symbol.process_id)).toBe(true);
-    expect(body.trimmedForBudget.lists.definitions).toEqual({
-      shown: body.definitions.length,
-      total: 25,
-    });
   });
 
   it('uses the environment default when maxTokens is omitted', async () => {
@@ -662,10 +538,9 @@ describe('MCP output budgets', () => {
       const backend = createMockBackend({
         callTool: vi.fn().mockResolvedValue({ payload: 'x'.repeat(200) }),
       });
-      const { text, isError } = await callToolThroughServer(backend, 'context', { name: 'auth' });
-      expect(isError).toBe(true);
+      const { text } = await callToolThroughServer(backend, 'context', { name: 'auth' });
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(8 * 4);
-      expect(JSON.parse(text)).toHaveProperty('error');
+      expect(text.endsWith('\n…')).toBe(true);
     } finally {
       if (previous === undefined) delete process.env.GITNEXUS_MCP_DEFAULT_MAX_TOKENS;
       else process.env.GITNEXUS_MCP_DEFAULT_MAX_TOKENS = previous;
@@ -1134,9 +1009,7 @@ describe('MCP response filters', () => {
     const args = { uid: payload.symbol.uid };
     const { text, isError } = await callToolThroughServer(backend, 'context', args);
     expect(isError).toBe(false);
-    expect(text).toBe(
-      JSON.stringify({ ...payload, next: getNextStepHint('context', args, false, payload) }),
-    );
+    expect(text).toBe(JSON.stringify(payload) + getNextStepHint('context', args, false, payload));
     expect(backend.callTool).toHaveBeenCalledWith('context', args);
   });
   it('preserves source whitespace, Unicode, nested values and incomplete-evidence diagnostics', async () => {
@@ -1152,15 +1025,16 @@ describe('MCP response filters', () => {
     const { text, isError } = await callToolThroughServer(backend, 'context', args);
     const hint = getNextStepHint('context', args, false, result);
     expect(isError).toBe(false);
-    expect(JSON.parse(text)).toEqual({ ...result, next: hint });
+    expect(text.endsWith(hint)).toBe(true);
+    expect(JSON.parse(text.slice(0, -hint.length))).toEqual(result);
   });
   it('keeps complete evidence when compact JSON and its hint fit the requested budget', async () => {
     const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(payload) });
     const args = { uid: payload.symbol.uid };
     const hint = getNextStepHint('context', args, false, payload);
-    const complete = JSON.stringify({ ...payload, next: hint });
+    const complete = JSON.stringify(payload) + hint;
     const maxTokens = Math.ceil(Buffer.byteLength(complete) / 4);
-    expect(Buffer.byteLength(JSON.stringify({ ...payload, next: hint }, null, 2))).toBeGreaterThan(
+    expect(Buffer.byteLength(JSON.stringify(payload, null, 2) + hint)).toBeGreaterThan(
       maxTokens * 4,
     );
     const { text, isError } = await callToolThroughServer(backend, 'context', {
@@ -1169,7 +1043,7 @@ describe('MCP response filters', () => {
     });
     expect(isError).toBe(false);
     expect(text).toBe(complete);
-    expect(JSON.parse(text)).toEqual({ ...payload, next: hint });
+    expect(JSON.parse(text.slice(0, -hint.length))).toEqual(payload);
   });
   it('passes plain-text backend results through byte-for-byte before the hint', async () => {
     const result = 'name | count\n  雪 😀 | 1\t\n';
@@ -1232,16 +1106,16 @@ describe('MCP response filters', () => {
     expect(isError).toBe(true);
     expect(backend.callTool).not.toHaveBeenCalled();
   });
-  it('applies the budget after filtering and fails closed when the filtered view cannot fit', async () => {
+  it('applies the existing byte budget after filtering, without changing the cutoff contract', async () => {
     const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(payload) });
     const { text, isError } = await callToolThroughServer(backend, 'context', {
       uid: payload.symbol.uid,
       response_sections: ['incoming'],
       maxTokens: 8,
     });
-    expect(isError).toBe(true);
+    expect(isError).toBe(false);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(32);
-    expect(JSON.parse(text)).toHaveProperty('error');
+    expect(text.endsWith('\n…')).toBe(true);
     expect(backend.callTool).toHaveBeenCalledWith('context', { uid: payload.symbol.uid });
   });
 });

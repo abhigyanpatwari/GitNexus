@@ -98,28 +98,13 @@ it('keeps automatic plain graph analysis on its existing publication path', asyn
   await expect(fs.stat(path.join(slot, 'lbug'))).resolves.toBeDefined();
 }, 120_000);
 
-it('does not return up to date past an embedding checkpoint it will not resume', async () => {
+it('publishes a generation when an unchanged legacy graph first defers embeddings', async () => {
   await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
-  // An unverified count is abandoned, never resumed: only a run that re-derives it clears it.
-  await saveMeta(slot, {
-    ...(await meta()),
-    embeddingCheckpoint: {
-      at: new Date().toISOString(),
-      nodesProcessed: 0,
-      totalNodes: 0,
-      chunksProcessed: 0,
-      model: 'test-model',
-      dimensions: 384,
-      provider: 'test',
-      kind: 'unverified-count',
-      pendingNodeIds: [],
-    },
-  });
-
-  const rerun = await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
-
-  expect(rerun.alreadyUpToDate).not.toBe(true);
-  expect((await meta()).embeddingCheckpoint).toBeUndefined();
+  expect((await meta()).graphGeneration).toBeUndefined();
+  const result = await runFullAnalysis(repo, { ...options, deferEmbeddings: true }, callbacks);
+  expect(result.rebuildReasons).toContain('defer-embeddings');
+  expect((await meta()).embeddingDeferred).toBe(true);
+  expect(await contents(await meta())).toContain('alpha');
 }, 120_000);
 
 it.each([128, 1024])(

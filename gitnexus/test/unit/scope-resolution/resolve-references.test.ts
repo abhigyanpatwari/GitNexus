@@ -20,7 +20,6 @@ import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/s
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
 import { buildGraphNodeLookup } from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
-import { emitUniqueNamePropertyAccesses } from '../../../src/core/ingestion/scope-resolution/passes/unique-name-properties.js';
 import { emitReceiverBoundCalls } from '../../../src/core/ingestion/scope-resolution/passes/receiver-bound-calls.js';
 import { resolveCompoundReceiverClass } from '../../../src/core/ingestion/scope-resolution/passes/compound-receiver.js';
 import { buildWorkspaceResolutionIndex } from '../../../src/core/ingestion/scope-resolution/workspace-index.js';
@@ -762,53 +761,5 @@ describe('resolveReferenceSites', () => {
     expect(result.referenceIndex.bySourceScope.get('scope:call')?.[0]?.toDef).toBe(
       'def:User.save#1',
     );
-  });
-});
-
-describe('shared property candidates across reference sites', () => {
-  it('checks enum eligibility once per property across repeated foreign-name reads', () => {
-    const count = 64;
-    const graph = createKnowledgeGraph();
-    const module = mkScope({ id: 'reader', parent: null, filePath: 'reader.ts' });
-    const sites: ReferenceSite[] = Array.from({ length: count }, (_, line) => ({
-      name: 'shared',
-      kind: 'read',
-      inScope: module.id,
-      atRange: range(line, 0, line, 10),
-      explicitReceiver: { name: 'obj' },
-    }));
-    const eligibilityReads = Array<number>(count).fill(0);
-    const definitions = Array.from({ length: count }, (_, i) => ({
-      id: `Property:owner${i}.js:shared`,
-      filePath: `owner${i}.js`,
-      fromReturnShape: false,
-      get enumMember() {
-        eligibilityReads[i]++;
-        return false;
-      },
-    }));
-    const result = emitUniqueNamePropertyAccesses(
-      graph,
-      makeIndexes([module], [], sites),
-      [
-        {
-          filePath: module.filePath,
-          moduleScope: module.id,
-          scopes: [module],
-          parsedImports: [],
-          localDefs: [],
-          referenceSites: sites,
-        },
-      ],
-      new Map(),
-      new Set(),
-      undefined,
-      new Map([['shared', definitions]]),
-      true,
-      undefined,
-      true,
-    );
-    expect(result).toMatchObject({ emitted: 0, crossLanguageOnly: count });
-    expect(eligibilityReads).toEqual(Array<number>(count).fill(1));
   });
 });

@@ -14,7 +14,7 @@
 
 import type { NodeLabel } from '../../graph/types.js';
 import type { ParameterTypeClass, SymbolDefinition } from '../symbol-definition.js';
-import type { BindingRef, Callsite, DefId, NameLookupOptions, ScopeId } from '../types.js';
+import type { Callsite, DefId, NameLookupOptions, ScopeId } from '../types.js';
 import type { DefIndex } from '../def-index.js';
 import type { QualifiedNameIndex } from '../qualified-name-index.js';
 import type { ModuleScopeIndex } from '../module-scope-index.js';
@@ -117,10 +117,6 @@ export type OwnedMembersByOwnerLookup = (
 // ─── Top-level context threaded through every lookup ───────────────────────
 
 export interface RegistryContext {
-  /** A scope's finalized and augmented bindings of `name` (imports, wildcard
-   *  expansions, provider augmentations), for a lookup that walks the scope
-   *  chain itself (`independentKindNamespace`). */
-  readonly bindingsAt?: (scope: ScopeId, name: string) => readonly BindingRef[];
   /** Finalized lexical bindings, when they live outside the immutable scope tree. */
   readonly lexicalLookup?: (
     scope: ScopeId,

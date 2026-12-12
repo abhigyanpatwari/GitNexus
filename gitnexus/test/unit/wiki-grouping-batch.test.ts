@@ -132,7 +132,7 @@ describe('batchFilesForGrouping', () => {
     // Every batch must fit within budget (single-file batches are symbol-truncated)
     for (const batch of batches) {
       const tokens = (gen as any).estimateGroupingPromptTokens(batch);
-      expect(tokens <= (gen as any).groupingBudget()).toBe(true);
+      expect(tokens <= 100_000).toBe(true);
     }
 
     // Every file still present
@@ -152,7 +152,7 @@ describe('batchFilesForGrouping', () => {
       provider: 'openai',
     });
 
-    // One file with 10,000 symbols — well over the grouping budget
+    // One file with 10,000 symbols — well over 100k token budget
     const files = [
       {
         filePath: 'giant/barrel.ts',
@@ -174,7 +174,7 @@ describe('batchFilesForGrouping', () => {
 
     // The batch must now be within budget
     const tokens = (gen as any).estimateGroupingPromptTokens(batches[0]);
-    expect(tokens <= (gen as any).groupingBudget()).toBe(true);
+    expect(tokens <= 100_000).toBe(true);
 
     // The last symbol should be the truncation marker
     const lastSym = batches[0][0].symbols[batches[0][0].symbols.length - 1];
@@ -323,28 +323,6 @@ describe('mergeGroupings', () => {
 
     expect(Object.keys(result)).toEqual(['Database Layer']);
     expect(result['Database Layer']).toEqual(['src/db.ts', 'src/pool.ts']);
-  });
-
-  it('keeps distinct non-ASCII module names as separate modules', async () => {
-    const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
-
-    const gen = new WikiGenerator('/repo', tmpDir, '/lbug', {
-      apiKey: '',
-      baseUrl: '',
-      model: 'test',
-      maxTokens: 1000,
-      temperature: 0,
-      provider: 'openai',
-    });
-
-    const result = (gen as any).mergeGroupings([
-      { Авторизация: ['src/auth.ts'] },
-      { Документация: ['src/docs.ts'] },
-    ]);
-
-    expect(Object.keys(result).sort()).toEqual(['Авторизация', 'Документация']);
-    expect(result['Авторизация']).toEqual(['src/auth.ts']);
-    expect(result['Документация']).toEqual(['src/docs.ts']);
   });
 });
 
