@@ -376,4 +376,36 @@ describe('Python keyword argument labels naming a field', () => {
       'renamed',
     );
   }, 60_000);
+
+    it('correctly renames a @staticmethod without altering the decorator', async () => {
+    await expectRename(
+      {
+        // 1. The ORIGINAL code
+        'model.py':
+          'class Calculator:\n' +
+          '    @staticmethod\n' +
+          '    def calculate(self):\n' +
+          '        return 42\n' +
+          'result = Calculator.calculate()\n',
+      },
+      {
+        // 2. The EXPECTED code after renaming
+        'model.py':
+          'class Calculator:\n' +
+          '    @staticmethod\n' +
+          '    def compute(self):\n' +
+          '        return 42\n' +
+          'result = Calculator.compute()\n',
+      },
+      // 3. The parameters for the rename tool
+      'calculate', // The old name
+      'Method',    // The kind of symbol
+      'compute',   // The new name
+    );
+  }, 60_000);
+
+
+
+
+
 });
