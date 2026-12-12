@@ -679,8 +679,39 @@ describe('C++ deduced and prototype type bindings', () => {
     ['D* makeP();', 'makeP', 'D'],
     ['#ifndef G\n#define G\nnamespace rp { C make(); }\n#endif\n', 'make', 'C'],
     ['void f() { E y(); }', 'y', undefined],
+    // An out-of-class member definition must never overwrite a same-name free
+    // function's return binding in the enclosing scope (#4562).
+    [
+      'struct User {}; struct Admin {}; struct Foo { User pick(); };\n' +
+        'Admin pick() { return Admin{}; }\n' +
+        'User Foo::pick() { return User{}; }\n',
+      'pick',
+      'Admin',
+    ],
   ])('%s binds %s to %s', (src, name, expected) => {
     expect(rawTypeOf(src, name)).toBe(expected);
+  });
+
+  it('keeps out-of-class method bindings out of the enclosing module scope (#4562)', () => {
+    const src = `
+      struct User {};
+      struct Admin {};
+      struct Foo { User u; User pick(); };
+      Admin pick() { return Admin{}; }
+      User Foo::pick() { return u; }
+    `;
+    const parsed = extractParsedFile(cppProvider, src, 'main.cpp');
+    const moduleScope = parsed?.scopes.find((s) => s.kind === 'Module');
+    const fooScope = parsed?.scopes.find(
+      (s) => s.kind === 'Class' && s.ownedDefs.some((d) => d.qualifiedName === 'Foo'),
+    );
+
+    expect(moduleScope?.typeBindings.get('pick')?.rawName).toBe('Admin');
+    expect(fooScope?.typeBindings.get('pick')?.rawName).toBe('User');
+    expect(moduleScope?.bindings.get('pick')?.map((b) => b.def.qualifiedName)).toEqual(['pick']);
+    expect(
+      parsed?.localDefs.some((def) => def.type === 'Method' && def.qualifiedName === 'Foo.pick'),
+    ).toBe(true);
   });
 });
 
