@@ -18,7 +18,7 @@
  *
  * This test locks the fix in WITHOUT needing to simulate a missing grammar:
  * import the built scope-resolution `registry.js` (the crash-chain root) in a
- * child process and assert no OPTIONAL tree-sitter binding (swift/dart/kotlin/c)
+ * child process and assert no OPTIONAL tree-sitter binding (swift/dart/kotlin/c/zig/lua)
  * appears in the loaded-module set. Pre-fix the static imports loaded those
  * bindings at import time (this assertion fails); post-fix they are lazy (it
  * passes). Required grammars (python/typescript/...) still load eagerly via
@@ -71,7 +71,7 @@ describe('optional-grammar static-import closure (#2091/#2093, #2116)', () => {
     });
   }, 90_000);
 
-  it('importing the scope-resolution registry loads NO lazy grammar binding (swift/dart/kotlin/c)', () => {
+  it('importing the scope-resolution registry loads NO lazy grammar binding (swift/dart/kotlin/c/zig/lua)', () => {
     // Second non-vacuity guard, on the native channel: the REQUIRED grammars
     // (python/typescript/…) still import their binding eagerly in their own
     // query.ts, so at least one non-optional tree-sitter binding must appear.
@@ -87,13 +87,13 @@ describe('optional-grammar static-import closure (#2091/#2093, #2116)', () => {
         `Loaded (${probe.modules.length}):\n${probe.modules.join('\n')}`,
     ).toBeGreaterThan(0);
 
-    // Headline assertion: no lazy grammar binding (swift/dart/kotlin/c) is
+    // Headline assertion: no lazy grammar binding (swift/dart/kotlin/c/zig/lua) is
     // loaded at registry static-import time — they must load lazily.
     const optionalLoaded = probe.matching(OPTIONAL_GRAMMAR_RE);
     expect(
       optionalLoaded,
       `Lazy tree-sitter grammar binding(s) loaded at registry static-import time. ` +
-        `query.ts must load swift/dart/kotlin/c lazily via parser-loader, not via a ` +
+        `query.ts must load swift/dart/kotlin/c/zig/lua lazily via parser-loader, not via a ` +
         `top-level \`import\`. Offending paths:\n${optionalLoaded.join('\n')}`,
     ).toEqual([]);
   });
