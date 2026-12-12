@@ -135,6 +135,10 @@
     "captureGroups": 48,
     "digest": "6e6bfe83084bf189a7789702cfccb5fcc5753986b0de3c0d7f81fc3ae59270b2"
   },
+  "swift-lexical-array/main.swift": {
+    "captureGroups": 164,
+    "digest": "16f35a9049043db4df90b69dd8efbfce35569e16b8d6012800fd795a26e24f13"
+  },
   "swift-member-write-access/App.swift": {
     "captureGroups": 14,
     "digest": "7be68b7e510fefac99c94a4ebab3eb96556a0e587155b6c82b7602705e270987"
@@ -458,6 +462,10 @@
   "swift-self-this-resolution/Sources/Models/User.swift": {
     "captureGroups": 11,
     "digest": "133a8a1186742b19b7408703262fed82ebdf2aa48b9728ae78aa3b26b5b06428"
+  },
+  "swift-shadowed-sources/main.swift": {
+    "captureGroups": 738,
+    "digest": "89d78d69feaf717c2a71cd6b636e8e36a6cf32391a783f14b83639f859ae497e"
   },
   "swift-xcode-targets/App/AppMain.swift": {
     "captureGroups": 8,
