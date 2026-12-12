@@ -16,18 +16,9 @@
  */
 
 import type { CaptureMatch } from 'gitnexus-shared';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { numericLiteralValue } from '../typescript/identifiers.js';
 import { extractVueScript } from '../../vue-sfc-extractor.js';
 import { emitTsScopeCaptures } from '../typescript/captures.js';
-import { emitJsScopeCaptures } from '../javascript/captures.js';
-
-// The resolver receives an index step without its operand. Check it while the
-// script AST can still distinguish a numeric literal from a property or a bigint.
-function selectsArrayElement(subscript: SyntaxNode): boolean {
-  const index = subscript.childForFieldName('index');
-  return index?.type === 'number' && typeof numericLiteralValue(index.text) === 'number';
-}
+import { emitJsScopeCaptures, jsSubscriptSelectsElement } from '../javascript/captures.js';
 
 const DECLARATION_ANCHORS = [
   '@declaration.function',
@@ -104,7 +95,13 @@ export function emitVueScopeCaptures(
   // preserve cross-file import/type context for `.vue` callers. These are
   // already plain script files, so no SFC extraction is needed.
   if (!filePath.endsWith('.vue')) {
-    return emitTsScopeCaptures(sourceText, filePath, cachedTree, undefined, selectsArrayElement);
+    return emitTsScopeCaptures(
+      sourceText,
+      filePath,
+      cachedTree,
+      undefined,
+      jsSubscriptSelectsElement,
+    );
   }
 
   if (sourceMeta?.sourceKind === 'pre-extracted-script') {
@@ -119,7 +116,7 @@ export function emitVueScopeCaptures(
         filePath,
         isJavaScript ? undefined : cachedTree,
         sourceMeta,
-        selectsArrayElement,
+        jsSubscriptSelectsElement,
       ),
       sourceMeta.lineOffset ?? 0,
       sourceMeta.sourceLineMap,
@@ -140,7 +137,7 @@ export function emitVueScopeCaptures(
       filePath,
       cachedTree,
       { scriptLanguage: extracted.lang },
-      selectsArrayElement,
+      jsSubscriptSelectsElement,
     ),
     extracted.lineOffset,
     extracted.sourceLineMap,
