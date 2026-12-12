@@ -4,7 +4,10 @@ import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loa
 import { getProvider } from '../../../../src/core/ingestion/languages/index.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
-import { qualifySwiftArrayBindings } from '../../../../src/core/ingestion/languages/swift/array-identity.js';
+import {
+  qualifySwiftArrayBindings,
+  swiftArrayDeclarations,
+} from '../../../../src/core/ingestion/languages/swift/array-identity.js';
 import {
   normalizeSwiftTypeName,
   swiftElementType,
@@ -33,6 +36,22 @@ it('preserves the qualification of a function result inside an array', () => {
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
   'Swift written initializer types',
   () => {
+    it('records each one-index overload at its own line and access level', () => {
+      const root = getSwiftParser().parse(`public extension Array {
+  private subscript(_ i: Int) -> Int { 0 }
+  subscript(_ i: Int, by step: Int) -> Int { 0 }
+  internal subscript(_ i: Int, by step: Int /* step */ = 1) -> Int { 0 }
+  subscript(label i: Int) -> Int { 0 }
+  subscript(i: Int, extra: Int...) -> Int { 0 }
+}`).rootNode;
+      expect(root.hasError).toBe(false);
+      expect(swiftArrayDeclarations(root).map(({ access, line }) => [access, line])).toEqual([
+        ['private', 2],
+        ['internal', 4],
+        ['public', 6],
+      ]);
+    });
+
     it.each([
       ['[Int]?', 'items?[0]', true],
       ['Array<Int>?', 'items![0]', true],

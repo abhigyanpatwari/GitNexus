@@ -1821,6 +1821,19 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
   {
     language: SupportedLanguages.Swift,
     files: {
+      'Overloads.swift': `public struct Guest { public func marker() {} }
+public extension Array {
+    private subscript(_ i: Int) -> Guest { Guest() }
+    subscript(_ i: Int, by step: Int) -> Guest { Guest() }
+}`,
+      'main.swift': `struct Item { func marker() {} }
+func single(_ xs: Array<Item>) { xs[0].marker() }`,
+    },
+    rows: [markerRow('single', ['Item'])],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
       'main.swift': `struct Item { func marker() {} }
 func twice(_ xs: [Item]??) { xs!![0].marker() }
 func chained(_ xs: Array<Item>??) { xs??[0].marker() }
