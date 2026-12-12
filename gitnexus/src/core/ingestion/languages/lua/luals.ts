@@ -261,11 +261,24 @@ function splitCommaTypes(text: string): { raw: string; offset: number }[] {
   let paren = 0;
   let brace = 0;
   let bracket = 0;
+  let inQuote: string | null = null;
   let start = 0;
   const len = text.length;
   for (let i = 0; i < len; i++) {
     const ch = text[i];
-    if (ch === '#') {
+    if (inQuote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '#' && angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
       const part = text.slice(start, i);
       const trimmed = part.trim();
       if (trimmed) {

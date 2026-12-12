@@ -66,4 +66,27 @@ describe.skipIf(luaGate.skip)('LuaLS annotation parser', () => {
     expect(unwrapLuaArrayOrTableValue('table<string, Entry>')).toBe('Entry');
     expect(unwrapLuaArrayOrTableValue('Item')).toBeUndefined();
   });
+
+  it('preserves commas, brackets, #, and escaped quotes inside quoted string-literal ---@type annotations', () => {
+    const src = [
+      '---@type "a,b"',
+      'local s1 = "a,b"',
+      '',
+      '---@type \'x,y\', "z#1"',
+      'local s2, s3 = "x,y", "z#1"',
+      '',
+      '---@type "a\\",b", \'c[1,2]\' # trailing doc',
+      'local s4, s5 = "a\\",b", "c[1,2]"',
+    ].join('\n');
+
+    const tree = parseLuaTree(src)!;
+    const stmts = tree.rootNode.namedChildren.filter((c) => c.type !== 'comment');
+
+    expect(parseLeadingLuaLsAnnotations(stmts[0]).types[0].rawTypes).toEqual(['"a,b"']);
+    expect(parseLeadingLuaLsAnnotations(stmts[1]).types[0].rawTypes).toEqual(["'x,y'", '"z#1"']);
+    expect(parseLeadingLuaLsAnnotations(stmts[2]).types[0].rawTypes).toEqual([
+      '"a\\",b"',
+      "'c[1,2]'",
+    ]);
+  });
 });
