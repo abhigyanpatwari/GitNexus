@@ -35,11 +35,28 @@ function resolveFixtureEntry(dir, explicitEntry) {
 }
 
 function unescapeLlvmString(raw) {
-  return raw.replace(/\\([0-9A-Fa-f]{2}|\\|")/g, (_, esc) => {
-    if (esc === '\\') return '\\';
-    if (esc === '"') return '"';
-    return String.fromCharCode(Number.parseInt(esc, 16));
-  });
+  const bytes = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '\\' && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === '\\' || next === '"') {
+        bytes.push(next.charCodeAt(0));
+        i += 1;
+        continue;
+      }
+      const hex = raw.slice(i + 1, i + 3);
+      if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+        bytes.push(Number.parseInt(hex, 16));
+        i += 2;
+        continue;
+      }
+    }
+    const cp = raw.codePointAt(i);
+    const char = String.fromCodePoint(cp);
+    for (const b of Buffer.from(char, 'utf8')) bytes.push(b);
+    if (cp > 0xffff) i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function parseMetaFields(body) {

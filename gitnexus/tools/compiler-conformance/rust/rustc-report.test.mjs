@@ -65,3 +65,29 @@ define internal void @_RNvCs1_4main4leaf() unnamed_addr #0 !dbg !30 {
   const report = parseRustLlvmIr(ll, '/repo');
   assert.deepEqual(report.edges, [{ from: 'src/lib.rs#10', to: 'src/lib.rs#2' }]);
 });
+
+test('parseRustLlvmIr decodes LLVM hex-escaped UTF-8 paths without mojibake', () => {
+  const ll = `
+define hidden void @_RNvCs1_4main3run() unnamed_addr #0 !dbg !10 {
+bb0:
+  call void @_RNvCs1_4main4leaf() #1, !dbg !11
+  ret void
+}
+
+define internal void @_RNvCs1_4main4leaf() unnamed_addr #0 !dbg !20 {
+  ret void
+}
+
+!1 = !DIFile(filename: "src/caf\\C3\\A9.rs", directory: "/repo")
+!10 = distinct !DISubprogram(name: "run", linkageName: "_RNvCs1_4main3run", file: !1, line: 5)
+!11 = !DILocation(line: 6, column: 5, scope: !10)
+!20 = distinct !DISubprogram(name: "leaf", linkageName: "_RNvCs1_4main4leaf", file: !1, line: 1)
+`;
+
+  const report = parseRustLlvmIr(ll, '/repo');
+  assert.deepEqual(report.edges, [{ from: 'src/café.rs#5', to: 'src/café.rs#1' }]);
+  assert.deepEqual(report.declarations, [
+    { file: 'src/café.rs', line: 1, name: 'leaf' },
+    { file: 'src/café.rs', line: 5, name: 'run' },
+  ]);
+});
