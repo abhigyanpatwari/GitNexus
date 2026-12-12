@@ -149,6 +149,26 @@ const CASES: ConfigCase[] = [
     before: ['Function:libA/work.ts:work'],
     after: [],
   },
+  {
+    // #4544 / #4613: the project is reached only through the solution's
+    // `references`, under a name the file-name test does not match.
+    name: 'project referenced by a solution tsconfig in the same directory',
+    files: {
+      'tsconfig.json': '{"files":[],"references":[{"path":"./app.project.json"}]}\n',
+      'app.project.json':
+        '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}},"include":["app.ts","libA","libB"]}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'app.project.json':
+        '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}},"include":["app.ts","libA","libB"]}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
   ...['vite.config.ts', 'vite.config.mjs', 'vite.config.cts'].map(
     (config): ConfigCase => ({
       name: `${config} library entry`,
