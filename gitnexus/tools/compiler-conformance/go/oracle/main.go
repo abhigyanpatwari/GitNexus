@@ -812,7 +812,7 @@ func classifyDirFile(buildCtx build.Context, pf *pkgFiles, abs string) {
 		pf.GoFiles = append(pf.GoFiles, abs)
 		return
 	}
-	if strings.HasSuffix(pkgName, "_test") {
+	if pkgName == pf.PkgName+"_test" || (pf.PkgName == "" && strings.HasSuffix(pkgName, "_test")) {
 		pf.XTestFiles = append(pf.XTestFiles, abs)
 		return
 	}
@@ -889,7 +889,16 @@ func collectWorkspace(root string) (*workspace, error) {
 			ImportPath: buildDirImportPath(dirRel, modDir, modPath),
 			ModuleDir:  modDir,
 		}
+		// Establish the base package before classifying any tests. Its name can itself end in _test.
+		var tests []string
 		for _, abs := range files {
+			if strings.HasSuffix(abs, testFileSuffix) {
+				tests = append(tests, abs)
+				continue
+			}
+			classifyDirFile(buildCtx, pf, abs)
+		}
+		for _, abs := range tests {
 			classifyDirFile(buildCtx, pf, abs)
 		}
 		w.registerDirPackageUnits(pf)

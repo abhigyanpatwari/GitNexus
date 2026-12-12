@@ -12,3 +12,8 @@ func shadowedByMethod() {
 }
 
 func main() {}
+
+func indirect(key string) {
+	pkg.Handlers[key]()
+	pkg.Handlers /* indexed */ [key]()
+}

@@ -19,6 +19,8 @@ import { describe, it, before, after } from 'node:test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+// Product runs exercise the built package. Before a build, tsconfig.test.json
+// overlays dist and src with rootDirs so these paths resolve to the TypeScript sources.
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 import {
   CONTAINING_FILES_QUERY,

@@ -1,5 +1,7 @@
 package pkg
 
+var Handlers map[string]func()
+
 type Thing struct{}
 
 func (t *Thing) Do() int { return 1 }

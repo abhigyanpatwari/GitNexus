@@ -45,6 +45,11 @@ type DetectChangesResult = {
   incompatible_call_skips?: { filePath?: string; reason: string }[];
 };
 
+function routeConsumerSymbols(changed: string, handler: string) {
+  const symbols = handler && handler !== changed ? [changed, handler] : [changed];
+  return symbols.map(formatPathForTerminal).join(' → ');
+}
+
 export function formatDetectChangesResult(result: unknown): string {
   const payload = (result ?? {}) as DetectChangesResult;
   if (payload.error) return t('common.error', { message: String(payload.error) });
@@ -197,8 +202,9 @@ export function formatDetectChangesResult(result: unknown): string {
     const shown = payload.affected_route_consumers.slice(0, 15);
     for (const item of shown) {
       const files = [item.file, ...item.callers.slice(0, 15)].map(formatPathForTerminal);
+      const symbols = routeConsumerSymbols(item.changedSymbol, item.handler);
       lines.push(
-        `  ${formatPathForTerminal(item.changedSymbol)} → ${item.method ?? '*'} ${formatPathForTerminal(item.route)} → ${files[0]}`,
+        `  ${symbols} → ${item.method ?? '*'} ${formatPathForTerminal(item.route)} → ${files[0]}`,
       );
       for (const caller of files.slice(1)) lines.push(`    ← ${caller}`);
       if (item.callers.length > 15)

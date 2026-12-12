@@ -10,6 +10,34 @@ import (
 	"testing"
 )
 
+func TestTestSuffixInBasePackage(t *testing.T) {
+	dir := t.TempDir()
+	// The test sorts first. Its package name alone cannot establish whether it is external.
+	for file, source := range map[string]string{
+		"go.mod":    "module example.org/suffix\n\ngo 1.23\n",
+		"a_test.go": "package suffix_test\n",
+		"b_test.go": "package suffix_test_test\n",
+		"z.go":      "package suffix_test\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := collectWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.byDir) != 1 {
+		t.Fatalf("expected one package directory, got %d", len(w.byDir))
+	}
+	for _, pf := range w.byDir {
+		if len(pf.TestFiles) != 1 || filepath.Base(pf.TestFiles[0]) != "a_test.go" ||
+			len(pf.XTestFiles) != 1 || filepath.Base(pf.XTestFiles[0]) != "b_test.go" {
+			t.Fatalf("wrong test partition: internal %v, external %v", pf.TestFiles, pf.XTestFiles)
+		}
+	}
+}
+
 func TestQuotedModuleAndWorkspacePaths(t *testing.T) {
 	if got := parseGoMod(`module "example.org/\x61pp" // quoted`); got != "example.org/app" {
 		t.Fatalf("module path %q", got)

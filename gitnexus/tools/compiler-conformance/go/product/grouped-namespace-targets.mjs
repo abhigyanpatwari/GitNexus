@@ -4,6 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKnowledgeGraph } from '../../../../dist/core/graph/graph.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 import { finalizeScopeModel } from '../../../../dist/core/ingestion/finalize-orchestrator.js';
 import {
   mirrorGoNamespaceTypeBindings,
@@ -27,6 +28,21 @@ const project = fileURLToPath(
     import.meta.url,
   ),
 );
+
+test('only a generic factory produces a package call through bracket syntax', async () => {
+  const root = path.resolve(project, '../go-package-factory-chain');
+  const calls = [];
+  await runPipelineFromRepo(root, () => {}, {
+    onScopeResolved({ parsedFiles }) {
+      const main = parsedFiles.find((file) => file.filePath === 'main.go');
+      for (const site of main.referenceSites) {
+        if (site.kind === 'call' && site.explicitReceiver?.name === 'pkg') calls.push(site.name);
+      }
+    },
+  });
+  assert.ok(calls.includes('Make'));
+  assert.ok(!calls.includes('Handlers'));
+});
 
 test('direct constant calls have no receiver chain to project onto an imported value', () => {
   const parsed = extractParsedFile(

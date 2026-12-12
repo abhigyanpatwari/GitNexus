@@ -100,7 +100,7 @@ export function goMapValueType(text: string): string | undefined {
 }
 
 /** Skip Go whitespace and comments between tokens in a captured type spelling. */
-function skipGoTypeTrivia(text: string, start: number): number | undefined {
+export function skipGoTypeTrivia(text: string, start: number): number | undefined {
   let i = start;
   while (i < text.length) {
     if (/\s/.test(text[i]!)) {

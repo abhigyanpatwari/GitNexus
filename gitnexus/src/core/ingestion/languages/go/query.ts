@@ -241,8 +241,9 @@ const GO_SCOPE_QUERY = `
     operand: (_) @reference.receiver
     field: (field_identifier) @reference.name)) @reference.call.member
 
-;; A single named type argument in pkg.Make[T]() can parse as an index.
-;; Preserve the whole call range so a chained call can find its producer.
+;; Provisional only: pkg.Make[T]() and pkg.Handlers[key]() share this syntax.
+;; refineGoImportedReferences checks the package declaration before emitting calls.
+;; Keep the whole range so a chained call can find its producer.
 (call_expression
   function: (index_expression
     operand: (selector_expression

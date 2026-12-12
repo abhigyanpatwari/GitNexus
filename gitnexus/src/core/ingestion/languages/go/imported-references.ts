@@ -1,4 +1,11 @@
-import type { ParsedFile, ReferenceSite, Scope, SymbolDefinition } from 'gitnexus-shared';
+import {
+  createOffsetLookup,
+  type ParsedFile,
+  type ReferenceSite,
+  type Scope,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import { skipGoTypeTrivia } from './interpret.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isNamespaceNameShadowed } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -56,6 +63,39 @@ function constantReceiver(
   };
 }
 
+/** An index on an imported variable reads the container. Only an instantiated
+ * function can be the direct target of a package call through brackets. */
+function indexedPackageRead(
+  site: ReferenceSite,
+  source: { content: string },
+  offset: ReturnType<typeof createOffsetLookup>,
+  targets: ReadonlyMap<string, ReadonlySet<string>>,
+  modules: Modules,
+  indexes: ScopeResolutionIndexes,
+): ReferenceSite | undefined {
+  const qualifier = site.explicitReceiver?.name;
+  if (!qualifier || site.kind !== 'call' || !site.nameRange || !source.content) return undefined;
+  const files = targets.get(qualifier);
+  if (!files) return undefined;
+  const { endLine, endCol } = site.nameRange;
+  const after = offset(source, endLine, endCol);
+  const start = skipGoTypeTrivia(source.content, after);
+  if (start === undefined || source.content[start] !== '[') return undefined;
+  if (
+    !isNamespaceNameShadowed(qualifier, site.inScope, indexes, false, site.atRange) &&
+    goNamespaceFilesAreUnique(indexes, files) &&
+    findGoPackageDeclaration(site.name, files, modules)?.type === 'Function'
+  )
+    return undefined;
+  return {
+    ...site,
+    kind: 'read',
+    callForm: undefined,
+    arity: undefined,
+    atRange: { ...site.atRange, endLine, endCol },
+  };
+}
+
 /** A package selector can denote a constant, a conversion type, or a function.
  * Classify it after import linking so local variables and other packages cannot supply its meaning. */
 export function refineGoImportedReferences(
@@ -82,13 +122,17 @@ export function refineGoImportedReferences(
     }
   }
   prepareGoConstantBindings(parsedFiles, modules, indexes, fileContents, evidence);
+  const offset = createOffsetLookup();
   for (const file of parsedFiles) {
     const targets = evidence.get(file.filePath).namespaces;
     if (targets.size === 0) continue;
+    const source = { content: fileContents.get(file.filePath) ?? '' };
     for (const site of file.referenceSites) {
       // Preserve the conversion pass's exact ReferenceSite and its associated type evidence.
       if (replacements.has(site)) continue;
-      const typed = constantReceiver(site, targets, modules, indexes);
+      const typed =
+        indexedPackageRead(site, source, offset, targets, modules, indexes) ??
+        constantReceiver(site, targets, modules, indexes);
       if (typed) replacements.set(site, typed);
     }
   }

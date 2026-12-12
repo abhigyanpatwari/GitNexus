@@ -221,9 +221,9 @@ export class GoRangeSource {
     const args = node
       .childForFieldName('type_arguments')
       ?.namedChildren.filter((n) => n.type !== 'comment');
-    if (!standard || !name || !args || args.length !== iteratorArity.get(name)) return undefined;
+    if (!standard || !name || args?.length !== iteratorArity.get(name)) return undefined;
     // The grammar wraps arguments in type_elem. A pointer or identifier is already the type.
-    return args.map((arg) => {
+    return args?.map((arg) => {
       if (arg.type !== 'type_elem') return arg;
       const types = arg.namedChildren.filter((child) => child.type !== 'comment');
       return types.length === 1 ? types[0] : null;
