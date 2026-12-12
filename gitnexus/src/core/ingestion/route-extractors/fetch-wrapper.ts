@@ -11,6 +11,7 @@ export type CalleeTarget =
   | { kind: 'member' };
 
 export interface FetchWrapperCall extends ExtractedFetchCall {
+  optionsCall?: 'platform' | 'wrapper';
   functionName: string;
   target: CalleeTarget;
   /**
@@ -31,6 +32,7 @@ export interface FetchWrapperFacts {
   exportedNames: string[];
   seed: boolean;
   forwardsUrl: boolean;
+  forwardsOptions?: boolean;
   forwardsTo: ForwardedCallee[];
   /** Proven direct URL operations, retained through worker/cache serialization. */
   urlArguments?: FetchUrlArgument[];

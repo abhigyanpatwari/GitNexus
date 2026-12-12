@@ -288,9 +288,16 @@ export function buildFetchWrapperIndex(
     return result;
   };
   const readingsForCall = (call: FetchWrapperCall): WrapperRequestUrl[] => {
+    const literal = [{ url: call.fetchURL, flow: '' }];
+    if (call.optionsCall === 'platform') return literal;
+    if (call.optionsCall === 'wrapper') {
+      if (configured.has(call.functionName)) return literal;
+      if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import') return [];
+      const bound = targetDefinition(call.filePath, call.functionName, call.target);
+      return bound != null && defs[bound].forwardsOptions ? literal : [];
+    }
     if (!isWrapperCall(call)) return [];
     const index = targetDefinition(call.filePath, call.functionName, call.target);
-    const literal = [{ url: call.fetchURL, flow: '' }];
     // Configuration explicitly establishes an opaque HTTP sink, including
     // custom clients whose internals are outside auto-detection's evidence.
     if (

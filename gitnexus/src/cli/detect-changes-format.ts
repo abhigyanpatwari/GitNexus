@@ -36,6 +36,7 @@ type DetectChangesResult = {
   summary?: DetectChangesSummary;
   changed_symbols?: ChangedSymbol[];
   affected_processes?: AffectedProcess[];
+  affected_route_consumers?: import('../mcp/local/changed-route-consumers.js').ChangedRouteConsumer[];
   unmapped_files?: string[];
   omitted_untracked_sources?: string[];
   omitted_untracked_sources_count?: number;
@@ -188,6 +189,27 @@ export function formatDetectChangesResult(result: unknown): string {
     const total = summary.incompatible_call_count ?? payload.incompatible_calls.length;
     if (total > shown.length)
       lines.push(t('tool.detectChanges.overflowMore', { count: total - shown.length }));
+    lines.push('');
+  }
+
+  if (payload.affected_route_consumers?.length) {
+    lines.push(t('tool.detectChanges.routeConsumers'));
+    const shown = payload.affected_route_consumers.slice(0, 15);
+    for (const item of shown) {
+      const files = [item.file, ...item.callers.slice(0, 15)].map(formatPathForTerminal);
+      lines.push(
+        `  ${formatPathForTerminal(item.changedSymbol)} → ${item.method ?? '*'} ${formatPathForTerminal(item.route)} → ${files[0]}`,
+      );
+      for (const caller of files.slice(1)) lines.push(`    ← ${caller}`);
+      if (item.callers.length > 15)
+        lines.push(t('tool.detectChanges.overflowMore', { count: item.callers.length - 15 }));
+    }
+    if (shown.length < payload.affected_route_consumers.length)
+      lines.push(
+        t('tool.detectChanges.overflowMore', {
+          count: payload.affected_route_consumers.length - shown.length,
+        }),
+      );
     lines.push('');
   }
 

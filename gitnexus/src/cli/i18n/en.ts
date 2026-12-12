@@ -156,6 +156,7 @@ export const en = {
   'tool.detectChanges.truncatedDegraded':
     'LISTING CAPPED: one or more result lists were shortened. The run was incomplete, so the counts are a lower bound.',
   'tool.detectChanges.changesSummary': 'Changes: {{files}} files, {{symbols}} symbols',
+  'tool.detectChanges.routeConsumers': 'Affected HTTP consumers',
   'tool.detectChanges.affectedProcesses': 'Affected processes: {{count}}',
   'tool.detectChanges.riskLevel': 'Risk level: {{risk}}',
   'tool.detectChanges.unknownRisk': 'unknown',

@@ -1,5 +1,7 @@
 /** Binding-aware HTTP evidence collected from the provider's existing AST. */
 import type Parser from 'tree-sitter';
+import { isPlatformRequest, forwardedOptions, optionValue } from './request-options.js';
+import { appMethodAt, miniProgramFacts, type MiniProgramFacts } from './mini-program.js';
 import { isBuiltin } from 'node:module';
 import { buildScopeTree, lookupLexicalName, type ParsedFile } from 'gitnexus-shared';
 import type {
@@ -48,6 +50,7 @@ import type { FetchUrlBase, FetchUrlConstant } from '../../route-extractors/fetc
 type Node = Parser.SyntaxNode;
 export interface FetchWrapperContext {
   bindings: LexicalBindings;
+  miniProgram(): MiniProgramFacts | undefined;
   requestEvidence(call: Node, argument: Node): FetchMountEvidence;
   facts(definition: Node, nameNode?: Node): FetchWrapperFacts | undefined;
   calls(): FetchWrapperCall[];
@@ -1383,6 +1386,7 @@ export function createFetchWrapperContext(
     seed: boolean;
   }
   const directSeeds = new Set<Region>();
+  const optionSinks = new Map<string, Region[]>();
   const parameterCalls = new Map<string, CallEvidence[]>();
   const indexRegionCall = (owner: Region, call: Node) => {
     const callee = unwrap(call.childForFieldName('function'));
@@ -1392,6 +1396,15 @@ export function createFetchWrapperContext(
     const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
     const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
     if (seed) directSeeds.add(owner);
+    if (isPlatformRequest(callee, bindings)) {
+      const options = forwardedOptions(argument);
+      const binding = options && stableBinding(options);
+      if (binding && !invalid.has(binding)) {
+        const sinks = optionSinks.get(binding) ?? [];
+        sinks.push(owner);
+        optionSinks.set(binding, sinks);
+      }
+    }
     const evidence = { region: owner, call, argument, callee, name, seed };
     for (const id of carried(argument)) {
       const bucket = parameterCalls.get(id);
@@ -1636,6 +1649,7 @@ export function createFetchWrapperContext(
         inline.length > 0 ||
         (!!name && id === bindingKey(parsedFile.moduleScope, name.text)),
       exportedNames: exportedFunctionNames(fn, id, inline, defaultExport),
+      ...(url && !rebound && optionSinks.get(url)?.some(reaches) && { forwardsOptions: true }),
       seed: seed && !rebound,
       forwardsUrl: forwardsUrl && !rebound,
       forwardsTo: rebound ? [] : [...forwardsTo.values()],
@@ -2023,6 +2037,7 @@ export function createFetchWrapperContext(
   };
   return {
     bindings,
+    miniProgram: () => miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset),
     requestEvidence,
     facts,
     urlBase,
@@ -2071,7 +2086,9 @@ export function createFetchWrapperContext(
     calls: () => {
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
-        const argument = firstNamed(call.childForFieldName('arguments'));
+        const first = firstNamed(call.childForFieldName('arguments'));
+        const options = first?.type === 'object' ? first : undefined;
+        const argument = options ? optionValue(options, 'url') : first;
         if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
         const fetchURL = argument.text.slice(1, -1);
         if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
@@ -2082,11 +2099,19 @@ export function createFetchWrapperContext(
           ? { kind: 'fetch-alias' }
           : targetOf(callee, !deferredCalls.has(call));
         const base = urlBase(argument);
+        const owner = options && appMethodAt(call, bindings);
+        const method = options && optionValue(options, 'method');
         calls.push({
           filePath,
           functionName,
           fetchURL,
           ...requestEvidence(call, argument),
+          ...(owner && { ownerLine: owner.startPosition.row + lineOffset }),
+          ...(options && {
+            optionsCall: isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
+            httpMethod:
+              method?.type === 'string' ? method.text.slice(1, -1).toUpperCase() : undefined,
+          }),
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,
           callPosition: { row: call.startPosition.row, column: call.startPosition.column },

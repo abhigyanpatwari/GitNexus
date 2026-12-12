@@ -12,6 +12,25 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     setCliLanguage(null);
   });
 
+  it('caps HTTP consumer and caller listings', () => {
+    const text = formatDetectChangesResult({
+      summary: { changed_count: 1 },
+      affected_route_consumers: Array.from({ length: 16 }, (_, i) => ({
+        changedSymbol: 'List',
+        method: 'GET',
+        route: '/items',
+        file: 'client' + i + '.js',
+        callers: Array.from({ length: 17 }, (_, n) => 'page' + n + '.js'),
+      })),
+    });
+    expect(text).toContain('GET /items → client14.js');
+    expect(text).toContain('page14.js');
+    expect(text).not.toContain('client15.js');
+    expect(text).not.toContain('page15.js');
+    expect(text).toContain('... and 1 more');
+    expect(text).toContain('... and 2 more');
+  });
+
   it('prints backend parse-fail message instead of a generic all-clear', () => {
     const text = formatDetectChangesResult({
       partial: true,

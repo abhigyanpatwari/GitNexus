@@ -44,6 +44,19 @@ const reasons = (graph: KnowledgeGraph): string[] =>
   [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
 
 describe('FETCHES consumer attribution (#3644)', () => {
+  it('selects the most specific path that accepts the request method', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/api/[name]', ['POST /api/[name]']],
+    ]);
+    processNextjsFetchRoutes(graph, [{ ...site(3), httpMethod: 'POST' }], routes);
+
+    expect([...graph.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:POST /api/[name]',
+    ]);
+  });
+
   it('names the callable whose span contains the request site', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 6);
@@ -348,7 +361,7 @@ describe('FETCHES consumer attribution (#3644)', () => {
     // `/api/repos` is served by an ordinary route; `POST /v2/repos` is mounted for POST and is
     // reached by the actual URL of a request sent with POST.
     const routes = new Map([
-      ['/api/repos', ['GET /api/repos']],
+      ['/api/repos', ['GET /api/repos', 'POST /api/repos']],
       ['/v2/repos', ['POST /v2/repos']],
     ]);
     const mounts = {
@@ -370,7 +383,7 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
       const edges = [...graph.iterRelationshipsByType('FETCHES')];
       expect(edges.map((edge) => edge.targetId).sort(compareCodeUnits)).toEqual([
-        'Route:GET /api/repos',
+        'Route:POST /api/repos',
         'Route:POST /v2/repos',
       ]);
       expect(edges.map((edge) => edge.reason)).toEqual([
@@ -395,7 +408,11 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
     it('counts a request that links the one URL once', () => {
       const graph = createKnowledgeGraph();
-      const plain: ExtractedFetchCall = { ...site(3, FILE, '/api/repos'), site: 0 };
+      const plain: ExtractedFetchCall = {
+        ...site(3, FILE, '/api/repos'),
+        site: 0,
+        httpMethod: 'GET',
+      };
 
       processNextjsFetchRoutes(graph, [plain], routes, undefined, mounts);
 

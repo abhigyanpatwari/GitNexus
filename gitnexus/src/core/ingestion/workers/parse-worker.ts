@@ -341,6 +341,8 @@ function withdrawHttpFacts(call: FetchHttpFacts): void {
 }
 
 export interface ExtractedFetchCall extends FetchHttpFacts {
+  /** Zero-based line of a callback's enclosing application method. */
+  ownerLine?: number;
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -3164,6 +3166,7 @@ const processFileGroupFiles = (
               facts &&
               (facts.seed ||
                 facts.forwardsUrl ||
+                facts.forwardsOptions ||
                 facts.forwardsTo.length > 0 ||
                 facts.moduleScope ||
                 facts.urlReturn !== undefined ||

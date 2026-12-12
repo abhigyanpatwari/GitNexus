@@ -29,6 +29,12 @@ Pass `--full` to include declarations, diagnostics, heritage, `METHOD_IMPLEMENTS
 
 ## What is checked
 
+Three fixtures pair compiler checks with regression coverage from the Go PRs.
+
+- `go-indexed-pointer-arrays` checks calls through indexed array pointers and pins compiler errors for invalid slice, map and double-pointer indexing (#4583).
+- `go-callback-ownership` checks identical declarations in two packages. The product test verifies each callback stays in its own package. The [scaling benchmark](../../../bench/go-resolution-scaling/README.md) runs the same pattern through 8,192 files (#4032).
+- `go-kratos-mini-program` type-checks handler registrations against a local HTTP stub. The product test adds the JavaScript client and checks the request method, handler and page caller (#4419).
+
 The runner discovers `go-*` directories under `test/fixtures/compiler-conformance/`, `test/fixtures/lang-resolution/` and `test/fixtures/cross-file-binding/`. Each project has a compiler site count in [projects.json](projects.json).
 
 - **Compiler diagnostics.** The checker compares file, 1-based line, 0-based UTF-16 column, code and message to [diagnostics.json](diagnostics.json). An empty pin means the project's packages type-check. Some older snippets declare `package main` without a linker entry point. Intentional compiler-negative projects keep their diagnostics and still run the graph comparison, including the calls that remain valid.

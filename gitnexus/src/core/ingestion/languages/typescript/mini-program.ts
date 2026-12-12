@@ -1,0 +1,107 @@
+import path from 'node:path';
+import { EdgeConfidence } from 'gitnexus-shared';
+import type { SyntaxNode } from 'tree-sitter';
+import type { LexicalBindings } from '../../route-extractors/lexical-bindings.js';
+import type { KnowledgeGraph } from '../../../graph/types.js';
+import { generateId } from '../../../../lib/utils.js';
+import { EnclosingCallableIndex } from '../../enclosing-callable.js';
+
+interface NamedSite {
+  name: string;
+  line: number;
+}
+export interface MiniProgramFacts {
+  appMethods: NamedSite[];
+  calls: NamedSite[];
+}
+
+function globalCall(call: SyntaxNode | undefined | null, name: string, bindings: LexicalBindings) {
+  const fn = call?.childForFieldName('function');
+  return fn?.type === 'identifier' && fn.text === name && bindings.isGlobal(fn, name);
+}
+
+/** A request inside an App method may be nested in a platform callback. */
+export function appMethodAt(call: SyntaxNode, bindings: LexicalBindings) {
+  for (let node = call.parent; node; node = node.parent) {
+    if (
+      node.type === 'method_definition' &&
+      node.parent?.type === 'object' &&
+      globalCall(node.parent.parent?.parent, 'App', bindings)
+    )
+      return node;
+  }
+}
+
+export function miniProgramFacts(
+  calls: readonly SyntaxNode[],
+  bindings: LexicalBindings,
+  initializer: (name: SyntaxNode) => SyntaxNode | undefined,
+  lineOffset: number,
+): MiniProgramFacts | undefined {
+  const appMethods: NamedSite[] = [];
+  const references: NamedSite[] = [];
+  let registered = false;
+  for (const call of calls) {
+    const fn = call.childForFieldName('function');
+    if (fn?.text === 'App' && globalCall(call, 'App', bindings)) {
+      registered = true;
+      for (const field of call.childForFieldName('arguments')?.namedChild(0)?.namedChildren ?? []) {
+        const name = field.childForFieldName('name');
+        if (field.type === 'method_definition' && name?.type === 'property_identifier')
+          appMethods.push({ name: name.text, line: field.startPosition.row + lineOffset });
+      }
+    }
+    const receiver = fn?.childForFieldName('object');
+    const name = fn?.childForFieldName('property');
+    if (!receiver || name?.type !== 'property_identifier') continue;
+    const value = receiver.type === 'identifier' ? initializer(receiver) : receiver;
+    if (globalCall(value, 'getApp', bindings))
+      references.push({ name: name.text, line: call.startPosition.row + lineOffset });
+  }
+  return registered || references.length ? { appMethods, calls: references } : undefined;
+}
+
+/** Bind getApp() to the nearest owning app entry in a multi-project checkout. */
+export function linkMiniProgramCalls(
+  graph: KnowledgeGraph,
+  files: readonly { filePath: string; facts: unknown }[],
+) {
+  const apps = new Map<string, Map<string, { file: string; line: number } | null>>();
+  const consumers = new Map<string, NamedSite[]>();
+  const siteFiles = new Set<string>();
+  for (const { filePath, facts } of files) {
+    const mini = (facts as { mini?: MiniProgramFacts }).mini;
+    if (!mini) continue;
+    siteFiles.add(filePath);
+    if (mini.calls.length) consumers.set(filePath, mini.calls);
+    if (!/^app\.(js|ts)$/.test(path.posix.basename(filePath))) continue;
+    const dir = path.posix.dirname(filePath);
+    const app = apps.get(dir) ?? new Map();
+    for (const site of mini.appMethods)
+      app.set(site.name, app.has(site.name) ? null : { file: filePath, line: site.line });
+    apps.set(dir, app);
+  }
+  if (!consumers.size || !apps.size) return;
+  const spans = new EnclosingCallableIndex(graph, siteFiles);
+  for (const [file, calls] of consumers) {
+    let dir = path.posix.dirname(file);
+    while (!apps.has(dir) && dir !== '.') dir = path.posix.dirname(dir);
+    const app = apps.get(dir);
+    if (!app) continue;
+    for (const call of calls) {
+      const method = app.get(call.name);
+      const targetId = method && spans.at(method.file, method.line);
+      const sourceId = spans.at(file, call.line);
+      if (!targetId || !sourceId || graph.getNode(targetId)?.properties.name !== call.name)
+        continue;
+      graph.addRelationship({
+        id: generateId('CALLS', sourceId + '->' + targetId + '@' + call.line),
+        sourceId,
+        targetId,
+        type: 'CALLS',
+        reason: 'mini-program-app',
+        confidence: EdgeConfidence.resolvedReference,
+      });
+    }
+  }
+}

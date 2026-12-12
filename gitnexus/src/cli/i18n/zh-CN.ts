@@ -143,6 +143,7 @@ export const zhCN = {
   'tool.detectChanges.truncatedDegraded':
     '列表已截断：一个或多个结果列表未完整显示。本次运行不完整，因此计数为下限。',
   'tool.detectChanges.changesSummary': '变更：{{files}} 个文件，{{symbols}} 个符号',
+  'tool.detectChanges.routeConsumers': '受影响的 HTTP 调用方',
   'tool.detectChanges.affectedProcesses': '受影响流程：{{count}}',
   'tool.detectChanges.riskLevel': '风险等级：{{risk}}',
   'tool.detectChanges.unknownRisk': '未知',
