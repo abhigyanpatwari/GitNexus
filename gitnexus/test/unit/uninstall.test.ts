@@ -8,7 +8,7 @@ import path from 'path';
 const execFileMock = vi.fn((...args: any[]) => {
   const callback = args.at(-1);
   if (typeof callback === 'function') {
-    callback(new Error('codex not found'), '', '');
+    callback(Object.assign(new Error('editor CLI not found'), { code: 'ENOENT' }), '', '');
   }
 });
 
@@ -18,6 +18,7 @@ vi.mock('child_process', () => ({
   // imports execFileSync — the mock must export it or the import throws.
   execFileSync: vi.fn(),
 }));
+vi.mock('node:child_process', () => ({ execFile: execFileMock }));
 
 describe('uninstallCommand', () => {
   let tempHome: string;
