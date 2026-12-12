@@ -188,7 +188,7 @@ converging on the routes phase's `(method, url)` registry:
 | Filesystem convention | path → URL, no parsing | Next.js `app/`, Expo, PHP |
 | Single-file framework route | `isRouteFile` + worker extraction | Laravel `routes/*.php` |
 | Cross-file framework route | `discoverRootRouteFiles` + `extractRoutes` | Django `urlpatterns` |
-| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix is joined across files, and URI versioning and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
+| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix and the URI version segment are joined across files, and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
 | Cross-file AST route facts | `extractRouteFacts` + `resolveRouteFacts` | Express apps/routers and their mount paths; directly proven Hono registrations; the handlers a NestJS controller inherits from a base class imported from another file |
 | Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | The global prefix of a NestJS application, joined to the controllers its root module reaches |
 
@@ -224,9 +224,17 @@ mounts, literal path arrays, and middleware arrays share this composition.
 A NestJS `app.setGlobalPrefix()` joins its literal prefix to the controllers
 reachable from the application's root `@Module()`. A direct prefix statement
 must follow the application binding and precede any startup or alternate exit.
-Method exclusions use the lexically bound `RequestMethod` import. URI versioning,
-`RouterModule` paths and prefixes with repeated slashes retain the controller-relative
-URL. A private array literal used only in spreads can enumerate module members.
+Method exclusions use the lexically bound `RequestMethod` import. A direct
+`app.enableVersioning()` statement with literal options is read under the same
+rules: URI versioning puts `/v<version>` (the `prefix` option replaces the `v`)
+between the prefix and the controller path, taking the handler's `@Version()`,
+else the controller's `version`, else the `defaultVersion`; an excluded route
+keeps its version and loses the prefix; `VERSION_NEUTRAL` adds no segment.
+Other versioning types leave URLs unchanged. An empty version list, which Nest
+serves nowhere, drops the route. An unreadable version, a version segment with a
+doubled slash, `RouterModule` paths and prefixes with repeated slashes retain
+the controller-relative URL. A private array literal used only
+in spreads can enumerate module members.
 If another application's membership is incomplete, a known mounted controller
 also keeps its relative URL. A request template with an omitted leading base can
 match a mounted route through its original path. A literal base supplies its

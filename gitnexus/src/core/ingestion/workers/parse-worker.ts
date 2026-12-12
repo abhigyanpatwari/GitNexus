@@ -415,12 +415,22 @@ export interface ExtractedDecoratorRoute {
   prefix?: string | null;
   /**
    * The value `prefix` had before a mount declared in another file was joined
-   * to it: a NestJS controller prefix before `app.setGlobalPrefix()`. Present
-   * only on a route such a mount moved. The route is served under `prefix`;
-   * this one records the URL a client reaches it by when its base URL already
-   * holds the mount, so the routes phase can keep matching those clients.
+   * to it: a NestJS controller prefix before `app.setGlobalPrefix()` and URI
+   * versioning. Present only on a route such a mount moved. The route is
+   * served under `prefix`; this one records the URL a client reaches it by
+   * when its base URL already holds the mount, so the routes phase can keep
+   * matching those clients.
    */
   unmountedPrefix?: string | null;
+  /**
+   * The versions a NestJS `@Version()` declares on the handler: one entry per
+   * version (none for an empty list, which Nest serves nowhere), `null` for
+   * `VERSION_NEUTRAL`, or `false` when its argument is not a value this module
+   * can read. Absent when the handler declares none or an empty string, so
+   * that the version of its controller applies. Only URI versioning turns it
+   * into a URL segment.
+   */
+  nestVersions?: readonly (string | null)[] | false;
   /**
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).

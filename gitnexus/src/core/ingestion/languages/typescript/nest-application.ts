@@ -18,10 +18,13 @@
  * another prefix than the one read, so each records the application without a
  * prefix. Its routes then stay where they are.
  *
- * `app.enableVersioning()` records no prefix either. URI versioning puts a
- * version between the prefix and the controller path; until that segment is
- * modelled, a prefixed URL without it would be one the application does not
- * serve.
+ * `app.enableVersioning()` is read under the same rules, as one more
+ * statement of that block: its options must be literals, and it must come
+ * before the application starts, since Nest builds every route path at
+ * startup. URI versioning is recorded for `nest-global-prefix.ts` to put the
+ * version segment in; the other kinds of versioning leave URLs as they are. An
+ * application that enables versioning without setting a prefix is recorded
+ * with an empty one.
  */
 
 import type Parser from 'tree-sitter';
@@ -37,6 +40,9 @@ import type {
   NestGlobalPrefix,
   NestModuleFacts,
   NestPrefixExclusion,
+  NestUriVersioning,
+  NestVersion,
+  NestVersions,
 } from '../../route-extractors/nest-global-prefix.js';
 import type { NestBaseRef } from '../../route-extractors/nest-inherited-routes.js';
 
@@ -49,6 +55,8 @@ export type NestImport = { readonly source: string; readonly name: string };
 export interface NestFileScope {
   /** Runtime named imports by local name; `undefined` for a name bound twice or erased. */
   readonly imports: ReadonlyMap<string, NestImport | undefined>;
+  /** Runtime namespace imports (`import * as N`) by local name: the module specifier. */
+  readonly namespaces: ReadonlyMap<string, string | undefined>;
   /** The reference another pass can follow for a class name used at module level. */
   readonly classRef: (name: string) => NestBaseRef | undefined;
 }
@@ -72,8 +80,39 @@ const isExport = (
   return imported?.source === source && imported.name === name;
 };
 
+/**
+ * Whether `node` names the export `name` of `source` through a module-level
+ * binding: an identifier its named import binds, or `N.name` with `N` a
+ * namespace import of `source`.
+ */
+function namesExport(
+  scope: NestFileScope,
+  node: Node | null | undefined,
+  source: string,
+  name: string,
+  atModule: (identifier: Node) => boolean,
+): boolean {
+  if (node?.type === 'identifier') return atModule(node) && isExport(scope, node, source, name);
+  if (node?.type !== 'member_expression') return false;
+  const namespace = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  return (
+    namespace?.type === 'identifier' &&
+    atModule(namespace) &&
+    scope.namespaces.get(namespace.text) === source &&
+    property?.type === 'property_identifier' &&
+    canonicalTypeScriptName(property.text) === name
+  );
+}
+
 /** The named children of a node that are not comments. */
 const parts = (node: Node): Node[] => node.namedChildren.filter((c) => c.type !== 'comment');
+
+/** The name an object key gives its property, escapes decoded: `\u0076ersion` is `version`. */
+export function optionKey(key: Node): string | null {
+  const name = propertyName(key);
+  return name !== null && key.type !== 'string' ? canonicalTypeScriptName(name) : name;
+}
 
 /**
  * The values of an object literal by key, or `undefined` when any member
@@ -88,7 +127,7 @@ function literalObject(node: Node): Map<string, Node> | undefined {
     if (member.type !== 'pair') return undefined;
     const key = member.childForFieldName('key');
     const value = member.childForFieldName('value');
-    const name = key && propertyName(key);
+    const name = key && optionKey(key);
     if (name == null || !value || values.has(name)) return undefined;
     values.set(name, value);
   }
@@ -252,6 +291,74 @@ function exclusion(
   return literal == null || !method ? undefined : { path: literal, ...method };
 }
 
+/**
+ * The versions a version value declares, read the way Nest reads `@Version()`,
+ * a controller's `version` and `defaultVersion`: a string, `VERSION_NEUTRAL`
+ * (`isNeutral` recognizes it), or an array of them. An empty string adds no
+ * segment, as `VERSION_NEUTRAL` does, and an empty array serves nothing.
+ * Anything else is `false`, an empty string inside an array included. On a
+ * handler an empty string gives way to the controller's version instead; the
+ * caller reads that case.
+ */
+export function literalVersions(node: Node, isNeutral: (node: Node) => boolean): NestVersions {
+  if (plainString(node) === '') return [null];
+  const one = (value: Node): NestVersion | undefined => {
+    const text = plainString(value);
+    if (text !== null) return text === '' ? undefined : text;
+    return isNeutral(value) ? null : undefined;
+  };
+  const values = node.type === 'array' ? parts(node) : [node];
+  const versions = values.map((value) => one(value));
+  return versions.every((v) => v !== undefined) ? versions : false;
+}
+
+/** The kinds of `VersioningType`; only `URI` changes a URL. */
+const VERSIONING_TYPES = new Set(['URI', 'HEADER', 'MEDIA_TYPE', 'CUSTOM']);
+
+/** The `prefix` of URI versioning: `v` by default, none for `false`, `null` when unreadable. */
+function versionPrefix(node: Node | undefined): string | null {
+  if (node === undefined) return 'v';
+  if (node.type === 'false') return '';
+  return plainString(node);
+}
+
+/**
+ * The arguments of one `enableVersioning()` call: URI versioning, `null` for
+ * another kind, or `undefined` when they cannot be read. Without an argument,
+ * Nest enables URI versioning.
+ */
+function literalVersioning(
+  call: Node,
+  scope: NestFileScope,
+  atModule: (node: Node) => boolean,
+): NestUriVersioning | null | undefined {
+  const args = call.childForFieldName('arguments');
+  const list = args ? parts(args) : [];
+  if (list.length === 0) return { prefix: 'v' };
+  const options = list.length === 1 ? literalObject(list[0]) : undefined;
+  const type = options?.get('type');
+  if (!options || type?.type !== 'member_expression') return undefined;
+  const receiver = type.childForFieldName('object');
+  const member = type.childForFieldName('property');
+  if (
+    !namesExport(scope, receiver, NEST_COMMON, 'VersioningType', atModule) ||
+    member?.type !== 'property_identifier'
+  )
+    return undefined;
+  const kind = canonicalTypeScriptName(member.text);
+  if (!VERSIONING_TYPES.has(kind)) return undefined;
+  if (kind !== 'URI') return null;
+  const prefix = versionPrefix(options.get('prefix'));
+  if (prefix === null) return undefined;
+  const fallback = options.get('defaultVersion');
+  const isNeutral = (node: Node) =>
+    namesExport(scope, node, NEST_COMMON, 'VERSION_NEUTRAL', atModule);
+  return {
+    prefix,
+    ...(fallback === undefined ? {} : { defaultVersions: literalVersions(fallback, isNeutral) }),
+  };
+}
+
 /** The arguments of one `setGlobalPrefix()` call, when every part of them is a literal. */
 function literalPrefix(
   call: Node,
@@ -299,6 +406,12 @@ interface ApplicationUse {
   readonly functionId: number;
   /** `setGlobalPrefix()` calls made on the binding itself. */
   readonly prefixCalls: Node[];
+  /** `enableVersioning()` calls made on the binding itself. */
+  readonly versioningCalls: Node[];
+  /** `init()` or `listen()` was called: Nest has built its routes. */
+  started: boolean;
+  /** A jump after the declaration can skip the statements that follow it. */
+  exited: boolean;
   /** Specifiers of the imported callees the binding was passed to. */
   readonly handedTo: Set<string>;
   /** A use that can change the prefix, or the version segment, out of this file's sight. */
@@ -333,19 +446,23 @@ function configurationUse(
   call: Node | undefined,
   direct: boolean,
   use: ApplicationUse,
+  exited: boolean,
 ) {
   if (member === 'init' || member === 'listen') {
     // A nested function can be invoked before the prefix regardless of source order.
-    if (!call || !use.prefixCalls.length || visibilityRoot(call).id !== use.functionId)
-      use.opaque = true;
+    const configured = use.prefixCalls.length || use.versioningCalls.length;
+    if (!call || !configured || visibilityRoot(call).id !== use.functionId) use.opaque = true;
+    else use.started = true;
   } else if (PREFIX_AFFECTING.has(member)) {
-    if (member === 'setGlobalPrefix' && direct && call) use.prefixCalls.push(call);
-    else use.opaque = true;
+    // After startup the routes are built; after a return, the application may run without it.
+    if (!direct || !call || use.started || exited) use.opaque = true;
+    else if (member === 'setGlobalPrefix') use.prefixCalls.push(call);
+    else use.versioningCalls.push(call);
   }
 }
 
 /** A direct member or a call chain rooted in the application binding. */
-function recordMember(access: Node, use: ApplicationUse): void {
+function recordMember(access: Node, use: ApplicationUse, exited: boolean): void {
   let current = access;
   for (;;) {
     const member = canonicalTypeScriptName(current.childForFieldName('property')?.text ?? '');
@@ -354,7 +471,7 @@ function recordMember(access: Node, use: ApplicationUse): void {
       parent?.type === 'call_expression' && calleeOf(parent)?.id === current.id
         ? parent
         : undefined;
-    configurationUse(member, call, current.id === access.id, use);
+    configurationUse(member, call, current.id === access.id, use, exited);
     if (!call || use.opaque) return;
     const result = unwrapped(call);
     const next = result.parent;
@@ -420,11 +537,12 @@ function recordUse(
   use: ApplicationUse,
   scope: NestFileScope,
   atModule: (identifier: Node) => boolean,
+  exited: boolean,
 ): void {
   const value = unwrapped(reference);
   const parent = value.parent;
   if (parent?.type === 'member_expression' && parent.childForFieldName('object')?.id === value.id) {
-    recordMember(parent, use);
+    recordMember(parent, use, exited);
   } else if (parent?.type === 'arguments') {
     recordArgument(parent, value, use, scope, atModule);
   } else {
@@ -441,24 +559,95 @@ function visibilityRoot(node: Node): Node {
   return node.tree.rootNode;
 }
 
-/** The single direct, unconditional prefix statement on the freshly created application. */
-function boundPrefix(
+const LOOP_TYPES: ReadonlySet<string> = new Set([
+  'for_statement',
+  'for_in_statement',
+  'while_statement',
+  'do_statement',
+]);
+
+/** Whether `outer` is the statement a `break` or `continue` with `label` leaves. */
+function jumpsOut(jump: Node, outer: Node, label: string | undefined): boolean {
+  if (label !== undefined)
+    return (
+      outer.type === 'labeled_statement' &&
+      canonicalTypeScriptName(outer.childForFieldName('label')?.text ?? '') === label
+    );
+  return (
+    LOOP_TYPES.has(outer.type) ||
+    (jump.type === 'break_statement' && outer.type === 'switch_statement')
+  );
+}
+
+/**
+ * Whether an exit can skip the statements that follow it in the block that
+ * declares the application. A `break` or `continue` that leaves a loop, a
+ * `switch` or a label inside that block resumes in it.
+ */
+function skipsRest(exit: Node, use: ApplicationUse): boolean {
+  if (exit.type === 'return_statement' || exit.type === 'throw_statement') return true;
+  const block = use.declarator.parent?.parent;
+  const labelNode = exit.childForFieldName('label');
+  const label = labelNode ? canonicalTypeScriptName(labelNode.text) : undefined;
+  for (let outer = exit.parent; outer && outer.id !== block?.id; outer = outer.parent) {
+    if (jumpsOut(exit, outer, label)) return false;
+  }
+  return true;
+}
+
+/** Whether a call is a statement of the block that declares the application, after it. */
+function unconditional(call: Node, use: ApplicationUse): boolean {
+  const statement = call.parent;
+  return (
+    statement?.type === 'expression_statement' &&
+    statement.parent?.id === use.declarator.parent?.parent?.id &&
+    statement.startIndex >= use.declarator.endIndex
+  );
+}
+
+/**
+ * The prefix and the versioning of the freshly created application: at most
+ * one direct, unconditional statement of each. Without a prefix statement the
+ * prefix is empty, which is recorded only when versioning is enabled.
+ */
+function boundMount(
   use: ApplicationUse,
   scope: NestFileScope,
   atModule: (identifier: Node) => boolean,
-): Pick<NestApplicationFacts, 'globalPrefix' | 'handedTo'> {
-  if (use.opaque || use.prefixCalls.length !== 1) return {};
-  const [call] = use.prefixCalls;
-  const statement = call.parent;
-  if (
-    statement?.type !== 'expression_statement' ||
-    statement.parent?.id !== use.declarator.parent?.parent?.id ||
-    statement.startIndex < use.declarator.endIndex
-  )
-    return {};
-  const globalPrefix = literalPrefix(call, scope, atModule);
-  if (!globalPrefix) return {};
-  return { globalPrefix, ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}) };
+): Pick<NestApplicationFacts, 'globalPrefix' | 'versioning' | 'handedTo'> {
+  const calls = [...use.prefixCalls, ...use.versioningCalls];
+  if (use.opaque || use.prefixCalls.length > 1 || use.versioningCalls.length > 1) return {};
+  if (!calls.length || !calls.every((call) => unconditional(call, use))) return {};
+  const [prefixCall] = use.prefixCalls;
+  const [versioningCall] = use.versioningCalls;
+  const globalPrefix = prefixCall
+    ? literalPrefix(prefixCall, scope, atModule)
+    : { prefix: '', exclude: [] };
+  const versioning = versioningCall ? literalVersioning(versioningCall, scope, atModule) : null;
+  if (!globalPrefix || versioning === undefined) return {};
+  return {
+    globalPrefix,
+    ...(versioning ? { versioning } : {}),
+    ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}),
+  };
+}
+
+/** The applications declared in each function, by the id of its body. */
+function usesByFunction(uses: Map<string, ApplicationUse>): Map<number, ApplicationUse[]> {
+  const byFunction = new Map<number, ApplicationUse[]>();
+  for (const use of uses.values()) {
+    const sharing = byFunction.get(use.functionId);
+    if (sharing) sharing.push(use);
+    else byFunction.set(use.functionId, [use]);
+  }
+  return byFunction;
+}
+
+/** Mark the applications declared before an exit whose later statements it can skip. */
+function recordExit(exit: Node, byFunction: Map<number, ApplicationUse[]>): void {
+  for (const use of byFunction.get(visibilityRoot(exit).id) ?? []) {
+    if (exit.startIndex > use.declarator.endIndex && skipsRest(exit, use)) use.exited = true;
+  }
 }
 
 /** Gather all application uses in source order. Each identifier is visited once per file. */
@@ -471,7 +660,7 @@ function collectUses(
 ): void {
   if (!uses.size) return;
   const names = new Set([...uses.values()].map((use) => use.name.text));
-  const lastExit = new Map<number, number>();
+  const byFunction = usesByFunction(uses);
   for (const reference of root.descendantsOfType([
     'identifier',
     'shorthand_property_identifier',
@@ -481,7 +670,7 @@ function collectUses(
     'continue_statement',
   ])) {
     if (reference.type.endsWith('_statement')) {
-      lastExit.set(visibilityRoot(reference).id, reference.startIndex);
+      recordExit(reference, byFunction);
       continue;
     }
     const name = canonicalTypeScriptName(reference.text);
@@ -489,11 +678,11 @@ function collectUses(
     const binding = bindings.bindingId(reference, name);
     const use = binding === undefined ? undefined : uses.get(binding);
     if (!use || use.opaque || reference.id === use.name.id) continue;
-    if (!use.prefixCalls.length && (lastExit.get(use.functionId) ?? -1) > use.declarator.endIndex) {
+    if (!use.prefixCalls.length && !use.versioningCalls.length && use.exited) {
       use.opaque = true;
       continue;
     }
-    recordUse(reference, use, scope, atModule);
+    recordUse(reference, use, scope, atModule, use.exited);
   }
 }
 
@@ -542,6 +731,9 @@ function trackApplication(
     declarator,
     functionId: visibilityRoot(name).id,
     prefixCalls: [],
+    versioningCalls: [],
+    started: false,
+    exited: false,
     handedTo: new Set(),
     opaque: false,
   };
@@ -583,6 +775,6 @@ export function extractNestApplications(
   collectUses(root, uses, scope, bindings, atModule);
   return applications.map(({ root: ref, use }) => ({
     ...(ref ? { root: ref } : {}),
-    ...(use ? boundPrefix(use, scope, atModule) : {}),
+    ...(use ? boundMount(use, scope, atModule) : {}),
   }));
 }

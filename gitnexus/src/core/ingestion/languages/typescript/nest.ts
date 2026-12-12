@@ -50,11 +50,16 @@
  * every repo whose bootstrap this module cannot read. They keep the URL
  * produced here.
  *
- * Known limitation: URI versioning and `RouterModule` paths are not reflected.
- * Both put a segment between the prefix and the controller path, so a route
- * served at `/api/v1/venues/search` is stored as `/venues/search`, and an
- * application that uses either keeps its routes controller-relative, prefix
- * included. `spring.ts` has the same hole for `server.servlet.context-path`.
+ * URI versioning puts a segment between the prefix and the controller path:
+ * `/api/v1/venues/search`. The versions are read here, the `version` of a
+ * `@Controller({ path, version })` and the `@Version()` of a handler, and the
+ * segment is joined with the prefix in `nest-global-prefix.ts`, since only the
+ * bootstrap says whether URI versioning is on.
+ *
+ * Known limitation: `RouterModule` paths are not reflected. They too sit
+ * between the prefix and the controller path, so an application that registers
+ * them keeps its routes controller-relative, prefix included. `spring.ts` has
+ * the same hole for `server.servlet.context-path`.
  */
 
 import type Parser from 'tree-sitter';
@@ -81,7 +86,7 @@ import {
   type LexicalBindings,
 } from '../../route-extractors/lexical-bindings.js';
 import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
-import { plainString, propertyName } from '../../route-extractors/data-route-table.js';
+import { plainString } from '../../route-extractors/data-route-table.js';
 import type {
   NestBaseRef,
   NestClassFacts,
@@ -91,11 +96,14 @@ import type {
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
   extractNestApplications,
+  literalVersions,
   NEST_APPLICATION_HINT,
   NEST_MODULE_HINT,
   nestModuleFacts,
+  optionKey,
   type NestFileScope,
 } from './nest-application.js';
+import type { NestVersions } from '../../route-extractors/nest-global-prefix.js';
 import { isDev } from '../../utils/env.js';
 import { logger } from '../../../logger.js';
 
@@ -191,20 +199,41 @@ const CONTROLLER_HINT = '@Controller';
 const METHOD_DECORATOR_PATTERN = [...NEST_METHOD_DECORATORS.keys()].join('|');
 // Aliases still import a Nest export name. An escape can hide its source spelling.
 const DECORATOR_IMPORT_HINT = new RegExp(
-  String.raw`\\|\b(?:Controller|${METHOD_DECORATOR_PATTERN})\b`,
+  String.raw`\\|\b(?:Controller|Version|VERSION_NEUTRAL|${METHOD_DECORATOR_PATTERN})\b`,
 );
+
+/** `import * as N from …`, whose `N.Version` and `N.VERSION_NEUTRAL` are read. */
+const NAMESPACE_IMPORT_HINT = /\*\s*as\b/;
+
+/** `@nestjs/common` exports read for URI versioning, besides the route decorators. */
+const VERSION_EXPORTS: ReadonlySet<string> = new Set(['Version', 'VERSION_NEUTRAL']);
 
 interface DecoratorImports {
   ownsValue: DecoratorOwner;
   names: Map<string, string | null>;
+  /** Local names of a `Version` from another module, which may re-export Nest's. */
+  otherVersions: Set<string>;
+  /** Local names of runtime namespace imports of `@nestjs/common` (`import * as N`). */
+  namespaces: Set<string>;
   hasController: boolean;
   hasMethod: boolean;
 }
 
 const decoratorImportsByTree = new WeakMap<Parser.Tree, DecoratorImports>();
 
+/** The bindings URI versioning reads: a `Version` of another module, a namespace of Nest's. */
+function recordVersionBinding(
+  imports: DecoratorImports,
+  local: string,
+  binding: { name: string; nest: boolean; runtimeNest: boolean; namespace: boolean },
+): void {
+  if (!binding.nest && binding.name === 'Version') imports.otherVersions.add(local);
+  if (binding.runtimeNest && binding.namespace) imports.namespaces.add(local);
+}
+
 function collectDecoratorImports(statement: Parser.SyntaxNode, imports: DecoratorImports) {
-  if (!DECORATOR_IMPORT_HINT.test(statement.text)) return;
+  if (!DECORATOR_IMPORT_HINT.test(statement.text) && !NAMESPACE_IMPORT_HINT.test(statement.text))
+    return;
   const target = statement.childForFieldName('source');
   const nest = target !== null && plainString(target) === '@nestjs/common';
   for (const capture of splitImportStatement(statement)) {
@@ -216,7 +245,15 @@ function collectDecoratorImports(statement: Parser.SyntaxNode, imports: Decorato
     const runtimeNest = nest && !entry.typeOnly;
     const controller = runtimeNest && name === 'Controller';
     const method = runtimeNest && NEST_METHOD_DECORATORS.has(name);
-    imports.names.set(canonicalTypeScriptName(entry.localName), controller || method ? name : null);
+    const version = runtimeNest && VERSION_EXPORTS.has(name);
+    const local = canonicalTypeScriptName(entry.localName);
+    imports.names.set(local, controller || method || version ? name : null);
+    recordVersionBinding(imports, local, {
+      name,
+      nest,
+      runtimeNest,
+      namespace: entry.kind === 'namespace',
+    });
     imports.hasController ||= controller;
     imports.hasMethod ||= method;
   }
@@ -232,6 +269,8 @@ function decoratorImports(tree: Parser.Tree, filePath: string, source: string) {
   const imports: DecoratorImports = {
     ownsValue: decoratorOwner(tree, filePath, source),
     names: new Map(),
+    otherVersions: new Set(),
+    namespaces: new Set(),
     hasController: false,
     hasMethod: false,
   };
@@ -327,6 +366,17 @@ function literalPaths(node: Parser.SyntaxNode): readonly string[] | null {
 // unreadable METHOD path costs one route, an unreadable PREFIX costs every
 // route on the class.
 function objectLiteralPaths(node: Parser.SyntaxNode): readonly string[] | null {
+  const values = controllerOptions(node);
+  if (values === null) return null;
+  const path = values.get('path');
+  // A missing `path` keeps the existing drop and must never read as `''`:
+  // `@Controller({ version: '1' })` mounts at a prefix this decorator does
+  // not state, and `''` would publish every one of its methods at the root.
+  return path === undefined ? null : literalPaths(path);
+}
+
+/** The members of a `@Controller({ … })` object by key, or `null` when one could hide another. */
+function controllerOptions(node: Parser.SyntaxNode): ReadonlyMap<string, Parser.SyntaxNode> | null {
   // But a `path` pair only PROVES the mount when nothing else in the object
   // can replace it, and the first match proves nothing on its own:
   // `{ path: 'cats', ...options }` mounts wherever `options.path` says, and
@@ -351,11 +401,11 @@ function objectLiteralPaths(node: Parser.SyntaxNode): readonly string[] | null {
     const key = child.childForFieldName('key');
     const value = child.childForFieldName('value');
     if (key === null || value === null) return null;
-    // Compared through `propertyName`, the same judge used to READ the key —
+    // Compared through `optionKey`, the same judge used to READ the key —
     // so `{ path: … }` and `{ 'path': … }` are one key and collide as
     // duplicates. Comparing raw key text instead makes them two distinct
     // keys, and `{ path: 'cats', 'path': 'dogs' }` silently mounts the loser.
-    const name = propertyName(key);
+    const name = optionKey(key);
     // No readable name means a computed key (`{ [dynamicKey]: 'b' }`), which
     // could evaluate to `path` and take the mount with it — refused, not
     // ignored. A repeated key is refused wherever it appears, not only on
@@ -370,11 +420,95 @@ function objectLiteralPaths(node: Parser.SyntaxNode): readonly string[] | null {
   // invariant. Here only `path` has to be provable, so a non-literal value on
   // an unrelated key — `{ path: 'a', scope: Scope.REQUEST }`, ordinary Nest —
   // stays benign and keeps its controller.
-  const path = values.get('path');
-  // A missing `path` keeps the existing drop and must never read as `''`:
-  // `@Controller({ version: '1' })` mounts at a prefix this decorator does
-  // not state, and `''` would publish every one of its methods at the root.
-  return path === undefined ? null : literalPaths(path);
+  return values;
+}
+
+/** Whether `node` is `N.name` with `N` a namespace import of `@nestjs/common`. */
+function isNestNamespaceMember(node: Parser.SyntaxNode | null, name: string): boolean {
+  if (node?.type !== 'member_expression') return false;
+  const namespace = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  if (namespace?.type !== 'identifier' || property?.type !== 'property_identifier') return false;
+  const local = canonicalTypeScriptName(namespace.text);
+  const bindings = decoratorImportsByTree.get(node.tree);
+  if (!bindings?.namespaces.has(local)) return false;
+  return canonicalTypeScriptName(property.text) === name && bindings.ownsValue(namespace, local);
+}
+
+/** Whether a value is Nest's `VERSION_NEUTRAL`, imported from `@nestjs/common`. */
+function isVersionNeutral(node: Parser.SyntaxNode): boolean {
+  if (isNestNamespaceMember(node, 'VERSION_NEUTRAL')) return true;
+  if (node.type !== 'identifier') return false;
+  const local = canonicalTypeScriptName(node.text);
+  const bindings = decoratorImportsByTree.get(node.tree);
+  return bindings?.names.get(local) === 'VERSION_NEUTRAL' && bindings.ownsValue(node, local);
+}
+
+/**
+ * The `version` of a `@Controller({ path, version })`, for URI versioning:
+ * `undefined` when the controller declares none.
+ */
+function controllerVersions(decorator: Parser.SyntaxNode): NestVersions | undefined {
+  const call = decorator.namedChild(0);
+  const first = call
+    ?.childForFieldName('arguments')
+    ?.namedChildren.find((child) => isArgument(child));
+  const version = first?.type === 'object' ? controllerOptions(first)?.get('version') : undefined;
+  return version && literalVersions(version, isVersionNeutral);
+}
+
+/** Whether a decorator call is `@Version()` imported from `@nestjs/common`, under any alias. */
+function isNestVersion(call: Parser.SyntaxNode): boolean {
+  const callee = call.childForFieldName('function');
+  if (isNestNamespaceMember(callee, 'Version')) return true;
+  if (callee?.type !== 'identifier') return false;
+  const local = canonicalTypeScriptName(callee.text);
+  const bindings = decoratorImportsByTree.get(call.tree);
+  return bindings?.names.get(local) === 'Version' && bindings.ownsValue(callee, local);
+}
+
+/**
+ * Whether a decorator call that is not proven to be Nest's `@Version()` may
+ * still be it: a `Version` the file does not import from Nest (declared in
+ * it, required, or shadowing the import), one reached through a namespace, or
+ * one imported from a module that can re-export it.
+ */
+function mayBeVersion(call: Parser.SyntaxNode): boolean {
+  const callee = call.childForFieldName('function');
+  if (callee?.type === 'member_expression')
+    return canonicalTypeScriptName(callee.childForFieldName('property')?.text ?? '') === 'Version';
+  if (callee?.type !== 'identifier') return false;
+  const local = canonicalTypeScriptName(callee.text);
+  const imports = decoratorImportsByTree.get(call.tree);
+  return local === 'Version' || (imports?.otherVersions.has(local) ?? false);
+}
+
+/**
+ * The `@Version()` of a handler: the first in source, which legacy decorators
+ * apply last. `undefined` when it declares none, `null` for `@Version()`
+ * without a value or with an empty string, which clears it and leaves the
+ * controller's version in force. A decorator that may be Nest's without proof
+ * makes the version unreadable.
+ */
+function methodVersions(decorators: readonly Parser.SyntaxNode[]): NestVersions | null | undefined {
+  for (const decorator of decorators) {
+    const call = decorator.namedChild(0);
+    if (call?.type !== 'call_expression') continue;
+    if (!isNestVersion(call)) {
+      if (mayBeVersion(call)) return false;
+      continue;
+    }
+    const first = call
+      .childForFieldName('arguments')
+      ?.namedChildren.find((child) => isArgument(child));
+    return first && plainString(first) !== '' ? literalVersions(first, isVersionNeutral) : null;
+  }
+  return undefined;
+}
+
+/** Whether a named child of an argument list is an argument rather than a comment. */
+function isArgument(node: Parser.SyntaxNode): boolean {
+  return node.type !== 'comment';
 }
 
 // `array` is the node type in all three grammars this extractor runs under —
@@ -509,12 +643,21 @@ function controllerPrefix(
 }
 
 /** The `@Controller` decorator of a class and its declared mount paths, read without reporting. */
-function readController(
-  classNode: Parser.SyntaxNode,
-): { paths: readonly string[] | null; decorator: Parser.SyntaxNode } | undefined {
+function readController(classNode: Parser.SyntaxNode):
+  | {
+      paths: readonly string[] | null;
+      decorator: Parser.SyntaxNode;
+      versions?: NestVersions;
+    }
+  | undefined {
   for (const decorator of classDecorators(classNode)) {
     if (decoratorName(decorator) !== 'Controller') continue;
-    return { paths: decoratorLiteralPaths(decorator), decorator };
+    const versions = controllerVersions(decorator);
+    return {
+      paths: decoratorLiteralPaths(decorator),
+      decorator,
+      ...(versions === undefined ? {} : { versions }),
+    };
   }
   return undefined;
 }
@@ -580,9 +723,14 @@ function lazyFileScope(
   let classImports: ClassImports | undefined;
   const byName = () => (classIndex ??= indexClassesByName(root));
   const imports = () => (classImports ??= importedClasses(parsedImports));
+  let namespaceImports: ReadonlyMap<string, string | undefined> | undefined;
   const scope: NestFileScope = {
     get imports() {
       return imports();
+    },
+    get namespaces() {
+      namespaceImports ??= importedNamespaces(parsedImports);
+      return namespaceImports;
     },
     classRef: (name) => classRef(name, byName(), imports()),
   };
@@ -810,12 +958,15 @@ function declaredValueNames(declaration: Parser.SyntaxNode): Parser.SyntaxNode[]
 function mountFacts(
   node: Parser.SyntaxNode,
   scope: NestFileScope | undefined,
-): Pick<NestClassFacts, 'controllerPrefix' | 'module'> {
+): Pick<NestClassFacts, 'controllerPrefix' | 'controllerVersions' | 'module'> {
   // One prefix, as for the routes: a controller with several mounts none.
-  const prefixes = isControllerClass(node) ? readController(node)?.paths : undefined;
+  const controller = isControllerClass(node) ? readController(node) : undefined;
+  const prefixes = controller?.paths;
   const module = scope && nestModuleFacts(classDecorators(node), scope);
+  if (prefixes?.length !== 1) return module ? { module } : {};
   return {
-    ...(prefixes?.length === 1 ? { controllerPrefix: prefixes[0] } : {}),
+    controllerPrefix: prefixes[0],
+    ...(controller?.versions === undefined ? {} : { controllerVersions: controller.versions }),
     ...(module ? { module } : {}),
   };
 }
@@ -889,6 +1040,7 @@ function classFacts(
                 httpMethod: route.httpMethod,
                 decoratorName: route.decoratorName,
                 routePath: route.routePath,
+                ...(route.nestVersions === undefined ? {} : { versions: route.nestVersions }),
               },
             ];
       }),
@@ -988,6 +1140,21 @@ function importedClasses(parsedImports: readonly ParsedImport[]): ClassImports {
     bindings.set(parsed.localName, base);
   }
   return bindings;
+}
+
+/** Runtime namespace imports (`import * as N from 'm'`) by local name; `undefined` if bound twice. */
+function importedNamespaces(
+  parsedImports: readonly ParsedImport[],
+): ReadonlyMap<string, string | undefined> {
+  const namespaces = new Map<string, string | undefined>();
+  for (const parsed of parsedImports) {
+    if (parsed.kind !== 'namespace' || parsed.exportsOnly || parsed.typeOnly) continue;
+    namespaces.set(
+      parsed.localName,
+      namespaces.has(parsed.localName) ? undefined : parsed.targetRaw,
+    );
+  }
+  return namespaces;
 }
 
 /**
@@ -1457,6 +1624,15 @@ interface MethodRoutes {
 interface PrototypeMethod {
   member?: Parser.SyntaxNode;
   mapping?: MethodMapping;
+  /** The method's `@Version()`. */
+  versions?: NestVersions;
+}
+
+/** A handler of the class body, with what its decorators declare. */
+interface DecoratedMethod {
+  member: Parser.SyntaxNode;
+  mapping: MethodMapping;
+  versions?: NestVersions;
 }
 
 interface MethodMapping {
@@ -1494,18 +1670,23 @@ function recordPrototypeMethod(
   const name = member.childForFieldName('name');
   const key = (name && prototypeName(name)) ?? member.id;
   const previous = methods.get(key);
-  const mapping =
-    modifier === undefined ? methodMapping([...pending, ...leadingDecorators(member)]) : undefined;
+  const decorators = modifier === undefined ? [...pending, ...leadingDecorators(member)] : [];
+  const mapping = modifier === undefined ? methodMapping(decorators) : undefined;
+  const versions = modifier === undefined ? methodVersions(decorators) : undefined;
   // TypeScript's legacy __decorate applies the earlier decorator to the final
   // prototype descriptor. Nest therefore serves the later method's body under
   // the earlier path, unless a later request decorator replaces that metadata.
+  // A version is metadata of that same descriptor, and is carried the same
+  // way; a later `@Version()` without a value clears it.
+  const carried = versions === undefined ? previous?.versions : (versions ?? undefined);
   methods.set(key, {
     member: modifier === undefined ? member : undefined,
     mapping: mapping ?? previous?.mapping,
+    ...(carried === undefined ? {} : { versions: carried }),
   });
 }
 
-function* decoratedMethods(body: Parser.SyntaxNode) {
+function* decoratedMethods(body: Parser.SyntaxNode): Generator<DecoratedMethod> {
   // ONE forward pass over the body, accumulating the decorator run and flushing
   // it at each method. Calling `precedingDecorators` per method instead is
   // quadratic in methods-per-controller for a reason that is invisible in the
@@ -1545,8 +1726,9 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
     // absorbed onto the method after it.
     pending.length = 0;
   }
-  for (const { member, mapping } of prototypeOrder(methods)) {
-    if (member && mapping) yield { member, mapping };
+  for (const { member, mapping, versions } of prototypeOrder(methods)) {
+    if (member && mapping)
+      yield { member, mapping, ...(versions === undefined ? {} : { versions }) };
   }
 }
 
@@ -1599,7 +1781,7 @@ function collectClassRoutes(
 }
 
 function collectMethodRoutes(
-  { member, mapping }: Required<PrototypeMethod>,
+  { member, mapping, versions }: DecoratedMethod,
   { filePath, prefix, lineOffset }: ClassRouteContext,
   out: ExtractedDecoratorRoute[],
   inherited?: InheritedMethods,
@@ -1626,6 +1808,7 @@ function collectMethodRoutes(
       // The decorated declaration's position: another class in the file can
       // declare a method of the same name, which a name lookup cannot tell apart.
       handlerRange: rangeOf(),
+      ...(versions === undefined ? {} : { nestVersions: versions }),
     };
     out.push(route);
     if (inherited?.handlers && key !== null)

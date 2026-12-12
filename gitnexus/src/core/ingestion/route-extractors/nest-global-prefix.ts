@@ -26,6 +26,17 @@
  * a prefix on a route the application serves without it would be an invented
  * URL. A controller two applications serve under different prefixes gets both
  * URLs, as FastAPI routers mounted twice do.
+ *
+ * URI versioning (`app.enableVersioning()`) puts a segment such as `/v1`
+ * between the prefix and the controller path. Nest takes the version of the
+ * handler's `@Version()`, else the `version` of its `@Controller()`, else the
+ * application's `defaultVersion`; a route with none of them keeps no segment,
+ * `VERSION_NEUTRAL` an empty one, and a list of versions one URL each. An
+ * exclusion is matched against the path without the version, and an excluded
+ * route keeps its version: `/v1/health`, not `/api/v1/health`. A version this
+ * module cannot read, or one whose segment doubles a slash, leaves the route
+ * where it is, as an unreadable prefix does. An empty list of versions, which
+ * Nest serves nowhere, drops it.
  */
 
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
@@ -49,6 +60,28 @@ export interface NestGlobalPrefix {
   readonly exclude: readonly NestPrefixExclusion[];
 }
 
+/**
+ * A version a route is served under: the version itself, or `null` for
+ * `VERSION_NEUTRAL`, which Nest serves without a version segment.
+ */
+export type NestVersion = string | null;
+
+/**
+ * What a `@Version()`, a controller's `version` option or a `defaultVersion`
+ * declares: one entry per version, none for an empty list, which Nest serves
+ * nowhere, or `false` when the value is there but this module cannot read it:
+ * not a literal, or a list that holds an empty string.
+ */
+export type NestVersions = readonly NestVersion[] | false;
+
+/** URI versioning, the one kind that changes a route's URL. */
+export interface NestUriVersioning {
+  /** The text before the version in its segment: `v` unless the application sets `prefix`. */
+  readonly prefix: string;
+  /** The versions of a controller that declares none, from `defaultVersion`. */
+  readonly defaultVersions?: NestVersions;
+}
+
 /** One `NestFactory.create(RootModule)` call and what its file proves about the application. */
 export interface NestApplicationFacts {
   /** Absent for a factory call whose root is dynamic or locally shadowed. */
@@ -56,9 +89,15 @@ export interface NestApplicationFacts {
   /**
    * The prefix every route of the application is served under. Absent when the
    * file sets none, or sets one this module cannot vouch for; either way the
-   * application's routes keep their controller-relative URLs.
+   * application's routes keep their controller-relative URLs. Empty when the
+   * file enables versioning without setting a prefix.
    */
   readonly globalPrefix?: NestGlobalPrefix;
+  /**
+   * URI versioning, set with the prefix by the same bootstrap. Header, media
+   * type and custom versioning leave URLs as they are and are not recorded.
+   */
+  readonly versioning?: NestUriVersioning;
   /**
    * Framework observers that received the application. A locally resolved
    * replacement can change its prefix.
@@ -92,8 +131,12 @@ export interface NestClassResolver {
 
 type NestFile = { readonly filePath: string; readonly facts: NestInheritanceFacts };
 
-/** `null`: the application serves the controller, at a URL its prefix does not establish. */
-type Mount = NestGlobalPrefix | null;
+/**
+ * Where one application serves its controllers: its prefix, and its URI
+ * versioning if it has one. `null`: the application serves the controller, at
+ * a URL its prefix does not establish.
+ */
+type Mount = (NestGlobalPrefix & { readonly versioning?: NestUriVersioning }) | null;
 
 /** Characters path-to-regexp gives a meaning to, in the syntaxes Nest 8 to 12 accept. */
 const PATTERN_SYNTAX = /[:*{}()[\]+?!\\]/;
@@ -191,6 +234,12 @@ function indexControllers(files: readonly NestFile[]) {
   return controllers;
 }
 
+/** Where an application serves its controllers, as far as its facts prove it. */
+function mountOf({ globalPrefix, versioning }: NestApplicationFacts): Mount {
+  if (!globalPrefix) return null;
+  return versioning ? { ...globalPrefix, versioning } : globalPrefix;
+}
+
 /**
  * A package observer recognized at the call site can still resolve to a local
  * implementation. That implementation may overwrite the bootstrap prefix.
@@ -205,11 +254,7 @@ function applications(
       const escapes = application.handedTo?.some(
         (source) => resolveImportTargets(filePath, source).length > 0,
       );
-      out.push({
-        filePath,
-        root: application.root,
-        mount: escapes ? null : (application.globalPrefix ?? null),
-      });
+      out.push({ filePath, root: application.root, mount: escapes ? null : mountOf(application) });
     }
   }
   return out;
@@ -305,32 +350,76 @@ function mountsByController(
 }
 
 /**
+ * The version segments a route takes under one application: `['']` when it
+ * takes none, `/v1` and the like for each version it declares or inherits,
+ * none at all for an empty list, which Nest serves nowhere, and `undefined`
+ * when the version that applies cannot be read or written as a plain path.
+ * Nest takes the handler's version, else the controller's, else the
+ * application's default.
+ */
+function versionSegments(
+  route: ExtractedDecoratorRoute,
+  versioning: NestUriVersioning | undefined,
+  controllerVersions: NestVersions | undefined,
+): readonly string[] | undefined {
+  if (!versioning) return [''];
+  const versions = route.nestVersions ?? controllerVersions ?? versioning.defaultVersions;
+  if (versions === undefined) return [''];
+  if (versions === false) return undefined;
+  const segments = versions.map((version) =>
+    version === null ? '' : `/${versioning.prefix}${version}`,
+  );
+  // Nest keeps a doubled slash (`prefix: '/v'` serves `/api//v1/cats`), which the join would drop.
+  return segments.some((segment) => segment.includes('//')) ? undefined : segments;
+}
+
+/**
+ * The URLs one application gives a route, by URL, or `undefined` when it may
+ * serve the route where it already is: possibly excluded, or under a version
+ * this module cannot read.
+ */
+function urlsUnder(
+  route: ExtractedDecoratorRoute,
+  mount: NonNullable<Mount>,
+  controllerVersions: NestVersions | undefined,
+): Map<string, ExtractedDecoratorRoute> | undefined {
+  const own = route.prefix ?? null;
+  const url = (prefix: string | null) => normalizeExtractedRoutePath(route.routePath, prefix);
+  // The exclusions are matched against the path without its version.
+  const excluded = isExcluded(mount.exclude, url(own).toLowerCase(), route.httpMethod);
+  const segments = versionSegments(route, mount.versioning, controllerVersions);
+  if (excluded === undefined || segments === undefined) return undefined;
+  const byUrl = new Map<string, ExtractedDecoratorRoute>();
+  for (const segment of segments) {
+    // The join collapses the slashes, so an empty prefix or `/` adds nothing.
+    const base = normalizeExtractedRoutePath(segment, excluded ? '' : mount.prefix);
+    const prefix = normalizeExtractedRoutePath(own ?? '', base).slice(1);
+    // A client whose base URL holds the mount, version included, writes `${API}/cats`.
+    const mountedUrl = url(prefix);
+    byUrl.set(
+      mountedUrl,
+      mountedUrl === url(own) ? route : { ...route, prefix, unmountedPrefix: own },
+    );
+  }
+  return byUrl;
+}
+
+/**
  * The routes one route becomes: itself where an application serves it at the
- * URL it already has, and a copy under each prefix that gives it another one.
+ * URL it already has, and a copy at each URL a prefix or a version gives it.
  * Two applications that agree on a URL yield it once.
  */
 function mounted(
   route: ExtractedDecoratorRoute,
   mounts: readonly Mount[],
+  controllerVersions: NestVersions | undefined,
 ): readonly ExtractedDecoratorRoute[] {
-  const own = route.prefix ?? null;
-  const url = (prefix: string | null) => normalizeExtractedRoutePath(route.routePath, prefix);
-  const ownUrl = url(own);
-  const routePath = ownUrl.toLowerCase();
+  const ownUrl = normalizeExtractedRoutePath(route.routePath, route.prefix ?? null);
   const byUrl = new Map<string, ExtractedDecoratorRoute>();
   for (const mount of mounts) {
-    // Excluded, or possibly excluded: the URL this route already has.
-    if (mount === null || isExcluded(mount.exclude, routePath, route.httpMethod) !== false) {
-      byUrl.set(ownUrl, route);
-      continue;
-    }
-    // The join collapses the slashes, so an empty prefix or `/` adds nothing.
-    const prefix = normalizeExtractedRoutePath(own ?? '', mount.prefix).slice(1);
-    const mountedUrl = url(prefix);
-    byUrl.set(
-      mountedUrl,
-      mountedUrl === ownUrl ? route : { ...route, prefix, unmountedPrefix: own },
-    );
+    const urls = mount && urlsUnder(route, mount, controllerVersions);
+    if (urls) for (const [mountedUrl, copy] of urls) byUrl.set(mountedUrl, copy);
+    else byUrl.set(ownUrl, route);
   }
   return [...byUrl.values()];
 }
@@ -353,7 +442,12 @@ export function resolveNestGlobalPrefixes(
   const mounts = mountsByController(files, lookup, resolveImportTargets);
   if (mounts.size === 0) return undefined;
   const controllers = indexControllers(files);
-  const signature = (cls: NestClassFacts) => JSON.stringify(mounts.get(cls) ?? []);
+  const signature = (cls: NestClassFacts) => {
+    const served = mounts.get(cls) ?? [];
+    // A controller's version only places its routes under URI versioning.
+    const versioned = served.some((mount) => mount?.versioning);
+    return JSON.stringify([served, versioned ? (cls.controllerVersions ?? null) : null]);
+  };
 
   return (route) => {
     if (!isNestRoute(route)) return [route];
@@ -366,6 +460,6 @@ export function resolveNestGlobalPrefixes(
       const first = signature(sharing[0]);
       if (sharing.some((cls) => signature(cls) !== first)) return [route];
     }
-    return mounted(route, served);
+    return mounted(route, served, sharing[0].controllerVersions);
   };
 }
