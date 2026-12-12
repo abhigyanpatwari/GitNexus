@@ -757,6 +757,11 @@ export function createFetchWrapperContext(
     if (GLOBAL_OBJECTS.has(name)) writtenGlobals.add(key);
     else addMember(writtenMembers, name, key);
   };
+  const recordOptionWrite = (object: Node, key: string | undefined) => {
+    if (key !== '*' && key !== 'url' && key !== 'method') return;
+    const id = stableBinding(object, false);
+    if (id) mutatedOptions.add(id);
+  };
   const writtenThrough = (target: Node | null, eager: boolean, wholeObject = false) => {
     if (!target) return;
     // Deferred code can run on either side of a module-level destructure.
@@ -779,10 +784,7 @@ export function createFetchWrapperContext(
       object = unwrap(object.childForFieldName('object'));
     }
     if (object?.type === 'identifier') {
-      if (key === '*' || key === 'url' || key === 'method') {
-        const id = stableBinding(object, false);
-        if (id) mutatedOptions.add(id);
-      }
+      recordOptionWrite(object, key);
       recordNamedWrite(object.text, key, at);
       return;
     }
@@ -1644,6 +1646,14 @@ export function createFetchWrapperContext(
       ]),
     ];
   };
+  const forwardedOptionFacts = (url: string | undefined, reaches: (region: Region) => boolean) => {
+    if (!url) return {};
+    const sinks = optionSinks.get(url)?.filter((sink) => reaches(sink.region));
+    if (!sinks?.length) return {};
+    const optionsMethod = sinks[0].method;
+    if (sinks.some((sink) => sink.method !== optionsMethod)) return {};
+    return { forwardsOptions: true, ...(optionsMethod && { optionsMethod }) };
+  };
   const facts: FetchWrapperContext['facts'] = (definition, nameNode) => {
     const fn = findFunction(definition, nameNode);
     if (!fn) return undefined;
@@ -1670,9 +1680,6 @@ export function createFetchWrapperContext(
     const readUrl = wrapperReadUrl(url);
     const urlArguments = wrapperUrlArguments(root, calls, reaches, readUrl);
     const urlReturn = readWrapperReturn(fn, root, url, rebound, readUrl);
-    const sinks =
-      url && !rebound ? optionSinks.get(url)?.filter((sink) => reaches(sink.region)) : undefined;
-    const optionsMethod = sinks?.[0]?.method;
     const result: FetchWrapperFacts = {
       definitionId: `${filePath}:${fn.startPosition.row + lineOffset + 1}:${fn.startPosition.column}:${fn.endPosition.row + lineOffset + 1}:${fn.endPosition.column}`,
       ...(id ? { bindingId: id } : {}),
@@ -1681,11 +1688,7 @@ export function createFetchWrapperContext(
         inline.length > 0 ||
         (!!name && id === bindingKey(parsedFile.moduleScope, name.text)),
       exportedNames: exportedFunctionNames(fn, id, inline, defaultExport),
-      ...(sinks?.length &&
-        sinks.every((sink) => sink.method === optionsMethod) && {
-          forwardsOptions: true,
-          ...(optionsMethod && { optionsMethod }),
-        }),
+      ...(!rebound && forwardedOptionFacts(url, reaches)),
       seed: seed && !rebound,
       forwardsUrl: forwardsUrl && !rebound,
       forwardsTo: rebound ? [] : [...forwardsTo.values()],
@@ -2070,6 +2073,47 @@ export function createFetchWrapperContext(
       platformFetch(callee) || directFetchAlias(callee) ? requestMethod(call) : undefined;
     return { ...syntax?.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
   };
+  const requestArgument = (call: Node) => {
+    const first = firstNamed(call.childForFieldName('arguments'));
+    const options = first?.type === 'object' ? first : undefined;
+    const argument = options ? requestOption(options, 'url') : first;
+    if (argument?.type !== 'string' && argument?.type !== 'template_string') return undefined;
+    const fetchURL =
+      options && !argument.namedChildren.some((part) => part.type === 'template_substitution')
+        ? requestLiteral(argument)
+        : argument.text.slice(1, -1);
+    if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) return undefined;
+    return { options, argument, fetchURL };
+  };
+  const wrapperCall = (call: Node): FetchWrapperCall | undefined => {
+    const request = requestArgument(call);
+    if (!request) return undefined;
+    const { options, argument, fetchURL } = request;
+    const callee = call.childForFieldName('function');
+    const functionName = calleeName(callee);
+    if (!functionName) return undefined;
+    const target: CalleeTarget = directFetchAlias(unwrap(callee))
+      ? { kind: 'fetch-alias' }
+      : targetOf(callee, !deferredCalls.has(call));
+    const base = urlBase(argument);
+    const owner = options && appMethodAt(call, bindings);
+    const method = options && requestOption(options, 'method');
+    return {
+      filePath,
+      functionName,
+      fetchURL,
+      ...requestEvidence(call, argument),
+      ...(owner && { ownerLine: owner.startPosition.row + lineOffset }),
+      ...(options && {
+        optionsCall: isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
+        httpMethod: requestLiteral(method)?.toUpperCase(),
+      }),
+      lineNumber: call.startPosition.row + lineOffset + 1,
+      target,
+      callPosition: { row: call.startPosition.row, column: call.startPosition.column },
+      ...(base ? { urlBase: base } : {}),
+    };
+  };
   return {
     bindings,
     miniProgram: () => miniProgramFacts(allCalls, bindings, literalInitializer, lineOffset),
@@ -2121,39 +2165,8 @@ export function createFetchWrapperContext(
     calls: () => {
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
-        const first = firstNamed(call.childForFieldName('arguments'));
-        const options = first?.type === 'object' ? first : undefined;
-        const argument = options ? requestOption(options, 'url') : first;
-        if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
-        const fetchURL =
-          options && !argument.namedChildren.some((part) => part.type === 'template_substitution')
-            ? requestLiteral(argument)
-            : argument.text.slice(1, -1);
-        if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
-        const callee = call.childForFieldName('function');
-        const functionName = calleeName(callee);
-        if (!functionName) continue;
-        const target: CalleeTarget = directFetchAlias(unwrap(callee))
-          ? { kind: 'fetch-alias' }
-          : targetOf(callee, !deferredCalls.has(call));
-        const base = urlBase(argument);
-        const owner = options && appMethodAt(call, bindings);
-        const method = options && requestOption(options, 'method');
-        calls.push({
-          filePath,
-          functionName,
-          fetchURL,
-          ...requestEvidence(call, argument),
-          ...(owner && { ownerLine: owner.startPosition.row + lineOffset }),
-          ...(options && {
-            optionsCall: isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
-            httpMethod: requestLiteral(method)?.toUpperCase(),
-          }),
-          lineNumber: call.startPosition.row + lineOffset + 1,
-          target,
-          callPosition: { row: call.startPosition.row, column: call.startPosition.column },
-          ...(base ? { urlBase: base } : {}),
-        });
+        const candidate = wrapperCall(call);
+        if (candidate) calls.push(candidate);
       }
       return calls;
     },

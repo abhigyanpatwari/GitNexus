@@ -80,6 +80,23 @@ function urlReceiver(options: SyntaxNode): SyntaxNode | undefined {
   return receiver;
 }
 
+function explicitMethod(
+  value: SyntaxNode | undefined,
+  receiver: SyntaxNode,
+  initializer: (identifier: SyntaxNode) => SyntaxNode | undefined,
+) {
+  const source = value?.childForFieldName('object');
+  const property = value?.childForFieldName('property');
+  if (
+    source?.text === receiver.text &&
+    property &&
+    decodeIdentifierEscapes(property.text) === 'method'
+  )
+    return { receiver };
+  const method = requestLiteral(resolveOption(value, initializer))?.toUpperCase();
+  return method ? { receiver, method } : undefined;
+}
+
 /** Keep a proven verb override separate from a pass-through of the caller's verb. */
 export function forwardedOptions(
   options: SyntaxNode | undefined,
@@ -95,11 +112,8 @@ export function forwardedOptions(
     if (field.type === 'comment') continue;
     const key = optionKey(field);
     if (key === undefined) return undefined;
-    if (key !== 'method') continue;
-    const value = optionValue(options, 'method');
-    if (value?.text === receiver.text + '.method') return { receiver };
-    const method = requestLiteral(resolveOption(value, initializer))?.toUpperCase();
-    return method ? { receiver, method } : undefined;
+    if (key === 'method')
+      return explicitMethod(optionValue(options, 'method'), receiver, initializer);
   }
   return undefined;
 }

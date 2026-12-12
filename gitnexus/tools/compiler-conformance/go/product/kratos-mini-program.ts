@@ -9,9 +9,10 @@ it('joins a typed Kratos registration to an imported request wrapper and its app
   const project = await mkdtemp(path.join(tmpdir(), 'mini-program-routes-'));
   t.after(() => rm(project, { recursive: true, force: true }));
   const backend = '../../../../test/fixtures/compiler-conformance/go-kratos-mini-program';
-  for (const dir of [backend, '../testdata/mini-program']) {
-    await cp(path.resolve(import.meta.dirname, dir), project, { recursive: true });
-  }
+  await cp(path.resolve(import.meta.dirname, backend), project, { recursive: true });
+  await cp(path.resolve(import.meta.dirname, '../testdata/mini-program'), project, {
+    recursive: true,
+  });
   const { graph } = await runPipelineFromRepo(project, () => {});
   const post = 'Route:POST /v1/items';
   const get = 'Route:GET /v1/items';
@@ -19,11 +20,15 @@ it('joins a typed Kratos registration to an imported request wrapper and its app
     assert.equal(graph.getNode(route)?.properties.handlerSymbolId, 'Function:routes.go:makeList');
   }
   const fetches = [...graph.iterRelationshipsByType('FETCHES')];
-  assert.deepEqual(fetches.map((e) => [e.sourceId, e.targetId]).sort(), [
-    ['File:client/app.js', post],
-    ['File:client/direct.js', get],
-    ['File:client/local.js', post],
-  ]);
+  assert.equal(fetches.length, 3);
+  assert.deepEqual(
+    new Set(fetches.map((e) => [e.sourceId, e.targetId])),
+    new Set([
+      ['File:client/app.js', post],
+      ['File:client/direct.js', get],
+      ['File:client/local.js', post],
+    ]),
+  );
   const via = fetches.find((e) => e.sourceId === 'File:client/app.js')?.reason;
   const calls = [...graph.iterRelationshipsByType('CALLS')].filter(
     (e) => e.reason === 'mini-program-app',
@@ -41,5 +46,6 @@ it('joins a typed Kratos registration to an imported request wrapper and its app
   const local = [...configured.graph.iterRelationshipsByType('FETCHES')].filter(
     (edge) => edge.sourceId === 'File:client/local.js',
   );
-  assert.deepEqual(local.map((edge) => edge.targetId).sort(), [get, post]);
+  assert.equal(local.length, 2);
+  assert.deepEqual(new Set(local.map((edge) => edge.targetId)), new Set([get, post]));
 });

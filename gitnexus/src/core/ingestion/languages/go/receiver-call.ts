@@ -7,6 +7,16 @@ interface ProducingCall {
 }
 const producers = new WeakMap<ReferenceSite, ProducingCall>();
 
+function receiverCallSites(file: ParsedFile) {
+  const sites = new Map<string, ReferenceSite>();
+  for (const site of file.referenceSites) {
+    if (site.kind === 'call' && site.explicitReceiver?.name.includes('(')) {
+      sites.set(sourceRangeKey(site.atRange), site);
+    }
+  }
+  return sites;
+}
+
 /** Remember the call expression that supplies the receiver of pkg.make().Use().
  * A method named make elsewhere in the package cannot supply its result. */
 export function recordGoReceiverCalls(
@@ -15,12 +25,7 @@ export function recordGoReceiverCalls(
   namespaces: ReadonlySet<string>,
 ): void {
   if (namespaces.size === 0) return;
-  const sites = new Map<string, ReferenceSite>();
-  for (const site of file.referenceSites) {
-    if (site.kind === 'call' && site.explicitReceiver?.name.includes('(')) {
-      sites.set(sourceRangeKey(site.atRange), site);
-    }
-  }
+  const sites = receiverCallSites(file);
   if (sites.size === 0) return;
   for (const call of root.descendantsOfType('call_expression')) {
     const inner = call.childForFieldName('function')?.childForFieldName('operand');

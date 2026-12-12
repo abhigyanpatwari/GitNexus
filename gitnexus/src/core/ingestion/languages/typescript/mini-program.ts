@@ -36,6 +36,24 @@ export function appMethodAt(call: SyntaxNode, bindings: LexicalBindings) {
   }
 }
 
+// Resolve overrides within one object before considering separate App registrations.
+function registeredMethods(call: SyntaxNode, lineOffset: number) {
+  const effective = new Map<string, NamedSite>();
+  const settings = call
+    .childForFieldName('arguments')
+    ?.namedChildren.find((node) => node.type !== 'comment');
+  if (settings?.type !== 'object') return effective.values();
+  for (const field of settings.namedChildren) {
+    if (field.type === 'comment') continue;
+    const name = optionKey(field);
+    const callback = appCallback(field);
+    if (name === undefined) effective.clear();
+    else if (callback) effective.set(name, { name, line: callback.startPosition.row + lineOffset });
+    else effective.delete(name);
+  }
+  return effective.values();
+}
+
 export function miniProgramFacts(
   calls: readonly SyntaxNode[],
   bindings: LexicalBindings,
@@ -49,18 +67,8 @@ export function miniProgramFacts(
     const fn = call.childForFieldName('function');
     if (globalCall(call, 'App', bindings)) {
       registered = true;
-      // Resolve overrides within one object before considering separate App registrations.
-      const effective = new Map<string, NamedSite>();
-      for (const field of call.childForFieldName('arguments')?.namedChild(0)?.namedChildren ?? []) {
-        if (field.type === 'comment') continue;
-        const name = optionKey(field);
-        const callback = appCallback(field);
-        if (name === undefined) effective.clear();
-        else if (callback)
-          effective.set(name, { name, line: callback.startPosition.row + lineOffset });
-        else effective.delete(name);
-      }
-      for (const site of effective.values()) appMethods.push(site);
+      appMethods.push(...registeredMethods(call, lineOffset));
+      continue;
     }
     const receiver = fn?.childForFieldName('object');
     const name = fn?.childForFieldName('property');
@@ -75,12 +83,10 @@ export function miniProgramFacts(
   return registered || references.length ? { appMethods, calls: references } : undefined;
 }
 
-/** Bind getApp() to the nearest owning app entry in a multi-project checkout. */
-export function linkMiniProgramCalls(
-  graph: KnowledgeGraph,
-  files: readonly { filePath: string; facts: unknown }[],
-) {
-  const apps = new Map<string, Map<string, { file: string; line: number } | null>>();
+type AppMethods = Map<string, { file: string; line: number } | null>;
+
+function indexMiniPrograms(files: readonly { filePath: string; facts: unknown }[]) {
+  const apps = new Map<string, AppMethods>();
   const consumers = new Map<string, NamedSite[]>();
   const siteFiles = new Set<string>();
   for (const { filePath, facts } of files) {
@@ -90,21 +96,34 @@ export function linkMiniProgramCalls(
     if (mini.calls.length) consumers.set(filePath, mini.calls);
     if (!/^app\.(js|ts)$/.test(path.posix.basename(filePath))) continue;
     const dir = path.posix.dirname(filePath);
-    const app = apps.get(dir) ?? new Map();
+    const app = apps.get(dir) ?? new Map<string, { file: string; line: number } | null>();
     for (const site of mini.appMethods)
       app.set(site.name, app.has(site.name) ? null : { file: filePath, line: site.line });
     apps.set(dir, app);
   }
+  return { apps, consumers, siteFiles };
+}
+
+function nearestApp(file: string, apps: ReadonlyMap<string, AppMethods>) {
+  let dir = path.posix.dirname(file);
+  while (!apps.has(dir)) {
+    const parent = path.posix.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+  return apps.get(dir);
+}
+
+/** Bind getApp() to the nearest owning app entry in a multi-project checkout. */
+export function linkMiniProgramCalls(
+  graph: KnowledgeGraph,
+  files: readonly { filePath: string; facts: unknown }[],
+) {
+  const { apps, consumers, siteFiles } = indexMiniPrograms(files);
   if (!consumers.size || !apps.size) return;
   const spans = new EnclosingCallableIndex(graph, siteFiles);
   for (const [file, calls] of consumers) {
-    let dir = path.posix.dirname(file);
-    while (!apps.has(dir)) {
-      const parent = path.posix.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-    const app = apps.get(dir);
+    const app = nearestApp(file, apps);
     if (!app) continue;
     for (const call of calls) {
       const method = app.get(call.name);

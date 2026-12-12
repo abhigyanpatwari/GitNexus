@@ -290,17 +290,17 @@ export function buildFetchWrapperIndex(
     active.delete(target);
     return result;
   };
+  const forwardsOptions = (call: FetchWrapperCall) => {
+    if (configured.has(call.functionName)) return true;
+    if (call.target.kind === 'member') return names.get(call.functionName)?.allForwardOptions;
+    if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import') return false;
+    const bound = targetDefinition(call.filePath, call.functionName, call.target);
+    return bound != null && defs[bound].forwardsOptions;
+  };
   const readingsForCall = (call: FetchWrapperCall): WrapperRequestUrl[] => {
     const literal = [{ url: call.fetchURL, flow: '' }];
     if (call.optionsCall === 'platform') return literal;
-    if (call.optionsCall === 'wrapper') {
-      if (configured.has(call.functionName)) return literal;
-      if (call.target.kind === 'member')
-        return names.get(call.functionName)?.allForwardOptions ? literal : [];
-      if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import') return [];
-      const bound = targetDefinition(call.filePath, call.functionName, call.target);
-      return bound != null && defs[bound].forwardsOptions ? literal : [];
-    }
+    if (call.optionsCall === 'wrapper') return forwardsOptions(call) ? literal : [];
     if (!isWrapperCall(call)) return [];
     const index = targetDefinition(call.filePath, call.functionName, call.target);
     // Configuration explicitly establishes an opaque HTTP sink, including

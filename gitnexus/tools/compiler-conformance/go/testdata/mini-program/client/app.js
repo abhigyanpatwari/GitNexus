@@ -3,14 +3,14 @@ App({
   refresh() {
     wx.login({
       success() {
-        issue({ method: 'POST', url: '/v1/items' });
+        return issue({ method: 'POST', url: '/v1/items' }).catch(console.error);
       },
     });
   },
   retry: function () {
     wx.login({
       success() {
-        issue({ method: 'POST', url: '/v1/items' });
+        return issue({ method: 'POST', url: '/v1/items' }).catch(console.error);
       },
     });
   },
