@@ -93,6 +93,8 @@ export interface LuaFileOwnerAnalysis {
   readonly factoryReturnByCallable: ReadonlyMap<number, string>;
   /** Maps enclosing callable node id -> local variable name (`self`, etc.) -> synthetic factory owner. */
   readonly factoryOwnerByCallableAndVar: ReadonlyMap<number, ReadonlyMap<string, LuaTableOwner>>;
+  /** Maps detached factory method node id -> its exact lexically-bound synthetic factory owner. */
+  readonly factoryOwnerByDetachedMethodNodeId: ReadonlyMap<number, LuaTableOwner>;
   /** Maps `---@class` comment node id -> paired `LuaTableOwner` (or comment-only owner). */
   readonly classCommentHandled: ReadonlySet<number>;
   /** Maps `---@field` comment node id -> handled (either merged or detached). */
@@ -124,7 +126,9 @@ const EMPTY_LUALS_BLOCK = {
 interface CandidateTable {
   readonly scopeKey: string;
   readonly simpleName: string;
-  readonly qualifiedName: string;
+  qualifiedName: string;
+  /** Stable Pass-1 lookup key (`qualifiedName` for module tables, `#factory:<nameNode.id>` for factory locals). */
+  readonly lookupKey: string;
   readonly parentQualifiedName?: string;
   readonly isSyntheticFactory: boolean;
   readonly isLocal: boolean;
@@ -248,8 +252,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
   const moduleLocalRoots = new Set<string>();
   const candidatesByQn = new Map<string, CandidateTable>();
   const candidatesList: CandidateTable[] = [];
-  const factoryCandidatesByCallable = new Map<number, Map<string, CandidateTable>>();
-  const factoryUsedNamesPerCallable = new Map<number, Map<string, number>>();
+  const detachedMethodFactoryCand = new Map<number, CandidateTable>();
   const classCommentHandled = new Set<number>();
   const fieldCommentHandled = new Set<number>();
   const luaLsCommentEndRows = new Set<number>();
@@ -264,7 +267,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     return parseLeadingLuaLsAnnotations(node);
   };
 
-  // Track detached methods, detached properties, and inheritance clues.
+  // Track detached methods, detached properties, and inheritance clues (keyed by candidate `lookupKey`).
   const ownersWithDetachedMethods = new Set<string>();
   const ownersWithDetachedProps = new Set<string>();
   const ownersWithMetatable = new Set<string>();
@@ -279,8 +282,8 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
       readonly typeRefs: readonly LuaLsIdentifierSpan[];
     }[]
   >();
-  // Factory-callable `return <var>` or `return setmetatable(..., M)` tracking.
-  const callableReturnedLocalVars = new Map<number, Set<string>>();
+  // Factory-callable `return <var>` (specific declaration node ID in scope) and `return setmetatable(..., M)` tracking.
+  const returnedFactoryDeclIds = new Set<number>();
   const callableReturnedMetatableClass = new Map<number, string>();
 
   const addInheritance = (ownerQn: string, spec: LuaInheritanceSpec): void => {
@@ -320,14 +323,59 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
   const cursor = root.walk();
   const callableStack: SyntaxNode[] = [];
   const callableDepths: number[] = [];
+  const factoryLexicalFrames: {
+    readonly depth: number;
+    readonly callableId: number;
+    readonly locals: Map<string, CandidateTable | null>;
+  }[] = [];
   const typeStack: string[] = [];
   let depth = 0;
 
-  const popCallables = (targetDepth: number): void => {
+  const pushCallableFrame = (fnNode: SyntaxNode, atDepth: number): void => {
+    callableStack.push(fnNode);
+    callableDepths.push(atDepth);
+    factoryLexicalFrames.push({ depth: atDepth, callableId: fnNode.id, locals: new Map() });
+  };
+
+  const popScopes = (targetDepth: number): void => {
     while (callableDepths.length > 0 && callableDepths[callableDepths.length - 1] >= targetDepth) {
       callableDepths.pop();
       callableStack.pop();
     }
+    while (
+      factoryLexicalFrames.length > 0 &&
+      factoryLexicalFrames[factoryLexicalFrames.length - 1].depth >= targetDepth
+    ) {
+      factoryLexicalFrames.pop();
+    }
+  };
+
+  const bindFactoryLocal = (
+    callableId: number,
+    name: string,
+    cand: CandidateTable | null,
+  ): void => {
+    for (let idx = factoryLexicalFrames.length - 1; idx >= 0; idx--) {
+      const frame = factoryLexicalFrames[idx];
+      if (frame.callableId === callableId) {
+        frame.locals.set(name, cand);
+        return;
+      }
+    }
+  };
+
+  const lookupActiveFactoryCandidate = (
+    callableId: number,
+    name: string,
+  ): CandidateTable | undefined => {
+    for (let idx = factoryLexicalFrames.length - 1; idx >= 0; idx--) {
+      const frame = factoryLexicalFrames[idx];
+      if (frame.callableId !== callableId) break;
+      if (frame.locals.has(name)) {
+        return frame.locals.get(name) ?? undefined;
+      }
+    }
+    return undefined;
   };
 
   let reachedRoot = false;
@@ -336,7 +384,13 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     typeStack[depth] = curType;
 
     if (cursor.nodeIsNamed) {
-      if (curType === 'comment') {
+      if (curType === 'block' && callableStack.length > 0) {
+        factoryLexicalFrames.push({
+          depth,
+          callableId: callableStack[callableStack.length - 1].id,
+          locals: new Map(),
+        });
+      } else if (curType === 'comment') {
         const txt = cursor.nodeText;
         if (txt.startsWith('---')) {
           const cNode = cursor.currentNode;
@@ -362,7 +416,11 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
             if (isMod) moduleLocalRoots.add(lhs.text);
             const rhs = rhsList[i];
             const init = unwrapTableInit(rhs, lhs.text);
-            if (!init) continue;
+            if (!init) {
+              // Shadow any outer factory local table with the same name in this lexical block.
+              if (enclosingFn) bindFactoryLocal(enclosingFn.id, lhs.text, null);
+              continue;
+            }
             const { inlineFieldNames, hasInlineMethods } = collectInlineTableFacts(init.tableCtor);
             if (!enclosingFn) {
               const qn = lhs.text;
@@ -378,6 +436,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
                   scopeKey: 'chunk',
                   simpleName: lhs.text,
                   qualifiedName: qn,
+                  lookupKey: qn,
                   isSyntheticFactory: false,
                   isLocal: true,
                   declNode,
@@ -409,16 +468,11 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
             } else {
               // Potential factory local table (`local self = { ... }` inside `function M.New()`).
               const chainKey = enclosingCallableChainKey(node);
-              let counts = factoryUsedNamesPerCallable.get(enclosingFn.id);
-              if (!counts) {
-                counts = new Map();
-                factoryUsedNamesPerCallable.set(enclosingFn.id, counts);
-              }
-              const seenCount = (counts.get(lhs.text) ?? 0) + 1;
-              counts.set(lhs.text, seenCount);
-              const suffix = seenCount > 1 ? `$${seenCount}` : '';
-              const qn = `${chainKey}$${lhs.text}${suffix}`;
-              const pairedClass = luals.classes.find((c) => c.name === lhs.text || c.name === qn);
+              const baseQn = `${chainKey}$${lhs.text}`;
+              const lookupKey = `#factory:${lhs.id}`;
+              const pairedClass = luals.classes.find(
+                (c) => c.name === lhs.text || c.name === baseQn,
+              );
               if (pairedClass) classCommentHandled.add(pairedClass.commentNode.id);
               const pairedFields = pairedClass ? [...luals.fields] : [];
               for (const f of pairedFields) fieldCommentHandled.add(f.commentNode.id);
@@ -426,7 +480,8 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
               const cand: CandidateTable = {
                 scopeKey: chainKey,
                 simpleName: lhs.text,
-                qualifiedName: qn,
+                qualifiedName: baseQn,
+                lookupKey,
                 isSyntheticFactory: true,
                 isLocal: true,
                 declNode,
@@ -440,16 +495,10 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
                 hasInlineMethods,
                 qualifiedAsOwner: Boolean(hasInlineMethods || pairedClass),
               };
-              let byVar = factoryCandidatesByCallable.get(enclosingFn.id);
-              if (!byVar) {
-                byVar = new Map();
-                factoryCandidatesByCallable.set(enclosingFn.id, byVar);
-              }
-              byVar.set(lhs.text, cand);
-              candidatesByQn.set(qn, cand);
+              bindFactoryLocal(enclosingFn.id, lhs.text, cand);
               candidatesList.push(cand);
               if (init.setmetatableBase) {
-                addInheritance(qn, {
+                addInheritance(lookupKey, {
                   baseName: init.setmetatableBase.name,
                   baseRange: init.setmetatableBase.range,
                   fromLuaLS: false,
@@ -457,10 +506,12 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
               }
             }
           }
-        } else if (isMod) {
+        } else {
           const varList = node.namedChildren.find((c) => c.type === 'variable_list');
           for (const lhs of variableListNames(varList)) {
-            if (lhs.type === 'identifier') moduleLocalRoots.add(lhs.text);
+            if (lhs.type !== 'identifier') continue;
+            if (isMod) moduleLocalRoots.add(lhs.text);
+            else if (enclosingFn) bindFactoryLocal(enclosingFn.id, lhs.text, null);
           }
         }
       } else if (
@@ -530,6 +581,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
                 scopeKey: 'chunk',
                 simpleName,
                 qualifiedName: path,
+                lookupKey: path,
                 parentQualifiedName,
                 isSyntheticFactory: false,
                 isLocal,
@@ -567,10 +619,11 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
             const tablePath = dottedTablePath(lhs.childForFieldName('table'));
             if (tablePath) {
               if (enclosingFn) {
-                const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
+                const fac = lookupActiveFactoryCandidate(enclosingFn.id, tablePath);
                 if (fac) {
                   fac.qualifiedAsOwner = true;
-                  ownersWithDetachedMethods.add(fac.qualifiedName);
+                  ownersWithDetachedMethods.add(fac.lookupKey);
+                  detachedMethodFactoryCand.set(rhs.id, fac);
                 }
               } else {
                 ownersWithDetachedMethods.add(tablePath);
@@ -589,9 +642,9 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
               const typeRefs = luals.types[0]?.typeRefs ?? [];
               if (enclosingFn) {
                 // Inside a function: check factory local table first, else colon method's `self` owner!
-                const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
+                const fac = lookupActiveFactoryCandidate(enclosingFn.id, tablePath);
                 if (fac) {
-                  addDetachedPropSite(fac.qualifiedName, {
+                  addDetachedPropSite(fac.lookupKey, {
                     name: fieldNode.text,
                     node: lhs,
                     nameRange: luaNodeRange(fieldNode),
@@ -634,21 +687,20 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
           const tablePath = dottedTablePath(nameNode.childForFieldName('table'));
           if (tablePath) {
             if (enclosingFn) {
-              const fac = factoryCandidatesByCallable.get(enclosingFn.id)?.get(tablePath);
+              const fac = lookupActiveFactoryCandidate(enclosingFn.id, tablePath);
               if (fac) {
                 fac.qualifiedAsOwner = true;
-                ownersWithDetachedMethods.add(fac.qualifiedName);
+                ownersWithDetachedMethods.add(fac.lookupKey);
+                detachedMethodFactoryCand.set(node.id, fac);
               }
             } else {
               ownersWithDetachedMethods.add(tablePath);
             }
           }
         }
-        callableStack.push(node);
-        callableDepths.push(depth);
+        pushCallableFrame(node, depth);
       } else if (curType === 'function_definition') {
-        callableStack.push(cursor.currentNode);
-        callableDepths.push(depth);
+        pushCallableFrame(cursor.currentNode, depth);
       } else if (curType === 'function_call') {
         let isSetMetatable = false;
         if (cursor.gotoFirstChild()) {
@@ -666,9 +718,9 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
               const enclosingFn =
                 callableStack.length > 0 ? callableStack[callableStack.length - 1] : null;
               const fac = enclosingFn
-                ? factoryCandidatesByCallable.get(enclosingFn.id)?.get(targetPath)
+                ? lookupActiveFactoryCandidate(enclosingFn.id, targetPath)
                 : undefined;
-              const ownerKey = fac ? fac.qualifiedName : targetPath;
+              const ownerKey = fac ? fac.lookupKey : targetPath;
               ownersWithMetatable.add(ownerKey);
               const base = extractMetatableBase(args[1], targetPath);
               if (base) {
@@ -689,12 +741,10 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
         if (vals.length >= 1) {
           const first = vals[0];
           if (first.type === 'identifier') {
-            let set = callableReturnedLocalVars.get(enclosingFn.id);
-            if (!set) {
-              set = new Set();
-              callableReturnedLocalVars.set(enclosingFn.id, set);
+            const fac = lookupActiveFactoryCandidate(enclosingFn.id, first.text);
+            if (fac) {
+              returnedFactoryDeclIds.add(fac.nameNode.id);
             }
-            set.add(first.text);
           } else if (first.type === 'function_call') {
             const fnName = first.childForFieldName('name');
             if (fnName?.type === 'identifier' && fnName.text === 'setmetatable') {
@@ -703,12 +753,10 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
                 const base = extractMetatableBase(args[1], '');
                 if (base) callableReturnedMetatableClass.set(enclosingFn.id, base.name);
                 if (args[0].type === 'identifier') {
-                  let set = callableReturnedLocalVars.get(enclosingFn.id);
-                  if (!set) {
-                    set = new Set();
-                    callableReturnedLocalVars.set(enclosingFn.id, set);
+                  const fac = lookupActiveFactoryCandidate(enclosingFn.id, args[0].text);
+                  if (fac) {
+                    returnedFactoryDeclIds.add(fac.nameNode.id);
                   }
-                  set.add(args[0].text);
                 }
               }
             }
@@ -732,7 +780,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
       continue;
     }
     if (cursor.gotoNextSibling()) {
-      popCallables(depth);
+      popScopes(depth);
       continue;
     }
     while (true) {
@@ -741,7 +789,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
         break;
       }
       depth--;
-      popCallables(depth);
+      popScopes(depth);
       if (cursor.gotoNextSibling()) {
         break;
       }
@@ -752,30 +800,44 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
   // First mark candidates with detached methods, detached props, metatables, or returned factory tables.
   for (const cand of candidatesList) {
     if (cand.isSyntheticFactory && cand.enclosingCallable) {
-      const retVars = callableReturnedLocalVars.get(cand.enclosingCallable.id);
-      const isReturned = retVars?.has(cand.simpleName) === true;
+      const isReturned = returnedFactoryDeclIds.has(cand.nameNode.id);
       const hasOwnMembers =
         cand.hasInlineMethods ||
         cand.inlineFieldNames.size > 0 ||
-        ownersWithDetachedMethods.has(cand.qualifiedName) ||
-        ownersWithDetachedProps.has(cand.qualifiedName);
+        ownersWithDetachedMethods.has(cand.lookupKey) ||
+        ownersWithDetachedProps.has(cand.lookupKey);
       if (
         isReturned &&
-        (hasOwnMembers || cand.setmetatableBase || ownersWithMetatable.has(cand.qualifiedName))
+        (hasOwnMembers || cand.setmetatableBase || ownersWithMetatable.has(cand.lookupKey))
       ) {
         cand.qualifiedAsOwner = true;
-      } else if (ownersWithDetachedMethods.has(cand.qualifiedName) || cand.hasInlineMethods) {
+      } else if (ownersWithDetachedMethods.has(cand.lookupKey) || cand.hasInlineMethods) {
         cand.qualifiedAsOwner = true;
       }
     } else {
       if (
-        ownersWithDetachedMethods.has(cand.qualifiedName) ||
-        ownersWithDetachedProps.has(cand.qualifiedName) ||
-        ownersWithMetatable.has(cand.qualifiedName)
+        ownersWithDetachedMethods.has(cand.lookupKey) ||
+        ownersWithDetachedProps.has(cand.lookupKey) ||
+        ownersWithMetatable.has(cand.lookupKey)
       ) {
         cand.qualifiedAsOwner = true;
       }
     }
+  }
+
+  // Disambiguate qualified synthetic factory names (`$2`, ...) ONLY among candidates that actually qualify.
+  const qualifiedFactoryCounts = new Map<number, Map<string, number>>();
+  for (const cand of candidatesList) {
+    if (!cand.qualifiedAsOwner || !cand.isSyntheticFactory || !cand.enclosingCallable) continue;
+    let counts = qualifiedFactoryCounts.get(cand.enclosingCallable.id);
+    if (!counts) {
+      counts = new Map();
+      qualifiedFactoryCounts.set(cand.enclosingCallable.id, counts);
+    }
+    const seenCount = (counts.get(cand.simpleName) ?? 0) + 1;
+    counts.set(cand.simpleName, seenCount);
+    const suffix = seenCount > 1 ? `$${seenCount}` : '';
+    cand.qualifiedName = `${cand.scopeKey}$${cand.simpleName}${suffix}`;
   }
 
   // Promote parent namespaces of qualified nested classes (`A.B` qualifies `A`).
@@ -796,6 +858,8 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
   const ownerByTableCtor = new Map<number, LuaTableOwner>();
   const ownerByQualifiedName = new Map<string, LuaTableOwner>();
   const factoryOwnerByCallableAndVar = new Map<number, Map<string, LuaTableOwner>>();
+  const factoryOwnerByCand = new Map<CandidateTable, LuaTableOwner>();
+  const factoryOwnerByDetachedMethodNodeId = new Map<number, LuaTableOwner>();
   const factoryReturnByCallable = new Map<number, string>();
 
   // Build finalized LuaTableOwner objects for code-declared candidates.
@@ -803,7 +867,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     if (!cand.qualifiedAsOwner) continue;
 
     // Collect inheritance (code + paired LuaLS ---@class : Base).
-    const inh: LuaInheritanceSpec[] = [...(inheritanceByOwnerQn.get(cand.qualifiedName) ?? [])];
+    const inh: LuaInheritanceSpec[] = [...(inheritanceByOwnerQn.get(cand.lookupKey) ?? [])];
     if (cand.pairedClassTag) {
       for (const b of cand.pairedClassTag.bases) {
         if (
@@ -831,7 +895,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     // merging LuaLS ---@field metadata if present.
     const detachedProps: LuaDetachedProperty[] = [];
     const seenDetached = new Set<string>();
-    for (const site of detachedPropSites.get(cand.qualifiedName) ?? []) {
+    for (const site of detachedPropSites.get(cand.lookupKey) ?? []) {
       if (cand.inlineFieldNames.has(site.name)) continue;
       if (seenDetached.has(site.name)) continue;
       seenDetached.add(site.name);
@@ -885,16 +949,22 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     ownerByTableCtor.set(cand.tableCtorNode.id, owner);
     ownerByQualifiedName.set(owner.qualifiedName, owner);
     if (cand.isSyntheticFactory && cand.enclosingCallable) {
+      factoryOwnerByCand.set(cand, owner);
       let byVar = factoryOwnerByCallableAndVar.get(cand.enclosingCallable.id);
       if (!byVar) {
         byVar = new Map();
         factoryOwnerByCallableAndVar.set(cand.enclosingCallable.id, byVar);
       }
       byVar.set(cand.simpleName, owner);
-      if (callableReturnedLocalVars.get(cand.enclosingCallable.id)?.has(cand.simpleName)) {
+      if (returnedFactoryDeclIds.has(cand.nameNode.id)) {
         factoryReturnByCallable.set(cand.enclosingCallable.id, owner.qualifiedName);
       }
     }
+  }
+
+  for (const [methodNodeId, cand] of detachedMethodFactoryCand) {
+    const owner = factoryOwnerByCand.get(cand);
+    if (owner) factoryOwnerByDetachedMethodNodeId.set(methodNodeId, owner);
   }
 
   // Record `return setmetatable({}, M)` factory return types when no synthetic class was created.
@@ -937,6 +1007,7 @@ export function analyzeLuaFileOwners(root: SyntaxNode): LuaFileOwnerAnalysis {
     ownerByQualifiedName,
     factoryReturnByCallable,
     factoryOwnerByCallableAndVar,
+    factoryOwnerByDetachedMethodNodeId,
     classCommentHandled,
     fieldCommentHandled,
     ownedInlineMemberIds,
@@ -1203,6 +1274,10 @@ export function resolveLuaOwnerHint(
   if (!tablePath) return null;
 
   // Check enclosing factory local table first (`function self:Tick()` inside `function M.New()`).
+  const directFac = analysis.factoryOwnerByDetachedMethodNodeId.get(defNode.id);
+  if (directFac) {
+    return { qualifiedName: directFac.qualifiedName, isLocal: true };
+  }
   const enclosingFn = findEnclosingCallable(defNode);
   if (enclosingFn) {
     const fac = analysis.factoryOwnerByCallableAndVar.get(enclosingFn.id)?.get(tablePath);
@@ -1247,6 +1322,8 @@ export function resolveLuaMethodOwner(fnNode: SyntaxNode): LuaTableOwner | null 
     }
   }
   if (!tablePath) return null;
+  const directFac = analysis.factoryOwnerByDetachedMethodNodeId.get(fnNode.id);
+  if (directFac) return directFac;
   const enclosingFn = findEnclosingCallable(fnNode);
   if (enclosingFn) {
     const fac = analysis.factoryOwnerByCallableAndVar.get(enclosingFn.id)?.get(tablePath);

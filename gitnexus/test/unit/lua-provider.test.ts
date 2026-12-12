@@ -413,4 +413,65 @@ describe.skipIf(luaGate.skip)('Lua LanguageProvider (Workstream B)', () => {
     expect(exportedOf('Property', 'retVal')).toBe(true);
     expect(exportedOf('Method', 'retFn')).toBe(true);
   });
+
+  it('tracks declaration identity for returned factory locals without emitting spurious $2 owners', async () => {
+    const src = [
+      'local M = {}',
+      'function M.SameBlock()',
+      '  local self = { stale = 1 }',
+      '  local self = { live = 2 }',
+      '  return self',
+      'end',
+      'function M.InnerShadow(cond)',
+      '  local self = { outerProp = 1 }',
+      '  if cond then',
+      '    local self = { innerProp = 2 }',
+      '  end',
+      '  return self',
+      'end',
+      'function M.NonTableShadow()',
+      '  local self = { deadProp = 1 }',
+      '  local self = 42',
+      '  return self',
+      'end',
+      'function M.InnerReturn(cond)',
+      '  local self = { skippedOuter = 1 }',
+      '  if cond then',
+      '    local self = { returnedInner = 2 }',
+      '    return self',
+      '  end',
+      '  return nil',
+      'end',
+      'return M',
+    ].join('\n');
+
+    const tree = parseLuaTree(src)!;
+    const analysis = analyzeLuaFileOwners(tree.rootNode);
+    const factoryOwners = analysis.owners.filter((o) => o.isSyntheticFactory);
+    expect(factoryOwners.map((o) => o.qualifiedName)).toEqual([
+      'M$SameBlock$self',
+      'M$InnerShadow$self',
+      'M$InnerReturn$self',
+    ]);
+
+    const { graph } = await parseLuaFiles({ 'factory_shadow.lua': src });
+    const nodes = [...graph.iterNodes()];
+    const classQns = nodes
+      .filter((n) => n.label === 'Class')
+      .map((n) => n.properties.qualifiedName);
+    expect(classQns).toContain('M$SameBlock$self');
+    expect(classQns).toContain('M$InnerShadow$self');
+    expect(classQns).toContain('M$InnerReturn$self');
+    expect(classQns.some((q) => typeof q === 'string' && q.includes('$2'))).toBe(false);
+    expect(classQns).not.toContain('M$NonTableShadow$self');
+
+    const propNames = nodes.filter((n) => n.label === 'Property').map((n) => n.properties.name);
+    expect(propNames).toContain('live');
+    expect(propNames).not.toContain('stale');
+    expect(propNames).toContain('outerProp');
+    expect(propNames).not.toContain('innerProp');
+    expect(propNames).not.toContain('deadProp');
+    expect(propNames).toContain('returnedInner');
+    expect(propNames).not.toContain('skippedOuter');
+  });
 });
