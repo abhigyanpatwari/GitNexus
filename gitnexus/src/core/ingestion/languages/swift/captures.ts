@@ -60,7 +60,8 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { swiftOptionalIndexAllowed } from './optional-index.js';
+import { swiftOptionalIndexAllowed, swiftRepeatedIndexBase } from './optional-index.js';
+import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { collectSwiftWrapperFacts } from './wrapper-facts.js';
 import { recordSwiftNameFacts } from './name-facts.js';
 
@@ -101,6 +102,22 @@ function synthesizeSwiftReceiverChain(
   receiverNode: SyntaxNode | undefined,
 ): void {
   synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+  if (
+    receiverNode?.type !== 'array_literal' ||
+    !grouped['@reference.call.member'] ||
+    grouped['@reference.receiver-chain']
+  )
+    return;
+  const elements = receiverNode.childrenForFieldName('element');
+  if (elements.length !== 1 || !SWIFT_INTEGER_LITERALS.has(elements[0].type)) return;
+  const name = swiftRepeatedIndexBase(receiverNode);
+  const chain = name && encodeReceiverChain(name, [{ kind: 'index' }]);
+  if (chain)
+    grouped['@reference.receiver-chain'] = syntheticCapture(
+      '@reference.receiver-chain',
+      receiverNode,
+      chain,
+    );
 }
 
 /**

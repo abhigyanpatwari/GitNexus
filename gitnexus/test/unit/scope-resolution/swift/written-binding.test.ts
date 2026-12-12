@@ -3,8 +3,12 @@ import { SupportedLanguages } from '../../../../src/config/supported-languages.j
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { getProvider } from '../../../../src/core/ingestion/languages/index.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { qualifySwiftArrayBindings } from '../../../../src/core/ingestion/languages/swift/array-identity.js';
-import { normalizeSwiftTypeName } from '../../../../src/core/ingestion/languages/swift/interpret.js';
+import {
+  normalizeSwiftTypeName,
+  swiftElementType,
+} from '../../../../src/core/ingestion/languages/swift/interpret.js';
 import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
 import { swiftOptionalIndexAllowed } from '../../../../src/core/ingestion/languages/swift/optional-index.js';
 import { swiftInitializerType } from '../../../../src/core/ingestion/languages/swift/binding-initializer.js';
@@ -36,6 +40,10 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ['Swift.Optional<Array<Int>>', 'items?[0]', true],
       ['[Int]?', 'items[0]', false],
       ['[Int]??', 'items?[0]', false],
+      ['[Int]??', 'items![0]', false],
+      ['[Int]??', '(items!)![0]', true],
+      ['[Int]???', '(items!)![0]', false],
+      ['[Int]?', '(items!)![0]', false],
       ['Optional<Optional<[Int]>>', 'items?[0]', false],
     ] as const)('checks the optional container %s at %s', (type, access, allowed) => {
       const source = `func read(_ items: ${type}) { _ = ${access} }`;
@@ -43,6 +51,35 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       const [subscript] = root.descendantsOfType('call_expression');
       expect(subscript?.text).toBe(access);
       expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
+    });
+
+    it.each([
+      ['[Item]??', 'xs!![0].marker()', true],
+      ['[Item]??', 'xs??[0].marker()', true],
+      ['Array<Item>??', 'xs!?[0].marker()', true],
+      ['Optional<Optional<[Item]>>', 'xs!![0].marker()', true],
+      ['[Item]??', 'xs ?? [0].marker()', false],
+      ['[Item]??', 'xs!![0...1].marker()', false],
+      ['[Item]??', 'xs!![0,1].marker()', false],
+      ['[Item]??', 'xs!![offset].marker()', false],
+      ['[Item]???', 'xs!![0].marker()', false],
+      ['[Item]?', 'xs!![0].marker()', false],
+      ['[Item?]??', 'xs!![0].marker()', false],
+    ] as const)('recovers only a complete index on %s in %s', (type, access, valid) => {
+      const source = `func f(label xs: ${type}) { ${access} }`;
+      const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      const marker = file?.referenceSites.find((site) => site.name === 'marker');
+      expect(marker).toBeDefined();
+      const chain = decodeReceiverChain(marker?.receiverChain);
+      if (valid) {
+        expect(chain).toMatchObject({
+          baseReceiverName: 'xs',
+          steps: [{ kind: 'index' }],
+          truncated: false,
+        });
+      } else {
+        expect(chain).toBeUndefined();
+      }
     });
 
     it.each([
@@ -76,6 +113,22 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       const [subscript] = root.descendantsOfType('call_expression');
       expect(subscript.text).toBe(access);
       expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
+    });
+
+    it('retains the inner Array after one index on a variadic array parameter', () => {
+      const file = extractParsedFile(
+        getProvider(SupportedLanguages.Swift),
+        'func f(_ xs: Array<Item>...) { xs[0].marker() }',
+        'main.swift',
+      );
+      const binding = file?.scopes
+        .map((scope) => scope.typeBindings.get('xs'))
+        .find((ref) => ref !== undefined);
+      const parameter = binding?.declaredSpelling ?? binding?.rawName;
+      expect(parameter).toBe('[Array<Item>]');
+      const first = swiftElementType(parameter!, { kind: 'index' });
+      expect(first).toBe('Array<Item>');
+      expect(swiftElementType(first!, { kind: 'index' })).toBe('Item');
     });
 
     it('withholds array facts after a parse error even when names were recovered', () => {

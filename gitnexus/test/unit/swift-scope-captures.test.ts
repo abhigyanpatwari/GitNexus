@@ -48,7 +48,7 @@ describe('Swift subscript receiver chains', () => {
   // the call stays a recorded unresolved receiver instead of vanishing.
   const chainOf = (statement: string): string | undefined =>
     emitSwiftScopeCaptures(
-      `func f(repos: [User], i: Int, byName: [String: User]) {\n    ${statement}\n}`,
+      `func f(repos: [User], maybe: [User]?, i: Int, byName: [String: User]) {\n    ${statement}\n}`,
       'chain.swift',
     ).find((capture) => capture['@reference.name']?.text === 'save')?.['@reference.receiver-chain']
       ?.text;
@@ -56,7 +56,8 @@ describe('Swift subscript receiver chains', () => {
   it.each([
     ['repos[0].save()', '2|repos|i'],
     ['repos[0x1].save()', '2|repos|i'],
-    ['repos?[0].save()', '2|repos|i'],
+    ['maybe?[0].save()', '2|maybe|i'],
+    ['repos?[0].save()', '2|repos|i|~'],
     ['repos[i].save()', '2|repos|i|~'],
     ['repos[keyPath: 0].save()', '2|repos|i|~'],
     ['repos[0, 1].save()', '2|repos|i|~'],

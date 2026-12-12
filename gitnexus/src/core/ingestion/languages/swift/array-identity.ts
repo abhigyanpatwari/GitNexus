@@ -7,7 +7,7 @@ import {
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftConditionalLines, swiftInactiveLines } from './conditional-directive-preprocess.js';
 import { splitSwiftImport } from './import-decomposer.js';
-import { swiftArraySpelling } from './array-spelling.js';
+import { swiftArraySpelling, swiftIndexedArraySpelling } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
 
@@ -373,7 +373,9 @@ export function qualifySwiftArrayBindings(
       const written = ref.declaredSpelling;
       if (!written) return ref;
       const projection = ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element');
-      const array = swiftArraySpelling(projection ? written.slice(0, -'.Element'.length) : written);
+      const array = projection
+        ? swiftArraySpelling(written.slice(0, -'.Element'.length))
+        : swiftIndexedArraySpelling(written);
       if (!array || (!array.arrayHead && !array.optionalHead)) return ref;
       const wrapper = array.optionalHead;
       const names = [array.arrayHead, array.arrayHead && 'Array', wrapper].filter(

@@ -64,6 +64,24 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
   };
 }
 
+/** Indexing can explicitly unwrap several layers. Preserve the name used for
+ * workspace lookup and decline a mix of qualified and bare wrapper names. */
+export function swiftIndexedArraySpelling(type: string) {
+  let text = type;
+  let depth = 0;
+  let required = 0;
+  let optionalHead: SwiftArraySpelling['optionalHead'];
+  for (let layer = swiftOptionalSpelling(text); layer; layer = swiftOptionalSpelling(text)) {
+    if (optionalHead && layer.optionalHead && optionalHead !== layer.optionalHead) return;
+    optionalHead ??= layer.optionalHead;
+    depth++;
+    if (layer.optional) required++;
+    text = layer.wrapped;
+  }
+  const array = swiftArraySpelling(text);
+  if (array) return { ...array, optionalHead, optional: required > 0, depth, required };
+}
+
 export function mentionsSwiftTypeParameter(raw: string, names: ReadonlySet<string>): boolean {
   return (
     names.size > 0 &&

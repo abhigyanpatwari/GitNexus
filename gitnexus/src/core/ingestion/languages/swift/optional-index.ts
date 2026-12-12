@@ -1,7 +1,7 @@
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftWrittenBinding } from './binding-initializer.js';
-import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+import { swiftIndexedArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
 
 function unwrapsElement(subscript: SyntaxNode): boolean {
   const next = subscript.nextSibling;
@@ -13,32 +13,13 @@ function unwrapsElement(subscript: SyntaxNode): boolean {
   );
 }
 
-// The subscript capture can carry a single unwrap token. A further optional layer
-// requires another unwrap before the array can supply an element.
-function indexedArray(type: string) {
-  // swiftArraySpelling already accepts a single wrapper, e.g. [Item]? or
-  // Optional<Array<Item>>. Only a second wrapper needs the refusal below.
-  const direct = swiftArraySpelling(type);
-  if (direct) return direct;
-  let inner = swiftOptionalSpelling(type);
-  while (inner) {
-    if (swiftArraySpelling(inner.wrapped)) return 'nested-optional' as const;
-    inner = swiftOptionalSpelling(inner.wrapped);
-  }
-  return undefined;
-}
-
-function allowsBoundIndex(subscript: SyntaxNode, array: ReturnType<typeof indexedArray>): boolean {
+function allowsBoundIndex(
+  subscript: SyntaxNode,
+  array: ReturnType<typeof swiftIndexedArraySpelling>,
+  unwraps: number,
+): boolean {
   if (!array) return true;
-  if (array === 'nested-optional') return false;
-  const base = subscript.firstNamedChild;
-  const forced = base?.type === 'postfix_expression' && base.lastChild?.text === '!';
-  if (
-    array.optional &&
-    !forced &&
-    !subscript.children.some((c) => c.type === '?' || c.type === '!')
-  )
-    return false;
+  if (unwraps < array.required || unwraps > array.depth) return false;
   const element = swiftOptionalSpelling(array.element);
   return (
     !element?.optional ||
@@ -90,43 +71,66 @@ function propertyType(site: SyntaxNode, name: string): string | undefined {
   }
 }
 
-function subscriptBase(subscript: SyntaxNode): SyntaxNode | null {
+function subscriptBase(subscript: SyntaxNode) {
   let base = subscript.firstNamedChild;
-  if (base?.type === 'postfix_expression' && base.lastChild?.text === '!')
-    base = base.firstNamedChild;
-  while (base?.type === 'tuple_expression') {
+  let unwraps = subscript.children.filter((c) => c.type === '?' || c.type === '!').length;
+  while (base) {
+    if (base.type === 'postfix_expression' && base.lastChild?.text === '!') {
+      unwraps++;
+      base = base.firstNamedChild;
+      continue;
+    }
+    if (base.type !== 'tuple_expression') break;
     const values = base.childrenForFieldName('value');
     if (
       values.length !== 1 ||
       base.childForFieldName('name') ||
       base.children.some((c) => c.type === ',')
     )
-      return null;
+      return { base: null, unwraps };
     base = values[0];
   }
-  return base;
+  return { base, unwraps };
+}
+
+function visibleArray(site: SyntaxNode, base: SyntaxNode) {
+  const name = base.text;
+  const binding = swiftWrittenBinding(site, name);
+  const declared = parameterType(site, name);
+  const local = writtenIndexType(binding?.type?.syntax) ?? binding?.type?.text;
+  const actual = binding ? local : (declared ?? propertyType(base, name));
+  const array = actual ? swiftIndexedArraySpelling(actual) : undefined;
+  // A dictionary or untyped local can hide an array parameter.
+  if (!array && binding && declared && swiftIndexedArraySpelling(declared)) return null;
+  return array;
+}
+
+/** The Swift grammar parses xs!![0].f() as an infix expression with an
+ * array literal on its right. Only contiguous unwraps on a known binding
+ * can recover an index. In particular, xs ?? [0].f() is nil coalescing. */
+export function swiftRepeatedIndexBase(literal: SyntaxNode): string | undefined {
+  const call = literal.parent?.parent;
+  if (call?.type !== 'call_expression' || call.startIndex !== literal.startIndex) return;
+  const operator = call.previousSibling;
+  const base = operator?.previousSibling;
+  if (!operator || base?.type !== 'simple_identifier' || !/^[?!]{2,}$/.test(operator.text)) return;
+  if (base.endIndex !== operator.startIndex || operator.endIndex !== literal.startIndex) return;
+  const array = visibleArray(literal, base);
+  return array && allowsBoundIndex(literal, array, operator.text.length) ? base.text : undefined;
 }
 
 /** Optional chaining on the container does not unwrap its element. */
 export function swiftOptionalIndexAllowed(subscript: SyntaxNode): boolean {
-  const base = subscriptBase(subscript);
+  const { base, unwraps } = subscriptBase(subscript);
   if (
     base?.type === 'navigation_expression' &&
     base.childForFieldName('target')?.type === 'self_expression'
   ) {
     const name = base.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
     const property = name && propertyType(base, name);
-    return !property || allowsBoundIndex(subscript, indexedArray(property));
+    return !property || allowsBoundIndex(subscript, swiftIndexedArraySpelling(property), unwraps);
   }
   if (base?.type !== 'simple_identifier') return true;
-  const name = base.text;
-  const binding = swiftWrittenBinding(subscript, name);
-  const declared = parameterType(subscript, name);
-  const local = writtenIndexType(binding?.type?.syntax) ?? binding?.type?.text;
-  const actual = binding ? local : (declared ?? propertyType(base, name));
-  const array = actual ? indexedArray(actual) : undefined;
-  // A dictionary or an untyped local can hide the parameter without supplying
-  // any of the array evidence its declaration would have contributed.
-  if (!array && binding && declared && indexedArray(declared)) return false;
-  return allowsBoundIndex(subscript, array);
+  const array = visibleArray(subscript, base);
+  return array !== null && allowsBoundIndex(subscript, array, unwraps);
 }

@@ -12,7 +12,7 @@
  */
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
-import { swiftArraySpelling } from './array-spelling.js';
+import { swiftIndexedArraySpelling } from './array-spelling.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 
 // ─── interpretImport ──────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ function stripArraySugar(text: string): string {
  * (`repos[0..<2]`) never reaches here: the chain walker mints no index step for it.
  */
 export function swiftElementType(type: string, via: ElementAccessRoute): string | undefined {
-  return via.kind === 'index' ? swiftArraySpelling(type)?.element : undefined;
+  return via.kind === 'index' ? swiftIndexedArraySpelling(type)?.element : undefined;
 }
 
 /**

@@ -1818,6 +1818,20 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
   ]),
   swiftArrayFixture('conditional.swift', [markerRow('throughStandard', ['Item'])]),
   swiftArrayFixture('custom-sequence.swift', [markerRow('alternate', [])]),
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() {} }
+func twice(_ xs: [Item]??) { xs!![0].marker() }
+func chained(_ xs: Array<Item>??) { xs??[0].marker() }
+func regrouped(_ xs: [Item]??) { (xs!)![0].marker() }
+func wrapped(label xs: Optional<Optional<Array<Item>>>) { xs!![0].marker() }
+func variadicElement(_ xs: Item...) { xs[0].marker() }`,
+    },
+    rows: ['twice', 'chained', 'regrouped', 'wrapped', 'variadicElement'].map((name) =>
+      markerRow(name, ['Item']),
+    ),
+  },
   swiftArrayFixture('custom-optional.swift', [markerRow('customOptional', [], ['main.swift:3'])]),
   swiftArrayFixture('invalid-optionals.swift', [
     markerRow('missingSugar', [], ['main.swift:2']),
