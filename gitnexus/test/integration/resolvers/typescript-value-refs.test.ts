@@ -26,6 +26,7 @@ import {
   PROPERTY_DISPATCH_CONFIDENCE,
 } from '../../../src/core/ingestion/scope-resolution/passes/property-dispatch.js';
 import { _captureLogger, type PinoLogRecord } from '../../../src/core/logger.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 function edgesFrom(edges: RelEdge[], sourceFile: string): RelEdge[] {
   return edges.filter((c) => c.sourceFilePath === sourceFile);
@@ -899,3 +900,161 @@ describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
     },
   );
 });
+
+describe('unshadowed built-in/global receivers skip property-dispatch', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-global-dispatch-'));
+    writeFixtureRepo(repoDir, {
+      'src/site.ts': `
+export function allUsers(): void {}
+export function keysHelper(): void {}
+export function reflectHelper(): void {}
+export const siteRegistry = {
+  all: allUsers,
+  keys: keysHelper,
+  get: reflectHelper,
+};
+`,
+      'src/worker.ts': `
+export async function runWorker(): Promise<void> {
+  await Promise.all([]);
+  Object.keys({});
+  Reflect.get({}, 'x');
+}
+export function runShadowed(): void {
+  const Promise = { all: () => {} };
+  Promise.all([]);
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('does not synthesize property-dispatch CALLS on unshadowed Promise, Object, or Reflect', () => {
+    const workerCalls = edgesFrom(getRelationships(result, 'CALLS'), 'src/worker.ts').filter(
+      (c) => c.source === 'runWorker' && c.rel.reason === DISPATCH_REASON,
+    );
+    expect(workerCalls).toEqual([]);
+  });
+
+  it('keeps shadowed local receivers eligible for property-dispatch', () => {
+    const shadowedCalls = edgesFrom(getRelationships(result, 'CALLS'), 'src/worker.ts').filter(
+      (c) => c.source === 'runShadowed' && c.rel.reason === DISPATCH_REASON,
+    );
+    expect(shadowedCalls.map((c) => c.target)).toEqual(['allUsers']);
+  });
+});
+
+describe('classic scripts that redefine a built-in global keep property-dispatch', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-js-script-global-dispatch-'));
+    writeFixtureRepo(repoDir, {
+      'script-a.js': `
+function userGet() {}
+function userAll() {}
+var Reflect = { get: userGet };
+var Promise = { all: userAll };
+`,
+      'script-b.js': `
+function useAll() { return Promise.all([]); }
+function useKeys() { return Reflect.get({}, 'x'); }
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links Promise.all and Reflect.get to the functions the script registered', () => {
+    const calls = edgesFrom(getRelationships(result, 'CALLS'), 'script-b.js').filter(
+      (c) => c.rel.reason === DISPATCH_REASON,
+    );
+    expect(calls.map((c) => `${c.source}->${c.target}`).sort(compareCodeUnits)).toEqual([
+      'useAll->userAll',
+      'useKeys->userGet',
+    ]);
+  });
+});
+
+// A top-level declaration is global only in a classic script. In an ES module or
+// a CommonJS module it is local to that file, so it cannot turn another file's
+// `Promise.all(...)` into a call of a registered `all` function.
+const REGISTRY_BODY = `
+function userAll() { console.log('userAll ran'); }
+function userKeys() { console.log('userKeys ran'); }
+function userGet() { console.log('userGet ran'); }
+const registry = { all: userAll, keys: userKeys, get: userGet };
+`;
+const CALLER_BODY = `
+  Promise.all([]);
+  Object.keys({});
+  Reflect.get({}, 'k');
+`;
+const LOCAL_DECLARATIONS = `
+const Promise = class {};
+const Object = class {};
+const Reflect = class {};
+`;
+const moduleLocalFixtures = {
+  'ES module (.js)': {
+    'local.js': `${LOCAL_DECLARATIONS}\nexport const useLocal = () => [Promise, Object, Reflect];\n`,
+    'registry.js': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.js': `export function run() {${CALLER_BODY}}\n`,
+  },
+  'CommonJS (.js)': {
+    'local.js': `${LOCAL_DECLARATIONS}\nmodule.exports = { useLocal: () => [Promise, Object, Reflect] };\n`,
+    'registry.js': `${REGISTRY_BODY}\nmodule.exports = { registry };\n`,
+    'caller.js': `function run() {${CALLER_BODY}}\nmodule.exports = { run };\n`,
+  },
+  // Node reads every `.js` file of a `"type": "module"` package as an ES module,
+  // even one with no import or export statement.
+  'ES module package (.js without import or export)': {
+    'package.json': '{ "name": "esm-pkg", "type": "module" }\n',
+    'local.js': `${LOCAL_DECLARATIONS}\nfunction useLocal() { return [Promise, Object, Reflect]; }\n`,
+    'registry.js': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.js': `export function run() {${CALLER_BODY}}\n`,
+  },
+  'ES module (.ts)': {
+    'local.ts': `${LOCAL_DECLARATIONS}\nexport const useLocal = () => [Promise, Object, Reflect];\n`,
+    'registry.ts': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.ts': `export function run(): void {${CALLER_BODY}}\n`,
+  },
+} as const;
+
+describe.each(Object.entries(moduleLocalFixtures))(
+  'a module-local Promise/Object/Reflect declaration does not switch the filter off: %s',
+  (_kind, files) => {
+    let repoDir: string;
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-module-local-global-dispatch-'));
+      writeFixtureRepo(repoDir, files);
+      result = await runPipelineFromRepo(repoDir, () => {}, {});
+    }, 120000);
+
+    afterAll(() => {
+      if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+    });
+
+    it('gives the built-in receivers in another file no property-dispatch CALLS', () => {
+      const caller = Object.keys(files).find((file) => file.startsWith('caller.'));
+      const dispatch = edgesFrom(getRelationships(result, 'CALLS'), caller ?? '').filter(
+        (c) => c.rel.reason === DISPATCH_REASON,
+      );
+      expect(dispatch.map((c) => `${c.source}->${c.target}`)).toEqual([]);
+    });
+  },
+);

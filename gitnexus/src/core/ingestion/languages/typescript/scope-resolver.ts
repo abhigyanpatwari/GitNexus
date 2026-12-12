@@ -43,6 +43,7 @@ import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   bindModuleFormatExports,
+  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
@@ -130,6 +131,7 @@ const typescriptScopeResolver: ScopeResolver = {
     indexTsCallArguments(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
+  topLevelDeclarationsAreProgramGlobal,
   selectReceiverTypeOwner: representativeUnionOwner,
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: suppressDestructuredReceiver,

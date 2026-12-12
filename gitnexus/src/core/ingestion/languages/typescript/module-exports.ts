@@ -66,12 +66,44 @@ function projectModuleFormat(
   if (mode === 'commonjs' || nodeMode) return 'commonjs';
 }
 
+/** Syntaxless `.js` files that Node reads as ES modules because their package says so. */
+const packageEsmScripts = new WeakSet<ParsedFile>();
+
+export function bindPackageEsmScripts(
+  files: readonly ParsedFile[],
+  configs: TsconfigIndex | null,
+  packages: NodeWorkspacePackages | null,
+): void {
+  for (const file of files) {
+    if (declarationScope(file.captureSideChannel)?.classicScript !== true) continue;
+    // TypeScript keeps a declaration file or a `.ts` file without module syntax a script.
+    const isEsm =
+      /\.jsx?$/i.test(file.filePath) &&
+      projectModuleFormat(file.filePath, configs, packages) === 'esm';
+    if (isEsm) packageEsmScripts.add(file);
+    else packageEsmScripts.delete(file);
+  }
+}
+
+/**
+ * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`: only a classic script
+ * shares its top-level declarations with the other files. An ES module or a
+ * CommonJS module keeps them to itself.
+ */
+export function topLevelDeclarationsAreProgramGlobal(file: ParsedFile): boolean {
+  return (
+    declarationScope(file.captureSideChannel)?.classicScript === true &&
+    !packageEsmScripts.has(file)
+  );
+}
+
 /** Resolve ambiguous .js/.ts syntax using the project's compiler and Node package scope. */
 export function bindModuleFormatExports(
   files: readonly ParsedFile[],
   configs: TsconfigIndex | null,
   packages: NodeWorkspacePackages | null,
 ): void {
+  bindPackageEsmScripts(files, configs, packages);
   for (const file of files) {
     const scope = declarationScope(file.captureSideChannel);
     const esm = scope?.conditionalEsmExports;

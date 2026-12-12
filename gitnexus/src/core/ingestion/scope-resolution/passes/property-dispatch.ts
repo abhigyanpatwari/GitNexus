@@ -60,6 +60,7 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -887,6 +888,49 @@ function indexBoundedOwner(
     indexAssignmentHistory(group);
 }
 
+export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  readonly isBuiltInName?: (name: string) => boolean;
+  readonly externalReceiverNames?: ReadonlySet<string>;
+  /**
+   * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`. Absent means every
+   * file's top-level declarations count as global.
+   */
+  readonly topLevelDeclarationsAreProgramGlobal?: (file: ParsedFile) => boolean;
+}
+
+/**
+ * A member call on a built-in or external global (`Promise.all`) whose name no
+ * scope declares: the receiver is the host's object, not a registered owner.
+ * A name a script declares at file scope (a script that redefines the global)
+ * is not skipped, since that declaration is visible to every file. A module's
+ * own top-level declaration is local to it, so it never un-skips another
+ * file's call.
+ */
+function isUnshadowedGlobalReceiver(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
+  options: PropertyDispatchOptions | undefined,
+  fileScopeDeclared: Map<string, boolean>,
+): boolean {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return false;
+  if (options?.isBuiltInName?.(name) !== true && options?.externalReceiverNames?.has(name) !== true)
+    return false;
+  if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  let declared = fileScopeDeclared.get(name);
+  if (declared === undefined) {
+    const isGlobal = options?.topLevelDeclarationsAreProgramGlobal;
+    declared = parsedFiles.some(
+      (file) =>
+        (isGlobal?.(file) ?? true) &&
+        lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+    );
+    fileScopeDeclared.set(name, declared);
+  }
+  return !declared;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -901,7 +945,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
   recordHandledCall?: (filePath: string, site: ReferenceSite) => void,
 ): {
@@ -911,6 +955,7 @@ export function emitPropertyDispatchCalls(
   skippedKeyNames: readonly string[];
 } {
   const seen = new Set<string>();
+  const fileScopeDeclared = new Map<string, boolean>();
   let usesEmitted = 0;
   const executionScope = makeExecutionScopeLookup(scopes);
 
@@ -1014,6 +1059,11 @@ export function emitPropertyDispatchCalls(
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
+        if (
+          isUnshadowedGlobalReceiver(site, scopes, parsedFiles, namespaceOptions, fileScopeDeclared)
+        ) {
+          continue;
+        }
         const generic = registrations.get(site.name);
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;

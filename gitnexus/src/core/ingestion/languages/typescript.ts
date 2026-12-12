@@ -537,6 +537,9 @@ export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // Node host.
   'process',
   'Buffer',
+  // ECMAScript namespace object. A receiver only: kept out of `BUILT_INS` so a
+  // program callable named `Reflect` still gets its call-result type.
+  'Reflect',
 ]);
 
 /**

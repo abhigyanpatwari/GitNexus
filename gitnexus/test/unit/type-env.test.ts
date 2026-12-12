@@ -1098,6 +1098,19 @@ class RepoService {
     });
   });
 
+  describe('call results of a program callable named like a built-in receiver', () => {
+    it('keeps the return type of a user function named Reflect', () => {
+      const model = createSemanticModel();
+      model.symbols.add('src.ts', 'Reflect', 'function:0', 'Function', { returnType: 'Widget' });
+      const tree = parse(
+        'function Reflect(): Widget { return new Widget(); }\nconst w = Reflect();',
+        TypeScript.typescript,
+      );
+      const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript, { model });
+      expect(flatGet(typeEnv, 'w')).toBe('Widget');
+    });
+  });
+
   describe('destructured call results', () => {
     // Register only the callable return types needed by these fixtures.
     const makeSymbolTable = (

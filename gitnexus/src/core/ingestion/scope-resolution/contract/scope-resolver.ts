@@ -1246,6 +1246,19 @@ export interface ScopeResolver {
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
+   * Is a name declared at this file's top level visible to EVERY file of the
+   * program? True for a classic script (`var Promise = {...}` in a browser
+   * script is the global every other script sees); false for an ES module or a
+   * CommonJS module, whose top-level declarations are local to the file.
+   *
+   * Asked by `emitPropertyDispatchCalls` when it decides whether a member call
+   * on a built-in global (`Promise.all`) reaches the host's object or a
+   * program declaration of that name. Default: undefined, meaning every file
+   * counts (the pass then treats any file-level declaration as global).
+   */
+  readonly topLevelDeclarationsAreProgramGlobal?: (file: ParsedFile) => boolean;
+
+  /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
    *
    * The fallback picks a callable because its SIMPLE NAME is unique in the

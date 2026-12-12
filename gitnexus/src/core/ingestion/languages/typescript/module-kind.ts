@@ -2,7 +2,7 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
-import { isCommonJsModule } from './cjs-export-assignment.js';
+import { fixedNodeModuleFormat, isCommonJsModule } from './cjs-export-assignment.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { boundNames } from './local-loaders.js';
 import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
@@ -20,6 +20,8 @@ type DeclarationScope = {
   script: boolean;
   globalNames: string[];
   scriptNames?: string[];
+  /** Neither an ES module nor CommonJS: its top-level declarations are program-wide globals. */
+  classicScript?: true;
   containsJsx?: boolean;
   referencePaths?: string[];
   safeParamAccesses?: Record<string, ParamAccessGuard>;
@@ -268,7 +270,8 @@ export function recordCommonJsModuleKind(
   callArguments?: CallEvidence,
   enumValues?: EnumValues,
 ): void {
-  pending = { filePath, value: isCommonJsModule(root, filePath) };
+  const commonJs = isCommonJsModule(root, filePath);
+  pending = { filePath, value: commonJs };
   if (callArguments || enumValues) {
     const scope = ensureDeclarationScope(pending);
     if (callArguments) scope.callArguments = callArguments;
@@ -276,6 +279,8 @@ export function recordCommonJsModuleKind(
   }
   const metadata = collectModuleDeclarations(root, filePath, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
+  if (!commonJs && fixedNodeModuleFormat(filePath) !== 'esm' && !hasEsmSyntax(root, sourceText))
+    ensureDeclarationScope(pending).classicScript = true;
 }
 
 export function collectCommonJsModuleKind(
