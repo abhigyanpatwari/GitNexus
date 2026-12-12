@@ -201,12 +201,25 @@ test('the temporary bundle is removed after success and after every failure stag
   }
 });
 
-test('an unreadable system bundle is a warning, not a crash, and the bundle dir is removed', (t) => {
+test('an unreadable system bundle warns and cleans up every installer directory', (t) => {
   const ca = caFiles(t);
   fs.rmSync(ca.systemCa);
+  const created = t.mock.method(fs, 'mkdtempSync');
   const w = world({ ...ca });
   assert.deepEqual(w.result, ['Claude Code', 'Codex', 'Cursor']);
   assert.equal(w.downloads.length, 0);
+  assert.equal(
+    w.logs.filter((line) => line.includes('WARNING: could not install')).length,
+    CLIS.length,
+  );
+  assert.equal(created.mock.callCount(), CLIS.length);
+  for (const { result: dir } of created.mock.calls) {
+    assert.equal(
+      fs.existsSync(dir),
+      false,
+      `${dir} left behind after reading the system CA failed`,
+    );
+  }
 });
 
 test('the warning leads with the retry that applies the CA and keeps the raw vendor command second', () => {
