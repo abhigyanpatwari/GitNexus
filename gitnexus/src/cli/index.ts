@@ -17,6 +17,7 @@ import { localizeCliHelp } from './help-i18n.js';
 import { t } from './i18n/index.js';
 import { writeCommandBanner } from './command-banner.js';
 import { runProcessCliUpdateNotice } from './update-notice.js';
+import { DEFAULT_STALE_POLICY, STALE_POLICIES } from './stale-policy-choices.js';
 import { memoryAutopilotDisabled } from '../core/ingestion/utils/effective-ram.js';
 
 const program = new Command();
@@ -513,7 +514,26 @@ program
 // ─── Direct Tool Commands (no MCP overhead) ────────────────────────
 // These invoke LocalBackend directly for use in eval, scripts, and CI.
 
-program
+/** `--stale-policy` (#3127): what an index-reading command does with a stale index. */
+const stalePolicyOption = () =>
+  new Option(
+    '--stale-policy <policy>',
+    'Stale index handling: warn keeps the staleness hint, ignore drops it, error exits 1',
+  )
+    .choices(STALE_POLICIES)
+    .default(DEFAULT_STALE_POLICY);
+
+/** Type only: tool.js loads when one of its commands runs. */
+type ToolModule = typeof import('./tool.js');
+
+/** Finish an index-reading tool command: `--stale-policy`, then its action in tool.ts. */
+function addToolAction(command: Command, exportName: keyof ToolModule): void {
+  command
+    .addOption(stalePolicyOption())
+    .action(createLbugLazyAction(() => import('./tool.js'), exportName));
+}
+
+const queryCli = program
   .command('query [search_query]')
   .description('Search the knowledge graph for execution flows related to a concept')
   .option('-q, --query <text>', 'Search query (alias for positional argument)')
@@ -525,10 +545,10 @@ program
   .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',
-  )
-  .action(createLbugLazyAction(() => import('./tool.js'), 'queryCommand'));
+  );
+addToolAction(queryCli, 'queryCommand');
 
-program
+const contextCli = program
   .command('context [name]')
   .description('360-degree view of a code symbol: callers, callees, processes')
   .option('-r, --repo <name>', 'Target repository')
@@ -539,10 +559,10 @@ program
   .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',
-  )
-  .action(createLbugLazyAction(() => import('./tool.js'), 'contextCommand'));
+  );
+addToolAction(contextCli, 'contextCommand');
 
-program
+const impactCli = program
   .command('impact [target]')
   .description('Blast radius analysis: what breaks if you change a symbol')
   .option('-d, --direction <dir>', 'upstream (dependants) or downstream (dependencies)', 'upstream')
@@ -574,10 +594,10 @@ program
   .option(
     '--max-tokens <n>',
     'Fit compact JSON into about N tokens; trim deepest callgraph symbols or fail if required content cannot fit. PDG/group results must fit intact',
-  )
-  .action(createLbugLazyAction(() => import('./tool.js'), 'impactCommand'));
+  );
+addToolAction(impactCli, 'impactCommand');
 
-program
+const traceCli = program
   .command('trace [from] [to]')
   .description(
     'Find the shortest directed path between two symbols (call + class-member edges); each endpoint takes a name or its --from-uid/--to-uid (a lone name always fills from)',
@@ -590,18 +610,18 @@ program
   .option('--depth <n>', 'Max path length in hops (default: 10)')
   .option('--include-tests', 'Include test files in results')
   .option('-r, --repo <name>', 'Target repository')
-  .option('--branch <name>', 'Scope to a specific branch index')
-  .action(createLbugLazyAction(() => import('./tool.js'), 'traceCommand'));
+  .option('--branch <name>', 'Scope to a specific branch index');
+addToolAction(traceCli, 'traceCommand');
 
-program
+const cypherCli = program
   .command('cypher <query>')
   .description('Execute raw Cypher query against the knowledge graph')
   .option('-r, --repo <name>', 'Target repository')
   .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
-  .option('-l, --limit <n>', 'Max result rows to return')
-  .action(createLbugLazyAction(() => import('./tool.js'), 'cypherCommand'));
+  .option('-l, --limit <n>', 'Max result rows to return');
+addToolAction(cypherCli, 'cypherCommand');
 
-program
+const detectChangesCli = program
   .command('detect-changes')
   .alias('detect_changes')
   .description('Map git diff hunks to indexed symbols and affected execution flows')
@@ -609,17 +629,17 @@ program
   .option('-b, --base-ref <ref>', 'Branch/commit for compare scope (e.g. main)')
   .option('-r, --repo <name>', 'Target repository')
   .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
-  .option('-l, --limit <n>', 'Max changed symbols to return')
-  .action(createLbugLazyAction(() => import('./tool.js'), 'detectChangesCommand'));
+  .option('-l, --limit <n>', 'Max changed symbols to return');
+addToolAction(detectChangesCli, 'detectChangesCommand');
 
-program
+const checkCli = program
   .command('check')
   .description('Run structural checks against the indexed graph')
   .option('--cycles', 'Detect circular imports and fail when any are found')
   .option('--json', 'Emit machine-readable JSON')
   .option('-r, --repo <name>', 'Target repository')
-  .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
-  .action(createLbugLazyAction(() => import('./tool.js'), 'checkCommand'));
+  .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)');
+addToolAction(checkCli, 'checkCommand');
 
 // ─── Eval Server (persistent daemon for SWE-bench) ─────────────────
 

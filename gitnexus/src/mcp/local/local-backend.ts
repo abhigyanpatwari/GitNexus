@@ -107,6 +107,7 @@ import {
 import {
   GroupService,
   type GroupToolPort,
+  type GroupRepoHandle,
   type GroupSymbolResolution,
   type GroupPdgFlowResult,
   type GroupPdgFlowHop,
@@ -1388,6 +1389,12 @@ function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): Discover
 
 /** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
 export interface McpToolCallContext {
+  /**
+   * Index generation this call read, reported once the tool has returned. A
+   * direct CLI command can check it. Not called when no reader was bound or
+   * the generation is unknown.
+   */
+  onIndexRead?: (repo: Pick<RepoHandle, 'repoPath' | 'lastCommit'>) => void;
   /** The validated, request-scoped list used by the eval server to select this checkout. */
   reindexTargets?: ReadonlyArray<Pick<RepoListing, 'name' | 'path'>>;
   /** `refresh_index` progress, as the analyze worker reports it (percent 0-100). */
@@ -1421,6 +1428,22 @@ interface RepoHandle {
   /** Per-tool snapshot; never shared with the registry's cached handle. */
   poolIdentity?: Awaited<ReturnType<typeof statDbIdentity>>;
   generationUnknown?: boolean;
+}
+
+/**
+ * The index generation a tool read through `repo`, once `ensureInitialized` has
+ * bound it to the native reader. Undefined when no reader was bound, when the
+ * generation is unknown, or when the reader changed while the tool ran: none of
+ * those name a commit the result came from.
+ */
+function boundIndexGeneration(
+  repo: RepoHandle,
+): Pick<RepoHandle, 'repoPath' | 'lastCommit'> | undefined {
+  if (repo.poolIdentity === undefined || repo.generationUnknown || !repo.lastCommit) {
+    return undefined;
+  }
+  if (dbIdentityChanged(repo.poolIdentity, getLbugDbIdentity(repo.lbugPath))) return undefined;
+  return { repoPath: repo.repoPath, lastCommit: repo.lastCommit };
 }
 
 /** Resolve symlinks for path comparison; falls back to path.resolve on error.
@@ -2182,21 +2205,49 @@ export class LocalBackend {
   /**
    * Cross-repo group tools (CLI). Shares logic with MCP `group_*` handlers.
    */
-  getGroupService(): GroupService {
-    if (!this.groupToolSvc) {
-      const port: GroupToolPort = {
-        resolveRepo: (p) => this.resolveRepo(p),
-        impact: (r, p) => this.impact(r as RepoHandle, p),
-        query: (r, p) => this.query(r as RepoHandle, p),
-        impactByUid: (id, uid, d, o) => this.impactByUid(id, uid, d, o),
-        context: (r, p) => this.context(r as RepoHandle, p),
-        trace: (r, p) => this.traceForGroup(r as RepoHandle, p),
-        resolveSymbol: (r, q) => this.resolveSymbolForGroup(r as RepoHandle, q),
-        pdgFlows: (r, anchor, opts) => this.pdgFlowsForGroup(r as RepoHandle, anchor, opts),
-      };
-      this.groupToolSvc = new GroupService(port);
-    }
-    return this.groupToolSvc;
+  getGroupService(onIndexRead?: McpToolCallContext['onIndexRead']): GroupService {
+    if (!onIndexRead && this.groupToolSvc) return this.groupToolSvc;
+
+    const observed = new Map<string, string>();
+    const observe = (repo: RepoHandle): void => {
+      // ensureInitialized binds the handle to the native reader, which can still
+      // be on an older generation after another process has published an index.
+      const read = boundIndexGeneration(repo);
+      if (read && observed.get(read.repoPath) !== read.lastCommit) {
+        observed.set(read.repoPath, read.lastCommit);
+        onIndexRead?.(read);
+      }
+    };
+    const read = async <T>(
+      member: GroupRepoHandle,
+      operation: (repo: RepoHandle) => Promise<T>,
+      contributes?: (result: T) => boolean,
+    ): Promise<T> => {
+      if (!onIndexRead) return operation(member as RepoHandle);
+      // Group trace can resolve both endpoints concurrently on the same member.
+      const repo = { ...(member as RepoHandle) };
+      const result = await operation(repo);
+      if (!contributes || contributes(result)) observe(repo);
+      return result;
+    };
+    const port: GroupToolPort = {
+      resolveRepo: (path) => this.resolveRepo(path),
+      impact: (r, p) => read(r, (repo) => this.impact(repo, p)),
+      query: (r, p) =>
+        read(
+          r,
+          (repo) => this.query(repo, p),
+          (result) => !result.error,
+        ),
+      impactByUid: (id, uid, d, o) => this.impactByUid(id, uid, d, o, onIndexRead && observe),
+      context: (r, p) => read(r, (repo) => this.context(repo, p)),
+      trace: (r, p) => read(r, (repo) => this.traceForGroup(repo, p)),
+      resolveSymbol: (r, q) => read(r, (repo) => this.resolveSymbolForGroup(repo, q)),
+      pdgFlows: (r, anchor, opts) => read(r, (repo) => this.pdgFlowsForGroup(repo, anchor, opts)),
+    };
+    const service = new GroupService(port);
+    if (!onIndexRead) this.groupToolSvc = service;
+    return service;
   }
 
   /**
@@ -3524,7 +3575,7 @@ export class LocalBackend {
       typeof p.repo === 'string' &&
       p.repo.startsWith('@')
     ) {
-      return this.callToolAtGroupRepo(method, p);
+      return this.callToolAtGroupRepo(method, p, context);
     }
 
     // These tools read the checkout, not a pinned index. `branch` would still
@@ -3553,7 +3604,21 @@ export class LocalBackend {
             : method !== 'rename' || p.dry_run === undefined || p.dry_run === true,
       },
     );
+    const result = await this.callRepoTool(method, p, repo, context);
+    // The tool binds its reader in ensureInitialized, which can move the handle
+    // to the generation it actually opened, so report the read only now.
+    const read = context.onIndexRead && boundIndexGeneration(repo);
+    if (read) context.onIndexRead?.(read);
+    return result;
+  }
 
+  /** Run a single-repository tool on the handle callTool selected. */
+  private async callRepoTool(
+    method: string,
+    p: Record<string, unknown>,
+    repo: RepoHandle,
+    context: McpToolCallContext,
+  ): Promise<unknown> {
     switch (method) {
       case 'query':
         return this.withToolStaleness(repo, await this.query(repo, p), true);
@@ -10461,6 +10526,7 @@ export class LocalBackend {
       includeTests: boolean;
       signal?: AbortSignal;
     },
+    onIndexRead?: (repo: RepoHandle) => void,
   ): Promise<any | null> {
     // Honor an already-aborted signal at the entry boundary as a fast
     // path. Cooperative cancellation inside _runImpactBFS is out of
@@ -10472,12 +10538,13 @@ export class LocalBackend {
       await this.refreshRepos();
       // Fetch the resolved handle BEFORE init and pass it through, so a
       // concurrent refresh can't remap the id to a different clone (#2067).
-      repo = this.repos.get(repoId);
-      if (repo) await this.ensureInitialized(repo);
+      const selected = this.repos.get(repoId);
+      if (!selected) return null;
+      repo = { ...selected };
+      await this.ensureInitialized(repo);
     } catch {
       return null;
     }
-    if (!repo) return null; // unknown repo → null (preserves contract)
 
     const dir: 'upstream' | 'downstream' = direction === 'downstream' ? 'downstream' : 'upstream';
 
@@ -10494,7 +10561,10 @@ export class LocalBackend {
     } catch {
       return null;
     }
-    if (!rows?.length) return null;
+    if (!rows?.length) {
+      onIndexRead?.(repo);
+      return null;
+    }
 
     const sym = rows[0];
     const labelRaw = sym.type ?? sym[3];
@@ -10513,7 +10583,7 @@ export class LocalBackend {
       // fan.byDepth to populate group by_depth), so summaryOnly would wrongly
       // drop it. Group callers do not consume byDepth[].processes, so skipping
       // only that enrichment is the correct, targeted suppression.
-      return await this._runImpactBFS(repo, sym, symType, dir, {
+      const impact = await this._runImpactBFS(repo, sym, symType, dir, {
         maxDepth: opts.maxDepth,
         relationTypes,
         includeTests: opts.includeTests,
@@ -10525,6 +10595,9 @@ export class LocalBackend {
         skipEpistemic: true,
         hasExplicitRelationTypes: opts.relationTypes.length > 0,
       });
+      // Report after the traversal, so a reader replaced mid-BFS reports nothing.
+      onIndexRead?.(repo);
+      return impact;
     } catch {
       return null;
     }
@@ -10550,6 +10623,7 @@ export class LocalBackend {
   private async callToolAtGroupRepo(
     method: string,
     params: Record<string, unknown>,
+    context: McpToolCallContext,
   ): Promise<unknown> {
     await this.refreshRepos();
 
@@ -10569,7 +10643,7 @@ export class LocalBackend {
     const resolved = await resolveAtGroupMemberRepoPath(groupName, memberRest);
     if (resolved.ok === false) return { error: resolved.error };
 
-    const svc = this.getGroupService();
+    const svc = this.getGroupService(context.onIndexRead);
     if (method === 'trace') {
       // Cross-repo trace resolves `from`/`to` across ALL members (it does not
       // anchor on a single member like impact/query/context), so the member
