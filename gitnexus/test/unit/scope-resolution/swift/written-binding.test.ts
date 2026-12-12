@@ -45,6 +45,39 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
     });
 
+    it.each([
+      ['let items: [Int: Other] = [:]', 'items[0]', false],
+      ['let items: [Other] = []', 'items[0]', true],
+      ['let items: ([Other]) = []', 'items[0]', true],
+      ['let items: ([Other], Int) = ([], 1)', 'items[0]', false],
+      ['let local: ([Other])? = nil', 'local[0]', false],
+      ['let local: ([Other]?) = nil', 'local[0]', false],
+      ['let local: [Other]? = nil', 'local[0]', false],
+      ['let local: [Other]? = nil', '(local)[0]', false],
+      ['let local: [Other]? = nil', 'local?[0]', true],
+      ['let local: [Other]? = nil', 'local![0]', true],
+      ['', 'self.rows[0]', false],
+      ['', 'rows[0]', false],
+      ['', 'self.rows?[0]', true],
+      ['', 'self.rows![0]', true],
+      ['let rows: [Guest] = []', 'rows[0]', true],
+      ['let rows: [Guest] = []', 'self.rows[0]', false],
+      ['', 'other.rows[0]', true],
+    ] as const)('checks the visible array for %s before %s', (declaration, access, allowed) => {
+      const source = `struct Host {
+        var rows: [Guest]?
+        func read(_ items: [Guest], other: Other) {
+          ${declaration}
+          _ = ${access}
+        }
+      }`;
+      const root = getSwiftParser().parse(source).rootNode;
+      expect(root.hasError).toBe(false);
+      const [subscript] = root.descendantsOfType('call_expression');
+      expect(subscript.text).toBe(access);
+      expect(swiftOptionalIndexAllowed(subscript)).toBe(allowed);
+    });
+
     it('withholds array facts after a parse error even when names were recovered', () => {
       const source = 'struct Item {}\nfunc read() { _ = 1 + }\nstruct Valid {}';
       const file = 'Client/Incomplete.swift';

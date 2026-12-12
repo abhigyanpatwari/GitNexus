@@ -28,17 +28,16 @@ function indexedArray(type: string) {
   return undefined;
 }
 
-function allowsBoundIndex(subscript: SyntaxNode, name: string, declared: string): boolean {
-  const declaredArray = indexedArray(declared);
-  if (!declaredArray) return true;
-  const binding = swiftWrittenBinding(subscript, name);
-  // A shadow whose type cannot be read may be anything, so it is not the parameter's array.
-  if (binding && !binding.type) return false;
-  const actual = binding?.type?.text;
-  const array = actual && actual !== declared ? indexedArray(actual) : declaredArray;
+function allowsBoundIndex(subscript: SyntaxNode, array: ReturnType<typeof indexedArray>): boolean {
   if (!array) return true;
   if (array === 'nested-optional') return false;
-  if (array.optional && !subscript.children.some((c) => c.type === '?' || c.type === '!'))
+  const base = subscript.firstNamedChild;
+  const forced = base?.type === 'postfix_expression' && base.lastChild?.text === '!';
+  if (
+    array.optional &&
+    !forced &&
+    !subscript.children.some((c) => c.type === '?' || c.type === '!')
+  )
     return false;
   const element = swiftOptionalSpelling(array.element);
   return (
@@ -47,18 +46,87 @@ function allowsBoundIndex(subscript: SyntaxNode, name: string, declared: string)
   );
 }
 
-/** A named Array parameter can supply new element evidence only across a
- * valid access. Optional chaining on the container does not unwrap its element. */
-export function swiftOptionalIndexAllowed(subscript: SyntaxNode): boolean {
-  const base = subscript.firstNamedChild;
-  if (base?.type !== 'simple_identifier') return true;
+function parameterType(subscript: SyntaxNode, name: string): string | undefined {
   for (let fn = subscript.parent; fn; fn = fn.parent) {
+    if (fn.type === 'class_declaration' || fn.type === 'protocol_declaration') break;
     if (fn.type !== 'function_declaration' && fn.type !== 'init_declaration') continue;
-    const parameter = swiftMethodConfig.extractParameters?.(fn).find((p) => p.name === base.text);
+    const parameter = swiftMethodConfig.extractParameters?.(fn).find((p) => p.name === name);
     if (!parameter) continue;
     const annotation = parameter.rawType ?? '';
-    const declared = parameter.isVariadic ? `[${annotation}]` : annotation;
-    return allowsBoundIndex(subscript, base.text, declared);
+    return parameter.isVariadic ? `[${annotation}]` : annotation;
   }
-  return true;
+}
+
+/** In a type annotation, ([Guest]) is a grouped array. Never project a
+ * component of a tuple such as ([Guest], Int) as the whole binding. */
+function writtenIndexType(type: SyntaxNode | null | undefined): string | undefined {
+  if (!type) return;
+  if (type.type === 'optional_type') {
+    const inner = type.childForFieldName('wrapped');
+    if (inner) return (writtenIndexType(inner) ?? inner.text) + type.text.slice(inner.text.length);
+  }
+  if (type.type === 'tuple_type') {
+    const items = type.childrenForFieldName('element');
+    if (items.length === 1 && items[0].childrenForFieldName('name').length === 1)
+      return writtenIndexType(items[0].childForFieldName('name'));
+  }
+  return type.text;
+}
+
+/** Only use a property annotation in the enclosing type. A qualified access
+ * through another object needs receiver lookup outside this syntax walk. */
+function propertyType(site: SyntaxNode, name: string): string | undefined {
+  const owner = site.closest(['class_declaration', 'protocol_declaration']);
+  const body = owner?.childForFieldName('body');
+  if (!body) return;
+  for (const member of body.namedChildren) {
+    if (member.type !== 'property_declaration') continue;
+    const names = member.childrenForFieldName('name');
+    if (names.length !== 1 || names[0].childForFieldName('bound_identifier')?.text !== name)
+      continue;
+    return writtenIndexType(
+      member.namedChildren.find((c) => c.type === 'type_annotation')?.childForFieldName('name'),
+    );
+  }
+}
+
+function subscriptBase(subscript: SyntaxNode): SyntaxNode | null {
+  let base = subscript.firstNamedChild;
+  if (base?.type === 'postfix_expression' && base.lastChild?.text === '!')
+    base = base.firstNamedChild;
+  while (base?.type === 'tuple_expression') {
+    const values = base.childrenForFieldName('value');
+    if (
+      values.length !== 1 ||
+      base.childForFieldName('name') ||
+      base.children.some((c) => c.type === ',')
+    )
+      return null;
+    base = values[0];
+  }
+  return base;
+}
+
+/** Optional chaining on the container does not unwrap its element. */
+export function swiftOptionalIndexAllowed(subscript: SyntaxNode): boolean {
+  const base = subscriptBase(subscript);
+  if (
+    base?.type === 'navigation_expression' &&
+    base.childForFieldName('target')?.type === 'self_expression'
+  ) {
+    const name = base.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
+    const property = name && propertyType(base, name);
+    return !property || allowsBoundIndex(subscript, indexedArray(property));
+  }
+  if (base?.type !== 'simple_identifier') return true;
+  const name = base.text;
+  const binding = swiftWrittenBinding(subscript, name);
+  const declared = parameterType(subscript, name);
+  const local = writtenIndexType(binding?.type?.syntax) ?? binding?.type?.text;
+  const actual = binding ? local : (declared ?? propertyType(base, name));
+  const array = actual ? indexedArray(actual) : undefined;
+  // A dictionary or an untyped local can hide the parameter without supplying
+  // any of the array evidence its declaration would have contributed.
+  if (!array && binding && declared && indexedArray(declared)) return false;
+  return allowsBoundIndex(subscript, array);
 }
