@@ -32,6 +32,26 @@ function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined 
   return n;
 }
 
+/**
+ * The configuration of the group `name`, or `undefined` once the command has
+ * said that no group is configured under it. `loadGroupConfig` throws for such
+ * a name, and commander's async actions have no error handler: left alone, the
+ * throw ends the command in a stack trace instead of a sentence.
+ */
+async function loadConfiguredGroup(groupDir: string, name: string) {
+  const { GroupNotFoundError, loadGroupConfig } = await import('../core/group/config-parser.js');
+  try {
+    return await loadGroupConfig(groupDir);
+  } catch (error) {
+    if (!(error instanceof GroupNotFoundError)) throw error;
+    logger.error(
+      `Group "${name}" not found. Run \`gitnexus group list\` to see configured groups.`,
+    );
+    process.exitCode = 1;
+    return undefined;
+  }
+}
+
 export function registerGroupCommands(program: Command): void {
   const group = program
     .command('group')
@@ -55,11 +75,11 @@ export function registerGroupCommands(program: Command): void {
     )
     .action(async (groupName: string, groupPath: string, registryName: string) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
       const path = await import('node:path');
       const fs = await import('node:fs/promises');
       const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
-      const config = await loadGroupConfig(groupDir);
+      const config = await loadConfiguredGroup(groupDir, groupName);
+      if (!config) return;
       config.repos[groupPath] = registryName;
 
       await fs.writeFile(path.join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
@@ -72,11 +92,11 @@ export function registerGroupCommands(program: Command): void {
     .description('Remove a repo from a group')
     .action(async (groupName: string, repoPath: string) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
       const path = await import('node:path');
       const fs = await import('node:fs/promises');
       const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
-      const config = await loadGroupConfig(groupDir);
+      const config = await loadConfiguredGroup(groupDir, groupName);
+      if (!config) return;
       if (!(repoPath in config.repos)) {
         logger.error(`Repo path "${repoPath}" not found in group "${groupName}"`);
         process.exitCode = 1;
@@ -103,9 +123,9 @@ export function registerGroupCommands(program: Command): void {
         groups.forEach((g) => console.log(`  ${g}`));
         return;
       }
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
       const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
-      const config = await loadGroupConfig(groupDir);
+      const config = await loadConfiguredGroup(groupDir, name);
+      if (!config) return;
       console.log(`Group: ${config.name}`);
       if (config.description) console.log(`Description: ${config.description}`);
       console.log(`\nRepos (${Object.keys(config.repos).length}):`);
@@ -249,13 +269,13 @@ export function registerGroupCommands(program: Command): void {
     .option('--json', 'JSON output')
     .action(async (name: string, opts: Record<string, boolean | undefined>) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
+      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+      const config = await loadConfiguredGroup(groupDir, name);
+      if (!config) return;
+
       const { syncGroup, formatGroupSyncAmbiguousError } = await import('../core/group/sync.js');
       const { GroupSyncLockError } = await import('../core/group/group-lock.js');
       const { RegistryAmbiguousTargetError } = await import('../storage/repo-manager.js');
-
-      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
-      const config = await loadGroupConfig(groupDir);
 
       console.log(`Syncing group "${name}" (${Object.keys(config.repos).length} repos)...\n`);
 
