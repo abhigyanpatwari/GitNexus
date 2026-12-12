@@ -14,6 +14,12 @@
 
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import {
+  pythonInvocationRejection,
+  registerInvocationFacts,
+  resolvePythonPropertyInvocation,
+} from './invocation.js';
+import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type {
@@ -94,7 +100,10 @@ const pythonScopeResolver: ScopeResolver = {
   ownedMembersBindAtModuleScope: false,
   suppressReceiverLookup: (typeRef) => typeRef.source === 'decorator-unknown',
   languageProvider: pythonProvider,
-  populateNamespaceSiblings: registerPythonImplicitMethodResults,
+  populateNamespaceSiblings(files, scopes) {
+    registerPythonImplicitMethodResults(files, scopes);
+    registerInvocationFacts(files, scopes);
+  },
   importEdgeReason: 'python-scope: import',
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, _resolutionConfig, context) => {
@@ -147,6 +156,16 @@ const pythonScopeResolver: ScopeResolver = {
 
   isSuperReceiver: (text) => /^super\s*\(/.test(text),
 
+  resolveReceiverMember: resolvePythonPropertyInvocation,
+  receiverMemberLookupCoversAllCalls: true,
+
+  // A variable or field identifies storage. Its callable value needs a
+  // separate target before that declaration can appear in the call graph.
+  invocationRejection: (target, site, filePath, scopes) =>
+    isValueDefinitionLabel(target.type) || target.type === 'Property'
+      ? 'unknown'
+      : pythonInvocationRejection(target, site, filePath, scopes),
+
   // A mixin may call a method supplied only by its eventual concrete class.
   // Resolve the callable that DEFINED the binding, rather than the innermost
   // caller, so a class receiver inherited by a closure cannot masquerade as
@@ -184,10 +203,9 @@ const pythonScopeResolver: ScopeResolver = {
     };
   },
 
-  // Python is dynamically typed — field-fallback heuristic on, return-
-  // type propagation across imports on. Both default to true; listed
-  // explicitly here for documentation.
-  fieldFallbackOnMethodLookup: true,
+  // An attribute's methods are reachable only when the expression traverses it.
+  fieldFallbackOnMethodLookup: false,
+  uniqueNamePropertyFallback: true,
   propagatesReturnTypesAcrossImports: true,
 };
 

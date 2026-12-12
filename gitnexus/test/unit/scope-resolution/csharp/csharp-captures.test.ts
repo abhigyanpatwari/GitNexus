@@ -8,8 +8,8 @@
  *          @reference.call.constructor references with arity.
  */
 import { describe, it, expect } from 'vitest';
-import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/languages/csharp/captures.js';
+import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 
 function ctorRefs(src: string) {
   return emitCsharpScopeCaptures(src, 'C.cs')

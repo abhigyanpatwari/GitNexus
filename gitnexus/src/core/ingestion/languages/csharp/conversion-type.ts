@@ -1,0 +1,35 @@
+import type { ScopeId } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  findClassBindingInScope,
+  findEnclosingClassDef,
+} from '../../scope-resolution/scope/walkers.js';
+import { invocationTypeNames } from './extension-facts.js';
+import { canonicalName } from './identifiers.js';
+
+// Delegate declarations also take part in C# lexical type lookup.
+export function conversionType(
+  scope: ScopeId,
+  spelling: string,
+  scopes: ScopeResolutionIndexes,
+  uniqueQualifiedNameFallback = true,
+) {
+  const name = canonicalName(spelling);
+  if (!name) return undefined;
+  const owner = findEnclosingClassDef(scope, scopes);
+  const names = invocationTypeNames(scopes);
+  if (names) {
+    const shadowed =
+      (owner && names.typeParameter(owner, name)) ||
+      [scope, ...scopes.scopeTree.getAncestors(scope)].some((id) =>
+        scopes.scopeTree.getScope(id)?.typeParameters?.some((p) => canonicalName(p.name) === name),
+      );
+    if (shadowed) return undefined;
+    const path = scopes.scopeTree.getScope(scope)?.filePath;
+    const matches = owner ? names.lookup(owner, spelling) : names.lookupAt(path, scope, spelling);
+    if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
+  }
+  return findClassBindingInScope(scope, spelling, scopes, undefined, {
+    uniqueQualifiedNameFallback,
+  });
+}

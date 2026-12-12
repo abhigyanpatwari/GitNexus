@@ -193,10 +193,10 @@ const exceptionTypes: Compilation = {
 
 const frameworkPrimitives: Compilation = {
   types: new Map(
-    Array.from(CSHARP_PREDEFINED_TYPE_ALIASES.values(), (name): [string, SymbolDefinition[]] => [
-      'System.' + name,
-      [],
-    ]),
+    Array.from(
+      [...CSHARP_PREDEFINED_TYPE_ALIASES.values(), 'Array'],
+      (name): [string, SymbolDefinition[]] => ['System.' + name, []],
+    ),
   ),
   namespaces: new Set(['System']),
   globals: [],
@@ -665,16 +665,27 @@ class CsharpConstructorNames {
   }
 
   isFrameworkObject(raw: string, start: NameScope): boolean {
+    return this.frameworkKeyword(raw, start) === 'object';
+  }
+
+  frameworkKeyword(raw: string, start: NameScope): string | undefined {
+    const identity = this.frameworkIdentity(raw, start);
+    return identity && csharpSystemKeyword(identity);
+  }
+
+  frameworkIdentity(raw: string, start: NameScope): string | undefined {
     const owners = this.ownersOf(start.file);
-    return (
-      !!owners?.length &&
-      owners.every(
-        (owner) =>
-          !this.incompleteSources(owner) &&
-          this.lookup(raw, start, owner, false, frameworkPrimitives)?.types ===
-            frameworkPrimitives.types.get('System.Object'),
-      )
-    );
+    if (!owners?.length || this.unknownMembership) return undefined;
+    let identity: string | undefined;
+    for (const owner of owners) {
+      if (this.incompleteSources(owner)) return undefined;
+      const bound = this.lookup(raw, start, owner, false, frameworkPrimitives);
+      if (!bound?.types || bound.types !== frameworkPrimitives.types.get(bound.path))
+        return undefined;
+      if (identity && identity !== bound.path) return undefined;
+      identity = bound.path;
+    }
+    return identity;
   }
 
   private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
@@ -862,6 +873,16 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
+    lookupAt(filePath: string | undefined, id: ScopeId, spelling: string) {
+      const file = filePath === undefined ? undefined : parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      const groups = scope && names.targets(spelling, scope);
+      return groups?.length === 1 ? groups[0] : undefined;
+    },
+    isFrameworkArray(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return !!scope && names.frameworkIdentity(name, scope) === 'System.Array';
+    },
     isFrameworkObject(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return !!scope && names.isFrameworkObject(name, scope);
@@ -933,6 +954,10 @@ export function createCsharpInvocationTypeNames(
     typeParameterAt(filePath: string, scope: ScopeId, name: string) {
       const file = parsed.get(filePath);
       return file && listParametersAt(file, scope)?.get(canonicalName(name));
+    },
+    frameworkKeyword(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && names.frameworkKeyword(name, scope);
     },
     predefinedKeyword(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);

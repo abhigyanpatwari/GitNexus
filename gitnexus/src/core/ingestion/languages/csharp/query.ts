@@ -51,6 +51,14 @@ export const CSHARP_INVOCABLE_FIELD_QUERIES = `
 (event_field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.property
 (event_declaration name: (identifier) @name) @definition.property
 `;
+// Retain the array shape, including a qualified element such as System.String.
+// Exclude generic owners and elements that would be reduced to a different type.
+const ARRAY_BINDING_TYPE = `(array_type type: [
+  (identifier)
+  (predefined_type)
+  (nullable_type type: (predefined_type))
+  (qualified_name qualifier: [(identifier) (alias_qualified_name)] name: (identifier))
+])`;
 const CSHARP_SCOPE_QUERY = `
 ;; Scopes
 (compilation_unit) @scope.module
@@ -195,45 +203,45 @@ const CSHARP_SCOPE_QUERY = `
   name: (identifier) @type-binding.name) @type-binding.parameter
 
 ;; Array parameters — \`void F(User[] repos)\`. The binding keeps the \`[]\`
-;; spelling and only serves index steps: \`elementTypeOf\` peels \`User[]\` to
+;; spelling for extension calls and index steps: \`elementTypeOf\` peels \`User[]\` to
 ;; \`User\` so \`repos[0].Save()\` resolves (#4098), and a direct call on the
 ;; array (\`repos.Save()\`) finds no \`User[]\` type. Two restrictions:
 ;;
-;; - the element is an identifier, a predefined type, or a nullable predefined type. A generic element
+;; - the element must have a supported non-generic spelling. A generic element
 ;;   (\`Box<User>[]\`, \`Cell<User>[,]\`) is not bound, because later spelling
 ;;   reductions read the type argument or the generic owner as the receiver;
 ;; - the owner is one of the scoped declarations above. Delegate, indexer,
 ;;   anonymous-method and lambda parameters have no scope, so their binding
 ;;   would land in the enclosing namespace and leak to same-named receivers.
 ;;
-;; Qualified elements, nullable user-defined elements and primary-constructor
+;; Deeply qualified elements, nullable user-defined elements and primary-constructor
 ;; parameters are not covered. Jagged and rank arrays bind but
 ;; the peel does not recognize them, so they stay unresolved.
 [
   (method_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+        type: ${ARRAY_BINDING_TYPE} @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (constructor_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+        type: ${ARRAY_BINDING_TYPE} @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (local_function_statement
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+        type: ${ARRAY_BINDING_TYPE} @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (operator_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+        type: ${ARRAY_BINDING_TYPE} @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (conversion_operator_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+        type: ${ARRAY_BINDING_TYPE} @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
 ]
 
@@ -241,17 +249,23 @@ const CSHARP_SCOPE_QUERY = `
 ;; Restrict it to declarations with callable scopes, as for ordinary arrays.
 [
   (method_declaration parameters: (parameter_list "params"
-    type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
     name: (identifier) @type-binding.name @type-binding.parameter))
   (constructor_declaration parameters: (parameter_list "params"
-    type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
     name: (identifier) @type-binding.name @type-binding.parameter))
   (local_function_statement parameters: (parameter_list "params"
-    type: (array_type type: [(identifier) (predefined_type) (nullable_type type: (predefined_type))]) @type-binding.type
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
     name: (identifier) @type-binding.name @type-binding.parameter))
 ]
 
 ;; Type bindings — local variable annotations: \`User u = new User();\`
+(local_declaration_statement
+  (variable_declaration
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
+    (variable_declarator
+      name: (identifier) @type-binding.name))) @type-binding.annotation
+
 ;; Typed local with identifier type + \`new X()\` initializer — shape
 ;; matters so \`u\` binds to \`X\` (the constructor call's type), not the
 ;; declared type alias (which is usually the same, but \`new DerivedUser()\`

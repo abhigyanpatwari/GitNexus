@@ -1,6 +1,7 @@
 using System;
 public class Receiver
 {
+    // Deliberate CS0400 control. A using directive cannot supply a global alias.
     public global::Action Unbound;
     public global::System.Action Known;
 }

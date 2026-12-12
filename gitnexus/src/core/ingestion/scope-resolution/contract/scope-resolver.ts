@@ -1040,6 +1040,10 @@ export interface ScopeResolver {
    */
   readonly fieldFallbackOnMethodLookup?: boolean;
 
+  /** Emit property-access edges for a unique field name when receiver typing
+   * is incomplete. Defaults to fieldFallbackOnMethodLookup when unspecified. */
+  readonly uniqueNamePropertyFallback?: boolean;
+
   /**
    * Whether the unique-name property fallback skips enum members — `Property`
    * nodes owned only by an `Enum`. Default `false`. A language whose enum
@@ -2002,6 +2006,15 @@ export interface ScopeResolver {
       }
     | undefined;
 
+  /** Resolve a member directly from a typed receiver whose declaration has
+   * no workspace owner. Decline to retain ordinary owner and namespace lookup. */
+  readonly resolveDeclaredReceiverMember?: (
+    receiver: TypeRef,
+    memberName: string,
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => ReceiverMemberResolution | undefined;
+
   /** Select an owner when a declared receiver describes several possible types.
    * Return null when the provider recognizes the type but cannot select a declaration. */
   readonly selectReceiverTypeOwner?: (
@@ -2028,6 +2041,16 @@ export interface ScopeResolver {
     /** When the receiver side is known, exclude members on the opposite side. */
     excludeMember?: (member: SymbolDefinition) => boolean,
   ) => ReceiverMemberResolution | undefined;
+
+  /** A selected declaration may fail to identify an invocable target at this
+   * site. A provider can prove the arguments inapplicable or report an unknown
+   * callable identity. Omission retains the selection. */
+  readonly invocationRejection?: (
+    definition: SymbolDefinition,
+    site: ReferenceSite,
+    callerFilePath: string,
+    scopes: ScopeResolutionIndexes,
+  ) => 'inapplicable' | 'unknown' | undefined;
 
   /** Identify the binary declaration of a call with no workspace receiver
    * target. Its signature is diagnostic evidence; it has no source graph node. */

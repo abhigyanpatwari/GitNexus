@@ -1,9 +1,10 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
+import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
+import { conversionType } from './conversion-type.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
-import { valueTypeOf } from './extension-facts.js';
+import { invocationTypeNames, valueTypeOf } from './extension-facts.js';
 import type { Fit } from './extension-applicability.js';
 
 interface TypeContext {
@@ -15,9 +16,19 @@ interface TypeContext {
 function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
   return (
     def.type === 'Class' ||
+    def.type === 'Delegate' ||
     def.type === 'Interface' ||
     (def.type === 'Record' && valueTypeOf(def, scopes) === undefined)
   );
+}
+
+/** A qualified primitive can be shadowed by a source type or namespace. */
+function arrayTypeName(type: string, scope?: ScopeId, scopes?: ScopeResolutionIndexes): string {
+  const name = type.replace(/\?$/u, '');
+  if (!scope || !scopes || !name.includes('.')) return type;
+  const owner = findEnclosingClassDef(scope, scopes);
+  const keyword = owner && invocationTypeNames(scopes)?.frameworkKeyword(owner, name);
+  return keyword ? keyword + type.slice(name.length) : type;
 }
 
 function arrayElementIdentity(
@@ -25,13 +36,12 @@ function arrayElementIdentity(
   scope?: ScopeId,
   scopes?: ScopeResolutionIndexes,
 ): string {
+  type = arrayTypeName(type, scope, scopes);
   if (!type.endsWith('?')) return type;
   const name = type.slice(0, -1);
   if (name === 'object' || name === 'string') return name;
   if (!scope || !scopes || isCsharpReservedTypeKeyword(name)) return type;
-  const definition = findClassBindingInScope(scope, name, scopes, undefined, {
-    uniqueQualifiedNameFallback: false,
-  });
+  const definition = conversionType(scope, name, scopes, false);
   return definition && referenceElement(definition, scopes) ? name : type;
 }
 
@@ -47,11 +57,10 @@ function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
     return isCsharpReservedTypeKeyword(to.replace(/\?$/u, '')) ? 'no' : 'unknown';
   }
   if (!ctx) return 'unknown';
-  const opts = { uniqueQualifiedNameFallback: false };
-  const actual = findClassBindingInScope(ctx.caller, from, ctx.scopes, undefined, opts);
+  const actual = conversionType(ctx.caller, from, ctx.scopes, false);
   if (!actual) return 'unknown';
   if (to === 'object') return referenceElement(actual, ctx.scopes) ? 'yes' : 'no';
-  const formal = findClassBindingInScope(ctx.declaration, to, ctx.scopes, undefined, opts);
+  const formal = conversionType(ctx.declaration, to, ctx.scopes, false);
   if (!formal) return 'unknown';
   if (actual.nodeId === formal.nodeId) return 'yes';
   if (!referenceElement(actual, ctx.scopes)) return 'no';
@@ -60,17 +69,32 @@ function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
     : 'unknown';
 }
 
+/** A typed array has a better conversion to System.Array than to object. */
+export function arrayBaseRank(
+  to: string,
+  scope?: ScopeId,
+  scopes?: ScopeResolutionIndexes,
+): number | undefined {
+  const target = arrayTypeName(to, scope, scopes).replace(/\?$/u, '');
+  if (target === 'object') return 2;
+  if (!scope || !scopes) return undefined;
+  const owner = findEnclosingClassDef(scope, scopes);
+  return owner && invocationTypeNames(scopes)?.isFrameworkArray(owner, target) ? 1 : undefined;
+}
+
 export function arrayConversion(from: string, to: string, ctx?: TypeContext): Fit | undefined {
   const actual = csharpArraySuffix(from);
   if (!actual) return undefined;
-  if (to === 'object' || to === 'object?') return 'yes';
   const formal = csharpArraySuffix(to);
-  if (!formal) return undefined;
+  if (!formal) {
+    return arrayBaseRank(to, ctx?.declaration, ctx?.scopes) === undefined ? undefined : 'yes';
+  }
   for (const [i, rank] of formal.ranks.entries()) {
     if (actual.ranks[i] !== rank) return 'no';
   }
   if (actual.ranks.length > formal.ranks.length) {
-    return formal.element === 'object' || formal.element === 'object?' ? 'yes' : 'unknown';
+    const element = arrayElementIdentity(formal.element, ctx?.declaration, ctx?.scopes);
+    return arrayBaseRank(element, ctx?.declaration, ctx?.scopes) === undefined ? 'unknown' : 'yes';
   }
   return elementFit(actual.element, formal.element, ctx);
 }

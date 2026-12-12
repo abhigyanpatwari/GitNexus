@@ -5,7 +5,7 @@
 import type { ReferenceSite, ScopeId, SymbolDefinition, ParameterTypeClass } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type {
   ReceiverMemberResolution,
   ScopeResolver,
@@ -19,6 +19,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { csharpArityCompatibility } from './arity.js';
+import { arrayBaseRank, arrayConversion } from './array-conversions.js';
 
 import {
   bindingStorage,
@@ -106,6 +107,7 @@ interface ExtensionCandidate {
   readonly scope: ScopeId;
   readonly spelling: string;
   readonly receiverTypeKey?: string;
+  readonly receiverDefinition?: SymbolDefinition;
   readonly interfaceReceiver: boolean;
   readonly namespace: string;
   readonly ownerKey: string;
@@ -244,8 +246,8 @@ function owningScopes(scopes: ScopeResolutionIndexes): ReadonlyMap<string, Scope
   return byDef;
 }
 
-/** The table entry for `def` when it is an extension method whose `this`
- *  type resolves to a workspace class, else `undefined`. */
+/** Preserve array receivers by their complete spelling. They cannot be
+ * represented by an owner key for the element type. */
 function toCandidate(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
@@ -259,8 +261,9 @@ function toCandidate(
   const name = simpleName(def);
   const owner = def.ownerId && scopes.defs.get(def.ownerId);
   const scope = declaringScopes.get(def.nodeId);
-  if (!signature || !name || !owner || !scope) return undefined;
-  if (!base && !isArrayType(signature.parameters[0].type)) return undefined;
+  const receiver = signature?.parameters[0];
+  if (!signature || !receiver || !name || !owner || !scope) return undefined;
+  if (!base && !isArrayType(receiver.type)) return undefined;
   const namespace = namespaceOfClass(owner);
   const ownerKey = typeKey(owner);
   if (!ownerKey) return undefined;
@@ -273,8 +276,9 @@ function toCandidate(
       def,
       signature,
       scope,
-      spelling: signature.parameters[0].type,
+      spelling: receiver.type,
       receiverTypeKey,
+      receiverDefinition: receiverTypeKey ? typeKeys.get(receiverTypeKey) : undefined,
       interfaceReceiver: !!receiverTypeKey && typeKeys.get(receiverTypeKey)?.type === 'Interface',
       namespace,
       ownerKey,
@@ -515,7 +519,7 @@ function protectedInterfaceInvocation(
     hierarchy,
     args,
     onlyEvents: false,
-    acceptsMethod: (method) => acceptsInstanceCall(method, site, args),
+    acceptsMethod: (method) => acceptsInstanceCall(method, site, args, scopes),
   });
   if (decision === 'method-group') return undefined;
   return (
@@ -652,12 +656,21 @@ function literalsFit(
   member: SymbolDefinition,
   site: ReferenceSite,
   args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
 ): boolean {
   // `parameterTypes` drops nullability (`int` for `int?`), which decides
   // whether `null` fits; the declared spelling keeps it.
   const parameters = member.declaredParameterTypes ?? member.parameterTypes;
-  if (!parameters || args.some((arg) => arg.name)) return true;
+  if (!parameters) return true;
+  const named = args.some((arg) => arg.name) && invocationFacts(member, scopes)?.parameters;
   return !args.some((argument, index) => {
+    // A named argument targets the declared slot even for a params array.
+    if (argument.name) {
+      if (!named) return false;
+      const label = canonicalName(argument.name);
+      const formal = named.find((p) => canonicalName(p.name) === label);
+      return !formal || literalRulesOut(argument, formal.type);
+    }
     // A single null at the params slot can bind the normal array form.
     if (
       argument.type === 'null' &&
@@ -685,13 +698,14 @@ function acceptsInstanceCall(
   member: SymbolDefinition,
   site: ReferenceSite,
   args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
 ): boolean {
   if (
     site.arity !== undefined &&
     csharpArityCompatibility(member, { arity: site.arity }) === 'incompatible'
   )
     return false;
-  return literalsFit(member, site, args);
+  return literalsFit(member, site, args, scopes);
 }
 
 /** Whether `name` is a variable (local, parameter, or a typed field binding)
@@ -733,6 +747,8 @@ interface ReceiverMatch {
 interface RankedCandidate {
   def: SymbolDefinition;
   receiver: number;
+  receiverDefinition?: SymbolDefinition;
+  arrayReceiver?: ExtensionCandidate;
   types: readonly string[];
   fit: Fit;
 }
@@ -759,6 +775,7 @@ function valueReceiverFit(formal: string, actual?: string): Fit {
 
 function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
   const { ranks, owner, spelling } = call;
+  if (!owner) return arrayReceiverMatch(candidate, call);
   if (isArrayType(candidate.spelling) && spelling && !isArrayType(spelling)) {
     return { fit: 'no', rank: Infinity };
   }
@@ -781,7 +798,7 @@ interface CallEvidence {
   argumentShapes: ReferenceSite['argumentTypeClasses'];
   scope: ScopeId;
   path: string;
-  owner: SymbolDefinition;
+  owner?: SymbolDefinition;
   spelling?: string;
   writableReceiver: boolean;
   ranks: ReadonlyMap<string, number>;
@@ -808,7 +825,14 @@ function checkCandidate(
   });
   if (fit === 'no') return undefined;
   const eligible = receiver.fit === 'yes' && fit === 'yes' && generic.fit === 'yes';
-  return { def, types, receiver: receiver.rank, fit: eligible ? 'yes' : 'unknown' };
+  return {
+    def,
+    types,
+    receiver: receiver.rank,
+    receiverDefinition: candidate.receiverDefinition,
+    arrayReceiver: call.owner ? undefined : candidate,
+    fit: eligible ? 'yes' : 'unknown',
+  };
 }
 
 function insideOwner(
@@ -843,15 +867,60 @@ function betterArgument(arg: ExtensionArgument, a: string, b: string): boolean {
   return right === undefined ? left === 0 : left < right;
 }
 
+function arrayReceiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
+  if (!call.spelling || candidate.signature.byRefReceiver)
+    return { fit: 'unknown', rank: Infinity };
+  const fit = arrayConversion(call.spelling, candidate.spelling, {
+    caller: call.scope,
+    declaration: candidate.scope,
+    scopes: call.scopes,
+  });
+  // An array may implement an external interface without a source declaration.
+  const rank = isArrayType(candidate.spelling)
+    ? 0
+    : arrayBaseRank(candidate.spelling, candidate.scope, call.scopes);
+  return { fit: fit ?? 'unknown', rank: rank ?? Infinity };
+}
+
+/** Compare the declared targets in their own scopes, including when the
+ * actual array converts by covariance to both of them. */
+function arrayTargetFit(
+  from: ExtensionCandidate,
+  to: ExtensionCandidate,
+  scopes: ScopeResolutionIndexes,
+) {
+  return arrayConversion(from.spelling, to.spelling, {
+    caller: from.scope,
+    declaration: to.scope,
+    scopes,
+  });
+}
+
 /** A better receiver cannot compensate for a worse argument, or vice versa.
  * Distinct conversion targets with tied costs have no proven preference. */
 function better(
   a: RankedCandidate,
   b: RankedCandidate,
   args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
 ): boolean {
-  if (a.receiver > b.receiver) return false;
+  const left = a.receiverDefinition;
+  const right = b.receiverDefinition;
   let improved = a.receiver < b.receiver;
+  if (a.arrayReceiver && b.arrayReceiver && a.receiver === 0 && b.receiver === 0) {
+    if (arrayTargetFit(a.arrayReceiver, b.arrayReceiver, scopes) !== 'yes') return false;
+    improved = arrayTargetFit(b.arrayReceiver, a.arrayReceiver, scopes) === 'no';
+  }
+  if (left && right && left.nodeId !== right.nodeId) {
+    // The better conversion target converts to the other target. A redundant
+    // implements clause changes graph distance but does not change this ordering.
+    if (
+      !invocationHierarchy(left, scopes).owners.has(right.nodeId) ||
+      invocationHierarchy(right, scopes).owners.has(left.nodeId)
+    )
+      return false;
+    improved = true;
+  } else if (a.receiver > b.receiver) return false;
   for (const [i, arg] of args.entries()) {
     const x = a.types[i];
     const y = b.types[i];
@@ -864,12 +933,12 @@ function better(
 
 function pickBetterConversion(
   applicable: readonly RankedCandidate[],
-  args: readonly ExtensionArgument[],
+  call: CallEvidence,
 ): ReceiverMemberResolution {
   const winner = applicable.find(
     (a) =>
       a.fit === 'yes' &&
-      applicable.every((b) => a === b || (b.fit === 'yes' && better(a, b, args))),
+      applicable.every((b) => a === b || (b.fit === 'yes' && better(a, b, call.args, call.scopes))),
   );
   if (winner) return { kind: 'resolved', definition: winner.def };
   const kind = applicable.some((c) => c.fit === 'unknown') ? 'unknown' : 'ambiguous';
@@ -892,7 +961,7 @@ function lookupExtensionCandidates(
     const matches = visible
       .map((c) => checkCandidate(c, call))
       .filter((c): c is RankedCandidate => c !== undefined);
-    if (matches.length) return pickBetterConversion(matches, call.args);
+    if (matches.length) return pickBetterConversion(matches, call);
     rejected.push(...visible.map((candidate) => candidate.def.nodeId));
   }
   return {
@@ -917,6 +986,78 @@ function isProjectedCollectionReceiver(
   );
 }
 
+const parameterlessArrayMembers = new Set([
+  'ToString',
+  'GetHashCode',
+  'GetType',
+  'Clone',
+  'GetEnumerator',
+  'Initialize',
+]);
+
+/** These framework members are applicable before extension lookup. Preserve
+ * other arities, including extension overloads with the same name. */
+function arrayInstanceMember(name: string, args: readonly ExtensionArgument[]): boolean {
+  if (args.length === 0) return parameterlessArrayMembers.has(name);
+  if (args.length !== 1 || args[0].mode) return false;
+  const argument = args[0];
+  if (name === 'Equals') return !argument.name || argument.name === 'obj';
+  if (argument.name && argument.name !== 'dimension') return false;
+  return (
+    ['GetLength', 'GetLongLength', 'GetLowerBound', 'GetUpperBound'].includes(name) &&
+    !literalRulesOut(argument, 'int')
+  );
+}
+
+/** Arrays have no workspace owner. Use the declared ranks and element
+ * identity before any projection to an element class for chain lookup. */
+export const resolveCsharpArrayMember: NonNullable<
+  ScopeResolver['resolveDeclaredReceiverMember']
+> = (ref, name, site, scopes) => {
+  if (site.kind !== 'call' || site.callForm === 'constructor' || site.receiverChain)
+    return undefined;
+  const spelling = ref.declaredSpelling ?? ref.rawName;
+  if (!isArrayType(spelling)) return undefined;
+  const candidates = extensionTable(scopes).get(name);
+  if (!candidates) return undefined;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!path) return undefined;
+  const args = site.arity === 0 ? [] : extensionArguments(scopes, path, site);
+  if (!args) return undefined;
+  if (arrayInstanceMember(name, args))
+    return {
+      kind: 'unknown',
+      detail: 'csharp-array-instance-member',
+      candidateIds: [],
+      candidateSetComplete: false,
+    };
+  return lookupExtensionCandidates(candidates, {
+    args: actualArguments(args, site.inScope, scopes),
+    argumentShapes: site.argumentTypeClasses,
+    scope: site.inScope,
+    path,
+    spelling,
+    scopes,
+    ranks: new Map(),
+    writableReceiver: false,
+  });
+};
+
+// The shared ranker sees the erased parameter types. Preserve nullability
+// for the single null-literal comparison even without an extension.
+function hasNullOverload(
+  args: readonly ExtensionArgument[] | undefined,
+  owner: SymbolDefinition,
+  name: string,
+  model: SemanticModel,
+): boolean {
+  return (
+    args?.length === 1 &&
+    args[0].type === 'null' &&
+    model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
+  );
+}
+
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -931,12 +1072,12 @@ export function resolveCsharpExtensionMember(
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
-  if (!candidates && !hasInvocationEvent(scopes, memberName))
-    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
-  if (!path) return undefined;
-  const args = extensionArguments(scopes, path, site);
-  if (!args) return undefined;
+  const args = path ? extensionArguments(scopes, path, site) : undefined;
+  const nullOverload = hasNullOverload(args, ownerDef, memberName, model);
+  if (!candidates && !nullOverload && !hasInvocationEvent(scopes, memberName))
+    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
+  if (!path || !args) return undefined;
   const hierarchy = invocationHierarchy(ownerDef, scopes);
   const actual = actualArguments(args, site.inScope, scopes);
   const ordinary = lookupInvocationMember({
@@ -945,8 +1086,8 @@ export function resolveCsharpExtensionMember(
     model,
     hierarchy,
     args: actual,
-    onlyEvents: !candidates,
-    acceptsMethod: (member) => acceptsInstanceCall(member, site, args),
+    onlyEvents: !candidates && !nullOverload,
+    acceptsMethod: (member) => acceptsInstanceCall(member, site, args, scopes),
   });
   if (ordinary === 'method-group')
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);

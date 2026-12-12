@@ -2,7 +2,6 @@ import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   findClassBindingInScope,
-  findEnclosingClassDef,
   findReceiverTypeBinding,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
@@ -20,7 +19,7 @@ import {
 
 import { invocationHierarchy } from './invocation-hierarchy.js';
 import { integerConstantValue } from './argument-evidence.js';
-import { canonicalName } from './identifiers.js';
+import { conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
@@ -195,25 +194,6 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
   )
     return 'yes';
   return 'unknown';
-}
-
-// Delegate declarations also take part in C# lexical type lookup.
-function conversionType(scope: ScopeId, spelling: string, scopes: ScopeResolutionIndexes) {
-  const name = canonicalName(spelling);
-  if (!name) return undefined;
-  const owner = findEnclosingClassDef(scope, scopes);
-  const names = owner && invocationTypeNames(scopes);
-  if (owner && names) {
-    const shadowed =
-      names.typeParameter(owner, name) ||
-      [scope, ...scopes.scopeTree.getAncestors(scope)].some((id) =>
-        scopes.scopeTree.getScope(id)?.typeParameters?.some((p) => canonicalName(p.name) === name),
-      );
-    if (shadowed) return undefined;
-    const matches = names.lookup(owner, spelling);
-    if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
-  }
-  return findClassBindingInScope(scope, spelling, scopes);
 }
 
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {

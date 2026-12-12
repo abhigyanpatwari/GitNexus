@@ -245,6 +245,7 @@ export default defineConfig({
         test: {
           name: 'default',
           sequence: { groupOrder: 3 },
+          // Python resolver projects and their product checks run via test:conformance:python.
           include: ['test/{unit,integration}/**/*.test.ts'],
           exclude: [...LBUG_DB_TESTS, ...CLI_E2E_TESTS],
         },

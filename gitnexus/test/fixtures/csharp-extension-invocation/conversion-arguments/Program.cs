@@ -4,10 +4,13 @@ public class R {
 }
 public static class Ext {
     public static string Narrow(this R receiver, object value) => "extension";
+    public static string Select(this R receiver, int first, string second) => "labeled";
+    public static string Select(this R receiver, string first, int second) => "swapped";
     public static string Take(this R receiver, Callback value) => "delegate";
     public static string Boxed(this R receiver, object value) => "boxed";
 }
 public class Calls {
+    public static string FromNamed(R r) => r.Select(second: "text", first: 3);
     public static string FromNull(R r) => r.Take(null);
     public static string FromDelegate(R r, Callback value) => r.Boxed(value);
     public static string FromVariable(R r, int value) => r.Narrow(value);

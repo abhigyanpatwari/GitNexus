@@ -557,10 +557,8 @@ const ROWS: readonly Row[] = [
     member: 'Mix',
     targets: [`Method:${MODELS_FILE}:Order.Mix#1~decimal`],
   },
-  // `null` reaches the ranking without the parameter's nullability (`int` for
-  // `int?`), so it must not rule out Rate(int?) and leave Rate(object), which
-  // the compiler does not pick. Like main, this records no target.
-  { source: 'RateNull', member: 'Rate', targets: [] },
+  // The null literal converts to both parameters. Only int? converts to object.
+  { source: 'RateNull', member: 'Rate', targets: [`Method:${MODELS_FILE}:Order.Rate#1~int?`] },
   // 1000 exceeds the byte range, so Roslyn calls the object overload.
   { source: 'PickLarge', member: 'Pick', targets: [`Method:${MODELS_FILE}:Order.Pick#1~object`] },
   // A conversion that holds for every value still outranks `object`.

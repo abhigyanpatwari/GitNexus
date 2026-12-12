@@ -316,16 +316,17 @@ function contextualNativeFit(
   const arg = ctx.args[0];
   if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))
     return 'unknown';
-  if (param.mode || arg.mode || param.variadic || !isCsharpNativeInteger(param.type))
-    return 'unknown';
-  if (method.typeParameters?.some((p) => canonicalName(p.name) === param.type)) return 'unknown';
+  const name = param.type.replace(/\?$/u, '');
+  if (param.mode || arg.mode || param.variadic || !isCsharpNativeInteger(name)) return 'unknown';
+  if (method.typeParameters?.some((p) => canonicalName(p.name) === name)) return 'unknown';
   if (arg.name && arg.name !== param.name) return 'no';
-  const parts = contextualTypeParts(part, param.type, ctx.scopes);
+  const parts = contextualTypeParts(part, name, ctx.scopes);
   if (parts === null) return 'unknown';
   if (parts?.length) return nativeInputFit(parts, arg.type, ctx.scopes);
-  const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(part, param.type);
+  const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(part, name);
   if (!keyword) return 'unknown';
-  return matchExtensionArguments(ctx.args, [{ ...param, type: keyword }], {
+  const type = keyword + param.type.slice(name.length);
+  return matchExtensionArguments(ctx.args, [{ ...param, type }], {
     caller: ctx.site.inScope,
     declaration: declaringScope(part) ?? ctx.site.inScope,
     scopes: ctx.scopes,
@@ -364,12 +365,38 @@ function methodsAtLevel(
       // An inaccessible declaration leaves an accessible base overload in scope.
       if (!access) continue;
       foundMethods = true;
+      // This call is written through an instance. A static method cannot compete
+      // with its instance overloads or an applicable extension.
+      if (invocationFacts(method, ctx.scopes)?.static) continue;
       const fit = methodFit(method, part, ctx);
       if (fit !== 'no') possible.push(method);
       proven ||= fit === 'yes';
     }
   }
   return { decision: selectMethod(possible, proven, ctx), foundMethods };
+}
+
+/** A nullable primitive converts to object by boxing. There is no implicit
+ * conversion in the other direction. Leave other pairs to ordinary ranking. */
+function betterNullTarget(possible: SymbolDefinition[], ctx: Lookup): SymbolDefinition | undefined {
+  if (possible.length !== 2 || ctx.args.length !== 1 || ctx.args[0].type !== 'null')
+    return undefined;
+  const types = possible.map((method) => {
+    const params = invocationFacts(method, ctx.scopes)?.parameters;
+    if (method.typeParameters?.length || params?.length !== 1) return undefined;
+    const [param] = params;
+    return param.mode || param.variadic ? undefined : param.type;
+  });
+  const object = types.findIndex((type) => type === 'object' || type === 'object?');
+  if (object < 0) return undefined;
+  const other = types[1 - object];
+  if (
+    !other?.endsWith('?') ||
+    other === 'object?' ||
+    !isCsharpReservedTypeKeyword(other.slice(0, -1))
+  )
+    return undefined;
+  return possible[1 - object];
 }
 
 function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
@@ -381,9 +408,10 @@ function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup
       candidateIds: possible.map((m) => m.nodeId),
       detail: 'csharp-instance-method-arguments',
     };
-  if (possible.length > 1) return 'method-group';
-  if (invocationFacts(method, ctx.scopes)?.static)
-    return refusal('inapplicable', 'csharp-static-member-through-instance', method);
+  if (possible.length > 1) {
+    const winner = betterNullTarget(possible, ctx);
+    return winner ? { kind: 'resolved', definition: winner } : 'method-group';
+  }
   return { kind: 'resolved', definition: method };
 }
 

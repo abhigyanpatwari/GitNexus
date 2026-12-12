@@ -64,6 +64,7 @@ checkInvocations(
   'conversion-arguments',
   ['Program.cs', 'StaticExtensions.cs'],
   [
+    ['FromNamed', 'Select', 'Method:Program.cs:Ext.Select#3~R,int,string'],
     ['FromFileScoped', 'Visible', 'Method:StaticExtensions.cs:StaticExtensions.Visible'],
     ['FromNull', 'Take', 'Method:Program.cs:Ext.Take#2'],
     ['FromDelegate', 'Boxed', 'Method:Program.cs:Ext.Boxed#2'],
@@ -77,7 +78,16 @@ checkInvocations(
   'arrays',
   ['Program.cs', 'Rejected.cs'],
   [
+    ['QualifiedArray', 'Qualified', 'Method:Program.cs:Ext.Qualified#2'],
+    ['ArrayReceiver', 'Kind', 'Method:Program.cs:Ext.Kind#1'],
+    ['LocalArrayReceiver', 'Kind', 'Method:Program.cs:Ext.Kind#1'],
+    ['CovariantReceiver', 'Names', 'Method:Program.cs:Ext.Names#1'],
+    ['SpecificReceiver', 'Narrow', 'Method:Program.cs:Ext.Narrow#1'],
+    ['MatrixReceiver', 'Grid', 'Method:Program.cs:Ext.Grid#1'],
+    ['ObjectReceiver', 'Kind', 'Method:Program.cs:Fallback.Kind#1'],
     ['NullableArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
+    ['DelegateArray', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
+    ['RedundantInterfaces', 'Specific', 'Method:Program.cs:InterfaceExtensions.Specific#1~IChild'],
     ['NullableStrings', 'NullableElements', 'Method:Program.cs:Ext.NullableElements#2'],
     ['OutForward', 'Forward', 'Method:Program.cs:Ext.Forward#2'],
     ['NullableRef', 'RefText', 'Method:Program.cs:Ext.RefText#2'],
@@ -88,6 +98,10 @@ checkInvocations(
     ['BestArray', 'Ranked', 'Method:Program.cs:Ext.Ranked#2~Receiver,Child[,]'],
   ],
   [
+    ['WrongReceiverRank', 'Grid', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['NoArrayBoxing', 'Names', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['ShadowedArray', 'Shadowed', 'overload-unknown', 'csharp-extension-method-unknown'],
+    ['ShadowedBase', 'LocalBase', 'overload-unknown', 'csharp-extension-method-unknown'],
     [
       'NullableValueRef',
       'RefValues',
@@ -193,6 +207,31 @@ checkInvocations(
 );
 
 checkInvocations(
+  'review-array-members',
+  ['Program.cs'],
+  [
+    ['Named', 'Pick', 'Method:Program.cs:Extensions.Pick#2'],
+    ['Zero', 'Empty', 'Method:Program.cs:Service.Empty#0'],
+    ['Overloaded', 'F', 'Method:Program.cs:Service.F#1~int'],
+    ['Small', 'Pick', 'Method:Program.cs:Service.Pick#1'],
+    ['Reordered', 'Swap', 'Method:Program.cs:Service.Swap#2'],
+    ['TooLarge', 'Swap', 'Method:Program.cs:Extensions.Swap#3'],
+    ['ShowOther', 'ToString', 'Method:Program.cs:Extensions.ToString#2'],
+    ['Vector', 'Kind', 'Method:Program.cs:Extensions.Kind#1'],
+    ['Matrix', 'Kind', 'Method:Program.cs:Extensions.Kind#1'],
+    ['Imported', 'BaseArray', 'Method:Program.cs:Extensions.BaseArray#1'],
+    ['Nullable', 'Maybe', 'Method:Program.cs:Extensions.Maybe#2'],
+    ['NullableRecord', 'Distance', 'Method:Program.cs:Extensions.Distance#2'],
+    ['PositiveLong', 'Wide', 'Method:Program.cs:Extensions.Wide#2'],
+  ],
+  [
+    ['Show', 'ToString', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Dimension', 'GetLength', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Equal', 'Equals', 'overload-unknown', 'csharp-array-instance-member'],
+  ],
+);
+
+checkInvocations(
   'review-lookup',
   ['Program.cs'],
   [
@@ -204,8 +243,12 @@ checkInvocations(
 
 checkInvocations(
   'members',
-  ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Rejected.cs'],
+  ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Overloads.cs', 'Rejected.cs'],
   [
+    ['StaticGroup', 'Choose', 'Method:Overloads.cs:OverloadExtensions.Choose#2'],
+    ['NoArgs', 'Empty', 'Method:Overloads.cs:OverloadExtensions.Empty#1'],
+    ['MixedGroup', 'Mixed', 'Method:Overloads.cs:Overloads.Mixed#1~long'],
+    ['InstanceOnly', 'Mixed', 'Method:Overloads.cs:Overloads.Mixed#1~long'],
     ['FirstBase', 'Stay', 'Property:Bases.cs:Base.Stay'],
     // Invocation considers invocable members. A new scalar property or field still leaves Base.Go callable.
     ['HiddenProperty', 'Go', 'Property:Bases.cs:Base.Go'],
@@ -227,6 +270,12 @@ checkInvocations(
   ],
   [
     ['OutsideEvent', 'Signal', 'overload-inapplicable', 'csharp-event-invocation'],
+    [
+      'WithoutOverloadImport',
+      'Choose',
+      'overload-inapplicable',
+      'csharp-extension-method-out-of-scope',
+    ],
     ['StaticInstance', 'Shared', 'overload-inapplicable', 'csharp-static-member-through-instance'],
     ['WrongDelegate', 'Stay', 'overload-inapplicable', 'csharp-delegate-arguments'],
   ],
@@ -328,6 +377,7 @@ checkInvocations(
   [
     ['cAlias', 'Alias', 'Method:Unrelated.cs:AliasReceiver.Alias#1'],
     ['cInherited', 'Nested', 'Method:Unrelated.cs:Derived.Nested#1'],
+    ['cNullableNative', 'NullableNative', 'Method:Program.cs:Service.NullableNative#1'],
     ['cNative', 'Native', 'Method:Program.cs:Ext.Native#2'],
     ['cNativeU', 'NativeU', 'Method:Program.cs:Ext.NativeU#2'],
     ['cNativeChar', 'Prefer', 'Method:Program.cs:Service.Prefer#1~nint'],

@@ -283,9 +283,9 @@ function captureQualifiedConstructor(group: CaptureGroup, nodes: CaptureNodes): 
  *   - `base(...)` → the enclosing class/record's base type, reduced to its bare
  *     simple name via `terminalTypeNameNode`. C# requires the base class first in
  *     a mixed list (`class C : Base, IFoo`); interface-only lists (`class C : IFoo`)
- *     imply implicit `System.Object` — no `@reference` is emitted when the first
- *     non-builtin base would be an interface-only target (resolution also drops
- *     Interface-typed constructor targets in `free-call-fallback`).
+ *     imply implicit `System.Object`. A capture only records the written name.
+ *     The resolver excludes interfaces from constructor targets once it can
+ *     inspect declarations across files.
  * Arity is attached for overload disambiguation, mirroring `new X(...)`.
  */
 function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): CaptureMatch[] {

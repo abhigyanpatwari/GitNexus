@@ -66,7 +66,8 @@ const rows = [
   ['cExtensionFallback', 'Pick', undefined],
   ['cDynamicCall', 'Pick', undefined],
   ['cEscaped', 'Pick', 'S.Pick#1~Foo'],
-  ['cNull', 'Rate', undefined],
+  // Roslyn selects int? over object here. A nullable int boxes to object.
+  ['cNull', 'Rate', 'Factory.Rate#1~int?'],
   ['cDefault', 'Number', undefined],
   ['cNameof', 'Pick', undefined],
   ['cLambda', 'Func', undefined],

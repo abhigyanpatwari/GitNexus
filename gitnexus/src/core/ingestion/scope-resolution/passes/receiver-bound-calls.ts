@@ -146,6 +146,8 @@ import {
   callSuppressionIdentities,
   callResultBindingKey,
   providerCallOutcome,
+  recordCallSuppression,
+  selectedInvocationRejection,
   selectedCallKey,
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
@@ -254,7 +256,9 @@ type ReceiverBoundProviderSubset = Pick<
   | 'namespaceSkipsEnclosingClasses'
   | 'createReceiverNamespaceResolver'
   | 'selectReceiverTypeOwner'
+  | 'resolveDeclaredReceiverMember'
   | 'resolveReceiverMember'
+  | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
   | 'receiverCallSite'
   | 'interfaceMembersAreTypeOnly'
@@ -824,8 +828,11 @@ function reportsUnboundReceiver(
 }
 
 /** A dot in a type argument qualifies that argument, not the receiver's outer type. */
-function receiverQualifier(raw: string | undefined): string | undefined {
-  if (!raw?.includes('.')) return undefined;
+function receiverQualifier(
+  raw: string | undefined,
+  unionOwner: SymbolDefinition | undefined,
+): string | undefined {
+  if (unionOwner || !raw?.includes('.')) return undefined;
   const outer = stripTrailingTypeArguments(raw);
   const dot = outer.indexOf('.');
   return dot < 0 ? undefined : outer.slice(0, dot);
@@ -868,28 +875,27 @@ function emitReceiverBoundCallsInPass(
     filePath: string,
   ): boolean => {
     if (result === undefined || result.kind === 'resolved') return false;
-    if (site.kind === 'call') {
-      const key = selectedCallKey(filePath, site.atRange);
-      options.selectedCalls?.set(key, null);
-      options.onSelectedCall?.(key, null);
-      options.pendingCallReceivers?.delete(key);
-    }
-    options.recordSourceBinding?.(site, {
-      status:
-        result.kind === 'ambiguous'
-          ? 'ambiguous'
-          : result.kind === 'inapplicable'
-            ? 'blocked'
-            : 'unresolved',
-      targetDefIds: result.candidateIds,
-      basis: result.kind === 'ambiguous' ? 'member-lookup-ambiguous' : `overload-${result.kind}`,
-    });
-    options.recordResolutionOutcome?.(
-      providerCallOutcome(result, site, filePath, 'receiver-bound-calls', outcomeContext),
-    );
+    recordCallSuppression(result, site, filePath, 'receiver-bound-calls', outcomeContext, options);
     handledSites.add(`${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`);
     return true;
   };
+  const suppressSelectedInvocation = (
+    filePath: string,
+    site: ReferenceSite,
+    definition: SymbolDefinition,
+  ): boolean =>
+    suppressDeletedCallTarget(
+      options.recordResolutionOutcome,
+      filePath,
+      site,
+      definition,
+      options.recordSourceBinding,
+    ) ||
+    suppressProviderResult(
+      selectedInvocationRejection(provider.invocationRejection, definition, site, filePath, scopes),
+      site,
+      filePath,
+    );
   // Active only while a source site is being resolved; nested class/chain
   // lookups report a name guess at the actual decision that made it.
   let onNameFallback: (() => void) | undefined;
@@ -2032,15 +2038,7 @@ function emitReceiverBoundCallsInPass(
           return true;
         }
         if (member === undefined) return false;
-        if (
-          !suppressDeletedCallTarget(
-            options.recordResolutionOutcome,
-            parsed.filePath,
-            site,
-            member,
-            options.recordSourceBinding,
-          )
-        ) {
+        if (!suppressSelectedInvocation(parsed.filePath, site, member)) {
           recordMember(member);
           if (
             tryEmitEdge(
@@ -2238,13 +2236,7 @@ function emitReceiverBoundCallsInPass(
         }
         if (
           result.memberDef !== undefined &&
-          !suppressDeletedCallTarget(
-            options.recordResolutionOutcome,
-            parsed.filePath,
-            site,
-            result.memberDef,
-            options.recordSourceBinding,
-          )
+          !suppressSelectedInvocation(parsed.filePath, site, result.memberDef)
         ) {
           providerSelectedMember = result.providerSelected;
           const reason = edgeReasonForMember(site.kind, result.memberDef.filePath, parsed.filePath);
@@ -2333,15 +2325,7 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -2565,15 +2549,7 @@ function emitReceiverBoundCallsInPass(
           providerSelectedMember = languageResolution?.kind === 'resolved';
           if (languageResolution?.kind === 'resolved') {
             const memberDef = languageResolution.definition;
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -2654,15 +2630,7 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -2753,15 +2721,7 @@ function emitReceiverBoundCallsInPass(
               ? lookupNamespaceMember(targetFile, memberName)
               : namespaceMembers.get(targetFile);
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               found = true;
               break;
@@ -2860,15 +2820,7 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         if (memberDef !== undefined) {
-          if (
-            suppressDeletedCallTarget(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              memberDef,
-              options.recordSourceBinding,
-            )
-          ) {
+          if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
             handledSites.add(siteKey);
             continue;
           }
@@ -3002,15 +2954,7 @@ function emitReceiverBoundCallsInPass(
         if (memberDef === undefined && walkChains && site.callForm === 'constructor') {
           const nested = findNestedClass(classDef, memberName);
           if (nested !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                nested,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, nested)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -3037,15 +2981,7 @@ function emitReceiverBoundCallsInPass(
           }
         }
         if (memberDef !== undefined) {
-          if (
-            suppressDeletedCallTarget(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              memberDef,
-              options.recordSourceBinding,
-            )
-          ) {
+          if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
             handledSites.add(siteKey);
             continue;
           }
@@ -3059,6 +2995,16 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
+      const handleDeclaredMember = (ref: TypeRef): boolean => {
+        const result = provider.resolveDeclaredReceiverMember?.(ref, memberName, site, scopes);
+        if (result?.kind !== 'resolved')
+          return suppressProviderResult(result, site, parsed.filePath);
+        providerSelectedMember = true;
+        emitResolvedMember(result.definition);
+        handledSites.add(siteKey);
+        return true;
+      };
+      if (typeRef && handleDeclaredMember(typeRef)) continue;
       // A union (`server: AsyncServer | SyncServer`) names no single class, so
       // none of the cases below can type it and no arm is ever picked. When
       // every arm reaches one declaration of the member, the receiver is typed
@@ -3066,7 +3012,7 @@ function emitReceiverBoundCallsInPass(
       // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
       // namespace chain by Case 3 / 3b first.
       const unionOwner = unionOwnerAt(typeRef, parsed.filePath, site, memberName);
-      const chainHead = unionOwner === undefined ? receiverQualifier(typeRef?.rawName) : undefined;
+      const chainHead = receiverQualifier(typeRef?.rawName, unionOwner);
       if (typeRef !== undefined && chainHead !== undefined) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
@@ -3083,9 +3029,7 @@ function emitReceiverBoundCallsInPass(
             )
           : undefined;
         const targetFiles3 = walkChains
-          ? chainDef3 === undefined
-            ? undefined
-            : [chainDef3.filePath]
+          ? chainDef3 && [chainDef3.filePath]
           : namespaceTargets.get(nsName);
         if (targetFiles3 !== undefined && className.length > 0) {
           let found3 = false;
@@ -3139,15 +3083,7 @@ function emitReceiverBoundCallsInPass(
               }
               if (picked !== undefined) {
                 const memberDef = picked;
-                if (
-                  suppressDeletedCallTarget(
-                    options.recordResolutionOutcome,
-                    parsed.filePath,
-                    site,
-                    memberDef,
-                    options.recordSourceBinding,
-                  )
-                ) {
+                if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
                   handledSites.add(siteKey);
                   found3 = true;
                   break;
@@ -3486,15 +3422,7 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -3794,15 +3722,7 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         if (picked !== undefined) {
-          if (
-            suppressDeletedCallTarget(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              picked,
-              options.recordSourceBinding,
-            )
-          ) {
+          if (suppressSelectedInvocation(parsed.filePath, site, picked)) {
             handledSites.add(siteKey);
             continue;
           }
@@ -4005,15 +3925,7 @@ function emitReceiverBoundCallsInPass(
               continue;
             }
             if (memberDef !== undefined) {
-              if (
-                suppressDeletedCallTarget(
-                  options.recordResolutionOutcome,
-                  parsed.filePath,
-                  site,
-                  memberDef,
-                  options.recordSourceBinding,
-                )
-              ) {
+              if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
                 handledSites.add(siteKey);
                 continue;
               }

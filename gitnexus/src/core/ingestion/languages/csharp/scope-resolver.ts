@@ -58,6 +58,7 @@ import { markNativeIntegerParameters } from './native-integers.js';
 import {
   csharpConversionRank,
   rejectCsharpUnqualifiedArguments,
+  resolveCsharpArrayMember,
   resolveCsharpExtensionMember,
   selectCsharpExtensionReceiver,
 } from './extension-methods.js';
@@ -190,6 +191,7 @@ const csharpScopeResolver: ScopeResolver = {
     rejectConstructedTypeConstraint(owner, site, scopes) ??
     resolveCsharpExtensionMember(owner, name, site, scopes, model),
   resolveUnqualifiedCall: rejectCsharpUnqualifiedArguments,
+  resolveDeclaredReceiverMember: resolveCsharpArrayMember,
   selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
