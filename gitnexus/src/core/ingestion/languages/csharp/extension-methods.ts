@@ -26,7 +26,13 @@ import {
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { csharpArityCompatibility } from './arity.js';
-import { arrayBaseRank, arrayCollectionType, arrayConversion } from './array-conversions.js';
+import {
+  arrayBaseRank,
+  arrayCollectionType,
+  arrayConversion,
+  frameworkArgumentType,
+} from './array-conversions.js';
+import { csharpArraySuffix } from './heritage-type-shape.js';
 import { conversionType } from './conversion-type.js';
 
 import {
@@ -1204,6 +1210,14 @@ const parameterlessArrayMembers = new Set([
   'Initialize',
 ]);
 
+function acceptsScalarIndex(type: string, dimension: boolean): boolean {
+  return (
+    type === 'int' ||
+    canConvertNumeric(type, 'int', false) ||
+    (!dimension && (type === 'long' || canConvertNumeric(type, 'long', false)))
+  );
+}
+
 function arrayIndexArgument(
   arg: ExtensionArgument,
   caller: ScopeId,
@@ -1212,16 +1226,19 @@ function arrayIndexArgument(
 ): boolean {
   // A boxed object or an array has no implicit conversion to a scalar
   // index. GetValue and SetValue consider params arrays separately.
-  if (arg.type === 'object' || isArrayType(arg.type)) return false;
-  if (arg.type.endsWith('?') && isLiftedValueType(arg.type.slice(0, -1))) return false;
-  if (isClosedPredefined(arg.type) && !isNativeInteger(arg.type))
-    return (
-      arg.type === 'int' ||
-      canConvertNumeric(arg.type, 'int', false) ||
-      (!dimension && (arg.type === 'long' || canConvertNumeric(arg.type, 'long', false)))
-    );
-  if (arg.type === 'null') return false;
-  return possibleUserConversion(arg.type.replace(/\?$/u, ''), caller, scopes);
+  if (arg.type === 'null' || isArrayType(arg.type)) return false;
+  const name = arg.type.replace(/\?$/u, '');
+  const type = frameworkArgumentType(name, caller, scopes);
+  if (type) return !arg.type.endsWith('?') && acceptsScalarIndex(type, dimension);
+  return possibleUserConversion(name, caller, scopes, dimension);
+}
+
+function normalIndexArray(type: string, caller: ScopeId, scopes: ScopeResolutionIndexes) {
+  if (!type || type === 'null' || type === 'default') return true;
+  const shape = csharpArraySuffix(type);
+  if (!shape || shape.ranks.length !== 1 || shape.ranks[0] !== '[]') return false;
+  const element = frameworkArgumentType(shape.element, caller, scopes);
+  return element === 'int' || element === 'long';
 }
 
 /** GetValue and SetValue take one to three scalar indices or a params
@@ -1242,7 +1259,7 @@ function arrayValueMember(
   if (!indices.length) return true;
   if (indices.length === 1) {
     const arg = indices[0];
-    const array = ['int[]', 'long[]', 'null', 'default', ''].includes(arg.type);
+    const array = normalIndexArray(arg.type, caller, scopes);
     if (arg.name === 'indices') return array;
     if (!arg.name && array) return true;
     return (!arg.name || arg.name === 'index') && arrayIndexArgument(arg, caller, scopes);
@@ -1275,6 +1292,7 @@ function possibleUserConversion(
   name: string,
   caller: ScopeId,
   scopes: ScopeResolutionIndexes,
+  dimension?: boolean,
 ): boolean {
   const def = conversionType(caller, name, scopes, false);
   if (!def) return true;
@@ -1283,7 +1301,15 @@ function possibleUserConversion(
   return (
     hierarchy.incomplete ||
     hierarchy.levels.some((level) =>
-      level.some((part) => invocationFacts(part, scopes)?.hasImplicitConversion),
+      level.some((part) => {
+        const facts = invocationFacts(part, scopes);
+        if (!facts?.hasImplicitConversion) return false;
+        const outputs = facts.scalarConversion?.outputs;
+        if (!outputs) return true;
+        return (
+          dimension !== undefined && outputs.some((type) => acceptsScalarIndex(type, dimension))
+        );
+      }),
     )
   );
 }

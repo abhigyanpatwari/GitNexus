@@ -23,36 +23,61 @@ function misparsedParameters(generic: Parser.SyntaxNode): readonly Parser.Syntax
   );
 }
 
-/** Reparse an ambiguous declaration only when the grammar confirms that the
- * contextual tokens belong to type parameters. Source ranges and names stay
- * anchored to the original input, including for a worker-provided tree. */
-export function recoverNativeTypeParameters(tree: Parser.Tree, source: string): Parser.Tree {
-  if (!tree.rootNode.hasError || (!source.includes('nint') && !source.includes('nuint')))
-    return tree;
-  const parameters = tree.rootNode
-    .descendantsOfType(['generic_name', 'type_parameter'])
+// At file scope the grammar can read `using nint = Key;` as a disposable
+// local with a missing variable name. Only retry an erroneous declaration.
+function misparsedAlias(node: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  if (
+    !node.hasError ||
+    node.parent?.type !== 'global_statement' ||
+    node.firstChild?.type !== 'using'
+  )
+    return [];
+  const declaration = node.namedChildren.find((child) => child.type === 'variable_declaration');
+  const type = declaration?.childForFieldName('type');
+  return type?.type === 'predefined_type' && isCsharpNativeInteger(type.text) ? [type] : [];
+}
+
+function recoverableTokens(root: Parser.SyntaxNode) {
+  return root
+    .descendantsOfType(['generic_name', 'type_parameter', 'local_declaration_statement'])
     .flatMap((node) => {
+      if (node.type === 'local_declaration_statement') return misparsedAlias(node);
       if (node.type === 'generic_name') return misparsedParameters(node);
       // A malformed method can make its sibling parse as a local function. Repair
       // both in one pass, before the second declaration changes context.
       const name = node.childForFieldName('name');
       return name && isCsharpNativeInteger(name.text) ? [name] : [];
     });
-  if (!parameters.some((token) => token.type === 'predefined_type')) return tree;
+}
+
+/** Require the grammar to confirm each type parameter or alias declaration.
+ * Preserve the original offsets and spellings, including on worker trees. */
+export function recoverNativeTypeParameters(tree: Parser.Tree, source: string): Parser.Tree {
+  if (!tree.rootNode.hasError || (!source.includes('nint') && !source.includes('nuint')))
+    return tree;
+  const tokens = recoverableTokens(tree.rootNode);
+  if (!tokens.some((token) => token.type === 'predefined_type')) return tree;
   const chunks: string[] = [];
   let end = 0;
-  for (const token of parameters) {
-    chunks.push(source.slice(end, token.startIndex), 'N');
-    end = token.startIndex + 1;
+  for (const token of tokens) {
+    // Nint and Nuint parse as identifiers of exactly the same length.
+    chunks.push(source.slice(end, token.startIndex), 'N' + token.text.slice(1));
+    end = token.endIndex;
   }
   chunks.push(source.slice(end));
   const input = chunks.join('');
   const reparsed = parseSourceSafe(getCsharpParser(), input, undefined, {
     bufferSize: getTreeSitterBufferSize(input),
   });
-  const confirmed = parameters.every((token) => {
+  const confirmed = tokens.every((token) => {
     const name = reparsed.rootNode.descendantForIndex(token.startIndex, token.endIndex);
-    return name.type === 'identifier' && name.parent?.type === 'type_parameter';
+    const expected =
+      token.parent?.type === 'variable_declaration' ? 'using_directive' : 'type_parameter';
+    return (
+      name.type === 'identifier' &&
+      name.parent?.type === expected &&
+      name.parent.childForFieldName('name')?.id === name.id
+    );
   });
   if (!confirmed) return tree;
   reparsed.getText = (node) => source.slice(node.startIndex, node.endIndex);

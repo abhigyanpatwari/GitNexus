@@ -13,7 +13,7 @@ export interface InvocationFacts {
   /** A null input preserves an implicit conversion whose full signature is unknown. */
   implicitNativeInputs?: (string | null)[];
   hasImplicitConversion?: true;
-  scalarConversion?: { input: string; outputs: string[] };
+  scalarConversion?: { input?: string; outputs: string[] };
   partial?: boolean;
   implicitDefaultConstructor?: true;
   abstract?: true;
@@ -105,8 +105,8 @@ function topLevelVisibility(decl: SyntaxNode): InvocationFacts['topLevelVisibili
   return modifiers.has('public') ? 'public' : 'internal';
 }
 
-/** A non-partial class, record or struct declares its direct conversions here.
- * Keep only a single built-in input so reverse conversions can also be ruled out. */
+/** Preserve known outputs even on types with no inbound conversion.
+ * Reverse overload checks still require exactly one built-in input. */
 function scalarConversion(
   decl: SyntaxNode,
   parametersOf: ParametersOf,
@@ -141,7 +141,7 @@ function scalarConversion(
       outputs.push(target);
     else return;
   }
-  return inputs.length === 1 ? { input: inputs[0], outputs } : undefined;
+  return { input: inputs.length === 1 ? inputs[0] : undefined, outputs };
 }
 
 function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFacts {
@@ -206,6 +206,7 @@ export function captureInvocationFacts(
   const enumeration = nodes['@declaration.enum'];
   if (enumeration)
     return {
+      topLevelVisibility: topLevelVisibility(enumeration),
       enumMembers: enumeration
         .childForFieldName('body')
         ?.namedChildren.flatMap((member) => member.childForFieldName('name')?.text ?? []),

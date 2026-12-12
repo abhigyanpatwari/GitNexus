@@ -7,9 +7,17 @@
   },
   {
     "project": "csharp-array-extensions",
-    "families": ["Visit", "Collect", "GetLength", "GetLongLength", "GetValue"],
-    "sites": 12,
-    "edges": 12
+    "families": [
+      "Visit",
+      "Collect",
+      "GetLength",
+      "GetLongLength",
+      "GetValue",
+      "GetLowerBound",
+      "GetUpperBound"
+    ],
+    "sites": 19,
+    "edges": 19
   },
   {
     "project": "csharp-initializers",
@@ -190,8 +198,8 @@
   {
     "project": "csharp-escaped-constructed-constraints",
     "families": ["Put"],
-    "sites": 2,
-    "edges": 2
+    "sites": 3,
+    "edges": 3
   },
   {
     "project": "csharp-nullable-targets",

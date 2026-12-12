@@ -17,6 +17,7 @@ import {
   swiftOptionalSpelling,
 } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
+import { omissible } from './parameter-shape.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
 
 /** Neither a nominal type name nor a container spelling. An index on a
@@ -70,13 +71,6 @@ interface ArrayDeclaration {
   readonly scope?: Range;
   readonly privateScopes?: readonly Range[];
   readonly line: number;
-}
-
-function omissible(parameter: SyntaxNode): boolean {
-  let token = parameter.nextSibling;
-  while (token?.type === 'comment' || token?.type === 'multiline_comment')
-    token = token.nextSibling;
-  return token?.type === '=' || parameter.children.some((part) => part.type === '...');
 }
 
 function unlabeled(parameter: SyntaxNode): boolean {

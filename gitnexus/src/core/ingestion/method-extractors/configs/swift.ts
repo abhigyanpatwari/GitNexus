@@ -11,6 +11,7 @@ import { findVisibility, hasKeyword, hasModifier } from '../../field-extractors/
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { memoizeDeclarationFact } from '../declaration-facts.js';
+import { hasSwiftDefault, isVariadicParameter } from '../../languages/swift/parameter-shape.js';
 
 // ---------------------------------------------------------------------------
 // Swift helpers
@@ -151,29 +152,12 @@ function extractSwiftParameters(node: SyntaxNode): ParameterInfo[] {
       }
     }
 
-    // Check for default value: '=' token appears as a sibling after the parameter node
-    let isOptional = false;
-    const nextSibling = node.child(i + 1);
-    if (nextSibling && !nextSibling.isNamed && nextSibling.text.trim() === '=') {
-      isOptional = true;
-    }
-
-    // Check for variadic: '...' token among parameter children
-    let isVariadic = false;
-    for (let j = 0; j < child.childCount; j++) {
-      const c = child.child(j);
-      if (c && c.text.trim() === '...') {
-        isVariadic = true;
-        break;
-      }
-    }
-
     params.push({
       name: paramName,
       type: typeName,
       rawType: rawTypeName,
-      isOptional,
-      isVariadic,
+      isOptional: hasSwiftDefault(child),
+      isVariadic: isVariadicParameter(child),
     });
   }
 

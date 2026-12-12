@@ -32,6 +32,7 @@ export interface CppIndexDeclaration {
   readonly pointerConversionsOnly?: true;
   readonly explicitConversionsOnly?: true;
   readonly conversionAccess?: 'member' | 'deleted';
+  readonly memberConversions?: 'arithmetic' | 'pointer' | 'mixed';
   readonly key?: string | number;
   readonly subscripts?: readonly Subscript[];
 }
@@ -126,6 +127,20 @@ function collectSubscript(
 
 type Conversion = { cast: SyntaxNode; accessible: boolean };
 
+function conversionKinds(
+  candidates: readonly Conversion[],
+): CppIndexDeclaration['memberConversions'] {
+  if (!candidates.length) return undefined;
+  if (candidates.every(({ cast }) => onlyArithmeticConversion(cast))) return 'arithmetic';
+  if (
+    candidates.every(
+      ({ cast }) => cast.childForFieldName('declarator')?.type === 'abstract_pointer_declarator',
+    )
+  )
+    return 'pointer';
+  return 'mixed';
+}
+
 function implicitConversionFacts(conversions: readonly Conversion[]) {
   const implicit = conversions.filter(
     ({ cast }) => cast.parent && hasExplicitSpecifier(cast.parent) === false,
@@ -137,18 +152,14 @@ function implicitConversionFacts(conversions: readonly Conversion[]) {
       ),
   );
   const external = usable.filter((entry) => entry.accessible);
-  const candidates = external.length ? external : usable;
+  const publicKind = conversionKinds(external);
   let conversionAccess: CppIndexDeclaration['conversionAccess'];
   if (implicit.length && !external.length) conversionAccess = usable.length ? 'member' : 'deleted';
   return {
     conversionAccess,
-    arithmeticConversion:
-      candidates.length > 0 && candidates.every(({ cast }) => onlyArithmeticConversion(cast)),
-    pointerConversionsOnly:
-      candidates.length > 0 &&
-      candidates.every(
-        ({ cast }) => cast.childForFieldName('declarator')?.type === 'abstract_pointer_declarator',
-      ),
+    arithmeticConversion: publicKind === 'arithmetic',
+    pointerConversionsOnly: publicKind === 'pointer',
+    memberConversions: external.length < usable.length ? conversionKinds(usable) : undefined,
     explicitConversionsOnly: conversions.length > 0 && implicit.length === 0,
   };
 }
@@ -200,6 +211,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
       pointerConversionsOnly: facts.pointerConversionsOnly || undefined,
       explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
       conversionAccess: facts.conversionAccess,
+      memberConversions: facts.memberConversions,
       subscripts: facts.subscripts,
       key,
     };
@@ -314,9 +326,15 @@ export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclarati
       ),
   );
   if (!visible) return;
-  return fact.conversionAccess === 'member' && hasConversionAccess(name, via)
-    ? { ...fact, conversionAccess: undefined }
-    : fact;
+  if (!fact.memberConversions || !hasConversionAccess(name, via)) return fact;
+  // Members can see both private and public operators. A public pointer
+  // operator alone cannot rule out a private arithmetic conversion here.
+  return {
+    ...fact,
+    conversionAccess: undefined,
+    arithmeticConversion: fact.memberConversions === 'arithmetic' || undefined,
+    pointerConversionsOnly: fact.memberConversions === 'pointer' || undefined,
+  };
 }
 
 export function cppDeclaredIndexKey(container: string, via: Route): string | undefined {

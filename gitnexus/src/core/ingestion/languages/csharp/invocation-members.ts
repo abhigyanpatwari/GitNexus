@@ -570,8 +570,13 @@ function scalarSlot(
   const parts = contextualTypeParts(owner, params[index].type, scopes);
   if (parts?.length !== 1) return;
   const conversion = invocationFacts(parts[0], scopes)?.scalarConversion;
-  if (conversion?.input !== args[index].type) return;
-  return { params, owner, index, conversion };
+  if (!conversion?.input || conversion.input !== args[index].type) return;
+  return {
+    params,
+    owner,
+    index,
+    conversion: { input: conversion.input, outputs: conversion.outputs },
+  };
 }
 
 export function hasScalarOverload(

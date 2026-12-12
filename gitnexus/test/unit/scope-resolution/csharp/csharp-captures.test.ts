@@ -79,6 +79,32 @@ it('recovers adjacent native-named type parameters without moving later declarat
   expect(names).toEqual(['Native', 'A', 'Alpha', 'B', 'Beta', 'Tail', 'Gamma']);
 });
 
+it('recovers native-named aliases at file scope and keeps local using declarations intact', () => {
+  const source = [
+    '// π',
+    'using /* alias */ nint = Index;',
+    'using nuint = System.String;',
+    'class Model { void Read() { using nint local = Create(); } }',
+  ].join('\r\n');
+  const groups = emitCsharpScopeCaptures(source, 'Model.cs');
+  const aliases = groups.flatMap((group) => {
+    const alias = group['@import.alias'];
+    if (!alias) return [];
+    // Synthetic import captures span the entire using directive.
+    const { startLine, startCol, endCol } = alias.range;
+    expect(source.split('\r\n')[startLine - 1].slice(startCol, endCol)).toBe(
+      group['@import.statement']?.text,
+    );
+    return [[alias.text, group['@import.source']?.text]];
+  });
+  expect(aliases).toEqual([
+    ['nint', 'Index'],
+    ['nuint', 'System.String'],
+  ]);
+  const call = groups.find((group) => group['@reference.name']?.text === 'Create');
+  expect(call?.['@reference.name']?.range.startCol).toBe(source.split('\r\n')[3].indexOf('Create'));
+});
+
 describe('emitCsharpScopeCaptures — qualified constructor names (F35)', () => {
   it('binds the simple name for an unqualified `new Foo()`', () => {
     expect(ctorRefs(wrap('var x = new Foo();'))).toContainEqual({

@@ -236,6 +236,10 @@ checkInvocations(
   [
     ['Show', 'ToString', 'overload-unknown', 'csharp-array-instance-member'],
     ['Dimension', 'GetLength', 'overload-unknown', 'csharp-array-instance-member'],
+    ['NativeShadow', 'GetLength', 'overload-unknown', 'csharp-array-instance-member'],
+    ['ConvertedIndex', 'GetLength', 'overload-unknown', 'csharp-array-instance-member'],
+    ['QualifiedIndices', 'GetValue', 'overload-unknown', 'csharp-array-instance-member'],
+    ['GlobalIndices', 'GetValue', 'overload-unknown', 'csharp-array-instance-member'],
     ['Equal', 'Equals', 'overload-unknown', 'csharp-array-instance-member'],
   ],
 );

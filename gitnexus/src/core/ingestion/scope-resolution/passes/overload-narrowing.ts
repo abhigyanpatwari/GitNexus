@@ -596,7 +596,11 @@ function rankByConversion(
     rankFn.unknownArgumentsAreOpaque &&
     viable[0].ranks.includes(undefined)
   ) {
-    return candidates.length === 1 ? undefined : { candidates };
+    if (candidates.length === 1) return undefined;
+    // The last conversion is unproven. Keep it unresolved without
+    // restoring overloads that failed a different slot.
+    const survivor = viable[0].def;
+    return { candidates: [survivor], unresolved: new Set([survivor]) };
   }
   const winners = undominatedRankedOverloads(viable, rankFn, argTypeClasses);
   return {

@@ -49,6 +49,7 @@ import { swiftQualifiedBaseTail } from './base-type.js';
 import { canonicalName } from './identifiers.js';
 import { swiftDeclaredAccess } from './declared-access.js';
 import { computeSwiftArityMetadata } from './arity-metadata.js';
+import { isVariadicParameter, omissible } from './parameter-shape.js';
 import {
   findEnclosingTypeDeclaration,
   synthesizeSwiftReceiverBinding,
@@ -217,16 +218,10 @@ function isUnlabeledParameter(parameter: SyntaxNode): boolean {
   return label === null || label.text === '_';
 }
 
-function isVariadicParameter(parameter: SyntaxNode): boolean {
-  return parameter.children.some((c) => c.type === '...');
-}
-
 /** The parameters one unlabeled operand could be passed to, or null when the
  *  call shape cannot be a single unlabeled index. */
 function operandParameters(parameters: readonly SyntaxNode[]): readonly SyntaxNode[] | null {
-  const required = parameters.filter(
-    (param) => param.nextSibling?.type !== '=' && !isVariadicParameter(param),
-  );
+  const required = parameters.filter((parameter) => !omissible(parameter));
   const operand = parameters.find(isUnlabeledParameter);
   if (!operand || required.some((parameter) => parameter.id !== operand.id)) return null;
   return [operand];

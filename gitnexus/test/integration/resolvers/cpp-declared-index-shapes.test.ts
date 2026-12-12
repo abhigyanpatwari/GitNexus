@@ -30,6 +30,20 @@ int wrongSpacedNamespace(Catalog& catalog) { return catalog.items["key"].save();
 struct Converts { operator int() const { return 0; } };
 struct PointerOnly { operator int*() const; };
 struct MixedConversions { operator int*() const; operator int() const; };
+class SplitIndex {
+    operator int() const;
+public:
+    operator int*() const;
+    int rightMixedMember(std::vector<User> xs, SplitIndex key) { return xs[key].save(); }
+    int rightMixedOutside(std::vector<User> xs, SplitIndex key);
+};
+int SplitIndex::rightMixedOutside(std::vector<User> xs, SplitIndex key) { return xs[key].save(); }
+class SplitPointer {
+    operator int*() const;
+public:
+    operator int() const;
+    int rightMixedPointer(std::map<int*,User> xs, SplitPointer key) { return xs[key].save(); }
+};
 class PrivateIndex {
   operator int() const;
 public:
@@ -106,6 +120,10 @@ int wrongPointerOnly(std::vector<User> xs, PointerOnly key) { return xs[key].sav
 int wrongRawPointerOnly(User* xs, PointerOnly key) { return xs[key].save(); }
 int rightPointerMap(std::map<int*, User> xs, PointerOnly key) { return xs[key].save(); }
 int rightMixedConversions(std::vector<User> xs, MixedConversions key) { return xs[key].save(); }
+int rightExternalPointer(std::map<int*,User> xs, SplitIndex key) { return xs[key].save(); }
+int rightExternalIndex(std::vector<User> xs, SplitPointer key) { return xs[key].save(); }
+int wrongMixedPrivate(std::vector<User> xs, SplitIndex key) { return xs[key].save(); }
+int wrongMixedPointer(std::map<int*,User> xs, SplitPointer key) { return xs[key].save(); }
 int wrongPrivateIndex(std::map<int,User> xs, PrivateIndex key) { return xs[key].save(); }
 int wrongPrivateVector(std::vector<User> xs, PrivateIndex key) { return xs[key].save(); }
 int wrongProtectedIndex(std::vector<User> xs, ProtectedIndex key) { return xs[key].save(); }
@@ -154,6 +172,8 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightConvertedBool',
     'rightDeclared',
     'rightEnum',
+    'rightExternalIndex',
+    'rightExternalPointer',
     'rightFormatted',
     'rightFunction',
     'rightGeneric',
@@ -163,6 +183,9 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightLargerSum',
     'rightMixedConversions',
     'rightMixedKey',
+    'rightMixedMember',
+    'rightMixedOutside',
+    'rightMixedPointer',
     'rightMutable',
     'rightNestedKey',
     'rightOperator',

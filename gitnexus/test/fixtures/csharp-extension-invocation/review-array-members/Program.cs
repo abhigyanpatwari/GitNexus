@@ -1,4 +1,8 @@
 using System;
+using nint = IndexFromClass;
+public class IndexFromClass {
+    public static implicit operator int(IndexFromClass value) => 1;
+}
 public struct Value { }
 public record struct Meter(int Count);
 public class Service {
@@ -11,6 +15,7 @@ public class Service {
 public static class Extensions {
     public static string F(this Service s, int i) => "extension";
     public static int GetLength(this int[] a, int dimension) => -1;
+    public static int GetValue(this int[] a, object index) => -2;
     public static string Pick(this Service s, int small) => "int";
     public static string Swap(this Service s, int large, int small) => "extension";
     public static string ToString(this int[] a) => "extension";
@@ -29,6 +34,10 @@ public class Review {
     public void Zero(Service r) => r.Empty();
     public string Overloaded(Service r) => r.F(1);
     public int Dimension(int[] a) => a.GetLength(0);
+    public int NativeShadow(int[] a, nint key) => a.GetLength(key);
+    public int ConvertedIndex(int[] a, IndexFromClass key) => a.GetLength(key);
+    public object QualifiedIndices(int[] a, System.Int32[] indices) => a.GetValue(indices);
+    public object GlobalIndices(int[] a, global::System.Int64[] indices) => a.GetValue(indices);
     public string Named(Service r) => r.Pick(small: 1000);
     public string Small(Service r) => r.Pick(small: 1);
     public string Reordered(Service r) => r.Swap(large: 1000, small: 1);

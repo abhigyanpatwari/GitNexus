@@ -25,7 +25,7 @@ import {
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
 import { argumentConversionType, conversionType } from './conversion-type.js';
-import { arrayConversion, arrayTypeName } from './array-conversions.js';
+import { arrayConversion, arrayTypeName, frameworkArgumentType } from './array-conversions.js';
 import { utf8StringLiteral } from './constructor-collections.js';
 import {
   canConvertNumeric,
@@ -225,34 +225,43 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
   return 'unknown';
 }
 
+function frameworkArgumentFit(arg: ExtensionArgument, target: string, ctx: CallContext): Fit {
+  const source = frameworkArgumentType(arg.type.replace(/\?$/u, ''), ctx.caller, ctx.scopes);
+  if (target === 'object') return source ? 'yes' : 'unknown';
+  if (
+    source?.startsWith('System.') &&
+    source === frameworkArgumentType(target, ctx.declaration, ctx.scopes)
+  )
+    return 'yes';
+  const callerFile = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
+  const declarationFile = ctx.scopes.scopeTree.getScope(ctx.declaration)?.filePath;
+  if (
+    callerFile &&
+    declarationFile &&
+    invocationTypeNames(ctx.scopes)?.frameworkExceptionConversion(
+      arg.type,
+      callerFile,
+      ctx.caller,
+      target,
+      declarationFile,
+      ctx.declaration,
+    )
+  )
+    return 'yes';
+  return 'unknown';
+}
+
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
   const actual = argumentConversionType(ctx.caller, arg.type, ctx.scopes);
-  // Any non-ref-like type converts to object, and a trailing `?` is an annotation
-  // on a reference type or Nullable<T> boxing on a value type.
-  if (type === 'object' || type === 'object?')
-    return objectFit(
-      actual ?? conversionType(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes),
-      ctx.scopes,
-    );
-  const target = conversionType(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
-  if (!target) {
-    const callerFile = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
-    const declarationFile = ctx.scopes.scopeTree.getScope(ctx.declaration)?.filePath;
-    if (
-      callerFile &&
-      declarationFile &&
-      invocationTypeNames(ctx.scopes)?.frameworkExceptionConversion(
-        arg.type,
-        callerFile,
-        ctx.caller,
-        type.replace(/\?$/u, ''),
-        declarationFile,
-        ctx.declaration,
-      )
-    )
-      return 'yes';
-    return 'unknown';
+  const name = type.replace(/\?$/u, '');
+  // Any non-ref-like type converts to object. A trailing '?' can be a
+  // reference annotation or a nullable value that is boxed.
+  if (name === 'object') {
+    const def = actual ?? conversionType(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes);
+    return def ? objectFit(def, ctx.scopes) : frameworkArgumentFit(arg, name, ctx);
   }
+  const target = conversionType(ctx.declaration, name, ctx.scopes);
+  if (!target) return frameworkArgumentFit(arg, name, ctx);
   if (arg.type === 'null') return nullFit(target, ctx.scopes);
   if (target.type === 'Enum' && arg.integer && arg.type === 'int') {
     const value = integerConstantValue(arg.integer);
@@ -356,6 +365,7 @@ function argumentFit(
   if (arg.mode || param.mode === 'ref' || param.mode === 'out')
     return referenceArgumentFit(arg, param, type);
   if (arg.evidence?.typeofOperand) return typeObjectFit(arg.evidence.typeofOperand, type, ctx);
+  type = arrayTypeName(type, ctx.declaration, ctx.scopes);
   if (
     arg.type === 'dynamic' &&
     findClassBindingInScope(ctx.caller, arg.type, ctx.scopes, undefined, {

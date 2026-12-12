@@ -72,6 +72,22 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     );
   });
 
+  it('keeps only the unresolved survivor when a known argument rules out the other conversion', () => {
+    const possible = { ...prototype, nodeId: 'opaque', parameterTypes: ['Opaque'] };
+    const rank = Object.assign(
+      (_arg: string, param: string) => (param === 'int' ? Infinity : undefined),
+      { unknownArgumentsAreOpaque: true },
+    );
+    for (const defs of [
+      [possible, prototype],
+      [prototype, possible],
+    ]) {
+      const hooks = { conversionRankFn: rank };
+      expect(narrowOverloadCandidates(defs, 1, ['Input'], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 1, ['Input'], hooks)).toBeUndefined();
+    }
+  });
+
   it('reports opaque competing slots as unknown and keeps proved ties distinct', () => {
     const rank = Object.assign(() => undefined, { unknownArgumentsAreOpaque: true });
     const other = { ...prototype, nodeId: 'record:long', parameterTypes: ['long'] };

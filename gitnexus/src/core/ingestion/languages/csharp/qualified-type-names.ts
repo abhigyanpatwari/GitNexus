@@ -21,6 +21,7 @@ import {
   CSHARP_PREDEFINED_TYPE_ALIASES,
   canonicalName,
   csharpSystemKeyword,
+  isCsharpNativeInteger,
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
@@ -260,14 +261,19 @@ const frameworkPrimitives: Compilation = {
   owner: undefined,
   types: new Map(
     Array.from(
-      [...CSHARP_PREDEFINED_TYPE_ALIASES.values(), 'Array'],
+      [...CSHARP_PREDEFINED_TYPE_ALIASES.values(), 'Array', 'Enum', 'ValueType'],
       (name): [string, SymbolDefinition[]] => ['System.' + name, []],
     ),
   ),
   namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
   globals: [],
 };
-for (const identity of [...arrayInterfaces, ...arrayCollections, ...stringInterfaces.keys()])
+for (const identity of [
+  ...arrayInterfaces,
+  ...arrayCollections,
+  ...stringInterfaces.keys(),
+  ...exceptionTypes.types.keys(),
+])
   frameworkPrimitives.types.set(identity, []);
 
 export interface DirectiveSite {
@@ -2716,6 +2722,17 @@ export function createCsharpInvocationTypeNames(
       const groups = scope && names.typeDeclarations(spelling, scope);
       if (groups === null || (groups && groups.length > 1)) return null;
       return groups?.[0];
+    },
+    // Resolve in the argument or parameter scope. Contextual native names can
+    // denote user types. A generic definition alone cannot prove identity.
+    frameworkScalarAt(raw: string, filePath: string, id: ScopeId) {
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope || listParametersAt(file, id)?.has(canonicalName(raw))) return undefined;
+      if (isCsharpNativeInteger(raw)) return names.predefinedKeyword(raw, scope);
+      const identity = names.frameworkIdentity(raw, scope);
+      if (!identity || identity.includes('`')) return undefined;
+      return csharpSystemKeyword(identity) ?? identity;
     },
     isFrameworkArray(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);

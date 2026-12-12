@@ -22,6 +22,18 @@ function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes)
   );
 }
 
+/** Look up a scalar with its use-site imports and type parameter shadows. */
+export function frameworkArgumentType(
+  type: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (isCsharpReservedTypeKeyword(type)) return type;
+  if (!type || type.includes('<') || type.includes('[') || type.endsWith('?')) return undefined;
+  const path = scopes.scopeTree.getScope(scope)?.filePath;
+  return path ? invocationTypeNames(scopes)?.frameworkScalarAt(type, path, scope) : undefined;
+}
+
 /** A qualified primitive can be shadowed by a source type or namespace. */
 export function arrayTypeName(
   type: string,

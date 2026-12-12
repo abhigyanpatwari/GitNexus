@@ -79,8 +79,8 @@
   {
     "project": "swift-grouped-container",
     "families": ["save"],
-    "sites": 3,
-    "edges": 3
+    "sites": 4,
+    "edges": 4
   },
   {
     "project": "swift-qualified-array-result",
