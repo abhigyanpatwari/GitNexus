@@ -115,6 +115,21 @@ function loopElementType(loop: SyntaxNode, name: string): WrittenType | undefine
   return array && !array.arrayHead && !array.optional ? { text: array.element } : undefined;
 }
 
+/** A bare switch binder receives the whole subject. Payload and tuple patterns
+ * need their own component evidence, and comma-separated alternatives can bind differently. */
+export function swiftSwitchBindingType(entry: SyntaxNode, name: string): WrittenType | undefined {
+  const cases = entry.namedChildren.filter((child) => child.type === 'switch_pattern');
+  const pattern = cases.length === 1 ? cases[0].firstNamedChild : null;
+  if (pattern?.childForFieldName('bound_identifier')?.text !== name) return undefined;
+  if (
+    pattern.namedChildren.some(
+      (child) => child.type !== 'simple_identifier' && child.type !== 'value_binding_pattern',
+    )
+  )
+    return undefined;
+  return swiftInitializerType(entry.parent?.childForFieldName('expr') ?? null);
+}
+
 /** A loop variable, case pattern or catch pattern hides an outer `name` inside its body.
  * A loop over a written array types it by the element; the others have no written type
  * here, so the lookup stops with an untyped binding. */
@@ -122,7 +137,13 @@ function untypedBinding(node: SyntaxNode, name: string): Binding | undefined {
   const parent = node.parent;
   if (node.type !== 'statements' || !parent || !UNTYPED_BINDERS.has(parent.type)) return undefined;
   return headerBinds(parent, name)
-    ? { type: loopElementType(parent, name), scope: parent }
+    ? {
+        type:
+          parent.type === 'switch_entry'
+            ? swiftSwitchBindingType(parent, name)
+            : loopElementType(parent, name),
+        scope: parent,
+      }
     : undefined;
 }
 

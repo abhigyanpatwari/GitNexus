@@ -96,6 +96,7 @@ describe('interpretSwiftTypeBinding', () => {
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift array name lookup', () => {
   it.each([
     ['struct Item {}', 'Array<Item>'],
+    ['struct Item {}\n#mk()', '?'],
     ['struct Item {}\nstruct Array<T> {}', 'Array'],
     ['struct Item {}\ntypealias Array<T> = [Int]', '?'],
     ['struct Item {}\n#if false\nstruct Array<T> {}\n#endif', 'Array<Item>'],

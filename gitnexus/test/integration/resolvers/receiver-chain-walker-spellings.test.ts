@@ -203,6 +203,31 @@ function optionalShadowRow(source: string, member: string, target?: string, drop
   };
 }
 
+/**
+ * Fixture whose functions each shadow a `[Item]` parameter named `items`. swiftc
+ * 6.4 runs `Guest.marker` in every function except `forSame`, `ifLetSame`,
+ * `closureSame` (they use the parameter itself) and `clauses`, `clausesGuard`
+ * (an earlier clause rebinds `groups`), which run `Item.marker`.
+ */
+const SHADOWED_SOURCES = fs.readFileSync(
+  new URL('../../fixtures/lang-resolution/swift-shadowed-sources/main.swift', import.meta.url),
+  'utf8',
+);
+/** 1-based line of `func <name>(` in the fixture, so a drop is never a hand-counted number. */
+function shadowedSourceLine(name: string): string {
+  const index = SHADOWED_SOURCES.split('\n').findIndex((line) => line.startsWith(`func ${name}(`));
+  if (index < 0) throw new Error(`fixture has no function ${name}`);
+  return `main.swift:${index + 1}`;
+}
+
+const shadowedSourceRow = (source: string, targets: string[], drops: string[] = []): Row => ({
+  language: 'swift',
+  source,
+  member: 'marker',
+  targets,
+  drops,
+});
+
 const CASES: readonly LanguageCase[] = [
   {
     language: SupportedLanguages.CSharp,
@@ -1061,7 +1086,7 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
   {
     language: SupportedLanguages.Swift,
     files: {
-      'main.swift': `struct Item { func marker() -> String { "Item" } }
+      'main.swift': `struct Item { func marker() -> String { "Item" }; func reversed() -> [Item] { [] } }
 struct Guest { func marker() -> String { "Guest" } }
 extension Array { func marker() -> String { "Array" } }
 
@@ -1089,6 +1114,10 @@ func named(_ xs: Array<Item>, _ other: Array<Guest>) -> String {
     return nested()
 }
 print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
+func containerControl(_ xs: [Item]) -> Bool { xs.reversed().isEmpty }
+func elementControl(_ item: Item) -> Bool { item.reversed().isEmpty }
+precondition(!containerControl([Item()]))
+precondition(elementControl(Item()))
 `,
     },
     rows: [
@@ -1113,7 +1142,16 @@ print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
         targets: ['Function:main.swift:Item.marker#0'],
         drops: [],
       },
-      { language: 'swift', source: 'container', member: 'marker', targets: [], drops: [] },
+      // The standard library implements Array.reversed. Only the element owns the
+      // homonymous declaration in this source graph.
+      { language: 'swift', source: 'containerControl', member: 'reversed', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'elementControl',
+        member: 'reversed',
+        targets: ['Function:main.swift:Item.reversed#0'],
+        drops: [],
+      },
       {
         language: 'swift',
         source: 'nested',
@@ -1191,19 +1229,44 @@ func optionalTryInit(_ items: [User]) {
     let items = try? tryGuest()
     items?.marker()
 }
+struct UnknownHelper {}
+func memberInit(_ items: [User], _ helper: UnknownHelper) {
+    let items = helper.make()
+    items[0].marker()
+}
+func tryMemberInit(_ items: [User], _ helper: UnknownHelper) throws {
+    let items = try helper.make()
+    items[0].marker()
+}
 func run() async throws {
     await awaitInit([]); try tryInit([]); try await tryAwaitInit([]); optionalTryInit([])
 }
 try await run()
 `,
     },
-    rows: ['awaitInit', 'tryInit', 'tryAwaitInit', 'optionalTryInit'].map((source) => ({
-      language: 'swift',
-      source,
-      member: 'marker',
-      targets: ['Function:main.swift:Guest.marker#0'],
-      drops: [],
-    })),
+    rows: [
+      ...['awaitInit', 'tryInit', 'tryAwaitInit', 'optionalTryInit'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      })),
+      {
+        language: 'swift',
+        source: 'memberInit',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:24'],
+      },
+      {
+        language: 'swift',
+        source: 'tryMemberInit',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:28'],
+      },
+    ],
   },
   {
     language: SupportedLanguages.Swift,
@@ -1664,6 +1727,82 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
       })),
     ],
   },
+  {
+    language: SupportedLanguages.Swift,
+    files: { 'main.swift': SHADOWED_SOURCES },
+    rows: [
+      // The variable takes the type of the collection, optional or pattern it is
+      // matched against, read from a parameter or an annotated local.
+      ...[
+        'forOther',
+        'forTuple',
+        'forCase',
+        'forLocal',
+        'forShadowedSource',
+        'forUntypedLocal',
+        'ifGenericOptional',
+        'ifQualifiedOptional',
+        'nestedOptional',
+        'nestedLoop',
+        'ifLetOther',
+        'guardLetOther',
+        'ifCase',
+        'switchOther',
+        'switchCast',
+        'catchPayload',
+        'closureOther',
+        'tupleLetOther',
+        'enumSameName',
+        'enumNested',
+        'enumExtension',
+        'enumFirst',
+        'enumIndirect',
+        'enumSeveral',
+        'parenArray',
+        'tupleDecl',
+      ].map((source) => shadowedSourceRow(source, [GUEST_MARKER])),
+      // The expression is the parameter itself, so the element type is right.
+      // A local is not in scope in its own initializer or before its declaration.
+      ...['initSeesParameter', 'beforeDeclaration', 'ifLetBodyAndAfter'].map((source) =>
+        shadowedSourceRow(source, [GUEST_MARKER, ITEM_MARKER]),
+      ),
+      shadowedSourceRow('varShadow', [GUEST_MARKER]),
+      ...['forSame', 'ifLetSame', 'closureSame', 'enumSecond'].map((source) =>
+        shadowedSourceRow(source, [ITEM_MARKER]),
+      ),
+      // swiftc binds `Guest` here too (`Item` for `clauses`, `clausesGuard`). The
+      // type is not readable, so the name is unknown in the region: no edge, and
+      // never the type of the parameter that is shadowed.
+      ...[
+        'forMember',
+        'forCall',
+        'forLiteral',
+        'whileLet',
+        'ifLetCall',
+        'nestedUnknown',
+        'closureReduce',
+        'tupleLetCall',
+        'clauses',
+        'clausesGuard',
+        // `Wrapper.inside` reads a nested `Inner` that a top-level `Inner` also names:
+        // swiftc runs `Address.marker`; two enums of that name leave the payload unknown.
+        'inside',
+        'opaqueType',
+        'existentialType',
+        'genericOptional',
+      ].map((source) => shadowedSourceRow(source, [])),
+      // Annotation shapes the scope query does not type, and the generic spellings
+      // it types as the outer name (`Array`, `Dictionary`).
+      ...['dictSugar', 'tupleType', 'functionType', 'genericArray', 'genericDictionary'].map(
+        (source) => shadowedSourceRow(source, [], [shadowedSourceLine(source)]),
+      ),
+    ],
+  },
+  swiftArrayFixture('nested-patterns.swift', [
+    markerRow('guardFailure', ['Guest', 'Item']),
+    markerRow('genericSource', ['Guest']),
+    markerRow('nestedFactory', ['Guest']),
+  ]),
   swiftArrayFixture('collections.swift', [
     ...[
       'genericOptional',

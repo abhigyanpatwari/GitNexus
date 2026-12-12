@@ -198,6 +198,43 @@ function declarationOf(
   return !exported && readTable(value, canonical, leaves) ? { id, name, value, leaves } : null;
 }
 
+/**
+ * The string members of an enum, keyed `E.X`. A member with another value, or one that reads a
+ * name (`Y = X`), is no leaf; a duplicate or a member of another shape declines the enum.
+ */
+function readEnum(body: Node, prefix: string, leaves: Map<string, string>): boolean {
+  const keys = new Set<string>();
+  return body.namedChildren.every((member) => {
+    if (member.type === 'comment') return true;
+    const assignment = member.type === 'enum_assignment';
+    const key = tableKey(assignment ? member.childForFieldName('name') : member);
+    if (key === null || keys.has(key) || (!assignment && member.type !== 'property_identifier'))
+      return false;
+    keys.add(key);
+    const literal = assignment ? plainString(unwrap(member.childForFieldName('value'))) : null;
+    // `E.__proto__` reads the prototype of the enum object, whatever string the member holds.
+    if (literal !== null && !key.includes('.') && key !== '__proto__')
+      leaves.set(`${prefix}.${key}`, literal);
+    return true;
+  });
+}
+
+function enumDeclarationOf(
+  declaration: Node,
+  spellings: ReadonlyMap<string, string | null>,
+  lexical: LexicalBindings,
+): Declaration | null {
+  const name = declaration.childForFieldName('name');
+  const body = declaration.childForFieldName('body');
+  if (name?.type !== 'identifier' || !body || declaration.hasError) return null;
+  const canonical = decodeIdentifierEscapes(name.text);
+  if (spellings.get(canonical) === null) return null;
+  const id = lexical.bindingId(name);
+  if (!id || lexical.ambiguous(id)) return null;
+  const leaves = new Map<string, string>();
+  return readEnum(body, canonical, leaves) ? { id, name, value: body, leaves } : null;
+}
+
 /** Parsed scopes retain the written spelling. Conflicting spellings can hide a shadow. */
 function bindingSpellings(parsed: ParsedFile): Map<string, string | null> {
   const names = new Map<string, string | null>();
@@ -213,23 +250,34 @@ function bindingSpellings(parsed: ParsedFile): Map<string, string | null> {
   return names;
 }
 
+/** The constants one top-level statement declares: an enum, or the declarators of a `const`. */
+function statementDeclarations(
+  statement: Node,
+  spellings: ReadonlyMap<string, string | null>,
+  lexical: LexicalBindings,
+): Declaration[] {
+  const exported = statement.type === 'export_statement';
+  const declaration = exported ? statement.childForFieldName('declaration') : statement;
+  if (declaration?.type === 'enum_declaration') {
+    // An exported enum can be changed by the modules that import it, like an exported table.
+    const entry = exported ? null : enumDeclarationOf(declaration, spellings, lexical);
+    return entry ? [entry] : [];
+  }
+  if (declaration?.type !== 'lexical_declaration' || declaration.child(0)?.type !== 'const')
+    return [];
+  return declaration.namedChildren
+    .map((declarator) => declarationOf(declarator, exported, spellings, lexical))
+    .filter((entry) => entry !== null);
+}
+
 function moduleDeclarations(
   root: Node,
   spellings: ReadonlyMap<string, string | null>,
   lexical: LexicalBindings,
 ): Declaration[] {
-  const declarations: Declaration[] = [];
-  for (const statement of root.namedChildren) {
-    const exported = statement.type === 'export_statement';
-    const declaration = exported ? statement.childForFieldName('declaration') : statement;
-    if (declaration?.type !== 'lexical_declaration' || declaration.child(0)?.type !== 'const')
-      continue;
-    for (const declarator of declaration.namedChildren) {
-      const entry = declarationOf(declarator, exported, spellings, lexical);
-      if (entry) declarations.push(entry);
-    }
-  }
-  return declarations;
+  return root.namedChildren.flatMap((statement) =>
+    statementDeclarations(statement, spellings, lexical),
+  );
 }
 
 /** A table stays private only while all references read known string leaves. */
@@ -297,6 +345,8 @@ const NAME_PART = /^[$‌‍\p{ID_Continue}]$/u;
 const RESERVED = new Set('()[]+?!}');
 /** One path-to-regexp 8 route path holds at most this many combinations of its optional groups. */
 const MAX_COMBINATIONS = 256;
+/** Each nested group adds a combination, so a path nested deeper than the limit exceeds it. */
+const MAX_NESTING = MAX_COMBINATIONS;
 
 /** A group (`{...}`) holds parts; text and a named capture (`:name`, `*name`) are single parts. */
 type PathPart = 'text' | 'capture' | PathPart[];
@@ -328,8 +378,13 @@ function readName(cursor: Cursor): boolean {
   return true;
 }
 
-function readPart(cursor: Cursor, char: string, afterText: boolean): PathPart | null {
-  if (char === '{') return readParts(cursor, true);
+function readPart(
+  cursor: Cursor,
+  char: string,
+  afterText: boolean,
+  depth: number,
+): PathPart | null {
+  if (char === '{') return depth < MAX_NESTING ? readParts(cursor, depth + 1) : null;
   if (RESERVED.has(char)) return null;
   if (char === '\\') {
     // An escape that ends the path has nothing to escape. It makes a text run of its own, and the
@@ -342,18 +397,31 @@ function readPart(cursor: Cursor, char: string, afterText: boolean): PathPart | 
   return 'text';
 }
 
-/** The parts of a path, or of one group when `inGroup`; `null` when the text does not parse. */
-function readParts(cursor: Cursor, inGroup: boolean): PathPart[] | null {
+/**
+ * The parts of a path, or of one group when `depth` is above 0; `null` when the text does not parse
+ * or nests its groups deeper than a path may.
+ */
+function readParts(cursor: Cursor, depth: number): PathPart[] | null {
   const parts: PathPart[] = [];
   while (cursor.at < cursor.chars.length) {
     const char = cursor.chars[cursor.at];
     cursor.at++;
-    if (char === '}' && inGroup) return parts;
-    const part = readPart(cursor, char, parts.at(-1) === 'text');
+    if (char === '}' && depth > 0) return parts;
+    const part = readPart(cursor, char, parts.at(-1) === 'text', depth);
     if (part === null) return null;
     parts.push(part);
   }
-  return inGroup ? null : parts;
+  return depth > 0 ? null : parts;
+}
+
+/** How many combinations the groups give, counted without enumerating and capped past the limit. */
+function combinationCount(parts: readonly PathPart[]): number {
+  let count = 1;
+  for (const part of parts) {
+    if (typeof part !== 'string') count *= 1 + combinationCount(part);
+    if (count > MAX_COMBINATIONS) return MAX_COMBINATIONS + 1;
+  }
+  return count;
 }
 
 /**
@@ -399,13 +467,10 @@ const capturesSeparated = (sequence: readonly string[]): boolean =>
 export function expressFiveRejects(path: string): boolean {
   let end = path.length;
   while (end > 1 && path[end - 1] === '/') end--;
-  const parts = readParts({ chars: Array.from(path.slice(0, end)), at: 0 }, false);
-  if (parts === null) return true;
-  let combinations = 0;
-  return !everyCombination(parts, 0, [], (sequence) => {
-    combinations++;
-    return combinations <= MAX_COMBINATIONS && capturesSeparated(sequence);
-  });
+  const parts = readParts({ chars: Array.from(path.slice(0, end)), at: 0 }, 0);
+  // The limit is applied before any combination is enumerated: past it the path throws anyway.
+  if (parts === null || combinationCount(parts) > MAX_COMBINATIONS) return true;
+  return !everyCombination(parts, 0, [], capturesSeparated);
 }
 
 /**

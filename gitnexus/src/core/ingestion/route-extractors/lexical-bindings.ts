@@ -256,13 +256,24 @@ export function createLexicalBindings(
         claim.kind === 'blocked' ||
         (claim.kind === 'binding' && becomesAvailableAfter(claim, start)),
     );
-  // A `var` reads `undefined` before its declaration runs; `let`, `const` and `class` throw.
-  const declaredWithVar = ({ range }: Claim) => {
+  // What a read of a name before its declaration runs does depends on the declaration. A `var`
+  // reads `undefined`, and a `const enum` is inlined or throws by compiler settings (`isolatedModules`,
+  // `preserveConstEnums`) the tool does not read; an ambient `declare` emits nothing and the runtime
+  // may supply the name: for these the read cannot be said to throw. `let`, `const` and `class` throw
+  // a ReferenceError, and a regular `enum` or `namespace` (a `var` its function fills) a TypeError.
+  const readCannotBeSaidToThrow = ({ range }: Claim) => {
     const start = { row: range.startLine - 1 - lineOffset, column: range.startCol };
     const end = { row: range.endLine - 1 - lineOffset, column: range.endCol };
     let declaration = rootNode.descendantForPosition(start, end);
     if (declaration.type === 'export_statement')
       declaration = declaration.childForFieldName('declaration') ?? declaration;
+    if (
+      declaration.type === 'ambient_declaration' ||
+      declaration.parent?.type === 'ambient_declaration'
+    )
+      return true;
+    if (declaration.type === 'enum_declaration')
+      return declaration.children.some((child) => child.type === 'const');
     return declaration.type === 'variable_declaration';
   };
   const inDeadZone: LexicalBindings['inDeadZone'] = (node, name = node.text) => {
@@ -273,7 +284,7 @@ export function createLexicalBindings(
         (claim) =>
           claim.kind === 'binding' &&
           becomesAvailableAfter(claim, node.startPosition) &&
-          !declaredWithVar(claim),
+          !readCannotBeSaidToThrow(claim),
       )
     );
   };

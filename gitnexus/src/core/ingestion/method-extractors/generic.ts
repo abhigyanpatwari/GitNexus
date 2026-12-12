@@ -251,12 +251,15 @@ function buildMethod(
   const isStatic =
     (config.staticOwnerTypes?.has(ownerNode.type) ?? false) ||
     config.isStatic(node, context.filePath);
+  const parameters = config.extractParameters(node, context.filePath);
+  const graphIdSuffix = config.extractGraphIdSuffix?.(node, parameters.length);
 
   return {
     name,
+    ...(graphIdSuffix === undefined ? {} : { graphIdSuffix }),
     receiverType: config.extractReceiverType?.(node, context.filePath) ?? null,
     returnType: config.extractReturnType(node) ?? null,
-    parameters: config.extractParameters(node, context.filePath),
+    parameters,
     visibility: config.extractVisibility(node),
     isStatic,
     isAbstract,

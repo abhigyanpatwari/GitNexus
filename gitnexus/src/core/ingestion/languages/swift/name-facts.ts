@@ -2780,10 +2780,17 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
  * could contain a shadow it could not inspect. */
 function collectIndexFacts(
   root: SyntaxNode,
-  incomplete: boolean,
+  unknown: SwiftUnknownDeclarations | undefined,
 ): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
   try {
-    if (incomplete && root.hasError) return {};
+    if (
+      unknown &&
+      (root.hasError ||
+        unknown === 'unknown-node' ||
+        unknown === 'failure' ||
+        unknown === 'aliases-lost')
+    )
+      return {};
     const arrayDeclarations = swiftArrayDeclarations(root);
     const testableModules = swiftTestableModules(root);
     return {
@@ -2824,7 +2831,7 @@ export function recordSwiftNameFacts(
     facts: {
       kind: 'swift',
       // A malformed declaration can hide an Array/Optional shadow from the index scan.
-      ...collectIndexFacts(root, declared.declares === null),
+      ...collectIndexFacts(root, declared.unknown),
       ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,
