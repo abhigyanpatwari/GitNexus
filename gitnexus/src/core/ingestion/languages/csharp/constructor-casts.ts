@@ -36,7 +36,10 @@ function impossibleCast(from: Operand, to: Operand, conditional: boolean): boole
 }
 
 function numericOrEnum(type: Operand): boolean {
-  return isCsharpNumericType(type.name) || type.parts?.[0]?.type === 'Enum';
+  return (
+    (type.identity === type.name && isCsharpNumericType(type.name)) ||
+    type.parts?.[0]?.type === 'Enum'
+  );
 }
 
 function conditionalValueCast(from: Operand, to: Operand): Match | undefined {

@@ -110,11 +110,11 @@ function nullable(underlying: Operand): Operand {
   };
 }
 
-function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefinition): Operand {
-  if (name === utf8StringLiteral)
-    return collectionOperand(name, { path: readSpan, item: builtin('byte') });
-  if (isCsharpReservedTypeKeyword(name) && name !== 'void') return builtin(name);
-  if (name === 'null' || name === 'default') return { name, category: 'literal' };
+function declaredOperand(
+  name: string,
+  types: ConstructorTypeContext,
+  owner?: SymbolDefinition,
+): Operand | undefined {
   const parts = types.typeOf(name, owner);
   if (parts?.length) {
     return { name, category: declarationCategory(parts), identity: parts[0].nodeId, parts };
@@ -129,6 +129,16 @@ function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefi
       closedBases: closed.directBases,
     };
   }
+  return undefined;
+}
+
+function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefinition): Operand {
+  if (name === utf8StringLiteral)
+    return collectionOperand(name, { path: readSpan, item: builtin('byte') });
+  if (isCsharpReservedTypeKeyword(name) && name !== 'void') return builtin(name);
+  if (name === 'null' || name === 'default') return { name, category: 'literal' };
+  const declared = declaredOperand(name, types, owner);
+  if (declared) return declared;
   const system = csharpSystemKeyword(name.replace(/^global::/u, ''));
   if (system) return builtin(system);
   if (name === 'nint' || name === 'nuint') {
@@ -192,14 +202,23 @@ const constantBounds: ReadonlyMap<string, readonly [bigint, bigint]> = new Map([
   ['nuint', [0n, 4294967295n]],
 ]);
 
+// Contextual keywords such as nint and nuint may name a source declaration.
+// Only built-ins use the keyword itself as their identity.
+function builtinOperands(from: Operand, to: Operand): boolean {
+  return from.identity === from.name && to.identity === to.name;
+}
+
+// The implicit enumeration conversion accepts numeric zero, including floating constants.
+function enumConstantConversion(from: Operand, constant: string | null): Match {
+  if (from.identity !== from.name || !numericEnumSources.has(from.name)) return 'inapplicable';
+  if (constant === null) return 'unknown';
+  return constant === '0' ? 'applicable' : 'inapplicable';
+}
+
 function constantConversion(from: Operand, to: Operand, constant?: string | null): Match {
   if (constant === undefined) return 'inapplicable';
-  if (to.parts?.[0].type === 'Enum') {
-    // The implicit enumeration conversion accepts numeric zero, including floating constants.
-    if (from.identity !== from.name || !numericEnumSources.has(from.name)) return 'inapplicable';
-    if (constant === null) return 'unknown';
-    return constant === '0' ? 'applicable' : 'inapplicable';
-  }
+  if (to.parts?.[0].type === 'Enum') return enumConstantConversion(from, constant);
+  if (!builtinOperands(from, to)) return 'inapplicable';
   if (from.name !== 'int' && !(from.name === 'long' && to.name === 'ulong')) return 'inapplicable';
   const bounds = constantBounds.get(to.name);
   if (!bounds) return 'inapplicable';
@@ -287,7 +306,10 @@ function valueConversion(
   if (from.category === 'ref-like' && to.category === 'reference') return 'inapplicable';
   if (to.element) return arrayConversion(from, to, context);
   if (from.tuple && to.tuple) return tupleConversion(from.tuple, to.tuple, context);
-  if (hasImplicitNumericConversion(from.name, to.name) || inherits(from, to, context))
+  if (
+    (builtinOperands(from, to) && hasImplicitNumericConversion(from.name, to.name)) ||
+    inherits(from, to, context)
+  )
     return 'applicable';
   // Variance and constructed base types need more than the open declaration's MRO.
   if (to.closedBases) {
@@ -421,5 +443,9 @@ export function betterTarget(a: Operand, b: Operand, context: ConversionContext)
   const ba = implicitConversion(b, a, context);
   if (ab === 'applicable' && ba !== 'applicable') return true;
   if (ba === 'applicable') return false;
-  return unsignedTargets.get((a.underlying ?? a).name)?.includes((b.underlying ?? b).name) === true;
+  const left = a.underlying ?? a;
+  const right = b.underlying ?? b;
+  return (
+    builtinOperands(left, right) && unsignedTargets.get(left.name)?.includes(right.name) === true
+  );
 }

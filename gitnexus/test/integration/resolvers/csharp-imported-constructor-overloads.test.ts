@@ -148,6 +148,45 @@ public class Bad {
   });
 });
 
+describe('C# native integer identity in nested constructor overloads', () => {
+  const calls = usePersistedMethodCalls({
+    'Native.cs': `using static Numbers.Shelf;
+namespace Numbers {
+    public struct nint {}
+    public struct nuint {}
+    public static class Shelf {
+        public class Source { public Source(long n) {} public Source(object n) {} }
+        public class Target { public Target(nuint n) {} public Target(object n) {} }
+    }
+    public class Shadow {
+        public object FromCustom() => new Source(default(nint));
+        public object ToCustom() => new Target(1);
+    }
+}
+namespace Native {
+    using static Native.Builtins;
+    public static class Builtins {
+        public class Unsigned { public Unsigned(nuint n) {} public Unsigned(object n) {} }
+    }
+    public class Control {
+        public object FromNative() => new Source(default(nint));
+        public object ToNative() => new Unsigned(1);
+    }
+}`,
+  });
+
+  it.each([
+    ['Shadow.FromCustom', 'Source.Source#1~object'],
+    ['Shadow.ToCustom', 'Target.Target#1~object'],
+    ['Control.FromNative', 'Source.Source#1~long'],
+    ['Control.ToNative', 'Unsigned.Unsigned#1~nuint'],
+  ])('uses declared type identity for %s', (caller, target) => {
+    expect(calls.targetsOf(`Method:Native.cs:${caller}#0`)).toEqual([
+      `Constructor:Native.cs:${target}`,
+    ]);
+  });
+});
+
 describe('C# numeric zero and closed generic constructor ties', () => {
   const calls = usePersistedMethodCalls({
     'Specificity.cs': `using static Lib.Shelf;
