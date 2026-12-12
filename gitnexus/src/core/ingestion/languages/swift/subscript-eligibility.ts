@@ -36,27 +36,29 @@ const NATIVE_INTEGER_WIDTH = new Set<string>(['ia32', 'arm', 'mips', 'mipsel', '
   : 64;
 
 /** Actual argument values matter for Int8 etc. The receiver-chain capture
- *  already proved every index step is an integer literal. Report whether each
- *  written operand fits the selected type, and decline more complicated spellings.
+ *  already proved every index step is an integer literal. Only the operand
+ *  at this step must fit the selected type. Other steps can use different widths.
  *  Overload resolution ignores the range: a literal that overflows the chosen
  *  overload is an error there, not a reason to pick another one. */
-function integerOperandsFit(type: string, receiver: string): 'fits' | 'overflows' | undefined {
+function integerOperandsFit(
+  type: string,
+  receiver: string,
+  ordinal: number | undefined,
+): 'fits' | 'overflows' | undefined {
   const match = /^(?:Swift\.)?(U?)Int(8|16|32|64|128)?$/.exec(type);
   if (match === null) return undefined;
   const bits = Number(match[2] ?? NATIVE_INTEGER_WIDTH) - (match[1] === 'U' ? 0 : 1);
   const limit = 1n << BigInt(bits);
   const brackets = receiver.split('[').slice(1);
-  if (brackets.length === 0) return undefined;
-  let fits = true;
-  for (const suffix of brackets) {
-    const end = suffix.indexOf(']');
-    if (end < 0) return undefined;
-    const value = suffix.slice(0, end).trim().replaceAll('_', '');
-    if (value.length > 130 || !/^(?:\d+|0x[0-9a-f]+|0b[01]+|0o[0-7]+)$/i.test(value))
-      return undefined;
-    fits &&= BigInt(value) < limit;
-  }
-  return fits ? 'fits' : 'overflows';
+  if (ordinal === undefined && brackets.length !== 1) return undefined;
+  const suffix = brackets[ordinal ?? 0];
+  if (!suffix) return undefined;
+  const end = suffix.indexOf(']');
+  if (end < 0) return undefined;
+  const value = suffix.slice(0, end).trim().replaceAll('_', '');
+  if (value.length > 130 || !/^(?:\d+|0x[0-9a-f]+|0b[01]+|0o[0-7]+)$/i.test(value))
+    return undefined;
+  return BigInt(value) < limit ? 'fits' : 'overflows';
 }
 
 /** An alias may be declared in a sibling file. A subscript written in an
@@ -200,9 +202,10 @@ export function prepareSwiftSubscriptChecks(
     if (sameModule || access === 'public' || access === 'open') return true;
     if (access === 'internal') return testable;
     if (access !== 'package') return false;
-    const declaring = swiftPackageDirectory(parsed.filePath, packageRoots);
+    const declaring = swiftPackageDirectory(parsed.filePath, packageRoots, ctx.resolutionConfig);
     return (
-      declaring !== undefined && declaring === swiftPackageDirectory(type.filePath, packageRoots)
+      declaring !== undefined &&
+      declaring === swiftPackageDirectory(type.filePath, packageRoots, ctx.resolutionConfig)
     );
   }
 
@@ -343,8 +346,12 @@ export function prepareSwiftSubscriptChecks(
 
   function importedAccess(access: string, from: ParsedFile, declaration: SymbolDefinition): Access {
     if (access === 'package') {
-      const caller = swiftPackageDirectory(from.filePath, packageRoots);
-      const declared = swiftPackageDirectory(declaration.filePath, packageRoots);
+      const caller = swiftPackageDirectory(from.filePath, packageRoots, ctx.resolutionConfig);
+      const declared = swiftPackageDirectory(
+        declaration.filePath,
+        packageRoots,
+        ctx.resolutionConfig,
+      );
       if (caller === undefined || declared === undefined) return 'unknown';
       return caller === declared ? 'visible' : 'hidden';
     }
@@ -397,7 +404,7 @@ export function prepareSwiftSubscriptChecks(
       return undefined;
     const simpleOperand = operand.replace(/^Swift\./, '');
     if (simpleOperand === 'String' && !incompleteOwners.has('String')) return 'hidden';
-    const fit = integerOperandsFit(operand, receiver);
+    const fit = integerOperandsFit(operand, receiver, site.indexOrdinal);
     if (!fit) return undefined;
     return {
       overflows: fit === 'overflows',

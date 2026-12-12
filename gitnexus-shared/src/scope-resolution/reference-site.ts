@@ -191,6 +191,9 @@ export interface ReferenceSite {
    * majority of sites — the field costs nothing where it is not needed.
    */
   readonly receiverChain?: string;
+  /** Zero-based index among the subscript steps of a receiver, in source
+   * order. Present only on the temporary call site used for index lookup. */
+  readonly indexOrdinal?: number;
   /**
    * This site sits in CALLEE position: it is the expression being invoked by an
    * enclosing call, not a value the program otherwise consumes. Only ever set on

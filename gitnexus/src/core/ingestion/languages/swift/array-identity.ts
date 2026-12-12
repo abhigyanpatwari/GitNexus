@@ -195,6 +195,7 @@ function fileCandidates(
   declarations: readonly ArrayDeclaration[],
   source: string,
   packageRoots: ReadonlySet<string>,
+  resolutionConfig: unknown,
 ): Candidate[] {
   if (!declarations.length) return [];
   const conditional = swiftConditionalLines(source);
@@ -222,7 +223,7 @@ function fileCandidates(
           : undefined,
       packageDirectory:
         declaration.access === 'package'
-          ? swiftPackageDirectory(file.filePath, packageRoots)
+          ? swiftPackageDirectory(file.filePath, packageRoots, resolutionConfig)
           : undefined,
     }));
 }
@@ -264,6 +265,7 @@ function collectArrayWorkspace(
           payload.arrayDeclarations,
           fileContents.get(file.filePath) ?? '',
           packageRoots,
+          resolutionConfig,
         ),
       );
     }
@@ -433,7 +435,7 @@ function fileViewOf(
     filesByModule,
     ownKeys,
     ownKeySet: new Set(ownKeys),
-    ownPackage: swiftPackageDirectory(file.filePath, packageRoots),
+    ownPackage: swiftPackageDirectory(file.filePath, packageRoots, resolutionConfig),
     testable: new Set(
       (file.captureSideChannel as { testableModules?: readonly string[] } | undefined)
         ?.testableModules,

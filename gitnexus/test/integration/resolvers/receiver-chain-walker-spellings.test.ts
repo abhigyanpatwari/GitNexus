@@ -1310,8 +1310,8 @@ print(variadic([Item()]), generic([Guest()]), valid([Item()]), optionalPattern([
         language: 'swift',
         source: 'variadic',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:7'],
+        targets: ['Function:main.swift:Array.marker#0'],
+        drops: [],
       },
       {
         language: 'swift',

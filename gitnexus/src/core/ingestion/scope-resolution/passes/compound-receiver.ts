@@ -1011,7 +1011,7 @@ type IndexStepOptions = Pick<
   | 'indexedTypeVisible'
   | 'qualifiedTypeLookupSpelling'
   | 'namespaceMemberVisible'
->;
+> & { readonly indexOrdinal?: number };
 
 /** The named type decides nothing: the written spelling answers as before. */
 const STANDARD_READING = 'standard-reading';
@@ -1187,11 +1187,12 @@ function subscriptElement(
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: Pick<
-    ResolveCompoundReceiverOptions,
+    IndexStepOptions,
     | 'subscriptMemberName'
     | 'lookupOwnedMethods'
     | 'resolveIndexedMember'
     | 'subscriptSite'
+    | 'indexOrdinal'
     | 'indexedTypeVisible'
   >,
 ): IndexedElement | undefined {
@@ -1218,6 +1219,7 @@ function subscriptElement(
           atRange: source.atRange,
           explicitReceiver: source.explicitReceiver,
           receiverChain: source.receiverChain,
+          indexOrdinal: options.indexOrdinal,
         });
   if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
   if (selected?.kind === 'resolved' && selected.resultType) {
@@ -1420,6 +1422,7 @@ function foldReceiverChainState(
   };
   const callsOnValue = inferredResultForCallChain(chain, options.inferBoundMethodResults);
 
+  let indexOrdinal = 0;
   for (const step of chain.steps) {
     // A position whose declared type named no class can only be advanced by an
     // unwrapping step. Folding an ordinary member off it would look the member
@@ -1501,9 +1504,10 @@ function foldReceiverChainState(
               current.lookupPosition,
               scopes,
               index,
-              options,
+              { ...options, indexOrdinal },
             );
       if (indexed === undefined) return undefined;
+      indexOrdinal++;
       const element = indexed.spelling;
       const scopeForLookup = indexed.scope;
       // A subscript's element is written in its own declaration, which may sit

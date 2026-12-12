@@ -57,7 +57,7 @@ function collectNestedOrigins(
     access.get(`${file.filePath}:${scope.range.startLine}:${scope.range.startCol}`);
   const conditional = swiftConditionalLines(source);
   const modules = new Set(swiftModuleKeysOf(file.filePath, config));
-  const packageDirectory = swiftPackageDirectory(file.filePath, packages);
+  const packageDirectory = swiftPackageDirectory(file.filePath, packages, config);
   const visibleFromPackage = (scope: Scope, root: SymbolDefinition) =>
     indexes.scopeTree.getAncestors(scope.id).every((id) => {
       const ancestor = indexes.scopeTree.getScope(id);
@@ -151,7 +151,7 @@ export function swiftQualifiedTypeOrigin(
   const context = configurations.get(indexes);
   if (!context) return undefined;
   const modules = swiftModuleKeysOf(from, context.config);
-  const packageDirectory = swiftPackageDirectory(from, context.packages);
+  const packageDirectory = swiftPackageDirectory(from, context.packages, context.config);
   const rootName = name.split('.')[0];
   const options = { purpose: 'type' as const, position: ref.lookupPosition };
   let root = findClassBindingInScope(scope, rootName, indexes, undefined, {

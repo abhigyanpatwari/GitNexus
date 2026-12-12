@@ -92,6 +92,80 @@ function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
 
 const CASES: readonly FixtureCase[] = [
   {
+    name: 'a package Array method across SwiftPM targets',
+    files: {
+      'Package.swift': `// swift-tools-version:5.9
+import PackageDescription
+let package = Package(name: "Sample", targets: [
+    .target(name: "Lib"),
+    .target(name: "App", dependencies: ["Lib"], exclude: ["Excluded.swift"])
+])`,
+      'Sources/Lib/Lib.swift': 'extension Array { package func save() {} }',
+      'Sources/App/Use.swift': 'import Lib\nfunc inside(_ xs: [Int]) { xs.save() }',
+      'Sources/App/Excluded.swift': 'import Lib\nfunc excluded(_ xs: [Int]) { xs.save() }',
+      'Other.swift': 'import Lib\nfunc outside(_ xs: [Int]) { xs.save() }',
+    },
+    rows: [
+      {
+        source: 'inside',
+        targets: ['Function:Sources/Lib/Lib.swift:Array.save#0'],
+        drops: [],
+        why: 'App imports Lib and both targets belong to the same package',
+      },
+      {
+        source: 'excluded',
+        targets: [],
+        drops: [],
+        why: 'SwiftPM explicitly excludes this file from App',
+      },
+      {
+        source: 'outside',
+        targets: [],
+        drops: [],
+        why: 'a file next to the manifest has no SwiftPM target',
+      },
+    ],
+  },
+  {
+    name: 'separate ranges for each declared subscript',
+    files: {
+      'main.swift': `struct Product { func save() {} }
+struct Row { subscript(_ i: Int8) -> Product { Product() } }
+struct Grid { subscript(_ i: Int) -> Row { Row() } }
+struct Factory { func next() -> Grid { Grid() } }
+func direct(_ grid: Grid) { grid[1000][1].save() }
+func produced(_ factory: Factory) { factory.next()[1000][1].save() }
+func overflow(_ grid: Grid) { grid[1][1000].save() }
+func producedOverflow(_ factory: Factory) { factory.next()[1][1000].save() }`,
+    },
+    rows: [
+      {
+        source: 'direct',
+        targets: ['Function:main.swift:Product.save#0'],
+        drops: [],
+        why: '1000 is used for the Int subscript only',
+      },
+      {
+        source: 'produced',
+        targets: ['Function:main.swift:Product.save#0'],
+        drops: [],
+        why: 'a selected producer reads the subscript steps in source order',
+      },
+      {
+        source: 'overflow',
+        targets: [],
+        drops: ['main.swift:7'],
+        why: '1000 overflows the second subscript',
+      },
+      {
+        source: 'producedOverflow',
+        targets: [],
+        drops: ['main.swift:8'],
+        why: 'the second index on a producer must also fit Int8',
+      },
+    ],
+  },
+  {
     name: 'internal Array extension requires a testable import of its declaring module',
     files: {
       'Package.swift': swiftPackage({ Coll: [], Use: ['Coll'], Checks: ['Coll'] }),
@@ -1800,7 +1874,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
   'Swift index on a program-declared container type (#4461)',
   () => {
     describe.each(CASES)('$name', ({ files, rows }) => {
-      let root: string;
+      let root: string | undefined;
       let result: PipelineResult;
 
       beforeAll(async () => {
@@ -1810,7 +1884,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       }, 180000);
 
       afterAll(() => {
-        fs.rmSync(root, { recursive: true, force: true });
+        if (root !== undefined) fs.rmSync(root, { recursive: true, force: true });
       });
 
       it.each(rows)('$source: $why', ({ source, targets, drops, mayDecline }) => {

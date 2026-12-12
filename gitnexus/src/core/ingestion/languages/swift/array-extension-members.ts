@@ -1,12 +1,17 @@
 import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
 import { swiftArrayHeadDeclaredIn } from './array-identity.js';
 import { swiftArraySpelling } from './array-spelling.js';
 import { swiftConditionalLines } from './conditional-directive-preprocess.js';
-import { swiftDeclaredAccess } from './declared-access.js';
+import {
+  swiftDeclaredAccess,
+  swiftPackageDirectory,
+  swiftPackageRoots,
+} from './declared-access.js';
 import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
 import type { SwiftCaptureSideChannel } from './name-facts.js';
@@ -114,7 +119,7 @@ interface Candidate {
 
 const lookupByIndex = new WeakMap<
   ScopeResolutionIndexes,
-  (site: ReferenceSite, from: string) => SymbolDefinition | undefined
+  (site: ReferenceSite, from: string, elementHead?: string) => SymbolDefinition | undefined
 >();
 
 function methodCandidates(file: ParsedFile, source: string, config: unknown): Candidate[] {
@@ -141,14 +146,28 @@ function methodCandidates(file: ParsedFile, source: string, config: unknown): Ca
   });
 }
 
-function importedMethod(candidate: Candidate, from: ParsedFile, config: unknown): boolean {
+function importedMethod(
+  candidate: Candidate,
+  from: ParsedFile,
+  config: unknown,
+  packageRoots: ReadonlySet<string>,
+): boolean {
   const access = candidate.method.access;
+  if (access === 'package') {
+    const caller = swiftPackageDirectory(from.filePath, packageRoots, config);
+    if (
+      !caller ||
+      caller !== swiftPackageDirectory(candidate.definition.filePath, packageRoots, config)
+    )
+      return false;
+  }
   const facts = from.captureSideChannel as SwiftCaptureSideChannel | undefined;
   return candidate.modules.some((key) => {
-    const module = swiftModuleSpecOf(key, config)?.name;
-    if (!module) return false;
+    const spec = swiftModuleSpecOf(key, config);
+    if (!spec?.importable || (access === 'package' && spec.dir === undefined)) return false;
+    const module = spec.name;
     const testable = access === 'internal' && facts?.testableModules?.includes(module);
-    if (!testable && access !== 'public' && access !== 'open') return false;
+    if (!testable && access !== 'public' && access !== 'open' && access !== 'package') return false;
     return from.parsedImports.some((imp) => imp.kind === 'namespace' && imp.targetRaw === module);
   });
 }
@@ -159,13 +178,14 @@ function visibleMethod(
   own: ReadonlySet<string>,
   config: unknown,
   withinArray: boolean,
+  packageRoots: ReadonlySet<string>,
 ): boolean {
   if (candidate.definition.filePath === from.filePath)
     return candidate.method.access !== 'private' || withinArray;
   if (candidate.method.access === 'private') return false;
   if (candidate.method.access === 'fileprivate') return false;
   if (candidate.modules.some((key) => own.has(key))) return true;
-  return importedMethod(candidate, from, config);
+  return importedMethod(candidate, from, config, packageRoots);
 }
 
 function collectPrivateScopes(
@@ -192,6 +212,7 @@ export function prepareSwiftArrayExtensionMethods(
     methodCandidates(file, ctx.fileContents.get(file.filePath) ?? '', ctx.resolutionConfig),
   );
   if (!candidates.length) return;
+  const packageRoots = swiftPackageRoots(ctx.fileContents.keys());
   const byName = new Map<string, Candidate[]>();
   const sources = new Map(files.map((file) => [file.filePath, file]));
   const declaredIn = swiftArrayHeadDeclaredIn(files, ctx.resolutionConfig, ctx.fileContents);
@@ -217,18 +238,19 @@ export function prepareSwiftArrayExtensionMethods(
     for (const call of facts?.arrayCallEffects ?? [])
       effects.set(`${file.filePath}:${call.line}:${call.column}`, call);
   }
-  lookupByIndex.set(indexes, (site, from) => {
+  lookupByIndex.set(indexes, (site, from, elementHead) => {
     const scope = site.inScope;
     const file = sources.get(from);
     const group = byName.get(site.name);
     if (!file || !group) return undefined;
+    if (elementHead && declaredIn(file, elementHead)) return undefined;
     const own = new Set(swiftModuleKeysOf(from, ctx.resolutionConfig));
     const withinArray =
       privateFiles.has(from) &&
       (arrayScopes.has(scope) ||
         indexes.scopeTree.getAncestors(scope).some((id) => arrayScopes.has(id)));
     const visible = group.filter((c) =>
-      visibleMethod(c, file, own, ctx.resolutionConfig, withinArray),
+      visibleMethod(c, file, own, ctx.resolutionConfig, withinArray, packageRoots),
     );
     if (visible.length !== 1 || !visible[0].method.plain) return undefined;
     const candidate = visible[0];
@@ -246,10 +268,25 @@ export function swiftExternalArrayMember(
   const lookup = lookupByIndex.get(indexes);
   const receiver = site.explicitReceiver?.name;
   if (!lookup || !receiver || site.kind !== 'call' || site.arity !== 0) return undefined;
-  const binding = findReceiverTypeBinding(site.inScope, receiver, indexes, {
-    position: site.atRange,
-  });
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (chain && (chain.truncated || chain.steps.length !== 1 || chain.steps[0].kind !== 'index'))
+    return undefined;
+  const binding = findReceiverTypeBinding(
+    site.inScope,
+    chain?.baseReceiverName ?? receiver,
+    indexes,
+    {
+      position: site.atRange,
+    },
+  );
   const array = swiftArraySpelling(binding?.declaredSpelling ?? binding?.rawName ?? '');
   const from = indexes.scopeTree.getScope(site.inScope)?.filePath;
-  return array && !array.requiresUnwrap && from ? lookup(site, from) : undefined;
+  if (!array || array.requiresUnwrap || !from) return undefined;
+  if (!chain) return lookup(site, from);
+  // Variadic Array<Item> parameters bind as [Array<Item>]. An index on
+  // that intrinsic outer array leaves an array, not the innermost Item.
+  if (array.arrayHead || binding?.source !== 'parameter-annotation') return undefined;
+  const element = swiftArraySpelling(array.element);
+  if (!element || element.optional) return undefined;
+  return lookup(site, from, element.arrayHead);
 }

@@ -6,6 +6,12 @@ export const CONDITION_BINDING_NODE_TYPES = new Set([
   'while_statement',
 ]);
 
+function adjacentToken(node: SyntaxNode, direction: 'nextSibling' | 'previousSibling') {
+  let token = node[direction];
+  while (token?.type === 'comment' || token?.type === 'multiline_comment') token = token[direction];
+  return token;
+}
+
 /**
  * `if let x = x`, `guard var x = x` and the shorthand `if let x` unwrap the same value
  * under the same name, so an array's element type is unchanged. The condition list is
@@ -14,12 +20,15 @@ export const CONDITION_BINDING_NODE_TYPES = new Set([
  */
 export function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
   if (bound.parent === null || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return false;
-  const previous = bound.previousSibling;
-  if (previous?.type !== 'value_binding_pattern' || previous.previousSibling?.type === 'case')
+  const previous = adjacentToken(bound, 'previousSibling');
+  if (
+    previous?.type !== 'value_binding_pattern' ||
+    adjacentToken(previous, 'previousSibling')?.type === 'case'
+  )
     return false;
-  const next = bound.nextSibling;
+  const next = adjacentToken(bound, 'nextSibling');
   if (next?.type === '=') {
-    const initializer = next.nextSibling;
+    const initializer = adjacentToken(next, 'nextSibling');
     return initializer?.type === 'simple_identifier' && initializer.text === bound.text;
   }
   // Shorthand: nothing but `,` / `{` / `else` follows. A typed binding may change the type.
