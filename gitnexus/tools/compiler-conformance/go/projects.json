@@ -4,6 +4,7 @@
     "go-ambiguous": 0,
     "go-assignment-chain": 10,
     "go-call-result-binding": 3,
+    "go-callback-ownership": 2,
     "go-calls": 1,
     "go-chain-call": 4,
     "go-child-extends-parent": 2,
