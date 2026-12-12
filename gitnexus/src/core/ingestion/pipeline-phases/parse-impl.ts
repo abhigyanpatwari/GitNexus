@@ -19,6 +19,11 @@ import type { LanguageProvider } from '../language-provider.js';
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
 import {
+  reentrantExports,
+  resolveFetchUrlBases,
+  type FetchUrlConstant,
+} from '../route-extractors/fetch-url-base.js';
+import {
   BindingAccumulator,
   enrichExportedTypeMap,
   type BindingEntry,
@@ -52,6 +57,7 @@ import {
   resolveRouteHandlerSymbols,
   buildExportedTypeMapFromGraph,
   type ExportedTypeMap,
+  type MountedRouteCollision,
 } from '../call-processor.js';
 import { createSemanticModel, type MutableSemanticModel } from '../model/index.js';
 import {
@@ -364,6 +370,40 @@ export async function extractCrossFileRoutes(
   return out;
 }
 
+async function settleFetchExports(
+  constants: readonly FetchUrlConstant[],
+  reexports: readonly FetchWrapperReexport[],
+  parsedFiles: readonly import('gitnexus-shared').ParsedFile[],
+  parsedFileStorePath: string | undefined,
+  resolveModule: (file: string, specifier: string) => readonly string[],
+) {
+  const startupExports = new Set(
+    [...constants, ...reexports].filter((fact) => fact.afterLoad).map((fact) => fact.filePath),
+  );
+  const filesInMemory =
+    startupExports.size && !parsedFileStorePath
+      ? new Map(parsedFiles.map((file) => [file.filePath, file]))
+      : undefined;
+  const unsettled = await reentrantExports(startupExports, resolveModule, async (paths) => {
+    const files = parsedFileStorePath
+      ? await loadParsedFilesForPaths(parsedFileStorePath, paths)
+      : filesInMemory;
+    const dependencies = new Map<string, readonly string[]>();
+    for (const path of paths) {
+      const file = files?.get(path);
+      const loads = file && getProviderForFile(path)?.snapshotDependencies?.(file);
+      if (loads) dependencies.set(path, loads);
+    }
+    return dependencies;
+  });
+  return {
+    constants: constants.filter((fact) => !fact.afterLoad || !unsettled.has(fact.filePath)),
+    reexports: reexports.map((fact) =>
+      fact.afterLoad && unsettled.has(fact.filePath) ? { ...fact, loose: true as const } : fact,
+    ),
+  };
+}
+
 /**
  * Handle a worker-pool startup failure by FAILING FAST with the captured cause
  * (#1741). The pool self-heals *transient* worker crashes on its own — a
@@ -462,6 +502,7 @@ export async function runChunkedParseAndResolve(
   allExtractedRoutes: ExtractedRoute[];
   allDecoratorRoutes: ExtractedDecoratorRoute[];
   selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
+  mountedRouteCollisions: ReadonlyMap<string, MountedRouteCollision>;
   allToolDefs: ExtractedToolDef[];
   allORMQueries: ExtractedORMQuery[];
   bindingAccumulator: BindingAccumulator;
@@ -787,10 +828,6 @@ export async function runChunkedParseAndResolve(
   // collect types from the refined graph below, before enriching file-scope bindings.
   const chunkExportedTypes = postParseLanguages.size === 0 ? exportedTypeMap : undefined;
   const bindingAccumulator = new BindingAccumulator();
-  const allFetchCalls: ExtractedFetchCall[] = [];
-  let allFetchWrapperDefs: FetchWrapperDef[] = [];
-  let allFetchWrapperCalls: FetchWrapperCall[] = [];
-  const allFetchWrapperReexports: FetchWrapperReexport[] = [];
   const allExtractedRoutes: ExtractedRoute[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
   const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
@@ -798,6 +835,11 @@ export async function runChunkedParseAndResolve(
   const allRouterImports: ExtractedRouterImport[] = [];
   const allRouterConstructorPrefixes: ExtractedRouterConstructorPrefix[] = [];
   const allRouterModuleAliases: ExtractedRouterModuleAlias[] = [];
+  let allFetchCalls: ExtractedFetchCall[] = [];
+  let allFetchWrapperDefs: FetchWrapperDef[] = [];
+  let allFetchWrapperCalls: FetchWrapperCall[] = [];
+  const allFetchWrapperReexports: FetchWrapperReexport[] = [];
+  const allFetchUrlConstants: FetchUrlConstant[] = [];
   // Per-file Python module constants (#2391); resolved into decorator route paths
   // below, after cross-file aggregation, alongside the include_router prefix pass.
   const allModuleConstants: ExtractedModuleConstants[] = [];
@@ -993,6 +1035,7 @@ export async function runChunkedParseAndResolve(
         for (const item of chunkWorkerData.fetchWrapperCalls ?? []) allFetchWrapperCalls.push(item);
         for (const item of chunkWorkerData.fetchWrapperReexports ?? [])
           allFetchWrapperReexports.push(item);
+        for (const item of chunkWorkerData.fetchUrlConstants ?? []) allFetchUrlConstants.push(item);
         if (chunkWorkerData.fetchWrapperDefs?.length) {
           for (const item of chunkWorkerData.fetchWrapperDefs) allFetchWrapperDefs.push(item);
         }
@@ -1523,6 +1566,8 @@ export async function runChunkedParseAndResolve(
     allFetchWrapperDefs,
     allFetchWrapperCalls,
     allFetchWrapperReexports,
+    allFetchUrlConstants,
+    allFetchCalls.filter((call) => call.urlBase !== undefined),
   ] as const)
     for (const { filePath } of facts) resolutionFilePaths.add(filePath);
   for (const filePath of resolutionFilePaths) {
@@ -1562,14 +1607,36 @@ export async function runChunkedParseAndResolve(
   ): readonly string[] =>
     resolveRouteModuleTargets(fromFile, parsedImport.targetRaw ?? '', parsedImport);
 
+  const { constants: settledConstants, reexports: settledReexports } = await settleFetchExports(
+    allFetchUrlConstants,
+    allFetchWrapperReexports,
+    allParsedFiles,
+    parsedFileStorePath,
+    resolveRouteModuleTargets,
+  );
   const resolvedFetchWrappers = resolveFetchWrapperTargets(
     allFetchWrapperDefs,
     allFetchWrapperCalls,
     resolveRouteModuleTargets,
-    allFetchWrapperReexports,
+    settledReexports,
+    settledConstants,
   );
   allFetchWrapperDefs = resolvedFetchWrappers.definitions;
-  allFetchWrapperCalls = resolvedFetchWrappers.calls;
+  // A request URL may open with a base another module exports: find its path
+  // through the imports and barrels the wrappers already resolve. A constant
+  // declares no wrapper, and resolves all the same: `resolveImport` ends on the
+  // module that exports the name, the imported module itself when no barrel
+  // forwards it.
+  allFetchCalls = resolveFetchUrlBases(
+    allFetchCalls,
+    settledConstants,
+    resolvedFetchWrappers.resolveImport,
+  );
+  allFetchWrapperCalls = resolveFetchUrlBases(
+    resolvedFetchWrappers.calls,
+    settledConstants,
+    resolvedFetchWrappers.resolveImport,
+  );
 
   // User route configuration is applied here, on the main thread: workers only
   // emit configuration-free candidates, so a config change never stales the
@@ -1590,15 +1657,28 @@ export async function runChunkedParseAndResolve(
     routeFactGroups.set(resolve, group);
   }
   const resolvedRoutesByFile = new Map<string, ExtractedDecoratorRoute[]>();
+  // Keyed like the fact family, by its resolver: a route asks the one of its own file.
+  const remounts = new Map<
+    NonNullable<LanguageProvider['resolveRouteFacts']>,
+    (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
+  >();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
+      resolutionConfigFor: (file) => {
+        const language = getLanguageFromFilename(file);
+        return language ? routeResolutionConfigs.get(language) : undefined;
+      },
       routeHookConfig,
     })) {
       const routes = resolvedRoutesByFile.get(route.filePath) ?? [];
       routes.push(route);
       resolvedRoutesByFile.set(route.filePath, routes);
     }
+    const remount = getProviderForFile(files[0].filePath)?.resolveRouteMounts?.(files, {
+      resolveImportTargets: resolveRouteModuleTargets,
+    });
+    if (remount) remounts.set(resolve, remount);
   }
   // Preserve the capture slot across sub-batch, chunk and cache boundaries.
   // Insert before path expansion can change the decorator array's positions.
@@ -1617,7 +1697,17 @@ export async function runChunkedParseAndResolve(
     if (index < allDecoratorRoutes.length) withResolvedRoutes.push(allDecoratorRoutes[index]);
   }
   allDecoratorRoutes.length = 0;
-  for (const route of withResolvedRoutes) allDecoratorRoutes.push(route);
+  // A mount another file declares re-homes routes a file already emitted. Each
+  // route goes to the resolver of its own fact family, once the capture slots
+  // above are settled.
+  for (const route of withResolvedRoutes) {
+    const resolve = remounts.size
+      ? getProviderForFile(route.filePath)?.resolveRouteFacts
+      : undefined;
+    const remount = resolve && remounts.get(resolve);
+    if (!remount) allDecoratorRoutes.push(route);
+    else for (const mounted of remount(route)) allDecoratorRoutes.push(mounted);
+  }
 
   // FastAPI router-prefix resolution (cross-file).
   //
@@ -1973,6 +2063,7 @@ export async function runChunkedParseAndResolve(
     };
   });
   const selectedRoutes = new Set<ExtractedRoute | ExtractedDecoratorRoute>();
+  const mountedRouteCollisions = new Map<string, MountedRouteCollision>();
   const routeHandlerSymbols = resolveRouteHandlerSymbols(
     model,
     allExtractedRoutes,
@@ -1996,6 +2087,7 @@ export async function runChunkedParseAndResolve(
       },
     },
     selectedRoutes,
+    mountedRouteCollisions,
   );
   return {
     exportedTypeMap,
@@ -2005,6 +2097,7 @@ export async function runChunkedParseAndResolve(
     allExtractedRoutes,
     allDecoratorRoutes,
     selectedRoutes,
+    mountedRouteCollisions,
     allToolDefs,
     allORMQueries,
     bindingAccumulator,

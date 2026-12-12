@@ -19,6 +19,7 @@ import {
   csharpTupleTypeOperands,
   csharpOverrideTypeNeedsScope,
   csharpFrameworkTypeNeedsScope,
+  resolveCsharpQualifiedConstructor,
   populateCsharpNamespacePrefixes,
 } from './qualified-type-names.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -43,6 +44,7 @@ import {
   type CsharpResolveContext,
 } from './index.js';
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
+import { csharpIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
@@ -117,6 +119,7 @@ const csharpScopeResolver: ScopeResolver = {
 
   qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
   heritageTypeOperands: csharpTupleTypeOperands,
+  resolveQualifiedConstructor: resolveCsharpQualifiedConstructor,
   needsScopedOverrideType: csharpOverrideTypeNeedsScope,
   needsHeritageTypeNormalization: (type) =>
     type.includes('[') || type.includes('(') || csharpFrameworkTypeNeedsScope(type),
@@ -144,6 +147,8 @@ const csharpScopeResolver: ScopeResolver = {
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
   populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+
+  isBareConstructorCandidatePlausible: csharpIsGlobalNameFallbackPlausible,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact

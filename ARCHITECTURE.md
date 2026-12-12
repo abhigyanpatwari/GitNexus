@@ -69,7 +69,7 @@ Group-mode `trace` (`gitnexus/src/core/group/cross-trace.ts`) stitches a path th
 | Embeddings                                              | `src/core/embeddings/` + `src/core/run-analyze.ts`                                                     |
 | Wiki generation                                         | `src/core/wiki/`                                                                                       |
 | Language support                                        | `src/core/ingestion/languages/` + `tree-sitter-queries.ts` + `gitnexus-shared/src/languages.ts`        |
-| Import resolution | `src/core/ingestion/scope-resolution/pipeline/run.ts` + per-language `ScopeResolver.resolveImportTarget` hooks (which files an import can reach) and optional `ScopeResolver.onDemandImportTargets` (which wildcard targets become persisted `IMPORTS` edges) |
+| Import resolution | `src/core/ingestion/scope-resolution/pipeline/run.ts` + per-language `ScopeResolver.resolveImportTarget` hooks (which files an import can reach) and optional `ScopeResolver.onDemandImportTargets` / `onDemandImportEdgeKinds` (which targets of wildcard or module imports become persisted `IMPORTS` edges) |
 | Call resolution/inheritance/MRO                         | `src/core/ingestion/scope-resolution/` (pipeline, passes, graph-bridge)                                |
 | Type extraction                                         | `src/core/ingestion/type-extractors/`                                                                  |
 | Worker pool                                             | `src/core/ingestion/workers/`                                                                          |
@@ -188,8 +188,9 @@ converging on the routes phase's `(method, url)` registry:
 | Filesystem convention | path → URL, no parsing | Next.js `app/`, Expo, PHP |
 | Single-file framework route | `isRouteFile` + worker extraction | Laravel `routes/*.php` |
 | Cross-file framework route | `discoverRootRouteFiles` + `extractRoutes` | Django `urlpatterns` |
-| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative — `setGlobalPrefix` and URI versioning live in the bootstrap file and are not applied), **JS/TS dispatch guards and static data route tables** |
+| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix is joined across files, and URI versioning and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
 | Cross-file AST route facts | `extractRouteFacts` + `resolveRouteFacts` | Express apps/routers and their mount paths; directly proven Hono registrations; the handlers a NestJS controller inherits from a base class imported from another file |
+| Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | The global prefix of a NestJS application, joined to the controllers its root module reaches |
 
 The AST-level route hook is the one whose name undersells it. A route is DECLARED by a
 decorator, but it can also be **inferred** from a raw `node:http` server's own
@@ -220,6 +221,18 @@ both receivers are proven Express instances, mounting a router joins the literal
 prefix to its registered paths before handler selection. Nested and repeated
 mounts, literal path arrays, and middleware arrays share this composition.
 
+A NestJS `app.setGlobalPrefix()` joins its literal prefix to the controllers
+reachable from the application's root `@Module()`. A direct prefix statement
+must follow the application binding and precede any startup or alternate exit.
+Method exclusions use the lexically bound `RequestMethod` import. URI versioning,
+`RouterModule` paths and prefixes with repeated slashes retain the controller-relative
+URL. A private array literal used only in spreads can enumerate module members.
+If another application's membership is incomplete, a known mounted controller
+also keeps its relative URL. A request template with an omitted leading base can
+match a mounted route through its original path. A literal base supplies its
+actual path. Newly mounted consumer edges require a matching HTTP method from
+the request or its bound wrapper. Ordinary routes match requests by URL.
+
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured
 `ScopeResolver`, including stable aliases and barrels. An object named `app` or
@@ -241,6 +254,16 @@ providers whose modules link that way implement the re-export hook. A file that
 passes a route's URL to a callee not proven to be a wrapper is counted on the
 Route as `unverifiedConsumers` (proven consumers and the route's own file
 excluded), and `api_impact` then reports its consumer count as a lower bound.
+
+A request URL that opens with a base constant (`${API_BASE}/users`) is matched
+under the path the constant holds (`/api/users`) as well as written, where the
+leading `${…}` is read as an origin. The path is read per file in
+`route-extractors/fetch-url-base.ts`; an imported base is resolved through the
+same export walk as a wrapper. Both readings are kept because a proxy may drop
+the prefix; a base that holds no path leaves only the URL as written. The edge
+drawn under the base adds `|base:<name>=<path>` to its reason: the route's path
+is then not the path the request is written with, and the group extractor finds
+a direct request by that name to give the contract its method and its function.
 
 A `FETCHES` edge is file-level. Its reason also names the callables whose spans
 contain the request sites (`|via:<id>`, under the same containment rule as the
@@ -342,9 +365,14 @@ The bundle's `imports` field is an `ImportVisibility` (`gitnexus-shared`,
 `scope-resolution/import-visibility.ts`), the only way to ask what a scope
 imports. A reader that needs every file a scope reaches asks `reaches`,
 `membership` or `forEachTarget`; a reader that picks an import by name,
-definition or kind uses `edgesAt`. How finalize stores imports is not visible to
-either, so no reader can hold a collection that omits part of what a scope
-reaches.
+definition or kind uses `statementsAt`, which lists each group of a module
+import as one statement edge, with its files from `importEdgeFiles` (`edgesAt`
+leaves groups out), and asks `importEdgeNamesFiles` rather than `targetFile`.
+A reader that follows these rules answers the same for both storage forms; the
+reader-parity harness (`test/integration/resolvers/import-reader-parity.test.ts`)
+checks the scope-resolution readers over both, and
+`test/unit/rename-swift-module-import.test.ts` checks semantic rename, because
+a wrong answer need not show in the graph.
 
 This read-only model handle restricts registry writes. It does not freeze every
 scope map: imported-return propagation and precise call-result binding deliberately
@@ -542,6 +570,7 @@ Single interface a language implements to plug into the pipeline. Contract fully
 | `propagatesReturnTypesAcrossImports?`                   | Opt out of cross-file return-type propagation (default on)                                                                                                                                                                                                      |
 | `fieldFallbackOnMethodLookup?`                          | Statically-typed languages turn this OFF — the heuristic over-connects (default on)                                                                                                                                                                             |
 | `elementTypeOf?`                                        | `(containerType, via: {kind:'index'} \| {kind:'accessor',name}) → elementType \| undefined` — element type of a container, reached by subscript (`repos[0]`) or by a property-style collection view (`data.Values`). ONE hook for both routes (it replaced the split `unwrapCollectionAccessor` / `unwrapCollectionElement`, where implementing one silently answered nothing for the other). Consulted only where the source actually performed the access — never as a general type-name normalizer |
+| `unionMembersOf?` | `(typeSpelling, context) → { arms, acceptsMember } \| undefined`. The provider resolves class alternatives at the annotation and checks that the call can enter the selected method. The receiver pass binds a call only when the known method order on every arm reaches that declaration. Reads and writes use their usual resolution. Default off. |
 | `stripTypePreservingDecoration?`                        | `(typeName) → strippedName \| undefined` — strip ONE layer of TYPE-PRESERVING decoration (pointer, reference, `const`, nullable, borrow, sigil) so a receiver declared `*Host` still finds the `Host` binding (#2766). Never a container: unwrapping `Repo[]` here would fold `repos.find(x)` to `Repo.find` — that is `elementTypeOf`'s job, and only after a real subscript. Consulted only after every undecorated lookup fails, and only by receiver-chain base/step resolution — default off |
 | `qualifiedTypeLookupSpelling?`                          | `(typeRef, scopes?) → 'pkg.Type' \| null \| undefined` — the namespace-qualified spelling of a declared type whose qualifier capture cut from `rawName` (`*models.User` stored as `User`), recovered from `declaredSpelling`. Receiver typing tries it first, grounded on the qualifier's import (no unique-name guess). A failed written-qualified lookup stops instead of falling back to a bare type name. The optional scope indexes also let a provider expand a visible namespace alias; `null` refuses the written lookup and its fallback. The binding is not rewritten — default off |
 | `collapseMemberCallsByCallerTarget?`                    | One CALLS edge per (caller, target) instead of per-site — default off                                                                                                                                                                                           |
@@ -554,8 +583,10 @@ Single interface a language implements to plug into the pipeline. Contract fully
 | `resolveQualifiedCallee?`                               | `(calleeText, inScope, …) → callable \| undefined` — resolve a qualified callee only the language can read (Rust `rp::make` in `x = rp::make()` / `rp::make().m()`, Kotlin package path `com.acme.mod.make`) so chain-follow types the call from its return annotation; default off |
 | `resolveQualifiedTypeSpellings?`                        | A receiver's declared or return type written QUALIFIED (`rp::C x`, `f(a::Config c)`) that binds nothing through the scope chain resolves through `resolveQualifiedInheritanceBase` — qualifier matched against the candidate's namespace, refuse on a tie — instead of by its tail, which binds the nearer same-named class. Runs after every existing lookup and after the template-argument match; default off, C++ opts in |
 | `splitQualifiedCallee?`                                 | `(callee, callerScope?, scopes?, position?) → { receiver, member } \| undefined` — map a qualified callee spelling (`rp::make`) onto a receiver/member pair that retains the full written namespace qualifier, so a factory result (`auto x = rp::make(); x.m()`, `rp::make().m()`) is typed from the definition `resolveQualifiedReceiverMember` returns and that definition's own declared return type. Caller scope, indexes and source position let a provider reject shadowed or aliased namespace qualifiers only when visible at the factory expression. Shared code never splits on a separator; default off, C++ implements it |
-| `onDemandImportTargets?(parsed, indexes)`               | Files supplying what a source file takes through on-demand (wildcard) imports; narrows persisted File→File `IMPORTS` edges only — `undefined` keeps every edge. Default: no narrowing                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `onDemandImportTargets?(parsed, indexes, parsedFileOf, resolvedFilesOf?)` | Files a source file reaches through its on-demand imports (wildcards, or module imports such as Swift `import X`); narrows persisted File→File `IMPORTS` edges of the kinds in `onDemandImportEdgeKinds` only — `undefined` keeps every edge, and a target whose evidence is missing or incomplete must be kept. `parsedFileOf` reads a target's own capture facts; `graph-bridge/on-demand-targets.ts` lists the candidates, with each group's shared file list as one list (a statement split around files that bind its name gives several), so a provider can index a list once per run and answer each importer by name lookups. Swift matches names a target declares against names the importer writes, by how each is reached, follows the names the importer writes through the `typealias`es of its candidate files (chains, aliases in type, protocol and extension bodies once their owner is reached, and aliases in files whose declarations are unknown) to a fixed point, keeps a standard-operator overload when the importer uses its token on an operand of one of its types (reached by name or alias, a literal's standard type, or the declared type of a top-level function or variable it reaches; also each such type's supertypes and protocols from the inheritance clauses of candidate files, and the candidate types conforming to a literal's `ExpressibleBy…Literal` protocol; standard wrappers such as `T?` and `[T]` count by their arguments, and a wrapper extension's operator on `Self` by the wrapper), keeps every file the importer's resolved references land in (`resolvedFilesOf`, the fourth argument: targets of its CALLS, ACCESSES, EXTENDS and IMPLEMENTS edges, read once from the graph on first use), follows the values the importer has (types it spells, results of what it reaches, parameter types for an implicit `.init`) through the members it writes on them (`Owner.member` facts), reaches a spelled class's superclass, keeps the files extending a protocol the importer's own types conform to (defaults taken unnamed), reaches an extension by spelling its type when it adds members the compiler calls unnamed (`callAsFunction`, result-builder `build*`), follows the aliases, inheritance clauses and bases of the importer's own module files (never targets), keeps an overload that takes any operand (generic or protocol-typed parameters, a protocol extension) for any use of its token and every overload of a token the importer applies to any operand whose type the facts cannot tell (members' results, locals of inferred type; so a file overloading `==` or `+` in a widely imported module is kept by most of its importers), and drops the edge for uses it cannot tie to a file (the known drops are listed in `languages/swift/on-demand-imports.ts`). An importer inside the module it imports is answered from the module's shared index. Default: no narrowing |
+| `onDemandImportEdgeKinds?` | Finalized import-edge kinds `onDemandImportTargets` governs. Default `['wildcard-expanded']`; Swift lists `['namespace']` |
 | `groupsWildcardImportTargets?`                          | Store a wildcard import that resolves to a list of files as one group over that list instead of one import edge per file. Applies when finalize creates no per-name wildcard bindings; later name resolution uses `ImportVisibility`. Default: one edge per file |
+| `groupsImportTargetKinds?` | `ParsedImport` kinds besides `wildcard` finalize may store as groups under the same rules; a file through which a `namespace` statement binds a definition keeps its own edge, the files between such files are grouped. Readers select a grouped module import through `ImportVisibility.statementsAt` and `importEdgeFiles`; check a new opt-in with the reader-parity harness and the rename parity test, not only through the pipeline. Default: none; Swift lists `['namespace']` |
 
 ### Per-language registration
 

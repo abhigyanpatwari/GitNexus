@@ -633,7 +633,17 @@ not supply the missing evidence.
 
 Review candidates optimize weighted F1 with a minimum improvement of 0.01,
 complete paired evidence on every selected task, and no per-task quality
-regression. Complete misses score zero. Matching uses maximum cardinality
+regression. Complete misses score zero. A finding matches a hidden label only
+when the path matches, the line ranges overlap, and the finding's span is at most
+`max(3 x label span, 30)` lines, so a whole-file finding cannot claim every label
+it contains. Each run also records the median and maximum finding span and the
+number of overbroad findings (overlapping a label but over its cap) as
+`review_finding_span_median`, `review_finding_span_max` and
+`review_overbroad_findings`. Every scored review row also carries
+`review_scoring_policy`; comparator reuse only carries forward incumbent rows
+scored under the current policy, so rows scored under an older matching rule are
+re-run rather than compared against new scores. Bump `REVIEW_SCORING_POLICY`
+whenever a change alters how findings match labels. Matching uses maximum cardinality
 throughout the 100-finding limit. Downgraded findings receive at most their
 reported severity's weight; only blocking-severity matches count toward blocker
 recall. Every valid candidate repeat must have the correct verdict, and the
@@ -1241,9 +1251,9 @@ incomplete source; every match remains present. Use `context` for a full symbol
 or `read_file` for a bounded file range. This applies to CLI, HTTP, and MCP
 queries; group queries already request no source content.
 
-MCP query guidance lives in the JSON `next` field. Explicit `maxTokens` retains
-its existing final text cap, which can truncate JSON; it does not change the
-query preview allowance. Payload reductions alone do not establish agent cost
+MCP query and context guidance lives in the JSON `next` field. Explicit `maxTokens` trims
+list items (see `trimmedForBudget`) and keeps the JSON valid; it does not change
+the query preview allowance. Payload reductions alone do not establish agent cost
 or completion-time improvements: previews can require follow-up reads.
 
 MCP tool schemas expose the configured default repository name and path. The

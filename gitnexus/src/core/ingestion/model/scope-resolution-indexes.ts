@@ -56,8 +56,11 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import type { ScopeResolver } from '../scope-resolution/contract/scope-resolver.js';
 
 export interface ScopeResolutionIndexes {
+  /** Module paths the provider proves for the spelling of a namespace receiver. */
+  readonly namespaceReceiverPaths?: ScopeResolver['namespaceReceiverPaths'];
   /** Public module exports after re-export linking. */
   readonly moduleExports?: FinalizeOutput['moduleExports'];
   /** Optional authoritative namespace exports, installed when the bundle is
@@ -66,6 +69,8 @@ export interface ScopeResolutionIndexes {
   readonly scopeTree: ScopeTree;
   readonly defs: DefIndex;
   readonly qualifiedNames: QualifiedNameIndex;
+  /** Scope boundary for optional workspace-wide guesses after lexical/import lookup fails. */
+  readonly nameFallbackFiles?: ReadonlySet<string>;
   readonly moduleScopes: ModuleScopeIndex;
   readonly methodDispatch: MethodDispatchIndex;
   /** What each scope imports, as finalize resolved it. The only access path:

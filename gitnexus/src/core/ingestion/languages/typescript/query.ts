@@ -59,6 +59,8 @@ import TS from 'tree-sitter-typescript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  TS_INITIALIZER_WRAPPERS,
+  wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
 // tree-sitter-typescript exports both `typescript` and `tsx` grammars on
@@ -161,6 +163,9 @@ ${unboundCallableQuery('declaration.function')}
 ;; \`function*(){}\` as an EXPRESSION. Absent from this list before #2701, so it
 ;; was not a scope at all and \`this\` inside one read as the enclosing method's.
 (generator_function type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+;; ES2022 class static initialization blocks (§15.7.3.3): isolate \`var\` and
+;; bind their own (class-static) \`this\` without creating a named callable node.
+(class_static_block) @scope.function @receiver-owner.this
 
 ;; Object literals (the { ... } value expression, NOT object_type or
 ;; object_pattern) get their own scope boundary. Without it, a
@@ -557,6 +562,12 @@ ${unboundCallableQuery('declaration.function')}
       arguments: (arguments
         [(arrow_function) (function_expression)] @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+;; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+;; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+;; The shapes of the plain and HOC-wrapped rules above under one wrapper
+;; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declaration.name', fn: ' @declaration.function', definition: '' })}
 
 ;; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ;; The emit phase rewrites @declaration.name to a file-derived name so

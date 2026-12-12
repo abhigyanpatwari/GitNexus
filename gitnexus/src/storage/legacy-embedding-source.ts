@@ -52,13 +52,18 @@ function identityFields(
     (value.provider !== undefined && !/^(local|http:[a-f0-9]{64})$/.test(value.provider)) ||
     (value.model !== undefined &&
       (typeof value.model !== 'string' || !value.model || value.model.length > 2048)) ||
-    (value.dimensions !== undefined && (!count(value.dimensions) || !value.dimensions))
+    (value.dimensions !== undefined && (!count(value.dimensions) || !value.dimensions)) ||
+    (value.runtimeVersion !== undefined &&
+      (typeof value.runtimeVersion !== 'string' ||
+        !value.runtimeVersion ||
+        value.runtimeVersion.length > 128))
   )
     throw new Error('Invalid recorded legacy embedding identity');
   return {
     ...(value.provider === undefined ? {} : { provider: value.provider }),
     ...(value.model === undefined ? {} : { model: value.model }),
     ...(value.dimensions === undefined ? {} : { dimensions: value.dimensions }),
+    ...(value.runtimeVersion === undefined ? {} : { runtimeVersion: value.runtimeVersion }),
   };
 }
 function record(value: unknown): LegacyEmbeddingSourceRecord {

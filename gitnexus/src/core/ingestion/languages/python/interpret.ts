@@ -152,6 +152,137 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
   return { boundName: nameCap.text, rawTypeName: rawType, source };
 }
 
+// Python identifiers: XID_Start or an underscore, then XID_Continue (marks and digits included).
+export const PY_NAME = String.raw`[\p{XID_Start}_]\p{XID_Continue}*`;
+const UNION_ARM_NAME_RE = new RegExp(String.raw`^${PY_NAME}(?:\.${PY_NAME})*$`, 'u');
+const PY_NAME_AT = new RegExp(PY_NAME, 'uy');
+const BLANKS = new Set([' ', '\t', '\f']);
+const LINE_BREAKS = new Set(['\n', '\r']);
+
+export type PythonUnionConstructor = 'Union' | 'Optional';
+
+type ConstructorLookup = (name: string) => PythonUnionConstructor | undefined;
+
+function canonicalTypingConstructor(name: string): PythonUnionConstructor | undefined {
+  if (name === 'Union' || name === 'typing.Union') return 'Union';
+  if (name === 'Optional' || name === 'typing.Optional') return 'Optional';
+  return undefined;
+}
+
+/**
+ * The index after the tokens Python skips between two tokens of an expression: blanks, and
+ * where the text is not a string, line breaks, backslash continuations and comments (a string
+ * annotation is compiled as one line). One forward scan.
+ */
+function skipTrivia(text: string, start: number, multiline: boolean): number {
+  let at = start;
+  while (at < text.length) {
+    const ch = text.charAt(at);
+    if (BLANKS.has(ch)) at += 1;
+    else if (!multiline) break;
+    else if (LINE_BREAKS.has(ch)) at += 1;
+    else if (ch === '\\' && LINE_BREAKS.has(text.charAt(at + 1))) at += 2;
+    else if (ch === '#') at = lineEnd(text, at);
+    else break;
+  }
+  return at;
+}
+
+function lineEnd(text: string, from: number): number {
+  let at = from;
+  while (at < text.length && !LINE_BREAKS.has(text.charAt(at))) at += 1;
+  return at;
+}
+
+interface Subscript {
+  /** The subscripted name with the trivia around its dot removed: `typing . Union` is `typing.Union`. */
+  readonly constructorName: string;
+  /** Everything between the first `[` after the name and the closing `]` that ends the text. */
+  readonly argumentText: string;
+}
+
+/**
+ * `Name[...]` or `module.Name[...]`, with whatever Python allows between the name, the dot and the
+ * `[` (python3.13 evaluates `Union [A, B]` and `typing . Union  [A, B]` to the same union).
+ */
+function readSubscript(text: string, multiline: boolean): Subscript | undefined {
+  const names: string[] = [];
+  let at = 0;
+  while (names.length < 2) {
+    PY_NAME_AT.lastIndex = at;
+    const name = PY_NAME_AT.exec(text);
+    if (name === null) return undefined;
+    names.push(name[0]);
+    at = skipTrivia(text, PY_NAME_AT.lastIndex, multiline);
+    if (text.charAt(at) !== '.') break;
+    at = skipTrivia(text, at + 1, multiline);
+  }
+  if (text.charAt(at) !== '[' || !text.endsWith(']')) return undefined;
+  return { constructorName: names.join('.'), argumentText: text.slice(at + 1, -1) };
+}
+
+interface UnionHead {
+  readonly form: PythonUnionConstructor | undefined;
+  readonly argumentText: string | undefined;
+}
+
+function readUnionHead(
+  text: string,
+  inString: boolean,
+  constructorOf: ConstructorLookup,
+): UnionHead {
+  const subscript = readSubscript(text, !inString);
+  return {
+    form: subscript === undefined ? undefined : constructorOf(subscript.constructorName),
+    argumentText: subscript?.argumentText,
+  };
+}
+
+/** Recognize the wrapper before splitting: a container of a union is still a container. */
+function unionBody(spelling: string, constructorOf: ConstructorLookup) {
+  if (!spelling.includes('|') && !spelling.includes(',')) return undefined;
+  const written = spelling.trim();
+  let body = stripForwardRefQuotes(written).trim();
+  const inString = body !== written;
+  let { form, argumentText } = readUnionHead(body, inString, constructorOf);
+  const nullable = form === 'Optional';
+  if (nullable && argumentText !== undefined) {
+    const inner = argumentText.trim();
+    body = stripForwardRefQuotes(inner);
+    ({ form, argumentText } = readUnionHead(body, inString || body !== inner, constructorOf));
+  }
+  const forwardReferences = argumentText !== undefined;
+  if (forwardReferences && form !== 'Union') return undefined;
+  const separator = forwardReferences ? ',' : '|';
+  body = argumentText ?? body;
+  if (!body.includes(separator)) return undefined;
+  return { nullable, forwardReferences, parts: body.split(separator) };
+}
+
+/** Parse simple class alternatives. Named constructors require import evidence at the annotation. */
+export function pythonUnionMembers(
+  typeSpelling: string,
+  constructorOf: ConstructorLookup = canonicalTypingConstructor,
+  memberName?: string,
+): readonly string[] | undefined {
+  const body = unionBody(typeSpelling, constructorOf);
+  if (!body) return undefined;
+  const arms = new Set<string>();
+  let nullable = body.nullable;
+  for (const part of body.parts) {
+    // typing.Union accepts string forward references. An infix operator runs
+    // on the operands themselves, so individually quoted strings cannot prove a union.
+    const arm = body.forwardReferences ? stripForwardRefQuotes(part.trim()) : part.trim();
+    if (arm === 'None') nullable = true;
+    else if (UNION_ARM_NAME_RE.test(arm)) arms.add(arm);
+    else return undefined;
+  }
+  // None has callable special methods (including __str__ and __eq__). Only
+  // discard this arm for ordinary names, whose lookup on None can only raise.
+  if (nullable && memberName?.startsWith('__') && memberName.endsWith('__')) return undefined;
+  return arms.size >= 2 ? [...arms] : undefined;
+}
+
 function stripForwardRefQuotes(text: string): string {
   if (
     (text.startsWith('"') && text.endsWith('"')) ||

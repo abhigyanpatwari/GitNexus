@@ -12,6 +12,7 @@ import express from 'express';
 import { EventEmitter } from 'node:events';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { isTerminalJobStatus, type JobManager } from '../../src/server/analyze-job.js';
+import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
 
 const captured = vi.hoisted(() => ({
   managers: [] as JobManager[],
@@ -199,5 +200,55 @@ describe('DELETE analyze/embed cancel body matches JobManager', () => {
     expect(res.body.error).toBe('Cancelled by user');
     expect(res.body.lane).toBe(lane);
     expect(res.body.id).toBe(job.id);
+  });
+});
+
+describe('POST /api/embed while another repository holds the embed slot', () => {
+  const invokeEmbed = async (repo: string): Promise<{ statusCode: number; body: any }> => {
+    const layer = app.router.stack.find(
+      (item: any) => item.route?.path === '/api/embed' && item.route.methods?.post,
+    );
+    expect(layer, 'POST /api/embed').toBeDefined();
+    const handler = layer.route.stack.at(-1).handle;
+    const res = {
+      statusCode: 200,
+      body: undefined as any,
+      status(code: number) {
+        this.statusCode = code;
+        return this;
+      },
+      json(body: unknown) {
+        this.body = body;
+        return this;
+      },
+    };
+    await handler(
+      { query: { repo }, body: {}, on: vi.fn() } as unknown as express.Request,
+      res as unknown as express.Response,
+      vi.fn(),
+    );
+    return res;
+  };
+
+  it('releases the repository lock when the slot is busy, so a retry sees the same 409', async () => {
+    vi.mocked(listRegisteredRepos).mockResolvedValue([
+      {
+        name: 'alpha',
+        path: '/tmp/embed-slot-alpha',
+        storagePath: '/tmp/embed-slot-alpha/.gitnexus',
+      },
+      { name: 'beta', path: '/tmp/embed-slot-beta', storagePath: '/tmp/embed-slot-beta/.gitnexus' },
+    ] as any);
+    const embed = captured.managers[1]!;
+    const running = embed.createJob({ repoPath: '/tmp/embed-slot-alpha/.gitnexus' });
+    embed.updateJob(running.id, { status: 'analyzing', repoName: 'alpha' });
+
+    const first = await invokeEmbed('beta');
+    const second = await invokeEmbed('beta');
+
+    expect(first.statusCode).toBe(409);
+    expect(first.body.error).toMatch(/already in progress/);
+    expect(second.statusCode).toBe(409);
+    expect(second.body.error).toBe(first.body.error);
   });
 });

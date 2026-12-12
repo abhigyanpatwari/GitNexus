@@ -120,6 +120,24 @@ function getOrParseTree(
   return tree;
 }
 
+function registerVariantResults(parsed: ParsedFile, returns: Map<string, ProducerReturn>): void {
+  for (const scope of parsed.scopes) {
+    if (scope.kind !== 'Class' || !scope.parent) continue;
+    for (const def of scope.ownedDefs) {
+      if (def.type !== 'Constructor' || !def.returnType) continue;
+      returns.set(def.nodeId, {
+        rawType: def.returnType,
+        typeRef: {
+          rawName: def.returnType,
+          declaredAtScope: scope.parent,
+          lookupPurpose: 'type',
+          source: 'receiver-propagated',
+        },
+      });
+    }
+  }
+}
+
 export function populateRustRangeBindings(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -161,6 +179,7 @@ export function populateRustRangeBindings(
   );
 
   for (const parsed of parsedFiles) {
+    registerVariantResults(parsed, producerReturns);
     const tree = getOrParseTree(parser, parsed.filePath, ctx, treeStore);
     if (tree === null) continue;
     const scopeRanges = scopeRangesByFile.get(parsed.filePath)!;

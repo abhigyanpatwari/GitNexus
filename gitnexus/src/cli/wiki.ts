@@ -6,7 +6,7 @@
  */
 
 import path from 'path';
-import { realpathSync, statSync } from 'fs';
+import { realpathSync, statSync } from 'node:fs';
 import readline from 'readline';
 import { execSync, execFileSync } from 'child_process';
 import cliProgress from 'cli-progress';
@@ -27,6 +27,7 @@ import {
   ANTHROPIC_DEFAULT_MODEL,
   MINIMAX_MODEL_IDS,
   MINIMAX_OPENAI_BASE_URLS,
+  OPENAI_WIKI_DEFAULT_MODEL,
   parseLLMAllowedInsecureHttpHosts,
   resolveLLMConfig,
   type LLMProvider,
@@ -54,6 +55,7 @@ export interface WikiCommandOptions {
   lang?: string;
   allowInsecureConnection?: string;
   maxCompletionTokens?: string;
+  contextWindow?: string;
 }
 
 function isLocalProvider(
@@ -262,11 +264,17 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   }
   const { lbugPath } = getStoragePaths(repoPath, undefined, storagePath);
 
+  let concurrency: number | undefined;
   let timeoutSeconds: number | undefined;
   let retries: number | undefined;
   let allowedInsecureHttpHosts: string[] | undefined;
   let maxCompletionTokens: number | undefined;
+  let contextWindow: number | undefined;
   try {
+    concurrency =
+      options?.concurrency === undefined
+        ? undefined
+        : parseIntegerOption(options.concurrency, '--concurrency', { minimum: 1 });
     timeoutSeconds =
       options?.timeout === undefined
         ? undefined
@@ -285,6 +293,10 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         : parseIntegerOption(options.maxCompletionTokens, '--max-completion-tokens', {
             minimum: 1,
           });
+    contextWindow =
+      options?.contextWindow === undefined
+        ? undefined
+        : parseIntegerOption(options.contextWindow, '--context-window', { minimum: 1 });
   } catch (error) {
     console.log(`  Error: ${(error as Error).message}\n`);
     process.exitCode = 1;
@@ -373,6 +385,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       isReasoningModel: options?.reasoningModel,
       allowedInsecureHttpHosts,
       maxTokens: maxCompletionTokens,
+      contextWindow,
     });
   } catch (error) {
     console.log(`  Error: ${(error as Error).message}\n`);
@@ -574,7 +587,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
           provider = 'anthropic';
         } else {
           baseUrl = 'https://api.openai.com/v1';
-          defaultModel = 'gpt-4o-mini';
+          defaultModel = OPENAI_WIKI_DEFAULT_MODEL;
           provider = 'openai';
         }
 
@@ -673,7 +686,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   // ── Run generator ───────────────────────────────────────────────────
   const wikiOptions: WikiOptions = {
     force: options?.force,
-    concurrency: options?.concurrency ? parseInt(options.concurrency, 10) : undefined,
+    concurrency,
     reviewOnly: options?.review,
     lang: options?.lang,
   };

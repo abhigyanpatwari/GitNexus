@@ -54,6 +54,7 @@ import { logger } from '../core/logger.js';
 import { cliInfo, cliWarn, cliError } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { formatSymbolLine } from './format-symbol.js';
+import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import { MCP_REFRESH_TOOL, resolveMcpRefreshMode } from '../mcp/refresh-policy.js';
 import { RegistryAmbiguousTargetError } from '../storage/repo-manager.js';
 
@@ -63,6 +64,37 @@ export interface EvalServerOptions {
   port?: string;
   host?: string;
   idleTimeout?: string;
+}
+
+export function parseEvalServerNumericOptions(
+  options?: Pick<EvalServerOptions, 'port' | 'idleTimeout'>,
+): { port: number; idleTimeoutSec: number } {
+  const rawPort = options?.port ?? '4848';
+  // Port 0 asks the OS for a free port; the READY line reports the bound one.
+  const port = parseIntegerOption(rawPort, '--port', { minimum: 0 });
+  if (port > 65535) {
+    throw new IntegerOptionError(
+      '--port',
+      0,
+      `Invalid --port value: "${rawPort}". Must be an integer between 0 and 65535.`,
+    );
+  }
+
+  const idleTimeoutSec = parseIntegerOption(options?.idleTimeout ?? '0', '--idle-timeout', {
+    minimum: 0,
+    scale: 1000,
+  });
+  // setTimeout clamps delays above 2^31-1 ms to 1 ms, which would shut the server down at once.
+  const maxIdleTimeoutSec = Math.floor(0x7fffffff / 1000);
+  if (idleTimeoutSec > maxIdleTimeoutSec) {
+    throw new IntegerOptionError(
+      '--idle-timeout',
+      0,
+      `--idle-timeout must be at most ${maxIdleTimeoutSec} seconds`,
+    );
+  }
+
+  return { port, idleTimeoutSec };
 }
 
 /**
@@ -1181,8 +1213,16 @@ export function getNextStepHint(toolName: string, result?: any): string {
 // ─── Server ───────────────────────────────────────────────────────────
 
 export async function evalServerCommand(options?: EvalServerOptions): Promise<void> {
-  const port = parseInt(options?.port || '4848');
-  const idleTimeoutSec = parseInt(options?.idleTimeout || '0');
+  let numericOptions: ReturnType<typeof parseEvalServerNumericOptions>;
+  try {
+    numericOptions = parseEvalServerNumericOptions(options);
+  } catch (error) {
+    if (!(error instanceof IntegerOptionError)) throw error;
+    const value = error.flag === '--port' ? options?.port : options?.idleTimeout;
+    cliError(error.message, { flag: error.flag, value });
+    process.exit(1);
+  }
+  const { port, idleTimeoutSec } = numericOptions;
 
   const rawHost = options?.host ?? '127.0.0.1';
   const host = await resolveEvalServerBindHost(rawHost);

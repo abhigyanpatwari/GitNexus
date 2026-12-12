@@ -133,6 +133,14 @@ export interface SymbolDefinition {
    *  source (for example an anonymous class). Consumers may use this only as a
    *  conservative priority hint; it does not change graph-node identity. */
   isSynthetic?: boolean;
+  /** Provider-defined module boundary of the declaration, relative to its file unless absolute. */
+  restrictedVisibility?: string;
+  /** The declaration contributes a type binding without a value constructor. */
+  typeNamespaceOnly?: boolean;
+  /** Visibility limits on a constructor supplied by this declaration. */
+  valueNamespaceRestrictions?: readonly string[];
+  /** Parameter count for a positional constructor introduced by the declaration. */
+  tupleConstructorArity?: number;
   /**
    * Whether the producing language saw EXPORT EVIDENCE on this declaration —
    * an `export` modifier, a later `export { name }` specifier, an `export

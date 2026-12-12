@@ -107,6 +107,14 @@ const SWIFT_SCOPE_QUERY = `
   (type_annotation
     (user_type (type_identifier) @type-binding.type))) @type-binding.annotation
 
+;; Array sugar: \`var users: [User]\` / \`var pending: [User]?\`. The whole
+;; written type is captured so the index step reads its element (SWIFT-05).
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  (type_annotation
+    [(array_type) (optional_type (array_type))] @type-binding.type)) @type-binding.annotation
+
 ;; Optional property annotations: \`var owner: Owner?\` (#2807). The pattern
 ;; above requires the \`user_type\` to be a DIRECT child of the annotation;
 ;; an optional inserts an \`optional_type\` level between them, so an optional

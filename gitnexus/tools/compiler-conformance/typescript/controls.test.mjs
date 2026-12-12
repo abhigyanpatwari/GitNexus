@@ -324,6 +324,7 @@ test('property access IDs retain direction, endpoints and the complete source ra
     end: '5:2',
   });
   assert.equal(publishedPropertyAccess({ ...edge, reason: 'interface-dispatch' }), undefined);
+  assert.equal(publishedPropertyAccess({ ...edge, reason: 'interface-dispatch-self' }), undefined);
   assert.throws(() => publishedPropertyAccess({ ...edge, reason: 'scope-resolution: write' }));
   assert.throws(() => publishedPropertyAccess({ ...edge, targetId: 'Property:b.ts:D.value' }));
   for (const suffix of ['read:4:10', 'call:4:10:5:2', 'read:4:10:4:10', 'read:4:10:4:2'])

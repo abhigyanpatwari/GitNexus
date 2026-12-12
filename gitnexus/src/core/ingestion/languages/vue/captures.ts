@@ -16,9 +16,18 @@
  */
 
 import type { CaptureMatch } from 'gitnexus-shared';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { numericLiteralValue } from '../typescript/identifiers.js';
 import { extractVueScript } from '../../vue-sfc-extractor.js';
 import { emitTsScopeCaptures } from '../typescript/captures.js';
 import { emitJsScopeCaptures } from '../javascript/captures.js';
+
+// The resolver receives an index step without its operand. Check it while the
+// script AST can still distinguish a numeric literal from a property or a bigint.
+function selectsArrayElement(subscript: SyntaxNode): boolean {
+  const index = subscript.childForFieldName('index');
+  return index?.type === 'number' && typeof numericLiteralValue(index.text) === 'number';
+}
 
 const DECLARATION_ANCHORS = [
   '@declaration.function',
@@ -95,7 +104,7 @@ export function emitVueScopeCaptures(
   // preserve cross-file import/type context for `.vue` callers. These are
   // already plain script files, so no SFC extraction is needed.
   if (!filePath.endsWith('.vue')) {
-    return emitTsScopeCaptures(sourceText, filePath, cachedTree);
+    return emitTsScopeCaptures(sourceText, filePath, cachedTree, undefined, selectsArrayElement);
   }
 
   if (sourceMeta?.sourceKind === 'pre-extracted-script') {
@@ -105,7 +114,13 @@ export function emitVueScopeCaptures(
     // getLanguage() cannot prove grammar compatibility, so never give that
     // tree to the JavaScript query. This parse stays inside the worker.
     return withGraphPositions(
-      emit(sourceText, filePath, isJavaScript ? undefined : cachedTree, sourceMeta),
+      emit(
+        sourceText,
+        filePath,
+        isJavaScript ? undefined : cachedTree,
+        sourceMeta,
+        selectsArrayElement,
+      ),
       sourceMeta.lineOffset ?? 0,
       sourceMeta.sourceLineMap,
     );
@@ -117,19 +132,16 @@ export function emitVueScopeCaptures(
   // Select captures based on script lang attribute.
   // Use TS grammar unless ALL blocks explicitly request JS/JSX.
   // Mixed-lang: TS handles JS natively; JS grammar chokes on TS syntax.
-  if (extracted.lang === 'js' || extracted.lang === 'jsx') {
-    return withGraphPositions(
-      emitJsScopeCaptures(extracted.scriptContent, filePath, cachedTree, {
-        scriptLanguage: extracted.lang,
-      }),
-      extracted.lineOffset,
-      extracted.sourceLineMap,
-    );
-  }
+  const emit =
+    extracted.lang === 'js' || extracted.lang === 'jsx' ? emitJsScopeCaptures : emitTsScopeCaptures;
   return withGraphPositions(
-    emitTsScopeCaptures(extracted.scriptContent, filePath, cachedTree, {
-      scriptLanguage: extracted.lang,
-    }),
+    emit(
+      extracted.scriptContent,
+      filePath,
+      cachedTree,
+      { scriptLanguage: extracted.lang },
+      selectsArrayElement,
+    ),
     extracted.lineOffset,
     extracted.sourceLineMap,
   );

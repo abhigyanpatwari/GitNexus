@@ -465,4 +465,18 @@ describe('Graph-RAG impact risk contract', () => {
     expect(exploreQueries.some((sql) => sql.includes("comm\\'1\\\\a"))).toBe(true);
     expect(exploreQueries.some((sql) => sql.includes("''"))).toBe(false);
   });
+
+  it.each(['symbol', 'cluster', 'process'] as const)(
+    'explore returns a not-found message when type %s has no match',
+    async (type) => {
+      const executeQuery = vi.fn(async () => []);
+      const explore = createGraphRAGTools({ ...noOpBackend, executeQuery }).find(
+        (candidate) => candidate.name === 'explore',
+      )!;
+
+      const output = await explore.invoke({ target: 'missing', type });
+
+      expect(output).toBe(`Could not find "missing" as a ${type}. Try search first.`);
+    },
+  );
 });

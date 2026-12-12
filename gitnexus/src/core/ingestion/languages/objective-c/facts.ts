@@ -1,5 +1,5 @@
 import type { Capture, CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import type Parser from 'tree-sitter';
 import { generateId } from '../../../../lib/utils.js';
 import type {
@@ -1396,7 +1396,7 @@ function relationship(
     sourceId,
     targetId,
     type,
-    confidence: 1,
+    confidence: EdgeConfidence.declaredStructure,
     reason,
   };
 }

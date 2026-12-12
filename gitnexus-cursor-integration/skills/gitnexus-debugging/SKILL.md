@@ -37,9 +37,9 @@ diagnosis.
 ```
 0. Bind the repo once (list_repos only if not already known)
 1. If the suspect is unknown, query for the error/symptom with small result limits
-2. context({name: "<suspect>"})                    → See callers/callees/processes
+2. context({name: "<suspect>", repo: "my-app"})   → See callers/callees/processes
 3. Read a process resource only if its trace resolves an open question
-4. cypher({statement: "MATCH path..."})                 → Custom traces if needed
+4. cypher({statement: "MATCH path...", repo: "my-app"}) → Custom traces if needed
 ```
 
 > If "Index is stale" → run `node .gitnexus/run.cjs analyze` in terminal.
@@ -129,7 +129,7 @@ trace({ from: "processCheckout", to: "fetchRates", repo: "my-app" })
 → edges: CALLS (1.0), CALLS (0.95), CALLS (1.0)
 ```
 
-When no path exists, `trace` reports the furthest reachable node — exactly where the chain breaks (dynamic dispatch, reflection, or an external boundary).
+For a single-repository `no_path` result, check `truncated` before diagnosing a broken chain. If it is `true`, the search hit a depth or traversal limit; read `suggestion` for the next step. If `furthest` is present and non-null, inspect that symbol with `context`: it is the last node discovered, not proof of where a runtime call stops.
 
 ## Example: "Payment endpoint returns 500 intermittently"
 

@@ -718,6 +718,7 @@ export const THIS_BOUNDARY_NODE_TYPES: ReadonlySet<string> = new Set([
   'function_expression',
   'generator_function',
   'generator_function_declaration',
+  'class_static_block',
 ]);
 
 export const typeConfig: LanguageTypeConfig = {

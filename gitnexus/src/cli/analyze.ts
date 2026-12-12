@@ -16,6 +16,7 @@ import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
+import { isStorageWriteRefusal, preflightAnalyzeStorage } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -204,6 +205,15 @@ const STACK_KB = 4096;
 const STACK_FLAG = `--stack-size=${STACK_KB}`;
 const RESPAWN_OUTPUT_TAIL_CHARS = 1024 * 1024;
 const RESPAWN_PROGRESS_ENV = 'GITNEXUS_RESPAWN_PROGRESS_TTY';
+/** How often analyze prints a progress line when stderr is not a terminal. */
+const PLAIN_PROGRESS_INTERVAL_MS = 10_000;
+
+/**
+ * A progress label is one line of text, yet it can carry a file name, and a
+ * file name can carry escapes or line breaks.
+ */
+const toProgressLabel = (label: string): string =>
+  label.replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 
 interface CliProgressTerminal {
   cursorSave(): void;
@@ -381,8 +391,8 @@ const createAnsiPipeTerminal = (stream: NodeJS.WriteStream): CliProgressTerminal
   };
 };
 
-const shouldBridgeRespawnProgressTty = (): boolean =>
-  process.stderr.isTTY === true || process.stdout.isTTY === true;
+// The supervisor forwards the child's progress to its own stderr.
+const shouldBridgeRespawnProgressTty = (): boolean => process.stderr.isTTY === true;
 
 interface RespawnExit {
   prepared?: CliPreparedAnalysisMessage;
@@ -891,6 +901,36 @@ export async function ensureHeap(
   );
 }
 
+function applyRespawnExit(
+  childExit: RespawnExit,
+  oomGuidance: string,
+  options: { cleanForwardedTermination?: boolean },
+): void {
+  if (childExit.forwardedSignal !== undefined) {
+    process.exitCode = forwardedSignalExitCode(
+      childExit.forwardedSignal,
+      options.cleanForwardedTermination === true,
+    );
+    return;
+  }
+  if (childExit.status !== 0 || childExit.signal) {
+    if (childProcessLikelyOom(childExit)) {
+      cliError(oomGuidance, { recoveryHint: 'heap-oom-respawn' });
+    } else if (childProcessLikelyNativeAbort(childExit)) {
+      cliError(
+        `  Analysis aborted in a native worker or native binding path.\n` +
+          `  Try one of these recovery paths:\n` +
+          `    npm uninstall -g gitnexus && npm install -g gitnexus@latest (rebuilds native bindings)\n` +
+          `    Use Node 22 LTS if you are on a newer non-LTS runtime.\n`,
+        { recoveryHint: 'native-worker-abort' },
+      );
+    }
+    const status =
+      typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
+    process.exitCode = status;
+  }
+}
+
 /** Run the analyze child with the given heap flags and map its exit onto this process. */
 async function respawnWithHeap(
   heapFlag: string | undefined,
@@ -933,7 +973,10 @@ async function respawnWithHeap(
     childEnv.MALLOC_ARENA_MAX === undefined &&
     !/(?:^|:)glibc\.malloc\.arena_max=/.test(childEnv.GLIBC_TUNABLES ?? '') &&
     hostGlibcVersion() !== null;
+  // An inherited value must not make the child redraw in place into a stream
+  // the supervisor will not forward to a terminal.
   if (shouldBridgeRespawnProgressTty()) childEnv[RESPAWN_PROGRESS_ENV] = '1';
+  else delete childEnv[RESPAWN_PROGRESS_ENV];
   let childExit = await runRespawnedAnalyze(
     childArgs,
     limitWriterArenas ? { ...childEnv, MALLOC_ARENA_MAX: '2' } : childEnv,
@@ -951,29 +994,7 @@ async function respawnWithHeap(
       { type: 'continue-analysis', writerPid: childExit.writerPid, prepared: childExit.prepared },
     );
   }
-  if (childExit.forwardedSignal !== undefined) {
-    process.exitCode = forwardedSignalExitCode(
-      childExit.forwardedSignal,
-      options.cleanForwardedTermination === true,
-    );
-    return true;
-  }
-  if (childExit.status !== 0 || childExit.signal) {
-    if (childProcessLikelyOom(childExit)) {
-      cliError(oomGuidance, { recoveryHint: 'heap-oom-respawn' });
-    } else if (childProcessLikelyNativeAbort(childExit)) {
-      cliError(
-        `  Analysis aborted in a native worker or native binding path.\n` +
-          `  Try one of these recovery paths:\n` +
-          `    npm uninstall -g gitnexus && npm install -g gitnexus@latest (rebuilds native bindings)\n` +
-          `    Use Node 22 LTS if you are on a newer non-LTS runtime.\n`,
-        { recoveryHint: 'native-worker-abort' },
-      );
-    }
-    const status =
-      typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
-    process.exitCode = status;
-  }
+  applyRespawnExit(childExit, oomGuidance, options);
   return true;
 }
 
@@ -1185,6 +1206,17 @@ const analyzeCommandImpl = async (
     }
   }
 
+  // A blank `--name` would reach the registry as is, and the registry's strict
+  // reader refuses a row without a name together with the whole file: every
+  // later analyze, remove and query on this machine then fails until
+  // registry.json is edited by hand. `.gitnexusrc` already refuses an empty
+  // `name`; refuse the flag here, before any analysis runs.
+  if (cliOptions?.name?.trim() === '') {
+    cliError('  --name must not be empty.\n');
+    process.exitCode = 1;
+    return;
+  }
+
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
@@ -1232,8 +1264,17 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_VERBOSE = '1';
   }
 
-  if (options.maxFileSize) {
-    process.env.GITNEXUS_MAX_FILE_SIZE = options.maxFileSize;
+  if (options.maxFileSize !== undefined) {
+    try {
+      process.env.GITNEXUS_MAX_FILE_SIZE = String(
+        parseIntegerOption(options.maxFileSize, '--max-file-size', { minimum: 1 }),
+      );
+    } catch (error) {
+      if (!(error instanceof IntegerOptionError)) throw error;
+      cliError(`  ${error.message}.\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   if (options.workerTimeout) {
@@ -1243,8 +1284,9 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
+    // Keep finite seconds finite in the environment so the pool can apply its timer limit.
     process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = String(
-      Math.round(workerTimeoutSeconds * 1000),
+      Math.min(Math.round(workerTimeoutSeconds * 1000), Number.MAX_SAFE_INTEGER),
     );
   }
 
@@ -1256,6 +1298,68 @@ const analyzeCommandImpl = async (
       return;
     }
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
+  }
+
+  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
+    },
+  );
+  // Resolved once: the preflight must compare the index against the budget
+  // this run will use, not the default.
+  const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
+  // The run's publication mode; the preflight judges the index under the same one.
+  const graphPublication = 'auto' as const;
+
+  // Preflight storage writability before heap respawn, globbing, and pipeline
+  // work. A run that may not write skips the probe: on Linux and Windows the
+  // index lock needs no write access, so a read-only up-to-date index still
+  // reaches the `Already up to date` fast path there. The file lock used on
+  // other platforms needs a writable index directory and refuses it.
+  if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
+    try {
+      await preflightAnalyzeStorage(
+        repoPath,
+        {
+          force: options.force,
+          skills: options.skills,
+          useParseCache: options.parseCache !== false,
+          noShare: options.share === false,
+          shareWith: options.shareWith,
+          branch: cliOptions?.branch,
+          repoHasGit,
+        },
+        {
+          options: {
+            force: options.force,
+            skills: options.skills,
+            repairFts: options.repairFts,
+            useParseCache: options.parseCache !== false,
+            dropEmbeddings: options.dropEmbeddings,
+            graphPublication,
+            pdg: options.pdg,
+            routeHookConfig: {
+              routeFrameworkAliases: options.routeFrameworkAliases,
+              routeHandlerWrappers: options.routeHandlerWrappers,
+            },
+            springActuatorPath: options.springActuator,
+            asyncApiSpecPath: options.asyncapiSpec,
+          },
+          processDetectionBudget,
+        },
+      );
+    } catch (err) {
+      if (!isStorageWriteRefusal(err)) throw err;
+      cliError(`  ${err.message}\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   // `--workers` is threaded through `runFullAnalysis` options → PipelineOptions
@@ -1279,18 +1383,6 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-
-  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
-    {
-      maxProcesses: options.maxProcesses,
-      maxProcessBranching: options.maxProcessBranching,
-      maxProcessTraceDepth: options.maxProcessTraceDepth,
-      maxEntryPointCandidates: options.maxEntryPointCandidates,
-    },
-    (flag, raw) => {
-      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
-    },
-  );
 
   // Parse `--embeddings [limit]`: `true` → default cap, string → numeric cap
   // (0 disables the cap entirely). Validated up here so failures match the
@@ -1538,6 +1630,20 @@ const analyzeCommandImpl = async (
     );
   }
 
+  // Reject invalid flag combinations before the embedding runtime setup below,
+  // which can download and install packages.
+  if (
+    options.repairFts &&
+    (options.force || options.parseCache === false || options.dropEmbeddings)
+  ) {
+    cliError(
+      '  Cannot combine `--repair-fts` with a full rebuild. ' +
+        'Use `--repair-fts` alone for fast FTS-only repair.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   // Local embeddings: refuse Intel Mac / unloadable prefix before any registry
   // download, then auto-heal a missing stack. Analyze uses a short install
   // timeout so a blackholed proxy cannot stall the index run.
@@ -1586,15 +1692,6 @@ const analyzeCommandImpl = async (
         return;
       }
     }
-  }
-
-  if (options.repairFts && (options.force || options.parseCache === false)) {
-    cliError(
-      '  Cannot combine `--repair-fts` with a full rebuild. ' +
-        'Use `--repair-fts` alone for fast FTS-only repair.\n',
-    );
-    process.exitCode = 1;
-    return;
   }
 
   // `--index-only` is the stronger contract — it suppresses every form of file
@@ -1648,9 +1745,7 @@ const analyzeCommandImpl = async (
   if (maxFileSizeBanner) {
     console.log(`${maxFileSizeBanner}\n`);
   }
-  const processDetectionBanner = formatProcessDetectionBudgetBanner(
-    resolveProcessDetectionBudget(processDetectionFromFlags),
-  );
+  const processDetectionBanner = formatProcessDetectionBudgetBanner(processDetectionBudget);
   if (processDetectionBanner) {
     console.log(`${processDetectionBanner}\n`);
   }
@@ -1666,13 +1761,27 @@ const analyzeCommandImpl = async (
     clearOnComplete: false,
     stopOnComplete: false,
   };
-  if (process.env[RESPAWN_PROGRESS_ENV] === '1' && process.stderr.isTTY !== true) {
+  const bridgesParentTty =
+    process.env[RESPAWN_PROGRESS_ENV] === '1' && process.stderr.isTTY !== true;
+  const redrawsInPlace = bridgesParentTty || process.stderr.isTTY === true;
+  if (bridgesParentTty) {
     // Heap respawn pipes stderr so the parent can classify native/OOM crashes.
     // The parent was a real TTY when it opted into this env var, so forward
     // ANSI cursor controls through the pipe instead of cli-progress' non-TTY
     // newline mode. That keeps one-line redraw UX while retaining stderr tail
     // capture for diagnostics.
     barOptions.terminal = createAnsiPipeTerminal(process.stderr);
+  }
+  if (!redrawsInPlace) {
+    // When neither stdout nor stderr is a terminal (Docker without -t, CI, both
+    // streams redirected), cli-progress prints nothing, so a long run looks
+    // hung. Print a plain line on a schedule instead; the phase's elapsed time
+    // shows it is alive. Without a line to clear, clearOnComplete only keeps
+    // stop() from ending the log on a blank line.
+    barOptions.format = '  {percentage}% | {phase}';
+    barOptions.noTTYOutput = true;
+    barOptions.notTTYSchedule = PLAIN_PROGRESS_INTERVAL_MS;
+    barOptions.clearOnComplete = true;
   }
   const bar = new cliProgress.SingleBar(barOptions, cliProgress.Presets.shades_grey);
 
@@ -1713,7 +1822,7 @@ const analyzeCommandImpl = async (
 
   // Route console output through bar.log() to prevent progress bar corruption.
   // This is a deliberate UI pattern (not a logging concern): analyze runs a
-  // long-lived progress bar on stdout; any concurrent console.* write would
+  // long-lived progress bar on stderr; any concurrent console.* write would
   // overwrite the bar mid-render. We capture originals, swap to barLog for
   // the lifetime of the run, and restore on completion/error/SIGINT.
   const origLog = console.log.bind(console);
@@ -1723,7 +1832,8 @@ const analyzeCommandImpl = async (
   const origError = console.error.bind(console);
   let barCurrentValue = 0;
   const barLog = (...args: unknown[]) => {
-    process.stdout.write('\x1b[2K\r');
+    // Clearing the bar's line only means something where the bar is redrawn.
+    if (redrawsInPlace) process.stdout.write('\x1b[2K\r');
     origLog(args.map((a) => (typeof a === 'string' ? a : String(a))).join(' '));
     bar.update(barCurrentValue);
   };
@@ -1738,7 +1848,8 @@ const analyzeCommandImpl = async (
   let lastPhaseLabel = 'Initializing...';
   let phaseStart = Date.now();
 
-  const updateBar = (value: number, phaseLabel: string) => {
+  const updateBar = (value: number, rawLabel: string) => {
+    const phaseLabel = toProgressLabel(rawLabel);
     barCurrentValue = value;
     if (phaseLabel !== lastPhaseLabel) {
       lastPhaseLabel = phaseLabel;
@@ -1771,7 +1882,7 @@ const analyzeCommandImpl = async (
     const skipAgentsMd = skipAll || options.skipAgentsMd;
     const skipSkills = skipAll || options.skipSkills;
     const runOptions = {
-      graphPublication: 'auto' as const,
+      graphPublication,
       resources,
       // The user's own --force only. --skills (skill generation needs a fresh
       // pipelineResult) and --no-parse-cache (bypassing parser output means
@@ -2388,6 +2499,12 @@ const analyzeCommandImpl = async (
       cliError(`  ${msg.replace(/\n/g, '\n  ')}\n`, {
         recoveryHint: 'embedding-dims-invalid',
       });
+      process.exitCode = 1;
+      return;
+    }
+
+    if (isStorageWriteRefusal(err)) {
+      cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;
     }

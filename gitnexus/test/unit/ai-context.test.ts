@@ -691,6 +691,10 @@ describe('generateAIContextFiles', () => {
     expect(content).toContain('node .gitnexus/run.cjs group list');
     expect(content).toContain('node .gitnexus/run.cjs group sync');
     expect(content).toContain('node .gitnexus/run.cjs group impact');
+    // #2976: adjacent write warning for group sync / group_sync.
+    expect(content).toContain(
+      "**Warning:** `group sync` / `group_sync` writes the group's contract registry.",
+    );
     // Group commands must not hardcode a package manager.
     expect(content).not.toMatch(/dlx gitnexus@latest group/);
     expect(content).not.toMatch(/npx gitnexus group/);
@@ -953,6 +957,12 @@ describe('generateAIContextFiles', () => {
     expect(content).toContain('## Never Do');
     expect(content).toContain('## Resources');
     expect(content).toContain('gitnexus://repo/TestProject/context');
+    // #2976: schema + pointer to the full MCP resource families in gitnexus-guide.
+    expect(content).toContain('gitnexus://repo/TestProject/schema');
+    expect(content).toContain('gitnexus://repo/TestProject/process/{processName}');
+    expect(content).toContain('gitnexus://repos');
+    expect(content).toContain('gitnexus://setup');
+    expect(content).toContain('see `gitnexus-guide`');
     expect(content).toContain('gitnexus-impact-analysis/SKILL.md');
     expect(content).toContain('gitnexus-refactoring/SKILL.md');
     expect(content).toContain('gitnexus-debugging/SKILL.md');
@@ -992,7 +1002,11 @@ describe('generateAIContextFiles', () => {
     // unconditional text load-bearing enough to warrant the budget), then
     // 0.65 → 0.70 for the #3291 always-on `staleness` blockquote line (a second
     // `>` line, not a new Always-Do bullet — the cheaper durable slot; the
-    // 0.65 band had ~3 chars of headroom so any useful line required a bump) —
+    // 0.65 band had ~3 chars of headroom so any useful line required a bump),
+    // then 0.70 → 0.74 for #2976 (schema row, MCP template param names, and a
+    // pointer to the full resource families documented in `gitnexus-guide`),
+    // then 0.74 → 0.75 after rebasing that docs PR onto a slightly larger
+    // main template —
     // each time with the same argument, that the added line is load-bearing and
     // the block is still meaningfully smaller than the original. That is a
     // ratchet with no ratchet: an absolute cap can only ever fail on the PR
@@ -1010,7 +1024,7 @@ describe('generateAIContextFiles', () => {
       content.indexOf('<!-- gitnexus:start -->'),
       content.indexOf('<!-- gitnexus:end -->'),
     );
-    expect(block.length).toBeLessThan(PRE_TRIM_BLOCK_CHARS * 0.7);
+    expect(block.length).toBeLessThan(PRE_TRIM_BLOCK_CHARS * 0.75);
   });
 
   it('handles empty stats', async () => {
@@ -1989,6 +2003,16 @@ Old content here.
     expect(content).toContain('.claude/skills/gitnexus-area-auth/SKILL.md');
     expect(content).not.toContain('.claude/skills/gitnexus-exploring/SKILL.md');
     expect(content).not.toContain('.claude/skills/generated/');
+  });
+
+  it('names the guide skill for the remaining resources only when skills are installed', () => {
+    const stats = { nodes: 50, edges: 100, processes: 5 };
+    const installed = generateGitNexusContent('TestProject', stats, {});
+    const skipped = generateGitNexusContent('TestProject', stats, { skipSkills: true });
+    expect(installed).toContain('`contracts`/`status` URIs: see `gitnexus-guide`.');
+    // With --skip-skills the guide is not installed, so nothing may point to it.
+    expect(skipped).toContain('`contracts`/`status` URIs are also available.');
+    expect(skipped).not.toContain('gitnexus-guide');
   });
 
   it.each(['AGENTS.md', 'CLAUDE.md'] as const)(

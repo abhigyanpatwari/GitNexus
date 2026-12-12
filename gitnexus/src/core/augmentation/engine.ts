@@ -163,7 +163,7 @@ export async function augment(patterns: string | readonly string[], cwd?: string
             `
           MATCH (n) WHERE n.filePath = '${escaped}'
           AND n.name CONTAINS '${escapedName}'
-          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+          RETURN n.id AS id, n.name AS name, labels(n) AS type, n.filePath AS filePath
           ORDER BY id
           LIMIT 3
         `,
@@ -191,7 +191,7 @@ export async function augment(patterns: string | readonly string[], cwd?: string
           `
         MATCH (n)
         WHERE n.name CONTAINS '${escapedName}'
-        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath,
+        RETURN n.id AS id, n.name AS name, labels(n) AS type, n.filePath AS filePath,
           CASE WHEN n.name = '${escapedName}' THEN 0 ELSE 1 END AS exactRank
         ORDER BY exactRank, id
         LIMIT 5

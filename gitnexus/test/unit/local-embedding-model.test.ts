@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contentHashForNode } from '../../src/core/embeddings/embedding-pipeline.js';
 import { DEFAULT_EMBEDDING_CONFIG, type EmbeddableNode } from '../../src/core/embeddings/types.js';
+import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 const sidecarEmbedBatchMock = vi.hoisted(() => vi.fn());
 
@@ -71,6 +72,7 @@ describe('local embedding model selection', () => {
       model: 'Xenova/bge-base-en-v1.5',
       dimensions: 768,
       provider: 'local',
+      runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
     });
   });
 

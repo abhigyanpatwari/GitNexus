@@ -1831,6 +1831,172 @@ export function known(undefined: string) { const value = pick({ text: undefined 
   });
 });
 
+// #323: a component published through a wrapper call (`export default
+// memo(Card)`) is that module's default export, so its JSX consumers link.
+describe('TypeScript default imports of wrapped components (#323)', () => {
+  const result = useFixture('ts-wrapped-default-import', {
+    'src/c/Card.tsx': `import { memo } from 'react';
+function Card({ a }: { a: number }) { return <div>{a}</div>; }
+export default memo(Card);
+`,
+    'src/c/Field.tsx': `import { forwardRef, memo } from 'react';
+const Field = forwardRef((props: { a: number }, ref) => <input />);
+export default memo(Field) as typeof Field;
+`,
+    'src/c/Row.tsx': `import React from 'react';
+function Row({ a }: { a: number }) { return <tr>{a}</tr>; }
+export default React.memo(Row, (prev, next) => prev.a === next.a);
+`,
+    'src/Screen.tsx': `import Card from './c/Card';
+import Input from './c/Field';
+import Line from './c/Row';
+export function Screen() { return <div><Card a={1} /><Input a={2} /><Line a={3} /></div>; }
+`,
+    'src/Named.tsx':
+      "import { Card } from './c/Card';\nexport function Named() { return <Card a={4} />; }\n",
+    'src/c/Paren.tsx': `import { forwardRef, memo } from 'react';
+const Paren = (forwardRef((props: { a: number }, ref) => <input />));
+export default memo(Paren);
+`,
+    'src/c/Asserted.tsx': `import { forwardRef, memo, type FC } from 'react';
+const Asserted = forwardRef((props: { a: number }, ref) => <input />) as FC<{ a: number }>;
+export default memo(Asserted);
+`,
+    'src/c/Satisfied.tsx': `import { forwardRef, memo } from 'react';
+const Satisfied = forwardRef((props: { a: number }, ref) => <input />) satisfies object;
+export default memo(Satisfied);
+`,
+    'src/c/Aliased.tsx': `import { memo } from 'react';
+function Bar({ a }: { a: number }) { return <b>{a}</b>; }
+const Foo = memo(Bar);
+export default memo(Foo);
+`,
+    'src/UseAlias.tsx':
+      "import Shown from './c/Aliased';\nexport function UseAlias() { return <Shown a={5} />; }\n",
+    'src/Form.tsx': `import Paren from './c/Paren';
+import Asserted from './c/Asserted';
+import Satisfied from './c/Satisfied';
+export function Form() { return <div><Paren a={1} /><Asserted a={2} /><Satisfied a={3} /></div>; }
+`,
+  });
+  const callsFrom = (source: string, targetFilePath: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === source && c.targetFilePath === targetFilePath)
+      .map((c) => c.target);
+
+  it('links JSX renders of default imports to the wrapped components', () => {
+    expect(callsFrom('Screen', 'src/c/Card.tsx')).toEqual(['Card']);
+    expect(callsFrom('Screen', 'src/c/Field.tsx')).toEqual(['Field']);
+    expect(callsFrom('Screen', 'src/c/Row.tsx')).toEqual(['Row']);
+  });
+
+  it('publishes the wrapped component only as the default, not under its own name', () => {
+    expect(callsFrom('Named', 'src/c/Card.tsx')).toEqual([]);
+  });
+
+  it('links a wrapped alias to the component it stands for', () => {
+    expect(callsFrom('UseAlias', 'src/c/Aliased.tsx')).toEqual(['Bar']);
+  });
+
+  it('links components whose initializer sits under parentheses, `as` or `satisfies`', () => {
+    expect(callsFrom('Form', 'src/c/Paren.tsx')).toEqual(['Paren']);
+    expect(callsFrom('Form', 'src/c/Asserted.tsx')).toEqual(['Asserted']);
+    expect(callsFrom('Form', 'src/c/Satisfied.tsx')).toEqual(['Satisfied']);
+  });
+});
+
+// #323 follow-up: a callable initializer under `(…)` / `as` / `satisfies` is
+// the same Function its unwrapped form declares, for callers and for calls
+// made inside it.
+describe('TypeScript callable initializers under parentheses, `as` or `satisfies`', () => {
+  const result = useFixture('ts-wrapped-callable-initializers', {
+    'src/lib.ts': `export function helper() { return 1; }
+export const paren = (() => helper());
+export const asserted = ((x: number) => helper()) as (x: number) => number;
+export const satisfied = (() => helper()) satisfies () => number;
+export const hoc = wrap(() => helper()) as () => number;
+export const outer = ((() => helper()) as () => number);
+export const outerHoc = (wrap(() => helper()) satisfies () => number);
+export const mapped = (xs.map((x: number) => helper())) as number[];
+export const nested = (memo(forwardRef(() => helper())));
+export const escapedHoc = (wr\\u0061p(() => helper()));
+export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
+export const nonNullParen = ((() => helper())!);
+export const commentedHoc = (wrap(/* note */ () => helper()));
+export const commentedValue = (wrap(/* note */ helper, () => helper()));
+const local = (() => helper()) satisfies () => number;
+export function useLocal() { return local(); }
+declare const xs: number[];
+declare function wrap<T>(f: T): T;
+declare function memo<T>(f: T): T;
+declare function forwardRef<T>(f: T): T;
+`,
+    'src/use.ts': `import { paren, asserted, satisfied, hoc, outer, outerHoc } from './lib';
+export function useAll() { return paren() + asserted(1) + satisfied() + hoc() + outer() + outerHoc(); }
+`,
+  });
+  const calls = () => getRelationships(result(), 'CALLS');
+
+  it('links named imports of wrapped initializers to their Functions', () => {
+    const targets = calls()
+      .filter((c) => c.source === 'useAll' && c.targetFilePath === 'src/lib.ts')
+      .map((c) => c.target)
+      .sort();
+    expect(targets).toEqual(['asserted', 'hoc', 'outer', 'outerHoc', 'paren', 'satisfied']);
+  });
+
+  it('attributes calls inside a wrapped initializer to its Function', () => {
+    const sources = calls()
+      .filter((c) => c.target === 'helper' && c.sourceFilePath === 'src/lib.ts')
+      .map((c) => c.source);
+    for (const name of [
+      'paren',
+      'asserted',
+      'satisfied',
+      'hoc',
+      'outer',
+      'outerHoc',
+      'nonNullParen',
+      'commentedHoc',
+    ])
+      expect(sources).toContain(name);
+  });
+
+  it('declares each wrapped initializer as one Function node, with no Const twin', () => {
+    const functions = getNodesByLabel(result(), 'Function');
+    const consts = getNodesByLabel(result(), 'Const');
+    for (const name of [
+      'paren',
+      'asserted',
+      'satisfied',
+      'hoc',
+      'outer',
+      'outerHoc',
+      'local',
+      'escapedHoc',
+      'nonNullParen',
+      'commentedHoc',
+    ]) {
+      expect(functions, name).toContain(name);
+      expect(consts, name).not.toContain(name);
+    }
+    expect(functions).not.toContain('mapped');
+    expect(functions).not.toContain('nested');
+    expect(functions).not.toContain('escapedTimer');
+    expect(consts).toContain('escapedTimer');
+    expect(functions).not.toContain('commentedValue');
+    expect(consts).toContain('commentedValue');
+  });
+
+  it('keeps array-method results and nested HOCs as values, as without the wrapper', () => {
+    const sources = calls()
+      .filter((c) => c.target === 'helper' && c.sourceFilePath === 'src/lib.ts')
+      .map((c) => c.source);
+    expect(sources).not.toContain('mapped');
+    expect(sources).not.toContain('nested');
+  });
+});
+
 describe('TypeScript non-null and parenthesized receivers', () => {
   let result: PipelineResult;
 
@@ -1849,5 +2015,77 @@ describe('TypeScript non-null and parenthesized receivers', () => {
       .filter((call) => call.source === caller && call.target === 'save')
       .map((call) => call.targetFilePath);
     expect(targets).toEqual([targetFile]);
+  });
+});
+describe('TypeScript cast receivers', () => {
+  let result: PipelineResult;
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-cast-receiver'), () => {});
+  }, 60000);
+  const saveTarget = (caller: string) =>
+    getRelationships(result, 'CALLS').find((c) => c.source === caller && c.target === 'save')
+      ?.targetFilePath;
+  it('resolves (x as User).save() to User.save', () => {
+    expect(saveTarget('viaAs')).toBe('src/user.ts');
+  });
+  it('resolves (<Repo>x).save() to Repo.save', () => {
+    expect(saveTarget('viaAngle')).toBe('src/repo.ts');
+  });
+  it('resolves (x as User)?.save() to User.save', () => {
+    expect(saveTarget('viaOptional')).toBe('src/user.ts');
+  });
+  it('uses the outermost target of a double cast', () => {
+    expect(saveTarget('viaDouble')).toBe('src/repo.ts');
+  });
+  it('resolves to the cast type rather than the declared type of the operand', () => {
+    expect(saveTarget('narrowed')).toBe('src/repo.ts');
+  });
+  it('keeps a receiver known to be constructed as User when asserted as Repo', () => {
+    expect(saveTarget('knownConstruction')).toBe('src/user.ts');
+  });
+  it('keeps an inline construction as Repo when asserted as Other', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'inlineConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('keeps a construction as Repo when a comment sits inside it', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'commentedConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('treats a grouped call as a call, not a cast to a type-only import', () => {
+    // `(Factory)()` calls the local function. It has no assertion, so the type-only
+    // `Factory` class must not supply the receiver's methods.
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'groupedCall' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).not.toContain('src/factory.ts');
+  });
+  it('resolves nothing when a bracket-keyed field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('bracketField')).toBeUndefined();
+  });
+  it('resolves nothing when a field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('knownField')).toBeUndefined();
+  });
+  it('still resolves a cast on a field of unknown type to the cast target', () => {
+    expect(saveTarget('unknownField')).toBe('src/repo.ts');
+  });
+  it('resolves a cast target imported with `import type` when the name is duplicated', () => {
+    const edge = getRelationships(result, 'CALLS').find(
+      (c) => c.source === 'viaTypeOnlyImport' && c.target === 'run',
+    );
+    expect(edge?.targetFilePath).toBe('src/a/service.ts');
+  });
+  it('resolves nothing for a cast to a type the index cannot find', () => {
+    expect(saveTarget('unresolvedTarget')).toBeUndefined();
+    expect(saveTarget('typeParameter')).toBeUndefined();
+  });
+  it('keeps the constructed class through stacked assertions up to the peeling bound', () => {
+    expect(saveTarget('atCastBound')).toBe('src/user.ts');
+  });
+  it('asserts nothing once stacked assertions exceed the peeling bound', () => {
+    expect(saveTarget('pastCastBound')).toBeUndefined();
   });
 });

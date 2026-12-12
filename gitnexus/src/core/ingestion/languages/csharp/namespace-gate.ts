@@ -7,7 +7,7 @@
  * helpers. The legacy DAG resolver has been removed.
  */
 
-import type { CSharpNamespaceEvidence } from '../../language-config.js';
+import type { CSharpNamespaceEvidence } from './project-scan.js';
 
 /**
  * Top-level namespace segments that clearly belong to the BCL / runtime / a

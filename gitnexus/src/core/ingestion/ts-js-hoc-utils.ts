@@ -192,6 +192,86 @@ export const lexicalHocDefinitionQuery = `
 export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
   DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map((value) => `(#not-eq? @hoc "${value}")`).join('\n  ');
 
+/**
+ * Wrapper chains (outermost first) a callable initializer may sit under and
+ * still bind the declared name: `const F = (fn)`, and each assertion
+ * (`fn as T`, `fn satisfies T`, `fn!`) bare, around the parenthesized arrow it
+ * needs (`((p) => …) as FC`), inside one more pair of parentheses
+ * (`(fn as T)`), or both (`((() => …)!)`). A query has a fixed depth, so
+ * stacked assertions and further redundant parentheses, which formatters
+ * remove, are not followed: every extra nesting level multiplies the query.
+ * JavaScript has only the parentheses.
+ */
+export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
+  ['parenthesized_expression'],
+  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap((assertion) => [
+    [assertion],
+    [assertion, 'parenthesized_expression'],
+    ['parenthesized_expression', assertion],
+    ['parenthesized_expression', assertion, 'parenthesized_expression'],
+  ]),
+];
+export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
+  ['parenthesized_expression'],
+];
+
+/**
+ * Declaration patterns for a callable initializer under one wrapper chain: a
+ * function / arrow / generator expression, or one HOC call around an inline
+ * function (`forwardRef((p, r) => …) as FC`). The same shapes the plain
+ * `variable_declarator` rules declare as Functions; nested HOCs stay out,
+ * as there. `name` / `fn` / `definition` are the query's own capture names
+ * (`fn` and `definition` may be empty). `exportVariants` adds the
+ * `export_statement` forms the definition queries use so an exported binding's
+ * `@definition.const` twin is claimed by the Function (#2687).
+ */
+export function wrappedCallableDeclarationQueries(
+  chains: readonly (readonly string[])[],
+  captures: {
+    readonly name: string;
+    readonly fn: string;
+    readonly definition: string;
+    readonly exportVariants?: boolean;
+  },
+): string {
+  // Only the first argument: a wrapper's later inline function is a helper
+  // (`memo(Card, (prev, next) => …)`'s comparator), not the value it returns.
+  // Comments are named nodes, so the anchor steps over them explicitly.
+  const fn = `. (comment)* . [(arrow_function) (function_expression)]${captures.fn}`;
+  const values: { value: string; predicate: string }[] = [
+    {
+      value: `[(arrow_function) (function_expression) (generator_function)]${captures.fn}`,
+      predicate: '',
+    },
+    {
+      // Timer callees return a handle, not a component: `setTimeout(() => …)`
+      // is not a Function, so the wrapped form must not become one either.
+      // `#not-eq?` compares the raw spelling; an escaped one is a registration
+      // handle (`registrationGlobal` decodes it), dropped as in the bare form.
+      value: `(call_expression function: (identifier) @wrap.callee arguments: (arguments ${fn}))`,
+      predicate: DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map(
+        (name) => `(#not-eq? @wrap.callee "${name}")`,
+      ).join(' '),
+    },
+    {
+      value: `(call_expression function: (member_expression property: (property_identifier) @callee) arguments: (arguments ${fn}))`,
+      predicate: ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
+    },
+  ];
+  const patterns: string[] = [];
+  for (const chain of chains)
+    for (const { value, predicate } of values)
+      for (const declaration of ['lexical_declaration', 'variable_declaration']) {
+        const wrapped = chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value);
+        const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;
+        const pattern = `(${declaration}\n  ${declarator}\n  ${predicate})`;
+        patterns.push(`${pattern}${captures.definition}`);
+        if (captures.exportVariants)
+          patterns.push(`(export_statement\n  declaration: ${pattern})${captures.definition}`);
+      }
+  return patterns.join('\n\n');
+}
+
 export function deriveDefaultExportHocName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   // Use individual path.posix helpers instead of path.posix.parse() to avoid
@@ -226,7 +306,82 @@ export function isBlockedDefaultExportHoc(node: SyntaxNode): boolean {
   if (callExpr === null || callExpr?.type !== 'call_expression') return false;
 
   const callee = callExpr.childForFieldName?.('function');
-  return callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text);
+  if (callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text))
+    return true;
+  // A component wrapper's first argument is the component; an inline function
+  // after it is a helper (a comparator), not the export: `memo(Card, cmp)`,
+  // `memo((p) => …, cmp)`, `memo(forwardRef((p, r) => …), cmp)`. Other calls
+  // (`hoc(options, () => …)`) keep the inline function as the default.
+  const [first] = callArguments(callExpr) ?? [];
+  return first !== undefined && first.id !== node.id && isComponentWrapperCallee(callee);
+}
+
+/** Expression wrappers that leave the exported value unchanged. */
+const TRANSPARENT_EXPRESSIONS: ReadonlySet<string> = new Set([
+  'parenthesized_expression',
+  'as_expression',
+  'satisfies_expression',
+  'non_null_expression',
+]);
+
+/** `(x)`, `x as T`, `x satisfies T`, `x!` → `x`. */
+export function unwrapTransparentExpression(node: SyntaxNode): SyntaxNode {
+  let current = node;
+  while (TRANSPARENT_EXPRESSIONS.has(current.type) && current.namedChildren[0] !== undefined)
+    current = current.namedChildren[0];
+  return current;
+}
+
+/** Wrappers that return a component standing in for their first argument. */
+const COMPONENT_WRAPPERS: ReadonlySet<string> = new Set(['memo', 'forwardRef', 'observer']);
+/** Factories whose result is such a wrapper: `connect(mapState)(Card)`. */
+const HOC_FACTORIES: ReadonlySet<string> = new Set(['connect', 'compose', 'inject']);
+const HOC_NAME = /^with[A-Z]/;
+
+/** `memo`, `React.memo` → `memo`; anything else has no static name. */
+function calleeName(callee: SyntaxNode | null): string | undefined {
+  const node = callee?.type === 'member_expression' ? callee.childForFieldName('property') : callee;
+  return node?.type === 'identifier' || node?.type === 'property_identifier'
+    ? decodeIdentifierEscapes(node.text)
+    : undefined;
+}
+
+/**
+ * Does this callee return a wrapped version of its first argument? Known
+ * wrappers (`memo`, `React.memo`, `forwardRef`, `observer`), `withX` HOCs, and
+ * the HOC a known factory returns (`connect(m)(Card)`, `withStyles(s)(Card)`).
+ * Any other call may build a value from the argument (`createElement(Card)`,
+ * `createApp(config)(App)`), which is not the argument itself.
+ */
+function isComponentWrapperCallee(callee: SyntaxNode | null): boolean {
+  if (callee?.type === 'call_expression') {
+    const factory = calleeName(callee.childForFieldName('function'));
+    return factory !== undefined && (HOC_FACTORIES.has(factory) || HOC_NAME.test(factory));
+  }
+  const name = calleeName(callee);
+  return name !== undefined && (COMPONENT_WRAPPERS.has(name) || HOC_NAME.test(name));
+}
+
+function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
+  const args = call.childForFieldName('arguments');
+  if (args?.type !== 'arguments') return undefined;
+  return args.namedChildren.filter((arg) => arg.type !== 'comment');
+}
+
+/**
+ * Follow first arguments through component wrappers and `as` / `satisfies` /
+ * parentheses / `!`: `(memo(forwardRef(x)) as T)` → `x`. Undefined at any
+ * other call, which may build a different value.
+ */
+export function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
+  let current = unwrapTransparentExpression(node);
+  while (current.type === 'call_expression') {
+    if (!isComponentWrapperCallee(current.childForFieldName('function'))) return undefined;
+    const [first] = callArguments(current) ?? [];
+    if (first === undefined) return undefined;
+    current = unwrapTransparentExpression(first);
+  }
+  return current;
 }
 
 // Core check on a call expression: does it register a callback with a built-in

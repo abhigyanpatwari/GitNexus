@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const runFullAnalysisMock = vi.fn();
 
+vi.mock('../../src/core/analyze-write-preflight.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/analyze-write-preflight.js')>()),
+  preflightAnalyzeStorage: vi.fn(async () => undefined),
+}));
 vi.mock('node:v8', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:v8')>();
   const mocked = {

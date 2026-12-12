@@ -350,6 +350,36 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     expect(releaseMock).toHaveBeenCalled();
   });
 
+  it.each(['partial', 'unverified-count'] as const)(
+    'fails closed on a %s checkpoint from another local runtime validation',
+    async (kind) => {
+      await store();
+      const checkpoint = {
+        at: '2026-01-01T00:00:00.000Z',
+        nodesProcessed: 1,
+        totalNodes: 2,
+        chunksProcessed: 1,
+        ...IDENTITY,
+        kind,
+        pendingNodeIds: kind === 'partial' ? ['n2'] : [],
+      };
+      loadMetaMock.mockResolvedValue({ ...BASE_META, embeddingCheckpoint: checkpoint });
+      resolveEmbeddingIdentityMock.mockReturnValue({ ...IDENTITY, runtimeVersion: 'validated' });
+
+      await expect(run()).rejects.toThrow(
+        /checkpoint was written by test-model \(local\) .* resolves test-model \(local, validation validated\)/,
+      );
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+
+      loadMetaMock.mockResolvedValue({
+        ...BASE_META,
+        embeddingCheckpoint: { ...checkpoint, runtimeVersion: 'validated' },
+      });
+      await run();
+      expect(runAnalysisEmbeddingPhaseMock).toHaveBeenCalledOnce();
+    },
+  );
+
   it('refuses to sync when the recorded vector width differs from this run', async () => {
     await store();
     loadMetaMock.mockResolvedValue({ ...BASE_META, embeddingDims: 1 });

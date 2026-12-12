@@ -147,6 +147,13 @@ export const kotlinProvider = defineLanguage({
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
+  // Same-package declarations are visible without an import, so no IMPORTS
+  // edge leads the incremental importer walk to a caller whose binding
+  // changes when a package sibling is added, renamed or deleted. Packages are
+  // not tied to directories and a deleted file has no source to name its
+  // package, so the group is the whole language; members are rewritten only
+  // when their graph rows change (incremental/file-row-digests.ts).
+  incrementalResolutionGroup: () => 'workspace',
   readWorkspaceImports: (source) =>
     Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
       name: match[1],

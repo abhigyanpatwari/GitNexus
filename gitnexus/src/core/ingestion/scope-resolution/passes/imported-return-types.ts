@@ -48,6 +48,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { importEdgeFiles } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import type { ScopeResolver } from '../contract/scope-resolver.js';
@@ -199,28 +200,68 @@ const namespaceLocalNamesByIndexes = new WeakMap<ScopeResolutionIndexes, Readonl
  * An unaliased path import (`import pkg.sub`) binds the root `pkg` while its
  * target is the leaf `pkg/sub`, so the target's members are not `pkg`'s.
  */
-function bindsTargetModule(edge: ImportEdge): boolean {
+function bindsTargetModule(
+  edge: ImportEdge,
+  targetFile = edge.targetFile,
+  targetModuleScope = edge.targetModuleScope,
+): boolean {
   if (
     edge.kind !== 'namespace' ||
     edge.linkStatus === 'unresolved' ||
-    edge.targetModuleScope === undefined
+    targetModuleScope === undefined
   ) {
     return false;
   }
   if (edge.explicitAlias === true || !edge.targetExportedName.startsWith(`${edge.localName}.`)) {
     return true;
   }
-  const file = edge.targetFile?.split(/[\\/]/).pop() ?? '';
+  const file = targetFile?.split(/[\\/]/).pop() ?? '';
   const dot = file.indexOf('.');
   return (dot === -1 ? file : file.slice(0, dot)) === edge.localName;
 }
+
+/** A provider may expose a different module under the imported local name than
+ * the file the import loaded. An empty list means no parsed module owns it. */
+function providerBoundModules(
+  edge: ImportEdge,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+): ScopeId[] | undefined {
+  const paths = scopes.namespaceReceiverPaths?.(
+    {
+      localName: edge.localName,
+      importPath: edge.targetExportedName,
+      targetFile: edge.namespaceTargetFile ?? file,
+      explicitAlias: edge.explicitAlias,
+    },
+    (candidate) => scopes.moduleScopes.has(candidate),
+  );
+  return paths?.flatMap(([name, path]) => {
+    const scope = name === edge.localName ? scopes.moduleScopes.get(path) : undefined;
+    return scope === undefined ? [] : [scope];
+  });
+}
+
+/** The target modules `edge` binds its local name to. Grouped imports use the
+ * same lookup as a separate statement for each file. */
+function boundTargetModules(edge: ImportEdge, scopes: ScopeResolutionIndexes): ScopeId[] {
+  if (edge.kind !== 'namespace' || edge.linkStatus === 'unresolved') return [];
+  return importEdgeFiles(edge, scopes.imports).flatMap((file) => {
+    const provided = providerBoundModules(edge, file, scopes);
+    if (provided !== undefined) return provided;
+    const scope =
+      edge.groupsFiles === true ? scopes.moduleScopes.get(file) : edge.targetModuleScope;
+    return scope !== undefined && bindsTargetModule(edge, file, scope) ? [scope] : [];
+  });
+}
+
 function namespaceLocalNames(scopes: ScopeResolutionIndexes): ReadonlySet<string> {
   let names = namespaceLocalNamesByIndexes.get(scopes);
   if (names === undefined) {
     const collected = new Set<string>();
     for (const scope of scopes.imports.scopes()) {
-      for (const edge of scopes.imports.edgesAt(scope) ?? []) {
-        if (bindsTargetModule(edge)) collected.add(edge.localName);
+      for (const edge of scopes.imports.statementsAt(scope) ?? []) {
+        if (boundTargetModules(edge, scopes).length > 0) collected.add(edge.localName);
       }
     }
     names = collected;
@@ -268,9 +309,7 @@ export function namespaceCallReturnType(
   if (!namespaceImportAllowsMember(inScope, head, member, scopes, position)) return undefined;
   const targets = new Set<ScopeId>();
   for (const edge of claim.imports) {
-    if (bindsTargetModule(edge) && edge.targetModuleScope !== undefined) {
-      targets.add(edge.targetModuleScope);
-    }
+    for (const target of boundTargetModules(edge, scopes)) targets.add(target);
   }
   const [target] = targets;
   if (targets.size !== 1 || target === undefined) return undefined;
@@ -314,9 +353,7 @@ export function qualifiedYieldAt(
   if (!namespaceImportAllowsMember(producerScope, head, member, scopes)) return undefined;
   const targets = new Set<ScopeId>();
   for (const edge of claim.imports) {
-    if (bindsTargetModule(edge) && edge.targetModuleScope !== undefined) {
-      targets.add(edge.targetModuleScope);
-    }
+    for (const target of boundTargetModules(edge, scopes)) targets.add(target);
   }
   const candidates = new Map<string, QualifiedYield>();
   for (const target of targets) {
@@ -436,12 +473,27 @@ export function followChainPostFinalize(
       current = followedStep(start, returned, depth === 0 ? awaited : undefined);
       continue;
     }
-    const claim = lookupNameClaim(lookupScope, current.rawName, scopes, {
-      position: current.lookupPosition,
-      purpose: current.lookupPurpose,
-    });
-    let next = claim.typeBinding;
-    if (next === undefined || claim.bindings.some((binding) => binding.origin !== 'local')) {
+    const purpose =
+      current.lookupPurpose ??
+      (current.source === 'constructor-inferred' || current.source === 'assignment-inferred'
+        ? 'value'
+        : 'type');
+    const lookup = { purpose, position: current.lookupPosition };
+    const claim = lookupNameClaim(lookupScope, current.rawName, scopes, lookup);
+    // A TYPE read that finds a type has its answer. A callable's return fact
+    // keyed by the same spelling (typeBindings keep one map for both namespaces)
+    // answers a call of that name, never the type: a function and a struct may
+    // share a name when the language keeps values and types apart.
+    const namesType =
+      purpose === 'type' && claim.bindings.some((binding) => isClassLike(binding.def.type));
+    let next =
+      namesType && claim.typeBinding?.source === 'return-annotation'
+        ? undefined
+        : claim.typeBinding;
+    if (
+      !namesType &&
+      (next === undefined || claim.bindings.some((binding) => binding.origin !== 'local'))
+    ) {
       const candidates = new Map<string, TypeRef>();
       for (const binding of producerCandidateBindings(claim.bindings, scopes)) {
         // A member exposed through an import bucket must not replace a
@@ -458,10 +510,7 @@ export function followChainPostFinalize(
     }
     if (claim.status !== 'absent' && next === undefined) return current;
     if (claim.status === 'absent')
-      next = findReceiverTypeBinding(lookupScope, current.rawName, scopes, {
-        position: current.lookupPosition,
-        purpose: current.lookupPurpose,
-      });
+      next = findReceiverTypeBinding(lookupScope, current.rawName, scopes, lookup);
     if (next === current) next = undefined;
     // Scope-independent fallbacks (#1871), mirroring findReceiverTypeBinding's
     // precedence: named namespaces accessible from this file

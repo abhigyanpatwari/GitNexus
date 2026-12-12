@@ -744,9 +744,17 @@ function calleeMemberName(funcNode: SyntaxNode): string | undefined {
   return name === null ? undefined : stripTypeArguments(name).text;
 }
 
+/**
+ * Provider evidence that a subscript node selects exactly one element
+ * (`repos[0]`), not a range or a named property. Absent, every subscript is
+ * read as an element.
+ */
+export type ElementIndexEvidence = (subscript: SyntaxNode) => boolean;
+
 export function extractMixedChain(
   receiverNode: SyntaxNode,
   literalIndexName?: (index: SyntaxNode | null) => string | undefined,
+  isElementIndex?: ElementIndexEvidence,
 ): { chain: MixedChainStep[]; baseReceiverName: string | undefined } | undefined {
   const chain: MixedChainStep[] = [];
   let current: SyntaxNode = receiverNode;
@@ -896,6 +904,12 @@ export function extractMixedChain(
         };
       }
     } else if (subscriptCall || SUBSCRIPT_NODE_TYPES.has(current.type)) {
+      // An index step carries no operand, so it reads as ONE element. Where the
+      // provider can tell, a subscript it cannot prove selects one (a range, a
+      // named key) ends the walk here; the capture layer then mints the chain
+      // marked unusable for typing, so the call is a recorded unresolved
+      // receiver rather than folding a slice or a property as the element.
+      if (isElementIndex !== undefined && !isElementIndex(current)) return undefined;
       // Name-free: a subscript key is a VALUE, not an identifier the resolver
       // could look up, so there is no member name to record.
       chain.unshift({ kind: 'index' });

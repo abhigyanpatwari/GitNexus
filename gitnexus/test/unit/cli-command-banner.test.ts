@@ -60,4 +60,23 @@ describe('writeCommandBanner', () => {
     writeCommandBanner(commandAt(['help']), { write, version: '1.6.10' });
     expect(write).not.toHaveBeenCalled();
   });
+
+  it('prints the analyze banner once across the heap-sized respawn', () => {
+    const write = vi.fn();
+    vi.stubEnv('GITNEXUS_ANALYSIS_SUPERVISED', '1');
+    try {
+      // The respawned analyze child skips it; other commands are unaffected.
+      writeCommandBanner(commandAt(['analyze']), { write, version: '1.6.10' });
+      writeCommandBanner(commandAt(['status']), { write, version: '1.6.10' });
+      // The unmarked parent prints it, whatever environment the runner inherited.
+      vi.stubEnv('GITNEXUS_ANALYSIS_SUPERVISED', undefined);
+      writeCommandBanner(commandAt(['analyze']), { write, version: '1.6.10' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(write.mock.calls).toEqual([
+      ['\n  GitNexus Status (1.6.10)\n'],
+      ['\n  GitNexus Analyzer (1.6.10)\n'],
+    ]);
+  });
 });

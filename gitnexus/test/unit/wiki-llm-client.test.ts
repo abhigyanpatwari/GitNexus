@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { promptTokenBudget } from '../../src/core/wiki/prompt-budget.js';
 
 // Import the function we'll add in the next step
 import {
+  DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_COMPLETION_TOKENS,
+  LLM_CONTEXT_WINDOW_ENV,
   LLM_ALLOW_INSECURE_CONNECTION_ENV,
   LLM_MAX_COMPLETION_TOKENS_ENV,
   MINIMAX_MODEL_IDS,
@@ -14,6 +17,7 @@ import {
   parseLLMAllowedInsecureHttpHosts,
   resolveLLMConfig,
   validateLLMBaseUrl,
+  type LLMConfig,
 } from '../../src/core/wiki/llm-client.js';
 
 describe('isAzureProvider', () => {
@@ -182,6 +186,67 @@ describe('resolveLLMConfig max completion tokens', () => {
     expect(config.maxTokens).toBe(131072);
   });
 
+  it('resolves the context window: override > env > config file > default', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({});
+    expect((await resolveLLMConfig()).contextWindow).toBe(DEFAULT_CONTEXT_WINDOW);
+
+    await mockSavedConfig({ contextWindow: 32768 });
+    expect((await resolveLLMConfig()).contextWindow).toBe(32768);
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '65536');
+    expect((await resolveLLMConfig()).contextWindow).toBe(65536);
+
+    expect((await resolveLLMConfig({ contextWindow: 131072 })).contextWindow).toBe(131072);
+  });
+
+  it('rejects an invalid context window from the env var or config file', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, 'abc');
+    await mockSavedConfig({});
+    await expect(resolveLLMConfig()).rejects.toThrow(
+      `${LLM_CONTEXT_WINDOW_ENV} must be a positive integer`,
+    );
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({ contextWindow: 0 });
+    await expect(resolveLLMConfig()).rejects.toThrow('contextWindow in ~/.gitnexus/config.json');
+  });
+
+  it('rejects a context window too small for the completion limit', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '');
+    await mockSavedConfig({});
+    await expect(resolveLLMConfig({ contextWindow: 8192 })).rejects.toThrow(
+      'Context window (8192 tokens) must be at least',
+    );
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '8192');
+    await expect(resolveLLMConfig()).rejects.toThrow('must be at least');
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({ contextWindow: 8192 });
+    await expect(resolveLLMConfig()).rejects.toThrow('must be at least');
+
+    // Lowering the completion limit makes the same small window usable.
+    await expect(resolveLLMConfig({ maxTokens: 1024 })).resolves.toMatchObject({
+      contextWindow: 8192,
+      maxTokens: 1024,
+    });
+  });
+
+  it('keeps the default window when only the completion limit is raised', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({});
+    // A longer completion takes room from the prompt; it adds no capacity.
+    for (const maxTokens of [16_384, 32_768, 131_072]) {
+      const config = await resolveLLMConfig({ maxTokens });
+      expect(config.contextWindow).toBe(DEFAULT_CONTEXT_WINDOW);
+    }
+    expect(() => promptTokenBudget(DEFAULT_CONTEXT_WINDOW, 131_072)).toThrow(
+      'Raise --context-window',
+    );
+  });
+
   it('sends the env limit as max_completion_tokens', async () => {
     vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '131072');
     await mockSavedConfig({});
@@ -313,33 +378,36 @@ describe('callLLM — auth header', () => {
 describe('callLLM — reasoning model params', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('uses max_completion_tokens and strips temperature for reasoning models', async () => {
-    const fetchSpy = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    vi.stubGlobal('fetch', fetchSpy);
+  it.each(['o3-mini', 'gpt-6-luna'])(
+    'uses max_completion_tokens without temperature for %s',
+    async (model) => {
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchSpy);
 
-    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
-    await callLLM('test', {
-      apiKey: 'sk-test',
-      baseUrl: 'https://api.openai.com/v1',
-      model: 'o3-mini',
-      maxTokens: 500,
-      temperature: 0,
-    });
+      const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+      await callLLM('test', {
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model,
+        maxTokens: 500,
+        temperature: 0,
+      });
 
-    const [, init] = fetchSpy.mock.calls[0] as [
-      string,
-      RequestInit & { headers: Record<string, string> },
-    ];
-    const body = JSON.parse(init.body as string);
-    expect(body.max_completion_tokens).toBe(500);
-    expect(body.max_tokens).toBeUndefined();
-    expect(body.temperature).toBeUndefined();
-  });
+      const [, init] = fetchSpy.mock.calls[0] as [
+        string,
+        RequestInit & { headers: Record<string, string> },
+      ];
+      const body = JSON.parse(init.body as string);
+      expect(body.max_completion_tokens).toBe(500);
+      expect(body.max_tokens).toBeUndefined();
+      expect(body.temperature).toBeUndefined();
+    },
+  );
 
   it('uses max_completion_tokens and temperature for non-reasoning models', async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
@@ -663,6 +731,150 @@ describe('callLLM — Azure content_filter error', () => {
   });
 });
 
+describe('callLLM: provider error inside a 200 response', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const config: LLMConfig = {
+    apiKey: 'sk-test',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'some/model',
+    maxTokens: 100,
+    temperature: 0,
+    provider: 'openrouter',
+  };
+  const error = { code: 502, message: 'Provider disconnected' };
+
+  function stubStream(...chunks: unknown[]): void {
+    const body = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+  }
+
+  it.each([
+    [
+      'on the chunk',
+      { error, choices: [{ delta: { content: '' }, finish_reason: 'error' }] },
+      '502: Provider disconnected',
+    ],
+    ['on a chunk without choices', { error }, '502: Provider disconnected'],
+    [
+      'on the choice',
+      { choices: [{ delta: {}, finish_reason: 'error', error }] },
+      '502: Provider disconnected',
+    ],
+    [
+      'on the choice alongside an empty top-level error',
+      { error: '', choices: [{ delta: {}, error }] },
+      '502: Provider disconnected',
+    ],
+    ['as a string', { error: 'upstream closed' }, 'error: upstream closed'],
+    [
+      'as a finish reason only',
+      { choices: [{ delta: {}, finish_reason: 'error' }] },
+      'error: no message',
+    ],
+  ])('rejects a partial streamed answer with the error %s', async (_where, chunk, reason) => {
+    stubStream({ choices: [{ delta: { content: '# Auth\n\nThe auth mod' } }] }, chunk);
+
+    await expect(callLLM('prompt', config, undefined, { onChunk: () => {} })).rejects.toThrow(
+      `LLM API error mid-stream: ${reason}`,
+    );
+  });
+
+  it.each(['\n', '\r\n', '\r'])('rejects a multiline SSE error with %j separators', async (eol) => {
+    const wire = [
+      'data: {"choices":[{"delta":{"content":"partial page"}}]}',
+      '',
+      'data: {"error":',
+      ': keep-alive',
+      'data: {"code":502,"message":"Provider disconnected"}}',
+      '',
+      '',
+    ].join(eol);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of new TextEncoder().encode(wire)) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+
+    await expect(callLLM('prompt', config, undefined, { onChunk: vi.fn() })).rejects.toThrow(
+      'LLM API error mid-stream: 502: Provider disconnected',
+    );
+  });
+
+  it('keeps complete records after a malformed line and assembles the next multiline event', async () => {
+    const wire = [
+      'data: malformed',
+      'data: {"choices":[{"delta":{"content":"complete"}}]}',
+      '',
+      'data: {"choices":',
+      'data: [{"delta":{"content":" page"}}]}',
+      '',
+      '',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(wire)));
+
+    await expect(callLLM('prompt', config, undefined, { onChunk: vi.fn() })).resolves.toMatchObject(
+      {
+        content: 'complete page',
+      },
+    );
+  });
+
+  it('keeps a completed Anthropic page when the provider rejects stream cancellation', async () => {
+    const wire = [
+      'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"complete page"}}',
+      'data: {"type":"message_stop"}',
+      '',
+    ].join('\n\n');
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(wire));
+      },
+      cancel() {
+        throw new Error('provider already closed');
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+
+    const anthropic: LLMConfig = { ...config, provider: 'anthropic' };
+    await expect(callLLM('prompt', anthropic, undefined, { onChunk: vi.fn() })).resolves.toEqual({
+      content: 'complete page',
+    });
+    expect(body.locked).toBe(false);
+  });
+
+  it('accepts chunks with a null error field', async () => {
+    stubStream(
+      { error: null, choices: [{ delta: { content: 'done' }, finish_reason: null, error: null }] },
+      { error: null, choices: [{ delta: {}, finish_reason: 'stop', error: null }] },
+    );
+
+    await expect(
+      callLLM('prompt', config, undefined, { onChunk: () => {} }),
+    ).resolves.toMatchObject({ content: 'done' });
+  });
+
+  it.each([
+    ['body', { error }],
+    [
+      'choice alongside an empty top-level error',
+      { error: '', choices: [{ message: { content: 'partial page' }, error }] },
+    ],
+    [
+      'choice, next to partial content',
+      { choices: [{ message: { content: 'The auth mod' }, finish_reason: 'error', error }] },
+    ],
+  ])('rejects a non-streaming answer with the error on the %s', async (_where, body) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(body)));
+
+    await expect(callLLM('prompt', config)).rejects.toThrow(
+      'LLM API error: 502: Provider disconnected',
+    );
+  });
+});
+
 describe('readSSEStream — content_filter handling', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -835,5 +1047,38 @@ describe('validateLLMBaseUrl', () => {
         temperature: 0,
       }),
     ).rejects.toThrow('must use http:// or https://');
+  });
+});
+
+describe('callLLM context-length errors', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('tells the user how to set the context window on a context-length 400', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "The input (370035 tokens) is longer than the model's context length (131072 tokens).",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    await expect(
+      callLLM('test', {
+        apiKey: 'k',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'm',
+        maxTokens: 100,
+        temperature: 0,
+      }),
+    ).rejects.toThrow(/--context-window <tokens>/);
   });
 });

@@ -49,7 +49,7 @@ import { CountingSet } from '../../helpers/counting-file-set.js';
 import type {
   CSharpProjectConfig,
   CSharpNamespaceEvidence,
-} from '../../../src/core/ingestion/language-config.js';
+} from '../../../src/core/ingestion/languages/csharp/project-scan.js';
 import { EXTENSIONS } from '../../../src/core/ingestion/languages/import-candidates.js';
 
 // ─── verbatim pre-change implementation ──────────────────────────────────────

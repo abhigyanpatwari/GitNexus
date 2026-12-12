@@ -177,6 +177,7 @@ export const THIS_REBINDING_BOUNDARY_TYPES: ReadonlySet<string> = new Set([
   'function_expression',
   'generator_function',
   'generator_function_declaration',
+  'class_static_block',
 ]);
 
 function findEnclosingType(node: SyntaxNode): SyntaxNode | null {

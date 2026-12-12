@@ -64,12 +64,12 @@ describe('readNodeFlagValue', () => {
     const name = 'max-old-space-size-percentage';
     expect(readNodeFlagValue(['--max_old_space_size_percentage=12.5'], name)).toBe('12.5');
     expect(readNodeFlagValue('--max-old-space-size-percentage 25', name)).toBe('25');
-    expect(readNodeFlagValue(['--eval', 'f("--max-old-space-size-percentage=50")'], name)).toBe(
-      undefined,
-    );
-    expect(readNodeFlagValue(['--title', 'w --max-old-space-size-percentage=50'], name)).toBe(
-      undefined,
-    );
+    expect(
+      readNodeFlagValue(['--eval', 'f("--max-old-space-size-percentage=50")'], name),
+    ).toBeUndefined();
+    expect(
+      readNodeFlagValue(['--title', 'w --max-old-space-size-percentage=50'], name),
+    ).toBeUndefined();
   });
 });
 

@@ -50,6 +50,20 @@ export function grantSwiftModuleAccess(
   }
 }
 
+/** Per run (`indexes`): each file's modules, as their file lists. One
+ *  shared array per module, so a file in several modules (Xcode targets)
+ *  shares each list with the module's other files. */
+const moduleFilesByRun = new WeakMap<object, Map<string, (readonly string[])[]>>();
+
+/** The file lists of the modules `filePath` belongs to in this run, itself
+ *  included in each; undefined before `populateSwiftTargetSiblings` ran. */
+export function swiftModuleFilesOf(
+  indexes: object,
+  filePath: string,
+): readonly (readonly string[])[] | undefined {
+  return moduleFilesByRun.get(indexes)?.get(filePath);
+}
+
 export function populateSwiftTargetSiblings(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -74,18 +88,45 @@ export function populateSwiftTargetSiblings(
     ctx.resolutionConfig,
     { allMemberships: true },
   );
+  const moduleFiles = new Map<string, (readonly string[])[]>();
+  moduleFilesByRun.set(indexes, moduleFiles);
   for (const [moduleKey, members] of modules) {
+    recordModuleFiles(
+      moduleFiles,
+      members.map((parsed) => parsed.filePath),
+    );
     if (members.length < 2) continue; // no file siblings to share
     const namespace = swiftModuleNamespace(moduleKey);
-    let table = namespaceFqn.get(namespace);
-    if (table === undefined) {
-      table = new Map();
-      namespaceFqn.set(namespace, table);
-    }
-    for (const parsed of members) {
-      for (const def of parsed.localDefs) addTableBinding(table, def);
-    }
+    fillModuleTable(namespaceFqn, namespace, members);
     grantSwiftModuleAccess(members, namespace, indexes);
+  }
+}
+
+/** Add `files` as one module list of each of its files. */
+function recordModuleFiles(
+  moduleFiles: Map<string, (readonly string[])[]>,
+  files: readonly string[],
+): void {
+  for (const file of files) {
+    const lists = moduleFiles.get(file);
+    if (lists === undefined) moduleFiles.set(file, [files]);
+    else lists.push(files);
+  }
+}
+
+/** Bind the top-level definitions of `members` in the module's shared table. */
+function fillModuleTable(
+  namespaceFqn: Map<string, Map<string, BindingRef[]>>,
+  namespace: string,
+  members: readonly ParsedFile[],
+): void {
+  let table = namespaceFqn.get(namespace);
+  if (table === undefined) {
+    table = new Map();
+    namespaceFqn.set(namespace, table);
+  }
+  for (const parsed of members) {
+    for (const def of parsed.localDefs) addTableBinding(table, def);
   }
 }
 

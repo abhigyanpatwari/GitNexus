@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process');
 const { gitExecutable } = require('./git-executable.cjs');
+const providers = require('./conformance-providers.cjs');
 
 // A lane can reuse its listed jobs. CLI and compiler conformance also share one LCOV report.
 const coverage = 'tests / ubuntu / coverage merge';
@@ -10,28 +11,30 @@ const checks = {
   eval: ['tests / eval / locked pytest'],
   docker: [coverage],
   browser: ['e2e / e2e (chromium)'],
-  abi: ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(
+  abi: ['ubuntu-latest', 'windows-latest', 'macos-26'].map(
     (os) => `tests / tree-sitter ABI (${os})`,
   ),
-  conformance: [
-    'tests / Java compiler conformance',
-    'tests / TypeScript compiler conformance',
-    coverage,
-  ],
+  conformance: [...providers.map(({ label }) => `tests / ${label} compiler conformance`), coverage],
   workflows: ['quality / Workflow concurrency convention'],
 };
 const lanes = Object.keys(checks);
+const providerIds = providers.map(({ id }) => id).join('|');
+const conformanceInputs = new RegExp(
+  String.raw`^(src/|tools/compiler-conformance/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
+);
 
 function cliLanes(file) {
   const selected = ['quality', 'cli'];
   const install = /^package(?:-lock)?\.json$/.test(file);
   if (
     install ||
-    /^(src\/|tools\/compiler-conformance\/|test\/.*\b(?:compiler-conformance|java|typescript)(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
-      file,
-    )
-  )
+    conformanceInputs.test(file) ||
+    file === 'test/helpers/resolution-graph.ts' ||
+    file === 'test/helpers/test-db.ts' ||
+    file.startsWith('test/fixtures/cross-file-binding/py-cross-file/')
+  ) {
     selected.push('conformance');
+  }
   if (
     install ||
     /^(vendor\/|scripts\/|src\/core\/tree-sitter|.*(?:parser-loader|grpc-extractor))/.test(file)
@@ -268,4 +271,4 @@ async function plan({ github, context, core }) {
   }
 }
 
-module.exports = { affected, plan };
+module.exports = { affected, checks, plan };

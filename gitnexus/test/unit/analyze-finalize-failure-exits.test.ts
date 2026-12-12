@@ -32,6 +32,10 @@ import {
   type MockInstance,
 } from 'vitest';
 
+vi.mock('../../src/core/analyze-write-preflight.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/analyze-write-preflight.js')>()),
+  preflightAnalyzeStorage: vi.fn(async () => undefined),
+}));
 vi.mock('node:v8', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:v8')>();
   const mocked = {

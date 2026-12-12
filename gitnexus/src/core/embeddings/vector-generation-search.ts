@@ -1,6 +1,6 @@
 import type { RepoMeta } from '../../storage/repo-meta.js';
-import { createHash } from 'node:crypto';
 import type { EmbeddingIdentity } from './embedding-identity.js';
+import { embeddingVectorIdentity, legacyVectorsServable } from './embedding-job-identity.js';
 import {
   assertOwnedVectorGeneration,
   selectVectorGeneration,
@@ -45,10 +45,25 @@ export async function searchVectorGeneration(
     snapshot.graphPath,
     exactLimit,
   );
-  if (selected.kind === 'legacy') return null;
+  if (selected.kind === 'legacy') {
+    if (!legacyVectorsServable(await resolveIdentity())) {
+      logger.warn(
+        'Local embedding validation changed; run analyze --embeddings to rebuild. Existing vectors are retained.',
+      );
+      return [];
+    }
+    return null;
+  }
   if (selected.kind !== 'ready') return [];
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000 || !Number.isFinite(maxDistance))
     throw new Error('Invalid vector search bounds');
+  const identity = await resolveIdentity();
+  if (embeddingVectorIdentity(identity) !== selected.generation.vectorIdentity) {
+    logger.warn(
+      'Embedding vector space changed; run analyze --embeddings to rebuild. Existing vectors are retained.',
+    );
+    return [];
+  }
   const dbPath = selected.path;
   const artifactIdentity = selected.generation.artifactIdentity ?? selected.generation.identity;
   const release = pinRepo(dbPath);
@@ -84,11 +99,6 @@ export async function searchVectorGeneration(
         return false;
       }));
     if (!annReady && selected.generation.chunks > exactLimit) return [];
-    const identity = await resolveIdentity();
-    const vectorIdentity = createHash('sha256')
-      .update(JSON.stringify([identity.provider, identity.model, identity.dimensions]))
-      .digest('hex');
-    if (vectorIdentity !== selected.generation.vectorIdentity) return [];
     // Neither a metadata pointer nor a timestamp alone authorizes a model call.
     const query = await embed();
     if (

@@ -528,7 +528,11 @@ describe('setupClaudeCode', () => {
           expect(logLines()).not.toContain('MCP is ready!');
         } else {
           const config = JSON.parse(await fs.readFile(path.join(tempHome, '.claude.json'), 'utf8'));
-          expect(await fs.realpath(config.mcpServers.gitnexus.command)).toBe(physical);
+          // Realpath both sides: the temp home may sit under a symlinked
+          // directory (macOS /var -> /private/var).
+          expect(await fs.realpath(config.mcpServers.gitnexus.command)).toBe(
+            await fs.realpath(physical),
+          );
         }
       } finally {
         process.exitCode = oldExit;

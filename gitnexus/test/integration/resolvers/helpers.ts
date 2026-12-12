@@ -37,6 +37,7 @@ export function useFixture(
   prefix: string,
   files: Record<string, string>,
   options?: PipelineOptions,
+  timeoutMs = 60_000,
 ): () => PipelineResult {
   let root = '';
   let result: PipelineResult | undefined;
@@ -44,7 +45,7 @@ export function useFixture(
     root = fs.mkdtempSync(path.join(os.tmpdir(), `gitnexus-${prefix}-`));
     writeFixtureRepo(root, files);
     result = await runPipelineFromRepo(root, () => {}, options);
-  }, 60000);
+  }, timeoutMs);
   afterAll(() => {
     if (root !== '') fs.rmSync(root, { recursive: true, force: true });
   });

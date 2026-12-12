@@ -37,11 +37,15 @@ import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ElementAccessRoute,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
-import { javascriptProvider } from '../typescript.js';
+import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
+import { jsDocArrayElement } from './jsdoc-arrays.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
@@ -56,6 +60,20 @@ import {
   type WorkspacePackageOptions,
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
+import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+
+import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
+
+/**
+ * `elementTypeOf` for JavaScript: only an array spelling — JSDoc `{User[]}`,
+ * `{Array<User>}` or `{ReadonlyArray<User>}` — yields its element under a
+ * subscript. Any other generic (`Map<string, User>`, `Promise<User>`) is not
+ * an integer-indexed container and declines, as do the `await` and accessor
+ * routes.
+ */
+function jsArrayElementType(type: string, via: ElementAccessRoute): string | undefined {
+  return via.kind === 'index' ? jsDocArrayElement(type) : undefined;
+}
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
@@ -73,16 +91,35 @@ const javascriptScopeResolver: ScopeResolver = {
       | undefined;
     bindModuleFormatExports(files, null, config?.nodeWorkspacePackages ?? null);
   },
+  // A JSDoc array spelling types `repos[0].save()`; see jsArrayElementType.
+  elementTypeOf: jsArrayElementType,
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
+  suppressReceiverLookup: suppressDestructuredReceiver,
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
 
   resolveImportTarget: makeJsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
+
+  /**
+   * Expand the scope-resolution file universe with TypeScript files
+   * imported from JavaScript files (and transitively from those), so
+   * JS → TS imports resolve to IMPORTS/CALLS edges instead of staying
+   * unresolved (#4252). Same closure as the TypeScript provider's
+   * hook, in the other direction. Mirrors Vue's `.vue` → TS/JS closure.
+   */
+  collectScopeContextPaths: (options) =>
+    collectJsFamilyScopeContextPaths({
+      resolveImportTarget: javascriptScopeResolver.resolveImportTarget,
+      provider: javascriptProvider,
+      siblingProvider: typescriptProvider,
+      siblingLanguage: SupportedLanguages.TypeScript,
+      ...options,
+    }),
 
   // JavaScript resolution reads the same declared inputs TypeScript does —
   // `jsconfig.json` is a tsconfig by another name, and `package.json` is shared

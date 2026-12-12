@@ -51,6 +51,11 @@ import { getTsParser, getTsScopeQuery, tsCachedTreeMatchesGrammar } from './quer
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
 import {
+  captureDestructuredParamNames,
+  recordParamAccessGuards,
+  synthesizeTsDestructuredParamBindings,
+} from './param-destructuring.js';
+import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
   literalMethodName,
@@ -81,7 +86,7 @@ import {
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
+import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -156,6 +161,7 @@ export const FUNCTION_NODE_TYPES = [
   // `test/unit/ts-js-function-node-type-lists.test.ts`.
   'generator_function',
   'function_signature',
+  'class_static_block',
 ] as const;
 
 /** Nodes whose `statement_block` child is their BODY, not a nested block.
@@ -610,6 +616,79 @@ export function findSelfOrAncestorOfType(
   return null;
 }
 
+/** Named children that are not comments: a comment inside a cast is a named child too. */
+function codeChildren(node: SyntaxNode): SyntaxNode[] {
+  return node.namedChildren.filter(
+    (c): c is SyntaxNode => c !== null && !c.type.includes('comment'),
+  );
+}
+
+/** The expression a cast, assertion or `satisfies` is applied to, or `undefined`. */
+function castOperand(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type === 'as_expression' || node.type === 'satisfies_expression') {
+    return codeChildren(node)[0];
+  }
+  if (node.type === 'type_assertion') return codeChildren(node).at(-1);
+  return undefined;
+}
+
+/** Bound on stacked casts such as `x as unknown as Svc`; nothing real nests deeper. */
+const MAX_CAST_DEPTH = 8;
+
+/**
+ * Receiver text in the `(Type) operand` shape for a TypeScript cast whose outermost
+ * target is a plain type name: `x as Svc` and `<Svc>x`. The operand is the value
+ * underneath every stacked cast, so `u as unknown as Svc` reads as `(Svc) u` and the
+ * resolver can see what `u` is. `undefined` for anything else (`as const`, generic,
+ * qualified or array targets, a non-cast, casts stacked past `MAX_CAST_DEPTH`).
+ */
+function castReceiverText(node: SyntaxNode): string | undefined {
+  let typeNode: SyntaxNode | undefined;
+  if (node.type === 'as_expression') typeNode = codeChildren(node).at(-1);
+  else if (node.type === 'type_assertion') {
+    const typeArguments = node.namedChildren.find((c) => c?.type === 'type_arguments');
+    typeNode = typeArguments ? codeChildren(typeArguments)[0] : undefined;
+  } else return undefined;
+  if (typeNode?.type !== 'type_identifier') return undefined;
+  let operand = castOperand(node);
+  for (let i = 0; operand !== undefined && i < MAX_CAST_DEPTH; i++) {
+    operand = unwrapTransparentReceiver(operand);
+    const inner = castOperand(operand);
+    if (inner === undefined) break;
+    operand = inner;
+  }
+  // Past the bound the value underneath is unverified, so no assertion may decide it.
+  if (operand === undefined || castOperand(unwrapTransparentReceiver(operand)) !== undefined) {
+    return undefined;
+  }
+  return `(${typeNode.text}) ${castOperandText(operand)}`;
+}
+
+/**
+ * Operand text for a rewritten cast receiver: no comments, and a static string key
+ * written as a dotted member, so `this['owner']` reads as `this.owner` and meets the
+ * same field evidence. Anything else keeps its source text.
+ */
+function castOperandText(node: SyntaxNode): string {
+  if (node.type === 'subscript_expression') {
+    const object = node.childForFieldName('object');
+    const index = node.childForFieldName('index');
+    const key = index?.type === 'string' ? index.text.slice(1, -1) : undefined;
+    if (object && key !== undefined && /^[A-Za-z_$][\w$]*$/.test(key)) {
+      return `${castOperandText(object)}.${key}`;
+    }
+  }
+  const comments = node.descendantsOfType('comment');
+  if (comments.length === 0) return node.text;
+  let text = '';
+  let at = node.startIndex;
+  for (const comment of comments) {
+    text += node.text.slice(at - node.startIndex, comment.startIndex - node.startIndex) + ' ';
+    at = comment.endIndex;
+  }
+  return text + node.text.slice(at - node.startIndex);
+}
+
 /** Walks the parent chain from `node` (inclusive), returning the first node
  *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
 export function findSelfOrAncestorOfTypes(
@@ -630,6 +709,7 @@ export function emitTsScopeCaptures(
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string },
+  isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -1117,15 +1197,24 @@ export function emitTsScopeCaptures(
     const receiverNode = groupedNodes['@reference.receiver'];
     if (receiverNode !== undefined && receiverNode !== null) {
       const operand = unwrapTransparentReceiver(receiverNode);
-      if (operand !== receiverNode && grouped['@reference.receiver'] !== undefined) {
+      // `(x as Svc).run()` / `(<Svc>x).run()`: the cast names the receiver's type, so
+      // hand the resolver the `(Svc) x` shape its cast peeler reads. Only a plain
+      // type name is rewritten; any other target leaves the receiver text unchanged.
+      const receiverText = castReceiverText(operand) ?? operand.text;
+      if (receiverText !== receiverNode.text && grouped['@reference.receiver'] !== undefined) {
         grouped['@reference.receiver'] = syntheticCapture(
           '@reference.receiver',
           receiverNode,
-          operand.text,
+          receiverText,
         );
       }
     }
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      literalMethodName,
+      isElementIndex,
+    );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,
@@ -1151,6 +1240,7 @@ export function emitTsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
+        captureDestructuredParamNames(fnNode, grouped);
         const synth = synthesizeTsReceiverBinding(fnNode);
         if (synth !== null) out.push(synth);
       }
@@ -1166,6 +1256,7 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1231,6 +1322,7 @@ export function emitTsScopeCaptures(
     );
   }
   recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, callArguments, enumValues);
+  recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);

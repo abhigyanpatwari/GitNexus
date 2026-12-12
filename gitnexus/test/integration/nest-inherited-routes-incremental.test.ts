@@ -278,3 +278,81 @@ it('removes and restores inherited routes through seven re-export files', async 
     await expectColdParity(allRoutes);
   });
 }, 240_000);
+
+it('moves a route when only the file that sets the global prefix changes', async () => {
+  await withTwoCopies(async ({ write, commit, analyze, expectIncremental, expectColdParity }) => {
+    // The prefix lives in the bootstrap file, which no controller imports: the
+    // importer walk from `main.ts` never reaches the file that owns the route.
+    const CATS_FILE = 'src/cats.controller.ts';
+    const main = (configure: string) => `import { NestFactory } from '@nestjs/core';
+import { AppModule } from './app.module';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+${configure}  await app.listen(3000);
+}
+bootstrap();
+`;
+    const moduleListing = (controllers: string) => `import { Module } from '@nestjs/common';
+import { CatsController } from './cats.controller';
+
+@Module({ controllers: [${controllers}] })
+export class AppModule {}
+`;
+    const controller = (methods: string) => `import { Controller, Get } from '@nestjs/common';
+
+@Controller('cats')
+export class CatsController {
+${methods}}
+`;
+    const LIST = '  @Get()\n  list() {\n    return [];\n  }\n';
+    const ONE = "\n  @Get(':id')\n  one() {\n    return {};\n  }\n";
+    const handler = (name: string) => `Method:${CATS_FILE}:CatsController.${name}#0`;
+    const cats = (...urls: string[]) =>
+      urls.map((url) =>
+        route(`GET ${url}`, CATS_FILE, handler(url.endsWith(':id') ? 'one' : 'list')),
+      );
+
+    await write('.gitignore', '.gitnexus/\n');
+    await write('src/main.ts', main("  app.setGlobalPrefix('api');\n"));
+    await write('src/app.module.ts', moduleListing('CatsController'));
+    await write(CATS_FILE, controller(LIST));
+    commit('an application with a global prefix');
+
+    await analyze();
+    await expectColdParity(cats('/api/cats'));
+
+    await write('src/main.ts', main("  app.setGlobalPrefix('v2');\n"));
+    commit('the prefix changes');
+    await expectIncremental();
+    await expectColdParity(cats('/v2/cats'));
+
+    // Only the controller changes; its new route takes the prefix as well.
+    await write(CATS_FILE, controller(LIST + ONE));
+    commit('the controller gains a route');
+    await expectIncremental();
+    await expectColdParity(cats('/v2/cats', '/v2/cats/:id'));
+
+    await write('src/main.ts', main("  app.setGlobalPrefix('v2', { exclude: ['cats'] });\n"));
+    commit('one route is excluded from the prefix');
+    await expectIncremental();
+    await expectColdParity(cats('/cats', '/v2/cats/:id'));
+
+    // Only the module changes; nothing reaches the controller any more.
+    await write('src/app.module.ts', moduleListing(''));
+    commit('the module stops listing the controller');
+    await expectIncremental();
+    await expectColdParity(cats('/cats', '/cats/:id'));
+
+    await write('src/app.module.ts', moduleListing('CatsController'));
+    await write('src/main.ts', main(''));
+    commit('the controller is listed again, by an application without a prefix');
+    await expectIncremental();
+    await expectColdParity(cats('/cats', '/cats/:id'));
+
+    await write('src/main.ts', main("  app.setGlobalPrefix('api');\n"));
+    commit('the first prefix is restored');
+    await expectIncremental();
+    await expectColdParity(cats('/api/cats', '/api/cats/:id'));
+  });
+}, 240_000);

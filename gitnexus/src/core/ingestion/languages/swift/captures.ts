@@ -29,7 +29,11 @@
  * hoist onto `Foo`'s scope (`populateClassOwnedMembers` completes the
  * ownership stamp) — the same mechanism C# uses for `partial class`.
  *
- * Pure given the input source text. No I/O, no globals consulted.
+ * Not pure: besides returning the captures (no I/O; they depend only on the
+ * source text), it writes the module-level latest-file slot of the file's
+ * name facts (`name-facts.ts`), which the provider reads back as the
+ * capture side channel right after; a later call for another file
+ * replaces it.
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -56,6 +60,44 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { collectSwiftWrapperFacts } from './wrapper-facts.js';
+import { recordSwiftNameFacts } from './name-facts.js';
+
+const SWIFT_INTEGER_LITERALS = new Set([
+  'integer_literal',
+  'hex_literal',
+  'oct_literal',
+  'bin_literal',
+]);
+
+/**
+ * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
+ * one element only with a single unlabeled integer-literal operand. A range, a
+ * range held in a variable, a labeled operand (`repos[keyPath: 0]`, a
+ * user-defined subscript) or any other operand may select a slice or call an
+ * overload, so it is left unresolved.
+ */
+function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
+  if (operands.length !== 1) return false;
+  const [operand] = operands;
+  if (operand.childForFieldName('name') !== null) return false;
+  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+}
+
+/**
+ * Structural receiver chain for a call whose receiver is itself an
+ * expression, so resolution can type it by folding over structure instead of
+ * re-parsing the receiver's source text. Self-gating: a non-call match, an
+ * absent receiver, or a chain with no nameable base all leave `grouped`
+ * untouched.
+ */
+function synthesizeSwiftReceiverChain(
+  grouped: Record<string, Capture>,
+  receiverNode: SyntaxNode | undefined,
+): void {
+  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+}
 
 /**
  * Name of the type that lexically owns `node` — the nearest enclosing
@@ -139,8 +181,9 @@ const RECEIVER_NODE_TYPES = [
 
 export function emitSwiftScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
+  sourceMeta?: { readonly originalText?: string },
 ): readonly CaptureMatch[] {
   // Reuse the parse phase's cached Tree when available; otherwise parse.
   // `extractParsedFile` already applies `preprocessSource` on this path, but
@@ -210,12 +253,7 @@ export function emitSwiftScopeCaptures(
           continue;
         }
       }
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -281,12 +319,7 @@ export function emitSwiftScopeCaptures(
       const span = `${navNode.startIndex}-${navNode.endIndex}`;
       if (seenReadSpans.has(span)) continue;
       seenReadSpans.add(span);
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -378,12 +411,7 @@ export function emitSwiftScopeCaptures(
           );
         }
       }
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -454,12 +482,7 @@ export function emitSwiftScopeCaptures(
       }
     }
 
-    // Structural receiver chain for a call whose receiver is itself an
-    // expression, so resolution can type it by folding over structure
-    // instead of re-parsing the receiver's source text. Self-gating: a
-    // non-call match, an absent receiver, or a chain with no nameable base
-    // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
 
@@ -471,7 +494,17 @@ export function emitSwiftScopeCaptures(
   // legacy heritage-capture leg (removed in #942), which the worker pipeline
   // drops for registry-primary languages (issue #1951).
   out.push(...synthesizeSwiftInheritanceReferences(tree.rootNode));
+  const wrappers = collectSwiftWrapperFacts(
+    tree.rootNode,
+    filePath,
+    out,
+    sourceMeta?.originalText ?? sourceText,
+  );
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, SWIFT_CALLABLE_CAPTURE_OPTIONS));
+  // What this file declares and uses, for narrowing persisted `import` edges.
+  // A side effect read back by `collectSwiftCaptureSideChannel`; captures
+  // unchanged.
+  recordSwiftNameFacts(filePath, tree.rootNode, wrappers);
 
   return out;
 }

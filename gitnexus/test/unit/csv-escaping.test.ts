@@ -174,6 +174,22 @@ describe('graph identity CSV fidelity', () => {
       expect(escapeCSVField(id)).toBe(`"${id}"`);
     },
   );
+
+  it('names the rejected character and its offset when it lies past the sample', () => {
+    const id = `Method:chrono.h:${'a'.repeat(130)},\r\n    Char>.formatter`;
+    expect(() => assertValidGraphNodeId(id, 'Graph COPY')).toThrow(
+      `; U+000D at offset ${id.indexOf('\r')} of ${id.length})`,
+    );
+  });
+
+  it('adds no character detail for an empty or non-string id', () => {
+    expect(() => assertValidGraphNodeId(' ', 'Graph COPY')).toThrow(
+      'Graph COPY: invalid graph node ID (" "). Index integrity',
+    );
+    expect(() => assertValidGraphNodeId(42, 'Graph COPY')).toThrow(
+      'Graph COPY: invalid graph node ID (number). Index integrity',
+    );
+  });
 });
 
 // ─── isBinaryContent ─────────────────────────────────────────────────

@@ -29,6 +29,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import type { UnresolvedReceiverSummary } from '../core/ingestion/scope-resolution/unresolved-receivers.js';
+import type { CompetingBindingDropSummary } from '../core/ingestion/scope-resolution/competing-binding-drops.js';
 import type { UnresolvedOverloadSummary } from '../core/ingestion/scope-resolution/unresolved-overloads.js';
 import type { NameFallbackSummary } from '../core/ingestion/scope-resolution/name-fallback-summary.js';
 import type { UndecidedSatisfactionSummary } from '../core/ingestion/scope-resolution/undecided-satisfaction.js';
@@ -394,6 +395,24 @@ export interface RepoMeta {
    */
   unresolvedReceiverMembers?: UnresolvedReceiverSummary;
   /**
+   * Names whose free calls were DROPPED because the name's bindings compete
+   * (e.g. an import with a `try/except ImportError` fallback) and the provider
+   * declined to pick one. The missing edge is intended; this record is what
+   * lets `impact()` / `context()` report `epistemic: 'lower-bound'` instead of
+   * an exact zero when the queried symbol's name — or, for an upstream
+   * `impact()` walk, the name of any node whose callers it expanded — appears
+   * here.
+   *
+   * Keyed by name for the same reason as `unresolvedReceiverMembers`, and kept
+   * separate from it because the cause, and so the note, differs. It also
+   * counts the drops outside test files on their own, which `impact()` reads
+   * unless `includeTests` is set. Every run writes it: a complete empty
+   * summary certifies that nothing was dropped, while absence (an older
+   * index), invalid metadata, or `complete: false` reads as unverified.
+   * Type-only import, as above.
+   */
+  competingBindingDrops?: CompetingBindingDropSummary;
+  /**
    * Final unresolved overload/implementation call sites, attributed by public
    * candidate, caller and declaring-owner identity. A complete empty summary
    * certifies measured-clean coverage; absence or invalid metadata is unverified.
@@ -472,6 +491,8 @@ export interface RepoMeta {
      */
     includeDotDirs?: string[];
     dirtyPaths?: string[];
+    /** Digest of the input scan's non-managed paths, before hashing or parsing. */
+    scannedPathDigest?: string;
   };
   /**
    * Set when a run finished but the persisted edge count came back far short
@@ -578,6 +599,8 @@ export interface RepoMeta {
     dimensions: number;
     /** `local` or a secret-free SHA-256 fingerprint of the HTTP endpoint identity. */
     provider: string;
+    /** Local runtime validation provenance; absent on pre-validation indexes. */
+    runtimeVersion?: string;
     /**
      * Which situation wrote this marker. Absent ≡ `'interrupted'`, so markers
      * written by older versions keep the stricter behavior.

@@ -15,6 +15,15 @@ This project uses the [PolyForm Noncommercial License 1.0.0](https://polyformpro
 
 **Prerequisites:** Node.js — `gitnexus/` requires `^22.18.0 || >=24.11.0` and `gitnexus-web/` requires `^20.19.0 || >=22.12.0` (enforced via the `engines` field in each package). Use `nvm install` to match the local version.
 
+One unit test (`gitnexus/test/unit/publish-rc-guard.test.ts`) also spawns a
+real `bash` to exercise the release-subject regex under `nocasematch`
+semantics. On Linux and macOS the PATH `bash` is used as-is. On Windows the
+test probes Git for Windows' `bash.exe` (both the Program Files and the
+per-user install) before falling back to the PATH entry, because the PATH
+`bash` is frequently the WSL launcher. The suite skips with an explicit
+message when no suitable bash is found; point `GITNEXUS_TEST_BASH` at a
+specific executable to override discovery.
+
 1. Clone the repository.
 2. **CLI / MCP package:** `cd gitnexus && npm install && npm run build`
    `prepare` / `scripts/build.js` compiles `gitnexus-shared` with
@@ -152,15 +161,25 @@ own compatibility rules. Preserve those checks when changing a format.
 
 ## SonarQube Cloud and test coverage
 
-SonarQube Cloud Automatic Analysis starts on pushes to `main` and on pull requests, including forks and documentation changes. Sonar's GitHub App publishes **SonarCloud Code Analysis**. CI Gate verifies the project, PR number, and head commit. On PRs targeting the GitNexus default branch, it also verifies that GitHub requires the check from Sonar's app. These lookups use read-only GitHub access. PR jobs need no Sonar credential. SpotBugs checks the Java conformance tools separately because their source layout falls outside Sonar's automatic Java build.
+GitHub Actions runs the SonarQube Cloud scanner on pushes to `main` and on every pull request, including forks and documentation changes. Sonar's GitHub App publishes **SonarCloud Code Analysis**. CI Gate verifies the project, PR number, and head commit. On PRs targeting the GitNexus default branch, it also verifies that GitHub requires the check from Sonar's app. These lookups use read-only GitHub access. SpotBugs checks the Java conformance tools separately because Sonar analyses them without compiled classes.
 
-GitHub Actions enforces the selected packages' Vitest thresholds and an 80% changed-code coverage threshold across the instrumented CLI and web sources. PRs publish the available package-relative reports in the **lcov** artifact, including when a threshold fails. Releases publish their reports in **coverage-reports**.
+The scanner authenticates without a stored token. `SonarSource/sonarqube-auth-action` exchanges the run's OIDC token for an analysis token that Sonar issues for this project and expires after 30 minutes. Do not add a `SONAR_TOKEN` secret. [Secretless analysis](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/ci-based-analysis/secretless-analysis)
 
-**Keep the migration PR in draft until all three checks below pass.**
+| Workflow                 | Runs on                                 | Role                                                                                           |
+| ------------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `sonarqube-analysis.yml` | `pull_request`, `push` to `main`        | Scans branches of this repository and `main`. For a fork it only completes.                    |
+| `sonarqube-fork.yml`     | `workflow_run` after the workflow above | Scans a fork's pull request from the default branch, where an OIDC token is available.         |
+| `sonarqube.yml`          | called by both                          | The scan job. It reads the analysed revision as data and installs, builds and runs none of it. |
 
-1. Verify that the Actions coverage job passes a change at 80%, fails one below 80%, and retains the LCOV artifact on failure. Use at least 20 changed production lines for each case. A Sonar administrator can then assign GitNexus a project-specific copy of its quality gate with the coverage condition removed. Preserve its static-analysis conditions and the organization's default gate. [Quality gate settings](https://docs.sonarsource.com/sonarqube-cloud/standards/managing-quality-gates/managing-custom-quality-gates)
-2. In SonarQube Cloud, apply the analysis scope below and enable **Automatic Analysis**. On a fork PR that changes only documentation, push a commit, then confirm **SonarCloud Code Analysis** succeeds on that exact SHA and links to that PR in the GitNexus Sonar project. Check the migration PR's current head as well. The old CI scanner can fail during this switch because Sonar accepts one analysis method per project. [GitNexus analysis settings](https://sonarcloud.io/project/analysis_method?id=abhigyanpatwari_GitNexus) · [Automatic Analysis documentation](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/automatic-analysis)
-3. After the app has posted its first successful check, a GitHub repository administrator must add **SonarCloud Code Analysis** to the existing `main` ruleset with **SonarQube Cloud** as its expected source (GitHub App ID `12526`). Keep the other required checks. This lets GitHub enforce Sonar's result even on a PR that edits CI Gate. Confirm the following read-only command prints `true` and succeeds. [Main branch ruleset](https://github.com/abhigyanpatwari/GitNexus/rules/16106945)
+GitHub does not give a fork's `pull_request` run an OIDC token. A fork PR is therefore analysed after its **SonarQube** run completes, which for a first-time contributor is after a maintainer approves the run. `sonarqube-fork.yml` resolves the pull request from `workflow_run.head_repository`, `head_branch` and `head_sha`, skips a head that has moved, and takes `sonar-project.properties` from the default branch. `actions/checkout` refuses fork pull request code in a `workflow_run` job by default; the scan job's checkout sets `allow-unsafe-pr-checkout` for that caller only, which is acceptable because the job never executes what it checks out. The scan fails on a symbolic link that resolves outside the checkout, because the scanner uploads what it reads. A fork PR opened before these workflows reached `main` has no **SonarQube** run yet: it is analysed on its next push, branch update or reopen.
+
+GitHub Actions enforces the selected packages' Vitest thresholds and an 80% changed-code coverage threshold across the instrumented CLI and web sources. PRs publish the available package-relative reports in the **lcov** artifact, including when a threshold fails. Releases publish their reports in **coverage-reports**. Sonar imports no coverage report, and the project's quality gate has no coverage condition.
+
+### Settings outside this repository
+
+1. In SonarQube Cloud, **Automatic Analysis** stays off for the project. Sonar accepts one analysis method per project, and Automatic Analysis runs out of memory on this repository. [GitNexus analysis settings](https://sonarcloud.io/project/analysis_method?id=abhigyanpatwari_GitNexus)
+2. A Sonar organization administrator enables **Secretless analysis for GitHub Actions** under Organization settings → Analysis. "Access denied" in the **Authenticate to SonarQube Cloud** step means it is off.
+3. The `main` ruleset requires **SonarCloud Code Analysis** with **SonarQube Cloud** as its expected source (GitHub App ID `12526`). This lets GitHub enforce Sonar's result even on a PR that edits CI Gate. The following read-only command prints `true`. [Main branch ruleset](https://github.com/abhigyanpatwari/GitNexus/rules/16106945)
 
 ```bash
 gh api repos/abhigyanpatwari/GitNexus/rules/branches/main --paginate --slurp |
@@ -168,67 +187,9 @@ gh api repos/abhigyanpatwari/GitNexus/rules/branches/main --paginate --slurp |
              .context == "SonarCloud Code Analysis" and .integration_id == 12526)'
 ```
 
-To finish retiring GitHub Actions access to Sonar, revoke the old GitNexus analysis tokens in SonarQube Cloud and remove their GitHub copies. Ask the Sonar organization administrator to disable **Secretless analysis for GitHub Actions**. If other projects use this organization-wide exchange, coordinate their migration first. Until the administrator closes the exchange, removing the scanner from this repository does not revoke its eligibility to request an analysis token. [SonarSource authentication prerequisites](https://github.com/SonarSource/sonarqube-auth-action#1-prerequisites)
+### Analysis scope
 
-<details>
-<summary>Project settings for source files, tests and duplication</summary>
-
-Automatic Analysis reads `.sonarcloud.properties` from the default branch. Both roots are `.` because GitNexus has dedicated test directories and also keeps tests beside production code. The file sets UTF-8 encoding. Set the patterns below in **Administration → General Settings → Analysis Scope** before merging the file into the default branch. Enter each pattern separately. Sonar automatically subtracts files matching **Test File Inclusions** from the source scope. [SonarQube Cloud analysis scope](https://docs.sonarsource.com/sonarqube-cloud/managing-your-projects/project-analysis/setting-analysis-scope/excluding-files-based-on-patterns)
-
-**Test File Inclusions**
-
-```text
-**/test/**
-**/tests/**
-gitnexus-web/e2e/**
-**/*.test.*
-**/*.spec.*
-**/test_*.py
-```
-
-**Test File Exclusions**
-
-```text
-**/fixtures/**
-**/__snapshots__/**
-.history/**
-```
-
-**Source File Exclusions**
-
-```text
-**/fixtures/**
-**/__snapshots__/**
-gitnexus/vendor/tree-sitter-*/src/**
-gitnexus/vendor/tree-sitter-*/grammar.js
-gitnexus/vendor/tree-sitter-*/bindings/node/binding.cc
-gitnexus/vendor/**/prebuilds/**
-gitnexus/vendor/**/*.wasm
-gitnexus/prebuilds/**
-gitnexus/vendor/leiden/**
-gitnexus-web/src/vendor/leiden/*.js
-gitnexus/bench/**/results/**
-Documentation/docs-asset/*.png
-.history/**
-```
-
-**Duplication Exclusions**
-
-```text
-**/test/**
-**/tests/**
-gitnexus-web/e2e/**
-**/*.test.*
-**/*.spec.*
-**/test_*.py
-gitnexus-cursor-integration/hooks/hook-lock.cjs
-gitnexus-cursor-integration/hooks/registry-query.cjs
-gitnexus-factory-plugin/hooks/hook-lock.js
-gitnexus-factory-plugin/hooks/registry-query.cjs
-gitnexus-factory-plugin/hooks/hook-db-lock-probe.cjs
-```
-
-</details>
+`sonar-project.properties` holds the scope for source files, tests and duplication. A value there replaces the same setting under **Administration → General Settings → Analysis Scope**, so change the file, not the project settings. Both roots are `.` because GitNexus has dedicated test directories and also keeps tests beside production code. Every pattern in `sonar.test.inclusions` is repeated in `sonar.exclusions`, which keeps a file out of the source set once it is a test. A PR from a branch of this repository is scanned with its own copy of the file, so a scope change shows its effect before it merges.
 
 ## GitHub Actions — Concurrency Convention
 

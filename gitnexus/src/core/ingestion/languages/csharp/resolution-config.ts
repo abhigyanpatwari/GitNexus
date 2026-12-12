@@ -11,18 +11,27 @@ import {
   csharpScanToEvidence,
   type CSharpProjectConfig,
   type CSharpNamespaceEvidence,
-} from '../../language-config.js';
+  type SourceUsingEvidence,
+} from './project-scan.js';
 import {
   loadRazorViewComponentConfig,
   type RazorViewComponentConfig,
 } from './razor-view-components.js';
+import {
+  loadCsharpConstructorProjects,
+  type CsharpConstructorProjects,
+} from './constructor-projects.js';
 
 export interface CsharpResolutionConfig {
+  /** Physical source files seen by the scan, including files omitted by the index. */
+  readonly sources?: ReadonlyMap<string, SourceUsingEvidence>;
   readonly csharpConfigs: readonly CSharpProjectConfig[];
   /** In-repo declared-namespace evidence gating suffix-fallback resolution (#1881). */
   readonly namespaces?: CSharpNamespaceEvidence;
   /** Razor views scanned for ASP.NET ViewComponent invocation conventions. */
   readonly razorViewComponents?: RazorViewComponentConfig;
+  /** Source-project ownership and statically known assembly reference aliases. */
+  readonly constructorProjects?: CsharpConstructorProjects;
 }
 
 export async function loadCsharpResolutionConfig(
@@ -35,6 +44,13 @@ export async function loadCsharpResolutionConfig(
   return {
     csharpConfigs: scan.configs,
     namespaces: csharpScanToEvidence(scan),
+    sources: scan.sources,
     razorViewComponents,
+    constructorProjects: await loadCsharpConstructorProjects(
+      repoRoot,
+      scan.configs,
+      scan.truncated,
+      scan.sources,
+    ),
   };
 }

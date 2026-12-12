@@ -180,3 +180,88 @@ describe('handleFileRequest — security wiring', () => {
     expect(body.error).toBe('Path traversal denied');
   });
 });
+
+describe('handleFileRequest — line range (#4386)', () => {
+  // Five lines, no trailing newline: indices 0..4.
+  const FIVE = 'l0\nl1\nl2\nl3\nl4';
+
+  beforeAll(async () => {
+    await fs.writeFile(path.join(tmpRoot, 'five.txt'), FIVE, 'utf-8');
+  });
+
+  it('serves an inclusive 0-based slice', async () => {
+    const { status, body } = await invoke({ path: 'five.txt', startLine: '1', endLine: '2' });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: 'l1\nl2', startLine: 1, endLine: 2, totalLines: 5 });
+  });
+
+  it('serves from startLine to the end when endLine is omitted', async () => {
+    const { status, body } = await invoke({ path: 'five.txt', startLine: '3' });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: 'l3\nl4', startLine: 3, endLine: 4, totalLines: 5 });
+  });
+
+  it('serves from line 0 when only endLine is given', async () => {
+    const { status, body } = await invoke({ path: 'five.txt', endLine: '1' });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: 'l0\nl1', startLine: 0, endLine: 1, totalLines: 5 });
+  });
+
+  it('accepts a single-line range (startLine === endLine)', async () => {
+    const { body } = await invoke({ path: 'five.txt', startLine: '2', endLine: '2' });
+    expect(body).toEqual({ content: 'l2', startLine: 2, endLine: 2, totalLines: 5 });
+  });
+
+  it('clamps an endLine past the end of the file', async () => {
+    const { status, body } = await invoke({ path: 'five.txt', startLine: '3', endLine: '99' });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: 'l3\nl4', startLine: 3, endLine: 4, totalLines: 5 });
+  });
+
+  it('accepts endLine = Number.MAX_SAFE_INTEGER and clamps it', async () => {
+    const { status, body } = await invoke({
+      path: 'five.txt',
+      startLine: '4',
+      endLine: String(Number.MAX_SAFE_INTEGER),
+    });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: 'l4', startLine: 4, endLine: 4, totalLines: 5 });
+  });
+
+  it('returns an empty range with consistent metadata when startLine is past the end', async () => {
+    // A file edited since indexing can make the web UI ask for lines that no
+    // longer exist; that stays a 200, reported as an empty inclusive range.
+    const { status, body } = await invoke({ path: 'five.txt', startLine: '9' });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: '', startLine: 9, endLine: 8, totalLines: 5 });
+  });
+
+  it.each([
+    ['startLine', { startLine: '-1' }],
+    ['startLine', { startLine: 'abc' }],
+    ['startLine', { startLine: '1.5', endLine: '2' }],
+    ['startLine', { startLine: '1e3' }],
+    ['startLine', { startLine: '' }],
+    ['endLine', { startLine: '0', endLine: '-2' }],
+    ['endLine', { endLine: '0x10' }],
+    ['endLine', { startLine: '0', endLine: ['1', '2'] }],
+    // Past Number.MAX_SAFE_INTEGER: would round, or become Infinity → null.
+    ['endLine', { startLine: '0', endLine: '9007199254740992' }],
+    ['startLine', { startLine: '9'.repeat(400) }],
+  ])('returns 400 naming %s for %j', async (name, range) => {
+    const { status, body } = await invoke({ path: 'five.txt', ...range });
+    expect(status).toBe(400);
+    expect(body.error).toContain(`"${name}"`);
+  });
+
+  it('returns 400 when endLine is before startLine', async () => {
+    const { status, body } = await invoke({ path: 'five.txt', startLine: '3', endLine: '1' });
+    expect(status).toBe(400);
+    expect(body.error).toBe('Parameter "endLine" must be greater than or equal to "startLine"');
+  });
+
+  it('keeps traversal rejection ahead of range validation', async () => {
+    const { status } = await invoke({ path: '../escape.txt', startLine: 'abc' });
+    expect(status).toBe(403);
+  });
+});

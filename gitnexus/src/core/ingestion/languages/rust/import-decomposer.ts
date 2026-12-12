@@ -80,10 +80,8 @@ function decomposeUseArgument(
       return decomposeUseList(node, prefixPath, isReexport, anchor);
     }
 
-    case 'use_wildcard': {
-      const wcPath = buildWildcardPath(node);
-      return [makeImportCapture(anchor, 'wildcard', joinPaths(prefixPath, wcPath), '*', undefined)];
-    }
+    case 'use_wildcard':
+      return [wildcardImportCapture(node, prefixPath, isReexport, anchor)];
 
     case 'use_as_clause': {
       const pathChild = node.childForFieldName('path');
@@ -120,6 +118,27 @@ function decomposeUseArgument(
     default:
       return [];
   }
+}
+
+/**
+ * Kind stays `wildcard` for every glob (several readers match on it); only
+ * `pub use …::*` republishes its names, so that fact rides beside it.
+ */
+function wildcardImportCapture(
+  node: SyntaxNode,
+  prefixPath: string,
+  isReexport: boolean,
+  anchor: SyntaxNode,
+): CaptureMatch {
+  const capture = makeImportCapture(
+    anchor,
+    'wildcard',
+    joinPaths(prefixPath, buildWildcardPath(node)),
+    '*',
+    undefined,
+  );
+  if (!isReexport) return capture;
+  return { ...capture, '@import.reexport': syntheticCapture('@import.reexport', anchor, 'pub') };
 }
 
 function decomposeUseList(

@@ -26,6 +26,7 @@ import type {
 import { logger } from '../logger.js';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveEmbeddingConfig } from './config.js';
+import { EMBEDDING_PROBE_TIMEOUT_MS } from './embedding-probe-timeout.js';
 
 export type ForkImpl = (
   modulePath: string,
@@ -128,12 +129,22 @@ const childEnv = (configPinned = false): NodeJS.ProcessEnv => {
 /** Parent timer starts before `child.send()`; child starts each download timeout after IPC. */
 export const SIDECAR_INIT_IPC_SLACK_MS = 10_000;
 
-export const sidecarInitTimeoutMs = (): number => {
+export const sidecarInitTimeoutMs = (
+  requestedDevice: EmbeddingConfig['device'] = 'auto',
+): number => {
   const perAttempt = resolveHfEnvTimeoutMs();
   const attempts = resolveHfEnvMaxAttempts();
   // Child retries use exponential waits between attempts (HF_BASE_DELAY_MS * 2^i).
   const backoffMs = attempts > 1 ? HF_BASE_DELAY_MS * (2 ** (attempts - 1) - 1) : 0;
-  return perAttempt * attempts + backoffMs + SIDECAR_INIT_IPC_SLACK_MS;
+  const downloadBudget = perAttempt * attempts + backoffMs;
+  // GPU init may load the candidate, its CPU reference, then a fresh CPU
+  // fallback if reference inference fails. Include both sequential probes.
+  const validateGpu = requestedDevice !== 'cpu' && requestedDevice !== 'wasm';
+  return (
+    downloadBudget * (validateGpu ? 3 : 1) +
+    (validateGpu ? 2 * EMBEDDING_PROBE_TIMEOUT_MS : 0) +
+    SIDECAR_INIT_IPC_SLACK_MS
+  );
 };
 
 export const sidecarEmbedTimeoutMs = (): number => {
@@ -179,9 +190,13 @@ const attachChild = (proc: ChildProcess): void => {
     logger.debug({ sidecar: true }, String(chunk).trimEnd());
   });
   proc.on('message', (msg: SidecarResponse) => {
-    if (msg.type !== 'progress' && physicalRequests.get(msg.id) === proc)
+    if (msg.type !== 'progress' && msg.type !== 'warning' && physicalRequests.get(msg.id) === proc)
       physicalRequests.delete(msg.id);
     if (child !== proc) return;
+    if (msg.type === 'warning') {
+      if (pending.has(msg.id)) logger.warn({ sidecar: true }, msg.message);
+      return;
+    }
     if (msg.type === 'progress') {
       progressSink?.({
         status: msg.status,
@@ -388,9 +403,19 @@ const spawnAndInit = async (options?: EnsureSidecarOptions): Promise<void> => {
         embeddingConfig: persisted.embeddingConfig,
         forceDevice: persisted.forceDevice,
       },
-      sidecarInitTimeoutMs(),
+      sidecarInitTimeoutMs(persisted.forceDevice ?? persisted.embeddingConfig.device),
     );
-    if (response.type === 'error') throw new Error(response.message);
+    if (response.type === 'error') {
+      // A failed probe may still be inside ONNX. Confirm process exit before
+      // rejecting init, so a subsequent attempt cannot overlap that session.
+      try {
+        await reapEmbeddingSidecarAndWait(5_000, { requireExit: true });
+      } catch (cleanupError) {
+        localUnavailable = true;
+        throw cleanupError;
+      }
+      throw new Error(response.message);
+    }
     if (response.type !== 'ready') {
       throw new Error(`Unexpected sidecar response: ${response.type}`);
     }
@@ -406,7 +431,14 @@ const spawnAndInit = async (options?: EnsureSidecarOptions): Promise<void> => {
 };
 
 const rejectConflictingForceDevice = (forceDevice?: EmbeddingSidecarDevice): void => {
-  if (forceDevice && forceDevice !== device) {
+  // A validated CPU fallback still fulfils the original GPU request. Repeating
+  // that request must not be mistaken for switching an already warm sidecar.
+  // The child honours forceDevice first, then the configured device.
+  const isCpuFallback =
+    device === 'cpu' &&
+    (forceDevice === 'dml' || forceDevice === 'cuda') &&
+    forceDevice === (lastInitOptions?.forceDevice ?? lastInitOptions?.embeddingConfig?.device);
+  if (forceDevice && forceDevice !== device && !isCpuFallback) {
     throw new Error(
       `Embedding sidecar already initialized on ${device}; cannot switch to ${forceDevice}`,
     );

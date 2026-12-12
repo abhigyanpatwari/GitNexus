@@ -74,6 +74,7 @@ export type {
 } from './scope-resolution/types.js';
 
 // Evidence + tie-break constants (RFC Appendix A, Appendix B)
+export { EdgeConfidence } from './scope-resolution/edge-confidence.js';
 export { EvidenceWeights, typeBindingWeightAtDepth } from './scope-resolution/evidence-weights.js';
 export { ORIGIN_PRIORITY } from './scope-resolution/origin-priority.js';
 export type { OriginForTieBreak } from './scope-resolution/origin-priority.js';
@@ -145,16 +146,20 @@ export { createGroupedImportVisibility } from './scope-resolution/import-groups.
 export {
   createEagerImportVisibility,
   importTargetDirectory,
+  importEdgeFiles,
+  importEdgeNamesFiles,
   isSelectableImport,
 } from './scope-resolution/import-visibility.js';
 export type {
   FinalizeInput,
   FinalizeFile,
   FinalizeHooks,
+  ImportItem,
   FinalizeOutput,
   FinalizedScc,
   FinalizeStats,
   AmbiguousWildcardExport,
+  GroupedImportKind,
 } from './scope-resolution/finalize-algorithm.js';
 
 // Scope-aware registries + 7-step lookup (RFC §4; Ring 2 SHARED #917)

@@ -425,6 +425,104 @@ describe('analysis resource admission', () => {
   );
 });
 
+describe('vector pool budget scaling', () => {
+  const largeHost = {
+    effectiveMemoryBytes: 96_384 * MIB,
+    availableCpus: 24,
+    modelMemoryMb: 0,
+    includeParsing: false,
+  };
+
+  it('keeps the 4 GiB pool at the 32768 MiB boundary', () => {
+    const budget = resolveAnalysisResourceBudget({ ...largeHost, totalMb: 32768 });
+    expect(budget.embedding.vectorPoolBytes).toBe(4096 * MIB);
+  });
+
+  it('grows the vector pool when the budget grows past the boundary', () => {
+    const budget = resolveAnalysisResourceBudget({ ...largeHost, totalMb: 60000 });
+    expect(budget.embedding.vectorPoolBytes).toBe(7500 * MIB);
+    expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(4096 * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+
+  it('leaves automatic pool sizing unchanged on a large host', () => {
+    // Automatic admission must not change when no --resource-budget is given:
+    // a 64 GiB host still caps the pool at 4096 MiB, as on the base commit.
+    const host = {
+      effectiveMemoryBytes: 65_536 * MIB,
+      availableCpus: 24,
+      modelMemoryMb: 0,
+      includeParsing: false,
+    };
+    const automatic = resolveAnalysisResourceBudget(host);
+    expect(automatic.automatic).toBe(true);
+    expect(automatic.embedding.vectorPoolBytes).toBe(4096 * MIB);
+  });
+
+  it('admits an explicit budget for a non-embedding run without charging the vector pool', () => {
+    // Reported from a 96,384 MiB host: 60,000 MiB explicit budget with a
+    // 42,000 MiB pinned heap was admitted before the explicit vector pool
+    // landed. A run that never embeds must not reserve pool, model or queue.
+    const input = {
+      effectiveMemoryBytes: 96_384 * MIB,
+      availableCpus: 24,
+      totalMb: 60_000,
+      mainHeapMb: 42_000,
+      modelMemoryMb: 0,
+      includeEmbeddings: false,
+    };
+    const budget = resolveAnalysisResourceBudget(input);
+    expect(budget.mainHeapMb).toBe(42_000);
+    expect(budget.automatic).toBe(false);
+    expect(budget.embedding.vectorPoolBytes).toBe(0);
+    expect(budget.embedding.modelBytes).toBe(0);
+    expect(budget.embedding.queueBytes).toBe(0);
+    expect(budget.embedding.reservedBytes).toBe(0);
+    expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+    // The same heap is still correctly rejected when the run does embed.
+    expect(() => resolveAnalysisResourceBudget({ ...input, includeEmbeddings: true })).toThrow(
+      'cannot admit',
+    );
+  });
+
+  it.each([
+    ['local', 2048],
+    ['HTTP', 0],
+  ])('keeps the vector pool reservation for %s embeddings', (_name, modelMemoryMb) => {
+    const budget = resolveAnalysisResourceBudget({
+      effectiveMemoryBytes: 96_384 * MIB,
+      availableCpus: 24,
+      totalMb: 60_000,
+      mainHeapMb: 30_000,
+      modelMemoryMb,
+      includeEmbeddings: true,
+    });
+    expect(budget.embedding.vectorPoolBytes).toBe(7_500 * MIB);
+    expect(budget.embedding.modelBytes).toBe(modelMemoryMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeGreaterThan(budget.mainHeapMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+
+  it.each([true, false])(
+    'admits a pinned 33000 MiB main heap under automatic sizing (includeEmbeddings: %s), as on the base',
+    (includeEmbeddings) => {
+      // The first version of the explicit-scaling fix removed the 4096 MiB pool
+      // ceiling from automatic sizing too, pushing the fixed allocations past
+      // the pinned main heap. A run that may embed keeps that ceiling; one that
+      // cannot embed charges no vector pool at all.
+      const budget = resolveAnalysisResourceBudget({
+        effectiveMemoryBytes: 65_536 * MIB,
+        availableCpus: 24,
+        mainHeapMb: 33000,
+        modelMemoryMb: 0,
+        includeEmbeddings,
+      });
+      expect(budget.mainHeapMb).toBe(33000);
+      expect(budget.embedding.vectorPoolBytes).toBe(includeEmbeddings ? 4096 * MIB : 0);
+    },
+  );
+});
+
 describe('embedding payload accounting', () => {
   it('accounts an active payload and prefetch together, with a stable peak', () => {
     const budget = new EmbeddingByteBudget(1024);

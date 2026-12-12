@@ -133,6 +133,11 @@ export const zhCN = {
   'tool.detectChanges.keywordCoverage': '调用兼容性检查不完整：{{examples}}',
   'tool.detectChanges.unmappedSource':
     '变更源码文件未映射到符号：{{files}}。请重建索引并检查 diff；仅重试可能无法解决符号缺失或源码范围不匹配。',
+  'tool.detectChanges.omittedUntracked':
+    '相对 HEAD 无已跟踪变更。scope "all" 只覆盖已跟踪路径；未跟踪的源码文件不在此 diff 中（请先暂存或单独审查）：{{files}}。',
+  'tool.detectChanges.omittedUntrackedScope':
+    'scope "all" 只覆盖已跟踪路径；未跟踪的源码文件不在此 diff 中（请先暂存或单独审查）：{{files}}。',
+  'tool.detectChanges.untrackedProbeFailed': '无法列出未跟踪的源码文件（git status 失败）。',
   'tool.detectChanges.truncated':
     '列表已截断：一个或多个结果列表未完整显示。计数涵盖全部已观测结果。',
   'tool.detectChanges.truncatedDegraded':
@@ -341,6 +346,8 @@ export const zhCN = {
   'help.option.wiki.timeout': 'LLM 请求超时时间（秒，默认：禁用）',
   'help.option.wiki.retries': '每个请求的最大 LLM 重试次数（默认：3）',
   'help.option.wiki.maxCompletionTokens': '每次 LLM 请求的最大 completion token 数（默认：16384）',
+  'help.option.wiki.contextWindow':
+    '用于裁剪 Wiki 提示词的模型上下文窗口大小（token 数，默认：128000）',
   'help.option.wiki.allowInsecureConnection':
     '允许 http:// LLM base URL 使用的精确主机（逗号分隔；推荐使用 HTTPS）',
   'help.option.wiki.gist': '生成后发布 Wiki 为公开 GitHub Gist',

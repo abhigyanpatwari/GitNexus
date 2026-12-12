@@ -16,7 +16,14 @@ import { type GeneratedSkillInfo } from './generated-skill.js';
 import { STANDARD_SKILL_CATALOG } from './standard-skills.js';
 import { isEnoent } from './editor-targets.js';
 import { selectedInstructionFiles, type InstructionFile } from './analyze-options.js';
+import {
+  MCP_REPO_SELECTOR,
+  regressionReviewGuidance,
+  renderToolUsagePolicy,
+} from '../mcp/tool-usage-policy.js';
 import { logger } from '../core/logger.js';
+
+export { markdownSafeBranch } from '../mcp/tool-usage-policy.js';
 
 // ESM equivalent of __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -125,30 +132,6 @@ async function findGroupsContainingRegistryName(registryName: string): Promise<s
   return hits;
 }
 
-/**
- * Strip backticks from a branch name before it is embedded in a Markdown
- * inline-code span (#1996 tri-review P1). validateBranchName already rejects
- * backticks for CLI/config/auto-detect inputs; this is the last-line defense at
- * the generation sink so the embedding is provably safe regardless of caller.
- */
-export function markdownSafeBranch(branch: string): string {
-  return branch.replace(/`/g, '');
-}
-
-function regressionReviewGuidance(
-  defaultBranch: string,
-  runner?: string,
-  mcpRepo?: string,
-): string {
-  const safeBranch = markdownSafeBranch(defaultBranch);
-  const target = JSON.stringify(safeBranch);
-  const cliFallback = runner
-    ? ` or \`${runner} detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .\``
-    : '';
-  const repoArg = mcpRepo === undefined ? '' : `, repo: ${mcpRepo}`;
-  return `For regression review, fetch target branch ${target} from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>"${repoArg}})\`${cliFallback}.`;
-}
-
 /** Options for {@link generateGitNexusContent} (collapsed from positional
  *  params, #2188 review — six `undefined`s to reach `hasPdg` was the smell). */
 export interface GitNexusContentOptions {
@@ -165,15 +148,12 @@ export interface GitNexusContentOptions {
   runnerPath?: string;
   /** Default target branch for the regression-review guidance (#243, #3509).
    *  This is a target hint only: compare scope must receive the exact merge-base
-   *  SHA, never the moving branch tip. The value is embedded inside a
-   *  Markdown inline-code span: validateBranchName rejects backticks upstream,
-   *  and `markdownSafeBranch` strips any remaining backtick here as defense in
-   *  depth, so JSON.stringify's quote/escape handling is sufficient and the
-   *  branch cannot break out of the span (#1996 tri-review P1). */
+   *  SHA, never the moving branch tip. The shared policy quotes the branch
+   *  name in prose after removing backticks with `markdownSafeBranch`. */
   defaultBranch?: string;
-  /** Whether the index was built with `--pdg` (#2086 M6). Gates the pdg_query
-   *  line below — false (default) omits it, so a non-pdg index doesn't advertise
-   *  a tool that only returns a "no PDG layer" note. */
+  /** Whether the index was built with `--pdg` (#2086 M6). Gates the `pdg_query`
+   *  line in the shared policy — false (default) omits it, so a non-pdg index
+   *  doesn't advertise a tool that only returns a "no PDG layer" note. */
   hasPdg?: boolean;
   /** Whether Route nodes may carry Spring Actuator runtime evidence. */
   hasSpringActuator?: boolean;
@@ -189,7 +169,6 @@ function retainedCommunitySkillRows(section: string, noStats?: boolean): string 
     .join('\n');
 }
 
-const MCP_REPO_SELECTOR = '"<repo>"';
 const LEGACY_MCP_PATH_SELECTOR = '"<path>"';
 const LEGACY_MCP_PATH_GUIDANCE = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
 const LEGACY_MCP_REPO_GUIDANCE =
@@ -231,6 +210,9 @@ export function generateGitNexusContent(
         .map((skill) => `| ${skill.agentTableTask} | \`.claude/skills/${skill.name}/SKILL.md\` |`)
         .join('\n');
 
+  // The guide skill is part of that install, so it is named only when skills are present.
+  const guidePointer = skipSkills ? ' are also available' : ': see `gitnexus-guide`';
+
   const tableBody = [standardSkillsRows, generatedRows].filter(Boolean).join('\n');
   const skillsTable = tableBody
     ? `| Task | Read this skill file |
@@ -243,7 +225,6 @@ ${tableBody}`
   // stay under the CLAUDE.md block token budget (#856); the cli skill carries the
   // full bootstrap + npm-11 fallback (`node.target is null` npx install crash).
   const runner = `node ${runnerPath}`;
-  const mcpRepo = MCP_REPO_SELECTOR;
   // Bootstrap names every install-free one-shot rather than the one this machine
   // resolves to: the block is committed, so a host-specific command would make
   // two contributors on different package managers rewrite it at each other on
@@ -273,33 +254,7 @@ This project is indexed by GitNexus as **${projectName}**${noStats ? '' : ` (${s
 > Check staleness.status and branch/lastCommit when present. Re-index only if behind or diverged.
 ${MCP_CHECKOUT_GUIDANCE}
 
-## Always Do
-
-- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream", repo: ${mcpRepo}})\` or \`${runner} impact "symbolName" --direction upstream --repo .\`; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.${
-    hasPdg
-      ? ` For unified PDG impact, add \`mode: "pdg"\` with optional \`line: <N>\` — it returns statement-level \`affectedStatements\` over CDG + REACHING_DEF and inter-procedural symbols in \`interproceduralByDepth\`/\`byDepth\`; no-layer/degraded PDG results are UNKNOWN-risk notes (\`--pdg\` layer). CLI equivalent: \`${runner} impact "symbolName" --direction upstream --mode pdg --line <N> --repo .\`.`
-      : ''
-  }
-- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all", repo: ${mcpRepo}})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` means incomplete; rerun even if zero. ${regressionReviewGuidance(defaultBranch, runner, mcpRepo)}
-- MUST warn on HIGH/CRITICAL \`risk\` pre-edit; never use \`riskSharedAxes\` to waive a HIGH/CRITICAL \`risk\` warning. MCP File omits axes; Graph-RAG expands File.
-- **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** The index may miss plain-object property access, dynamic dispatch, or cross-language calls. Read \`impact\`'s \`riskNote\` and confirm with text search before edits/deletes; zero alone is inconclusive.
-- **MUST use \`query({search_query: "concept", repo: ${mcpRepo}})\` for concepts/flows, \`context({name: "symbolName", repo: ${mcpRepo}})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
-    hasSpringActuator
-      ? '\n- Spring Actuator runtime evidence is enabled. A Route is authoritative only when `runtimeConfirmed === true`; `runtimeSource` is provenance and may also describe conflicts. Snapshot values are never persisted.'
-      : ''
-  }
-- \`explain({target: "fileOrSymbol", repo: ${mcpRepo}})\` shows taint (source→sink; needs \`analyze --pdg\`).${
-    hasPdg
-      ? `\n- For control/data dependence, \`pdg_query({mode: "controls", target: "fileOrSymbol", repo: ${mcpRepo}})\` answers "under what condition does X run?" (CDG, incl. guard clauses) and \`pdg_query({mode: "flows", target, variable, repo: ${mcpRepo}})\` traces "where does variable Y flow?" (REACHING_DEF). \`--pdg\` layer.`
-      : ''
-  }
-
-## Never Do
-
-- NEVER edit code/config/tests without MCP/CLI impact.
-- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis, and never read \`UNKNOWN\` as an all-clear: verify it by other means.
-- NEVER rename symbols with find-and-replace — use \`rename\` with \`dry_run: true\`, review semantic spans and coverage, then apply with \`dry_run: false\` and its \`plan_token\`.
-- NEVER commit before MCP/CLI graph change analysis.
+${renderToolUsagePolicy({ runner, defaultBranch, hasPdg, hasSpringActuator })}
 
 ## Resources
 
@@ -308,13 +263,16 @@ ${MCP_CHECKOUT_GUIDANCE}
 | \`gitnexus://repo/${projectName}/context\` | Overview and index freshness |
 | \`gitnexus://repo/${projectName}/clusters\` | All functional areas |
 | \`gitnexus://repo/${projectName}/processes\` | All execution flows |
-| \`gitnexus://repo/${projectName}/process/{name}\` | Step-by-step execution trace |
+| \`gitnexus://repo/${projectName}/process/{processName}\` | Step-by-step execution trace |
+| \`gitnexus://repo/${projectName}/schema\` | Graph schema for Cypher |
+
+\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs${guidePointer}.
 
 ${
   groupNames && groupNames.length > 0
     ? `## Cross-Repo Groups
 
-This repository is listed under GitNexus **group(s): ${groupNames.join(', ')}** (see \`~/.gitnexus/groups/\`). For cross-repo analysis, use MCP tools \`impact\`, \`query\`, and \`context\` with \`repo\` set to \`@<groupName>\` or \`@<groupName>/<memberPath>\` (paths match keys in that group’s \`group.yaml\`). Use \`group_list\` / \`group_sync\` for membership and sync. From the project root: \`${runner} group list\`, \`${runner} group sync <name>\`, \`${runner} group impact <name> --target <symbol> --repo <group-path>\` (the \`${runnerPath}\` path is repo-root-relative).
+This repository is listed under GitNexus **group(s): ${groupNames.join(', ')}** (see \`~/.gitnexus/groups/\`). For cross-repo analysis, use MCP tools \`impact\`, \`query\`, and \`context\` with \`repo\` set to \`@<groupName>\` or \`@<groupName>/<memberPath>\` (paths match keys in that group’s \`group.yaml\`). Use \`group_list\` / \`group_sync\` for membership and sync. From the project root: \`${runner} group list\`, \`${runner} group sync <name>\`, \`${runner} group impact <name> --target <symbol> --repo <group-path>\` (the \`${runnerPath}\` path is repo-root-relative). **Warning:** \`group sync\` / \`group_sync\` writes the group's contract registry.
 
 `
     : ''

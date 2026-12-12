@@ -68,6 +68,10 @@ const warnLargeFileSkip = (message: string): void => {
 export interface WalkRepositoryOptions {
   /** Capture required metadata before stat/size filtering can omit its inputs. */
   onPathsDiscovered?: (paths: readonly string[]) => Promise<void>;
+  /** Reject incomplete directory enumeration instead of treating it as empty. */
+  failOnEnumerationError?: boolean;
+  /** Reject failed stats for these previously indexed paths, except verified dangling links. */
+  failStatForPaths?: ReadonlySet<string>;
   /**
    * Suppress the operator-facing large-file notice. Set by read-only callers
    * such as `status`, which reuse this scan purely to learn which files the
@@ -110,6 +114,18 @@ const assertWalkRootIsDirectory = async (repoPath: string): Promise<void> => {
   }
 };
 
+// ENOENT from stat alone cannot establish why a discovered entry vanished.
+// A successful lstat confirms the link still exists but stat could not resolve
+// its target. Other errors (or failure to confirm the link) remain incomplete.
+const isDanglingSymlink = async (filePath: string, error: unknown): Promise<boolean> => {
+  if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return false;
+  try {
+    return (await fs.lstat(filePath)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
 export const walkRepositoryPaths = async (
   repoPath: string,
   onProgress?: (current: number, total: number, filePath: string) => void,
@@ -119,6 +135,8 @@ export const walkRepositoryPaths = async (
   const ignoreFilter = await createIgnoreFilter(repoPath);
   const maxFileSizeBytes = options.maxFileSizeBytes ?? getMaxFileSizeBytes();
   const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
+  const requireCompleteEnumeration =
+    options.failOnEnumerationError === true || options.onPathsDiscovered !== undefined;
   let enumerationError: NodeJS.ErrnoException | undefined;
 
   const patterns = indexableGlobPatterns(includeDotDirs);
@@ -137,19 +155,18 @@ export const walkRepositoryPaths = async (
       nodir: true,
       dot: false,
       ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
-      // glob treats unreadable directories as empty. Required metadata must
-      // not silently lose declarations, so retain the first enumeration error.
-      fs:
-        options.onPathsDiscovered === undefined
-          ? undefined
-          : {
-              readdir(directory, readOptions, callback) {
-                readdir(directory, readOptions, (error, entries) => {
-                  if (error && !isAbsentListedRoot(directory, error)) enumerationError ??= error;
-                  callback(error, entries);
-                });
-              },
+      // glob treats unreadable directories as empty. Callers that need complete
+      // enumeration must see the error instead of interpreting omitted paths.
+      fs: !requireCompleteEnumeration
+        ? undefined
+        : {
+            readdir(directory, readOptions, callback) {
+              readdir(directory, readOptions, (error, entries) => {
+                if (error && !isAbsentListedRoot(directory, error)) enumerationError ??= error;
+                callback(error, entries);
+              });
             },
+          },
     })
   ).map((filePath) => filePath.replace(/\\/g, '/'));
   if (enumerationError !== undefined) throw enumerationError;
@@ -168,7 +185,16 @@ export const walkRepositoryPaths = async (
     const results = await Promise.allSettled(
       batch.map(async (relativePath) => {
         const fullPath = path.join(repoPath, relativePath);
-        const stat = await fs.stat(fullPath);
+        const stat = await fs.stat(fullPath).catch(async (error: unknown) => {
+          if (
+            options.failStatForPaths?.has(relativePath) &&
+            (await isDanglingSymlink(fullPath, error))
+          ) {
+            return null;
+          }
+          throw error;
+        });
+        if (stat === null) return null;
         // glob's nodir still returns symlinks to directories. Follow the same
         // target that hashing reads, retaining file symlinks but no directories
         // or special files that cannot belong to the indexed coverage set.
@@ -186,13 +212,17 @@ export const walkRepositoryPaths = async (
       }),
     );
 
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected' && options.failStatForPaths?.has(batch[index])) {
+        // A failed stat is not evidence that an unverified path left coverage.
+        throw result.reason;
+      }
       processed++;
       if (result.status === 'fulfilled' && result.value !== null) {
         entries.push(result.value);
         onProgress?.(processed, filtered.length, result.value.path);
       } else {
-        onProgress?.(processed, filtered.length, batch[results.indexOf(result)]);
+        onProgress?.(processed, filtered.length, batch[index]);
       }
     }
   }

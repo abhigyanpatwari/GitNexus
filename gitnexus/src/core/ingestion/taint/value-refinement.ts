@@ -12,7 +12,65 @@ export type ValueExpression =
   | { readonly kind: 'literal'; readonly value: string }
   | { readonly kind: 'concat'; readonly parts: readonly ValueExpression[] };
 
+/** A possible mutation of a slot on a binding. An absent key can affect any slot. */
+export interface BarrierWrite {
+  readonly binding: number;
+  readonly property?: string;
+  /** Further slots down to the actual write. A dynamic subscript is null. */
+  readonly tail?: BarrierPath;
+  /**
+   * Not a write to the named slot but to anything reachable below the object it
+   * holds, such as a callee mutating through a shallow copy of a container. The
+   * path always names at least one slot.
+   */
+  readonly inside?: true;
+  readonly end: number;
+}
+
+export type BarrierPath = readonly (string | null)[];
+
+export interface BarrierAliasAccess {
+  readonly path: BarrierPath;
+  /** A slot of the target holds this value: the named one, or an unknown one when null. */
+  readonly targetProperty?: string | null;
+  /**
+   * The value is not the slot itself but lies at an unknown depth below it, or below the
+   * target when no slot is named: a wrapper literal, a call result. Any leading part of
+   * a read through the target may be the walk down to it.
+   */
+  readonly reaches?: true;
+  /** With `reaches`: the value may also lie inside the source, as an element a call picks out of it. */
+  readonly within?: true;
+  /**
+   * Not the initializer of the target but a store into it (`target.k = v`, `target.push(v)`),
+   * which no statement defining the target carries. It counts wherever it stands.
+   */
+  readonly store?: true;
+  /** Present for a shallow copy. Later initializers override the listed source slots. */
+  readonly copiedExcept?: readonly string[];
+}
+
+/** A two-element pair copies the source binding. The optional access describes member aliases. */
+export type BarrierAlias = readonly [target: number, source: number, access?: BarrierAliasAccess];
+
+export interface BarrierEffects {
+  /**
+   * The owning statement's `[start, end)` source offsets. Every write and call end
+   * lies in `(start, end]`, so a fact outside it is corrupt.
+   */
+  readonly span?: readonly [start: number, end: number];
+  /** Pairs of [statement-local call site, end offset] in the same coordinates as writes. */
+  readonly calls?: ReadonlyArray<readonly [number, number]>;
+  /** The entire condition calls a predicate on a binding or one of its immediate slots. */
+  readonly simpleCondition?: true;
+  readonly writes?: readonly BarrierWrite[];
+  readonly aliases?: readonly BarrierAlias[];
+  /** Escaped string-literal subscript keys in the statement text, each with the name it denotes. */
+  readonly keys?: ReadonlyArray<readonly [literal: string, name: string]>;
+}
+
 export interface StatementValueFacts {
+  readonly barrier?: BarrierEffects;
   readonly predicate?: {
     readonly site?: number;
     readonly subject: number;

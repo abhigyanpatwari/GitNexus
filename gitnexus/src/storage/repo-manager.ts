@@ -15,6 +15,7 @@
  */
 
 import fs from 'fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { realpathSync } from 'fs';
 import path from 'path';
 import {
@@ -23,7 +24,7 @@ import {
   resolveRepoIdentityRoot,
   stripUrlCredentials,
 } from './git.js';
-import { stripWindowsLongPathPrefix } from '../lib/utils.js';
+import { compareCodeUnits, stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { writeFileAtomic } from './fs-atomic.js';
 import { getGlobalDir } from './global-dir.js';
 import { logger } from '../core/logger.js';
@@ -58,6 +59,7 @@ import {
   inspectResolvedStorage,
   inspectRegisteredStorage,
   inspectStoragePath,
+  isRepositoryLocalStoragePath,
   isTransientStorageInspection,
   LIST_STORAGE_REQUIREMENTS,
   requireDeletableStoragePath,
@@ -249,7 +251,7 @@ export const getStoragePaths = (
     storagePath,
     // Private generations also work in branch slots. Only a flat shared-store
     // slot may resolve to an immutable commit graph (#3352).
-    lbugPath: resolveGraphPath(baseDir),
+    lbugPath: resolveGraphPath(baseDir, undefined, { allowLegacyMirror: Boolean(branch) }),
     metaPath: path.join(baseDir, INDEX_METADATA_FILE), // Branch-specific metadata file
   };
 };
@@ -370,10 +372,11 @@ type ReconcileMetadataRead =
 const readReconcileMetadata = async (
   dir: string,
   filename: typeof INDEX_METADATA_FILE | typeof LEGACY_METADATA_FILE,
+  readText: (file: string) => Promise<string> = (file) => fs.readFile(file, 'utf-8'),
 ): Promise<ReconcileMetadataRead> => {
   let raw: string;
   try {
-    raw = await fs.readFile(path.join(dir, filename), 'utf-8');
+    raw = await readText(path.join(dir, filename));
   } catch (error) {
     return isMissingFilesystemError(error) ? { state: 'absent' } : { state: 'invalid', error };
   }
@@ -665,6 +668,14 @@ const sanitizeEntries = (entries: RegistryEntry[]): RegistryEntry[] =>
   });
 
 /**
+ * What a registry row needs in the fields that identify a repo: a string that
+ * is not blank. One predicate for both sides of the file, so that a row
+ * {@link registerRepo} writes is always a row the strict reader accepts.
+ */
+const identifies = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+
+/**
  * A registry row we can actually resolve a repo from.
  *
  * `Array.isArray` is not enough on the strict path: `[{}]` is a JSON array, so
@@ -697,7 +708,6 @@ const sanitizeEntries = (entries: RegistryEntry[]): RegistryEntry[] =>
 const isResolvableEntry = (value: unknown): value is RegistryEntry => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const e = value as Record<string, unknown>;
-  const identifies = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
   return identifies(e.name) && identifies(e.storagePath) && typeof e.path === 'string';
 };
 
@@ -908,6 +918,8 @@ export interface RegisterRepoOptions {
    * summaries name `branches/<slug>` sub-indexes the new location does not hold.
    */
   dropBranches?: boolean;
+  /** `index` registers existing graphs, including the pinned slots on disk. */
+  recoverBranches?: boolean;
 }
 
 /**
@@ -962,6 +974,194 @@ const hasCustomAlias = (entry: RegistryEntry, inferredName: string | null): bool
   // — would break on the third call.
   if (entry.name === path.basename(resolveRepoIdentityRoot(resolved))) return false;
   return true;
+};
+
+const warnUnlessMissing = (err: unknown, dir: string, message: string): void => {
+  if (!isMissingFilesystemError(err)) logger.warn({ dir, err }, message);
+};
+
+/** Names of the pinned-branch directories, sorted so the recovered order never depends on readdir. */
+const listPinnedBranchDirs = async (root: string): Promise<string[]> => {
+  try {
+    if (!(await fs.lstat(root)).isDirectory()) {
+      throw new Error('Pinned branch root must be a directory in the index');
+    }
+    const dirs = await fs.readdir(root, { withFileTypes: true });
+    return dirs
+      .filter((dir) => dir.isDirectory())
+      .map((dir) => dir.name)
+      .sort(compareCodeUnits);
+  } catch (err) {
+    if (!isMissingFilesystemError(err)) {
+      logger.warn({ dir: root, err }, 'Could not list pinned branches; registering the flat index');
+    }
+    return [];
+  }
+};
+
+/** The slot must resolve to itself under the canonical root, never to a link elsewhere. */
+const isOwnedPinnedSlot = async (
+  slot: string,
+  canonicalRoot: string,
+  name: string,
+): Promise<boolean> => {
+  try {
+    const canonicalSlot = stripWindowsLongPathPrefix(await fs.realpath(slot));
+    if (!registryPathEquals(canonicalSlot, path.join(canonicalRoot, name))) {
+      throw new Error('Pinned branch directory is outside its index slot');
+    }
+    return true;
+  } catch (err) {
+    warnUnlessMissing(err, slot, 'Skipping unreadable pinned branch directory');
+    return false;
+  }
+};
+
+const hasPinnedSummaryFields = (meta: RepoMeta | undefined, name: string): meta is RepoMeta =>
+  Boolean(meta) &&
+  typeof meta?.branch === 'string' &&
+  meta.branch !== '' &&
+  branchSlug(meta.branch) === name &&
+  typeof meta.indexedAt === 'string' &&
+  typeof meta.lastCommit === 'string';
+
+/** Metadata must name this checkout and this store. Unbound legacy metadata is local-only. */
+const bindsToStorage = (meta: RepoMeta, repoPath: string, storagePath: string): boolean => {
+  if (typeof meta.repoPath !== 'string') return false;
+  if (!registryPathEquals(canonicalizePath(meta.repoPath), repoPath)) return false;
+  if (meta.storagePath === undefined) return isRepositoryLocalStoragePath(repoPath, storagePath);
+  return (
+    typeof meta.storagePath === 'string' &&
+    registryPathEquals(canonicalizePath(meta.storagePath), canonicalizePath(storagePath))
+  );
+};
+
+/**
+ * Open a pinned file first, then judge the open descriptor: a path swapped after
+ * a separate stat can never be accepted, and a link or a pipe never blocks the
+ * open. Where `O_NOFOLLOW` is missing (Windows), the path is compared with the
+ * descriptor's identity afterwards. The caller closes the handle.
+ */
+const openPinnedRegularFile = async (file: string, what: string): Promise<FileHandle> => {
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const handle = await fs.open(
+    file,
+    fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile())
+      throw new Error(`Pinned branch ${what} must be a regular file in its slot`);
+    if (!noFollow) {
+      const entry = await fs.lstat(file, { bigint: true });
+      if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) {
+        throw new Error(`Pinned branch ${what} changed while opening`);
+      }
+    }
+    return handle;
+  } catch (err) {
+    await handle.close();
+    throw err;
+  }
+};
+
+const assertPinnedGraphFile = async (graph: string): Promise<void> => {
+  await (await openPinnedRegularFile(graph, 'database')).close();
+};
+
+const readPinnedText = async (file: string): Promise<string> => {
+  const handle = await openPinnedRegularFile(file, 'metadata');
+  try {
+    return await handle.readFile('utf-8');
+  } finally {
+    await handle.close();
+  }
+};
+
+const readPinnedMetadata = async (slot: string): Promise<RepoMeta | undefined> => {
+  let receipt = await readReconcileMetadata(slot, INDEX_METADATA_FILE, readPinnedText);
+  if (receipt.state === 'absent') {
+    receipt = await readReconcileMetadata(slot, LEGACY_METADATA_FILE, readPinnedText);
+  }
+  if (receipt.state === 'invalid') {
+    logger.warn({ dir: slot, err: receipt.error }, 'Skipping unreadable pinned branch metadata');
+  }
+  return receipt.state === 'valid' ? receipt.meta : undefined;
+};
+
+const hasPinnedGraph = async (slot: string, meta: RepoMeta): Promise<boolean> => {
+  try {
+    await assertPinnedGraphFile(resolveGraphPath(slot, meta));
+    return true;
+  } catch (err) {
+    warnUnlessMissing(err, slot, 'Skipping unreadable pinned branch database');
+    return false;
+  }
+};
+
+type PinnedBranchScan = {
+  root: string;
+  canonicalRoot: string;
+  repoPath: string;
+  storagePath: string;
+  flatBranch: string | undefined;
+};
+
+const recoverPinnedBranch = async (
+  scan: PinnedBranchScan,
+  name: string,
+): Promise<BranchSummary | undefined> => {
+  const slot = path.join(scan.root, name);
+  if (!(await isOwnedPinnedSlot(slot, scan.canonicalRoot, name))) return undefined;
+  const meta = await readPinnedMetadata(slot);
+  if (!hasPinnedSummaryFields(meta, name) || meta.branch === scan.flatBranch) return undefined;
+  if (!bindsToStorage(meta, scan.repoPath, scan.storagePath)) return undefined;
+  if (!(await hasPinnedGraph(slot, meta))) return undefined;
+  const { branch, indexedAt, lastCommit, stats } = meta;
+  return { branch, indexedAt, lastCommit, stats };
+};
+
+// One slot per call: the pinned directories are visited strictly one after
+// another, in name order, so file reads stay bounded and the registry lock is
+// held by a single sequential chain.
+const recoverPinnedBranches = async (
+  scan: PinnedBranchScan,
+  names: readonly string[],
+  index = 0,
+  found: BranchSummary[] = [],
+): Promise<BranchSummary[]> => {
+  if (index >= names.length) return found;
+  const summary = await recoverPinnedBranch(scan, names[index]);
+  if (summary) found.push(summary);
+  return recoverPinnedBranches(scan, names, index + 1, found);
+};
+
+const recoverBranchSummaries = async (
+  storagePath: string,
+  repoPath: string,
+  flatBranch: string | undefined,
+): Promise<BranchSummary[]> => {
+  const root = path.join(storagePath, BRANCHES_DIR);
+  const names = await listPinnedBranchDirs(root);
+  if (names.length === 0) return [];
+  const canonicalRoot = path.join(canonicalizePath(storagePath), BRANCHES_DIR);
+  return recoverPinnedBranches({ root, canonicalRoot, repoPath, storagePath, flatBranch }, names);
+};
+
+/**
+ * The strict reader refuses a row whose name is blank, and the whole registry
+ * with it. Writing one would lock every later analyze, remove and query on this
+ * machine out until registry.json is edited by hand, so the write is refused,
+ * whatever supplied the name: a caller's `opts.name` (`explicit`), or a
+ * repository nothing names (a filesystem root has an empty basename).
+ */
+const assertNameIdentifies = (name: string, repoPath: string, explicit: boolean): void => {
+  if (identifies(name)) return;
+  throw new Error(
+    explicit
+      ? `Refusing to register ${repoPath}: the registry name must not be empty.`
+      : `Refusing to register ${repoPath}: neither its git remote nor its path gives it a registry name. Pass one with --name <alias>.`,
+  );
 };
 
 type RegisterRepoUnlockedResult = {
@@ -1028,13 +1228,7 @@ const registerRepoUnlocked = async (
         `Refusing to register ${resolved}: metadata belongs to ${meta.repoPath}, not this repository.`,
       );
     }
-    if (
-      meta.storagePath === undefined &&
-      !registryPathEquals(
-        canonicalizePath(storagePath),
-        canonicalizePath(defaultStoragePath(resolved)),
-      )
-    ) {
+    if (meta.storagePath === undefined && !isRepositoryLocalStoragePath(resolved, storagePath)) {
       throw new Error(
         `Refusing to register ${resolved}: external storage metadata must bind storagePath to the selected directory.`,
       );
@@ -1092,6 +1286,8 @@ const registerRepoUnlocked = async (
       name = inferred ?? path.basename(resolveRepoIdentityRoot(resolved));
     }
   }
+
+  assertNameIdentifies(name, resolved, opts?.name !== undefined);
 
   // Duplicate-name guard: only fire when the user EXPLICITLY asked for
   // this name (via opts.name or a preserved alias). Unqualified basename
@@ -1186,6 +1382,12 @@ const registerRepoUnlocked = async (
     merged = { ...entry };
     if (freshExisting?.branches && !opts?.dropBranches) merged.branches = freshExisting.branches;
     else delete merged.branches;
+    if (opts?.recoverBranches) {
+      const recovered = await recoverBranchSummaries(storagePath, canonicalInput, meta.branch);
+      const recorded = new Set(merged.branches?.map((b) => b.branch));
+      const missing = recovered.filter((b) => !recorded.has(b.branch));
+      if (missing.length) merged.branches = [...(merged.branches ?? []), ...missing];
+    }
     if (freshExisting?.shareOptOut) merged.shareOptOut = true;
   }
   if (freshIdx >= 0) {
@@ -1636,6 +1838,36 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
   }
 };
 
+/** A registry field the lenient reader returned as usable text. */
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '';
+
+/**
+ * The miss of {@link resolveRegistryEntry}, with what the caller could have
+ * typed instead. resolveRepo-style disambiguated labels (`app (/path)`) are
+ * applied when the same name appears in multiple entries so the user sees
+ * the same hint shape as `-r <name>` errors.
+ *
+ * The lenient registry reader returns a row as it is. A row with no name, or
+ * with an empty one that no target matches, is offered by its path, which
+ * still resolves it. A row with neither is left out.
+ */
+const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoundError => {
+  const nameCounts = new Map<string, number>();
+  for (const e of entries) {
+    if (!isNonEmptyString(e.name)) continue;
+    const key = e.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const labelOf = (e: RegistryEntry): string | undefined => {
+    if (!isNonEmptyString(e.name)) return isNonEmptyString(e.path) ? e.path : undefined;
+    const shared = (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1;
+    return shared && isNonEmptyString(e.path) ? `${e.name} (${e.path})` : e.name;
+  };
+  const available = entries.map((e) => labelOf(e)).filter((label) => label !== undefined);
+  return new RegistryNotFoundError(target, available);
+};
+
 /**
  * Resolve a user-supplied target string (from `gitnexus remove <target>`
  * or equivalent MCP tool argument) to a single registry entry.
@@ -1652,7 +1884,8 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * No fuzzy / partial matching — unambiguous, scriptable behaviour is
  * more important than convenience for destructive commands.
  *
- * Throws {@link RegistryNotFoundError} if no entry matches.
+ * Throws {@link RegistryNotFoundError} if no entry matches. An empty
+ * target never matches.
  *
  * `entries` is passed in (rather than re-read) so callers that already
  * hold the registry snapshot (e.g. to print a "before" state) can avoid
@@ -1660,6 +1893,13 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * `GITNEXUS_HOME`.
  */
 export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): RegistryEntry => {
+  // An empty target names nothing, in either tier. As a path it is the
+  // working directory (`path.resolve('')`), and as a name it equals the name
+  // of an entry `analyze --name ""` wrote before that name was refused; a
+  // registry from then can still hold one. `remove ""` would resolve to the
+  // repository the caller stands in, or to that entry.
+  if (target === '') throw registryMiss(entries, target);
+
   // Tier 1: path match. Canonicalise BOTH sides so symlink and
   // Windows-8.3 quirks don't cause a false miss — e.g. the caller
   // passes `/var/folders/.../repo` while the registry has
@@ -1687,19 +1927,8 @@ export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): 
     throw new RegistryAmbiguousTargetError(target, nameMatches);
   }
 
-  // Tier 3: miss. Build the available-names hint ONCE; resolveRepo-style
-  // disambiguated labels (`app (/path)`) are applied when the same name
-  // appears in multiple entries so the user sees the same hint shape as
-  // `-r <name>` errors.
-  const nameCounts = new Map<string, number>();
-  for (const e of entries) {
-    const key = e.name.toLowerCase();
-    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-  }
-  const availableNames = entries.map((e) =>
-    (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1 ? `${e.name} (${e.path})` : e.name,
-  );
-  throw new RegistryNotFoundError(target, availableNames);
+  // Tier 3: miss.
+  throw registryMiss(entries, target);
 };
 
 /**
@@ -1872,6 +2101,8 @@ export interface CLIConfig {
   isReasoningModel?: boolean;
   /** Completion-token limit for wiki LLM requests. Flag and GITNEXUS_MAX_COMPLETION_TOKENS win over this. */
   maxCompletionTokens?: number;
+  /** Model context window in tokens for wiki prompt budgeting. Flag and GITNEXUS_CONTEXT_WINDOW win over this. */
+  contextWindow?: number;
 }
 
 /**

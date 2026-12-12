@@ -22,20 +22,21 @@
  *      module's binding table, so `pub use` re-exports resolve like any other
  *      binding.
  *
- * Module identity comes from `module-path.ts`: file path below the crate root,
- * plus any enclosing `mod` blocks (carried on `namespacePrefix`, stamped by the
- * shared `tagNamespacePrefixes` pass now that `mod_item` emits a Namespace def).
- *
- * Refuses — returns `undefined`, leaving the shared chain untouched — whenever
- * the path names no known module, the module has no such member, or two
- * candidates tie. A wrong CALLS edge is worse than a missing one: it is what
- * made this issue dangerous in the first place.
+ * The declaration tree identifies the selected source and enclosing inline
+ * module, including `#[path]` remaps. When a declaration has no unique source,
+ * its name still belongs to the type namespace and excludes a bare-name guess.
+ * Other candidates use the file and inline identities from `module-path.ts`.
  */
 
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
+import { rustWildcardCollisionNamespaces } from './simple-hooks.js';
+import { rustModuleLocations } from './module-tree.js';
+import { rustInlineScopePath } from './import-target.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import {
+  findClassBindingInScope,
   isClassLike,
   lookupBindingsAt,
   lookupNameClaim,
@@ -62,6 +63,55 @@ const moduleIndexFor = perFileSet(
   (allFilePaths: ReadonlySet<string>): RustModuleIndex => buildRustModuleIndex(allFilePaths),
 );
 
+type QualifiedSite = {
+  readonly name: string;
+  readonly rawQualifiedName?: string;
+  readonly inScope: ScopeId;
+  readonly arity?: number;
+};
+
+interface QualifiedFacts {
+  readonly workspace: ImportResolutionWorkspace;
+  readonly declaredModules: Map<string, RustModule | null | undefined>;
+  readonly typeClaims: Set<string>;
+}
+
+const qualifiedFacts = new WeakMap<ScopeResolutionIndexes['defs'], QualifiedFacts>();
+
+export function prepareRustQualifiedCalls(
+  parsedFiles: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  resolutionConfig: unknown,
+): void {
+  qualifiedFacts.set(scopes.defs, {
+    workspace: {
+      parsedFiles,
+      allFilePaths: new Set(parsedFiles.map((file) => file.filePath)),
+      resolutionConfig,
+    },
+    declaredModules: new Map(),
+    typeClaims: new Set(),
+  });
+}
+
+/** A claim in the type namespace (including a declared module) excludes an
+ * unrelated function selected by its bare name. */
+export function rustQualifiedPathClaimsType(
+  scopes: ScopeResolutionIndexes | undefined,
+  inScope: ScopeId | undefined,
+  path: string,
+): boolean {
+  return (
+    scopes !== undefined &&
+    inScope !== undefined &&
+    qualifiedFacts.get(scopes.defs)?.typeClaims.has(inScope + '\0' + path) === true
+  );
+}
+
+function claimType(scopes: ScopeResolutionIndexes, site: QualifiedSite): void {
+  qualifiedFacts.get(scopes.defs)?.typeClaims.add(site.inScope + '\0' + site.rawQualifiedName);
+}
+
 /** What path resolution reads off the calling file. */
 type RustCaller = Pick<ParsedFile, 'filePath' | 'moduleScope'>;
 
@@ -73,7 +123,7 @@ const RUST_PATH_TAIL_RE = /::\s*((?:r#)?[_\p{XID_Start}][\p{XID_Continue}]*)\s*$
  * (`rp::make` in `let x = rp::make()` or `rp::make().m()`), resolved over the
  * module tree exactly like the free call itself, so the call's type and its
  * CALLS edge cannot disagree (#3498). A type-qualified path (`Foo::new`)
- * names no module and is refused.
+ * names the type's associated fn (`findAssociatedFn`).
  */
 export function resolveRustQualifiedCallee(
   calleeText: string,
@@ -98,7 +148,7 @@ export function resolveRustQualifiedCallee(
 }
 
 export function resolveRustQualifiedFreeCall(
-  site: { readonly name: string; readonly rawQualifiedName?: string; readonly inScope: ScopeId },
+  site: QualifiedSite,
   callerParsed: RustCaller,
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
@@ -118,9 +168,13 @@ export function resolveRustQualifiedFreeCall(
     .split('::')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
-  // Everything before the callee name names modules.
+  // Everything before the callee name names modules, or a type (`Meters::new`).
   const qualifier = segments.slice(0, -1);
   if (qualifier.length === 0) return undefined;
+  if (qualifier.length === 1) {
+    const owner = lexicalTypeOwner(qualifier[0]!, site.inScope, scopes);
+    if (owner !== undefined) return associatedMember(owner, site, scopes);
+  }
 
   // Cheap rejection before the candidate SEARCH. The capture that carries
   // `rawQualifiedName` matches every `scoped_identifier` callee, so this hook is
@@ -164,10 +218,179 @@ export function resolveRustQualifiedFreeCall(
     index,
     site.inScope,
   )) {
-    const hit =
-      findMemberInModule(targetModule, site.name, scopes, workspaceIndex, index) ??
-      findReexportedMember(targetModule, site.name, scopes, workspaceIndex, index);
-    if (hit !== undefined) return hit;
+    const member = qualifiedModuleMember(targetModule, qualifier.length > 1, {
+      site,
+      callerParsed,
+      scopes,
+      workspaceIndex,
+      index,
+    });
+    if (member !== undefined) return member ?? undefined;
+  }
+  return undefined;
+}
+
+interface QualifiedLookup {
+  readonly site: QualifiedSite;
+  readonly callerParsed: RustCaller;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly workspaceIndex: WorkspaceResolutionIndex;
+  readonly index: RustModuleIndex;
+}
+
+/** A child declared in the selected logical module can live in another
+ * file through a path attribute. A declaration with zero or conflicting
+ * targets still owns its name (including the E0761 case). */
+interface DeclaredCandidate extends RustModule {
+  readonly declaredPath?: readonly string[];
+}
+
+function declaredModuleTarget(
+  segments: readonly string[],
+  callerFile: string,
+  inline: string,
+  index: RustModuleIndex,
+  workspace: ImportResolutionWorkspace,
+): RustModule | null | undefined {
+  const leaf = segments.at(-1)!;
+  const parents = rustModuleLocations(callerFile, inline, segments.slice(0, -1), false, workspace);
+  const children = parents?.map((parent) => parent.children.get(leaf));
+  if (!children?.length || children.includes(undefined)) return undefined;
+  const first = children[0]?.[0];
+  if (!first || !workspace.allFilePaths.has(first.file)) return null;
+  if (
+    children.some(
+      (entries) =>
+        entries?.length !== 1 ||
+        entries[0].file !== first.file ||
+        entries[0].module !== first.module,
+    )
+  )
+    return null;
+  return moduleOfDef(first.file, first.module.replaceAll('::', '.'), index);
+}
+
+function declaredModule(
+  target: DeclaredCandidate,
+  callerFile: string,
+  inScope: ScopeId,
+  index: RustModuleIndex,
+  scopes: ScopeResolutionIndexes,
+): RustModule | null | undefined {
+  const facts = qualifiedFacts.get(scopes.defs);
+  const segments = target.declaredPath;
+  if (!facts || !segments || segments.length < 2) return undefined;
+  const inline = rustInlineScopePath(inScope, facts.workspace.parsedFiles);
+  const key = [callerFile, inline, ...segments].join('\0');
+  if (!facts.declaredModules.has(key)) {
+    facts.declaredModules.set(
+      key,
+      declaredModuleTarget(segments, callerFile, inline, index, facts.workspace),
+    );
+  }
+  return facts.declaredModules.get(key);
+}
+
+/** Null means the written path selected a module or type without a callable target. */
+function qualifiedModuleMember(
+  targetModule: DeclaredCandidate,
+  hasTypeQualifier: boolean,
+  { site, callerParsed, scopes, workspaceIndex, index }: QualifiedLookup,
+): SymbolDefinition | null | undefined {
+  const location = declaredModule(targetModule, callerParsed.filePath, site.inScope, index, scopes);
+  if (location === null) {
+    claimType(scopes, site);
+    return null;
+  }
+  targetModule = location ?? targetModule;
+  const typeName = targetModule.segments.at(-1);
+  if (location === undefined && hasTypeQualifier && typeName !== undefined) {
+    const parent = { ...targetModule, segments: targetModule.segments.slice(0, -1) };
+    const owner = findMemberInModule(parent, typeName, scopes, workspaceIndex, index, isClassLike);
+    if (owner !== undefined) return associatedMember(owner, site, scopes) ?? null;
+  }
+
+  const fn =
+    findMemberInModule(targetModule, site.name, scopes, workspaceIndex, index) ??
+    findReexportedMember(targetModule, site.name, scopes, workspaceIndex, index);
+  if (fn !== undefined) return fn;
+  const type = findMemberInModule(
+    targetModule,
+    site.name,
+    scopes,
+    workspaceIndex,
+    index,
+    isClassLike,
+  );
+  // A braced struct can coexist with a re-exported function of the same name.
+  if (type?.type !== 'Struct' || type.typeNamespaceOnly) return undefined;
+  const workspace = qualifiedFacts.get(scopes.defs)?.workspace;
+  if (
+    workspace !== undefined &&
+    type.tupleConstructorArity !== undefined &&
+    (site.arity === undefined || type.tupleConstructorArity === site.arity) &&
+    rustWildcardCollisionNamespaces(type, callerParsed.filePath, workspace, site.inScope).includes(
+      'value',
+    )
+  )
+    return type;
+  claimType(scopes, site);
+  return null;
+}
+
+/**
+ * The associated fn a type-qualified path names (`Meters::new`): rustc resolves
+ * the head in the type namespace and the tail among the items of that type's
+ * impls, so a homonym on another type, or the name reaching this file through a
+ * glob rather than a named `use`, changes nothing. Refuses on a miss or a tie
+ * (an inherent and a trait fn of one name), so an enum variant or a type outside
+ * the workspace falls through unchanged.
+ */
+function associatedMember(
+  owner: SymbolDefinition,
+  site: QualifiedSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const method = findAssociatedFn(owner, site.name, scopes);
+  if (!method) claimType(scopes, site);
+  return method;
+}
+
+function findAssociatedFn(
+  owner: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  let unique: SymbolDefinition | undefined;
+  for (const defId of scopes.qualifiedNames.get(name)) {
+    const def = scopes.defs.get(defId);
+    if (def?.ownerId !== owner.nodeId || !isOverloadableCallable(def.type)) continue;
+    if (unique !== undefined) return undefined;
+    unique = def;
+  }
+  return unique;
+}
+
+function lexicalTypeOwner(
+  name: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  if (name !== 'Self') {
+    return findClassBindingInScope(inScope, name, scopes, undefined, {
+      purpose: 'type',
+      uniqueQualifiedNameFallback: false,
+    });
+  }
+  // An item nested in a method cannot inherit the outer item's Self (E0401).
+  for (let id: ScopeId | null = inScope; id !== null; ) {
+    const scope = scopes.scopeTree.getScope(id);
+    if (!scope) break;
+    if (scope.kind === 'Function') {
+      const owner = scope.ownedDefs.find((def) => def.type === 'Method')?.ownerId;
+      return owner === undefined ? undefined : scopes.defs.get(owner);
+    }
+    id = scope.parent;
   }
   return undefined;
 }
@@ -217,9 +440,9 @@ function* candidateModules(
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
   inScope: ScopeId,
-): Generator<RustModule> {
+): Generator<DeclaredCandidate> {
   if (anchored.anchored) {
-    yield anchored.module;
+    yield { ...anchored.module, declaredPath: qualifier };
     return;
   }
 
@@ -263,30 +486,24 @@ function* candidateModules(
     }
     return;
   }
-  const namespaces = claim.bindings.filter((binding) => binding.def.type === 'Namespace');
-  if (namespaces.length > 0) {
-    const modules = new Map<string, RustModule>();
-    for (const { def } of namespaces) {
-      const target = moduleOfImport(
-        { targetFile: def.filePath, targetExportedName: head, targetDefId: def.nodeId },
-        scopes,
-        workspaceIndex,
-        index,
-      );
-      if (target !== undefined)
-        modules.set(`${target.crateRoot}\0${target.segments.join('::')}`, target);
-    }
-    if (modules.size === 1) {
-      const selected = modules.values().next().value!;
-      yield {
-        crateRoot: selected.crateRoot,
-        segments: [...selected.segments, ...qualifier.slice(1)],
-      };
-    }
-    if (modules.size > 0) return;
+  const claimed = namespaceClaimCandidate(
+    claim,
+    qualifier,
+    callerParsed.filePath,
+    scopes,
+    workspaceIndex,
+    index,
+  );
+  if (claimed !== undefined) {
+    if (claimed !== null) yield claimed;
+    return;
   }
   if (declaresSubmodule(callerParsed, callerModule, head, workspaceIndex, index, scopes)) {
-    yield { crateRoot: callerModule.crateRoot, segments: [...callerModule.segments, ...qualifier] };
+    yield {
+      crateRoot: callerModule.crateRoot,
+      segments: [...callerModule.segments, ...qualifier],
+      declaredPath: ['self', ...qualifier],
+    };
     return;
   }
 
@@ -315,8 +532,45 @@ function* candidateModules(
     callerModule.segments.length > 0 &&
     !headBoundLocally(callerParsed, head, scopes)
   ) {
-    yield { crateRoot: callerModule.crateRoot, segments: [...qualifier] };
+    yield {
+      crateRoot: callerModule.crateRoot,
+      segments: [...qualifier],
+      declaredPath: ['crate', ...qualifier],
+    };
   }
+}
+
+/** A namespace binding selects one module. A tie prevents lower-priority candidates. */
+function namespaceClaimCandidate(
+  claim: ReturnType<typeof lookupNameClaim>,
+  qualifier: readonly string[],
+  callerFile: string,
+  scopes: ScopeResolutionIndexes,
+  workspaceIndex: WorkspaceResolutionIndex,
+  index: RustModuleIndex,
+): DeclaredCandidate | null | undefined {
+  const namespaces = claim.bindings.filter(({ def }) => def.type === 'Namespace');
+  if (namespaces.length === 0) return undefined;
+  const modules = new Map<string, RustModule>();
+  for (const { def } of namespaces) {
+    const target = moduleOfImport(
+      { targetFile: def.filePath, targetExportedName: qualifier[0]!, targetDefId: def.nodeId },
+      scopes,
+      workspaceIndex,
+      index,
+    );
+    if (target !== undefined) modules.set(moduleKey(target), target);
+  }
+  if (modules.size === 0) return undefined;
+  if (modules.size !== 1) return null;
+  const selected = modules.values().next().value!;
+  return {
+    crateRoot: selected.crateRoot,
+    segments: [...selected.segments, ...qualifier.slice(1)],
+    declaredPath: namespaces.every(({ def }) => def.filePath === callerFile)
+      ? ['self', ...qualifier]
+      : undefined,
+  };
 }
 
 /** Modules selected by the nearest lexical type-namespace import. */
@@ -514,12 +768,13 @@ function findMemberInModule(
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
+  accepts: (type: SymbolDefinition['type']) => boolean = isOverloadableCallable,
 ): SymbolDefinition | undefined {
   let unique: SymbolDefinition | undefined;
   let count = 0;
   for (const defId of scopes.qualifiedNames.get(name)) {
     const def = scopes.defs.get(defId);
-    if (def === undefined || !isOverloadableCallable(def.type)) continue;
+    if (def === undefined || !accepts(def.type)) continue;
     const defModule = moduleOfDef(def.filePath, def.namespacePrefix, index);
     if (defModule === undefined || !sameModule(defModule, targetModule)) continue;
     if (!isModuleLevelMember(def, name, workspaceIndex)) continue;

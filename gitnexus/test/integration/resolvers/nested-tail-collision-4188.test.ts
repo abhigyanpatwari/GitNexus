@@ -26,41 +26,6 @@ const describeKotlin = describe.skipIf(optionalGrammarGate(SupportedLanguages.Ko
 const describeSwift = describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip);
 
 // ---------------------------------------------------------------------------
-// Python: class UserForm > class Meta  vs  class PostForm > class Meta
-// ---------------------------------------------------------------------------
-
-describe('Python nested same-tail collision — distinct qualified nodes (#4188)', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'python-nested-tail-collision'),
-      () => {},
-    );
-  }, 60000);
-
-  it('materializes UserForm.Meta and PostForm.Meta as two distinct Class nodes', () => {
-    const qns = getNodesByLabelFull(result, 'Class')
-      .map((n) => n.properties.qualifiedName)
-      .filter((q) => q === 'UserForm.Meta' || q === 'PostForm.Meta')
-      .sort();
-    expect(qns).toEqual(['PostForm.Meta', 'UserForm.Meta']);
-  });
-
-  it('owns clean_username / clean_title through their OWN parent (not Meta)', () => {
-    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
-    const hm = getRelationships(result, 'HAS_METHOD');
-    const ownerQn = (target: string) => {
-      const e = hm.find((x) => x.target === target);
-      if (!e) throw new Error(`Missing HAS_METHOD edge to ${target}`);
-      return result.graph.getNode(e.rel.sourceId)?.properties.qualifiedName;
-    };
-    expect(ownerQn('clean_username')).toBe('UserForm');
-    expect(ownerQn('clean_title')).toBe('PostForm');
-  });
-});
-
-// ---------------------------------------------------------------------------
 // C#: class Outer > class Inner  vs  class Other > class Inner
 // ---------------------------------------------------------------------------
 

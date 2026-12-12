@@ -664,6 +664,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         return `Could not find "${target}" as a symbol, cluster, or process. Try search first.`;
       }
 
+      if (
+        (resolvedType === 'process' && !processRow) ||
+        (resolvedType === 'cluster' && !communityRow) ||
+        (resolvedType === 'symbol' && !symbolRow)
+      ) {
+        return `Could not find "${target}" as a ${resolvedType}. Try search first.`;
+      }
+
       if (resolvedType === 'process') {
         const pid = getRowValue(processRow, 0, 'id');
         const label = getRowValue(processRow, 1, 'label');

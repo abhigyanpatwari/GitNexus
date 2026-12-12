@@ -704,6 +704,12 @@ export interface EnclosingClassInfo {
    * node id. When absent, `classId` (the simple-tail key) is unchanged.
    */
   qualifiedClassId?: string;
+  /**
+   * The enclosing type's qualified name (e.g. "N.Box<bool>" or "N.Box")
+   * when `qualifiedNodeId` is enabled and the qualified name adds scope or
+   * normalization beyond `className`. Used to qualify member node IDs.
+   */
+  qualifiedClassName?: string;
 }
 
 /** Walk up AST to find enclosing class/struct/interface/impl, return its ID and name.
@@ -989,6 +995,16 @@ export const synthesizeJavaTypeIdentity = (
   return identity;
 };
 
+/**
+ * An owner name as one line (#4384). A name the source splits across lines,
+ * such as a C++ specialization `formatter<A,\n    B>`, keeps the line break
+ * and indentation in `node.text`, and a CRLF checkout adds a carriage return
+ * that no node id may contain. Each whitespace run that holds a line break
+ * becomes one space, so a name written on one line is returned unchanged.
+ */
+export const singleLineName = (text: string): string =>
+  /[\r\n]/.test(text) ? text.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? ' ' : run)) : text;
+
 export const findEnclosingClassInfo = (
   node: SyntaxNode,
   filePath: string,
@@ -1023,7 +1039,14 @@ export const findEnclosingClassInfo = (
    * through to the generic derivation.
    */
   resolveContainerTypeOwner?: LanguageProvider['resolveContainerTypeOwner'],
-  resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'],
+  {
+    resolveDetachedOwnerName,
+    qualifiedMemberIds = false,
+  }: {
+    resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'];
+    /** Also answer `qualifiedClassName` (`ClassExtractor.qualifiedMemberIds`). */
+    qualifiedMemberIds?: boolean;
+  } = {},
 ): EnclosingClassInfo | null => {
   let current = node.parent;
   let iterations = 0;
@@ -1037,7 +1060,7 @@ export const findEnclosingClassInfo = (
       return null;
     }
     const detachedOwnerName = resolveDetachedOwnerName?.(current);
-    if (detachedOwnerName !== undefined) return { className: detachedOwnerName };
+    if (detachedOwnerName !== undefined) return { className: singleLineName(detachedOwnerName) };
     // Go: the `type_spec` IS the declared type (`type User struct { ... }`, and
     // one per member of a grouped `type ( A struct{…}; B struct{…} )` block).
     //
@@ -1282,6 +1305,21 @@ export const findEnclosingClassInfo = (
         // unchanged. (Go receiver / Rust impl branches return earlier and are
         // intentionally untouched here.)
         const qualifiedOwnerName = getQualifiedOwnerName?.(current, nameNode.text);
+        // Member ids keep the class's own template arguments (`N.Box<bool>`)
+        // unless the qualified path already carries them.
+        let qualifiedClassName: string | undefined;
+        if (qualifiedMemberIds && qualifiedOwnerName != null) {
+          const templateSuffix = nameNode.text.slice(stripTemplateArguments(nameNode.text).length);
+          const trailingOwnerSegment = qualifiedOwnerName.slice(
+            qualifiedOwnerName.lastIndexOf('.') + 1,
+          );
+          const memberOwnerName =
+            templateSuffix && !trailingOwnerSegment.includes('<')
+              ? `${qualifiedOwnerName}${templateSuffix}`
+              : qualifiedOwnerName;
+          const ownerName = singleLineName(memberOwnerName);
+          if (ownerName !== singleLineName(nameNode.text)) qualifiedClassName = ownerName;
+        }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
             ? generateId(
@@ -1295,8 +1333,9 @@ export const findEnclosingClassInfo = (
             : undefined;
         return {
           classId: generateId(label, `${filePath}:${classIdName}`),
-          className: nameNode.text,
+          className: singleLineName(nameNode.text),
           ...(qualifiedClassId !== undefined ? { qualifiedClassId } : {}),
+          ...(qualifiedClassName !== undefined ? { qualifiedClassName } : {}),
         };
       }
     }

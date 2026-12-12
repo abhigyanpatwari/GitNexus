@@ -130,21 +130,34 @@ import {
 } from './javascript/index.js';
 import { extractDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
 import { extractDataRouteTableRoutes } from '../route-extractors/data-route-table.js';
-import { extractNestInheritanceFacts, extractNestRoutes } from './typescript/nest.js';
 import {
+  extractNestInheritanceFacts,
+  extractNestRoutes,
+  isNestDecoratorRoute,
+} from './typescript/nest.js';
+import { fetchMountBase, fetchRequestMethod } from './typescript/fetch-base.js';
+import { resolveNestGlobalPrefixes } from '../route-extractors/nest-global-prefix.js';
+import {
+  NestClassLookup,
   resolveNestInheritedRoutes,
   type NestInheritanceFacts,
 } from '../route-extractors/nest-inherited-routes.js';
 import {
   createFetchWrapperContext,
+  snapshotDependencies,
   type FetchWrapperContext,
-} from '../route-extractors/fetch-wrapper.js';
-import { extractFrameworkRouteFacts } from '../route-extractors/framework-route-facts.js';
+} from './typescript/fetch-wrapper.js';
+import { importsExpressFour } from './typescript/workspace-packages.js';
+import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
 import { extractToolDefinitions } from './typescript/tool-definitions.js';
 import { typescriptRenameProvider } from './typescript/rename.js';
+import {
+  isJsResolutionConfigFile,
+  jsResolutionConfigFilesRead,
+} from './typescript/resolution-config-files.js';
 
 const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes>) => [
   ...extractDispatchGuardRoutes(...args),
@@ -160,16 +173,58 @@ const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes
 const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> = (
   files,
   context,
-) => [
-  ...resolveProjectFrameworkRouteFacts(files, context),
-  ...resolveNestInheritedRoutes(
-    files.flatMap(({ filePath, facts }) => {
+) => {
+  const nest = nestProject(files, context.resolveImportTargets);
+  return [
+    ...resolveProjectFrameworkRouteFacts(files, context, (file) =>
+      importsExpressFour(file, context.resolutionConfigFor?.(file)),
+    ),
+    ...resolveNestInheritedRoutes(nest.files, context.resolveImportTargets, nest.lookup),
+  ];
+};
+
+/** Where the NestJS applications of the project serve the routes above. */
+const resolveJsTsRouteMounts: NonNullable<LanguageProvider['resolveRouteMounts']> = (
+  files,
+  { resolveImportTargets },
+) => {
+  const nest = nestProject(files, resolveImportTargets);
+  return resolveNestGlobalPrefixes(
+    nest.files,
+    nest.lookup,
+    resolveImportTargets,
+    isNestDecoratorRoute,
+  );
+};
+
+type RouteFactFiles = Parameters<NonNullable<LanguageProvider['resolveRouteFacts']>>[0];
+interface NestProject {
+  readonly files: { filePath: string; facts: NestInheritanceFacts }[];
+  readonly lookup: NestClassLookup;
+}
+// Both hooks receive one `files` array per run. Keyed by it, the NestJS facts
+// and their class lookup are built once, so a barrel either pass goes through
+// is indexed once for both.
+const nestProjects = new WeakMap<RouteFactFiles, NestProject>();
+function nestProject(
+  files: RouteFactFiles,
+  resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
+): NestProject {
+  let project = nestProjects.get(files);
+  if (!project) {
+    const nestFiles = files.flatMap(({ filePath, facts }) => {
       const nest = (facts as { nest?: NestInheritanceFacts }).nest;
       return nest === undefined ? [] : [{ filePath, facts: nest }];
-    }),
-    context.resolveImportTargets,
-  ),
-];
+    });
+    const lookup = new NestClassLookup(
+      new Map(nestFiles.map((file) => [file.filePath, file.facts])),
+      resolveImportTargets,
+    );
+    project = { files: nestFiles, lookup };
+    nestProjects.set(files, project);
+  }
+  return project;
+}
 
 const extractJsTsTextRoutes = (path: string, content: string) =>
   shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
@@ -509,11 +564,22 @@ function httpContext(
 ): FetchWrapperContext {
   const cached = httpContexts.get(tree);
   if (cached?.parsedFile === parsedFile && cached.lineOffset === lineOffset) return cached.context;
-  const context = createFetchWrapperContext(tree, parsedFile, lineOffset);
+  const context = createFetchWrapperContext(tree, parsedFile, lineOffset, {
+    base: fetchMountBase,
+    method: fetchRequestMethod,
+  });
   httpContexts.set(tree, { parsedFile, lineOffset, context });
   return context;
 }
 const httpExtraction = {
+  snapshotDependencies,
+  fetchMountEvidence: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    call: Parser.SyntaxNode,
+    argument: Parser.SyntaxNode,
+  ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
   extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
     const facts = extractFrameworkRouteFacts(
       tree,
@@ -526,6 +592,7 @@ const httpExtraction = {
       parsedFile.filePath,
       parsedFile.parsedImports,
       lineOffset,
+      httpContext(tree, parsedFile, lineOffset).bindings,
     );
     // One payload per file, so JS, TS and TSX stay one fact family.
     return nest === undefined ? facts : { ...facts, nest };
@@ -533,7 +600,11 @@ const httpExtraction = {
   extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).calls(),
   extractFetchWrapperReexports: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
-    httpContext(tree, parsedFile, lineOffset).reexports(),
+    httpContext(tree, parsedFile, lineOffset).reexports(true),
+  extractFetchUrlBase: (url: Parser.SyntaxNode, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(url.tree, parsedFile, lineOffset).urlBase(url, true),
+  extractFetchUrlConstants: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(tree, parsedFile, lineOffset).urlConstants(true),
   extractFetchWrapperFacts: (
     definition: Parser.SyntaxNode,
     name: Parser.SyntaxNode | undefined,
@@ -546,6 +617,8 @@ export const typescriptProvider = defineLanguage({
   id: SupportedLanguages.TypeScript,
   rename: typescriptRenameProvider,
   extensions: ['.ts', '.tsx', '.mts', '.cts'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {
@@ -646,6 +719,7 @@ export const typescriptProvider = defineLanguage({
   extractDecoratorRoutes: extractJsTsRoutes,
   ...httpExtraction,
   resolveRouteFacts: resolveJsTsRouteFacts,
+  resolveRouteMounts: resolveJsTsRouteMounts,
   // Content-based (not AST): tRPC procedure routers are scanned from source text.
   // Path-gate lives here (language provider), not in the shared parse worker.
   extractTextRoutes: extractJsTsTextRoutes,
@@ -656,6 +730,8 @@ export const javascriptProvider = defineLanguage({
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {
@@ -739,6 +815,7 @@ export const javascriptProvider = defineLanguage({
   extractDecoratorRoutes: extractJsTsRoutes,
   ...httpExtraction,
   resolveRouteFacts: resolveJsTsRouteFacts,
+  resolveRouteMounts: resolveJsTsRouteMounts,
   // Content-based (not AST): tRPC procedure routers are scanned from source text.
   extractTextRoutes: extractJsTsTextRoutes,
   extractToolDefinitions,

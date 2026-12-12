@@ -206,6 +206,7 @@ const LBUG_NATIVE = [
   'test/integration/dangling-owner-edges.test.ts',
   'test/integration/impact-private-type-file-seed.test.ts',
   'test/integration/impact-private-type-source.test.ts',
+  'test/integration/impact-swift-module-import.test.ts',
   // Inline-handler findings must survive native persistence and cold explain
   // readers on each OS; passing the Ubuntu-only taint suite is insufficient.
   'test/integration/taint-explain.test.ts',
@@ -261,8 +262,11 @@ const LBUG_NATIVE = [
   // Retained identities and reader metadata must agree on every native platform.
   'test/integration/incremental-method-integrity.test.ts',
   'test/integration/go-incremental-method-owners.test.ts',
+  'test/integration/swift-incremental-on-demand.test.ts',
   'test/integration/incremental-fetch-routes.test.ts',
+  'test/integration/fetch-url-base-incremental.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
+  'test/integration/shape-check-value-keys-e2e.test.ts',
   'test/integration/mcp-index-generation.test.ts',
   // A real refresh worker must preserve active readers or report native contention.
   'test/integration/mcp-refresh-index-e2e.test.ts',
@@ -400,6 +404,10 @@ const SPAWN_CLI = [
   // tree-sitter grammars at import time. The offender regexes match grammar
   // paths with either separator, which only the Windows runner proves.
   'test/integration/optional-grammars/registry-import-closure.test.ts',
+  // Spawns `bash` to exercise the rc-guard release-subject regex under real
+  // nocasematch semantics; bash availability/behavior differs on Windows and
+  // macOS runners, so the suite must cover it beyond the Ubuntu full run.
+  'test/unit/publish-rc-guard.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have
@@ -487,7 +495,7 @@ const FILESYSTEM = [
   // Auto-sync reads a cloned `.gitnexusrc` through the symlink/hard-link guard,
   // and clone recovery uses real `git` plus temp dirs. Ubuntu coverage alone
   // would never create the Windows file symlink (`type: 'file'`) or run the
-  // git-config failure path on windows-latest / macos-latest.
+  // git-config failure path on windows-latest / macos-26.
   'test/unit/gitnexus-rc-embeddings.test.ts',
   'test/unit/git-clone.test.ts',
 ];

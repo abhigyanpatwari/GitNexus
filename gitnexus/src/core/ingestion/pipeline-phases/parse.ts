@@ -18,6 +18,7 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
+import type { MountedRouteCollision } from '../call-processor.js';
 import type { StructureOutput } from './structure.js';
 import type { BindingAccumulator } from '../binding-accumulator.js';
 import type { ParsedFile, SupportedLanguages } from 'gitnexus-shared';
@@ -54,6 +55,7 @@ export interface ParseOutput {
   readonly allDecoratorRoutes: readonly ExtractedDecoratorRoute[];
   /** Exact admitted declarations that own Route nodes and handler attribution. */
   readonly selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
+  readonly mountedRouteCollisions?: ReadonlyMap<string, MountedRouteCollision>;
   readonly allToolDefs: readonly ExtractedToolDef[];
   readonly allORMQueries: readonly ExtractedORMQuery[];
   /** Route URL → resolved handler symbol UID (Part 2, #2138). Consumed by the

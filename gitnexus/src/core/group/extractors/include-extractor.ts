@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { glob } from 'glob';
@@ -322,6 +323,107 @@ function isLocalInclude(cleaned: string, suffixIndex: SuffixIndex): boolean {
   return false;
 }
 
+type IncludeSource = 'tree_sitter' | 'regex_fallback';
+
+function scanIncludePaths(
+  parser: Parser,
+  lang: Parser.Language,
+  query: Parser.Query,
+  content: string,
+): { rawIncludes: string[]; source: IncludeSource } {
+  const rawIncludes: string[] = [];
+  try {
+    parser.setLanguage(lang);
+    const tree = parseSourceSafe(parser, content);
+    let matches: Parser.QueryMatch[];
+    try {
+      matches = query.matches(tree.rootNode);
+    } catch {
+      matches = [];
+    }
+    for (const match of matches) {
+      const node = match.captures.find((capture) => capture.name === 'import.source')?.node;
+      if (!node || isAngleBracketInclude(node.text)) continue;
+      const cleaned = node.text.replace(/['"<>]/g, '');
+      if (cleaned.length > 0 && cleaned.length <= 2048) rawIncludes.push(cleaned);
+    }
+    return { rawIncludes, source: 'tree_sitter' };
+  } catch {
+    // Drop partial tree results. Only quoted includes outside block comments count.
+    return { rawIncludes: quotedIncludesIn(content), source: 'regex_fallback' };
+  }
+}
+
+function quotedIncludesIn(content: string): string[] {
+  const includes: string[] = [];
+  for (const match of stripBlockComments(content).matchAll(INCLUDE_REGEX)) {
+    if (match[1].length <= 2048) includes.push(match[1]);
+  }
+  return includes;
+}
+
+function appendIncludeContracts(
+  contracts: ExtractedContract[],
+  rel: string,
+  rawIncludes: string[],
+  extractionSource: IncludeSource,
+  suffixIndex: SuffixIndex,
+): void {
+  for (const cleaned of rawIncludes) {
+    // Filter: skip known system headers and system path prefixes
+    if (isSystemHeader(cleaned)) continue;
+
+    // Skip relative-up includes: `#include "../include/foo.h"` is
+    // almost always an intra-repo reference. The suffix index is built
+    // from repo-relative paths, so isLocalInclude can never match
+    // `../foo.h`, and emitting it as a consumer contract just pollutes
+    // the registry with an entry no provider can ever satisfy.
+    // (PR #1156 follow-up review: `../` relative includes produce
+    // spurious consumer contracts.)
+    if (cleaned.startsWith('../') || cleaned.startsWith('..\\')) continue;
+
+    // Skip macro-style includes: `#include PLATFORM_HEADER` parses as an
+    // identifier under tree-sitter's `(_) @import.source` wildcard. The
+    // identifier text passes the strip/clean step unchanged, so without
+    // this guard we would emit `include::platform_header` as a consumer
+    // contract — and no provider in any repo will ever expose a contract
+    // for a macro identifier (no file is named `PLATFORM_HEADER`). The
+    // contract would sit permanently orphaned in the registry. Real
+    // header references always contain a path separator (`/`, `\`) or an
+    // extension dot (`foo.h`), so an absent both is a reliable signal we
+    // are looking at a macro identifier. (PR #1156 follow-up review:
+    // macro includes emit orphaned consumer contracts.)
+    if (!/[./\\]/.test(cleaned)) continue;
+
+    // Local resolution (PR #1156 review finding #4): only accept an
+    // exact-suffix match on the *full* include path. The generic
+    // suffixResolve() iterates all truncated suffixes, which would
+    // silently suppress a cross-repo `#include "map/base/view.h"`
+    // when the local repo has any `internal/view.h` — a realistic
+    // false-negative in large C++ codebases. Here we only resolve
+    // locally if a file path ends with the complete include string
+    // (optionally re-appending one of the C/C++ header extensions
+    // when the include already omits it).
+    if (isLocalInclude(cleaned, suffixIndex)) continue;
+
+    // Unresolved: emit as consumer contract
+    const normalizedRel = rel.replaceAll('\\', '/');
+    contracts.push({
+      contractId: `include::${normalizeIncludePath(cleaned)}`,
+      type: 'include' as const,
+      role: 'consumer' as const,
+      symbolUid: `File:${normalizedRel}`,
+      symbolRef: { filePath: normalizedRel, name: cleaned },
+      symbolName: cleaned,
+      confidence: 0.85,
+      meta: {
+        source: extractionSource,
+        includePath: cleaned,
+      },
+    });
+  }
+}
+
 // ---------- main class ----------
 
 export class IncludeExtractor implements ContractExtractor {
@@ -541,12 +643,12 @@ export class IncludeExtractor implements ContractExtractor {
     const queryCache = new Map<unknown, Parser.Query>();
     const releaseTrees = createTreeReleaser();
 
-    for (const rel of sourceFiles) {
+    await inSeries(sourceFiles, async (rel) => {
       const lang = getLanguageForFile(rel);
-      if (!lang) continue;
+      if (!lang) return;
 
       const content = readSafe(repoPath, rel);
-      if (!content) continue;
+      if (!content) return;
 
       let query = queryCache.get(lang);
       if (!query) {
@@ -554,104 +656,14 @@ export class IncludeExtractor implements ContractExtractor {
           query = new Parser.Query(lang, INCLUDE_QUERY_SRC);
           queryCache.set(lang, query);
         } catch {
-          continue;
+          return;
         }
       }
 
-      // Collect raw include paths: tree-sitter first, regex fallback for large files.
-      // `extractionSource` is stamped on each emitted consumer contract so
-      // regex-fallback contracts stay auditable post-hoc (PR #1156 review finding #6).
-      let rawIncludes: string[];
-      let extractionSource: 'tree_sitter' | 'regex_fallback';
-      // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
       await releaseTrees();
-      try {
-        parser.setLanguage(lang);
-        const tree = parseSourceSafe(parser, content);
-        let matches: Parser.QueryMatch[];
-        try {
-          matches = query.matches(tree.rootNode);
-        } catch {
-          matches = [];
-        }
-        rawIncludes = [];
-        extractionSource = 'tree_sitter';
-        for (const match of matches) {
-          const sourceNode = match.captures.find((c) => c.name === 'import.source');
-          if (!sourceNode) continue;
-          const rawText = sourceNode.node.text;
-          if (isAngleBracketInclude(rawText)) continue;
-          const cleaned = rawText.replace(/['"<>]/g, '');
-          if (cleaned && cleaned.length <= 2048) rawIncludes.push(cleaned);
-        }
-      } catch {
-        // tree-sitter failed (e.g. file > 32 KB) — fall back to regex.
-        // Strip block comments first so we don't emit a consumer contract
-        // for a commented-out #include (PR #1156 review finding #5).
-        rawIncludes = [];
-        extractionSource = 'regex_fallback';
-        const scanTarget = stripBlockComments(content);
-        INCLUDE_REGEX.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = INCLUDE_REGEX.exec(scanTarget)) !== null) {
-          if (m[1] && m[1].length <= 2048) rawIncludes.push(m[1]);
-        }
-      }
-
-      for (const cleaned of rawIncludes) {
-        // Filter: skip known system headers and system path prefixes
-        if (isSystemHeader(cleaned)) continue;
-
-        // Skip relative-up includes: `#include "../include/foo.h"` is
-        // almost always an intra-repo reference. The suffix index is built
-        // from repo-relative paths, so isLocalInclude can never match
-        // `../foo.h`, and emitting it as a consumer contract just pollutes
-        // the registry with an entry no provider can ever satisfy.
-        // (PR #1156 follow-up review: `../` relative includes produce
-        // spurious consumer contracts.)
-        if (cleaned.startsWith('../') || cleaned.startsWith('..\\')) continue;
-
-        // Skip macro-style includes: `#include PLATFORM_HEADER` parses as an
-        // identifier under tree-sitter's `(_) @import.source` wildcard. The
-        // identifier text passes the strip/clean step unchanged, so without
-        // this guard we would emit `include::platform_header` as a consumer
-        // contract — and no provider in any repo will ever expose a contract
-        // for a macro identifier (no file is named `PLATFORM_HEADER`). The
-        // contract would sit permanently orphaned in the registry. Real
-        // header references always contain a path separator (`/`, `\`) or an
-        // extension dot (`foo.h`), so an absent both is a reliable signal we
-        // are looking at a macro identifier. (PR #1156 follow-up review:
-        // macro includes emit orphaned consumer contracts.)
-        if (!/[./\\]/.test(cleaned)) continue;
-
-        // Local resolution (PR #1156 review finding #4): only accept an
-        // exact-suffix match on the *full* include path. The generic
-        // suffixResolve() iterates all truncated suffixes, which would
-        // silently suppress a cross-repo `#include "map/base/view.h"`
-        // when the local repo has any `internal/view.h` — a realistic
-        // false-negative in large C++ codebases. Here we only resolve
-        // locally if a file path ends with the complete include string
-        // (optionally re-appending one of the C/C++ header extensions
-        // when the include already omits it).
-        if (isLocalInclude(cleaned, suffixIndex)) continue;
-
-        // Unresolved: emit as consumer contract
-        const normalizedRel = rel.replace(/\\/g, '/');
-        out.push({
-          contractId: `include::${normalizeIncludePath(cleaned)}`,
-          type: 'include' as const,
-          role: 'consumer' as const,
-          symbolUid: `File:${normalizedRel}`,
-          symbolRef: { filePath: normalizedRel, name: cleaned },
-          symbolName: cleaned,
-          confidence: 0.85,
-          meta: {
-            source: extractionSource,
-            includePath: cleaned,
-          },
-        });
-      }
-    }
+      const { rawIncludes, source } = scanIncludePaths(parser, lang, query, content);
+      appendIncludeContracts(out, rel, rawIncludes, source, suffixIndex);
+    });
 
     return out;
   }

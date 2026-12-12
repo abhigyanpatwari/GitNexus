@@ -85,6 +85,15 @@ vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: vi.fn().mockResolvedValue([]),
   getEmbeddingDims: vi.fn().mockReturnValue(384),
 }));
+// Unproven local legacy vectors are refused before any model call; the
+// in-graph legacy reader still serves HTTP providers, so it is pinned under one.
+vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
+  resolveEmbeddingIdentity: () => ({
+    provider: `http:${'a'.repeat(64)}`,
+    model: 'm',
+    dimensions: 384,
+  }),
+}));
 
 // #2175: lets the @group-forward path be exercised without real group.yaml infra.
 // No existing test in this file uses an @repo, so this mock is inert for them.
@@ -2483,6 +2492,37 @@ describe('LocalBackend.callTool', () => {
     expect(perSymbolCalls).toHaveLength(0);
   });
 
+  it('impactByUid keeps an unsupported explicit relation filter empty', async () => {
+    const resolvedRepoPath = path.resolve('/tmp/test-project');
+    (listRegisteredRepos as any).mockResolvedValue([
+      { ...MOCK_REPO_ENTRY, path: resolvedRepoPath },
+    ]);
+    backend = new LocalBackend();
+    await backend.init();
+    mockSymbolRows([{ id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' }]);
+    const bfsSpy = vi
+      .spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      )
+      .mockResolvedValue({ byDepth: {} });
+
+    await backend.impactByUid('test-project', 'func:main', 'upstream', {
+      maxDepth: 3,
+      relationTypes: ['TAINTED'],
+      minConfidence: 0,
+      includeTests: false,
+    });
+
+    expect(bfsSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ id: 'func:main' }),
+      'Function',
+      'upstream',
+      expect.objectContaining({ relationTypes: [], hasExplicitRelationTypes: true }),
+    );
+  });
+
   it('dispatches detect_changes tool', async () => {
     // detect_changes calls execFileSync which we haven't mocked at module level,
     // so it will throw a git error — that's fine, we test the error path
@@ -3149,6 +3189,33 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
     expect(undef).toEqual(absent);
   });
 
+  it('keeps defaults for an intentionally empty relationship filter', async () => {
+    resolveSingleTarget();
+    const bfsSpy = vi
+      .spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      )
+      .mockResolvedValue({ byDepth: {} });
+
+    await backend.callTool('impact', {
+      target: 'main',
+      direction: 'upstream',
+      relationTypes: [],
+    });
+
+    expect(bfsSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ id: 'func:main' }),
+      'Function',
+      'upstream',
+      expect.objectContaining({
+        relationTypes: expect.arrayContaining(['CALLS', 'IMPORTS']),
+        hasExplicitRelationTypes: false,
+      }),
+    );
+  });
+
   it("mode:'pdg' routes to the PDG traversal and attaches interprocedural symbol reach", async () => {
     resolveSingleTarget();
     const bfsSpy = vi.spyOn(
@@ -3269,6 +3336,25 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
       expect(result.error).toMatch(/Invalid "mode"/);
       expect(result.risk).toBe('UNKNOWN');
       // A typo'd mode must NEVER quietly run callgraph.
+      expect(bfsSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([['Upstream'], ['sideways'], [''], [0], [null]])(
+    'invalid direction %j → structured {error}, never a partial walk',
+    async (bad) => {
+      resolveSingleTarget();
+      const bfsSpy = vi.spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      );
+      const result = await backend.callTool('impact', {
+        target: 'main',
+        direction: bad as any,
+      });
+      expect(result.error).toMatch(/Invalid "direction"/);
+      expect(result.risk).toBe('UNKNOWN');
+      // An unknown direction ran a partial walk and reported its count as real.
       expect(bfsSpy).not.toHaveBeenCalled();
     },
   );
@@ -5480,6 +5566,82 @@ describe('cypher result formatting', () => {
     expect(lines).toHaveLength(2 + result.row_count);
     expect(result.row_count).toBe(2);
     expect(result.markdown).not.toMatch(/\n[^|]/);
+  });
+
+  /**
+   * The cells of one table row as a Markdown reader splits it: a backslash
+   * takes the next character with it, and a `|` left alone ends the cell.
+   */
+  const cellsOf = (line: string): string[] => {
+    const cells: string[] = [];
+    let cell = '';
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === '\\' && i + 1 < line.length) {
+        cell += line[i] + line[i + 1];
+        i++;
+      } else if (line[i] === '|') {
+        cells.push(cell.trim());
+        cell = '';
+      } else {
+        cell += line[i];
+      }
+    }
+    // A row starts with a boundary: drop the empty text before it.
+    return cells.slice(1);
+  };
+
+  it('writes a pipe inside a value as \\| so the row keeps one cell per column', async () => {
+    (executeParameterized as any).mockResolvedValue([
+      {
+        name: 'pick',
+        content: 'function pick(value: string | number) {\n  return value || 0;\n}',
+        filePath: 'src/util.ts',
+      },
+    ]);
+    const result = await backend.callTool('cypher', {
+      query:
+        'MATCH (n:Function) RETURN n.name AS name, n.content AS content, n.filePath AS filePath',
+    });
+    const [header, separator, row] = result.markdown.split('\n');
+    expect(row).toBe(
+      '| pick | function pick(value: string \\| number) {   return value \\|\\| 0; } | src/util.ts |',
+    );
+    expect(cellsOf(row)).toHaveLength(3);
+    expect(cellsOf(header)).toEqual(['name', 'content', 'filePath']);
+    expect(cellsOf(separator)).toEqual(['---', '---', '---']);
+  });
+
+  it('escapes a pipe in a column name, in a list and in a map', async () => {
+    // An unaliased expression is its own column name: RETURN n.name + '|' + n.filePath.
+    (executeParameterized as any).mockResolvedValue([
+      { '+(+(n.name,|),n.filePath)': 'pick|src/util.ts', list: ['pick', 'a|b'], map: { k: 'x|y' } },
+    ]);
+    const result = await backend.callTool('cypher', {
+      query:
+        "MATCH (n:Function) RETURN n.name + '|' + n.filePath, [n.name, 'a|b'] AS list, {k: 'x|y'} AS map",
+    });
+    const [header, separator, row] = result.markdown.split('\n');
+    expect(header).toBe('| +(+(n.name,\\|),n.filePath) | list | map |');
+    expect(row).toBe('| pick\\|src/util.ts | ["pick","a\\|b"] | {"k":"x\\|y"} |');
+    expect(cellsOf(header)).toHaveLength(cellsOf(separator).length);
+    expect(cellsOf(row)).toHaveLength(3);
+  });
+
+  it.each([
+    ['a pipe alone', '|', '\\|'],
+    ['a pipe at each end', '|a|', '\\|a\\|'],
+    ['a backslash before the pipe', 'a\\|b', 'a\\\\\\|b'],
+    ['two backslashes before the pipe', 'a\\\\|b', 'a\\\\\\\\\\|b'],
+    ['backslashes away from any pipe', 'C:\\temp \\d+ x|y', 'C:\\temp \\d+ x\\|y'],
+    ['no pipe at all', 'a\\b c', 'a\\b c'],
+  ])('keeps %s inside its cell', async (_case, value, written) => {
+    (executeParameterized as any).mockResolvedValue([{ before: 'x', value, after: 'y' }]);
+    const result = await backend.callTool('cypher', {
+      query: 'MATCH (n:Function) RETURN n.a AS before, n.b AS value, n.c AS after',
+    });
+    const row = result.markdown.split('\n')[2];
+    expect(row).toBe(`| x | ${written} | y |`);
+    expect(cellsOf(row)).toEqual(['x', written, 'y']);
   });
 
   it('formats empty results with the same object shape as populated results (#3952)', async () => {

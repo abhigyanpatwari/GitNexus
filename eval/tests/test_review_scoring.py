@@ -7,6 +7,7 @@ import pytest
 from workflow_bench.oracle_assets import OracleFileSnapshot, TaskOracleSnapshot
 from workflow_bench.review_scoring import (
     ExpectedFinding,
+    REVIEW_SCORING_POLICY,
     ReviewFinding,
     expected_findings,
     parse_review_output,
@@ -136,6 +137,15 @@ def test_parse_review_output_requires_the_strict_schema(tmp_path: Path):
                 "findings": [finding(path="../escape.ts")],
             },
             "repository-relative",
+        ),
+        (
+            # A line number no file has: span arithmetic must stay within float range.
+            {
+                "schema_version": 1,
+                "verdict": "comment",
+                "findings": [finding(end_line=10**400)],
+            },
+            "no greater than",
         ),
     ],
 )
@@ -355,3 +365,97 @@ def test_parse_review_output_names_the_actual_failure(tmp_path: Path):
     prose.write_text("Here is my review of the changes.", encoding="utf-8")
     with pytest.raises(ValueError, match="not valid JSON"):
         parse_review_output(prose)
+
+
+def located(**overrides):
+    values = {
+        "finding_id": "actual-1",
+        "severity": "high",
+        "path": "src/api.ts",
+        "line": 20,
+        "end_line": 20,
+        "category": "correctness",
+        "scenario": "s",
+        "evidence": "e",
+        "recommendation": "r",
+        "blocking": True,
+    }
+    values.update(overrides)
+    return ReviewFinding(**values)
+
+
+def test_whole_file_finding_does_not_match_a_label_it_merely_contains():
+    labels = (expected(),)
+    whole_file = located(line=1, end_line=100_000)
+    score = score_review("request_changes", (whole_file,), labels)
+    assert (score["true_positives"], score["false_positives"], score["false_negatives"]) == (0, 1, 1)
+    assert score["weighted_f1"] == 0
+
+
+def test_wide_finding_in_an_unrelated_category_matches_nothing():
+    wide = located(line=10, end_line=1200, severity="low", category="style")
+    score = score_review("comment", (wide,), (expected(line_start=500, line_end=544),))
+    assert score["true_positives"] == 0
+
+
+def test_whole_file_findings_score_below_a_precise_review():
+    labels = (
+        expected(finding_id="a", line_start=18, line_end=22),
+        expected(finding_id="b", line_start=400, line_end=400),
+    )
+    precise = score_review("request_changes", (located(line=18, end_line=22),), labels)
+    whole_file = score_review(
+        "request_changes",
+        (located(finding_id="w1", line=1, end_line=100_000), located(finding_id="w2", line=1, end_line=100_000)),
+        labels,
+    )
+    assert whole_file["true_positives"] == 0
+    assert whole_file["weighted_f1"] < precise["weighted_f1"]
+
+
+def test_span_cap_boundary_for_a_narrow_label():
+    labels = (expected(line_start=18, line_end=22),)  # span 5, so the 30-line floor applies
+    at_cap = located(line=10, end_line=39)  # span 30
+    over_cap = located(line=10, end_line=40)  # span 31
+    assert score_review("request_changes", (at_cap,), labels)["true_positives"] == 1
+    assert score_review("request_changes", (over_cap,), labels)["true_positives"] == 0
+
+
+def test_span_cap_scales_with_a_wide_label():
+    labels = (expected(line_start=1000, line_end=1064),)  # span 65, cap 195
+    at_cap = located(line=1000, end_line=1194)  # span 195
+    over_cap = located(line=1000, end_line=1195)  # span 196
+    assert score_review("request_changes", (at_cap,), labels)["true_positives"] == 1
+    assert score_review("request_changes", (over_cap,), labels)["true_positives"] == 0
+
+
+def test_capped_finding_leaves_the_label_free_for_a_precise_one():
+    labels = (expected(line_start=18, line_end=22),)
+    findings = (located(finding_id="wide", line=1, end_line=5000), located(finding_id="tight", line=18, end_line=22))
+    score = score_review("request_changes", findings, labels)
+    assert (score["true_positives"], score["false_positives"]) == (1, 1)
+
+
+def test_span_statistics_report_range_widening():
+    labels = (expected(line_start=18, line_end=22),)
+    findings = (
+        located(finding_id="tight", line=18, end_line=22),  # span 5
+        located(finding_id="wide", line=1, end_line=100),  # span 100, overlaps the label, over the cap
+        located(finding_id="elsewhere", path="src/other.ts", line=1, end_line=500),  # wide but no label there
+    )
+    score = score_review("request_changes", findings, labels)
+    assert score["finding_span_median"] == 100.0
+    assert score["finding_span_max"] == 500
+    assert score["overbroad_findings"] == 1
+
+
+def test_span_statistics_are_empty_without_findings():
+    score = score_review("approve", (), ())
+    assert score["finding_span_median"] is None
+    assert score["finding_span_max"] is None
+    assert score["overbroad_findings"] == 0
+
+
+def test_every_score_is_stamped_with_the_scoring_policy():
+    assert score_review("approve", (), ())["scoring_policy"] == REVIEW_SCORING_POLICY
+    assert score_review("comment", (located(),), (expected(),))["scoring_policy"] == REVIEW_SCORING_POLICY

@@ -96,7 +96,7 @@ export function readNodeSizeFlag(
     const digits = BigInt(match[2]);
     if (digits === 0n) result = 0;
     else if (match[1] === '-' || digits > MAX_SIZE_T) return;
-    else result = digits <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(digits) : NaN;
+    else result = digits <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(digits) : Number.NaN;
   });
   return result;
 }

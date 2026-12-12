@@ -105,8 +105,8 @@ RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
         https://bun.sh/install -o bun.sh \
     && printf '%s\n' \
         '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44  claude.sh' \
-        'b698d8eb50c0fbe0214ea57b5bf2af439054108404c6d2b872989db02f4bd574  codex.sh' \
-        'fb7f6ea92bbfad8bc40ffd705bd4d02f3ae378c93ffd143495d6a44e9d810647  cursor.sh' \
+        'a1b306ce2341477eb7d1394055936020e2e1e2889ef02381b2265b57b37b991d  codex.sh' \
+        'a9a6a6c3fee47aed2375626c6eee43e8545007dc5eea3c6a2d05e30ab39e79e7  cursor.sh' \
         '04882bf41679d49d9af108657a1e5515bf04fdf2940d12c0d0b1e5d79dc53be8  bun.sh' \
         | sha256sum --check --strict \
     && bash ./claude.sh \
