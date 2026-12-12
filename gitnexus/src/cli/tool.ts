@@ -16,7 +16,7 @@ import { resolveDetectChangesScope } from '../core/detect-changes-scope.js';
  * See the output() function for details (#324).
  */
 
-import { writeSync } from 'node:fs';
+import { readFileSync, writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
 import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
@@ -438,6 +438,41 @@ export async function detectChangesCommand(options?: {
   // Hand over the structured result plus its formatter, not the formatted text:
   // `output()` reads `error` / `partial` off the payload to set the exit code.
   output(result, formatDetectChangesResult);
+}
+
+/**
+ * `symbols-for-ranges` (#1901): read a ranges request from `--input` (a file, or
+ * `-` for stdin) and print the mapping as JSON. JSON is the only output, so
+ * there is no formatter; `--json` is accepted for the invocation in the issue.
+ * A request the command cannot read becomes an `error` payload, which
+ * `output()` turns into a non-zero exit like any backend error.
+ */
+export async function symbolsForRangesCommand(options?: {
+  input?: string;
+  side?: string;
+  repo?: string;
+  branch?: string;
+}): Promise<void> {
+  if (!options?.input) {
+    output({ error: '--input <file|-> is required.' });
+    return;
+  }
+  let ranges: unknown;
+  try {
+    const text = readFileSync(options.input === '-' ? 0 : options.input, 'utf8');
+    ranges = JSON.parse(text);
+  } catch (err) {
+    output({ error: `Could not read --input: ${(err as Error).message}` });
+    return;
+  }
+  const backend = await getBackend();
+  const result = await backend.callTool('symbols_for_ranges', {
+    ranges,
+    side: options.side,
+    repo: options.repo,
+    branch: options.branch,
+  });
+  output(result);
 }
 
 export async function checkCommand(options?: {

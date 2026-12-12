@@ -68,6 +68,24 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
+import {
+  MAX_OUTPUT_MATCHED_RANGES,
+  MAX_OUTPUT_SYMBOLS,
+  MAX_SYMBOL_QUERY_ROWS,
+  SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+  boundsPerFile,
+  buildSymbolsTruncation,
+  dedupeSymbolRows,
+  evaluateIndexProvenance,
+  groupBoundsByPath,
+  itemsOfFailedBatches,
+  markIndexedPathsFailed,
+  markRequestedPathsFailed,
+  matchRangesToSymbols,
+  parseSymbolsForRangesRequest,
+  resolveRequestedPaths,
+  type SymbolRow,
+} from './symbols-for-ranges.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -3575,6 +3593,8 @@ export class LocalBackend {
         );
       case 'detect_changes':
         return this.detectChanges(repo, p);
+      case 'symbols_for_ranges':
+        return this.symbolsForRanges(repo, p);
       case 'check':
         return this.check(repo, p);
       case 'rename':
@@ -7167,6 +7187,219 @@ export class LocalBackend {
       results,
       total,
       ...(total > results.length ? { truncated: true } : {}),
+    };
+  }
+
+  /**
+   * Read overlapping symbol rows for `bounds` in batches, with an unordered
+   * `LIMIT` of `MAX_SYMBOL_QUERY_ROWS + 1` so a single broad range never
+   * materialises an unbounded row set in LadybugDB. When a multi-file batch
+   * hits the limit, its files are re-queried individually so one huge file
+   * does not drop sibling files in the same batch; any file that still exceeds
+   * the limit is reported in `cappedPaths` (fail-closed) rather than returning
+   * an incomplete, unordered subset.
+   */
+  private async querySymbolBounds(
+    repo: RepoHandle,
+    bounds: { path: string; lo: number; hi: number }[],
+  ): Promise<{ rows: SymbolRow[]; failedPaths: string[]; cappedPaths: string[] }> {
+    // `n.filePath IN $paths` is the batch-wide prefilter `detectChanges`
+    // documents: redundant with `= b.path`, but it keeps the engine from
+    // materialising the whole node table under the UNWIND cross product.
+    // determinism: probe — overflow rows (> MAX_SYMBOL_QUERY_ROWS) are discarded and retried per file or marked lookup-failed; when the limit does not bind, every matching row is returned
+    const query = `UNWIND $bounds AS b
+      MATCH (n) WHERE n.filePath IN $paths
+        AND n.filePath = b.path
+        AND NOT n.id STARTS WITH 'BasicBlock:'
+        AND n.startLine IS NOT NULL AND n.endLine IS NOT NULL
+        AND n.startLine <= b.hi AND n.endLine >= b.lo
+      RETURN n.id AS id, n.name AS name, labels(n) AS type,
+             n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+      LIMIT ${MAX_SYMBOL_QUERY_ROWS + 1}`;
+    const runBatch = (batch: { path: string; lo: number; hi: number }[]) =>
+      executeParameterized(repo.lbugPath, query, {
+        bounds: batch,
+        paths: [...new Set(batch.map((b) => b.path))],
+      });
+    const onError = (error: unknown) => logQueryError('symbols-for-ranges:symbols', error);
+
+    const boundBatches = chunk(bounds, LBUG_QUERY_BATCH_SIZE);
+    const batchResults = await mapConcurrent(boundBatches, runBatch, { onError });
+
+    const rows: SymbolRow[] = [];
+    const failedPaths: string[] = [];
+    const cappedPaths: string[] = [];
+    const retryByFile: { path: string; lo: number; hi: number }[][] = [];
+
+    for (let i = 0; i < boundBatches.length; i++) {
+      const batch = boundBatches[i];
+      const result = batchResults[i];
+      if (result === undefined) {
+        failedPaths.push(...batch.map((b) => b.path));
+        continue;
+      }
+      const batchRows = result as SymbolRow[];
+      if (batchRows.length <= MAX_SYMBOL_QUERY_ROWS) {
+        rows.push(...batchRows);
+        continue;
+      }
+      const byPath = groupBoundsByPath(batch);
+      if (byPath.length === 1) cappedPaths.push(byPath[0][0].path);
+      else retryByFile.push(...byPath);
+    }
+
+    if (retryByFile.length > 0) {
+      await this.retryOverflowedSymbolFiles(
+        retryByFile,
+        runBatch,
+        onError,
+        rows,
+        failedPaths,
+        cappedPaths,
+      );
+    }
+    return { rows, failedPaths, cappedPaths };
+  }
+
+  private async retryOverflowedSymbolFiles(
+    fileBatches: { path: string; lo: number; hi: number }[][],
+    runBatch: (batch: { path: string; lo: number; hi: number }[]) => Promise<unknown[]>,
+    onError: (error: unknown) => void,
+    rows: SymbolRow[],
+    failedPaths: string[],
+    cappedPaths: string[],
+  ): Promise<void> {
+    const results = await mapConcurrent(fileBatches, runBatch, { onError });
+    for (let i = 0; i < fileBatches.length; i++) {
+      const filePath = fileBatches[i][0].path;
+      const result = results[i];
+      if (result === undefined) failedPaths.push(filePath);
+      else if ((result as SymbolRow[]).length > MAX_SYMBOL_QUERY_ROWS) cappedPaths.push(filePath);
+      else rows.push(...(result as SymbolRow[]));
+    }
+  }
+
+  /**
+   * `symbols-for-ranges` (#1901): map caller-supplied line ranges to the
+   * indexed symbols they overlap. The contract, line-base conversion and
+   * matching rules live in `symbols-for-ranges.ts`; this method does the two
+   * graph reads.
+   *
+   * Paths resolve against `File` nodes first, NOT against the symbol rows the
+   * overlap query returns: those rows cannot tell a file the index never saw
+   * from a range that misses every symbol, and they hide an ambiguous suffix
+   * when only one of the matching files has a symbol in range.
+   *
+   * A failed read sets `partial: true` instead of returning an empty result
+   * that a caller would take for "nothing touched", and the ranges whose file
+   * sat in a failed batch come back as `lookup-failed`.
+   */
+  private async symbolsForRanges(
+    repo: RepoHandle,
+    params: { ranges?: unknown; side?: unknown },
+  ): Promise<Record<string, unknown>> {
+    const parsed = parseSymbolsForRangesRequest(params.ranges, params.side);
+    if ('error' in parsed) return parsed;
+    await this.ensureInitialized(repo);
+
+    let partial = false;
+    const meta = await this.readToolMetadata(repo);
+    const provenance = evaluateIndexProvenance(
+      parsed.expectedCommit,
+      repo.lastCommit,
+      meta?.indexCoverage?.dirtyPaths,
+    );
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [
+      ...provenance.warnings,
+    ];
+
+    const requestedPaths = [...new Set(parsed.ranges.map((r) => r.filePath))];
+    const pathBatches = chunk(requestedPaths, LBUG_QUERY_BATCH_SIZE);
+    const fileBatches = await mapConcurrent(
+      pathBatches,
+      (paths) =>
+        executeParameterized(
+          repo.lbugPath,
+          `MATCH (f:File)
+           WHERE f.filePath IN $paths OR ANY(s IN $suffixes WHERE f.filePath ENDS WITH s)
+           RETURN DISTINCT f.filePath AS filePath`,
+          { paths, suffixes: paths.map(pathSuffixOf) },
+        ),
+      { onError: (error) => logQueryError('symbols-for-ranges:files', error) },
+    );
+    if (fileBatches.includes(undefined)) partial = true;
+    const resolutions = resolveRequestedPaths(
+      requestedPaths,
+      fileBatches.flatMap((rows) => (rows ?? []).map((row: { filePath: string }) => row.filePath)),
+    );
+    // A failed batch's paths have unknown candidates: no answer, not `file-not-indexed`.
+    markRequestedPathsFailed(resolutions, itemsOfFailedBatches(pathBatches, fileBatches));
+
+    const bounds = boundsPerFile(parsed.ranges, resolutions);
+    const {
+      rows: rawSymbolRows,
+      failedPaths,
+      cappedPaths,
+    } = await this.querySymbolBounds(repo, bounds);
+    if (failedPaths.length > 0 || cappedPaths.length > 0) partial = true;
+    // Their rows are missing or capped, so those files' ranges have no answer, not `no-symbol-in-range`.
+    markIndexedPathsFailed(resolutions, [...failedPaths, ...cappedPaths]);
+    if (cappedPaths.length > 0) {
+      const cappedCount = new Set(cappedPaths).size;
+      warnings.push({
+        code: 'symbol-query-row-limit',
+        message: `Symbol lookup exceeded the ${MAX_SYMBOL_QUERY_ROWS}-row query limit for ${cappedCount} file(s); narrow the line ranges for those files.`,
+        limit: MAX_SYMBOL_QUERY_ROWS,
+        fileCount: cappedCount,
+      });
+    }
+
+    // A row without a usable id cannot be named to any later graph lookup
+    // (#3931). Skip it, and say so: the range it sat in may now look empty.
+    const rows: SymbolRow[] = [];
+    let unusable = 0;
+    // A file's bounds can return one symbol several times, so drop repeats first.
+    const symbolRows = dedupeSymbolRows(rawSymbolRows);
+    for (const row of symbolRows) {
+      if (hasSymbolIdentity(row.id)) rows.push(row);
+      else unusable++;
+    }
+    if (unusable > 0) {
+      partial = true;
+      logQueryError('symbols-for-ranges:symbol-identity', new SymbolIdentityError());
+      warnings.push({
+        code: 'unusable-symbol-id',
+        message: 'Symbols without a usable id were skipped. Re-run analyze to rebuild the index.',
+        count: unusable,
+      });
+    }
+
+    const matched = matchRangesToSymbols(
+      parsed.ranges,
+      resolutions,
+      rows,
+      MAX_OUTPUT_MATCHED_RANGES,
+    );
+    const returnedSymbols = matched.symbols.slice(0, MAX_OUTPUT_SYMBOLS);
+    const unmatchedRanges = [...parsed.unmatched, ...matched.unmatched].sort(
+      (a, b) => a.index - b.index,
+    );
+    return {
+      schemaVersion: SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+      repo: repo.name,
+      indexedCommit: repo.lastCommit ?? null,
+      indexedWorkingTree: provenance.indexedWorkingTree,
+      side: parsed.side,
+      symbols: returnedSymbols,
+      unmatchedRanges,
+      warnings,
+      truncation: buildSymbolsTruncation(
+        returnedSymbols,
+        matched.totalSymbols,
+        matched.totalMatchedRanges,
+        MAX_OUTPUT_MATCHED_RANGES,
+      ),
+      ...(partial && { partial: true }),
     };
   }
 

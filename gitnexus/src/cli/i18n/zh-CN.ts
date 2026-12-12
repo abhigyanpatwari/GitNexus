@@ -249,6 +249,8 @@ export const zhCN = {
     '查找两个符号之间的最短有向路径（调用与类成员边）；每个端点可用名称或其 --from-uid/--to-uid 指定（单个名称始终作为起点）',
   'help.command.cypher.description': '对知识图谱执行原始 Cypher 查询',
   'help.command.detectChanges.description': '将 git diff hunk 映射到已索引符号和受影响执行流程',
+  'help.command.symbolsForRanges.description':
+    '将 JSON 请求中的文件行范围映射到已索引符号（JSON 输出）',
   'help.command.check.description': '对已索引图谱运行结构检查',
   'help.command.evalServer.description': '启动轻量 HTTP 服务器，用于评测期间的快速工具调用',
   'help.command.group.description': '管理仓库组，用于跨索引影响分析',
@@ -386,6 +388,8 @@ export const zhCN = {
   'help.option.detectChanges.limit': '最多返回的已变更符号数',
   'help.option.cypher.limit': '最多返回的结果行数',
   'help.option.check.cycles': '检测循环导入，并在发现循环时失败',
+  'help.option.symbolsForRanges.input': 'JSON 请求文件，或用 - 表示 stdin',
+  'help.option.symbolsForRanges.side': '索引对应的快照：old 或 new',
   'help.option.evalServer.host':
     '绑定地址或可解析的主机名（默认：127.0.0.1；非回环绑定需要 GITNEXUS_AUTH_TOKEN；主机名解析为 IPv4）',
   'help.option.evalServer.idleTimeout': '空闲 N 秒后自动关闭（0 = 禁用）',

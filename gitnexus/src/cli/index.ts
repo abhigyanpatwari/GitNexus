@@ -613,6 +613,16 @@ program
   .action(createLbugLazyAction(() => import('./tool.js'), 'detectChangesCommand'));
 
 program
+  .command('symbols-for-ranges')
+  .description('Map file line ranges from a JSON request to indexed symbols (JSON output)')
+  .requiredOption('-i, --input <file>', 'JSON request file, or - for stdin')
+  .requiredOption('--side <side>', 'Which snapshot the index holds: old or new')
+  .option('-r, --repo <name>', 'Target repository')
+  .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
+  .option('--json', 'JSON output')
+  .action(createLbugLazyAction(() => import('./tool.js'), 'symbolsForRangesCommand'));
+
+program
   .command('check')
   .description('Run structural checks against the indexed graph')
   .option('--cycles', 'Detect circular imports and fail when any are found')
