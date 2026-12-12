@@ -75,15 +75,70 @@ interface QualifiedFacts {
   readonly workspace: ImportResolutionWorkspace;
   readonly declaredModules: Map<string, RustModule | null | undefined>;
   readonly typeClaims: Set<string>;
+  readonly ufcsImpls: Map<string, SymbolDefinition[]>;
+  readonly traitImpls: Map<string, SymbolDefinition[]>;
 }
 
 const qualifiedFacts = new WeakMap<ScopeResolutionIndexes['defs'], QualifiedFacts>();
+
+function addImplEntry(
+  map: Map<string, SymbolDefinition[]>,
+  key: string,
+  def: SymbolDefinition,
+): void {
+  const list = map.get(key);
+  if (list) list.push(def);
+  else map.set(key, [def]);
+}
+
+function populateTraitImplMaps(
+  parsedFiles: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  ufcsImpls: Map<string, SymbolDefinition[]>,
+  traitImpls: Map<string, SymbolDefinition[]>,
+): void {
+  for (const parsed of parsedFiles) {
+    const implByScopeId = new Map<
+      ScopeId,
+      { structDef: SymbolDefinition; traitDef: SymbolDefinition }
+    >();
+    for (const site of parsed.referenceSites) {
+      if (site.kind !== 'inherits') continue;
+      const structName = site.explicitReceiver?.name;
+      const traitName = site.name;
+      if (!structName || !traitName) continue;
+      const structDef = findClassBindingInScope(site.inScope, structName, scopes);
+      const traitDef = findClassBindingInScope(site.inScope, traitName, scopes);
+      if (structDef && traitDef) implByScopeId.set(site.inScope, { structDef, traitDef });
+    }
+    if (implByScopeId.size === 0) continue;
+    for (const scope of parsed.scopes) {
+      if (scope.kind !== 'Function' || scope.parent === null) continue;
+      const impl = implByScopeId.get(scope.parent);
+      if (!impl) continue;
+      for (const def of scope.ownedDefs) {
+        if (!isOverloadableCallable(def.type)) continue;
+        const memberName = def.qualifiedName?.split('.').pop() ?? def.qualifiedName;
+        if (!memberName) continue;
+        addImplEntry(
+          ufcsImpls,
+          `${impl.structDef.nodeId}\0${impl.traitDef.nodeId}\0${memberName}`,
+          def,
+        );
+        addImplEntry(traitImpls, `${impl.traitDef.nodeId}\0${memberName}`, def);
+      }
+    }
+  }
+}
 
 export function prepareRustQualifiedCalls(
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
   resolutionConfig: unknown,
 ): void {
+  const ufcsImpls = new Map<string, SymbolDefinition[]>();
+  const traitImpls = new Map<string, SymbolDefinition[]>();
+  populateTraitImplMaps(parsedFiles, scopes, ufcsImpls, traitImpls);
   qualifiedFacts.set(scopes.defs, {
     workspace: {
       parsedFiles,
@@ -92,6 +147,8 @@ export function prepareRustQualifiedCalls(
     },
     declaredModules: new Map(),
     typeClaims: new Set(),
+    ufcsImpls,
+    traitImpls,
   });
 }
 
@@ -175,6 +232,51 @@ export function resolveRustQualifiedCallee(
   );
 }
 
+const UFCS_QUALIFIER_RE = /^<(.+?)\s+as\s+(.+?)>$/u;
+
+function bareRustTypeName(expr: string): string {
+  const noGenerics = expr.replace(/<[^>]*>/g, '').trim();
+  const tail = noGenerics.split('::').pop()?.trim() ?? '';
+  return tail;
+}
+
+function resolveUfcsOrTraitImpl(
+  qualifier: string,
+  site: QualifiedSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | null | undefined {
+  const facts = qualifiedFacts.get(scopes.defs);
+  if (!facts) return undefined;
+
+  const ufcs = UFCS_QUALIFIER_RE.exec(qualifier);
+  if (ufcs) {
+    const typeName = bareRustTypeName(ufcs[1]);
+    const traitName = bareRustTypeName(ufcs[2]);
+    const structDef = typeName ? lexicalTypeOwner(typeName, site.inScope, scopes) : undefined;
+    const traitDef = traitName ? lexicalTypeOwner(traitName, site.inScope, scopes) : undefined;
+    if (structDef && traitDef) {
+      const matches = facts.ufcsImpls.get(`${structDef.nodeId}\0${traitDef.nodeId}\0${site.name}`);
+      if (matches?.length === 1) return matches[0];
+    }
+    claimType(scopes, site);
+    return null;
+  }
+
+  const owner =
+    lexicalTypeOwner(qualifier, site.inScope, scopes) ??
+    findClassBindingInScope(site.inScope, qualifier, scopes);
+  if (owner === undefined) return undefined;
+  if (owner.type === 'Trait' || owner.type === 'Interface') {
+    const impls = facts.traitImpls.get(`${owner.nodeId}\0${site.name}`);
+    if (impls?.length === 1) return impls[0];
+    if ((impls?.length ?? 0) > 1) {
+      claimType(scopes, site);
+      return null;
+    }
+  }
+  return associatedMember(owner, site, scopes) ?? null;
+}
+
 export function resolveRustQualifiedFreeCall(
   site: QualifiedSite,
   callerParsed: RustCaller,
@@ -200,8 +302,8 @@ export function resolveRustQualifiedFreeCall(
   const qualifier = segments.slice(0, -1);
   if (qualifier.length === 0) return undefined;
   if (qualifier.length === 1) {
-    const owner = lexicalTypeOwner(qualifier[0]!, site.inScope, scopes);
-    if (owner !== undefined) return associatedMember(owner, site, scopes);
+    const resolved = resolveUfcsOrTraitImpl(qualifier[0]!, site, scopes);
+    if (resolved !== undefined) return resolved ?? undefined;
   }
 
   // Cheap rejection before the candidate SEARCH. The capture that carries

@@ -1,0 +1,128 @@
+/**
+ * Rust UFCS (<Type as Trait>::method) and Trait::method calls must resolve to
+ * the concrete `impl Trait for Type` method (or suppress cross-file fallback
+ * when ambiguous/unresolved) instead of resolving to an unrelated trait method.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  before,
+  cleanupTempDirSync,
+  describe,
+  expect,
+  getRelationships,
+  it,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  type PipelineResult,
+} from '../support/fixtures.js';
+import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
+
+const rustAvailable = isLanguageAvailable(SupportedLanguages.Rust);
+
+const LIB_FILE = 'src/lib.rs';
+const ITEMS_FILE = 'src/items.rs';
+
+const LIB_SOURCE = `pub mod items;
+use items::{Alpha, Beta, ItemA, ItemB, Shared};
+
+pub fn pick_alpha(a: &ItemA) -> i32 {
+    <ItemA as Alpha>::tag(a)
+}
+
+pub fn pick_beta(b: &ItemB) -> i32 {
+    Beta::tag(b)
+}
+
+pub fn pick_ambiguous_shared(a: &ItemA) -> i32 {
+    Shared::shared(a)
+}
+
+pub fn pick_unknown_ufcs(a: &ItemA) -> i32 {
+    <Missing as Alpha>::tag(a)
+}
+`;
+
+const ITEMS_SOURCE = `pub trait Alpha {
+    fn tag(&self) -> i32;
+}
+
+pub trait Beta {
+    fn tag(&self) -> i32;
+}
+
+pub trait Shared {
+    fn shared(&self) -> i32;
+}
+
+pub struct ItemA;
+pub struct ItemB;
+
+impl Alpha for ItemA {
+    fn tag(&self) -> i32 {
+        1
+    }
+}
+
+impl Beta for ItemB {
+    fn tag(&self) -> i32 {
+        2
+    }
+}
+
+impl Shared for ItemA {
+    fn shared(&self) -> i32 {
+        3
+    }
+}
+
+impl Shared for ItemB {
+    fn shared(&self) -> i32 {
+        4
+    }
+}
+`;
+
+describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution', () => {
+  let result: PipelineResult;
+
+  before(
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-test-rust-ufcs-'));
+      try {
+        writeFixtureRepo(dir, {
+          [LIB_FILE]: LIB_SOURCE,
+          [ITEMS_FILE]: ITEMS_SOURCE,
+        });
+        result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      } finally {
+        cleanupTempDirSync(dir);
+      }
+    },
+    { timeout: 60_000 },
+  );
+
+  function callTargetsFrom(callerName: string): string[] {
+    return getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === callerName)
+      .map((edge) => edge.rel.targetId);
+  }
+
+  it('resolves <Type as Trait>::method to the concrete impl method', () => {
+    expect(callTargetsFrom('pick_alpha')).toEqual([`Function:${ITEMS_FILE}:ItemA.tag#0`]);
+  });
+
+  it('resolves Trait::method to the unique concrete impl method', () => {
+    expect(callTargetsFrom('pick_beta')).toEqual([`Function:${ITEMS_FILE}:ItemB.tag#0`]);
+  });
+
+  it('suppresses Trait::method when multiple types implement the trait', () => {
+    expect(callTargetsFrom('pick_ambiguous_shared')).toEqual([]);
+  });
+
+  it('suppresses unresolved <Unknown as Trait>::method rather than falling back by bare name', () => {
+    expect(callTargetsFrom('pick_unknown_ufcs')).toEqual([]);
+  });
+});
