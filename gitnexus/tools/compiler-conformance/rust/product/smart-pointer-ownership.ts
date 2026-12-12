@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './resolvers/helpers.js';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from '../support/fixtures.js';
 const custom = (name: string) =>
   `mod custom { pub struct ${name}<T> { pub value:T } impl<T> ${name}<T> { pub fn save(&self) {} } }`;
 const localBox = `struct Box<T> { value:T } impl<T> Box<T> { fn save(&self) {} }`;

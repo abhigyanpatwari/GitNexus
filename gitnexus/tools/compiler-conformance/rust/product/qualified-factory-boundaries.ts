@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
-import { TransitionalScopeTree } from '../../src/storage/scope-index-store.js';
+import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
+import { TransitionalScopeTree } from '../../../../src/storage/scope-index-store.js';
 
 describe('Rust qualified factory boundaries', () => {
   it('keeps an alias type parameter out of the enclosing module', async () => {
@@ -25,7 +25,7 @@ describe('Rust qualified factory boundaries', () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
-  }, 120000);
+  });
   it('retains the outer unresolved call when its member repeats the inner callee', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-qualified-repeat-'));
     try {
@@ -52,7 +52,7 @@ describe('Rust qualified factory boundaries', () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
-  }, 120000);
+  });
 
   it('resolves a cold inline-only module after sealing disk scopes', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-qualified-disk-'));
@@ -94,5 +94,5 @@ describe('Rust qualified factory boundaries', () => {
       await fs.rm(root, { recursive: true, force: true });
       await fs.rm(store, { recursive: true, force: true });
     }
-  }, 120000);
+  });
 });

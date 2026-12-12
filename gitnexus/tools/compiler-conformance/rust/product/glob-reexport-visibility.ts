@@ -3,10 +3,10 @@
  * checked against rustc 1.100.1 locally. Each row asserts all graph targets
  * of the indicated relationship kind from a specific source ID.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { isRustCargoTargetConfig } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
-import { rustScopeResolver } from '../../../src/core/ingestion/languages/rust/scope-resolver.js';
-import { useFixture, type PipelineResult } from './helpers.js';
+import { after, before, describe, expect, it, mock } from '../support/fixtures.js';
+import { isRustCargoTargetConfig } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
+import { rustScopeResolver } from '../../../../src/core/ingestion/languages/rust/scope-resolver.js';
+import { useFixture, type PipelineResult } from '../support/fixtures.js';
 
 type Files = Record<string, string>;
 type Mode = 'cargo' | 'layout' | 'fallback';
@@ -15,8 +15,8 @@ const MODES = [
   ['with Cargo metadata', 'cargo'],
   ['from the file layout alone', 'layout'],
 ] as const;
-const cargoLoader = vi.spyOn(rustScopeResolver, 'loadResolutionConfig');
-afterAll(() => cargoLoader.mockRestore());
+const cargoLoader = mock.method(rustScopeResolver, 'loadResolutionConfig');
+after(() => cargoLoader.mock.restore());
 
 function useRustFixture(prefix: string, files: Files, mode: Mode) {
   const sources =
@@ -24,10 +24,12 @@ function useRustFixture(prefix: string, files: Files, mode: Mode) {
       ? Object.fromEntries(Object.entries(files).filter(([file]) => !file.endsWith('Cargo.toml')))
       : files;
   const result = useFixture(prefix, sources);
-  beforeAll(async () => {
-    const index = cargoLoader.mock.calls.findIndex(([root]) => root === result().repoPath);
+  before(async () => {
+    const index = cargoLoader.mock.calls.findIndex(
+      (call) => call.arguments[0] === result().repoPath,
+    );
     expect(index, prefix + ' did not run the Rust target loader').toBeGreaterThanOrEqual(0);
-    const config = await cargoLoader.mock.results[index]!.value;
+    const config = await cargoLoader.mock.calls[index]!.result;
     expect(isRustCargoTargetConfig(config), prefix + ' target model').toBe(mode === 'cargo');
   });
   return result;

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { loadRustCargoTargets } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
+import { describe, expect, it } from '../support/fixtures.js';
+import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import {
   useFixture,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../support/fixtures.js';
 
 async function callsFor(
   source: string,

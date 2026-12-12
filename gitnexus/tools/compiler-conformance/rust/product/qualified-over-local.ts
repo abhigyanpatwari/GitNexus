@@ -13,18 +13,27 @@
  *    `dispatch` parameter, gets no edge to tools.rs. That is a gap that comes from another pass,
  *    pinned here so a later fix flips these tests deliberately.
  */
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, before, after } from '../support/fixtures.js';
 import path from 'path';
-import { FIXTURES, getRelationships, runPipelineFromRepo } from './helpers.js';
-import type { PipelineResult } from './helpers.js';
+import { FIXTURES, getRelationships, runPipelineFromRepo } from '../support/fixtures.js';
+import type { PipelineResult } from '../support/fixtures.js';
 
-beforeAll(() => vi.stubEnv('GITNEXUS_WORKER_READY_TIMEOUT_MS', '60000'));
-afterAll(() => vi.unstubAllEnvs());
+const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
+before(() => {
+  process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = '60000';
+});
+after(() => {
+  if (prevWorkerTimeout === undefined) delete process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
+  else process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = prevWorkerTimeout;
+});
 
 let result: PipelineResult;
-beforeAll(async () => {
-  result = await runPipelineFromRepo(path.join(FIXTURES, 'qualified-over-local-rust'), () => {});
-}, 60000);
+before(
+  async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'qualified-over-local-rust'), () => {});
+  },
+  { timeout: 60000 },
+);
 
 const edgesFrom = (source: string, file = 'src/main.rs') =>
   getRelationships(result, 'CALLS').filter((e) => e.source === source && e.sourceFilePath === file);

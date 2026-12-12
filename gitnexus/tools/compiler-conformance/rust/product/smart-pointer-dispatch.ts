@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { after, before, describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,10 +7,10 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from './resolvers/helpers.js';
+} from '../support/fixtures.js';
 
 const roots: string[] = [];
-afterAll(() => {
+after(() => {
   for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -23,9 +23,10 @@ async function analyze(files: Record<string, string>): Promise<PipelineResult> {
 
 describe('pointer and pointee member ownership', () => {
   let result: PipelineResult;
-  beforeAll(async () => {
-    result = await analyze({
-      'main.rs': `use std::rc::Rc;
+  before(
+    async () => {
+      result = await analyze({
+        'main.rs': `use std::rc::Rc;
 use std::sync::Arc;
 struct User;
 impl User { fn as_ref(&self) {} fn save(&self) {} }
@@ -45,8 +46,10 @@ fn safe_boxed(h: &Holder) { h.safe_boxed.save(); }
 fn safe_rc(h: &Holder) { h.safe_rc.save(); }
 fn safe_arc(h: &Holder) { h.safe_arc.save(); }
 `,
-    });
-  }, 120000);
+      });
+    },
+    { timeout: 120000 },
+  );
 
   it.each(['boxed_builtin', 'rc_builtin', 'arc_builtin'])(
     '%s never substitutes User.as_ref for a pointer method',
@@ -96,7 +99,7 @@ fn destructured(h: Holder) { let Holder { repo } = h; repo.save(); }
         ),
       ).toEqual([]);
     }
-  }, 120000);
+  });
 
   it.each([
     ['standard crate', '', true],

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { useFixture, type PipelineResult } from './helpers.js';
+import { describe, expect, it } from '../support/fixtures.js';
+import { useFixture, type PipelineResult } from '../support/fixtures.js';
 
 function calls(result: PipelineResult, from: string) {
   expect(result.graph.getNode(from), from).toBeDefined();

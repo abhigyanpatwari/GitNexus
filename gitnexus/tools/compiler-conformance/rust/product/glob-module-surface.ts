@@ -1,9 +1,14 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { loadRustCargoTargets } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
-import { getRelationships, runPipelineFromRepo, useFixture, writeFixtureRepo } from './helpers.js';
+import { describe, expect, it } from '../support/fixtures.js';
+import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  useFixture,
+  writeFixtureRepo,
+} from '../support/fixtures.js';
 
 const manifest = (name: string) =>
   `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n`;

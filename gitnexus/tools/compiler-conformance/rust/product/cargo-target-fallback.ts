@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
-import { loadRustCargoTargets } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from '../support/fixtures.js';
+import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
   it.each([

@@ -1,7 +1,7 @@
 /**
  * Rust: trait implementations + ambiguous module import disambiguation
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, before, after } from '../support/fixtures.js';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +19,7 @@ import {
   writeFixtureRepo,
   type PipelineResult,
   type RelEdge,
-} from './helpers.js';
+} from '../support/fixtures.js';
 
 // ---------------------------------------------------------------------------
 // Heritage: trait implementations
@@ -28,9 +28,12 @@ import {
 describe('Rust trait implementation resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-traits'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-traits'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects exactly 1 struct and 2 traits', () => {
     expect(getNodesByLabel(result, 'Struct')).toEqual(['Button']);
@@ -105,12 +108,15 @@ describe('Rust trait implementation resolution', () => {
 describe('Rust cross-module trait-impl collision resolution (#1951)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-cross-module-collision'),
-      () => {},
-    );
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-cross-module-collision'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('detects 2 User structs in separate modules and 1 Drawable trait', () => {
     const structs: string[] = [];
@@ -152,9 +158,12 @@ describe('Rust cross-module trait-impl collision resolution (#1951)', () => {
 describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-qualified-trait'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-qualified-trait'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects the structs and traits', () => {
     expect(getNodesByLabel(result, 'Struct')).toEqual(['Gadget', 'Widget']);
@@ -192,9 +201,12 @@ describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
 describe('Rust ambiguous symbol resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-ambiguous'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-ambiguous'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects 2 Handler structs in separate modules', () => {
     const structs: string[] = [];
@@ -236,9 +248,12 @@ describe('Rust ambiguous symbol resolution', () => {
 describe('Rust call resolution with arity filtering', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-calls'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-calls'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves main → write_audit to src/onearg/mod.rs via arity narrowing', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -257,9 +272,12 @@ describe('Rust call resolution with arity filtering', () => {
 describe('Rust member-call resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-member-calls'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-member-calls'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves process_user → save as a member call on User', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -287,9 +305,12 @@ describe('Rust member-call resolution', () => {
 describe('Rust struct literal resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-struct-literals'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-struct-literals'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves User { ... } as a CALLS edge to the User struct', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -325,9 +346,12 @@ describe('Rust struct literal resolution', () => {
 describe('Rust receiver-constrained resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-receiver-resolution'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-receiver-resolution'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs, both with save functions', () => {
     const structs: string[] = [];
@@ -363,9 +387,12 @@ describe('Rust receiver-constrained resolution', () => {
 describe('Rust alias import resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-alias-imports'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-alias-imports'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs with their methods', () => {
     const structs: string[] = [];
@@ -411,9 +438,12 @@ describe('Rust alias import resolution', () => {
 describe('Rust re-export chain resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-reexport-chain'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-reexport-chain'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects Handler struct in handler.rs', () => {
     const structs: string[] = [];
@@ -448,9 +478,12 @@ describe('Rust re-export chain resolution', () => {
 describe('Rust local definition shadows import', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-local-shadow'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-local-shadow'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves run → save to same-file definition, not the imported one', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -476,9 +509,12 @@ describe('Rust local definition shadows import', () => {
 describe('Rust grouped import resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-grouped-imports'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-grouped-imports'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves main → format_name to src/helpers/mod.rs', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -523,9 +559,12 @@ describe('Rust grouped import resolution', () => {
 describe('Rust scoped grouped imports (multi-file)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-multi-file'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-multi-file'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs', () => {
     const classes = getNodesByLabel(result, 'Struct');
@@ -566,12 +605,15 @@ describe('Rust scoped grouped imports (multi-file)', () => {
 describe('Rust constructor-inferred type resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-constructor-type-inference'),
-      () => {},
-    );
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-constructor-type-inference'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs, both with save methods', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -608,9 +650,15 @@ describe('Rust constructor-inferred type resolution', () => {
 describe('Rust self resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-self-this-resolution'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-self-this-resolution'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs, each with a save function', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -634,9 +682,12 @@ describe('Rust self resolution', () => {
 describe('Rust parent resolution (trait impl)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-parent-resolution'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-parent-resolution'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User struct and Serializable trait', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -664,12 +715,15 @@ describe('Rust parent resolution (trait impl)', () => {
 describe('Rust struct literal type inference', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-struct-literal-inference'),
-      () => {},
-    );
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-struct-literal-inference'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves user.save() via struct literal inference (User { ... })', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -695,9 +749,12 @@ describe('Rust struct literal type inference', () => {
 describe('Rust Self {} struct literal resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-self-struct-literal'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-self-struct-literal'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves fresh.validate() inside impl User via Self {} inference', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -715,9 +772,12 @@ describe('Rust Self {} struct literal resolution', () => {
 describe('Rust if-let captured_pattern type resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-if-let'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-if-let'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Config structs with their methods', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -751,9 +811,12 @@ describe('Rust if-let captured_pattern type resolution', () => {
 describe('Rust return type inference', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-return-type'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-return-type'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User struct and get_user + save functions', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -784,9 +847,15 @@ describe('Rust return type inference', () => {
 describe('Rust return-type inference via function return type', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-return-type-inference'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-return-type-inference'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves user.save() to models.rs User#save via return type of get_user()', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -823,9 +892,12 @@ describe('Rust return-type inference via function return type', () => {
 describe('Rust ::default() constructor resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-default-constructor'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-default-constructor'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs', () => {
     const structs = getNodesByLabel(result, 'Struct');
@@ -907,9 +979,12 @@ describe('Rust ::default() constructor resolution', () => {
 describe('Rust async .await constructor binding resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-async-binding'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-async-binding'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs', () => {
     const structs = getNodesByLabel(result, 'Struct');
@@ -967,9 +1042,12 @@ describe('Rust async .await constructor binding resolution', () => {
 describe('Rust nullable receiver resolution (Option<T>)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-nullable-receiver'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-nullable-receiver'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs, both with save functions', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1008,9 +1086,12 @@ describe('Rust nullable receiver resolution (Option<T>)', () => {
 describe('Rust assignment chain propagation', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-assignment-chain'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-assignment-chain'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs each with a save function', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1059,9 +1140,12 @@ describe('Rust assignment chain propagation', () => {
 describe('Rust Option<User> receiver resolution via wrapper unwrapping', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-option-receiver'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-option-receiver'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs each with a save function', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1103,9 +1187,12 @@ describe('Rust Option<User> receiver resolution via wrapper unwrapping', () => {
 describe('Rust if-let Some(x) = opt pattern binding (Phase 5.2)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-if-let-unwrap'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-if-let-unwrap'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs each with a save function', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1140,9 +1227,12 @@ describe('Rust if-let Some(x) = opt pattern binding (Phase 5.2)', () => {
 describe('Rust if-let Err(e) pattern binding (Phase 5 review fix)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-err-unwrap'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-err-unwrap'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and AppError structs', () => {
     const structs = getNodesByLabel(result, 'Struct');
@@ -1186,9 +1276,12 @@ describe('Rust if-let Err(e) pattern binding (Phase 5 review fix)', () => {
 describe('Rust chained method call resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-chain-call'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-chain-call'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs, and UserService', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1228,9 +1321,12 @@ describe('Rust chained method call resolution', () => {
 describe('Rust for-loop type resolution (Tier 1c)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-for-loop'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-for-loop'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs with save functions', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1291,9 +1387,12 @@ describe('Rust for-loop type resolution (Tier 1c)', () => {
 describe('Rust match arm type resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-match-unwrap'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-match-unwrap'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs with save functions', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1342,9 +1441,12 @@ describe('Rust match arm type resolution', () => {
 describe('Rust .iter() for-loop call_expression resolution', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-iter-for-loop'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-iter-for-loop'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs with save functions', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1396,9 +1498,12 @@ describe('Rust .iter() for-loop call_expression resolution', () => {
 describe('Rust for-loop direct call_expression iterable resolution (Phase 7.3)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-for-call-expr'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-for-call-expr'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User and Repo structs with competing save functions', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1459,9 +1564,12 @@ describe('Rust for-loop direct call_expression iterable resolution (Phase 7.3)',
 describe('Field type resolution (Rust)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-field-types'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-field-types'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects structs: Address, User', () => {
     expect(getNodesByLabel(result, 'Struct')).toEqual(['Address', 'User']);
@@ -1524,26 +1632,27 @@ describe('Rust smart-pointer field receivers (#3498)', () => {
   let result: PipelineResult;
   let root: string;
 
-  beforeAll(async () => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-pointer-fields-'));
-    writeFixtureRepo(root, {
-      'address.rs': `pub struct Address;
+  before(
+    async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-pointer-fields-'));
+      writeFixtureRepo(root, {
+        'address.rs': `pub struct Address;
 
 impl Address {
     pub fn save(&self) {}
 }
 `,
-      'user.rs': `pub struct User;
+        'user.rs': `pub struct User;
 
 impl User {
     pub fn save(&self) {}
 }
 `,
-      'saver.rs': `pub trait Saver {
+        'saver.rs': `pub trait Saver {
     fn persist(&self);
 }
 `,
-      'main.rs': `mod address;
+        'main.rs': `mod address;
 mod saver;
 mod user;
 use saver::Saver;
@@ -1594,11 +1703,13 @@ fn via_boxed_param(u: Box<User>) { u.save(); }
 
 fn main() {}
 `,
-    });
-    result = await runPipelineFromRepo(root, () => {});
-  }, 60000);
+      });
+      result = await runPipelineFromRepo(root, () => {});
+    },
+    { timeout: 60000 },
+  );
 
-  afterAll(() => {
+  after(() => {
     if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -1668,9 +1779,12 @@ fn main() {}
 describe('Deep field chain resolution (Rust)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-deep-field-chain'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-deep-field-chain'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects structs: Address, City, User', () => {
     expect(getNodesByLabel(result, 'Struct')).toEqual(['Address', 'City', 'User']);
@@ -1716,9 +1830,12 @@ describe('Deep field chain resolution (Rust)', () => {
 describe('Write access tracking (Rust)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-write-access'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-write-access'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('emits ACCESSES write edges for field assignments', () => {
     const accesses = getRelationships(result, 'ACCESSES');
@@ -1756,9 +1873,12 @@ describe('Write access tracking (Rust)', () => {
 describe('Rust call-result variable binding (Tier 2b)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-call-result-binding'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-call-result-binding'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves user.save() to User#save via call-result binding', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -1777,9 +1897,15 @@ describe('Rust call-result variable binding (Tier 2b)', () => {
 describe('Rust method chain binding via unified fixpoint (Phase 9C)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-method-chain-binding'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-method-chain-binding'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves city.save() to City#save via method chain', () => {
     const calls = getRelationships(result, 'CALLS');
@@ -1799,9 +1925,15 @@ describe('Rust method chain binding via unified fixpoint (Phase 9C)', () => {
 describe('Rust struct_pattern destructuring resolution (Phase A)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-struct-destructuring'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-struct-destructuring'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('detects Point and Vec2 structs', () => {
     const classes = getNodesByLabel(result, 'Struct');
@@ -1836,9 +1968,12 @@ describe('Rust struct_pattern destructuring resolution (Phase A)', () => {
 describe('Rust cross-file binding propagation', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects User struct with save and get_name methods', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('User');
@@ -1892,9 +2027,12 @@ describe('Rust cross-file binding propagation', () => {
 describe('Rust method enrichment (trait + inherent impl)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-method-enrichment'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-method-enrichment'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects Dog struct and Animal trait', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('Dog');
@@ -2012,9 +2150,12 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
 describe('Rust abstract dispatch (Repository trait)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-abstract-dispatch'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-abstract-dispatch'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects SqlRepo struct and Repository trait', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('SqlRepo');
@@ -2140,9 +2281,12 @@ describe('Rust abstract dispatch (Repository trait)', () => {
 describe('Rust dyn trait-object dispatch (#2604)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dyn-trait-object'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dyn-trait-object'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('detects Impl1 struct and Behaviour trait', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('Impl1');
@@ -2181,9 +2325,15 @@ describe('Rust dyn trait-object dispatch (#2604)', () => {
 describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-child-extends-parent'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-child-extends-parent'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('detects Child struct and Parent trait', () => {
     const structs = getNodesByLabel(result, 'Struct');
@@ -2234,9 +2384,12 @@ describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
 describe('Rust scoped inherent impl — ownership + collision (issue #1975)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-impl'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-impl'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('owns each scoped inherent-impl method with no dangling HAS_METHOD edges', () => {
     expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
@@ -2284,9 +2437,15 @@ describe('Rust scoped inherent impl — ownership + collision (issue #1975)', ()
 describe('Rust inline mod-nested same-tail collision — distinct nodes (issue #1978/#1982)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-nested-tail-collision'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-nested-tail-collision'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('owns from_outer / from_other through distinct mod-qualified Impl nodes (no merge)', () => {
     expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
@@ -2321,12 +2480,15 @@ describe('Rust inline mod-nested same-tail collision — distinct nodes (issue #
 describe('Rust generic inherent-impl same-tail ownership — distinct nodes (issue #1992)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
-      () => {},
-    );
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('owns fa / fb through distinct mod-qualified Impl nodes (generic impl, no orphan)', () => {
     const hm = getRelationships(result, 'HAS_METHOD');
@@ -2359,13 +2521,16 @@ describe('Rust generic inherent-impl same-tail ownership — distinct nodes (iss
 describe('Rust generic inherent-impl ownership — worker path parity (issue #1992)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
-      () => {},
-      { workerPoolSize: 2 },
-    );
-  }, 120000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
+        () => {},
+        { workerPoolSize: 2 },
+      );
+    },
+    { timeout: 120000 },
+  );
 
   it('genuinely used the worker pool', () => {
     expect(result.usedWorkerPool).toBe(true);
@@ -2404,12 +2569,15 @@ describe('Rust generic inherent-impl ownership — worker path parity (issue #19
 describe('Rust same-tail generic impls with shared method name — distinct nodes (issue #1992)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
-      () => {},
-    );
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('materializes two distinct `m` method nodes (no first-write-wins collapse)', () => {
     // Pre-fix: only one `m` Function node survives (the second is dropped on the
@@ -2438,13 +2606,16 @@ describe('Rust same-tail generic impls with shared method name — distinct node
 describe('Rust same-tail generic impls with shared method name — worker path parity (issue #1992)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
-      () => {},
-      { workerPoolSize: 2 },
-    );
-  }, 120000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
+        () => {},
+        { workerPoolSize: 2 },
+      );
+    },
+    { timeout: 120000 },
+  );
 
   it('genuinely used the worker pool', () => {
     expect(result.usedWorkerPool).toBe(true);
@@ -2475,9 +2646,12 @@ describe('Rust same-tail generic impls with shared method name — worker path p
 describe('Rust union resolution (issue #1934 F71)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-union'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-union'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('captures the union as a Struct node named MyUnion (not Union)', () => {
     expect(getNodesByLabel(result, 'Struct')).toContain('MyUnion');
@@ -2505,9 +2679,12 @@ describe('Rust union resolution (issue #1934 F71)', () => {
 describe('Rust macro resolution (issue #1934 F72)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-macro'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-macro'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('materializes both a Macro and a same-named Function node', () => {
     expect(getNodesByLabel(result, 'Macro')).toContain('greet');
@@ -2556,9 +2733,12 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
   describe('two same-named fns with different return types', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-2'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-2'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('suppresses cross-file return-type inference — item.save() does not resolve', () => {
       expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
@@ -2567,9 +2747,12 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
   describe('three same-named fns with different return types', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-3'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-3'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('still suppresses inference — the 3rd duplicate does not restore a binding', () => {
       expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
@@ -2578,12 +2761,15 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
   describe('three same-named fns, permuted input file order', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-dup-return-3-reordered'),
-        () => {},
-      );
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(
+          path.join(FIXTURES, 'rust-dup-return-3-reordered'),
+          () => {},
+        );
+      },
+      { timeout: 60000 },
+    );
 
     it('resolution is independent of file order — still no edge', () => {
       expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
@@ -2592,9 +2778,12 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
   describe('unique fn still infers normally (over-suppression guard)', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-unique-return'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-unique-return'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('resolves item.save() to User#save via cross-file return type', () => {
       const edges = receiverCalls(result, 'drive', 'save');
@@ -2608,9 +2797,12 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
   describe('two same-named structs with conflicting field types', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-2'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-2'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('suppresses global field-type inference — db.run() does not resolve', () => {
       expect(receiverCalls(result, 'use_it', 'run')).toEqual([]);
@@ -2619,9 +2811,12 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 
   describe('three same-named structs with conflicting field types', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-3'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-3'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('still suppresses field inference — the 3rd duplicate does not restore', () => {
       expect(receiverCalls(result, 'use_it', 'run')).toEqual([]);
@@ -2642,9 +2837,12 @@ describe('Rust duplicate-name ambiguity latch (#2514)', () => {
 describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () => {
   describe('for-loop over an imported generic-returning duplicate fn', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-return'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-return'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('resolves item.save() to the imported definition in t_b (Repo), not ambiguous', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -2658,9 +2856,12 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 
   describe('struct destructuring of an imported duplicate struct', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-fields'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-fields'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('resolves db.run() to the imported definition in t_b (DbB) via its field type', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -2674,9 +2875,15 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 
   describe('aliased import (`use t_b::make as mk`) still resolves the definition', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-alias-return'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(
+          path.join(FIXTURES, 'rust-import-alias-return'),
+          () => {},
+        );
+      },
+      { timeout: 60000 },
+    );
 
     it('keys on the definition name, not the alias — item.save() resolves to t_b (Repo)', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -2690,9 +2897,15 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 
   describe('single glob import (`use t_b::*`) resolves the one globbed definition', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-glob-return'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(
+          path.join(FIXTURES, 'rust-import-glob-return'),
+          () => {},
+        );
+      },
+      { timeout: 60000 },
+    );
 
     it('resolves item.save() to t_b (Repo) via the one glob-target that defines it', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -2706,12 +2919,15 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 
   describe('two glob imports that both export the name stay ambiguous', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-import-glob-ambiguous'),
-        () => {},
-      );
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(
+          path.join(FIXTURES, 'rust-import-glob-ambiguous'),
+          () => {},
+        );
+      },
+      { timeout: 60000 },
+    );
 
     it('leaves item.save() unresolved when two `use x::*` both define make', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -2723,12 +2939,15 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 
   describe('a local definition shadows a glob import', () => {
     let result: PipelineResult;
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-import-glob-local-shadows'),
-        () => {},
-      );
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(
+          path.join(FIXTURES, 'rust-import-glob-local-shadows'),
+          () => {},
+        );
+      },
+      { timeout: 60000 },
+    );
 
     it('resolves item.save() to the local make in main.rs, not the glob target', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -2770,89 +2989,91 @@ describe.each([
   let result: PipelineResult;
   let root: string;
 
-  beforeAll(async () => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-reexports-'));
-    writeFixtureRepo(root, {
-      ...(withCargo
-        ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
-        : {}),
-      // nushell's layout: the directory above holds a mod.rs republishing case::*.
-      'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
-      'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
-      'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
+  before(
+    async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-reexports-'));
+      writeFixtureRepo(root, {
+        ...(withCargo
+          ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
+          : {}),
+        // nushell's layout: the directory above holds a mod.rs republishing case::*.
+        'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
+        'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
+        'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn upcases() -> u32 { action() }
 }
 `,
-      'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
+        'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
 pub fn named_fn() -> u32 { 2 }
 pub fn picked() -> u32 { 3 }
 pub struct Widget;
 impl Widget { pub fn spin(&self) -> u32 { 4 } }
 mod tests;
 `,
-      // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
-      'src/a/mod.rs': `pub mod b;
+        // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
+        'src/a/mod.rs': `pub mod b;
 pub use self::b::picked;
 pub use b::*;
 `,
-      'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
-      'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
-      // A private glob's names are visible to the module's descendants.
-      'src/hidden/child.rs':
-        'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
-      'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
-      'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
-      // `lib` is an ordinary module name below the crate root.
-      'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
-      'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
-      'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
-      'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
-      'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
-      // A module and a fn of one name live in different namespaces: no E0659.
-      'src/kinds/mod.rs': 'pub mod tools;\n',
-      'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
-      'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
-      // The same pair republished: the module's own scope binds both too.
-      'src/facade.rs':
-        'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
-      'src/facade2.rs': 'pub use crate::facade::*;\n',
-      // An enum names a type only, so a glob barrel republishes it beside a fn.
-      'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
-      'src/levels/kind.rs': 'pub enum Level { Low }\n',
-      'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
-      'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
-      // Two globs collide on the value `gadgets`; the module `gadgets` does not.
-      'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
-      'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
-      'src/gkinds.rs': 'pub mod gadgets;\n',
-      'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
-      'src/nsbar.rs': 'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
-      // Named re-exports may also give one name to a module and a fn.
-      'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
-      // A glob skips an item private to a module the importer is not inside.
-      'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
-      'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
-      'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
-      // An ancestor's private item is visible to its descendants: E0659.
-      'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
-      'src/anc/kid.rs':
-        'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
-      // A tuple struct names a value too, so it collides with a fn: E0659.
-      'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
-      'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
-      'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
-      'src/onlyglob.rs': 'pub use crate::p::*;\n',
-      'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
-      // A glob of a crate outside the workspace may supply any name.
-      'src/ext.rs': 'pub use std::collections::*;\n',
-      'src/extuser.rs':
-        'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
-      'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
-      'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
-      'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
+        'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
+        'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
+        // A private glob's names are visible to the module's descendants.
+        'src/hidden/child.rs':
+          'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
+        'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
+        'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
+        // `lib` is an ordinary module name below the crate root.
+        'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
+        'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
+        'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
+        'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
+        'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
+        // A module and a fn of one name live in different namespaces: no E0659.
+        'src/kinds/mod.rs': 'pub mod tools;\n',
+        'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
+        'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
+        // The same pair republished: the module's own scope binds both too.
+        'src/facade.rs':
+          'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
+        'src/facade2.rs': 'pub use crate::facade::*;\n',
+        // An enum names a type only, so a glob barrel republishes it beside a fn.
+        'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
+        'src/levels/kind.rs': 'pub enum Level { Low }\n',
+        'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
+        'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
+        // Two globs collide on the value `gadgets`; the module `gadgets` does not.
+        'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
+        'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
+        'src/gkinds.rs': 'pub mod gadgets;\n',
+        'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
+        'src/nsbar.rs':
+          'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
+        // Named re-exports may also give one name to a module and a fn.
+        'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
+        // A glob skips an item private to a module the importer is not inside.
+        'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
+        'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
+        'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
+        // An ancestor's private item is visible to its descendants: E0659.
+        'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
+        'src/anc/kid.rs':
+          'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
+        // A tuple struct names a value too, so it collides with a fn: E0659.
+        'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
+        'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
+        'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
+        'src/onlyglob.rs': 'pub use crate::p::*;\n',
+        'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
+        // A glob of a crate outside the workspace may supply any name.
+        'src/ext.rs': 'pub use std::collections::*;\n',
+        'src/extuser.rs':
+          'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
+        'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
+        'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
+        'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
 pub fn named_fn() -> u32 { 91 }
 pub fn picked() -> u32 { 92 }
 pub fn hidden_fn() -> u32 { 93 }
@@ -2872,33 +3093,34 @@ pub fn pick() -> u32 { 105 }
 pub fn pick2() -> u32 { 106 }
 pub fn pick4() -> u32 { 107 }
 `,
-      // Restricted visibility: a glob skips what the importer cannot see.
-      'src/vis/mod.rs':
-        'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
-      'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
-      'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
-      // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
-      'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
-      'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
-      'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
-      'src/visible.rs':
-        'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
-      'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
-      // One file giving one name to a module and a fn.
-      'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
-      'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
-      // A local fn beside a glob-imported module of its name.
-      'src/cogs.rs': 'pub mod wheel;\n',
-      'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
-      'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
-      'src/decoy.rs':
-        'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
-      // An inline module's items are not the file's; a barrel republishes neither.
-      'src/inl.rs':
-        'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
-      'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
-      'src/bar5.rs': 'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
-      'src/lib.rs': `pub mod a;
+        // Restricted visibility: a glob skips what the importer cannot see.
+        'src/vis/mod.rs':
+          'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
+        'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
+        'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
+        // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
+        'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
+        'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
+        'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
+        'src/visible.rs':
+          'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
+        'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
+        // One file giving one name to a module and a fn.
+        'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
+        'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+        // A local fn beside a glob-imported module of its name.
+        'src/cogs.rs': 'pub mod wheel;\n',
+        'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
+        'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
+        'src/decoy.rs':
+          'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
+        // An inline module's items are not the file's; a barrel republishes neither.
+        'src/inl.rs':
+          'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
+        'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
+        'src/bar5.rs':
+          'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
+        'src/lib.rs': `pub mod a;
 pub mod cyc;
 pub mod text;
 pub mod hidden;
@@ -2940,7 +3162,7 @@ pub mod nsbar;
 pub use crate::a::named_fn;
 pub use crate::a::Widget as Gadget;
 `,
-      'src/users.rs': `use crate::a::deep_fn;
+        'src/users.rs': `use crate::a::deep_fn;
 use crate::named_fn;
 use crate::Gadget;
 use crate::crated::crated_fn;
@@ -3075,12 +3297,14 @@ pub mod shadowing {
     pub fn local_wins() -> u32 { shadowed() }
 }
 `,
-      'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
-    });
-    result = await runPipelineFromRepo(root, () => {});
-  }, 60000);
+        'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
+      });
+      result = await runPipelineFromRepo(root, () => {});
+    },
+    { timeout: 60000 },
+  );
 
-  afterAll(() => {
+  after(() => {
     if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -3282,12 +3506,15 @@ describe('Rust module-qualified free calls (#2730)', () => {
   describe('flat src/ layout', () => {
     let result: PipelineResult;
 
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(
-        path.join(FIXTURES, 'rust-2730-samename-wrapper'),
-        () => {},
-      );
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(
+          path.join(FIXTURES, 'rust-2730-samename-wrapper'),
+          () => {},
+        );
+      },
+      { timeout: 60000 },
+    );
 
     it('binds tools::dispatch to tools.rs, not to the same-named wrapper (use ::{self})', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -3327,9 +3554,12 @@ describe('Rust module-qualified free calls (#2730)', () => {
   describe('cargo workspace crates/<name>/src layout', () => {
     let result: PipelineResult;
 
-    beforeAll(async () => {
-      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-crate-layout'), () => {});
-    }, 60000);
+    before(
+      async () => {
+        result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-crate-layout'), () => {});
+      },
+      { timeout: 60000 },
+    );
 
     it('resolves crate::tools through the use edge when no sibling file matches the path', () => {
       const edges = getRelationships(result, 'CALLS').filter(
@@ -3363,9 +3593,12 @@ describe('Rust module-qualified free calls (#2730)', () => {
 describe('Rust qualified paths resolve against the module tree (#2730)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves a multi-segment path a::b::dispatch() past a same-named local fn', () => {
     const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'nested');
@@ -3429,9 +3662,15 @@ describe('Rust qualified paths resolve against the module tree (#2730)', () => {
 describe('Rust qualified calls stay inside their own crate (#2730 review H1)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-workspace-crates'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-2730-workspace-crates'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   it('binds alpha::sched::dispatch to alpha tools, not beta', () => {
     const edges = getRelationships(result, 'CALLS').filter(
@@ -3477,9 +3716,12 @@ describe('Rust qualified calls stay inside their own crate (#2730 review H1)', (
 describe('Rust type-qualified calls are not treated as module paths (#2730 review H2)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-type-qualified'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-type-qualified'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('binds ClientBuilder::new() to the associated fn, not the module-level new', () => {
     const edges = getRelationships(result, 'CALLS').filter(
@@ -3510,9 +3752,12 @@ describe('Rust type-qualified calls are not treated as module paths (#2730 revie
 describe('Rust items are qualified by their enclosing mod chain (#2742)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('gives an inline-mod member its own node, distinct from the crate-root item', () => {
     const ids: string[] = [];
@@ -3564,9 +3809,12 @@ describe('Rust items are qualified by their enclosing mod chain (#2742)', () => 
 describe('Rust containers inside a mod keep their member edges (#2745 review)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-mod-members'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-mod-members'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('leaves no dangling edge of ANY type', () => {
     expect(findDanglingEdges(result)).toEqual([]);
@@ -3636,9 +3884,12 @@ describe('Rust containers inside a mod keep their member edges (#2745 review)', 
 describe('Rust nested inline modules resolve (#2745 review)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-nested-mods'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-nested-mods'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('resolves a nested inline module member instead of the enclosing same-name fn', () => {
     const edges = getRelationships(result, 'CALLS').filter(
@@ -3694,9 +3945,12 @@ describe('Rust nested inline modules resolve (#2745 review)', () => {
 describe('Rust type-qualified calls outrank a same-named module (#2745 review)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-type-vs-module'), () => {});
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-type-vs-module'), () => {});
+    },
+    { timeout: 60000 },
+  );
 
   it('never binds an imported type to the crate-root module of the same name', () => {
     const fromCall = getRelationships(result, 'CALLS').filter(
@@ -3728,12 +3982,15 @@ describe('Rust type-qualified calls outrank a same-named module (#2745 review)',
 describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'rust-qualified-factory-return'),
-      () => {},
-    );
-  }, 60000);
+  before(
+    async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-qualified-factory-return'),
+        () => {},
+      );
+    },
+    { timeout: 60000 },
+  );
 
   const callsFrom = (source: string, target: string) =>
     getRelationships(result, 'CALLS')

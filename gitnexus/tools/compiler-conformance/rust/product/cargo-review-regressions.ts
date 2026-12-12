@@ -1,12 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from '../support/fixtures.js';
 import {
   loadRustCargoTargets,
   rustFilesShareCargoTarget,
-} from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
+} from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 const PACKAGE = '[package]\nname="demo"\nedition="2021"\n';
 

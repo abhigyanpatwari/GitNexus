@@ -57,6 +57,11 @@ export async function checkRustProject(dir, config) {
 async function main() {
   const version = execFileSync(rustcBin(), ['--version'], { encoding: 'utf8' }).trim();
   execFileSync(process.execPath, ['--test', script('./rustc-report.test.mjs')], {
+    cwd: packageRoot,
+    stdio: 'inherit',
+  });
+  execFileSync(process.execPath, [script('../check-fixture-ownership.mjs'), 'rust'], {
+    cwd: packageRoot,
     stdio: 'inherit',
   });
   verifyNegativeControls();
@@ -83,6 +88,10 @@ async function main() {
   console.log(
     `Rust conformance (${version}): ${entries.length} fixtures, ${totalEdges} edges matched.`,
   );
+  execFileSync(process.execPath, [script('./check-products.mjs')], {
+    cwd: packageRoot,
+    stdio: 'inherit',
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

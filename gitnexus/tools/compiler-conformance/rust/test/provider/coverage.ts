@@ -1,8 +1,8 @@
 /**
  * Regression tests for Rust scope-resolution coverage gaps (issue #1934).
  */
-import { describe, it, expect } from 'vitest';
-import { emitRustScopeCaptures } from '../../../src/core/ingestion/languages/rust/index.js';
+import { describe, it, expect } from '../../support/fixtures.js';
+import { emitRustScopeCaptures } from '../../../../../src/core/ingestion/languages/rust/index.js';
 import type { CaptureMatch } from 'gitnexus-shared';
 
 // ---------------------------------------------------------------------------

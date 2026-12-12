@@ -1,30 +1,31 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { after, before, describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
+import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
 
 describe('Rust qualified factory spelling follows declarations', () => {
   let root: string;
   let result: Awaited<ReturnType<typeof runPipelineFromRepo>>;
-  beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-factory-spellings-'));
-    await fs.mkdir(path.join(root, 'src'));
-    await fs.writeFile(
-      path.join(root, 'Cargo.toml'),
-      '[package]\nname="spellings"\nversion="0.1.0"\nedition="2021"\n',
-    );
-    await fs.writeFile(
-      path.join(root, 'src/Factory.rs'),
-      'pub struct Upper; impl Upper { pub fn m(&self) {} } pub fn make() -> Upper { Upper }',
-    );
-    await fs.writeFile(
-      path.join(root, 'src/módulo.rs'),
-      'pub struct Unicode; impl Unicode { pub fn m(&self) {} } pub fn hacer() -> Unicode { Unicode } pub fn créer() -> Unicode { Unicode }',
-    );
-    await fs.writeFile(
-      path.join(root, 'src/main.rs'),
-      `
+  before(
+    async () => {
+      root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-factory-spellings-'));
+      await fs.mkdir(path.join(root, 'src'));
+      await fs.writeFile(
+        path.join(root, 'Cargo.toml'),
+        '[package]\nname="spellings"\nversion="0.1.0"\nedition="2021"\n',
+      );
+      await fs.writeFile(
+        path.join(root, 'src/Factory.rs'),
+        'pub struct Upper; impl Upper { pub fn m(&self) {} } pub fn make() -> Upper { Upper }',
+      );
+      await fs.writeFile(
+        path.join(root, 'src/módulo.rs'),
+        'pub struct Unicode; impl Unicode { pub fn m(&self) {} } pub fn hacer() -> Unicode { Unicode } pub fn créer() -> Unicode { Unicode }',
+      );
+      await fs.writeFile(
+        path.join(root, 'src/main.rs'),
+        `
 mod Factory;
 mod módulo;
 #[allow(non_camel_case_types)] struct lowercase_type;
@@ -38,10 +39,12 @@ fn upper_module() { let x = Factory::make(); x.m(); }
 fn unicode_module() { let x = módulo::hacer(); x.m(); }
 fn unicode_function() { let x = módulo::créer(); x.m(); }
 `,
-    );
-    result = await runPipelineFromRepo(root, () => {}, {});
-  }, 120000);
-  afterAll(async () => {
+      );
+      result = await runPipelineFromRepo(root, () => {}, {});
+    },
+    { timeout: 120000 },
+  );
+  after(async () => {
     if (root) await fs.rm(root, { recursive: true, force: true });
   });
   it.each([

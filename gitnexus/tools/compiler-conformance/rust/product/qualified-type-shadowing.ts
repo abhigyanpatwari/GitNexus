@@ -1,17 +1,18 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { after, before, describe, expect, it } from '../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
+import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
 
 describe('Rust qualified factory type shadows', () => {
   let root: string;
   let result: Awaited<ReturnType<typeof runPipelineFromRepo>>;
-  beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-factory-type-shadow-'));
-    await fs.writeFile(
-      path.join(root, 'main.rs'),
-      `
+  before(
+    async () => {
+      root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-factory-type-shadow-'));
+      await fs.writeFile(
+        path.join(root, 'main.rs'),
+        `
 mod factory { pub struct Wrong; impl Wrong { pub fn m(&self) {} } pub fn make() -> Wrong { Wrong } }
 mod módulo { pub struct UnicodeWrong; impl UnicodeWrong { pub fn m(&self) {} } pub fn make() -> UnicodeWrong { UnicodeWrong } }
 struct Other; impl Other { fn make() -> Self { Self } fn m(&self) {} }
@@ -22,10 +23,12 @@ fn unicode_type_parameter<módulo>() { módulo::make().m(); }
 struct ConstHolder<const factory: usize>;
 impl<const factory: usize> ConstHolder<factory> { fn struct_const_parameter() { factory::make().m(); } }
 `,
-    );
-    result = await runPipelineFromRepo(root, () => {}, {});
-  }, 120000);
-  afterAll(async () => {
+      );
+      result = await runPipelineFromRepo(root, () => {}, {});
+    },
+    { timeout: 120000 },
+  );
+  after(async () => {
     if (root) await fs.rm(root, { recursive: true, force: true });
   });
   const targets = (caller: string) =>
