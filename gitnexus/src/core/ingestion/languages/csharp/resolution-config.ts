@@ -16,10 +16,6 @@ import {
   loadRazorViewComponentConfig,
   type RazorViewComponentConfig,
 } from './razor-view-components.js';
-import {
-  loadCsharpConstructorProjects,
-  type CsharpConstructorProjects,
-} from './constructor-projects.js';
 
 export interface CsharpResolutionConfig {
   readonly csharpConfigs: readonly CSharpProjectConfig[];
@@ -27,8 +23,6 @@ export interface CsharpResolutionConfig {
   readonly namespaces?: CSharpNamespaceEvidence;
   /** Razor views scanned for ASP.NET ViewComponent invocation conventions. */
   readonly razorViewComponents?: RazorViewComponentConfig;
-  /** Source-project ownership and statically known assembly reference aliases. */
-  readonly constructorProjects?: CsharpConstructorProjects;
 }
 
 export async function loadCsharpResolutionConfig(
@@ -42,10 +36,5 @@ export async function loadCsharpResolutionConfig(
     csharpConfigs: scan.configs,
     namespaces: csharpScanToEvidence(scan),
     razorViewComponents,
-    constructorProjects: await loadCsharpConstructorProjects(
-      repoRoot,
-      scan.configs,
-      scan.truncated,
-    ),
   };
 }

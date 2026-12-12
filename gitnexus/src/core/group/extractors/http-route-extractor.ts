@@ -409,7 +409,7 @@ export function normalizeHttpPath(p: string): string {
 }
 
 /**
- * Placeholder substituted for `${...}` and `{name}` before WHATWG `URL` parsing so the
+ * Placeholder substituted for `${...}` before WHATWG `URL` parsing so the
  * parser cannot percent-encode our own `{param}` markers. A genuine encoded
  * segment like `%7Bfoo%7D` then survives as a literal, instead of being
  * rewritten into braces and folded into `{param}`.
@@ -431,12 +431,7 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
-  const withExpressions = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();
-  // Path variables only. A sentinel in the host makes `new URL` throw.
-  const authority = /^https?:\/\/[^/]*/i.exec(withExpressions)?.[0] ?? '';
-  const templated =
-    authority +
-    withExpressions.slice(authority.length).replace(/\{[^{}/]+\}/g, CONSUMER_PARAM_SENTINEL);
+  const templated = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();
   let pathOnly = templated;
   if (/^https?:\/\//i.test(templated)) {
     try {

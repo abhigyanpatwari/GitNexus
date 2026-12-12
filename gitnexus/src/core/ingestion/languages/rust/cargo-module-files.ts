@@ -1,7 +1,6 @@
 import path from 'node:path';
 import type Parser from 'tree-sitter';
 import { splitRustUseDeclaration } from './import-decomposer.js';
-import { canonicalRustIdent, cfgOperands, isExcludedRustItem } from './visibility.js';
 
 export interface RustModuleLink {
   readonly module: string;
@@ -24,7 +23,6 @@ const NON_EXPANDING_ATTRIBUTES = new Set([
   'should_panic',
   'ignore',
   'automatically_derived',
-  'macro_export',
   'proc_macro',
   'proc_macro_derive',
   'proc_macro_attribute',
@@ -92,105 +90,39 @@ function hasExpandingArguments(tokens: Parser.SyntaxNode): boolean {
   return false;
 }
 
-function moduleName(node: Parser.SyntaxNode): string | undefined {
-  const name = node.childForFieldName('name')?.text;
-  return name === undefined ? undefined : canonicalRustIdent(name);
-}
-
-/** Visit every item of a file's modules: its own and its inline `mod` blocks'. */
-function forEachModuleItem(
-  root: Parser.SyntaxNode,
-  visit: (item: Parser.SyntaxNode, module: string) => void,
-): void {
-  const pending = [{ node: root, module: '' }];
-  while (pending.length > 0) {
-    const { node, module } = pending.pop()!;
-    for (const child of node.namedChildren) {
-      if (isExcludedRustItem(child)) continue;
-      visit(child, module);
-      if (child.type !== 'mod_item') continue;
-      const body = child.childForFieldName('body');
-      const name = moduleName(child);
-      if (body && name)
-        pending.push({ node: body, module: [module, name].filter(Boolean).join('::') });
-    }
-  }
-}
-
 /** Public use evidence from the same AST used for membership. Keeps restricted
  * and private globs distinct without changing the shared import/cache shape. */
 export function rustPublicUses(root: Parser.SyntaxNode): ReadonlySet<string> {
   const uses = new Set<string>();
-  forEachModuleItem(root, (child, module) => {
-    if (
-      child.type !== 'use_declaration' ||
-      !child.namedChildren.some(
-        (part) => part.type === 'visibility_modifier' && part.text === 'pub',
-      )
-    )
-      return;
-    for (const capture of splitRustUseDeclaration(child)) {
-      uses.add(
-        JSON.stringify([
-          module,
-          capture['@import.source']?.text,
-          capture['@import.kind']?.text,
-          capture['@import.name']?.text,
-        ]),
-      );
+  const pending = [{ node: root, module: '' }];
+  while (pending.length > 0) {
+    const { node, module } = pending.pop()!;
+    for (const child of node.namedChildren) {
+      if (child.type === 'mod_item') {
+        const body = child.childForFieldName('body');
+        const name = child.childForFieldName('name')?.text;
+        if (body && name)
+          pending.push({ node: body, module: [module, name].filter(Boolean).join('::') });
+      } else if (
+        child.type === 'use_declaration' &&
+        child.namedChildren.some(
+          (part) => part.type === 'visibility_modifier' && part.text === 'pub',
+        )
+      ) {
+        for (const capture of splitRustUseDeclaration(child)) {
+          uses.add(
+            JSON.stringify([
+              module,
+              capture['@import.source']?.text,
+              capture['@import.kind']?.text,
+              capture['@import.name']?.text,
+            ]),
+          );
+        }
+      }
     }
-  });
+  }
   return uses;
-}
-
-/** The names a module gives its own items and imports, and the paths it globs. */
-export interface RustModuleNames {
-  readonly names: ReadonlySet<string>;
-  readonly globs: readonly string[];
-}
-
-/** {@link RustModuleNames} of each module of a file, by inline path (`''`, `a::b`). */
-export function rustModuleNames(root: Parser.SyntaxNode): ReadonlyMap<string, RustModuleNames> {
-  const modules = new Map<string, { names: Set<string>; globs: string[] }>();
-  const of = (module: string) => {
-    let own = modules.get(module);
-    if (own === undefined) {
-      own = { names: new Set(), globs: [] };
-      modules.set(module, own);
-    }
-    return own;
-  };
-  of('');
-  forEachModuleItem(root, (child, module) => {
-    const own = of(module);
-    const raw = (child.childForFieldName('alias') ?? child.childForFieldName('name'))?.text;
-    const name = raw === undefined ? undefined : canonicalRustIdent(raw);
-    if (name) own.names.add(name);
-    // An empty inline module still answers for its (absent) names.
-    if (child.type === 'mod_item' && name && child.childForFieldName('body')) {
-      of([module, name].filter(Boolean).join('::'));
-    }
-    if (child.type !== 'use_declaration') return;
-    for (const capture of splitRustUseDeclaration(child)) {
-      const imported = capture['@import.name']?.text;
-      if (capture['@import.kind']?.text === 'wildcard') {
-        own.globs.push(capture['@import.source']?.text ?? '');
-      } else if (imported) own.names.add(canonicalRustIdent(imported));
-    }
-  });
-  return modules;
-}
-
-/**
- * A glob whose target only Cargo's whole module tree names: the file reads
- * `names` as built-in macros or derives, which holds if that target supplies
- * none of them.
- */
-export interface RustGlobCheck {
-  /** The glob's path (`self::m`), written in the inline module `module`. */
-  readonly path: string;
-  readonly module: string;
-  readonly names: ReadonlySet<string>;
 }
 
 /** Decode a literal path without mistaking strings/comments for Rust syntax. */
@@ -206,86 +138,15 @@ function literalPath(text: string): string | undefined {
   }
 }
 
-export interface RustModuleDeclaration {
-  readonly owner: string;
-  readonly name: string;
-  readonly inline: boolean;
-  readonly path?: string;
-  readonly resolvedFile?: string;
-}
-
-/** Whether the conditional attributes leave this module and its file in place. */
-function cfgAttrPreservesModule(args: Parser.SyntaxNode | null): boolean {
-  if (args === null) return false;
-  const [predicate, ...attributes] = cfgOperands(args);
-  if (!predicate?.length || attributes.length === 0) return false;
-  return attributes.every(([name, value]) => {
-    if (!name) return false;
-    if (name.text === 'cfg_attr')
-      return value?.type === 'token_tree' && cfgAttrPreservesModule(value);
-    return (
-      name.text !== 'path' &&
-      name.text !== 'cfg' &&
-      NON_EXPANDING_ATTRIBUTES.has(name.text) &&
-      (value === undefined || value.type === 'token_tree' || value.text === '=')
-    );
-  });
-}
-
-/** Module discovery facts retained by the single-file parser. A dynamic or
- * malformed path cannot establish a relationship to a conventional file. */
-export function rustModuleDeclarations(root: Parser.SyntaxNode): readonly RustModuleDeclaration[] {
-  const declarations: RustModuleDeclaration[] = [];
-  forEachModuleItem(root, (item, owner) => {
-    if (item.type !== 'mod_item') return;
-    const name = moduleName(item);
-    if (name === undefined) return;
-    const attrs: Parser.SyntaxNode[] = [];
-    for (let node = item.previousNamedSibling; node; node = node.previousNamedSibling) {
-      if (node.type === 'line_comment' || node.type === 'block_comment') continue;
-      if (node.type !== 'attribute_item') break;
-      const attribute = node.namedChildren[0];
-      if (attribute !== undefined) attrs.push(attribute);
-    }
-    if (
-      attrs.some(
-        (attr) =>
-          attr.firstNamedChild?.text === 'cfg_attr' &&
-          !cfgAttrPreservesModule(attr.childForFieldName('arguments')),
-      )
-    )
-      return;
-    const overrides = attrs.filter((attr) => attr.namedChildren[0]?.text === 'path');
-    const value = overrides[0]?.childForFieldName('value')?.text;
-    const override = value === undefined ? undefined : literalPath(value);
-    if (overrides.length > 1 || (overrides.length === 1 && override === undefined)) return;
-    declarations.push({
-      owner,
-      name,
-      inline: item.childForFieldName('body') !== null,
-      ...(override === undefined ? {} : { path: override }),
-    });
-  });
-  return declarations;
-}
-
 /** External modules reachable from one source file; undefined is incomplete. */
 export function rustModuleFiles(
   root: Parser.SyntaxNode,
   file: string,
   ownsDirectory: boolean,
   files: ReadonlySet<string>,
-  {
-    missingFiles,
-    isCrateRoot = false,
-    moduleLinks,
-    globChecks,
-  }: {
-    readonly missingFiles?: Set<string>;
-    readonly isCrateRoot?: boolean;
-    readonly moduleLinks?: RustModuleLink[];
-    readonly globChecks?: RustGlobCheck[];
-  } = {},
+  missingFiles?: Set<string>,
+  isCrateRoot = false,
+  moduleLinks?: RustModuleLink[],
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
   if (root.hasError) return undefined;
   // Built-in spellings are not proof when an import/local macro can shadow
@@ -295,9 +156,8 @@ export function rustModuleFiles(
   const scan = [root];
   while (scan.length) {
     const node = scan.pop()!;
-    if (isExcludedRustItem(node)) continue;
     if (node.type === 'macro_definition' || node.type === 'mod_item') {
-      const name = moduleName(node);
+      const name = node.childForFieldName('name')?.text;
       if (name) shadowed.add(name);
       // macro_rules textual scope can extend into child module files. Without
       // expansion/scope receipts, do not assume their same-named calls are std.
@@ -308,23 +168,21 @@ export function rustModuleFiles(
         if (capture['@import.kind']?.text === 'wildcard')
           globs.push({ node, path: capture['@import.source']?.text ?? '' });
         const name = capture['@import.name']?.text;
-        if (name) shadowed.add(canonicalRustIdent(name));
+        if (name) shadowed.add(name);
       }
     }
     if (node.type !== 'macro_definition' && node.type !== 'token_tree')
       scan.push(...node.namedChildren);
   }
-  const unproven: { path: string; module: string; lexical: boolean }[] = [];
-  for (const { node, path: imported } of globs) {
+  const wildcard = globs.some(({ node, path: imported }) => {
     const parts = imported.split('::').filter(Boolean);
-    const head = parts[0] ?? '';
     // Cargo aliases for these names are rejected by the loader. A local
     // module/import can still shadow a standard-library path in this file.
-    if (['std', 'core', 'alloc'].includes(head) && !shadowed.has(head)) continue;
-    const owner: string[] = [];
+    if (['std', 'core', 'alloc'].includes(parts[0] ?? '') && !shadowed.has(parts[0]!)) return false;
+    let depth = 0;
     let localModuleScope = true;
     for (let parent = node.parent; parent && parent !== root; parent = parent.parent) {
-      if (parent.type === 'mod_item') owner.unshift(moduleName(parent) ?? '');
+      if (parent.type === 'mod_item') depth++;
       if (
         parent.type === 'function_item' ||
         parent.type === 'block' ||
@@ -338,9 +196,9 @@ export function rustModuleFiles(
       localModuleScope &&
       parts.length > 0 &&
       parts.every((part) => part === 'super') &&
-      parts.length <= owner.length
+      parts.length <= depth
     )
-      continue;
+      return false;
     // At a Cargo root, bare/self/crate paths to inline modules have the same
     // meaning across editions. Do not extend this assumption to file modules.
     if (isCrateRoot && node.parent === root) {
@@ -349,23 +207,17 @@ export function rustModuleFiles(
       for (const part of parts) {
         body =
           body?.namedChildren
-            .find((child) => child.type === 'mod_item' && moduleName(child) === part)
+            .find(
+              (child) =>
+                child.type === 'mod_item' && child.childForFieldName('name')?.text === part,
+            )
             ?.childForFieldName('body') ?? undefined;
       }
-      if (parts.length > 0 && body !== undefined) continue;
+      if (parts.length > 0 && body !== undefined) return false;
     }
-    unproven.push({ path: imported, module: owner.join('::'), lexical: !localModuleScope });
-  }
-  // A name read as built-in despite such a glob is deferred to `globChecks`,
-  // proven once the whole module tree is loaded. A glob in a fn body may name
-  // a block's own module, which that proof does not see.
-  const deferred = new Set<string>();
-  const defers = globChecks !== undefined && unproven.every((glob) => !glob.lexical);
-  const builtin = (name: string): boolean => {
-    if (shadowed.has(name) || (unproven.length > 0 && !defers)) return false;
-    if (unproven.length > 0) deferred.add(name);
     return true;
-  };
+  });
+  const builtin = (name: string): boolean => !wildcard && !shadowed.has(name);
   const fileDir = path.posix.dirname(file);
   const moduleDir =
     ownsDirectory || path.posix.basename(file) === 'mod.rs'
@@ -406,7 +258,6 @@ export function rustModuleFiles(
       }
       const attrs = attributes;
       attributes = [];
-      if (isExcludedRustItem(node)) continue;
       // The current scope captures do not carry extern-crate aliases. Do not
       // certify a negative import-root proof from an incomplete namespace view.
       if (node.type === 'extern_crate_declaration' && node.childForFieldName('alias') !== null) {
@@ -457,7 +308,7 @@ export function rustModuleFiles(
         }
         continue;
       }
-      const name = moduleName(node);
+      const name = node.childForFieldName('name')?.text;
       if (!name) return undefined;
       let override: string | undefined;
       for (const attr of attrs) {
@@ -509,9 +360,5 @@ export function rustModuleFiles(
       }
     }
   }
-  if (unresolved) return undefined;
-  if (deferred.size > 0) {
-    globChecks?.push(...unproven.map(({ path, module }) => ({ path, module, names: deferred })));
-  }
-  return result;
+  return unresolved ? undefined : result;
 }

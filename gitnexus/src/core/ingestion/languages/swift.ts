@@ -8,7 +8,8 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import { swiftRenameProvider } from './swift/rename.js';
 import type { NodeLabel, SymbolDefinition } from 'gitnexus-shared';
-import { swiftClassExtractor } from '../class-extractors/configs/swift.js';
+import { createClassExtractor } from '../class-extractors/generic.js';
+import { swiftClassConfig } from '../class-extractors/configs/swift.js';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as swiftConfig } from '../type-extractors/swift.js';
@@ -36,8 +37,6 @@ import {
   swiftArityCompatibility,
 } from './swift/index.js';
 import { preprocessSwiftConditionalDirectives } from './swift/conditional-directive-preprocess.js';
-import { collectSwiftCaptureSideChannel } from './swift/name-facts.js';
-import { assertCloneable } from '../workers/clone-safety.js';
 
 /** Swift init/deinit declarations have special names and Constructor label. */
 const swiftExtractFunctionName = (
@@ -176,13 +175,6 @@ const BUILT_INS: ReadonlySet<string> = new Set([
   'NotificationCenter',
 ]);
 
-const swiftResolveContainerTypeOwner = (
-  node: SyntaxNode,
-): { readonly name: string; readonly label: NodeLabel } | null => {
-  const owner = swiftClassExtractor.extract(node);
-  return owner === null ? null : { name: owner.qualifiedName, label: owner.type };
-};
-
 export const swiftProvider = defineLanguage({
   rename: swiftRenameProvider,
   id: SupportedLanguages.Swift,
@@ -252,8 +244,7 @@ export const swiftProvider = defineLanguage({
     extractFunctionName: swiftExtractFunctionName,
   }),
   variableExtractor: createVariableExtractor(swiftVariableConfig),
-  classExtractor: swiftClassExtractor,
-  resolveContainerTypeOwner: swiftResolveContainerTypeOwner,
+  classExtractor: createClassExtractor(swiftClassConfig),
   // ── Swift doc comments (`///`, `/** */`) → description (issue #2270) ──
   descriptionExtractor: createLeadingDocDescriptionExtractor(),
   orderSameNameTypeCandidates: orderSwiftSameNameTypeCandidates,
@@ -261,9 +252,6 @@ export const swiftProvider = defineLanguage({
   // ── Scope-based resolution hooks (RFC #909 Ring 3, issue #937). See
   //    languages/swift/ for the implementations. ──────────────────────
   emitScopeCaptures: emitSwiftScopeCaptures,
-  // What each file declares and uses, for narrowing persisted `import X` edges.
-  collectCaptureSideChannel: (filePath) =>
-    assertCloneable(collectSwiftCaptureSideChannel(filePath)),
   cfgVisitor: createSwiftCfgVisitor(),
   interpretImport: interpretSwiftImport,
   interpretTypeBinding: interpretSwiftTypeBinding,

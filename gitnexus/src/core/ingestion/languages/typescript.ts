@@ -9,15 +9,14 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
-import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
-import { literalMethodName } from './typescript/identifiers.js';
+import { unboundCallableName } from './typescript/unbound-callables.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
-import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
+import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import {
   typescriptClassConfig,
   javascriptClassConfig,
-  resolveTsJsEnclosingTypeOwner,
+  resolveTsJsContainerTypeOwner,
   createTsJsClassExtractor,
 } from '../class-extractors/configs/typescript-javascript.js';
 import type { SyntaxNode } from '../utils/ast-helpers.js';
@@ -85,7 +84,6 @@ import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
 import { javascriptConfig } from '../field-extractors/configs/typescript-javascript.js';
 import { createMethodExtractor } from '../method-extractors/generic.js';
-import { withMergedInterfaceMethodIds } from './typescript/interface-method-ids.js';
 import {
   typescriptMethodConfig,
   javascriptMethodConfig,
@@ -105,7 +103,6 @@ import {
   DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET,
   deriveDefaultExportHocName,
   isBlockedCallbackRegistrationCall,
-  isRegistrationHandle,
 } from '../ts-js-hoc-utils.js';
 import {
   emitTsScopeCaptures,
@@ -130,18 +127,7 @@ import {
 } from './javascript/index.js';
 import { extractDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
 import { extractDataRouteTableRoutes } from '../route-extractors/data-route-table.js';
-import {
-  extractNestInheritanceFacts,
-  extractNestRoutes,
-  isNestDecoratorRoute,
-} from './typescript/nest.js';
-import { fetchMountBase, fetchRequestMethod } from './typescript/fetch-base.js';
-import { resolveNestGlobalPrefixes } from '../route-extractors/nest-global-prefix.js';
-import {
-  NestClassLookup,
-  resolveNestInheritedRoutes,
-  type NestInheritanceFacts,
-} from '../route-extractors/nest-inherited-routes.js';
+import { extractNestRoutes } from '../route-extractors/nest.js';
 import {
   createFetchWrapperContext,
   type FetchWrapperContext,
@@ -159,65 +145,6 @@ const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes
   ...extractNestRoutes(...args),
 ];
 
-/**
- * Routes only all files together establish: framework mounts, and the NestJS
- * handlers a controller inherits from a base class in another file. Both
- * providers share this one function, which is what groups their facts.
- */
-const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> = (
-  files,
-  context,
-) => {
-  const nest = nestProject(files, context.resolveImportTargets);
-  return [
-    ...resolveProjectFrameworkRouteFacts(files, context),
-    ...resolveNestInheritedRoutes(nest.files, context.resolveImportTargets, nest.lookup),
-  ];
-};
-
-/** Where the NestJS applications of the project serve the routes above. */
-const resolveJsTsRouteMounts: NonNullable<LanguageProvider['resolveRouteMounts']> = (
-  files,
-  { resolveImportTargets },
-) => {
-  const nest = nestProject(files, resolveImportTargets);
-  return resolveNestGlobalPrefixes(
-    nest.files,
-    nest.lookup,
-    resolveImportTargets,
-    isNestDecoratorRoute,
-  );
-};
-
-type RouteFactFiles = Parameters<NonNullable<LanguageProvider['resolveRouteFacts']>>[0];
-interface NestProject {
-  readonly files: { filePath: string; facts: NestInheritanceFacts }[];
-  readonly lookup: NestClassLookup;
-}
-// Both hooks receive one `files` array per run. Keyed by it, the NestJS facts
-// and their class lookup are built once, so a barrel either pass goes through
-// is indexed once for both.
-const nestProjects = new WeakMap<RouteFactFiles, NestProject>();
-function nestProject(
-  files: RouteFactFiles,
-  resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
-): NestProject {
-  let project = nestProjects.get(files);
-  if (!project) {
-    const nestFiles = files.flatMap(({ filePath, facts }) => {
-      const nest = (facts as { nest?: NestInheritanceFacts }).nest;
-      return nest === undefined ? [] : [{ filePath, facts: nest }];
-    });
-    const lookup = new NestClassLookup(
-      new Map(nestFiles.map((file) => [file.filePath, file.facts])),
-      resolveImportTargets,
-    );
-    project = { files: nestFiles, lookup };
-    nestProjects.set(files, project);
-  }
-  return project;
-}
-
 const extractJsTsTextRoutes = (path: string, content: string) =>
   shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
 
@@ -230,16 +157,6 @@ const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
     return keyNode.children?.find((c: SyntaxNode) => c.type === 'string_fragment')?.text ?? null;
   }
   return null;
-};
-
-// Graph method metadata uses the same literal keys as the definition query.
-const tsJsMethodNames = {
-  extractLiteralName: (node: SyntaxNode, filePath?: string) =>
-    literalMethodName(node.childForFieldName('name'), filePath),
-  extractName(node: SyntaxNode) {
-    const key = node.childForFieldName('name');
-    return key?.type === 'computed_property_name' ? undefined : key?.text;
-  },
 };
 
 /**
@@ -272,14 +189,6 @@ const tsExtractFunctionName = (
   node: SyntaxNode,
   filePath?: string,
 ): { funcName: string | null; label: NodeLabel; identityName?: string | null } | null => {
-  if (
-    node.type === 'method_definition' ||
-    node.type === 'method_signature' ||
-    node.type === 'abstract_method_signature'
-  ) {
-    const funcName = literalMethodName(node.childForFieldName('name'), filePath);
-    return funcName === undefined ? null : { funcName, label: 'Method' };
-  }
   if (node.type !== 'arrow_function' && node.type !== 'function_expression') return null;
 
   const unboundName = unboundCallableName(node);
@@ -304,9 +213,7 @@ const tsExtractFunctionName = (
         }
       }
     }
-    const funcName = nameNode?.text ?? null;
-    const identityName = funcName ? blockCallableIdentity(parent, funcName) : undefined;
-    return { funcName, label: 'Function', ...(identityName && { identityName }) };
+    return { funcName: nameNode?.text ?? null, label: 'Function' };
   }
 
   // Object property pair: `{ addItem: (item) => ... }`.
@@ -351,12 +258,9 @@ const tsExtractFunctionName = (
 
     // Existing path: const X = HOC(arrow)
     if (declarator?.type === 'variable_declarator') {
-      if (isRegistrationHandle(declarator)) return { funcName: null, label: 'Function' };
       const nameNode = declarator.childForFieldName?.('name');
       if (nameNode?.type === 'identifier') {
-        const funcName = nameNode.text;
-        const identityName = blockCallableIdentity(declarator, funcName);
-        return { funcName, label: 'Function', ...(identityName && { identityName }) };
+        return { funcName: nameNode.text, label: 'Function' };
       }
       return { funcName: null, label: 'Function' };
     }
@@ -401,10 +305,6 @@ const tsExtractFunctionName = (
 
   return { funcName: null, label: 'Function' };
 };
-
-const skipRegistrationHandleFunction: NonNullable<
-  LanguageProvider['shouldSkipDefinitionCapture']
-> = (captures, label) => label === 'Function' && isRegistrationHandle(captures.name?.parent);
 
 export const BUILT_INS: ReadonlySet<string> = new Set([
   'console',
@@ -556,38 +456,18 @@ function httpContext(
 ): FetchWrapperContext {
   const cached = httpContexts.get(tree);
   if (cached?.parsedFile === parsedFile && cached.lineOffset === lineOffset) return cached.context;
-  const context = createFetchWrapperContext(tree, parsedFile, lineOffset, {
-    base: fetchMountBase,
-    method: fetchRequestMethod,
-  });
+  const context = createFetchWrapperContext(tree, parsedFile, lineOffset);
   httpContexts.set(tree, { parsedFile, lineOffset, context });
   return context;
 }
 const httpExtraction = {
-  fetchMountEvidence: (
-    tree: Parser.Tree,
-    parsed: ParsedFile,
-    lineOffset: number,
-    call: Parser.SyntaxNode,
-    argument: Parser.SyntaxNode,
-  ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
-  extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
-    const facts = extractFrameworkRouteFacts(
+  extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    extractFrameworkRouteFacts(
       tree,
       parsedFile,
       lineOffset,
       httpContext(tree, parsedFile, lineOffset).bindings,
-    );
-    const nest = extractNestInheritanceFacts(
-      tree,
-      parsedFile.filePath,
-      parsedFile.parsedImports,
-      lineOffset,
-      httpContext(tree, parsedFile, lineOffset).bindings,
-    );
-    // One payload per file, so JS, TS and TSX stay one fact family.
-    return nest === undefined ? facts : { ...facts, nest };
-  },
+    ),
   extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).calls(),
   extractFetchWrapperReexports: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
@@ -634,25 +514,19 @@ export const typescriptProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: TYPESCRIPT_QUERIES,
-  mroStrategy: 'depth-first',
-  separateStaticAndInstanceMethods: true,
   typeConfig: typescriptConfig,
   scopeOwnsReceivers: tsScopeOwnsReceivers,
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(typescriptCallConfig),
   fieldExtractor: typescriptFieldExtractor,
-  methodExtractor: withMergedInterfaceMethodIds(
-    createMethodExtractor({
-      ...typescriptMethodConfig,
-      ...tsJsMethodNames,
-      extractFunctionName: tsExtractFunctionName,
-    }),
-  ),
+  methodExtractor: createMethodExtractor({
+    ...typescriptMethodConfig,
+    extractFunctionName: tsExtractFunctionName,
+  }),
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
-  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(typescriptClassConfig),
-  resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
+  resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
   // ── JSDoc → description (issue #2270). An exported decl is captured as the
   //    inner declaration; its JSDoc precedes the wrapping `export_statement`. ──
   descriptionExtractor: createLeadingDocDescriptionExtractor({
@@ -703,8 +577,7 @@ export const typescriptProvider = defineLanguage({
   // share the grammar, so they share the extractor.
   extractDecoratorRoutes: extractJsTsRoutes,
   ...httpExtraction,
-  resolveRouteFacts: resolveJsTsRouteFacts,
-  resolveRouteMounts: resolveJsTsRouteMounts,
+  resolveRouteFacts: resolveProjectFrameworkRouteFacts,
   // Content-based (not AST): tRPC procedure routers are scanned from source text.
   // Path-gate lives here (language provider), not in the shared parse worker.
   extractTextRoutes: extractJsTsTextRoutes,
@@ -752,14 +625,12 @@ export const javascriptProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(javascriptConfig),
   methodExtractor: createMethodExtractor({
     ...javascriptMethodConfig,
-    ...tsJsMethodNames,
     extractFunctionName: tsExtractFunctionName,
   }),
   variableExtractor: createVariableExtractor(javascriptVariableConfig),
-  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
   definitionPropertiesExtractor: extractConvexEndpointProperties,
   classExtractor: createTsJsClassExtractor(javascriptClassConfig),
-  resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
+  resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
   // ── JSDoc → description (issue #2270). An exported decl is captured as the
   //    inner declaration; its JSDoc precedes the wrapping `export_statement`. ──
   descriptionExtractor: createLeadingDocDescriptionExtractor({
@@ -797,8 +668,7 @@ export const javascriptProvider = defineLanguage({
   // See the TypeScript provider above.
   extractDecoratorRoutes: extractJsTsRoutes,
   ...httpExtraction,
-  resolveRouteFacts: resolveJsTsRouteFacts,
-  resolveRouteMounts: resolveJsTsRouteMounts,
+  resolveRouteFacts: resolveProjectFrameworkRouteFacts,
   // Content-based (not AST): tRPC procedure routers are scanned from source text.
   extractTextRoutes: extractJsTsTextRoutes,
   extractToolDefinitions,

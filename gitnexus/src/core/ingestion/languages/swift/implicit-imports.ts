@@ -28,7 +28,7 @@
  * member path, and `graph.addNode` / `graph.addRelationship` dedupe by id.
  */
 
-import { EdgeConfidence, SupportedLanguages, type ParsedFile } from 'gitnexus-shared';
+import { SupportedLanguages, type ParsedFile } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { MODULE_MEMBERSHIP_REASON } from '../../../graph/edge-reasons.js';
@@ -77,7 +77,7 @@ export function emitSwiftImplicitImportEdges(
         sourceId: generateId('File', member.filePath),
         targetId: moduleId,
         type: 'IMPORTS',
-        confidence: EdgeConfidence.moduleMembership,
+        confidence: 1.0,
         reason: MODULE_MEMBERSHIP_REASON,
       });
     }

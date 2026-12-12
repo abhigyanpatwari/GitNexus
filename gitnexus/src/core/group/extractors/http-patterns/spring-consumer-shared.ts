@@ -21,8 +21,6 @@ import {
   type SharedSpringType,
 } from '../../../ingestion/route-extractors/spring-shared.js';
 
-export { springProviderPath } from '../../../ingestion/route-extractors/spring-shared.js';
-
 /**
  * RestTemplate method-name → HTTP verb. Source-scan only: the receiver must be
  * named exactly `restTemplate` (the per-language query enforces that).

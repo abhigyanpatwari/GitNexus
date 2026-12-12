@@ -7,9 +7,8 @@
  */
 
 import { SupportedLanguages } from 'gitnexus-shared';
-import { csharpTupleOverride } from './csharp/tuple-overrides.js';
 import { csharpRenameProvider } from './csharp/rename.js';
-import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
+import { createClassExtractor } from '../class-extractors/generic.js';
 import { csharpClassConfig } from '../class-extractors/configs/csharp.js';
 import { defineLanguage } from '../language-provider.js';
 import { typeConfig as csharpConfig } from '../type-extractors/csharp.js';
@@ -158,20 +157,10 @@ const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   'string',
 ]);
 
-const csharpClassIdentity = createCollisionQualifiedClassExtractor(csharpClassConfig);
-
 export const csharpProvider = defineLanguage({
-  overrideSignature: csharpTupleOverride,
   rename: csharpRenameProvider,
   id: SupportedLanguages.CSharp,
   extensions: ['.cs'],
-  // Same-namespace types are visible without a `using`, so no IMPORTS edge
-  // leads the incremental importer walk to a caller whose binding changes
-  // when a namespace sibling is added, renamed or deleted. A namespace spans
-  // directories and a deleted file has no source to name its namespace, so
-  // the group is the whole language; members are rewritten only when their
-  // graph rows change (incremental/file-row-digests.ts).
-  incrementalResolutionGroup: () => 'workspace',
   entryPointPatterns: [
     /^(Get|Post|Put|Delete|Patch)/,
     /Action$/,
@@ -234,8 +223,7 @@ export const csharpProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(csharpFieldConfig),
   methodExtractor: createMethodExtractor(csharpMethodConfig),
   variableExtractor: createVariableExtractor(csharpVariableConfig),
-  classExtractor: csharpClassIdentity.classExtractor,
-  resolveContainerTypeOwner: csharpClassIdentity.resolveContainerTypeOwner,
+  classExtractor: createClassExtractor(csharpClassConfig),
   // ── XML doc comments (`///`) → description (issue #2270) ──
   descriptionExtractor: createLeadingDocDescriptionExtractor(),
   builtInNames: BUILT_INS,

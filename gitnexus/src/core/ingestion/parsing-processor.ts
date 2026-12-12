@@ -383,7 +383,12 @@ export const dispatchChunkParseRound = async (
     const items: ParseWorkerInput[] = [];
     for (const file of group.items) {
       const lang = getLanguageForFileContent(file.path, file.content);
-      if (lang) items.push(file);
+      if (lang)
+        items.push({
+          path: file.path,
+          content: file.content,
+          ...(file.cacheKey === undefined ? {} : { cacheKey: file.cacheKey }),
+        });
     }
     return { items, chunkHash: group.chunkHash };
   });

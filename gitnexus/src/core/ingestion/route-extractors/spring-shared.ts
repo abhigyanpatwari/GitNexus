@@ -283,29 +283,17 @@ export function joinPath(prefix: string, methodPath: string): string {
   return `/${cleanPrefix}/${cleanSub}`;
 }
 
-// Spring preserves the type-level pattern verbatim when the method adds no path.
-export function springProviderPath(prefix: string, methodPath: string): string {
-  if (methodPath !== '') return joinPath(prefix, methodPath);
-  return prefix.startsWith('/') ? prefix : `/${prefix}`;
-}
-
 /**
  * Join a controller's own class prefix with a route inherited from an interface
- * (interface-based controllers, #1743). Apply the interface's prefix here so
- * an empty method path stays distinguishable from an explicit slash. When the
- * controller repeats the interface prefix, do not prepend it twice (#2057).
+ * (interface-based controllers, #1743). The inherited path already has the
+ * interface's own class prefix (`inheritedOwnerPrefix`) baked in; when the
+ * controller repeats that same prefix we must NOT prepend it twice (#2057).
  */
 export function joinInheritedSpringPath(
   controllerPrefix: string,
-  methodPath: string,
+  inheritedPath: string,
   inheritedOwnerPrefix = '',
 ): string {
-  if (methodPath === '' && (!controllerPrefix || !inheritedOwnerPrefix)) {
-    return springProviderPath(controllerPrefix || inheritedOwnerPrefix, methodPath);
-  }
-  const inheritedPath = inheritedOwnerPrefix
-    ? springProviderPath(inheritedOwnerPrefix, methodPath)
-    : methodPath;
   const joined = joinPath(controllerPrefix, inheritedPath);
   const cleanPrefix = controllerPrefix.replace(/^\/+/, '').replace(/\/+$/, '');
   const cleanOwnerPrefix = inheritedOwnerPrefix.replace(/^\/+/, '').replace(/\/+$/, '');
@@ -353,7 +341,7 @@ interface InheritedSpringRoute {
 }
 
 /**
- * An interface route with its method path still separate. `ownerPrefix`
+ * An interface route with its own class prefix already baked in. `ownerPrefix`
  * records that prefix so the controller side avoids doubling it (#2057).
  */
 interface IntermediateRoute {
@@ -393,7 +381,7 @@ export function resolveInheritedSpringRoutes(types: SharedSpringType[]): Inherit
       const routes = method.routes.flatMap((route) =>
         prefixes.map((prefix) => ({
           method: route.method,
-          path: route.path,
+          path: prefix ? joinPath(prefix, route.path) : route.path,
           ownerPrefix: prefix,
         })),
       );

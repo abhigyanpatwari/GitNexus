@@ -78,37 +78,25 @@ const unboxes = new Map(
   Object.entries(boxes).map(([primitive, box]) => [box, primitive as JavaPrimitive]),
 );
 
-const comparable = 'java.lang.Comparable';
-const numericBoxParents = ['java.lang.Number', comparable];
-const comparableValueParents = ['java.lang.Object', 'java.io.Serializable', comparable];
-
 /** These summaries are only used after a provider proves qualified JDK type
  * identity. Collection edges preserve their invariant element arguments. */
 const jdkParents: Readonly<Record<string, readonly string[]>> = {
   'java.lang.Object': [],
-  'java.lang.String': [...comparableValueParents, 'java.lang.CharSequence'],
+  'java.lang.String': ['java.lang.Object', 'java.lang.CharSequence', 'java.io.Serializable'],
   'java.lang.Number': ['java.lang.Object', 'java.io.Serializable'],
-  'java.lang.Byte': numericBoxParents,
-  'java.lang.Short': numericBoxParents,
-  'java.lang.Integer': numericBoxParents,
-  'java.lang.Long': numericBoxParents,
-  'java.lang.Float': numericBoxParents,
-  'java.lang.Double': numericBoxParents,
-  'java.lang.Boolean': comparableValueParents,
-  'java.lang.Character': comparableValueParents,
+  'java.lang.Byte': ['java.lang.Number'],
+  'java.lang.Short': ['java.lang.Number'],
+  'java.lang.Integer': ['java.lang.Number'],
+  'java.lang.Long': ['java.lang.Number'],
+  'java.lang.Float': ['java.lang.Number'],
+  'java.lang.Double': ['java.lang.Number'],
+  'java.lang.Boolean': ['java.lang.Object', 'java.io.Serializable'],
+  'java.lang.Character': ['java.lang.Object', 'java.io.Serializable'],
   'java.lang.CharSequence': ['java.lang.Object'],
   'java.lang.Cloneable': ['java.lang.Object'],
   'java.io.Serializable': ['java.lang.Object'],
   'java.lang.Iterable': ['java.lang.Object'],
   'java.lang.Runnable': ['java.lang.Object'],
-  'java.lang.AutoCloseable': ['java.lang.Object'],
-  'java.io.Closeable': ['java.lang.AutoCloseable'],
-  [comparable]: ['java.lang.Object'],
-  'java.lang.Throwable': ['java.lang.Object', 'java.io.Serializable'],
-  'java.lang.Exception': ['java.lang.Throwable'],
-  'java.lang.RuntimeException': ['java.lang.Exception'],
-  'java.lang.Error': ['java.lang.Throwable'],
-  'java.io.IOException': ['java.lang.Exception'],
   'java.util.Collection': ['java.lang.Iterable'],
   'java.util.List': ['java.util.Collection'],
   'java.util.Set': ['java.util.Collection'],
@@ -165,16 +153,6 @@ export function sameJavaType(left: JavaType, right: JavaType, depth = 0): JavaVe
   return 'no';
 }
 
-function platformParentType(parent: string, from: JavaReferenceType): JavaReferenceType {
-  // String and each boxed primitive implement Comparable of their own class.
-  if (parent === comparable) return { kind: 'reference', name: parent, arguments: [from] };
-  return {
-    kind: 'reference',
-    name: parent,
-    arguments: parameterizedJdk.has(parent) ? from.arguments : [],
-  };
-}
-
 export function javaSubtype(
   from: JavaType,
   to: JavaType,
@@ -228,7 +206,16 @@ export function javaSubtype(
   if (parents === undefined) return 'unknown';
   let uncertain = false;
   for (const parent of parents) {
-    const result = javaSubtype(platformParentType(parent, from), to, relations, depth + 1);
+    const result = javaSubtype(
+      {
+        kind: 'reference',
+        name: parent,
+        arguments: parameterizedJdk.has(parent) ? from.arguments : [],
+      },
+      to,
+      relations,
+      depth + 1,
+    );
     if (result === 'yes') return 'yes';
     if (result === 'unknown') uncertain = true;
   }

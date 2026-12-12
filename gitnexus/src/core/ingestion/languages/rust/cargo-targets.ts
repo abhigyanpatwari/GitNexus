@@ -3,21 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { glob, escape } from 'glob';
 import { parse } from 'smol-toml';
-import { canonicalRustIdent } from './visibility.js';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { readRepoControlFile } from '../../../../config/repo-control-file.js';
-import {
-  rustModuleFiles,
-  rustModuleNames,
-  rustPublicUses,
-  type RustGlobCheck,
-  type RustModuleDeclaration,
-  type RustModuleLink,
-  type RustModuleNames,
-} from './cargo-module-files.js';
+import { rustModuleFiles, rustPublicUses, type RustModuleLink } from './cargo-module-files.js';
 
 const MAX_FILES = 100_000;
 type Table = Record<string, unknown>;
@@ -237,56 +228,6 @@ export function rustUsesRelativeImportPaths(
   return config instanceof RustCargoTargets ? config.relativeUseByFile.get(file) : undefined;
 }
 
-/** Read Cargo's existing logical child links, including files omitted by the graph scanner. */
-export function rustCargoModuleDeclarations(
-  config: unknown,
-): ReadonlyMap<string, readonly RustModuleDeclaration[]> | undefined {
-  if (!(config instanceof RustCargoTargets)) return undefined;
-  const files = new Map<string, RustModuleDeclaration[]>();
-  for (const file of config.targetsByFile.keys()) files.set(file, []);
-  for (const [key, children] of config.moduleChildren) {
-    const [file, module] = JSON.parse(key) as [string, string];
-    const parts = module.split('::');
-    const name = parts.pop()!;
-    const owner = parts.join('::');
-    for (const child of children) {
-      files.get(file)?.push({ name, owner, inline: child.module !== '', resolvedFile: child.file });
-    }
-  }
-  return files;
-}
-
-/** A repository directory can supply the conventional crate name of a sibling library. */
-export class RustLayoutCrateName {
-  constructor(readonly name: string) {}
-}
-
-export function isRustCargoTargetConfig(config: unknown): boolean {
-  return config instanceof RustCargoTargets;
-}
-
-export async function loadRustResolutionConfig(repoPath: string): Promise<unknown> {
-  const targets = await loadRustCargoTargets(repoPath);
-  if (targets !== undefined) return targets;
-  // An unsupported manifest can name its targets independently of the directory.
-  const manifestMissing = await fs.lstat(path.join(repoPath, 'Cargo.toml')).then(
-    () => false,
-    (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
-  );
-  if (!manifestMissing) return undefined;
-  return new RustLayoutCrateName(path.basename(path.resolve(repoPath)).replaceAll('-', '_'));
-}
-
-/** External crate roots available under this name for this target. */
-export function rustCargoExternalRoots(
-  config: unknown,
-  root: string,
-  name: string,
-): ReadonlySet<string> | undefined {
-  if (!(config instanceof RustCargoTargets)) return undefined;
-  return config.rootImports.get(root)?.get(name) ?? new Set();
-}
-
 /** Exact public-use evidence, independent of the capture's coarse reexport kind. */
 export function rustCargoPubliclyReexports(
   config: unknown,
@@ -431,55 +372,6 @@ function cargoRootImports(
     }
   }
   return result;
-}
-
-/** The Cargo target roots whose crates hold `file`; undefined without that proof. */
-export function rustCargoTargetRoots(
-  config: unknown,
-  file: string,
-): ReadonlySet<string> | undefined {
-  return config instanceof RustCargoTargets ? config.targetsByFile.get(file) : undefined;
-}
-
-/**
- * Can the glob `path`, written in `module` of `file`, bring in one of `names`?
- * Only modules of `file`'s own crate are proof it cannot: each names none of
- * them itself, by item or import of any visibility (a child sees its parent's
- * private ones), and globs none that could. Any other target may.
- */
-function globMaySupply(
-  config: RustCargoTargets,
-  namesByModule: ReadonlyMap<string, RustModuleNames>,
-  file: string,
-  module: string,
-  path: string,
-  names: ReadonlySet<string>,
-  seen = new Set<string>(),
-): boolean {
-  const parts = path.split('::').filter(Boolean).map(canonicalRustIdent);
-  const locations = rustCargoImportedModules(config, file, parts, module, path.startsWith('::'));
-  if (locations === undefined || locations.length === 0) return true;
-  return locations.some((location) => {
-    if (rustFilesShareCargoTarget(config, file, location.file) !== true) return true;
-    const key = moduleKey(location.file, location.module);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    const own = namesByModule.get(key);
-    if (own === undefined || [...names].some((name) => own.names.has(name))) return true;
-    return own.globs.some((glob) => {
-      const head = canonicalRustIdent(glob.split('::').find(Boolean) ?? '');
-      if (['std', 'core', 'alloc'].includes(head) && !own.names.has(head)) return false;
-      return globMaySupply(
-        config,
-        namesByModule,
-        location.file,
-        location.module,
-        glob,
-        names,
-        seen,
-      );
-    });
-  });
 }
 
 /** Undefined means no complete membership proof; never interpret it as disjoint. */
@@ -692,8 +584,6 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
     // A file may be reached conventionally AND through #[path]. Those have
     // different submodule bases, so cache and visit both contexts separately.
     const childrenByFile = new Map<string, NonNullable<ReturnType<typeof rustModuleFiles>>>();
-    const namesByModule = new Map<string, RustModuleNames>();
-    const globChecks: { readonly file: string; readonly check: RustGlobCheck }[] = [];
     let visits = 0;
     for (const target of roots) {
       const pending = [{ file: target, ownsDirectory: true }];
@@ -718,24 +608,30 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
           const tree = parseSourceSafe(parser, await read(file));
           const missing = new Set<string>();
           const moduleLinks: RustModuleLink[] = [];
-          const checks: RustGlobCheck[] = [];
-          const options = { isCrateRoot: file === target, moduleLinks, globChecks: checks };
-          let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, {
-            ...options,
-            missingFiles: missing,
-          });
+          let result = rustModuleFiles(
+            tree.rootNode,
+            file,
+            ownsDirectory,
+            files,
+            missing,
+            file === target,
+            moduleLinks,
+          );
           if (result === undefined && missing.size > 0) {
             await discover(missing);
             moduleLinks.length = 0;
-            checks.length = 0;
-            result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, options);
+            result = rustModuleFiles(
+              tree.rootNode,
+              file,
+              ownsDirectory,
+              files,
+              undefined,
+              file === target,
+              moduleLinks,
+            );
           }
           if (result === undefined) return undefined;
           publicUsesByFile.set(file, rustPublicUses(tree.rootNode));
-          for (const [module, names] of rustModuleNames(tree.rootNode)) {
-            namesByModule.set(moduleKey(file, module), names);
-          }
-          globChecks.push(...checks.map((check) => ({ file, check })));
           children = result;
           childrenByFile.set(key, children);
           for (const link of moduleLinks) {
@@ -754,7 +650,7 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
         pending.push(...children);
       }
     }
-    const config = new RustCargoTargets(
+    return new RustCargoTargets(
       targetsByFile,
       cargoRootImports(manifestData, targetsByManifest),
       publicUsesByFile,
@@ -762,12 +658,6 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
       new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
       new Map([...moduleParents].map(([key, entries]) => [key, [...entries.values()]])),
     );
-    for (const { file, check } of globChecks) {
-      if (globMaySupply(config, namesByModule, file, check.module, check.path, check.names)) {
-        return undefined;
-      }
-    }
-    return config;
   } catch {
     // I/O, parse or containment failure cannot establish target separation.
     return undefined;

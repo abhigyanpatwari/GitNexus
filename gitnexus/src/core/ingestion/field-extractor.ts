@@ -16,9 +16,6 @@ export interface FieldExtractor {
    */
   extract(node: SyntaxNode, context: FieldExtractorContext): ExtractedFields | null;
 
-  /** Decode a literal property key marked by the provider’s definition query. */
-  extractLiteralName?(name: SyntaxNode): string | undefined;
-
   /**
    * Check if this node represents a type declaration with fields
    */

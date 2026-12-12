@@ -20,8 +20,6 @@
  * either don't trigger the call branch or skip this pass entirely.
  */
 
-import type { MethodResultLookup } from './inferred-method-results.js';
-import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -66,15 +64,10 @@ import {
  *  pathological recursion. */
 const COMPOUND_RECEIVER_MAX_DEPTH = 8;
 
-const MAP_TUPLE_SENTINEL_RE = /^__(ASYNC_)?MAP_TUPLE_(\d+)__:(.+)$/;
+const MAP_TUPLE_SENTINEL_RE = /^__MAP_TUPLE_(\d+)__:(.+)$/;
 
 /** Cast type the resolver can look up directly: a simple identifier. */
 const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
-
-/** A first paren group followed by `(`: under `castsAreTypeAssertions` the provider
- *  never parenthesizes a cast operand, so this is a call on a grouped callee,
- *  `(Factory)()`, or a cast of one, and not a cast to resolve. */
-const GROUPED_CALL_RE = /^\([^()]*\)\s*\(/;
 
 /** Classification-only shape for a cast type that is recognizable but
  *  NOT resolvable here: dotted qualifier (`com.example.Foo`), generic
@@ -89,14 +82,12 @@ const GROUPED_CALL_RE = /^\([^()]*\)\s*\(/;
 const UNPARSEABLE_CAST_TYPE_RE =
   /^[a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*(?:\s*<[^()]*>)?(?:\s*\[\s*\])*$/;
 
-export function parseMapTupleSentinel(
-  text: string,
-): { tupleIdx: number; rhs: string; asynchronous: boolean } | null {
+function parseMapTupleSentinel(text: string): { tupleIdx: number; rhs: string } | null {
   const match = MAP_TUPLE_SENTINEL_RE.exec(text);
   if (match === null) return null;
-  const [, asyncPrefix, idxStr, rhs] = match;
+  const [, idxStr, rhs] = match;
   if (idxStr === undefined || rhs === undefined) return null;
-  return { tupleIdx: Number(idxStr), rhs, asynchronous: asyncPrefix !== undefined };
+  return { tupleIdx: Number(idxStr), rhs };
 }
 
 /**
@@ -107,9 +98,6 @@ export function parseMapTupleSentinel(
 type ReceiverTypeRecorder = (spelling: string, defId: string) => void;
 
 interface ResolveCompoundReceiverOptions {
-  /** Read method result evidence only in an expression known to invoke the method. */
-  readonly inferBoundMethodResults?: MethodResultLookup;
-  readonly receiverBindingIsInstance?: (binding: TypeRef) => boolean;
   readonly onNameFallback?: () => void;
   readonly lookupPosition?: TypeRef['lookupPosition'];
   readonly namespaceTargetsAt?: (
@@ -162,18 +150,6 @@ interface ResolveCompoundReceiverOptions {
    *  `ScopeResolver` contract toggle of the same name for the
    *  classifier grammar and per-language opt-in rules. */
   readonly stripReceiverCastExpressions?: boolean;
-  /**
-   * With `stripReceiverCastExpressions`: the cast is a static type assertion (TypeScript
-   * `x as T`), which changes the type the checker sees and never the runtime object.
-   * So the target is looked up in the type namespace (`import type` counts), a receiver
-   * already known to be constructed as `A` stays `A`, and a target that names no class
-   * resolves nothing rather than guessing from the operand's declared type. A field or
-   * call-chain operand whose own class differs from the target also resolves nothing,
-   * because how its value was built is not recorded. The
-   * classifier handles recognized but unsupported outer targets separately.
-   * Default `false`.
-   */
-  readonly castsAreTypeAssertions?: boolean;
   /** Surface syntax this language uses to construct a value, so an
    *  inline constructor receiver can be typed. Derived from the contract
    *  rather than re-declared, so a future sub-field cannot be added there
@@ -382,17 +358,6 @@ function resolveConstructionExpressionClass(
         )
         .filter((def): def is SymbolDefinition => def !== undefined && isClassLike(def.type));
       return namespaceMatches.length === 1 ? namespaceMatches[0] : undefined;
-    }
-    const published = declaredNamespaceValue(
-      namespaceName,
-      exportedName,
-      inScope,
-      scopes,
-      options.lookupPosition,
-    );
-    if (published !== undefined) {
-      const def = published?.size === 1 ? published.values().next().value?.def : undefined;
-      return def && isClassLike(def.type) ? def : undefined;
     }
   }
 
@@ -837,7 +802,6 @@ function typeOfMemberOnClass(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
   invoked = true,
-  inferredResult?: MethodResultLookup,
 ): FoldState | undefined {
   const classScopeByDefId = index.classScopeByDefId;
   const ownerChain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
@@ -845,12 +809,12 @@ function typeOfMemberOnClass(
     const classScope = classScopeByDefId.get(ownerId);
     const memberType = classScope?.typeBindings.get(memberName);
     if (memberType !== undefined) {
-      // A receiver-relative result is the class the member was called on,
-      // which may be a subclass of the class that declares it.
-      const def =
-        invoked && memberType.receiverRelative === true
-          ? owner
-          : classOfDeclaredType(memberType, scopes, options, options.stripTypePreservingDecoration);
+      const def = classOfDeclaredType(
+        memberType,
+        scopes,
+        options,
+        options.stripTypePreservingDecoration,
+      );
       // The declared type is reported even when it resolved to no class:
       // `Promise<User>` and `[]Repo` name nothing in the workspace, and an
       // await or index step unwrapping them is exactly how they become
@@ -901,8 +865,7 @@ function typeOfMemberOnClass(
       };
     }
   }
-  const def = inferredMethodCallResult(owner, memberName, ownerChain, index, inferredResult);
-  return def && { def, declaredType: undefined, declaredAtScope: undefined };
+  return undefined;
 }
 
 /**
@@ -1042,7 +1005,6 @@ function foldReceiverChainState(
     declaredAtScope: baseBinding?.declaredAtScope,
     lookupPosition: baseBinding?.lookupPosition ?? options.lookupPosition,
   };
-  const callsOnValue = inferredResultForCallChain(chain, options.inferBoundMethodResults);
 
   for (const step of chain.steps) {
     // A position whose declared type named no class can only be advanced by an
@@ -1192,7 +1154,6 @@ function foldReceiverChainState(
       index,
       options,
       step.kind === 'call',
-      callsOnValue,
     );
     if (next === undefined) return undefined;
     current = next;
@@ -1299,11 +1260,7 @@ export function resolveCompoundReceiverClass(
   // cast logic runs.
   let workingText = text;
   if (options.stripReceiverCastExpressions === true && text.startsWith('(')) {
-    const assertionCasts = options.castsAreTypeAssertions === true;
-    const stripped =
-      assertionCasts && GROUPED_CALL_RE.test(text)
-        ? { workingText: text, castType: undefined, unresolvableCast: false }
-        : stripCastWrappers(text);
+    const stripped = stripCastWrappers(text);
     // A recognized cast whose target type cannot be looked up here:
     // the only safe outcome is to resolve nothing — falling through
     // to the pre-cast expression's own declared type would emit a
@@ -1313,60 +1270,13 @@ export function resolveCompoundReceiverClass(
     // A captured cast type names the exact receiver type for method
     // resolution — the cast narrows the receiver's declared type, so
     // resolve to the CAST type, not the underlying expression's type.
-    // Under `castsAreTypeAssertions` construction evidence wins instead:
-    // an inline or bound construction keeps its class, and a field or
-    // call-chain operand whose own class differs resolves nothing.
-    // An inline construction (`new Repo() as unknown as Other`) is certain evidence of
-    // the runtime class, so the assertion never overrides it.
-    const keyword = options.constructionSyntax?.keyword;
-    if (
-      assertionCasts &&
-      stripped.castType !== undefined &&
-      keyword !== undefined &&
-      new RegExp(String.raw`^${escapeForRegExp(keyword)}\s+`).test(workingText)
-    ) {
-      const built = resolveCompoundReceiverClass(
-        workingText,
-        inScope,
-        scopes,
-        index,
-        options,
-        depth + 1,
-      );
-      if (built !== undefined) return built;
-    }
-    // A type assertion cannot change what a value was constructed as. Keep the
-    // construction evidence and ignore the conflicting assertion.
-    const constructedAs =
-      assertionCasts && stripped.castType !== undefined && SIMPLE_CAST_TYPE_RE.test(workingText)
-        ? findReceiverTypeBinding(inScope, workingText, scopes, {
-            position: options.lookupPosition,
-          })
-        : undefined;
-    if (stripped.castType !== undefined && constructedAs?.source !== 'constructor-inferred') {
+    if (stripped.castType !== undefined) {
       const cls = findClassBindingInScope(inScope, stripped.castType, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: options.lookupPosition,
-        purpose: assertionCasts ? 'type' : 'value',
+        purpose: 'value',
       });
-      if (cls !== undefined) {
-        // A field or call-chain operand carries no record of how its value was built,
-        // so a constructed `A` asserted as `B` would otherwise resolve to `B`. When the
-        // operand's own class is known and differs, the evidence conflicts: resolve nothing.
-        if (assertionCasts && (workingText.includes('.') || workingText.includes('('))) {
-          const operandClass = resolveCompoundReceiverClass(
-            workingText,
-            inScope,
-            scopes,
-            index,
-            options,
-            depth + 1,
-          );
-          if (operandClass !== undefined && operandClass.nodeId !== cls.nodeId) return undefined;
-        }
-        return cls;
-      }
-      if (assertionCasts) return undefined;
+      if (cls !== undefined) return cls;
     }
   }
 
@@ -1452,12 +1362,7 @@ export function resolveCompoundReceiverClass(
           tb.declaredAtScope,
           scopes,
           index,
-          {
-            ...options,
-            lookupPosition: tb.lookupPosition,
-            receiverChain: undefined,
-            inferBoundMethodResults: methodResultForBinding(tb, options.inferBoundMethodResults),
-          },
+          { ...options, lookupPosition: tb.lookupPosition, receiverChain: undefined },
           depth + 1,
         );
         if (dottedCall !== undefined) return dottedCall;
@@ -1631,8 +1536,6 @@ export function resolveCompoundReceiverClass(
     }
 
     let retType: TypeRef | undefined;
-    // The class the method is called on, for a receiver-relative return type.
-    let receiverClass = objClass;
     const ownerChain = [objClass.nodeId, ...scopes.methodDispatch.mroFor(objClass.nodeId)];
     for (const ownerId of ownerChain) {
       const cs = classScopeByDefId.get(ownerId);
@@ -1674,7 +1577,6 @@ export function resolveCompoundReceiverClass(
           const candidate = fcs?.typeBindings.get(methodName);
           if (candidate !== undefined) {
             retType = candidate;
-            receiverClass = fieldClass;
             break;
           }
         }
@@ -1695,16 +1597,7 @@ export function resolveCompoundReceiverClass(
       }
     }
 
-    if (retType === undefined) {
-      return inferredMethodCallResult(
-        objClass,
-        methodName,
-        ownerChain,
-        index,
-        inferredResultOnValue(objExpr, objIsClassConstant, inScope, scopes, options),
-      );
-    }
-    if (retType.receiverRelative === true) return receiverClass;
+    if (retType === undefined) return undefined;
     return classOfReturnType(retType, scopes, options);
   }
 
@@ -1938,7 +1831,7 @@ export function resolveCompoundReceiverClass(
           inScope,
           scopes,
           index,
-          { ...options, inferBoundMethodResults: undefined },
+          options,
           depth + 1,
         );
         if (asCall !== undefined) return asCall;
@@ -1998,72 +1891,6 @@ function stripCallParens(segment: string): string {
   const open = segment.indexOf('(');
   if (open === -1) return segment;
   return segment.slice(0, open);
-}
-
-/** A constructor-inferred binding records a callee, including one with a compound receiver. */
-export function methodResultForBinding(
-  binding: TypeRef,
-  lookup: MethodResultLookup | undefined,
-): MethodResultLookup | undefined {
-  return binding.source === 'constructor-inferred' ? lookup : undefined;
-}
-
-/** A grouped construction such as (Factory()) can be the base of a structural call chain. */
-function inferredResultForCallChain(
-  chain: DecodedReceiverChain,
-  lookup: MethodResultLookup | undefined,
-): MethodResultLookup | undefined {
-  if (!lookup || !chain.baseReceiverName.endsWith(')')) return undefined;
-  return chain.steps.every((step) => step.kind === 'call') ? lookup : undefined;
-}
-
-/** Fetching a method through a class leaves its receiver unbound. Determine whether this expression supplies one. */
-function inferredResultOnValue(
-  expression: string,
-  isClassConstant: boolean,
-  scope: ScopeId,
-  scopes: ScopeResolutionIndexes,
-  options: ResolveCompoundReceiverOptions,
-): MethodResultLookup | undefined {
-  const lookup = options.inferBoundMethodResults;
-  if (!lookup || isClassConstant) return undefined;
-  if (expression.endsWith(')')) return lookup;
-  const binding = findReceiverTypeBinding(scope, expression, scopes, {
-    position: options.lookupPosition,
-  });
-  if (!binding || binding.declaredSpelling !== undefined) return undefined;
-  if (binding.source === 'self')
-    return options.receiverBindingIsInstance?.(binding) ? lookup : undefined;
-  return binding.source === 'parameter-annotation' ||
-    binding.source === 'annotation' ||
-    binding.source === 'constructor-inferred'
-    ? lookup
-    : undefined;
-}
-
-/** Only the first owner declaring the method can supply its result. */
-function inferredMethodCallResult(
-  receiver: SymbolDefinition,
-  methodName: string,
-  ownerChain: readonly string[],
-  index: WorkspaceResolutionIndex,
-  lookup: MethodResultLookup | undefined,
-): SymbolDefinition | undefined {
-  if (!lookup) return undefined;
-  for (const ownerId of ownerChain) {
-    const ownerScope = index.classScopeByDefId.get(ownerId);
-    const members = ownerScope?.bindings.get(methodName);
-    if (!members?.length) continue;
-    const member = members.length === 1 ? members[0]?.def : undefined;
-    if (member?.type !== 'Method') return undefined;
-    const origin = lookup(member, methodName);
-    if (origin === 'receiver') return receiver;
-    if (origin === 'declaring-type') {
-      return ownerScope?.ownedDefs.find((def) => def.nodeId === ownerId);
-    }
-    return undefined;
-  }
-  return undefined;
 }
 
 /** True when `startScope` sits under a Class scope with no Function

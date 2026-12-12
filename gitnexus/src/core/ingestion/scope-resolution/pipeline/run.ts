@@ -24,23 +24,15 @@
  */
 
 import v8 from 'node:v8';
-import {
-  needsScopedHeritageArguments,
-  type HeritageSubstitutions,
-} from '../../heritage-substitutions.js';
-import {
-  EdgeConfidence,
-  makeScopeId,
-  type CallResultAssignmentSite,
-  type ParsedFile,
-  type GroupedImportKind,
-  type ReferenceSite,
-  type RegistryProviders,
-  type Scope,
-  type ScopeId,
-  type SymbolDefinition,
-  type TypeRef,
+import type {
+  CallResultAssignmentSite,
+  ParsedFile,
+  ReferenceSite,
+  RegistryProviders,
+  Scope,
+  SymbolDefinition,
 } from 'gitnexus-shared';
+import type { TypeRef } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { GraphReferenceIntegrityError } from '../../../graph/relationship-integrity.js';
 import { generateId } from '../../../../lib/utils.js';
@@ -77,7 +69,6 @@ import {
   DEFAULT_PDG_MAX_TAINT_HOPS,
   type TaintEmitLimits,
 } from '../../taint/emit.js';
-import { discoverBarrierValidators, discoverProtoGuardRefs } from '../../taint/barrier-guards.js';
 import { registerBuiltinTaintModels } from '../../taint/typescript-model.js';
 import { createMemoizedRefinement } from '../../taint/guard-refinement.js';
 import { getSourceSinkConfig } from '../../taint/source-sink-registry.js';
@@ -116,7 +107,6 @@ import {
   type CalleeIdAccumulator,
 } from '../graph-bridge/callee-id-sink.js';
 import { emitImportEdges } from '../graph-bridge/imports-to-edges.js';
-import { resolvedFilesReader } from '../graph-bridge/on-demand-targets.js';
 import {
   callableFlowSiteKey,
   collectDeferredIndirectCollection,
@@ -125,14 +115,11 @@ import {
 import type { ScopeResolver, UndecidedSatisfaction } from '../contract/scope-resolver.js';
 import { buildsPdg } from './registry.js';
 import {
-  findClassBindingInScope,
   findEnclosingClassDef,
   hasExplicitNameClaim,
-  isClassLike,
   lookupNameClaim,
   resolveInheritanceBaseInScope,
 } from '../scope/walkers.js';
-import { publishedNamespaceMember } from '../scope/published-namespace-member.js';
 import { normalizeQualifiedName, stripTrailingTypeArguments } from '../../utils/qualified-name.js';
 import {
   heritageTypeArgumentsKey,
@@ -385,7 +372,7 @@ function emitInheritanceEdgeDirect(
     sourceId: callerGraphId,
     targetId: targetGraphId,
     type: edgeType,
-    confidence: EdgeConfidence.resolvedInheritance,
+    confidence: 0.85,
     reason: 'scope-resolution: inherits',
   });
 }
@@ -441,45 +428,6 @@ function resolveImplicitInheritanceBaseAtSite(
   return resolveImplicitBase(site.name, derivingClass, scopes, site);
 }
 
-/** When the lookup name includes its qualifier, the lexical root owns the lookup. */
-function explicitInheritanceBase(
-  site: ReferenceSite,
-  caller: SymbolDefinition,
-  scopes: ScopeResolutionIndexes,
-): SymbolDefinition | undefined {
-  const start = site.lookupScope ?? site.inScope;
-  const options = { position: site.atRange, purpose: site.lookupPurpose ?? 'type' } as const;
-  if (site.rawQualifiedName !== site.name || !site.name.includes('.')) {
-    return resolveInheritanceBaseInScope(
-      start,
-      site.name,
-      scopes,
-      site.rawQualifiedName,
-      caller,
-      options,
-    );
-  }
-  const [root, ...path] = site.name.split('.');
-  const claim = lookupNameClaim(start, root, scopes, options);
-  if (claim.imports.some((edge) => edge.kind === 'namespace')) {
-    return findClassBindingInScope(start, site.name, scopes, undefined, {
-      ...options,
-      uniqueQualifiedNameFallback: false,
-    });
-  }
-  const member = publishedNamespaceMember(claim.bindings, path, scopes, options.purpose);
-  return member && isClassLike(member.def.type) ? member.def : undefined;
-}
-
-interface ScopedHeritageEdge {
-  child: string;
-  base: string;
-  childDef: string;
-  baseDef: string;
-  scope: ScopeId;
-  needsScope: boolean;
-}
-
 /**
  * Resolve inheritance reference sites early and pre-emit their EXTENDS edges
  * before MRO construction. This lets template-base captures contribute to the
@@ -488,31 +436,24 @@ interface ScopedHeritageEdge {
  *
  * @returns Site keys to seed the downstream handled-site skip set.
  *
- * Record heritage type arguments as written through the same sink as the
- * language heritage hook (#2912). When MRO substitutions are requested,
- * also register the arguments against the resolved base's formal parameters
- * while both declarations and their source spellings are available.
+ * The generic INSTANTIATION each heritage edge was written with (#2912) goes to
+ * `recordTypeArguments` rather than out through the return, because the caller
+ * shares that sink with the language heritage hook — see
+ * `HeritageTypeArguments` in `utils/generic-instantiation.ts`. This pass is
+ * where the pairing exists at all: the site carries the arguments and this is
+ * the only code that resolves the site to a (subtype, supertype) pair, so
+ * recording it here costs one map write per generic heritage edge, while
+ * recovering it downstream would mean redoing the resolution against a graph
+ * edge that no longer carries the spelling.
  */
 function preEmitInheritanceEdges(
   graph: KnowledgeGraph,
   scopes: ReturnType<typeof finalizeScopeModel>,
   nodeLookup: ReturnType<typeof buildGraphNodeLookup>,
-  provider: ScopeResolver,
-  {
-    recordTypeArguments,
-    unresolvedInheritanceByClass,
-    recordSourceBinding,
-    substitutions,
-    scopedEdges,
-    scopedOverrideOwners,
-  }: {
-    recordTypeArguments: HeritageTypeArgumentSink;
-    unresolvedInheritanceByClass: Set<string>;
-    recordSourceBinding?: SourceBindingRecorder;
-    substitutions?: HeritageSubstitutions;
-    scopedEdges?: ScopedHeritageEdge[];
-    scopedOverrideOwners?: Set<string>;
-  },
+  recordTypeArguments: HeritageTypeArgumentSink,
+  unresolvedInheritanceByClass: Set<string>,
+  resolveImplicitBase: ScopeResolver['resolveImplicitInheritanceBase'],
+  recordSourceBinding?: SourceBindingRecorder,
 ): Set<string> {
   const handledSites = new Set<string>();
   const seen = new Set<string>();
@@ -551,13 +492,14 @@ function preEmitInheritanceEdges(
     }
 
     const targetDef =
-      explicitInheritanceBase(site, callerClass, scopes) ??
-      resolveImplicitInheritanceBaseAtSite(
-        site,
-        callerClass,
+      resolveInheritanceBaseInScope(
+        site.lookupScope ?? site.inScope,
+        site.name,
         scopes,
-        provider.resolveImplicitInheritanceBase,
-      );
+        site.rawQualifiedName,
+        callerClass,
+        { position: site.atRange, purpose: site.lookupPurpose ?? 'type' },
+      ) ?? resolveImplicitInheritanceBaseAtSite(site, callerClass, scopes, resolveImplicitBase);
     if (targetDef === undefined || targetDef.nodeId === callerClass.nodeId) {
       // Static lookup can mistake the current declaration for an earlier
       // same-named base. A self-edge is not inheritance evidence and would
@@ -576,42 +518,20 @@ function preEmitInheritanceEdges(
       unresolvedInheritanceByClass.add(callerClass.nodeId);
       continue;
     }
-    // Use the relationship captured at the declaration. If the provider omits
-    // it, infer conformance to interfaces and traits from the resolved target.
-    const edgeType =
-      site.heritageKind ??
-      (targetDef.type === 'Interface' || targetDef.type === 'Trait' ? 'IMPLEMENTS' : 'EXTENDS');
+    // Discriminate EXTENDS vs IMPLEMENTS by the resolved target's symbol kind:
+    // conforming to an interface OR mixing in a trait/protocol is IMPLEMENTS,
+    // deriving from a class-like is EXTENDS. The discriminator is purely
+    // symbol-kind-driven (no language is named here, per AGENTS.md): a base that
+    // resolves to neither an Interface nor a Trait symbol always takes the
+    // EXTENDS branch, so such languages are unchanged.
+    const edgeType: 'EXTENDS' | 'IMPLEMENTS' =
+      targetDef.type === 'Interface' || targetDef.type === 'Trait' ? 'IMPLEMENTS' : 'EXTENDS';
     emitInheritanceEdgeDirect(graph, seen, existing, callerGraphId, targetGraphId, edgeType, site);
-    if (scopedOverrideOwners && edgeType === 'EXTENDS') {
-      scopedOverrideOwners.add(callerClass.nodeId);
-      scopedOverrideOwners.add(targetDef.nodeId);
-    }
     // The instantiation this heritage clause wrote (`: IValidator<string>`),
     // keyed by the same graph-id pair the edge itself carries. Only generic
     // bases produce an entry; the sink owns the first-writer-wins rule.
     if (site.typeArguments !== undefined) {
       recordTypeArguments(callerGraphId, targetGraphId, site.typeArguments);
-    }
-    const needsScope =
-      substitutions !== undefined && needsScopedHeritageArguments(site.typeArguments, provider);
-    substitutions?.registerBase(
-      callerGraphId,
-      targetGraphId,
-      targetDef,
-      site.typeArguments,
-      callerClass,
-      provider,
-      needsScope,
-    );
-    if (scopedEdges && site.typeArguments?.length && targetDef.typeParameters?.length) {
-      scopedEdges.push({
-        child: callerGraphId,
-        base: targetGraphId,
-        childDef: callerClass.nodeId,
-        baseDef: targetDef.nodeId,
-        scope: site.inScope,
-        needsScope,
-      });
     }
   }
 
@@ -669,7 +589,7 @@ function emitDetectedInterfaceImplementations(
         sourceId,
         targetId,
         type: 'IMPLEMENTS',
-        confidence: EdgeConfidence.interfaceImplementation,
+        confidence: 0.85,
         // The receiver form rides in `reason` because relationships carry no
         // arbitrary properties — adding one would change the relation DDL and
         // move SCHEMA_FINGERPRINT, forcing a full re-analyze for a fact that a
@@ -698,7 +618,6 @@ export type ScopeResolutionSubPhase =
   | 'linking symbols';
 
 interface RunScopeResolutionInput {
-  readonly heritageSubstitutions?: HeritageSubstitutions;
   /** Source-backed providers use the same executable-region cap as workers. */
   readonly pdgMaxFunctionLines?: number;
   /** Observe the completed semantic pass without changing its graph output. */
@@ -832,8 +751,6 @@ interface RunScopeResolutionInput {
    * Cache miss is safe — falls back to fresh extract.
    */
   readonly preExtractedParsedFiles?: ReadonlyMap<string, ParsedFile>;
-  /** Owning resolver for parsing and scope-sensitive fallback in a mixed-language pass. */
-  readonly sourceResolverForFile?: (filePath: string) => ScopeResolver | undefined;
   /**
    * Out-of-core scope index. Under PDG heap pressure for eligible providers,
    * or when enabled with `GITNEXUS_DISK_SCOPE_INDEX`, the scope tree is sealed at
@@ -1004,15 +921,8 @@ export function runScopeResolution(
     if (parsed === undefined) {
       const cachedTree = treeCache?.get(file.path);
       let extractionWarned = false;
-      const sourceResolver = input.sourceResolverForFile?.(file.path) ?? provider;
-      const sourceProvider = sourceResolver.languageProvider;
-      const parseContext = sourceResolver.fileParseContext?.(
-        file.path,
-        file.content,
-        input.resolutionConfig,
-      );
       parsed = extractParsedFile(
-        sourceProvider,
+        provider.languageProvider,
         file.content,
         file.path,
         (warning) => {
@@ -1020,22 +930,21 @@ export function runScopeResolution(
           onWarn(warning);
         },
         cachedTree,
-        { parseContext },
       );
       if (parsed === undefined) {
         filesSkipped++;
         if (extractionWarned) scopeExtractionFailedPaths.push(file.path);
         continue;
       }
-      const captureSideChannel = sourceProvider.collectCaptureSideChannel?.(file.path);
+      const captureSideChannel = provider.languageProvider.collectCaptureSideChannel?.(file.path);
       if (captureSideChannel !== undefined) parsed = { ...parsed, captureSideChannel };
-      if (input.pdg === true && sourceProvider.collectSourceCfgs) {
+      if (input.pdg === true && provider.languageProvider.collectSourceCfgs) {
         const warnCfg = (message: string): void => {
           logger.warn(message);
           input.onWarn?.(message);
         };
         try {
-          const { cfgs, skipped } = sourceProvider.collectSourceCfgs(
+          const { cfgs, skipped } = provider.languageProvider.collectSourceCfgs(
             file.content,
             file.path,
             input.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
@@ -1200,14 +1109,6 @@ export function runScopeResolution(
     }
   }
   const filterWildcardNames = provider.filterWildcardNames;
-  const groupedImportKinds = new Set<GroupedImportKind>([
-    ...(provider.groupsWildcardImportTargets === true ? (['wildcard'] as const) : []),
-    ...(provider.groupsImportTargetKinds ?? []),
-  ]);
-  const moduleItemsNamed = provider.moduleItemsNamed;
-  const { wildcardItems, namedItems, importRestrictionAdmits, importRestrictionKey } = provider;
-  const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
-  const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
   const forceScopeSpill = parseTruthyEnv(diskScopeSetting);
@@ -1227,8 +1128,8 @@ export function runScopeResolution(
       // `GITNEXUS_DISABLE_IMPORT_GROUPS=1` restores one edge per imported file,
       // for comparing the two storage forms on the same build.
       groupsWildcardTargets:
-        groupedImportKinds.size > 0 && !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
-      groupedImportKinds,
+        provider.groupsWildcardImportTargets === true &&
+        !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
       resolveImportTarget: (targetRaw, fromFile, _workspaceIndex, parsedImport) =>
         provider.resolveImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, {
           parsedFiles,
@@ -1241,44 +1142,12 @@ export function runScopeResolution(
       filterWildcardNames:
         filterWildcardNames === undefined
           ? undefined
-          : (targetModuleScope, names, _workspace, reexports) =>
-              filterWildcardNames(targetModuleScope, names, parsedFiles, reexports),
+          : (targetModuleScope, names) =>
+              filterWildcardNames(targetModuleScope, names, parsedFiles),
       mergeBindings: (existing, incoming, scopeId) =>
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
-      wildcardCollisionNamespaces:
-        wildcardCollisionNamespaces === undefined
-          ? undefined
-          : (def, importingFile, scope, source) =>
-              wildcardCollisionNamespaces(def, importingFile, importWorkspace, scope, source),
-      importRestrictionKey:
-        importRestrictionKey &&
-        ((restriction, file) => importRestrictionKey(restriction, file, importWorkspace)),
-      importRestrictionAdmits:
-        importRestrictionAdmits &&
-        ((restriction, declaringFile, file, scope, source) =>
-          importRestrictionAdmits(
-            restriction,
-            declaringFile,
-            file,
-            importWorkspace,
-            scope,
-            source,
-          )),
-      namedItems:
-        namedItems &&
-        ((source, targetFile, fromFile) =>
-          namedItems(source, targetFile, fromFile, importWorkspace)),
-      moduleItemsNamed:
-        moduleItemsNamed === undefined
-          ? undefined
-          : (targetModuleScope, name) => moduleItemsNamed(targetModuleScope, name, parsedFiles),
-      wildcardItems:
-        wildcardItems === undefined
-          ? undefined
-          : (parsedImport, targetFile, importingFile) =>
-              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles, importWorkspace),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
@@ -1307,9 +1176,12 @@ export function runScopeResolution(
       name: refused.name,
     });
   }
-  // The pre-pass and the language hook share this sink for type arguments as
-  // written (#2912), including Rust `impl T for S` and Dart `implements`.
-  // Keep the first arguments recorded for a partial declaration or re-listed base.
+  // One store and ONE writer rule for heritage instantiations (#2912), shared by
+  // the pre-pass below and by the language hook further down — a heritage shape
+  // the pre-pass cannot express (Rust `impl T for S`, Dart `implements`) records
+  // through the same sink. FIRST writer wins: a repeated (sub, super) pair is a
+  // partial declaration or a re-listed base, and letting a later entry overwrite
+  // the first would make dispatch depend on file order.
   const heritageTypeArguments = new Map<string, readonly string[]>();
   const recordHeritageTypeArguments: HeritageTypeArgumentSink = (
     subtypeGraphId,
@@ -1321,24 +1193,17 @@ export function runScopeResolution(
     if (!heritageTypeArguments.has(key)) heritageTypeArguments.set(key, typeArguments);
   };
   const unresolvedInheritanceByClass = new Set<string>();
-  const scopedEdges =
-    provider.normalizeNullableHeritageSignature && input.heritageSubstitutions
-      ? ([] as ScopedHeritageEdge[])
-      : undefined;
-  // A declaration can affect class override lookup only at an endpoint of a
-  // resolved EXTENDS edge. Capture both owners while their DefIds are in hand.
-  const scopedOverrideOwners =
-    input.heritageSubstitutions && provider.needsScopedOverrideType ? new Set<string>() : undefined;
   const preEmittedInheritanceSites = callableFlowOnly
     ? new Set<string>()
-    : preEmitInheritanceEdges(graph, finalized, nodeLookup, provider, {
-        recordTypeArguments: recordHeritageTypeArguments,
+    : preEmitInheritanceEdges(
+        graph,
+        finalized,
+        nodeLookup,
+        recordHeritageTypeArguments,
         unresolvedInheritanceByClass,
+        provider.resolveImplicitInheritanceBase,
         recordSourceBinding,
-        substitutions: input.heritageSubstitutions,
-        scopedEdges,
-        scopedOverrideOwners,
-      });
+      );
   // Call-based heritage hook (e.g., Ruby include/extend/prepend) — emits
   // IMPLEMENTS edges that `preEmitInheritanceEdges` cannot produce because
   // the heritage declarations are syntactic method calls, not grammar-level
@@ -1419,18 +1284,8 @@ export function runScopeResolution(
   // finalized result through an `as` cast — every member is written here,
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
-  const sourceResolverForFile = input.sourceResolverForFile;
   const indexes: ScopeResolutionIndexes = {
     ...finalized,
-    // Keep all files available through lexical and import bindings. Name-only
-    // guesses see the same file universe as the pass's own language.
-    nameFallbackFiles:
-      sourceResolverForFile &&
-      new Set(
-        parsedFiles
-          .filter((file) => (sourceResolverForFile(file.filePath) ?? provider) === provider)
-          .map((file) => file.filePath),
-      ),
     methodDispatch,
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
@@ -1446,116 +1301,6 @@ export function runScopeResolution(
       treeCache,
       resolutionConfig,
     });
-  }
-
-  const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;
-  const scopedOverrideType = scopedOverrideOwners?.size && provider.needsScopedOverrideType;
-  if (input.heritageSubstitutions && (hasHeritageBindings || scopedOverrideType)) {
-    const nullableBindings =
-      input.heritageSubstitutions.hasNullableBindings &&
-      provider.specializeNullableHeritageFormal !== undefined;
-    // Only a nullable chain's ancestors and descendants need source-backed method types.
-    const nullableChildren = new Set<string>();
-    const nullableAncestors = new Set<string>();
-    for (const edge of scopedEdges ?? []) {
-      if (!edge.needsScope) continue;
-      nullableChildren.add(edge.childDef);
-      nullableAncestors.add(edge.baseDef);
-      for (const ancestor of mroByClassDefId.get(edge.baseDef) ?? [])
-        nullableAncestors.add(ancestor);
-    }
-    const participation = new Map<string, boolean>();
-    const participates = (owner: string) => {
-      const known = participation.get(owner);
-      if (known !== undefined) return known;
-      const reachesNullable =
-        nullableAncestors.has(owner) ||
-        nullableChildren.has(owner) ||
-        mroByClassDefId.get(owner)?.some((ancestor) => nullableChildren.has(ancestor)) === true;
-      participation.set(owner, reachesNullable);
-      return reachesNullable;
-    };
-    const normalize = nullableChildren.size > 0 && provider.normalizeNullableHeritageSignature;
-    if (normalize) {
-      for (const edge of scopedEdges ?? []) {
-        if (!participates(edge.childDef)) continue;
-        input.heritageSubstitutions.normalizeBase(edge.child, edge.base, (type) =>
-          normalize(type, { scope: edge.scope, indexes }),
-        );
-      }
-    }
-    for (const def of finalized.defs.byId.values()) {
-      if (def.type !== 'Method') continue;
-      const useDeclaredTypes = nullableBindings && def.declaredParameterTypes !== undefined;
-      const declared = def.declaredParameterTypes ?? def.parameterTypes;
-      let scopedTypes: string[] | null | undefined;
-      let scopedResult: string | null | undefined;
-      const overrideOwner = def.ownerId !== undefined && scopedOverrideOwners?.has(def.ownerId);
-      // Some providers keep the complete return spelling on the graph method.
-      // Only compare declarations belonging to an actual class inheritance edge.
-      const graphMethod =
-        scopedOverrideType && overrideOwner && !def.returnType
-          ? resolveDefGraphId(def.filePath, def, nodeLookup)
-          : undefined;
-      const returnType =
-        def.returnType ??
-        (graphMethod ? graph.getNode(graphMethod)?.properties.returnType : undefined);
-      const scopeOverride =
-        scopedOverrideType &&
-        overrideOwner &&
-        (declared?.some(scopedOverrideType) || (returnType && scopedOverrideType(returnType)));
-      let normalizeHere: ScopeResolver['normalizeNullableHeritageSignature'];
-      if (scopeOverride) normalizeHere = provider.normalizeNullableHeritageSignature;
-      else if (normalize && def.ownerId && participates(def.ownerId)) normalizeHere = normalize;
-      if (normalizeHere && def.declarationRange) {
-        const scope = makeScopeId({
-          filePath: def.filePath,
-          range: def.declarationRange,
-          kind: 'Function',
-        });
-        if (finalized.scopeTree.has(scope)) {
-          if (declared)
-            for (const [i, type] of declared.entries()) {
-              const normalized = normalizeHere(type, { scope, indexes });
-              if (normalized === null) {
-                scopedTypes = null;
-                break;
-              }
-              if (normalized !== type) {
-                scopedTypes ??= [...declared];
-                scopedTypes[i] = normalized;
-              }
-            }
-          if (scopeOverride && returnType) {
-            const normalized = normalizeHere(returnType, { scope, indexes });
-            if (normalized !== returnType) scopedResult = normalized;
-          }
-        }
-      }
-      const retainFormals =
-        def.typeParameters?.length &&
-        (hasHeritageBindings ||
-          (overrideOwner &&
-            provider.languageProvider.overrideSignature?.applies(declared ?? [], returnType)));
-      if (
-        !retainFormals &&
-        !useDeclaredTypes &&
-        scopedTypes === undefined &&
-        scopedResult === undefined
-      )
-        continue;
-      const id = graphMethod ?? resolveDefGraphId(def.filePath, def, nodeLookup);
-      if (id) {
-        input.heritageSubstitutions.registerMethod(
-          id,
-          def,
-          useDeclaredTypes,
-          scopedTypes,
-          Boolean(scopeOverride && (scopedTypes !== undefined || scopedResult !== undefined)),
-          scopedResult,
-        );
-      }
-    }
   }
 
   const tFinalize = PROF ? process.hrtime.bigint() : 0n;
@@ -1616,28 +1361,10 @@ export function runScopeResolution(
     }
   }
 
-  // A receiver and its producing call are in the same source file. An inline
-  // chain can consume a selected result even without an assignment.
-  const receiverCallSite = provider.receiverCallSite;
-  const callResultFiles = new Set<string>();
-  if (receiverCallSite !== undefined) {
-    for (const file of parsedFiles) {
-      if (
-        file.callResultAssignmentSites?.some((site) => !refusedCallResultSites.has(site)) ||
-        file.referenceSites.some(
-          (site) =>
-            site.kind === 'call' &&
-            site.explicitReceiver !== undefined &&
-            receiverCallSite(site, indexes) !== undefined,
-        )
-      ) {
-        callResultFiles.add(file.filePath);
-      }
-    }
-  }
-  const selectedCalls = callResultFiles.size
-    ? new Map<string, SymbolDefinition | null>()
-    : undefined;
+  const selectedCalls =
+    provider.receiverCallSite === undefined
+      ? undefined
+      : new Map<string, SymbolDefinition | null>();
   const pendingCallReceivers = selectedCalls === undefined ? undefined : new Map<string, string>();
   const callResultProducers =
     selectedCalls === undefined ? undefined : new Map<string, CallResultAssignmentSite>();
@@ -1696,7 +1423,6 @@ export function runScopeResolution(
   const { referenceIndex, stats: resolveStats } = resolveReferenceSites({
     scopes: indexes,
     providers: registryProviders,
-    qualifiedTypeMemberKind: provider.qualifiedTypeMemberKind,
     isNamespaceMemberVisible:
       memberVisibleToQualifier === undefined
         ? undefined
@@ -1802,9 +1528,7 @@ export function runScopeResolution(
   const callResultAssignmentSites = new Set<string>();
   for (const parsed of emitParsedFiles) {
     for (const site of parsed.callResultAssignmentSites ?? []) {
-      if (!refusedCallResultSites.has(site)) {
-        callResultAssignmentSites.add(callableFlowSiteKey(parsed.filePath, site.callSite));
-      }
+      callResultAssignmentSites.add(callableFlowSiteKey(parsed.filePath, site.callSite));
     }
   }
   if (input.pdg !== true && deferredIndirectSites.size > 0) {
@@ -1824,7 +1548,7 @@ export function runScopeResolution(
     input.pdg === true ||
     deferredIndirectSites.size > 0 ||
     callResultAssignmentSites.size > 0 ||
-    selectedCalls !== undefined
+    provider.receiverCallSite !== undefined
       ? createCalleeIdAccumulator(
           input.pdg === true
             ? undefined
@@ -1857,7 +1581,6 @@ export function runScopeResolution(
           pendingCallReceivers,
           callResultProducers,
           allFilePaths,
-          functionLocalValueDefIds,
           calleeIdSink: calleeIdAccumulator,
           // The pass's sources of positive EXTERNAL evidence for a dropped
           // receiver (`console.log`, `document.body`, `import os`). The first is
@@ -1916,7 +1639,6 @@ export function runScopeResolution(
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
-          resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
@@ -1965,10 +1687,6 @@ export function runScopeResolution(
         );
   if (replayedCallResultBindings > 0 || selectedCalls !== undefined) {
     const handledBeforeReplay = new Set(handledSites);
-    const replayFiles =
-      selectedCalls === undefined
-        ? emitParsedFiles
-        : emitParsedFiles.filter((file) => callResultFiles.has(file.filePath));
     const replayedReceiverBound = emitReceiverBoundCalls(
       graph,
       indexes,
@@ -1979,7 +1697,6 @@ export function runScopeResolution(
       workspaceIndex,
       readonlyModel,
       {
-        siteFiles: replayFiles,
         calleeIdSink: calleeIdAccumulator,
         recordSourceBinding,
         recordResolutionOutcome: selectedCalls === undefined ? undefined : recordResolutionOutcome,
@@ -1991,7 +1708,6 @@ export function runScopeResolution(
         externalReceiverNames: provider.languageProvider.externalReceiverNames,
         isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
         allFilePaths,
-        functionLocalValueDefIds,
         heritageTypeArguments,
         unresolvedInheritanceByClass,
       },
@@ -2019,16 +1735,11 @@ export function runScopeResolution(
       const receiverDropPositions = new Map<string, number>();
       let kept = 0;
       for (const outcome of resolutionOutcomes) {
-        if (
-          outcome.kind === 'suppressed' &&
-          (outcome.reason === 'receiver-unresolved' ||
-            outcome.reason === 'receiver-owned-but-unbound')
-        ) {
+        if (outcome.kind === 'suppressed' && outcome.reason === 'receiver-unresolved') {
           const resolved =
-            outcome.reason === 'receiver-unresolved' &&
-            (selectedCalls === undefined
+            selectedCalls === undefined
               ? resolvedOnReplay.has(callableFlowSiteKey(outcome.filePath, outcome.range))
-              : selectedCalls.get(selectedCallKey(outcome.filePath, outcome.range)) != null);
+              : selectedCalls.get(selectedCallKey(outcome.filePath, outcome.range)) != null;
           if (resolved) continue;
           if (outcome.siteKind !== undefined) {
             const key = answeredSiteKey(
@@ -2159,7 +1870,6 @@ export function runScopeResolution(
         sharedPropertyIndex,
         nameFallbackDisabled,
         answeredAfterReceiverPass,
-        provider.excludeEnumMembersFromNameFallback === true,
       );
   withdrawAnsweredReceiverDrops(resolutionOutcomes, answeredAfterReceiverPass);
   probeEmit('properties-end', `outcomes=${resolutionOutcomes.length}`);
@@ -2171,13 +1881,6 @@ export function runScopeResolution(
   // wrapper calls must populate the callee accumulator before actual→formal
   // propagation. `graph.addRelationship` remains first-write-wins, so precise
   // edges already emitted for a site retain ownership.
-  const handledPropertyCalls = new Set<string>();
-  const recordHandledPropertyCall = deferredIndirectSites.size
-    ? (filePath: string, site: ReferenceSite) => {
-        const key = callableFlowSiteKey(filePath, site.atRange);
-        if (deferredIndirectSites.has(key)) handledPropertyCalls.add(key);
-      }
-    : undefined;
   const propertyDispatch = callableFlowOnly
     ? {
         usesEmitted: 0,
@@ -2203,7 +1906,6 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
         },
         recordSourceBinding,
-        recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the
@@ -2242,7 +1944,6 @@ export function runScopeResolution(
           qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           deferredIndirectSites,
-          handledPropertyCalls,
           callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
           onWarn: (warning) =>
             logger.warn(
@@ -2256,24 +1957,6 @@ export function runScopeResolution(
     onDemandImportTargets === undefined
       ? undefined
       : new Map(emitParsedFiles.map((parsed) => [parsed.filePath, parsed]));
-  const onDemandKinds =
-    provider.onDemandImportEdgeKinds === undefined
-      ? undefined
-      : new Set(provider.onDemandImportEdgeKinds);
-  const resolvedFilesOf = resolvedFilesReader(graph);
-  const onDemandTargetsOf =
-    onDemandImportTargets === undefined || importSources === undefined
-      ? undefined
-      : (sourceFile: string) => {
-          const parsed = importSources.get(sourceFile);
-          if (parsed === undefined) return undefined;
-          return onDemandImportTargets(
-            parsed,
-            indexes,
-            (file) => importSources.get(file),
-            resolvedFilesOf,
-          );
-        };
   const importsEmitted = callableFlowOnly
     ? 0
     : emitImportEdges(
@@ -2281,8 +1964,12 @@ export function runScopeResolution(
         indexes.imports,
         indexes.scopeTree,
         provider.importEdgeReason,
-        onDemandTargetsOf,
-        onDemandKinds,
+        onDemandImportTargets === undefined
+          ? undefined
+          : (sourceFile) => {
+              const parsed = importSources?.get(sourceFile);
+              return parsed === undefined ? undefined : onDemandImportTargets(parsed, indexes);
+            },
       );
   probeEmit('imports-end', `emitted=${importsEmitted}`);
 
@@ -2397,35 +2084,6 @@ export function runScopeResolution(
     // harvest needs it for EVERY language (it is pure data-dependence, no taint
     // model), and the taint summary harvest reuses it when taintSpec is present.
     const fnNodeIndex = input.prebuiltFunctionNodeIndex ?? buildFunctionNodeIndex(graph);
-    // Cross-file proto-reject helpers (name + filePath): discover once over
-    // every emit-safe CFG. emitFileTaint scopes by import target so a proto
-    // isValidKey in module A does not disable a genuine isValidKey from B.
-    // Per-element try + discoverProtoGuardRefs' own try: throwing getters
-    // (including block.text) skip that CFG, not abort runScopeResolution.
-    // Proto/alphabet discovery is only consumed by emitFileTaint (gated on
-    // taintSpec). Skip the repo-wide CFG/CDG scan for PDG languages with no
-    // taint model.
-    const allEmitSafeCfgs =
-      taintSpec === undefined
-        ? []
-        : emitParsedFiles.flatMap((pf) => {
-            const side = pf.cfgSideChannel;
-            if (!Array.isArray(side)) return [];
-            const out: FunctionCfg[] = [];
-            for (const c of side as readonly (FunctionCfg | undefined | null)[]) {
-              try {
-                if (isEmitSafeCfg(c)) out.push(c);
-              } catch {
-                // Malformed / hostile CFG element — skip (same isolation as below).
-              }
-            }
-            return out;
-          });
-    const repoProtoGuards = taintSpec === undefined ? [] : discoverProtoGuardRefs(allEmitSafeCfgs);
-    // Repo-wide alphabet validators (#3913 body evidence) — scoped per file
-    // via resolveVisibleValidators inside emitFileTaint.
-    const repoValidators =
-      taintSpec === undefined ? [] : discoverBarrierValidators(allEmitSafeCfgs);
     for (const pf of emitParsedFiles) {
       const cfgs = pf.cfgSideChannel;
       // Defensive: cfgSideChannel is opaque (`unknown`) and crosses the cache /
@@ -2565,16 +2223,6 @@ export function runScopeResolution(
             rdSolve,
             pf,
             refine,
-            repoProtoGuards,
-            (imp) =>
-              provider.resolveImportTarget(
-                imp.targetRaw ?? '',
-                pf.filePath,
-                allFilePaths,
-                resolutionConfig,
-                { parsedFiles, parsedImport: imp },
-              ),
-            repoValidators,
           );
           if (PROF) taintMs += performance.now() - t1;
           taintTotals.analyzed += taint.functionsAnalyzed;

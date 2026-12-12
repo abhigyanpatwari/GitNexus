@@ -48,7 +48,6 @@ import type { FunctionCfg } from '../types.js';
 import type { StatementValueFacts, ValueExpression } from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { BindingEntry, SiteArgOccurrence, SiteRecord, StatementFacts } from '../types.js';
-import { alphabetFromAnchoredPattern, barrierRegexFlagsOk } from '../../taint/barrier-alphabet.js';
 
 /** Node types that own a nested CFG — their subtrees are opaque to harvesting. */
 const NESTED_FUNCTION_TYPES = new Set([
@@ -218,21 +217,10 @@ export class TsHarvester {
   }
 
   decorate(cfg: FunctionCfg): FunctionCfg {
-    const functionName = resolveTsFunctionName(this.fnNode);
-    // Async/generator bodies are not synchronous validators — a call returns a
-    // Promise/iterator, so `if (!isValid(x))` does not reject bad input.
-    const barrierAlphabet = harvestTsBarrierAlphabet(this.fnNode);
-    const extras = {
-      ...(functionName ? { functionName } : {}),
-      ...(barrierAlphabet ? { barrierAlphabet } : {}),
-    };
-    if (!this.refinementSafe) return { ...cfg, ...extras, refinementSafe: false };
-    if (!this.hasRefinementFacts) {
-      return Object.keys(extras).length > 0 ? { ...cfg, ...extras } : cfg;
-    }
+    if (!this.refinementSafe) return { ...cfg, refinementSafe: false };
+    if (!this.hasRefinementFacts) return cfg;
     return {
       ...cfg,
-      ...extras,
       refinementSafe: this.refinementSafe,
       ...(this.primitiveBindings?.size ? { primitiveBindings: [...this.primitiveBindings] } : {}),
     };
@@ -1058,10 +1046,7 @@ export class TsHarvester {
       innermost?.prop !== undefined &&
       !(skipFinalRead && accesses.length === 1)
     ) {
-      // The value read goes past `innermost` (`req.body.cmd`) unless the only
-      // further access is a callee / write target, which is not read.
-      const readDepth = accesses.length - (skipFinalRead ? 1 : 0);
-      acc.addMemberRead(rootIdx, innermost.prop, readDepth > 1);
+      acc.addMemberRead(rootIdx, innermost.prop);
     }
     const path =
       rootSegment !== undefined && accesses.every((a) => a.prop !== undefined)
@@ -1084,8 +1069,6 @@ interface MutableSite {
   requireArg?: string;
   object?: number;
   property?: string;
-  /** Member read past `property` — see {@link SiteRecord.deeper}. */
-  deeper?: true;
   /** Call-site anchor position — see {@link SiteRecord.at}. Call/new only. */
   at?: [number, number];
 }
@@ -1115,7 +1098,7 @@ class FactAccumulator {
   private readonly sites: MutableSite[] = [];
   /** Composite (object|property|parent) keys of recorded member-read sites, so
    *  dedup is O(1) instead of a rescan of `sites` per read. */
-  private readonly memberReadKeys = new Map<string, MutableSite>();
+  private readonly memberReadKeys = new Set<string>();
   /** Stack of open call/new sites — the occurrence fan-out targets. */
   private readonly frames: SiteFrame[] = [];
 
@@ -1249,21 +1232,15 @@ class FactAccumulator {
    * DIFFERENT argument positions stay distinct (`exec(req.body, req.body)`
    * is two occurrences — KTD6 finding identity needs both).
    */
-  addMemberRead(object: number, property: string, deeper = false): void {
+  addMemberRead(object: number, property: string): void {
     const parent = this.innermostArgPosition();
     const dedupKey = `${object}|${property}|${parent ? `${parent[0]}:${parent[1]}` : 'top'}`;
-    const seen = this.memberReadKeys.get(dedupKey);
-    if (seen) {
-      // `req.body + req.body.cmd` share one site: it must stay marked deeper.
-      if (deeper) seen.deeper = true;
-      return;
-    }
+    if (this.memberReadKeys.has(dedupKey)) return;
+    this.memberReadKeys.add(dedupKey);
     const site: MutableSite = { kind: 'member-read' };
     if (parent) site.parent = parent;
     site.object = object;
     site.property = property;
-    if (deeper) site.deeper = true;
-    this.memberReadKeys.set(dedupKey, site);
     this.sites.push(site);
   }
 
@@ -1326,308 +1303,6 @@ class FactAccumulator {
       ...(refinement ? { refinement } : {}),
     };
   }
-}
-
-/** Sloppy-mode legacy octal escape digits after `\` (`141` → `a`, `0` → NUL, `400` → space + `0`). */
-const LEGACY_OCTAL_ESCAPE = /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/;
-
-const SIMPLE_STRING_ESCAPES: Readonly<Record<string, string>> = {
-  n: '\n',
-  r: '\r',
-  t: '\t',
-  b: '\b',
-  f: '\f',
-  v: '\v',
-  '\\': '\\',
-  "'": "'",
-  '"': '"',
-};
-
-/** One decoded escape: character(s) plus total source chars consumed including `\`. */
-type DecodedEscape = { readonly chars: string; readonly consumed: number };
-
-function decodeUnicodeEscape(raw: string, at: number): DecodedEscape | undefined {
-  // `at` points at `\`.
-  if (raw[at + 1] !== 'u') return undefined;
-  if (raw[at + 2] === '{') {
-    const end = raw.indexOf('}', at + 3);
-    if (end <= at + 3) return undefined;
-    const hex = raw.slice(at + 3, end);
-    if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) return undefined;
-    const cp = Number.parseInt(hex, 16);
-    if (cp > 0x10ffff) return undefined;
-    return { chars: String.fromCodePoint(cp), consumed: end - at + 1 };
-  }
-  const hex4 = raw.slice(at + 2, at + 6);
-  if (!/^[0-9a-fA-F]{4}$/.test(hex4)) return undefined;
-  return {
-    chars: String.fromCodePoint(Number.parseInt(hex4, 16)),
-    consumed: 6, // \ u X X X X
-  };
-}
-
-function decodeHexOrOctalEscape(raw: string, at: number): DecodedEscape | undefined {
-  const next = raw[at + 1];
-  if (next === 'x') {
-    const hex2 = raw.slice(at + 2, at + 4);
-    if (!/^[0-9a-fA-F]{2}$/.test(hex2)) return undefined;
-    return {
-      chars: String.fromCodePoint(Number.parseInt(hex2, 16)),
-      consumed: 4, // \ x H H
-    };
-  }
-  const octal = LEGACY_OCTAL_ESCAPE.exec(raw.slice(at + 1, at + 4))?.[0];
-  if (!octal) return undefined;
-  return {
-    chars: String.fromCodePoint(Number.parseInt(octal, 8)),
-    consumed: 1 + octal.length,
-  };
-}
-
-/** Source chars to skip for a line-continuation escape (including `\`). */
-function decodeLineContinuation(raw: string, at: number): number | undefined {
-  const next = raw[at + 1];
-  if (next === '\n' || next === '\u2028' || next === '\u2029') return 2;
-  if (next !== '\r') return undefined;
-  return raw[at + 2] === '\n' ? 3 : 2;
-}
-
-/**
- * Decode a JS/TS string literal's contents (`"isValid\u004bey"` → `isValidKey`).
- * Under-kill: returns undefined when the literal cannot be decoded safely.
- */
-/** Decode one `\` escape at `at`; returns undefined when the escape is incomplete. */
-function decodeOneEscape(raw: string, at: number): DecodedEscape | undefined {
-  if (raw[at + 1] === undefined) return undefined;
-  const unicode = decodeUnicodeEscape(raw, at);
-  if (unicode) return unicode;
-  const hexOct = decodeHexOrOctalEscape(raw, at);
-  if (hexOct) return hexOct;
-  const next = raw[at + 1]!;
-  const simple = SIMPLE_STRING_ESCAPES[next];
-  if (simple !== undefined) return { chars: simple, consumed: 2 };
-  const lineCont = decodeLineContinuation(raw, at);
-  if (lineCont !== undefined) return { chars: '', consumed: lineCont };
-  // Unknown escape — keep the escaped char (JS behavior for many).
-  return { chars: next, consumed: 2 };
-}
-
-function decodeJsStringLiteral(raw: string): string | undefined {
-  if (raw.length < 2) return undefined;
-  const quote = raw[0];
-  if ((quote !== '"' && quote !== "'") || !raw.endsWith(quote)) return undefined;
-  let out = '';
-  let i = 1;
-  const last = raw.length - 1;
-  while (i < last) {
-    const ch = raw[i];
-    if (ch !== '\\') {
-      out += ch;
-      i += 1;
-      continue;
-    }
-    const decoded = decodeOneEscape(raw, i);
-    if (!decoded) return undefined;
-    out += decoded.chars;
-    i += decoded.consumed;
-  }
-  return out;
-}
-
-/**
- * Static name of a property key or declared name: `isValidKey`,
- * `"isValidKey"`, or a computed string key `['isValidKey']`. Non-literal
- * computed keys (`[k]`) have no static name.
- */
-function staticTsKeyName(key: SyntaxNode | null | undefined): string | undefined {
-  if (!key) return undefined;
-  switch (key.type) {
-    case 'identifier':
-    case 'property_identifier':
-    case 'private_property_identifier':
-      return key.text;
-    case 'string':
-      return decodeJsStringLiteral(key.text);
-    case 'computed_property_name': {
-      const inner = key.namedChildren;
-      return inner.length === 1 && inner[0].type === 'string'
-        ? decodeJsStringLiteral(inner[0].text)
-        : undefined;
-    }
-    default:
-      return undefined;
-  }
-}
-
-const VALUE_WRAPPER_PARENT_TYPES = new Set([
-  'parenthesized_expression',
-  'as_expression',
-  'satisfies_expression',
-  'non_null_expression',
-  'type_assertion',
-  'await_expression',
-]);
-
-/** Name from an assignment LHS (`id`, `obj.prop`, `obj['prop']`). */
-function nameFromAssignmentLeft(left: SyntaxNode | null): string | undefined {
-  if (left?.type === 'identifier') return left.text;
-  // validators.isValidKey = function helper() { … } → isValidKey (call-site leaf)
-  if (left?.type === 'member_expression') {
-    return staticTsKeyName(left.childForFieldName('property'));
-  }
-  // validators['isValidKey'] / validators["isValid\u004bey"] = …
-  if (left?.type === 'subscript_expression') {
-    const index = left.childForFieldName('index');
-    if (index?.type === 'string') return decodeJsStringLiteral(index.text);
-  }
-  return undefined;
-}
-
-/** Parent of a function value, past value wrappers (`(fn)`, `fn as T`, `await fn`…). */
-function tsValueParent(fnNode: SyntaxNode): SyntaxNode | null {
-  let parent = fnNode.parent;
-  // Skip value wrappers (same set as VALUE_WRAPPER_TYPES + type_assertion):
-  // const f = (x => …), await (async function…), (fn) as T, fn!, <T>fn
-  while (parent && VALUE_WRAPPER_PARENT_TYPES.has(parent.type)) {
-    parent = parent.parent;
-  }
-  return parent;
-}
-
-/** A `function name` declaration, or a function value bound by `const/let/var name =`. */
-function isTsNameBinding(fnNode: SyntaxNode): boolean {
-  return (
-    fnNode.type === 'function_declaration' || tsValueParent(fnNode)?.type === 'variable_declarator'
-  );
-}
-
-/**
- * Enclosing binding name for an expression assigned to a variable/field
- * (`const isValidKey = function helper() {}` → `isValidKey`).
- */
-function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
-  const parent = tsValueParent(fnNode);
-  if (!parent) return undefined;
-
-  if (parent.type === 'variable_declarator') {
-    const declName = parent.childForFieldName('name');
-    return declName?.type === 'identifier' ? declName.text : undefined;
-  }
-
-  if (parent.type === 'assignment_expression') {
-    return nameFromAssignmentLeft(parent.childForFieldName('left'));
-  }
-
-  // public safeKey = (key) => …  /  safeKey: (key) => …  /  "isValidKey": …  /  ['isValidKey']: …
-  if (parent.type === 'public_field_definition' || parent.type === 'pair') {
-    return staticTsKeyName(
-      parent.childForFieldName('name') ??
-        parent.childForFieldName('key') ??
-        parent.namedChildren[0],
-    );
-  }
-
-  return undefined;
-}
-
-/**
- * First formal parameter name (identifier only — destructured/rest refused).
- * Mirrors {@link TsHarvester.declareParams}: single-param arrows expose the
- * name on the `parameter` field (`key => …`), not `parameters` /
- * `formal_parameters`.
- */
-function firstFormalName(fnNode: SyntaxNode): string | undefined {
-  const params =
-    fnNode.childForFieldName('parameters') ??
-    fnNode.childForFieldName('parameter') ??
-    fnNode.namedChildren.find((c) => c.type === 'formal_parameters');
-  if (!params) return undefined;
-  if (params.type === 'identifier') return params.text;
-  for (let i = 0; i < params.namedChildCount; i++) {
-    const p = params.namedChild(i);
-    if (!p) continue;
-    if (p.type === 'required_parameter' || p.type === 'optional_parameter') {
-      const pattern = p.childForFieldName('pattern') ?? p.namedChildren[0];
-      if (pattern?.type === 'identifier') return pattern.text;
-      return undefined;
-    }
-    if (p.type === 'identifier') return p.text;
-    return undefined;
-  }
-  return undefined;
-}
-
-/**
- * If `expr` is `regex.test(param)`, return the proven alphabet; else undefined.
- */
-function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | undefined {
-  let node = expr;
-  while (
-    node.type === 'parenthesized_expression' ||
-    node.type === 'as_expression' ||
-    node.type === 'non_null_expression'
-  ) {
-    node = node.namedChildren[0] ?? node;
-  }
-  if (node.type !== 'call_expression') return undefined;
-  const fn = node.childForFieldName('function') ?? node.namedChildren[0];
-  const args = node.childForFieldName('arguments');
-  if (fn?.type !== 'member_expression' || !args) return undefined;
-  const prop = fn.childForFieldName('property');
-  if (prop?.type !== 'property_identifier' || prop.text !== 'test') return undefined;
-  const object = fn.childForFieldName('object');
-  if (object?.type !== 'regex') return undefined;
-  const pattern = object.childForFieldName('pattern') ?? object.namedChildren[0];
-  const flagsNode = object.childForFieldName('flags') ?? object.namedChildren[1];
-  const flags = flagsNode?.type === 'regex_flags' ? flagsNode.text : '';
-  if (!barrierRegexFlagsOk(flags)) return undefined;
-  if (pattern?.type !== 'regex_pattern') return undefined;
-  const arg0 = args.namedChildren[0];
-  if (arg0?.type !== 'identifier' || arg0.text !== param) return undefined;
-  if (args.namedChildCount !== 1) return undefined;
-  return alphabetFromAnchoredPattern(pattern.text);
-}
-
-/**
- * Harvest `barrierAlphabet` when the body is solely
- * `return /^[class]+(?![\s\S])/i.test(param0)` or an expression-bodied
- * equivalent. Async and generator functions never harvest — their calls are
- * not synchronous boolean validators. Methods, object keys, class fields and
- * member assignments never harvest either: their names are not bindings, so a
- * bare call or import of the same name reaches something else.
- */
-export function harvestTsBarrierAlphabet(fnNode: SyntaxNode): string | undefined {
-  if (!isTsNameBinding(fnNode)) return undefined;
-  if (fnNode.type.includes('generator')) return undefined;
-  if (fnNode.children.some((child) => child.type === 'async')) return undefined;
-  const param = firstFormalName(fnNode);
-  if (!param) return undefined;
-  const body = fnNode.childForFieldName('body') ?? fnNode.namedChildren.at(-1);
-  if (!body) return undefined;
-  if (body.type === 'statement_block') {
-    const stmts = body.namedChildren.filter(
-      (c) => c.type !== 'comment' && c.type !== 'empty_statement',
-    );
-    if (stmts.length !== 1 || stmts[0].type !== 'return_statement') return undefined;
-    const ret = stmts[0].namedChildren[0];
-    if (!ret) return undefined;
-    return alphabetFromRegexTestCall(ret, param);
-  }
-  // Expression-bodied arrow: `param => /^…(?![\s\S])/.test(param)`
-  return alphabetFromRegexTestCall(body, param);
-}
-
-/**
- * Function name for CFG decoration (#3913 proto-guard discovery).
- * Prefers the enclosing binding for assigned expressions so
- * `const isValidKey = function helper() {}` is discovered/excluded as
- * `isValidKey` (the call-site name), not the inner `helper`.
- * Falls back to the node's own `name` for declarations / methods.
- */
-export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
-  const fromEnclosing = enclosingTsBindingName(fnNode);
-  if (fromEnclosing) return fromEnclosing;
-  return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
 /** Trim trailing empty arg positions; drop `args` entirely when all-empty. */

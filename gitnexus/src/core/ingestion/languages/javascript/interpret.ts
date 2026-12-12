@@ -37,14 +37,9 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   // synthesizeConstructorFieldBindings. Remap it to the standard
   // @type-binding.annotation tag so interpretTsTypeBinding assigns
   // source = 'annotation' without a JS-specific branch in shared code.
-  let tags = captures;
   if (captures['@type-binding.class-field'] !== undefined) {
     const { '@type-binding.class-field': classField, ...rest } = captures;
-    tags = { ...rest, '@type-binding.annotation': classField };
+    return interpretTsTypeBinding({ ...rest, '@type-binding.annotation': classField });
   }
-  const binding = interpretTsTypeBinding(tags);
-  // Preserve ordinary type lookup while withholding the spelling used as index evidence.
-  return binding && captures['@jsdoc.shadowed-array']
-    ? { ...binding, declaredSpelling: binding.rawTypeName }
-    : binding;
+  return interpretTsTypeBinding(captures);
 }

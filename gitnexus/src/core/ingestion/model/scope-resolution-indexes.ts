@@ -66,8 +66,6 @@ export interface ScopeResolutionIndexes {
   readonly scopeTree: ScopeTree;
   readonly defs: DefIndex;
   readonly qualifiedNames: QualifiedNameIndex;
-  /** Scope boundary for optional workspace-wide guesses after lexical/import lookup fails. */
-  readonly nameFallbackFiles?: ReadonlySet<string>;
   readonly moduleScopes: ModuleScopeIndex;
   readonly methodDispatch: MethodDispatchIndex;
   /** What each scope imports, as finalize resolved it. The only access path:

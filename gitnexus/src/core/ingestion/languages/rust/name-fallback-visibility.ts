@@ -19,9 +19,7 @@
  * to the caller's module before comparison.
  */
 
-import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { rustQualifiedPathClaimsType } from './qualified-call.js';
-import type { ParsedFile, ParsedImport, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
@@ -108,30 +106,10 @@ function rustUsePathOf(targetRaw: string, callerFilePath: string): string {
   return segments.join('::');
 }
 
-function globExcludesNestedItem(
-  source: ParsedImport,
-  candidate: SymbolDefinition,
-  scope: ScopeId,
-  indexes?: ScopeResolutionIndexes,
-): boolean {
-  if (!candidate.namespacePrefix || !source.atRange || !indexes) return false;
-  const { startLine, startCol } = source.atRange;
-  const edges = indexes.imports
-    .edgesAt(scope)
-    ?.filter(
-      (edge) =>
-        edge.atRange?.startLine === startLine &&
-        edge.atRange.startCol === startCol &&
-        edge.targetFile === candidate.filePath,
-    );
-  return !!edges?.length && !edges.some((edge) => edge.targetDefId === candidate.nodeId);
-}
-
 export function rustIsGlobalNameFallbackPlausible(ctx: {
   readonly callerParsed: ParsedFile;
   readonly candidate: SymbolDefinition;
   readonly resolutionConfig?: unknown;
-  readonly scopes?: ScopeResolutionIndexes;
   readonly parsedFileOf?: (filePath: string) => ParsedFile | undefined;
   readonly site: {
     readonly name: string;
@@ -139,10 +117,12 @@ export function rustIsGlobalNameFallbackPlausible(ctx: {
     readonly inScope?: ScopeId;
   };
 }): boolean {
-  if (ctx.site.rawQualifiedName !== undefined) {
-    return !rustQualifiedPathClaimsType(ctx.scopes, ctx.site.inScope, ctx.site.rawQualifiedName);
-  }
   if (ctx.candidate.filePath === ctx.callerParsed.filePath) return true;
+  // A PATH-QUALIFIED call (`User::new(...)`, `crate::a::helper()`) reaches this
+  // tier when the qualifier could not be followed, carrying only its tail name.
+  // It is not a bare-name guess: the source named the path, so the module rule
+  // below would refuse an edge the code spells out.
+  if (ctx.site.rawQualifiedName !== undefined) return true;
 
   const candidateModule = rustModulePathOf(ctx.candidate.filePath);
   const sharesTarget = rustFilesShareCargoTarget(
@@ -348,15 +328,6 @@ export function rustIsGlobalNameFallbackPlausible(ctx: {
     // Only a glob introduces every bare item of a module. A named import must
     // match both the candidate's original name and the call's local spelling.
     if (imp.kind === 'wildcard') {
-      if (
-        globExcludesNestedItem(
-          imp,
-          ctx.candidate,
-          imp.declaredAtScope ?? ctx.callerParsed.moduleScope,
-          ctx.scopes,
-        )
-      )
-        continue;
       if (importedRoot || candidateModule === '' || modulePathReaches(usePath, candidateModule))
         return true;
       continue;

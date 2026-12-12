@@ -12,45 +12,24 @@
  * ./query.ts (TYPESCRIPT_SCOPE_QUERY constant).
  */
 
-import { indexPublishedNamespaceRoots } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
-import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
-import {
-  bindGlobalDeclarations,
-  projectNameFallback,
-  rememberDeclarationProjects,
-} from './global-declarations.js';
+import { SupportedLanguages } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
-import { buildMro } from '../../scope-resolution/passes/mro.js';
-import { depthFirstAncestors } from '../../model/resolve.js';
+import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import {
-  indexTsCallArguments,
-  resolveTsMemberArguments,
-  tsCallResultAssignmentApplies,
-  tsReceiverCallSite,
-} from './call-arguments.js';
-import { resolveTsFunctionOverload } from './function-overloads.js';
-import { representativeUnionOwner } from './union-receiver.js';
-import { populateTsRangeBindings } from './range-bindings.js';
 import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { typescriptProvider, javascriptProvider } from '../typescript.js';
+import { typescriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
-  bindModuleFormatExports,
   typescriptModuleExports,
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
 import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
-import {
-  loadNodeWorkspacePackages,
-  type NodeWorkspacePackages,
-  type WorkspacePackageOptions,
-} from './workspace-packages.js';
+import { loadNodeWorkspacePackages, type NodeWorkspacePackages } from './workspace-packages.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
@@ -59,7 +38,6 @@ import {
   loadNuxtAutoImports,
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
-import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
@@ -101,48 +79,22 @@ function makeTsResolveImportTarget(): ScopeResolver['resolveImportTarget'] {
   };
 }
 
-async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
+async function loadResolutionConfig(repoPath: string, fresh = false) {
   return {
     tsconfigs: await loadTsconfigIndex(repoPath),
-    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
+    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, { fresh }),
     nuxtAutoImports: await loadNuxtAutoImports(repoPath),
   };
 }
 
 const typescriptScopeResolver: ScopeResolver = {
-  // Scope hooks, including Nuxt auto-imports, consume the extracted facts.
-  postExtractSourceTextPolicy: 'uncached-files',
-  resolveUnqualifiedCall: resolveTsFunctionOverload,
-  populateWorkspaceReferences(files, context) {
-    canonicalizeEcmaWorkspaceBindings(files);
-    const config = context.resolutionConfig as TypescriptResolutionConfig | undefined;
-    bindModuleFormatExports(
-      files,
-      config?.tsconfigs ?? null,
-      config?.nodeWorkspacePackages ?? null,
-    );
-    rememberDeclarationProjects(files, config);
-  },
-  populateImportNamespaces(files, indexes) {
-    bindGlobalDeclarations(files, indexes);
-    indexPublishedNamespaceRoots(files, indexes);
-    indexTsCallArguments(files, indexes);
-  },
-  isGlobalNameFallbackPlausible: projectNameFallback,
-  selectReceiverTypeOwner: representativeUnionOwner,
-  interfaceMembersAreTypeOnly: true,
-  resolveReceiverMember: resolveTsMemberArguments,
-  receiverMemberLookupCoversAllCalls: true,
-  receiverCallSite: tsReceiverCallSite,
-  callResultAssignmentApplies: tsCallResultAssignmentApplies,
-  populateRangeBindings: populateTsRangeBindings,
+  populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
   // One hook, both routes. TypeScript exposes collection views as METHOD calls
   // (`.values()`), which the call-expression branch already handles, so the
   // accessor route yields nothing here — but it is now the same hook rather
   // than a second one left undefined.
   elementTypeOf: indexOnlyElementType,
   qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
-  qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),
 
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
@@ -155,25 +107,6 @@ const typescriptScopeResolver: ScopeResolver = {
   resolveImportTarget: makeTsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
 
-  /**
-   * Expand the scope-resolution file universe with JavaScript files
-   * imported from TypeScript files (and transitively from those), so
-   * TS → JS imports resolve to IMPORTS/CALLS edges instead of staying
-   * unresolved (#4252). Mixed TS/JS codebases (`allowJs`, gradual
-   * migrations, TS apps consuming untyped JS utilities) import across
-   * the boundary constantly, but the phase partitions files by
-   * language, so without this hook the TS pass never sees the `.js`
-   * target. Mirrors Vue's `.vue` → TS/JS closure.
-   */
-  collectScopeContextPaths: (options) =>
-    collectJsFamilyScopeContextPaths({
-      resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
-      provider: typescriptProvider,
-      siblingProvider: javascriptProvider,
-      siblingLanguage: SupportedLanguages.JavaScript,
-      ...options,
-    }),
-
   // Threaded into `resolveImportTarget` so tsconfig path aliases
   // (`@/services/user`, `~/x`, ...) resolve through the same standard
   // resolver branch the legacy DAG uses. One I/O round-trip per
@@ -181,9 +114,7 @@ const typescriptScopeResolver: ScopeResolver = {
   // `nuxtAutoImports` is null for non-Nuxt projects (no .nuxt/imports.d.ts),
   // so this adds zero overhead to ordinary TypeScript repos.
   loadResolutionConfig,
-  captureResolutionConfig: (repoPath, scanFiles) => loadResolutionConfig(repoPath, { scanFiles }),
-  refreshResolutionConfig: (repoPath, filePaths) =>
-    loadResolutionConfig(repoPath, { fresh: true, filePaths }),
+  refreshResolutionConfig: (repoPath) => loadResolutionConfig(repoPath, true),
 
   // TypeScript declaration merging + LEGB: local > import > wildcard,
   // separated by declaration space (value / type / namespace). The
@@ -196,7 +127,7 @@ const typescriptScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => typescriptArityCompatibility(def, callsite),
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, depthFirstAncestors),
+    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
@@ -215,13 +146,6 @@ const typescriptScopeResolver: ScopeResolver = {
   // behavior: explicit return-type annotations flow across `export`
   // boundaries and resolve chained member calls).
   fieldFallbackOnMethodLookup: false,
-  // `(x as Svc).run()` reaches the resolver as `(Svc) x`; peel it to the cast type.
-  // A TypeScript cast is a type assertion, so the resolver treats it as one.
-  stripReceiverCastExpressions: true,
-  castsAreTypeAssertions: true,
-  // Untyped reads still contribute inference diagnostics. An enum member is
-  // reached through its enum and cannot explain an unrelated property name.
-  excludeEnumMembersFromNameFallback: true,
   propagatesReturnTypesAcrossImports: true,
 
   // ECMAScript: `export * from './a'; export * from './b'` with a name declared
@@ -343,7 +267,7 @@ const typescriptScopeResolver: ScopeResolver = {
               sourceId: fileId,
               targetId: targetFileId,
               type: 'IMPORTS',
-              confidence: EdgeConfidence.frameworkAutoImport,
+              confidence: 0.75,
               reason: 'nuxt-auto-import-file',
             });
           }
@@ -367,7 +291,7 @@ const typescriptScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: targetNodeId,
           type: 'CALLS',
-          confidence: EdgeConfidence.frameworkAutoImport,
+          confidence: 0.75,
           reason: 'nuxt-auto-import',
         });
       }

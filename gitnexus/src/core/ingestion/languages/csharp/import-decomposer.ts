@@ -11,7 +11,7 @@
  *   using System.Collections.Generic;       → namespace
  *   using Foo = System.Bar;                 → alias
  *   using static System.Math;               → static
- *   global using System.IO;                 → namespace visible throughout the compilation
+ *   global using System.IO;                 → namespace (treated as file-scoped)
  *   using global::System.IO;                → namespace (global:: alias stripped)
  */
 
@@ -29,9 +29,6 @@ interface ImportSpec {
   readonly name: string;
   /** Present iff `kind === 'alias'`. */
   readonly alias?: string;
-  readonly writtenTarget?: string;
-  /** `global using`: the directive applies to every file of the compilation. */
-  readonly global?: boolean;
   /** Node to anchor the synthesized captures (range-wise). */
   readonly atNode: SyntaxNode;
 }
@@ -44,8 +41,12 @@ export function splitUsingDirective(stmtNode: SyntaxNode): CaptureMatch | null {
 }
 
 function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
-  const global = node.children.some((child) => child?.type === 'global');
-  const isStatic = node.children.some((child) => child?.type === 'static');
+  // tree-sitter-c-sharp's using_directive exposes named children
+  // corresponding to the parts of the directive but omits keyword tokens
+  // (`using`, `static`, `global`) from the named-child list. We inspect
+  // the raw source text to detect the flavor — the grammar doesn't give
+  // us a cleaner signal.
+  const raw = node.text;
 
   // Named child layout:
   //   namespace form:  [pathNode]
@@ -53,29 +54,39 @@ function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
   //   static form:     [pathNode]                      (same as namespace)
   //   global using:    [pathNode]                      (same as namespace)
   const aliasField = node.childForFieldName('name');
-  // A comment is a named node in tree-sitter-c-sharp, but it is trivia here.
-  const children = node.namedChildren.filter(
-    (child): child is SyntaxNode => child !== null && child.type !== 'comment',
-  );
+  const children = node.namedChildren;
   if (children.length === 0) return null;
 
-  const pathNode = children.find((child) => child.startIndex !== aliasField?.startIndex);
-  if (!pathNode) return null;
-  const raw = pathNode.text;
-  const source = stripGenericArgs(unwrapGlobalAlias(raw));
-  if (!source) return null;
-  let kind: ImportKind = 'namespace';
-  if (aliasField) kind = 'alias';
-  else if (isStatic) kind = 'static';
-  return {
-    kind,
-    source,
-    name: aliasField?.text ?? (isStatic ? '*' : (source.split('.').pop() ?? source)),
-    ...(aliasField ? { alias: aliasField.text } : {}),
-    ...(raw !== source ? { writtenTarget: raw } : {}),
-    ...(global ? { global: true } : {}),
-    atNode: node,
-  };
+  // Alias form — the `name:` field is the alias identifier; the
+  // remaining named child is the type/namespace path.
+  if (aliasField !== null) {
+    const pathNode = children.find((c) => c !== null && c.startIndex !== aliasField.startIndex) as
+      | SyntaxNode
+      | undefined;
+    if (pathNode === undefined) return null;
+    return {
+      kind: 'alias',
+      source: stripGenericArgs(unwrapGlobalAlias(pathNode.text)),
+      name: aliasField.text,
+      alias: aliasField.text,
+      atNode: node,
+    };
+  }
+
+  const pathNode = children[0];
+  if (pathNode === null) return null;
+  const source = stripGenericArgs(unwrapGlobalAlias(pathNode.text));
+  if (source === '') return null;
+  const lastSegment = source.split('.').pop() ?? source;
+
+  // `using static X.Y;` — detect by scanning the raw text before the path.
+  // `global using` behaves semantically as a file-scoped using for our
+  // purposes, so it isn't a separate kind here.
+  if (/^\s*(?:global\s+)?using\s+static\s/.test(raw)) {
+    return { kind: 'static', source, name: '*', atNode: node };
+  }
+
+  return { kind: 'namespace', source, name: lastSegment, atNode: node };
 }
 
 /** Strip `global::` prefix — `global::System.IO` → `System.IO`. */
@@ -99,16 +110,6 @@ function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch 
   };
   if (spec.alias !== undefined) {
     m['@import.alias'] = syntheticCapture('@import.alias', spec.atNode, spec.alias);
-  }
-  if (spec.writtenTarget !== undefined) {
-    m['@import.written-target'] = syntheticCapture(
-      '@import.written-target',
-      spec.atNode,
-      spec.writtenTarget,
-    );
-  }
-  if (spec.global === true) {
-    m['@import.global'] = syntheticCapture('@import.global', spec.atNode, 'true');
   }
   return m;
 }

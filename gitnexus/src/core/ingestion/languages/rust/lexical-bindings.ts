@@ -1,6 +1,5 @@
 import type { NameClaim } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { rustCfgAttributes } from './visibility.js';
 import { splitRustUseDeclaration } from './import-decomposer.js';
 
 const SCOPE_TYPES = new Set([
@@ -48,8 +47,6 @@ function patternNames(pattern: SyntaxNode): string[] {
   );
 }
 
-const rangeKey = (range: NameClaim['range']): string => `${range.startLine}:${range.startCol}`;
-
 function ownerOf(node: SyntaxNode | null): SyntaxNode | null {
   while (node !== null && !SCOPE_TYPES.has(node.type)) node = node.parent;
   return node;
@@ -58,7 +55,6 @@ function ownerOf(node: SyntaxNode | null): SyntaxNode | null {
 /** One AST pass. Captures carry these plain facts through serial and worker parsing. */
 export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, readonly NameClaim[]> {
   const byScope = new Map<number, NameClaim[]>();
-  const cfgGatedUses = new Set<string>();
   const add = (
     owner: SyntaxNode | null,
     names: readonly string[],
@@ -79,20 +75,14 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
     }
     byScope.set(owner.id, claims);
   };
-  const addUse = (node: SyntaxNode) => {
-    const gates = new Set(rustCfgAttributes(node));
-    if (gates.has(false)) return;
-    const names = splitRustUseDeclaration(node)
-      .filter((match) => match['@import.kind']?.text !== 'wildcard')
-      .flatMap((match) =>
-        match['@import.name'] === undefined ? [] : [match['@import.name'].text],
-      );
-    add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
-    if (gates.has(undefined)) cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
-  };
   walkNamedTree(root, (node) => {
     if (node.type === 'use_declaration') {
-      addUse(node);
+      const names = splitRustUseDeclaration(node)
+        .filter((match) => match['@import.kind']?.text !== 'wildcard')
+        .flatMap((match) =>
+          match['@import.name'] === undefined ? [] : [match['@import.name'].text],
+        );
+      add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
     } else if (node.type === 'let_declaration') {
       const pattern = node.childForFieldName('pattern');
       if (pattern !== null)
@@ -155,23 +145,5 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
         });
     }
   });
-  // Two ungated `use`s of one name in one scope coexist only in different
-  // namespaces (E0252 otherwise), so the later does not shadow the earlier: both
-  // stand. `#[cfg]`-gated ones are alternatives and keep the positional pick.
-  const mergeable = (claim: NameClaim): boolean =>
-    claim.kind === 'import' && !cfgGatedUses.has(rangeKey(claim.range));
-  for (const [owner, claims] of byScope) {
-    const imports = new Map<string, number>();
-    for (const claim of claims) {
-      if (mergeable(claim)) imports.set(claim.name, (imports.get(claim.name) ?? 0) + 1);
-    }
-    if ([...imports.values()].every((count) => count < 2)) continue;
-    byScope.set(
-      owner,
-      claims.map((claim) =>
-        mergeable(claim) && (imports.get(claim.name) ?? 0) > 1 ? { ...claim, merge: true } : claim,
-      ),
-    );
-  }
   return byScope;
 }

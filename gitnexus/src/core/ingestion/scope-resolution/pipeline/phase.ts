@@ -53,9 +53,7 @@ import type { ScopeResolver } from '../contract/scope-resolver.js';
 import { reconcileScopeExtractionFailures } from '../scope-extraction-failures.js';
 
 import { logger } from '../../../logger.js';
-import { HeritageSubstitutions } from '../../heritage-substitutions.js';
 export interface ScopeResolutionOutput {
-  readonly heritageSubstitutions?: HeritageSubstitutions;
   /** True when at least one language ran. */
   readonly ran: boolean;
   /** Files seen across all languages. `0` when `ran === false`. */
@@ -150,7 +148,6 @@ export function selectScopeSourcePathsToRead(
   resolutionConfig?: unknown,
 ): string[] {
   const hasPostExtractHooks =
-    provider.collectScopeContextPaths !== undefined ||
     provider.populateWorkspaceOwners !== undefined ||
     provider.populateWorkspaceReferences !== undefined ||
     provider.populateNamespaceSiblings !== undefined ||
@@ -241,7 +238,6 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
     let totalRefs = 0;
     let anyRan = false;
     const resolutionOutcomes: ResolutionOutcome[] = [];
-    const heritageSubstitutions = new HeritageSubstitutions();
     const undecidedSatisfaction: UndecidedSatisfaction[] = [];
     // M4 (#2084 U1): per-function taint summaries accumulated across every
     // language pass; the cross-function fixpoint phase reads this output.
@@ -274,12 +270,10 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
       NonNullable<ReturnType<typeof getLanguageFromFilename>>,
       (typeof scannedFiles)[number][]
     >();
-    const fileLanguage = (filePath: string) =>
-      contentLanguageByPath.has(filePath)
-        ? (contentLanguageByPath.get(filePath) ?? null)
-        : getLanguageFromFilename(filePath);
     for (const f of scannedFiles) {
-      const fileLang = fileLanguage(f.path);
+      const fileLang = contentLanguageByPath.has(f.path)
+        ? (contentLanguageByPath.get(f.path) ?? null)
+        : getLanguageFromFilename(f.path);
       if (fileLang === null) continue;
       // Tree-sitter providers require an available grammar. Standalone regex
       // providers deliberately have none and re-extract on the main thread.
@@ -306,7 +300,6 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
     }
     const SCOPE_PCT_START = 90;
     const SCOPE_PCT_RANGE = 8; // 90-98 internal → 54-59% display
-    // The total counts primary files once. Context files can appear in multiple passes.
     let processedScopeFiles = 0;
     let currentLangIdx = 0;
 
@@ -393,11 +386,11 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
     let pdgEmitManifest: PdgEmitManifest | undefined;
     let pdgSinkSettled = false;
     try {
-      const loadLanguageInputs = async (
-        lang: SupportedLanguages,
-        provider: ScopeResolver,
-        primaryFilePaths: readonly string[],
-      ) => {
+      for (const [lang, provider] of SCOPE_RESOLVERS) {
+        const primaryLangFiles = filesByLang.get(lang) ?? [];
+        if (primaryLangFiles.length === 0) continue;
+        const primaryFilePaths = primaryLangFiles.map((f) => f.path);
+
         // Load per-language import-resolution config (tsconfig paths,
         // composer.json autoload, go.mod, ...). One I/O round trip per
         // workspace pass — cached implicitly by the result handed to
@@ -408,71 +401,61 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             ? await provider.loadResolutionConfig(ctx.repoPath)
             : undefined;
 
-        // Load stored facts before applying the provider's source-read policy.
-        // Cached files may need no source text, including during context discovery.
-        const scopeFilePaths = new Set(primaryFilePaths);
-        const loadBatch = async (
-          paths: Set<string>,
-          previousContents?: Map<string, string>,
-        ): Promise<Map<string, string>> => {
-          if (parsedFileStorePath && provider.languageProvider.parseStrategy !== 'standalone') {
-            const fromDisk = await loadParsedFilesForPaths(parsedFileStorePath, paths);
-            for (const [fp, pf] of fromDisk) preExtractedByPath.set(fp, pf);
-          }
-          const batch = [...paths];
-          const pathsToRead = selectScopeSourcePathsToRead(
-            provider,
-            batch,
+        // Some languages (e.g. Vue) expand their file universe beyond the
+        // primary-language files via the `collectScopeContextPaths` hook.
+        // The hook receives raw source contents of the primary files so it
+        // can trace import closures without a second tree-sitter parse.
+        //
+        // To avoid reading primary files twice (once for the hook, once for
+        // the resolution pass), we read them upfront and merge with the
+        // extra context paths the hook may add.
+        // Stream this language's pre-built ParsedFiles in from the disk store
+        // FIRST (huge-repo path). Doing it before reading source lets us skip
+        // loading content for files the store already covers — for a provider
+        // with no content-consuming hook that source is pure dead weight once
+        // extraction is served from the store (~1.5 GB on the kernel's C pass).
+        // Merged into `preExtractedByPath`; the per-language release block below
+        // evicts these again before the next language, so only one language's
+        // ParsedFiles are resident at a time.
+        const loadStoreFor = async (paths: ReadonlySet<string>): Promise<void> => {
+          if (!parsedFileStorePath || provider.languageProvider.parseStrategy === 'standalone')
+            return;
+          const fromDisk = await loadParsedFilesForPaths(parsedFileStorePath, paths);
+          for (const [fp, pf] of fromDisk) preExtractedByPath.set(fp, pf);
+        };
+
+        let scopeFilePaths: Set<string>;
+        let contents: Map<string, string>;
+        if (provider.collectScopeContextPaths !== undefined) {
+          // Context hooks consume worker facts too. Load primary records before
+          // the hook, or a disk-backed run needlessly re-extracts those files.
+          await loadStoreFor(new Set(primaryFilePaths));
+          // Context-expanding providers (e.g. Vue) need every primary file's
+          // source up front for the closure hook, so load it all.
+          const entryFileContents = await readFileContents(ctx.repoPath, primaryFilePaths);
+          scopeFilePaths = provider.collectScopeContextPaths({
+            primaryFilePaths,
             preExtractedByPath,
-            resolutionConfig,
-          );
-          const batchContents = await readFileContents(ctx.repoPath, pathsToRead);
-          const contents = previousContents ?? batchContents;
-          if (previousContents !== undefined) {
-            for (const [fp, source] of batchContents) contents.set(fp, source);
-          }
-          if (provider.collectScopeContextPaths === undefined) return contents;
-          // Expose only this batch's inputs. A cycle or a deep re-export chain
-          // must not cause a provider to walk already expanded files again.
-          const batchParsed = new Map<string, ParsedFile>();
-          for (const fp of batch) {
-            const parsed = preExtractedByPath.get(fp);
-            if (parsed !== undefined) batchParsed.set(fp, parsed);
-          }
-          const reachable = provider.collectScopeContextPaths({
-            primaryFilePaths: batch,
-            preExtractedByPath: batchParsed,
-            entryFileContents: batchContents,
+            entryFileContents,
             allScannedPaths,
             resolutionConfig,
           });
-          const nextBatch = [...reachable].filter((fp) => !scopeFilePaths.has(fp));
-          if (nextBatch.length === 0) return contents;
-          for (const fp of nextBatch) scopeFilePaths.add(fp);
-          // The next imports are unknown until their files or cached facts have loaded.
-          return loadBatch(new Set(nextBatch), contents);
-        };
-        const contents = await loadBatch(scopeFilePaths);
-        return { lang, provider, primaryFilePaths, resolutionConfig, scopeFilePaths, contents };
-      };
-
-      // Pull the next language's inputs only after the current pass releases its files.
-      async function* languageInputs() {
-        for (const [lang, provider] of SCOPE_RESOLVERS) {
-          const primaryFiles = filesByLang.get(lang);
-          if (primaryFiles?.length) {
-            yield loadLanguageInputs(
-              lang,
-              provider,
-              primaryFiles.map((file) => file.path),
-            );
-          }
+          // Read only the extra context files (TS/JS etc.) not already loaded.
+          const extraPaths = [...scopeFilePaths].filter((p) => !entryFileContents.has(p));
+          const extraContents = await readFileContents(ctx.repoPath, extraPaths);
+          contents = new Map([...entryFileContents, ...extraContents]);
+          await loadStoreFor(new Set(extraPaths));
+        } else {
+          scopeFilePaths = new Set(primaryFilePaths);
+          await loadStoreFor(scopeFilePaths);
+          const pathsToRead = selectScopeSourcePathsToRead(
+            provider,
+            primaryFilePaths,
+            preExtractedByPath,
+            resolutionConfig,
+          );
+          contents = await readFileContents(ctx.repoPath, pathsToRead);
         }
-      }
-
-      for await (const inputs of languageInputs()) {
-        const { lang, provider, primaryFilePaths, resolutionConfig, scopeFilePaths, contents } =
-          inputs;
         const filePaths = [...scopeFilePaths];
         const files: { path: string; content: string }[] = [];
         for (const fp of filePaths) {
@@ -520,15 +503,6 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             prebuiltPropertyNameIndex: sharedPropertyNameIndex,
             prebuiltFunctionNodeIndex: sharedFnNodeIndex,
             preExtractedParsedFiles: preExtractedByPath,
-            sourceResolverForFile:
-              scopeFilePaths.size === primaryFilePaths.length
-                ? undefined
-                : (fp) => {
-                    const sourceLanguage = fileLanguage(fp);
-                    return sourceLanguage === null
-                      ? undefined
-                      : SCOPE_RESOLVERS.get(sourceLanguage);
-                  },
             scopeIndexStorePath: parsedFileStorePath,
             // CFG/PDG emission (#2081 M1) — opt-in; off ⇒ byte-identical graph.
             pdg: ctx.options?.pdg === true,
@@ -545,8 +519,6 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             recordResolutionOutcome: (outcome) => {
               resolutionOutcomes.push(outcome);
             },
-            onResolved: ctx.options?.onScopeResolved,
-            heritageSubstitutions,
             onWarn: (msg) => {
               if (isSemanticModelValidatorEnabled()) {
                 logger.warn(`[scope-resolution:${lang}] ${msg}`);
@@ -576,7 +548,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
                     }
                     const overallRatio = Math.min(
                       1,
-                      (processedScopeFiles + langRatio * primaryFilePaths.length) / totalScopeFiles,
+                      (processedScopeFiles + langRatio * langFileCount) / totalScopeFiles,
                     );
                     const pct = SCOPE_PCT_START + Math.round(overallRatio * SCOPE_PCT_RANGE);
                     ctx.onProgress({
@@ -628,7 +600,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
         logHeapProbe('lang-release-post-gc', `lang=${lang}`);
         logHeapProbe('scope-lang-end', `lang=${lang} filesProcessed=${stats.filesProcessed}`);
 
-        processedScopeFiles += primaryFilePaths.length;
+        processedScopeFiles += langFileCount;
         anyRan = true;
         functionSummaries.push(...stats.functionSummaries);
         undecidedSatisfaction.push(...stats.undecidedSatisfaction);
@@ -725,7 +697,6 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
 
     return {
       ran: true,
-      heritageSubstitutions,
       filesProcessed: totalFiles,
       importsEmitted: totalImports,
       referenceEdgesEmitted: totalRefs,

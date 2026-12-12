@@ -89,13 +89,6 @@ export const decodeIdentifierEscapes = (name: string): string =>
     },
   );
 
-/** Compare prototype properties by runtime name while retaining the spelling used by graph symbols. */
-export function prototypePropertyKey(spelling: string): string {
-  if (spelling.startsWith('"') || spelling.startsWith("'"))
-    return decodeStringLiteral(spelling) ?? spelling;
-  return spelling.includes('\\') ? decodeIdentifierEscapes(spelling) : spelling;
-}
-
 /** Read a written ModuleExportName as its runtime key. */
 export function canonicalModuleExportName(spelling: string): string | null {
   if (!spelling.startsWith('"') && !spelling.startsWith("'"))

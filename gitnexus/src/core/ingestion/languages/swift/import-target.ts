@@ -182,18 +182,17 @@ function narrowContext(workspaceIndex: WorkspaceIndex): SwiftResolveContext | nu
   return ctx;
 }
 
-/** Every file of the module, importer included: the memoized index bucket
- * itself, shared by every importer. Null means external / unknown. */
-function swiftModuleFilesOf(
-  moduleName: string,
-  ctx: SwiftResolveContext,
-): readonly string[] | null {
+/** Module files only — no @_exported closure. Null means external / unknown. */
+function resolveSwiftModuleFiles(moduleName: string, ctx: SwiftResolveContext): string[] | null {
   if (moduleName === '') return null;
 
   const workspace = workspaceModulesConfig(ctx.resolutionConfig);
   if (workspace !== null) {
     const files = getModuleFilesByName(ctx.allFilePaths, workspace).get(moduleName);
-    if (files !== undefined) return files;
+    if (files !== undefined) {
+      const out = excludeImporter(files, ctx.fromFile);
+      return out.length > 0 ? out : null;
+    }
     // Known but non-importable (a plugin), or every manifest was read: external.
     if (workspace.moduleNamesComplete === true || isKnownModuleName(workspace, moduleName)) {
       return null;
@@ -204,34 +203,24 @@ function swiftModuleFilesOf(
   if (declared !== null) {
     if (!declared.has(moduleName)) return null;
     const files = getDeclaredFilesByName(ctx.allFilePaths, declared).get(moduleName);
-    // A declared target with no Swift file (C sources only) is external.
-    return files === undefined || files.length === 0 ? null : files;
+    if (files === undefined) return null;
+    const out = excludeImporter(files, ctx.fromFile);
+    return out.length > 0 ? out : null;
   }
 
   if (isSwiftSdkModule(moduleName)) return null;
 
-  const files = getSwiftModuleIndex(ctx.allFilePaths).byModule.get(moduleName);
-  return files === undefined || files.length === 0 ? null : files;
-}
-
-/** Module files only — no @_exported closure, importer excluded. Null means
- * external / unknown. */
-function resolveSwiftModuleFiles(moduleName: string, ctx: SwiftResolveContext): string[] | null {
-  const files = swiftModuleFilesOf(moduleName, ctx);
-  if (files === null) return null;
+  const index = getSwiftModuleIndex(ctx.allFilePaths);
+  const files = index.byModule.get(moduleName);
+  if (files === undefined || files.length === 0) return null;
   const out = excludeImporter(files, ctx.fromFile);
   return out.length > 0 ? out : null;
 }
 
-/** `seed` closed over `@_exported import`s, each module's files from `resolve`. */
-function expandSwiftReexportFiles(
-  seed: readonly string[],
-  ctx: SwiftResolveContext,
-  resolve: (moduleName: string, ctx: SwiftResolveContext) => readonly string[] | null,
-): readonly string[] {
+function expandSwiftReexportFiles(seed: readonly string[], ctx: SwiftResolveContext): string[] {
   const parsedFiles = ctx.parsedFiles;
-  if (parsedFiles === undefined || parsedFiles.length === 0) return seed;
-  if (!getSwiftReexportFlag(parsedFiles).hasReexport) return seed;
+  if (parsedFiles === undefined || parsedFiles.length === 0) return [...seed];
+  if (!getSwiftReexportFlag(parsedFiles).hasReexport) return [...seed];
   const byPath = getSwiftParsedByPath(parsedFiles);
 
   const seenModules = new Set<string>();
@@ -240,11 +229,23 @@ function expandSwiftReexportFiles(
   let head = 0;
 
   while (head < queue.length) {
-    const parsed = byPath.get(queue[head++]);
+    const file = queue[head++];
+    const parsed = byPath.get(file);
     if (parsed === undefined) continue;
-    for (const moduleName of reexportedModules(parsed, seenModules)) {
+    for (const imp of parsed.parsedImports) {
+      if (imp.kind !== 'reexport') continue;
+      const targetRaw = imp.targetRaw;
+      if (targetRaw === null) continue;
+      const moduleName = firstSwiftModuleSegment(targetRaw);
+      if (moduleName === null || seenModules.has(moduleName)) continue;
+      // `@_exported import struct Models.User` re-exports User, not Models.
+      // File-level resolve cannot attribute a member to a file, so skip
+      // the whole-module enqueue rather than painting every Models file.
+      if (imp.importedName !== moduleName) continue;
       seenModules.add(moduleName);
-      for (const next of resolve(moduleName, ctx) ?? []) {
+      const more = resolveSwiftModuleFiles(moduleName, ctx);
+      if (more === null) continue;
+      for (const next of more) {
         if (out.has(next)) continue;
         out.add(next);
         queue.push(next);
@@ -253,25 +254,6 @@ function expandSwiftReexportFiles(
   }
 
   return [...out];
-}
-
-/** The whole modules a file re-exports (`@_exported import X`), in order,
- *  that `seenModules` does not hold yet. `seenModules` is read as each one
- *  is yielded, so the caller's additions are seen by the next. */
-function* reexportedModules(
-  parsed: ParsedFile,
-  seenModules: ReadonlySet<string>,
-): Generator<string> {
-  for (const imp of parsed.parsedImports) {
-    if (imp.kind !== 'reexport' || imp.targetRaw === null) continue;
-    const moduleName = firstSwiftModuleSegment(imp.targetRaw);
-    // `@_exported import struct Models.User` re-exports User, not Models.
-    // File-level resolve cannot attribute a member to a file, so skip
-    // the whole-module enqueue rather than painting every Models file.
-    if (moduleName === null || seenModules.has(moduleName) || imp.importedName !== moduleName)
-      continue;
-    yield moduleName;
-  }
 }
 
 export function resolveSwiftImportTarget(
@@ -286,59 +268,8 @@ export function resolveSwiftImportTarget(
   const moduleName = firstSwiftModuleSegment(targetRaw);
   if (moduleName === null) return null;
 
-  // Answer every importer of a module with the same array, so finalize can
-  // store the module once (`ScopeResolver.groupsImportTargetKinds`). The
-  // closure is computed without excluding the importer; when the importer is
-  // not in it, excluding it changes nothing along the way and the answer is
-  // the same. An importer inside its own answer takes the per-importer path.
-  const shared = sharedSwiftModuleTargets(moduleName, ctx);
-  if (shared !== null && !shared.members.has(ctx.fromFile)) return shared.targets;
-
   const files = resolveSwiftModuleFiles(moduleName, ctx);
   if (files === null) return null;
-  const expanded = expandSwiftReexportFiles(files, ctx, resolveSwiftModuleFiles);
-  if (expanded.length === 0) return null;
-  // A subset of the shared answer: readers that index a module once per
-  // shared list can answer this importer from that index.
-  if (shared !== null) OWN_ANSWERS.set(expanded, shared.targets);
-  return expanded;
-}
-
-/** A per-importer answer, by the shared answer of the same module it is a
- *  subset of. */
-const OWN_ANSWERS = new WeakMap<readonly string[], readonly string[]>();
-/** Every shared answer handed out: the same array for many importers. */
-const SHARED_ANSWERS = new WeakSet<readonly string[]>();
-
-/** For an array `resolveSwiftImportTarget` returned: the module's shared
- *  answer when the array is that answer or a per-importer subset of it
- *  (an importer inside the module it imports), undefined otherwise. */
-export function swiftSharedModuleAnswer(targets: readonly string[]): readonly string[] | undefined {
-  return SHARED_ANSWERS.has(targets) ? targets : OWN_ANSWERS.get(targets);
-}
-
-/** The re-export closure of a module's shared bucket, memoized per bucket. */
-interface SharedTargets {
-  readonly parsedFiles: readonly ParsedFile[] | undefined;
-  readonly targets: readonly string[];
-  /** `targets` as a set: every importer asks whether it is one of them. */
-  readonly members: ReadonlySet<string>;
-}
-const SWIFT_SHARED_TARGETS = new WeakMap<readonly string[], SharedTargets>();
-
-function sharedSwiftModuleTargets(
-  moduleName: string,
-  ctx: SwiftResolveContext,
-): SharedTargets | null {
-  const files = swiftModuleFilesOf(moduleName, ctx);
-  if (files === null) return null;
-  const hit = SWIFT_SHARED_TARGETS.get(files);
-  // Not `hit?.parsedFiles === …` alone: with no parsed files that would hold
-  // for a missing entry too.
-  if (hit?.parsedFiles === ctx.parsedFiles && hit !== undefined) return hit;
-  const targets = expandSwiftReexportFiles(files, ctx, swiftModuleFilesOf);
-  SHARED_ANSWERS.add(targets);
-  const shared = { parsedFiles: ctx.parsedFiles, targets, members: new Set(targets) };
-  SWIFT_SHARED_TARGETS.set(files, shared);
-  return shared;
+  const expanded = expandSwiftReexportFiles(files, ctx);
+  return expanded.length > 0 ? expanded : null;
 }

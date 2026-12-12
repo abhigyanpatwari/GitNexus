@@ -35,14 +35,17 @@
  *   rejects any trailing characters after `a` or `i`, which is what keeps an
  *   accidentally empty-name `c` or `f` segment refusing instead of decoding as
  *   one of these.
- * - A trailing `|~` segment is the TRUNCATION MARKER: the chain is minted so the
- *   call stays visible, but it must never be used for typing. A provider sets it
- *   for a receiver it can walk but not type structurally (for example a
- *   subscript it cannot prove selects one element), and it is the contract
- *   for any future producer that reports a chain cut at
- *   `MAX_CHAIN_DEPTH`. A consumer MUST treat a truncated chain as unusable for
- *   typing (the fold declines, so the call is recorded as an unresolved
- *   receiver) but never as an error.
+ * - A trailing `|~` segment is the TRUNCATION MARKER. NOTE: no current producer
+ *   mints one. `extractMixedChain` signals "stopped early" by returning
+ *   `baseReceiverName: undefined`, and the encoder requires a base, so a
+ *   truncated chain is unrepresentable rather than merely unused. The marker and
+ *   the decoder/fold guards are kept as a forward-compatible contract: a future
+ *   producer that CAN report a partial chain must set it, and the fold already
+ *   refuses such chains. Read the `truncated` field as "reserved", not "live". the chain hit
+ *   `MAX_CHAIN_DEPTH` and what is encoded is a base-side PREFIX of the real
+ *   chain. A consumer MUST treat a truncated chain as unusable for typing —
+ *   the missing tail is exactly what determines the final type — but never as
+ *   an error.
  *
  * `|` and `~` cannot appear in an identifier in any supported language, so the
  * format needs no escaping and a malformed payload cannot silently decode as a

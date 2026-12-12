@@ -1,5 +1,4 @@
 import type { ParsedFile } from 'gitnexus-shared';
-import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { generateId } from '../../../../lib/utils.js';
 import { DART_PACKAGE_IDENTITY_REASON } from './query-provider.js';
@@ -86,7 +85,7 @@ export function emitDartPackageDependencies(
         sourceId,
         targetId,
         type: 'IMPORTS',
-        confidence: EdgeConfidence.packageManifestDependency,
+        confidence: 1,
         reason: DART_PACKAGE_IDENTITY_REASON,
       });
     }

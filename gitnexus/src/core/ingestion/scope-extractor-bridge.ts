@@ -45,9 +45,7 @@ export function extractParsedFile(
   filePath: string,
   onWarn?: ScopeBridgeWarn,
   cachedTree?: unknown,
-  source:
-    | ScopeCaptureSourceKind
-    | { sourceKind?: ScopeCaptureSourceKind; parseContext?: string } = 'full-file',
+  sourceKind: ScopeCaptureSourceKind = 'full-file',
   notebookSegments?: readonly NotebookLineSegment[],
   lineOffset?: number,
   scriptLanguage?: string,
@@ -66,9 +64,7 @@ export function extractParsedFile(
         ? (provider.preprocessSource?.(sourceText, filePath) ?? sourceText)
         : sourceText;
     const captures = provider.emitScopeCaptures(parseText, filePath, cachedTree, {
-      ...(typeof source === 'string'
-        ? { sourceKind: source }
-        : { ...source, sourceKind: source.sourceKind ?? 'full-file' }),
+      sourceKind,
       ...(scriptLanguage !== undefined ? { scriptLanguage } : {}),
       ...(notebookSegments ? { notebookSegments } : {}),
       ...(lineOffset !== undefined ? { lineOffset } : {}),
@@ -76,13 +72,6 @@ export function extractParsedFile(
     });
     return extractScope(captures, filePath, provider);
   } catch (err) {
-    // Callers drain the capture side channel only for a produced ParsedFile,
-    // so discard whatever the capture pass recorded before the failure.
-    try {
-      provider.collectCaptureSideChannel?.(filePath);
-    } catch {
-      // The extraction failure below is the one to report.
-    }
     const message = `scope extraction failed for ${filePath}: ${
       err instanceof Error ? err.message : String(err)
     }`;

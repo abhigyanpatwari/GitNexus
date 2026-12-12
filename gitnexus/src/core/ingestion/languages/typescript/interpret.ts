@@ -15,7 +15,6 @@
  * `@type-binding.type`.
  */
 
-import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import type {
   CaptureMatch,
   ParsedImport,
@@ -312,15 +311,9 @@ export function tsQualifiedTypeLookupSpelling(
     position: typeRef.lookupPosition,
     purpose: typeRef.lookupPurpose ?? 'type',
   });
-  if (claim.scope && claim.imports.some((edge) => edge.kind === 'namespace'))
-    return { spelling, scope: claim.scope.id };
-  const local = publishedNamespaceMember(
-    claim.bindings,
-    spelling.split('.').slice(1),
-    scopes,
-    typeRef.lookupPurpose ?? 'type',
-  );
-  return local ? { spelling: local.local, scope: local.scope } : null;
+  return claim.scope && claim.imports.some((edge) => edge.kind === 'namespace')
+    ? { spelling, scope: claim.scope.id }
+    : null;
 }
 
 /** Types that carry no discriminating information for chain resolution.
@@ -378,7 +371,7 @@ function stripGeneric(text: string): string {
 /** `User[]` / `(User)[]` → `User`. Chained `User[][]` unwraps one
  *  level at a time per resolve pass. */
 function stripArraySuffix(text: string): string {
-  if (text.length > 2 && text.endsWith('[]')) {
+  if (text.endsWith('[]')) {
     const inner = text.slice(0, -2).trim();
     // Unwrap a single pair of parentheses introduced for precedence
     // disambiguation: `(User | Admin)[]` — we leave the union intact

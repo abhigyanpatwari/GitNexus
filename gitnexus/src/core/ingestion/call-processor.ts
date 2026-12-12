@@ -18,8 +18,7 @@
 import { KnowledgeGraph } from '../graph/types.js';
 import type { SemanticModel, SymbolTableReader } from './model/index.js';
 import { compareCodeUnits, generateId } from '../../lib/utils.js';
-import { EdgeConfidence } from 'gitnexus-shared';
-import type { ParsedImport, Range, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedImport, SymbolDefinition } from 'gitnexus-shared';
 import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
@@ -63,44 +62,8 @@ interface RouteHandlerResolutionContext {
   /** User route configuration forwarded to provider handler hooks. */
   readonly routeHookConfig?: RouteHookConfig;
   readonly isExportedSymbol: (nodeId: string) => boolean;
-  /**
-   * 0-based graph-node startLine, to tell same-name handlers of one file
-   * apart: tRPC procedures, and a decorator route that names its `handlerRange`.
-   */
+  /** 0-based graph-node startLine for same-name tRPC handler disambiguation. */
   readonly nodeStartLine?: (nodeId: string) => number | undefined;
-  /** 0-based graph-node startColumn, for two same-name handlers on one line. */
-  readonly nodeStartColumn?: (nodeId: string) => number | undefined;
-}
-
-/** A shared graph id cannot distinguish separate ownerless method declarations. */
-function ownerlessMethod(def: SymbolDefinition): boolean {
-  return def.type === 'Method' && !def.ownerId;
-}
-
-/** Map each starting position of a same-name bucket to its one proven declaration.
- * Null permanently marks a collision, including distinct graph ids at the same position. */
-function indexHandlerPositions(
-  defs: readonly SymbolDefinition[],
-  startLine: (id: string) => number | undefined,
-  startColumn: (id: string) => number | undefined,
-): Map<string, SymbolDefinition | null> {
-  const positions = new Map<string, SymbolDefinition | null>();
-  for (const def of defs) {
-    const line = startLine(def.nodeId);
-    const column = startColumn(def.nodeId);
-    if (line === undefined || column === undefined) continue;
-    const key = `${line}:${column}`;
-    const previous = positions.get(key);
-    if (previous === undefined) {
-      positions.set(key, def);
-    } else if (
-      previous &&
-      (previous.nodeId !== def.nodeId || ownerlessMethod(previous) || ownerlessMethod(def))
-    ) {
-      positions.set(key, null);
-    }
-  }
-  return positions;
 }
 
 /** Same Function/Method gate as data-route resolution (`routeCallables`). */
@@ -213,7 +176,7 @@ export function buildExportedTypeMapFromGraph(
  * resolve by global class name, so this matches the legacy `global`-tier
  * confidence the tiered resolver previously assigned these edges.
  */
-const ROUTE_EDGE_CONFIDENCE = EdgeConfidence.routeControllerCall;
+const ROUTE_EDGE_CONFIDENCE = 0.5;
 
 /**
  * Resolve a route's controller class from its normalized dot-joined
@@ -385,7 +348,7 @@ export const processRoutesFromExtracted = async (
         sourceId,
         targetId: guessedId,
         type: 'CALLS',
-        confidence: confidence * EdgeConfidence.guessedRouteMethodMultiplier,
+        confidence: confidence * 0.8,
         reason: 'laravel-route',
       });
       continue;
@@ -404,57 +367,6 @@ export const processRoutesFromExtracted = async (
 
   onProgress?.(extractedRoutes.length, extractedRoutes.length);
 };
-
-type RouteDeclaration = ExtractedRoute | ExtractedDecoratorRoute;
-
-interface RouteOwner {
-  route: RouteDeclaration;
-  symbolId?: string;
-}
-
-/** A relocated declaration and a pre-existing ordinary declaration on the same endpoint. */
-export interface MountedRouteCollision {
-  alias: string;
-  ordinary: RouteOwner;
-  mounted: RouteOwner;
-}
-
-function unmountedUrl(route: RouteDeclaration): string | undefined {
-  return 'unmountedPrefix' in route && route.unmountedPrefix !== undefined
-    ? normalizeExtractedRoutePath(route.routePath, route.unmountedPrefix)
-    : undefined;
-}
-
-/** Preserve each declaration's first winner at the resolver's existing precedence. */
-function rememberMountedCollision(
-  collisions: Map<string, MountedRouteCollision>,
-  key: string,
-  previous: RouteOwner,
-  next: RouteOwner,
-): void {
-  const previousTest = isTestRouteFile(previous.route.filePath);
-  if (previousTest !== isTestRouteFile(next.route.filePath)) {
-    // A production winner supersedes both previously selected test owners.
-    if (previousTest) collisions.delete(key);
-    return;
-  }
-  if (collisions.has(key)) return;
-  const first = unmountedUrl(previous.route);
-  const second = unmountedUrl(next.route);
-  if (first !== undefined && second === undefined)
-    collisions.set(key, { alias: first, ordinary: next, mounted: previous });
-  if (second !== undefined && first === undefined)
-    collisions.set(key, { alias: second, ordinary: previous, mounted: next });
-}
-
-function mountedCollisionRecorder(
-  routes: readonly ExtractedDecoratorRoute[],
-  collisions?: Map<string, MountedRouteCollision>,
-) {
-  if (!collisions || !routes.some((route) => route.unmountedPrefix !== undefined)) return;
-  return (key: string, previous: RouteOwner, next: RouteOwner) =>
-    rememberMountedCollision(collisions, key, previous, next);
-}
 
 /**
  * Resolve each route's handler to a real symbol UID, keyed by the route's
@@ -482,9 +394,7 @@ function mountedCollisionRecorder(
  * pre-#2289 behavior. Routes whose handler cannot be *uniquely* resolved (no
  * name, zero matches, or an ambiguous same-name match) carry no
  * `handlerSymbolId`; the extractor then falls back to source scan for that route
- * (fail-open, no regression, never a wrong handler). A decorator route that
- * names the range of its handler's declaration (`handlerRange`) settles a
- * same-name match with it: the definition starting at that position, or none.
+ * (fail-open, no regression, never a wrong handler).
  */
 export function resolveRouteHandlerSymbols(
   model: SemanticModel,
@@ -492,15 +402,10 @@ export function resolveRouteHandlerSymbols(
   decoratorRoutes: readonly ExtractedDecoratorRoute[],
   routeContext?: RouteHandlerResolutionContext,
   selectedRoutes?: Set<ExtractedRoute | ExtractedDecoratorRoute>,
-  mountedCollisions?: Map<string, MountedRouteCollision>,
 ): Map<string, string> {
   const out = new Map<string, string>();
   const claimed = new Map<string, ExtractedRoute | ExtractedDecoratorRoute>();
   const admittedDecoratorRoutes = reconcileDispatchGuardRoutes(decoratorRoutes);
-  const recordMountedCollision = mountedCollisionRecorder(
-    admittedDecoratorRoutes,
-    mountedCollisions,
-  );
 
   // Resolve a single same-file symbol by name. Exactly one match → its nodeId.
   // Zero or many matches → undefined (fail-open). tRPC same-name handlers
@@ -513,29 +418,6 @@ export function resolveRouteHandlerSymbols(
   const uniqueById = (defs: readonly SymbolDefinition[]): SymbolDefinition | undefined => {
     const byId = new Map(defs.map((def) => [def.nodeId, def]));
     return byId.size === 1 ? byId.values().next().value : undefined;
-  };
-
-  // The one definition that starts where `range` does. Two methods of one
-  // name can share a line, never a position. Graph nodes store a 0-based
-  // `startLine`; a `Range` line is 1-based. No position reader, or no
-  // definition at that position → undefined: the nearest one is another
-  // declaration.
-  // lookupExactAll returns the bucket itself. The graph and its symbols are fixed
-  // during this invocation; a subsequent resolution gets a fresh cache.
-  const handlerPositions = new Map<
-    readonly SymbolDefinition[],
-    Map<string, SymbolDefinition | null>
-  >();
-  const declaredAt = (defs: readonly SymbolDefinition[], range: Range): string | undefined => {
-    const startLine = routeContext?.nodeStartLine;
-    const startColumn = routeContext?.nodeStartColumn;
-    if (startLine === undefined || startColumn === undefined) return undefined;
-    let positions = handlerPositions.get(defs);
-    if (!positions) {
-      positions = indexHandlerPositions(defs, startLine, startColumn);
-      handlerPositions.set(defs, positions);
-    }
-    return positions.get(`${toZeroBasedLine(range.startLine)}:${range.startCol}`)?.nodeId;
   };
 
   const routeCallables = (defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] =>
@@ -631,12 +513,6 @@ export function resolveRouteHandlerSymbols(
     const url = normalizeExtractedRoutePath(route.routePath, route.prefix ?? null);
     const key = routeNodeKey(normalizeRouteMethod(route.httpMethod), url);
     const previous = claimed.get(key);
-    if (previous)
-      recordMountedCollision?.(
-        key,
-        { route: previous, symbolId: out.get(key) },
-        { route, symbolId },
-      );
     if (previous && (!isTestRouteFile(previous.filePath) || isTestRouteFile(route.filePath)))
       return;
     if (previous) selectedRoutes?.delete(previous);
@@ -716,12 +592,7 @@ export function resolveRouteHandlerSymbols(
     if (dr.source === DATA_ROUTE_TABLE_SOURCE) return dataHandlerByRoute.get(dr);
     const providerHandler = routeContext?.providerRouteHandler?.(dr.filePath);
     if (providerHandler) return providerHandler(dr, providerContext);
-    if (!dr.handlerName) return undefined;
-    // An inherited handler is declared in another file than the route's own,
-    // where another class may declare a method of the same name.
-    const defs = model.symbols.lookupExactAll(dr.handlerFilePath ?? dr.filePath, dr.handlerName);
-    if (defs.length <= 1) return defs[0]?.nodeId;
-    return dr.handlerRange === undefined ? undefined : declaredAt(defs, dr.handlerRange);
+    return dr.handlerName ? uniqueSymbolId(dr.filePath, dr.handlerName) : undefined;
   };
 
   // Decorator routes (Spring / FastAPI / generic) — the decorated handler in
@@ -918,61 +789,18 @@ export const matchFetchRouteKeys = (
   return tied ? undefined : best;
 };
 
-export interface MountedFetchRoutes {
-  urls: Map<string, string[]>;
-  methods: Map<string, string | undefined>;
-  ordinary: ReadonlySet<string>;
-}
-
-/** A relocated route needs a compatible request method and, when known, the actual base. */
-export function requestRouteKeys(
-  call: ExtractedFetchCall,
-  normalized: string,
-  served: Map<string, string[]>,
-  mounts?: MountedFetchRoutes,
-): string[] {
-  const servedKeys = matchFetchRouteKeys(normalized, served) ?? [];
-  if (!mounts) return servedKeys;
-  const keys = new Set(
-    servedKeys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)),
-  );
-  let relocated = servedKeys;
-  if (call.mountedFetchURL !== undefined) {
-    const actual = call.mountedFetchURL && normalizeFetchURL(call.mountedFetchURL);
-    relocated = actual ? (matchFetchRouteKeys(actual, served) ?? []) : [];
-  } else if (call.hasOmittedBase) relocated = matchFetchRouteKeys(normalized, mounts.urls) ?? [];
-  for (const key of relocated) {
-    if (!mounts.methods.has(key)) continue;
-    const method = mounts.methods.get(key);
-    if (call.httpMethod && (!method || method === '*' || method === call.httpMethod)) keys.add(key);
-  }
-  return [...keys];
-}
-
-/** An ambiguous ordinary match still contributes to the file's historical request count. */
-function matchesOrdinaryRoute(
-  normalized: string,
-  served: Map<string, string[]>,
-  mounts?: MountedFetchRoutes,
-): boolean {
-  for (const [url, keys] of served) {
-    if (
-      routeMatches(normalized, url) &&
-      keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key))
-    )
-      return true;
-  }
-  return false;
-}
-
 /**
  * Create FETCHES edges from extracted fetch() calls to matching Route nodes.
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Ordinary routes retain URL-only matching (#2289), including every verb at a
- * shared URL. For relocated routes, the provider supplies the request method
- * and any known base so a new edge identifies a compatible route.
+ * Matching stays URL-only (#2289): a verb-less consumer (a `fetch()` call has
+ * no statically-known HTTP method) matches a route by URL and connects to
+ * **every** Route node sharing that URL — i.e. both the `GET /x` and `POST /x`
+ * nodes when a URL carries multiple verbs. `routeUrlToKeys` therefore maps each
+ * route URL to the list of `routeNodeKey` identities at that URL; a single-verb
+ * (or method-less) URL has a one-element list, keeping edges byte-identical to
+ * the pre-#2289 behavior.
  *
  * The edge is file-level. Its reason also names the callables that hold the
  * request sites, one `|via:<id>` field each, under the same attribution as the
@@ -987,9 +815,7 @@ export const processNextjsFetchRoutes = (
   fetchCalls: ExtractedFetchCall[],
   routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
   consumerContents?: Map<string, string>, // filePath → file content
-  mounts?: MountedFetchRoutes,
 ) => {
-  const keysByCall = new Map<ExtractedFetchCall, string[]>();
   // Pre-count how many route URLs each consumer file matches (for confidence
   // attribution). Counts once per call that matches any URL — independent of how
   // many verbs share that URL — so the multi-fetch heuristic is unchanged.
@@ -997,10 +823,12 @@ export const processNextjsFetchRoutes = (
   for (const call of fetchCalls) {
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
-    const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts);
-    keysByCall.set(call, keys);
-    if (keys.length || matchesOrdinaryRoute(normalized, routeUrlToKeys, mounts))
-      routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
+    for (const routeURL of routeUrlToKeys.keys()) {
+      if (routeMatches(normalized, routeURL)) {
+        routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
+        break;
+      }
+    }
   }
 
   const callables = new EnclosingCallableIndex(graph, new Set(fetchCalls.map((c) => c.filePath)));
@@ -1013,8 +841,11 @@ export const processNextjsFetchRoutes = (
     { sourceId: string; targetId: string; filePath: string; via: Set<string> }
   >();
   for (const call of fetchCalls) {
-    const routeKeys = keysByCall.get(call);
-    if (!routeKeys?.length) continue;
+    const normalized = normalizeFetchURL(call.fetchURL);
+    if (!normalized) continue;
+
+    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
+    if (!routeKeys) continue;
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
 
@@ -1057,7 +888,7 @@ export const processNextjsFetchRoutes = (
       sourceId: edge.sourceId,
       targetId: edge.targetId,
       type: 'FETCHES',
-      confidence: EdgeConfidence.fetchRoute,
+      confidence: 0.9,
       reason,
     });
   }

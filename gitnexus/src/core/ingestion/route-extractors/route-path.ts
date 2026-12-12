@@ -17,8 +17,10 @@ import { isTestFilePath } from '../utils/test-file-path.js';
  * slashes and strips trailing ones; an empty result degrades to `/`.
  */
 export function normalizeExtractedRoutePath(routePath: string, prefix: string | null): string {
-  const joined = `/${prefix?.trim() ?? ''}/${routePath.trim()}`.replace(/\/+/g, '/');
-  return joined.length > 1 && joined.endsWith('/') ? joined.slice(0, -1) : joined;
+  const pathPart = routePath.trim().replace(/^\/+/, '').replace(/\/+$/g, '');
+  const prefixPart = prefix?.trim().replace(/^\/+/, '').replace(/\/+$/g, '');
+  const joined = prefixPart ? `/${prefixPart}${pathPart ? `/${pathPart}` : ''}` : `/${pathPart}`;
+  return joined.replace(/\/+/g, '/') || '/';
 }
 
 const VALID_HTTP_METHODS = new Set([

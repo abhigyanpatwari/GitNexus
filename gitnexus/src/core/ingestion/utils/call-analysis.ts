@@ -649,11 +649,8 @@ const TRANSPARENT_RECEIVER_WRAPPERS = new Map<string, string | null | typeof SOL
   ['tuple_expression', SOLE_ELEMENT], // Swift `(await svc.getUserAsync())`
 ]);
 
-/** Guarded wrappers can read the whole receiver text to check a postfix operator. */
-const MAX_GUARDED_WRAPPER_DEPTH = 3;
-
 /** Is `node` a wrapper that denotes exactly what its operand denotes? */
-function isTransparentReceiverWrapper(node: SyntaxNode, depth: number): boolean {
+function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
   // `node.type` is a native getter, and this predicate runs on every receiver
   // node. Crossing it twice for two separate table lookups measured 376 ns/check
   // against 188 ns for the single read below.
@@ -663,7 +660,6 @@ function isTransparentReceiverWrapper(node: SyntaxNode, depth: number): boolean 
   // `has` probe, and one crossing of the native `node.type` getter.
   if (operator === undefined) return false;
   if (operator === null) return true;
-  if (depth >= MAX_GUARDED_WRAPPER_DEPTH) return false;
   // `(`, the element, `)`: anything more is a comma, a label or a second
   // element, and then the node is a real tuple.
   if (operator === SOLE_ELEMENT) return node.childCount === 3 && node.namedChildCount === 1;
@@ -674,12 +670,22 @@ function isTransparentReceiverWrapper(node: SyntaxNode, depth: number): boolean 
   return node.text.trimEnd().endsWith(operator);
 }
 
-/** Follow unconditional wrappers to their operand regardless of nesting depth. */
-export function unwrapTransparentReceiver(node: SyntaxNode): SyntaxNode {
+/**
+ * Iteration bound for the wrapper peel. Its OWN constant, not `MAX_CHAIN_DEPTH`.
+ *
+ * The two answer unrelated questions — "how many chain hops do we type?" versus
+ * "how many redundant parens might someone write?" — and sharing one number
+ * meant raising the chain cap silently widened this loop as a side effect. That
+ * coupling is easy to miss precisely because the shared name reads as
+ * intentional. `((x))` nests twice; nothing real nests deeply.
+ */
+const MAX_TRANSPARENT_WRAPPER_DEPTH = 3;
+
+/** Peel transparent wrappers off a base receiver node. */
+function unwrapTransparentReceiver(node: SyntaxNode): SyntaxNode {
   let current = node;
-  for (let depth = 0; isTransparentReceiverWrapper(current, depth); depth++) {
-    // Comments are named children too: `(/* note */ svc)` exposes the comment first.
-    const inner = current.namedChildren?.find((c) => c !== null && !c.type.includes('comment'));
+  for (let i = 0; i < MAX_TRANSPARENT_WRAPPER_DEPTH && isTransparentReceiverWrapper(current); i++) {
+    const inner = current.namedChildren?.find((c) => c !== null);
     if (inner === undefined || inner === null) break;
     current = inner;
   }
@@ -744,17 +750,8 @@ function calleeMemberName(funcNode: SyntaxNode): string | undefined {
   return name === null ? undefined : stripTypeArguments(name).text;
 }
 
-/**
- * Provider evidence that a subscript node selects exactly one element
- * (`repos[0]`), not a range or a named property. Absent, every subscript is
- * read as an element.
- */
-export type ElementIndexEvidence = (subscript: SyntaxNode) => boolean;
-
 export function extractMixedChain(
   receiverNode: SyntaxNode,
-  literalIndexName?: (index: SyntaxNode | null) => string | undefined,
-  isElementIndex?: ElementIndexEvidence,
 ): { chain: MixedChainStep[]; baseReceiverName: string | undefined } | undefined {
   const chain: MixedChainStep[] = [];
   let current: SyntaxNode = receiverNode;
@@ -779,11 +776,9 @@ export function extractMixedChain(
       let methodName: string | undefined;
       let innerReceiver: SyntaxNode | null = null;
 
-      if (funcNode)
-        methodName =
-          literalIndexName && funcNode.type === 'subscript_expression'
-            ? literalIndexName(funcNode.childForFieldName('index'))
-            : calleeMemberName(funcNode);
+      if (funcNode) {
+        methodName = calleeMemberName(funcNode);
+      }
       // Kotlin/Swift: call_expression → navigation_expression
       if (!funcNode && current.type === 'call_expression') {
         const callee = current.firstNamedChild;
@@ -904,12 +899,6 @@ export function extractMixedChain(
         };
       }
     } else if (subscriptCall || SUBSCRIPT_NODE_TYPES.has(current.type)) {
-      // An index step carries no operand, so it reads as ONE element. Where the
-      // provider can tell, a subscript it cannot prove selects one (a range, a
-      // named key) ends the walk here; the capture layer then mints the chain
-      // marked unusable for typing, so the call is a recorded unresolved
-      // receiver rather than folding a slice or a property as the element.
-      if (isElementIndex !== undefined && !isElementIndex(current)) return undefined;
       // Name-free: a subscript key is a VALUE, not an identifier the resolver
       // could look up, so there is no member name to record.
       chain.unshift({ kind: 'index' });

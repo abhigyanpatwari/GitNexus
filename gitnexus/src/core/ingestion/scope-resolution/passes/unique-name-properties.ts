@@ -64,7 +64,6 @@
  */
 
 import type { ImportVisibility, ParsedFile, ReferenceSite, ScopeId } from 'gitnexus-shared';
-import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -73,7 +72,7 @@ import { referenceEdgeKey } from '../graph-bridge/edges.js';
 import { callableFlowSiteKey } from './callable-value-flow.js';
 import { isTestFile } from '../../entry-point-scoring.js';
 import { answeredSiteKey } from '../resolution-outcome.js';
-import { EdgeConfidence, getLanguageFromFilename } from 'gitnexus-shared';
+import { getLanguageFromFilename } from 'gitnexus-shared';
 
 /** Language a definition lives in, for reporting which anchor a reader cannot reach. */
 function languageOf(filePath: string): string {
@@ -85,7 +84,7 @@ function languageOf(filePath: string): string {
  * 0.5 and not the 0.85 default: a consumer filtering on confidence must be able
  * to drop these without dropping scope-resolved edges.
  */
-const UNIQUE_NAME_CONFIDENCE = EdgeConfidence.uniquePropertyName;
+const UNIQUE_NAME_CONFIDENCE = 0.5;
 
 const EDGE_REASON = 'scope-resolution: unique-name property';
 
@@ -118,11 +117,6 @@ interface PropertyCandidate {
    * competitor problem it was avoiding does not come back.
    */
   readonly fromReturnShape: boolean;
-  /**
-   * True when every `HAS_PROPERTY` owner of this node is an `Enum`. A provider
-   * that sets `excludeEnumMembersFromNameFallback` skips these (#4216).
-   */
-  readonly enumMember: boolean;
 }
 
 /**
@@ -140,21 +134,6 @@ interface ImportedFiles {
 
 /** Most distinct names reported back; enough to act on, bounded for logs. */
 const MAX_REPORTED_AMBIGUOUS_NAMES = 25;
-
-/** Keep the lexically first names without sorting the entire diagnostic population. */
-function firstReportedNames(names: Iterable<string>): string[] {
-  const sample: string[] = [];
-  for (const name of names) {
-    sample.push(name);
-    // A name outside the first 25 in this batch cannot enter the global first 25.
-    if (sample.length === 2 * MAX_REPORTED_AMBIGUOUS_NAMES) {
-      sample.sort(compareCodeUnits);
-      sample.length = MAX_REPORTED_AMBIGUOUS_NAMES;
-    }
-  }
-  sample.sort(compareCodeUnits);
-  return sample.slice(0, MAX_REPORTED_AMBIGUOUS_NAMES);
-}
 
 export interface UniqueNamePropertyStats {
   /** Edges emitted from a name match at any tier. */
@@ -203,19 +182,6 @@ export interface UniqueNamePropertyStats {
   }[];
 }
 
-function enumOnlyPropertyIds(graph: KnowledgeGraph): Set<string> {
-  // Enum-owned members. An id another owner also claims stays out of this set:
-  // that owner's field is a real candidate.
-  const enumMembers = new Set<string>();
-  const otherMembers = new Set<string>();
-  for (const rel of graph.iterRelationshipsByType('HAS_PROPERTY')) {
-    const owners = graph.getNode(rel.sourceId)?.label === 'Enum' ? enumMembers : otherMembers;
-    owners.add(rel.targetId);
-  }
-  for (const id of otherMembers) enumMembers.delete(id);
-  return enumMembers;
-}
-
 /**
  * Every `Property` node in the graph, grouped by name.
  *
@@ -235,7 +201,6 @@ export type PropertyNameIndex = ReadonlyMap<string, readonly PropertyCandidate[]
 
 export function buildPropertyNameIndex(graph: KnowledgeGraph): PropertyNameIndex {
   const byName = new Map<string, PropertyCandidate[]>();
-  const enumMembers = enumOnlyPropertyIds(graph);
   // A node's id fixes its name, so one id set stands in for a per-name scan.
   const indexed = new Set<string>();
   for (const node of graph.iterNodes()) {
@@ -250,7 +215,6 @@ export function buildPropertyNameIndex(graph: KnowledgeGraph): PropertyNameIndex
       id: node.id,
       filePath,
       fromReturnShape: node.properties.fromReturnShape === true,
-      enumMember: enumMembers.has(node.id),
     };
     const existing = byName.get(name);
     if (existing === undefined) byName.set(name, [candidate]);
@@ -295,35 +259,6 @@ function candidatesForLanguage(
   // means too many to choose between (reportable), and a list means proceed to
   // narrowing.
   return mine.length === 0 ? undefined : mine;
-}
-
-/**
- * Classify each name once for this language pass. The shared index is read-only;
- * enum policy and the language's file set stay fixed across all its read sites.
- * Import visibility and same-file preference still depend on the reader.
- */
-function languageCandidateLookup(ownFilePaths: ReadonlySet<string>, excludeEnumMembers: boolean) {
-  interface Classification {
-    candidates: ReturnType<typeof candidatesForLanguage>;
-    foreignLanguages?: Set<string>;
-  }
-  const cache = new WeakMap<readonly PropertyCandidate[], Classification>();
-  return (indexed: readonly PropertyCandidate[]): Classification => {
-    const cached = cache.get(indexed);
-    if (cached !== undefined) return cached;
-    const eligible = excludeEnumMembers
-      ? indexed.filter((candidate) => !candidate.enumMember)
-      : indexed;
-    const candidates = candidatesForLanguage(eligible, ownFilePaths);
-    const classification: Classification = { candidates };
-    if (candidates === undefined && eligible.length > 0) {
-      classification.foreignLanguages = new Set(
-        eligible.map((candidate) => languageOf(candidate.filePath)),
-      );
-    }
-    cache.set(indexed, classification);
-    return classification;
-  };
 }
 
 /**
@@ -397,7 +332,6 @@ function directImportsByFile(
  */
 function narrowToSingleCandidate(
   candidatesIn: readonly PropertyCandidate[],
-  workspaceUnique: boolean,
   readingFile: string,
   importedFiles: ImportedFiles | undefined,
   site: ReferenceSite,
@@ -445,7 +379,7 @@ function narrowToSingleCandidate(
     // reader "unambiguous workspace-wide match" for an answer that was
     // narrowed. The edge is the same; what it is allowed to say about itself is
     // not. `narrowed` counts it correctly now too, since that keys off the tier.
-    const tier = workspaceUnique ? 'workspace-unique' : 'ranked';
+    const tier = candidatesIn.length === 1 ? 'workspace-unique' : 'ranked';
     return { id: ranked[0]!.id, tier };
   }
   candidates = ranked;
@@ -499,14 +433,9 @@ export function emitUniqueNamePropertyAccesses(
    * mode: a site that was only counted still has no edge.
    */
   answeredSink?: Set<string>,
-  /** `ScopeResolver.excludeEnumMembersFromNameFallback` of the reading language. */
-  excludeEnumMembers = false,
 ): UniqueNamePropertyStats {
   const byName = prebuiltPropertyNameIndex ?? buildPropertyNameIndex(graph);
-  const classify = languageCandidateLookup(
-    new Set(parsedFiles.map((p) => p.filePath)),
-    excludeEnumMembers,
-  );
+  const ownFilePaths = new Set(parsedFiles.map((p) => p.filePath));
   if (byName.size === 0) {
     return {
       emitted: 0,
@@ -539,13 +468,22 @@ export function emitUniqueNamePropertyAccesses(
       const siteKey = callableFlowSiteKey(parsed.filePath, site.atRange);
       if (skipSites.has(siteKey)) continue;
 
-      const indexedWithName = byName.get(site.name);
-      if (indexedWithName === undefined) continue;
-      const { candidates, foreignLanguages } = classify(indexedWithName);
+      const allWithName = byName.get(site.name);
+      if (allWithName === undefined) continue;
+      const candidates = candidatesForLanguage(allWithName, ownFilePaths);
       if (candidates === undefined) {
-        if (foreignLanguages !== undefined) {
-          crossLanguageOnly++;
-          crossLanguageAnchors.set(site.name, foreignLanguages);
+        // The name IS defined in this workspace, just not in a language this
+        // pass may infer across — so declining is correct, and staying silent
+        // about it is not. An empty answer here is byte-identical to "this
+        // field is unused", which is the confident-empty failure this whole
+        // series exists to remove; the only difference is that the missing
+        // fact is now about the ANALYZER's reach rather than the code's.
+        crossLanguageOnly++;
+        if (!crossLanguageAnchors.has(site.name)) {
+          crossLanguageAnchors.set(
+            site.name,
+            new Set(allWithName.map((c) => languageOf(c.filePath))),
+          );
         }
         continue;
       }
@@ -565,7 +503,6 @@ export function emitUniqueNamePropertyAccesses(
 
       const choice = narrowToSingleCandidate(
         candidates,
-        indexedWithName.length === 1,
         parsed.filePath,
         directImports(parsed.filePath),
         site,
@@ -606,11 +543,11 @@ export function emitUniqueNamePropertyAccesses(
     emitted,
     ambiguous,
     narrowed,
-    ambiguousNames: firstReportedNames(ambiguousNames),
+    ambiguousNames: Array.from(ambiguousNames).sort().slice(0, MAX_REPORTED_AMBIGUOUS_NAMES),
     crossLanguageOnly,
-    crossLanguageOnlyNames: firstReportedNames(crossLanguageAnchors.keys()).map((name) => ({
-      name,
-      languages: Array.from(crossLanguageAnchors.get(name)!).sort(compareCodeUnits),
-    })),
+    crossLanguageOnlyNames: Array.from(crossLanguageAnchors)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .slice(0, MAX_REPORTED_AMBIGUOUS_NAMES)
+      .map(([name, languages]) => ({ name, languages: Array.from(languages).sort() })),
   };
 }

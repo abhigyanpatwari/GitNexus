@@ -9,7 +9,8 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
-import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
+import { createClassExtractor } from '../class-extractors/generic.js';
+import { kotlinClassConfig } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { assertCloneable } from '../workers/clone-safety.js';
@@ -147,13 +148,6 @@ export const kotlinProvider = defineLanguage({
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
-  // Same-package declarations are visible without an import, so no IMPORTS
-  // edge leads the incremental importer walk to a caller whose binding
-  // changes when a package sibling is added, renamed or deleted. Packages are
-  // not tied to directories and a deleted file has no source to name its
-  // package, so the group is the whole language; members are rewritten only
-  // when their graph rows change (incremental/file-row-digests.ts).
-  incrementalResolutionGroup: () => 'workspace',
   readWorkspaceImports: (source) =>
     Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
       name: match[1],
@@ -209,8 +203,7 @@ export const kotlinProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(kotlinConfig),
   methodExtractor: createMethodExtractor(kotlinMethodConfig),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
-  classExtractor: kotlinClassIdentity.classExtractor,
-  resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,
+  classExtractor: createClassExtractor(kotlinClassConfig),
   builtInNames: BUILT_INS,
   externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
   isExternalModuleSpecifier: isKotlinPlatformModule,

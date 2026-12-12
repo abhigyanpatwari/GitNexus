@@ -46,9 +46,10 @@ export function tsBindingScopeFor(
   // explicitly suppress their binding through @declaration.binding-name.
   if (decl['@callable.unbound'] !== undefined || decl['@class.expression'] !== undefined)
     return innermost.id;
-  // Literal member spellings can repeat across owners in the same module.
-  if (decl['@type.member-return']) return walkToScope(innermost, tree, 'Class', 'Object');
-  if (decl['@type-binding.return']) return walkToScope(innermost, tree, 'Module');
+  // Method return type: hoist to Module (mirrors csharpBindingScopeFor).
+  if (decl['@type-binding.return'] !== undefined) {
+    return walkToScope(innermost, tree, 'Module');
+  }
 
   // Parameter property (`constructor(public address: Address)`): hoist
   // to the enclosing Class scope so `user.address` field access
@@ -104,10 +105,7 @@ export function tsBindingScopeFor(
   // `var` declarations: hoist to nearest enclosing Function or Module.
   const variable = decl['@declaration.variable'];
   if (variable !== undefined && isVarDeclaration(variable.text)) {
-    // A class static block is a separate var environment, including from nested blocks.
-    return (
-      decl['@declaration.var-owner']?.text || walkToScope(innermost, tree, 'Function', 'Module')
-    );
+    return walkToScope(innermost, tree, 'Function', 'Module');
   }
 
   // Function declarations are already anchored at their definition

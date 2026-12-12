@@ -1,5 +1,4 @@
 import {
-  EdgeConfidence,
   SupportedLanguages,
   type ParsedFile,
   type SymbolDefinition,
@@ -430,7 +429,7 @@ function addRelationship(
   sourceId: string,
   targetId: string,
   reason: string,
-  confidence: number = EdgeConfidence.declaredHeritage,
+  confidence = 0.9,
 ): void {
   graph.addRelationship({
     id: relationshipId(type, sourceId, targetId, reason),
@@ -692,7 +691,7 @@ function emitObjectiveCUnresolvedMessageEvidence(
       unresolved.sourceMethodId,
       evidenceId,
       `objc-message: unresolved: ${unresolved.reason}`,
-      EdgeConfidence.unresolvedMessageEvidence,
+      0.5,
     );
   }
 }
@@ -770,16 +769,9 @@ function emitImplementationEvidence(
     graphNodeId('File', filePath),
     nodeId,
     'objc: implementation evidence',
-    EdgeConfidence.fileDefinition,
+    1,
   );
-  addRelationship(
-    graph,
-    'DECLARES',
-    nodeId,
-    targetId,
-    'objc: implementation of merged symbol',
-    EdgeConfidence.declaredStructure,
-  );
+  addRelationship(graph, 'DECLARES', nodeId, targetId, 'objc: implementation of merged symbol', 1);
 }
 
 function emitObjectiveCMessageEdges(
@@ -853,9 +845,7 @@ function emitObjectiveCMessageEdges(
         targets.kind === 'protocol'
           ? 'objc-message: protocol receiver'
           : `objc-message: ${message.receiverKind} receiver`,
-        targets.kind === 'protocol'
-          ? EdgeConfidence.protocolMessageTarget
-          : EdgeConfidence.messageReceiverTarget,
+        targets.kind === 'protocol' ? 0.8 : 0.9,
       );
     }
   }
@@ -1167,7 +1157,7 @@ function emitCategoryDispatchEvidence(
     graphNodeId('File', facts.filePath),
     nodeId,
     `objc: category dispatch candidate evidence: ${message.selector}`,
-    EdgeConfidence.fileDefinition,
+    1,
   );
   addRelationship(
     graph,
@@ -1175,7 +1165,7 @@ function emitCategoryDispatchEvidence(
     message.sourceMethodId,
     nodeId,
     `objc-message: category dispatch candidates: ${message.selector}`,
-    EdgeConfidence.dispatchCandidateSet,
+    0.7,
   );
   for (const candidate of candidates) {
     if (graph.getNode(candidate.nodeId) === undefined) continue;
@@ -1185,7 +1175,7 @@ function emitCategoryDispatchEvidence(
       nodeId,
       candidate.nodeId,
       `objc-category-dispatch-candidate: ${message.selector}`,
-      EdgeConfidence.dispatchCandidate,
+      0.5,
     );
   }
 }
@@ -1227,7 +1217,7 @@ function emitProtocolMessageEvidence(
       graphNodeId('File', evidenceFilePath),
       nodeId,
       `objc: protocol receiver candidate evidence: ${protocolName} ${message.selector}`,
-      EdgeConfidence.fileDefinition,
+      1,
     );
     for (const candidate of candidates) {
       if (graph.getNode(candidate.nodeId) === undefined) continue;
@@ -1237,7 +1227,7 @@ function emitProtocolMessageEvidence(
         nodeId,
         candidate.nodeId,
         `objc-protocol-candidate: ${protocolName} ${message.selector}`,
-        EdgeConfidence.dispatchCandidate,
+        0.5,
       );
     }
   }
@@ -1248,6 +1238,6 @@ function emitProtocolMessageEvidence(
     message.sourceMethodId,
     nodeId,
     `objc-message: protocol receiver candidates: ${protocolName} ${message.selector}`,
-    EdgeConfidence.dispatchCandidateSet,
+    0.7,
   );
 }

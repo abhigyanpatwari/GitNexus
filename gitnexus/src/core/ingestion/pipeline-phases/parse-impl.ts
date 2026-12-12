@@ -52,7 +52,6 @@ import {
   resolveRouteHandlerSymbols,
   buildExportedTypeMapFromGraph,
   type ExportedTypeMap,
-  type MountedRouteCollision,
 } from '../call-processor.js';
 import { createSemanticModel, type MutableSemanticModel } from '../model/index.js';
 import {
@@ -119,11 +118,7 @@ import {
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineOptions } from '../pipeline.js';
 import fs from 'node:fs';
-import {
-  formatHeapSize,
-  heapPressureRemedy,
-  memoryAutopilotDisabled,
-} from '../utils/effective-ram.js';
+import { heapPressureRemedy, memoryAutopilotDisabled } from '../utils/effective-ram.js';
 import path from 'node:path';
 import v8 from 'node:v8';
 
@@ -463,7 +458,6 @@ export async function runChunkedParseAndResolve(
   allExtractedRoutes: ExtractedRoute[];
   allDecoratorRoutes: ExtractedDecoratorRoute[];
   selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
-  mountedRouteCollisions: ReadonlyMap<string, MountedRouteCollision>;
   allToolDefs: ExtractedToolDef[];
   allORMQueries: ExtractedORMQuery[];
   bindingAccumulator: BindingAccumulator;
@@ -482,7 +476,6 @@ export async function runChunkedParseAndResolve(
   usedWorkerPool: boolean;
   /** Files dispatched to parser workers after parse-cache lookup. */
   reparsedFileCount: number;
-  fileParseContexts: ReadonlyMap<string, string>;
   /** Files restored from parse-cache chunks without parser-worker dispatch. */
   parseCacheHitFileCount: number;
   /** Worker-produced ParsedFile artifacts aggregated across chunks.
@@ -682,8 +675,8 @@ export async function runChunkedParseAndResolve(
   const heapLimitBytes = v8.getHeapStatistics().heap_size_limit;
   if (projectedHeapNeedBytes > heapLimitBytes * PREFLIGHT_WARN_FRACTION) {
     logger.warn(
-      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${formatHeapSize(projectedHeapNeedBytes)} of memory, ` +
-        `but Node is limited to ${formatHeapSize(heapLimitBytes)} — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
+      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${Math.round(projectedHeapNeedBytes / 1024 / 1024 / 1024)}GB of memory, ` +
+        `but Node is limited to ${Math.round(heapLimitBytes / 1024 / 1024 / 1024)}GB — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
     );
   }
 
@@ -832,7 +825,6 @@ export async function runChunkedParseAndResolve(
   let chunkCacheMisses = 0;
   let parseCacheHitFileCount = 0;
   let reparsedFileCount = 0;
-  const fileParseContexts = new Map<string, string>();
   let parseFailure: unknown;
   let parsingFailed = false;
 
@@ -1298,22 +1290,10 @@ export async function runChunkedParseAndResolve(
       const chunkContents = await chunkContentPromise;
       chunkContentPromises[chunkIdx] = undefined; // release the in-memory copy
       startChunkPrefetch(chunkIdx + parseChunkConcurrency);
-      const chunkFiles: ParseWorkerInput[] = [];
+      const chunkFiles: Array<{ path: string; content: string }> = [];
       for (const p of chunkPaths) {
         const content = chunkContents.get(p);
-        if (content === undefined) continue;
-        const language = getLanguageFromFilename(p);
-        const context =
-          language &&
-          SCOPE_RESOLVERS.get(language)?.fileParseContext?.(
-            p,
-            content,
-            capturedResolutionConfigs?.get(language),
-          );
-        if (context) fileParseContexts.set(p, context);
-        chunkFiles.push(
-          context ? { path: p, content, parseContext: context } : { path: p, content },
-        );
+        if (content !== undefined) chunkFiles.push({ path: p, content });
       }
 
       const selection = chunkFiles.map((file) => {
@@ -1331,7 +1311,6 @@ export async function runChunkedParseAndResolve(
                       options?.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
                   }
                 : false,
-              file.parseContext,
             )
           : '';
         if (parseCache) parseCache.usedKeys.add(key);
@@ -1592,11 +1571,6 @@ export async function runChunkedParseAndResolve(
     routeFactGroups.set(resolve, group);
   }
   const resolvedRoutesByFile = new Map<string, ExtractedDecoratorRoute[]>();
-  // Keyed like the fact family, by its resolver: a route asks the one of its own file.
-  const remounts = new Map<
-    NonNullable<LanguageProvider['resolveRouteFacts']>,
-    (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
-  >();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
@@ -1606,10 +1580,6 @@ export async function runChunkedParseAndResolve(
       routes.push(route);
       resolvedRoutesByFile.set(route.filePath, routes);
     }
-    const remount = getProviderForFile(files[0].filePath)?.resolveRouteMounts?.(files, {
-      resolveImportTargets: resolveRouteModuleTargets,
-    });
-    if (remount) remounts.set(resolve, remount);
   }
   // Preserve the capture slot across sub-batch, chunk and cache boundaries.
   // Insert before path expansion can change the decorator array's positions.
@@ -1628,17 +1598,7 @@ export async function runChunkedParseAndResolve(
     if (index < allDecoratorRoutes.length) withResolvedRoutes.push(allDecoratorRoutes[index]);
   }
   allDecoratorRoutes.length = 0;
-  // A mount another file declares re-homes routes a file already emitted. Each
-  // route goes to the resolver of its own fact family, once the capture slots
-  // above are settled.
-  for (const route of withResolvedRoutes) {
-    const resolve = remounts.size
-      ? getProviderForFile(route.filePath)?.resolveRouteFacts
-      : undefined;
-    const remount = resolve && remounts.get(resolve);
-    if (!remount) allDecoratorRoutes.push(route);
-    else for (const mounted of remount(route)) allDecoratorRoutes.push(mounted);
-  }
+  for (const route of withResolvedRoutes) allDecoratorRoutes.push(route);
 
   // FastAPI router-prefix resolution (cross-file).
   //
@@ -1994,7 +1954,6 @@ export async function runChunkedParseAndResolve(
     };
   });
   const selectedRoutes = new Set<ExtractedRoute | ExtractedDecoratorRoute>();
-  const mountedRouteCollisions = new Map<string, MountedRouteCollision>();
   const routeHandlerSymbols = resolveRouteHandlerSymbols(
     model,
     allExtractedRoutes,
@@ -2010,15 +1969,8 @@ export async function runChunkedParseAndResolve(
         const n = graph.getNode(id);
         return typeof n?.properties.startLine === 'number' ? n.properties.startLine : undefined;
       },
-      // Fresh and cached parse-worker results carry callable start columns in memory.
-      // Routes use them before persisting handlerSymbolId and the HANDLES_ROUTE edge.
-      nodeStartColumn: (id) => {
-        const n = graph.getNode(id);
-        return typeof n?.properties.startColumn === 'number' ? n.properties.startColumn : undefined;
-      },
     },
     selectedRoutes,
-    mountedRouteCollisions,
   );
   return {
     exportedTypeMap,
@@ -2028,7 +1980,6 @@ export async function runChunkedParseAndResolve(
     allExtractedRoutes,
     allDecoratorRoutes,
     selectedRoutes,
-    mountedRouteCollisions,
     allToolDefs,
     allORMQueries,
     bindingAccumulator,
@@ -2043,7 +1994,6 @@ export async function runChunkedParseAndResolve(
     // is intentionally measured at dispatch time rather than inferred from
     // the git/hash diff.
     reparsedFileCount,
-    fileParseContexts,
     parseCacheHitFileCount,
     // Per-file ParsedFile artifacts produced by workers' calls to
     // `extractParsedFile`. Consumed by scope-resolution as a re-extraction

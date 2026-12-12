@@ -29,13 +29,8 @@
  * immediate side-channel collection. Performs no I/O.
  */
 
-import { setTreeParseContext } from '../../file-parse-context.js';
-import {
-  recordCommonJsModuleKind,
-  recordConditionalEsmExports,
-} from '../typescript/module-kind.js';
+import { recordCommonJsModuleKind } from '../typescript/module-kind.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
-import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from '../typescript/class-identity.js';
 import {
   findNodeAtRange,
@@ -48,16 +43,11 @@ import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
-import { literalMethodName, numericLiteralValue } from '../typescript/identifiers.js';
-import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
-  findSelfOrAncestorOfType,
-  findSelfOrAncestorOfTypes,
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
-  capturePropertyOwner,
 } from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
@@ -70,7 +60,6 @@ import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
 import { synthesizeTsLocalImports } from '../typescript/local-loaders.js';
 import {
-  fixedNodeModuleFormat,
   isShadowedCjsExportAssignment,
   isUnexportedMemberAssignmentValue,
   isUndeclarableThisMemberValue,
@@ -78,29 +67,13 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
-import {
-  callableAssignment,
-  type PropertyLoopContext,
-} from '../typescript/property-assignment-loop.js';
-import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
-
-/**
- * Only an integral Number literal below the maximum array length proves an
- * index. A fraction, an overflowing literal or the length limit is a named property.
- */
-function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
-  const key = subscript.childForFieldName('index');
-  const value = key?.type === 'number' ? numericLiteralValue(key.text) : undefined;
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
-}
 
 /** JS function-like node types that may carry a synthesized `this` binding.
  *  Kept in sync with the `@scope.function` patterns in `query.ts`. */
@@ -113,7 +86,6 @@ export const FUNCTION_NODE_TYPES = [
   // The EXPRESSION form (`const g = function* () {}`) — see the matching note
   // in `typescript/captures.ts`.
   'generator_function',
-  'class_static_block',
 ] as const;
 
 /** Nodes whose `statement_block` child is their BODY, not a nested block. */
@@ -160,7 +132,6 @@ const JS_CALLABLE_CAPTURE_OPTIONS = {
   parameterNodeTypes: new Set(['identifier', 'rest_pattern', 'assignment_pattern']),
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
-  extractAssignment: callableAssignment,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
@@ -186,6 +157,34 @@ function pickFirstNode(
     if (node !== undefined) return node;
   }
   return undefined;
+}
+
+/** Walks the parent chain from `node` (inclusive), returning the first node
+ *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
+ *  already holds the anchor node — avoids re-scanning the tree from the root. */
+function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): SyntaxNode | null {
+  if (node === undefined) return null;
+  let current: SyntaxNode | null = node;
+  while (current !== null) {
+    if (current.type === type) return current;
+    current = current.parent;
+  }
+  return null;
+}
+
+/** Walks the parent chain from `node` (inclusive), returning the first node
+ *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
+function findSelfOrAncestorOfTypes(
+  node: SyntaxNode | undefined,
+  types: readonly string[],
+): SyntaxNode | null {
+  if (node === undefined) return null;
+  let current: SyntaxNode | null = node;
+  while (current !== null) {
+    if (types.includes(current.type)) return current;
+    current = current.parent;
+  }
+  return null;
 }
 
 /** Filter `@reference.read.member` in non-read contexts (same logic as TS). */
@@ -450,7 +449,6 @@ function emitJsDocFieldBinding(
  * has emitted.
  */
 function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
-  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -504,7 +502,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
         for (const p of params) {
           out.push({
             '@type-binding.name': syntheticCapture('@type-binding.name', anchor, p.name),
-            ...typeCaptures(anchor, p.type),
+            '@type-binding.type': syntheticCapture('@type-binding.type', anchor, p.type),
             '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
           });
         }
@@ -527,7 +525,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
           if (fnName !== null) {
             out.push({
               '@type-binding.name': syntheticCapture('@type-binding.name', anchor, fnName),
-              ...typeCaptures(anchor, retType),
+              '@type-binding.type': syntheticCapture('@type-binding.type', anchor, retType),
               '@type-binding.return': syntheticCapture('@type-binding.return', anchor, '1'),
             });
           }
@@ -543,7 +541,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
             if (nameNode === null || nameNode.type !== 'identifier') continue;
             out.push({
               '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-              ...typeCaptures(nameNode, varType),
+              '@type-binding.type': syntheticCapture('@type-binding.type', nameNode, varType),
               '@type-binding.annotation': syntheticCapture(
                 '@type-binding.annotation',
                 nameNode,
@@ -640,7 +638,6 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
  *   2. `new Y()` constructor inference
  */
 function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[]): void {
-  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -704,7 +701,7 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
 
       out.push({
         '@type-binding.name': syntheticCapture('@type-binding.name', prop, fieldName),
-        ...typeCaptures(prop, typeName),
+        '@type-binding.type': syntheticCapture('@type-binding.type', prop, typeName),
         // Anchor: positioned inside the constructor body so tsBindingScopeFor
         // can walk up from the Function (constructor) scope to the Class scope.
         '@type-binding.class-field': syntheticCapture('@type-binding.class-field', stmt, '1'),
@@ -723,8 +720,10 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
  * leg (removed in #942), which the worker pipeline drops for registry-primary
  * languages, yielding 0 inheritance edges in worker mode (issue #1951).
  *
- * Named declarations and anonymous default-export declarations can supply
- * an identifier or member expression as their heritage base. JavaScript classes have a single
+ * Scope is intentionally limited to a `class_declaration`'s `class_heritage`
+ * base, matching the legacy JavaScript heritage query's class scope and its
+ * supertype shape descriptor (`javascriptHeritageShapes`:
+ * `['identifier', 'member_expression']`). JavaScript classes have a single
  * `extends` base and no `implements`, so every emission is an EXTENDS (decided
  * downstream from the resolved target's symbol kind in
  * `preEmitInheritanceEdges`).
@@ -738,7 +737,7 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
  *
  * Deliberately NOT emitted (preserving parity with the legacy query, incl. the
  * #1943 HOC behavior):
- *   - Class expressions outside a direct or parenthesized anonymous default export.
+ *   - `class` EXPRESSION nodes (legacy captures `class_declaration` only).
  *   - `call_expression` / HOC bases (`extends withFoo(Bar)`) — not a legacy
  *     heritage shape; left to the normal call-resolution path.
  *
@@ -755,9 +754,7 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
       if (child !== null) stack.push(child);
     }
 
-    const kind = node.type;
-    if (kind !== 'class_declaration' && (kind !== 'class' || !anonymousDefaultClassKeyword(node)))
-      continue;
+    if (node.type !== 'class_declaration') continue;
 
     // Find the `class_heritage` child (holds the single `extends` base).
     let heritage: SyntaxNode | null = null;
@@ -813,8 +810,7 @@ export function emitJsScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
-  sourceMeta?: { scriptLanguage?: string; parseContext?: string },
-  isElementIndex?: ElementIndexEvidence,
+  sourceMeta?: { scriptLanguage?: string },
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'jsx' ? `${filePath}.jsx` : filePath;
   let tree = cachedTree as ReturnType<ReturnType<typeof getJsParser>['parse']> | undefined;
@@ -827,21 +823,12 @@ export function emitJsScopeCaptures(
     });
   }
 
-  setTreeParseContext(tree, sourceMeta?.parseContext);
   recordCommonJsModuleKind(tree.rootNode, filePath);
 
   const rawMatches = getJsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
-  const exportEvidence = collectEsmExportEvidence(
-    tree.rootNode,
-    filePath,
-    sourceText,
-    fixedNodeModuleFormat(filePath),
-  );
+  const exportEvidence = collectEsmExportEvidence(tree.rootNode, filePath);
   const out: CaptureMatch[] = [];
-  const propertyLoops = new Map<number, PropertyLoopContext | null>();
-  const previousStatements = new Map<number, SyntaxNode | null>();
-  const definiteBodies = new Map<number, boolean>();
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -857,22 +844,7 @@ export function emitJsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    const literalKey = groupedNodes['@literal.key'];
-    if (literalKey) {
-      const key = literalMethodName(literalKey, filePath);
-      if (key === undefined) continue;
-      const tag = grouped['@declaration.method'] ? '@declaration.name' : '@reference.name';
-      grouped[tag] = { ...grouped[tag], text: key };
-      delete grouped['@literal.key'];
-      if (tag === '@declaration.name' && key.includes('.')) {
-        grouped['@declaration.literal-member-name'] = syntheticCapture(
-          '@declaration.literal-member-name',
-          literalKey,
-          key,
-        );
-      }
-    }
-    if (!synthesizeTsJsClassIdentity(grouped, groupedNodes)) continue;
+    synthesizeTsJsClassIdentity(grouped, groupedNodes);
     if (Object.keys(grouped).length === 0) continue;
 
     // Decompose ESM import_statement / re-export export_statement.
@@ -1119,21 +1091,7 @@ export function emitJsScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(
-      grouped,
-      groupedNodes['@reference.receiver'],
-      undefined,
-      isElementIndex ?? jsSubscriptSelectsElement,
-    );
-    // Fresh allocations and receiver evidence must precede loop classification.
-    capturePropertyOwner(
-      grouped,
-      groupedNodes,
-      previousStatements,
-      definiteBodies,
-      propertyLoops,
-      out,
-    );
+    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
     // it cannot, because absence is the honest answer there.
@@ -1156,14 +1114,8 @@ export function emitJsScopeCaptures(
   }
 
   // Post-query synthesis passes.
-  const localImports = synthesizeTsLocalImports(
-    tree.rootNode,
-    filePath,
-    out,
-    undefined,
-    cachedTree,
-  );
-  synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
+  const validRequireCalls = synthesizeTsLocalImports(tree.rootNode, filePath, out);
+  synthesizeCjsModuleExports(tree.rootNode, filePath, out, validRequireCalls);
   synthesizeJsDocBindings(tree.rootNode, out);
   synthesizeConstructorFieldBindings(tree.rootNode, out);
   synthesizeDestructuringBindings(tree.rootNode, out);
@@ -1171,6 +1123,5 @@ export function emitJsScopeCaptures(
   synthesizeJsInheritanceReferences(tree.rootNode, out);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, JS_CALLABLE_CAPTURE_OPTIONS));
 
-  recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
   return out;
 }

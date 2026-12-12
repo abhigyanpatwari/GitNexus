@@ -15,24 +15,7 @@ import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'git
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
-export type CsharpParsedImport = ParsedImport & {
-  readonly writtenTarget?: string;
-  readonly importsMembers?: boolean;
-  readonly externalAlias?: boolean;
-};
-
-export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImport | null {
-  const external = captures['@import.external-alias']?.text;
-  if (external) {
-    return {
-      kind: 'alias',
-      localName: external,
-      alias: external,
-      importedName: '*',
-      targetRaw: external + '::',
-      externalAlias: true,
-    };
-  }
+export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | null {
   const kindCap = captures['@import.kind'];
   const sourceCap = captures['@import.source'];
   const nameCap = captures['@import.name'];
@@ -40,11 +23,6 @@ export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImpor
 
   const kind = kindCap?.text;
   if (kind === undefined || sourceCap === undefined) return null;
-  const writtenTarget = captures['@import.written-target']?.text;
-  const modifiers = {
-    ...(captures['@import.global'] ? { global: true } : {}),
-    ...(writtenTarget ? { writtenTarget } : {}),
-  };
 
   switch (kind) {
     case 'namespace': {
@@ -56,7 +34,6 @@ export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImpor
         localName: nameCap?.text ?? sourceCap.text.split('.').pop() ?? sourceCap.text,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
-        ...modifiers,
       };
     }
     case 'alias': {
@@ -70,7 +47,6 @@ export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImpor
         importedName,
         alias: aliasCap.text,
         targetRaw: sourceCap.text,
-        ...modifiers,
       };
     }
     case 'static': {
@@ -84,11 +60,9 @@ export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImpor
       const lastSegment = sourceCap.text.split('.').pop() ?? sourceCap.text;
       return {
         kind: 'namespace',
-        importsMembers: true,
         localName: lastSegment,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
-        ...modifiers,
       };
     }
     default:

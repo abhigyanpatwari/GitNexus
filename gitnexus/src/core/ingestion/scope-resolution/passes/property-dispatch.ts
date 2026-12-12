@@ -41,12 +41,10 @@
 import type {
   BindingRef,
   ParsedFile,
-  Range,
   ReferenceSite,
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
-import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
@@ -56,7 +54,6 @@ import {
   findAllCallableBindingCandidatesInScope,
   findClassBindingInScope,
   findOwnedMember,
-  findValueBindingInScope,
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
@@ -92,7 +89,7 @@ export const MAX_PROPERTY_DISPATCH_FANOUT = (() => {
 })();
 
 /** Below the 0.85 resolved baseline; same discount idea as interface-dispatch. */
-export const PROPERTY_DISPATCH_CONFIDENCE = EdgeConfidence.propertyDispatch;
+export const PROPERTY_DISPATCH_CONFIDENCE = 0.7;
 
 /**
  * Resolve a `value-ref` site to the callable it names.
@@ -413,480 +410,6 @@ function findNamespaceValueRefTarget(
   return published === 'ambiguous' || published === undefined ? 'owned' : published;
 }
 
-interface Assignment {
-  readonly site: ReferenceSite;
-  readonly def: SymbolDefinition | undefined;
-  readonly loop?: Range;
-}
-
-interface OwnerAssignments {
-  readonly writes: Assignment[];
-  readonly resets?: readonly Range[];
-  /** Every write points to a prefix shared by its straight-line segment. */
-  readonly history: {
-    defs: readonly SymbolDefinition[];
-    count: number;
-    allocation: number;
-    cleared: boolean;
-  }[];
-  readonly ranks: Map<SymbolDefinition, number>;
-  readonly cursors: Map<readonly unknown[], number>;
-  /** Outermost loops in one execution body are equal or disjoint. */
-  readonly loops: { range: Range; defs: Set<SymbolDefinition> }[];
-  readonly defs: Map<string, SymbolDefinition>;
-  readonly firstFile: string;
-  readonly scope: ScopeId;
-  readonly repeatableOwner: boolean;
-  observableDefs?: Set<SymbolDefinition>;
-  ordered: boolean;
-  consecutive: boolean;
-  overCap: boolean;
-  unionOverCap: boolean;
-}
-
-function makeExecutionScopeLookup(scopes: ScopeResolutionIndexes): (id: ScopeId) => ScopeId {
-  const cache = new Map<ScopeId, ScopeId>();
-  return (id) => {
-    const known = cache.get(id);
-    if (known !== undefined) return known;
-    const path: ScopeId[] = [];
-    let scope = scopes.scopeTree.getScope(id);
-    while (scope?.kind === 'Block' && scope.parent && !cache.has(scope.id)) {
-      path.push(scope.id);
-      scope = scopes.scopeTree.getScope(scope.parent);
-    }
-    const body = scope ? (cache.get(scope.id) ?? scope.id) : id;
-    for (const block of path) cache.set(block, body);
-    cache.set(id, body);
-    return body;
-  };
-}
-
-function compareSite(left: ReferenceSite, right: ReferenceSite): number {
-  return left.atRange.endLine - right.atRange.endLine || left.atRange.endCol - right.atRange.endCol;
-}
-
-function rangeContains(outer: Range, inner: Range): boolean {
-  const startsInside =
-    outer.startLine < inner.startLine ||
-    (outer.startLine === inner.startLine && outer.startCol <= inner.startCol);
-  const endsInside =
-    outer.endLine > inner.endLine ||
-    (outer.endLine === inner.endLine && outer.endCol >= inner.endCol);
-  return startsInside && endsInside;
-}
-
-/**
- * Find the first nonmatching item from the previous lookup. Exponential
- * bracketing keeps a random lookup logarithmic. Source-ordered lookups on
- * the same postings advance in total linear work across the file.
- */
-function partitionPoint<T>(
-  group: OwnerAssignments,
-  items: readonly T[],
-  before: (item: T) => boolean,
-): number {
-  const cursor = group.cursors.get(items) ?? 0;
-  let low: number;
-  let high: number;
-  if (cursor > 0 && !before(items[cursor - 1])) {
-    low = 0;
-    high = cursor - 1;
-  } else {
-    low = cursor;
-    let step = 1;
-    high = cursor;
-    while (high < items.length && before(items[high])) {
-      low = high + 1;
-      high = Math.min(items.length, cursor + step);
-      step *= 2;
-    }
-  }
-  while (low < high) {
-    const middle = low + Math.floor((high - low) / 2);
-    if (before(items[middle])) low = middle + 1;
-    else high = middle;
-  }
-  group.cursors.set(items, low);
-  return low;
-}
-
-function endsBefore(range: Range, call: Range): boolean {
-  return (
-    range.endLine < call.startLine ||
-    (range.endLine === call.startLine && range.endCol <= call.startCol)
-  );
-}
-
-function compareStart(a: Range, b: Range): number {
-  return a.startLine - b.startLine || a.startCol - b.startCol;
-}
-
-function rangeKey(range: Range): string {
-  return range.startLine + ':' + range.startCol;
-}
-
-function indexLoopChildren(file: ParsedFile): Map<string, Range[]> {
-  const children = new Map<string, Range[]>();
-  for (const { parent, child } of file.propertyLoopChildren ?? []) {
-    const key = rangeKey(parent);
-    const siblings = children.get(key);
-    if (siblings) siblings.push(child);
-    else children.set(key, [child]);
-  }
-  for (const siblings of children.values()) {
-    if (siblings.some((r, i) => i > 0 && compareStart(siblings[i - 1], r) > 0))
-      siblings.sort(compareStart);
-  }
-  return children;
-}
-
-type DispatchOwner = Pick<SymbolDefinition, 'nodeId'> &
-  Partial<
-    Pick<
-      SymbolDefinition,
-      | 'filePath'
-      | 'nameRange'
-      | 'declarationRange'
-      | 'freshObject'
-      | 'freshObjectLoop'
-      | 'propertyOwnerOrigin'
-    >
-  >;
-
-/** Function parameters need only a lexical registration identity; they are
- * not graph definitions and their runtime objects may outlive this invocation. */
-function dispatchOwner(
-  site: ReferenceSite,
-  name: string,
-  scopes: ScopeResolutionIndexes,
-): DispatchOwner | undefined {
-  // Position indexes also admit a block's closing boundary. The receiver of
-  // `}box.run()` belongs to the enclosing scope after all completed blocks.
-  let scope = site.inScope;
-  let block = scopes.scopeTree.getScope(scope);
-  while (block?.kind === 'Block' && block.parent && endsBefore(block.range, site.atRange)) {
-    scope = block.parent;
-    block = scopes.scopeTree.getScope(scope);
-  }
-  let parameter: DispatchOwner | undefined;
-  const definition = findValueBindingInScope(scope, name, scopes, (claim) => {
-    if (claim.scope && claim.claims.length && claim.claims.every((entry) => entry.isParameter)) {
-      parameter = { nodeId: 'parameter:' + claim.scope.id + '\0' + name };
-    }
-  });
-  return definition ?? parameter;
-}
-
-function dispatchOwnerKey(owner: DispatchOwner): string {
-  return owner.propertyOwnerOrigin
-    ? 'receiver:' + owner.filePath + ':' + rangeKey(owner.propertyOwnerOrigin)
-    : owner.nodeId;
-}
-
-function makeOwnerAssignments(
-  owner: DispatchOwner,
-  scope: ScopeId,
-  scopes: ScopeResolutionIndexes,
-  filePath: string,
-  resets: ReadonlyMap<string, Range[]>,
-): OwnerAssignments {
-  const body = scopes.scopeTree.getScope(scope);
-  const declaration = owner.propertyOwnerOrigin ?? owner.nameRange ?? owner.declarationRange;
-  // A call can observe a write from an earlier invocation on a shared owner.
-  const repeatableOwner =
-    body?.kind !== 'Module' &&
-    (owner.freshObject !== true ||
-      body === undefined ||
-      declaration === undefined ||
-      owner.filePath !== filePath ||
-      !rangeContains(body.range, declaration));
-  return {
-    repeatableOwner,
-    resets:
-      owner.freshObject && owner.filePath === filePath && declaration
-        ? resets.get(rangeKey(declaration))
-        : undefined,
-    writes: [],
-    history: [],
-    ranks: new Map(),
-    cursors: new Map(),
-    loops: [],
-    defs: new Map(),
-    firstFile: filePath,
-    scope,
-    ordered: true,
-    consecutive: false,
-    overCap: false,
-    unionOverCap: false,
-  };
-}
-
-function effectiveLoop(
-  group: OwnerAssignments,
-  owner: DispatchOwner,
-  file: ParsedFile,
-  site: ReferenceSite,
-  children: ReadonlyMap<string, Range[]>,
-): Range | undefined {
-  const loop = site.propertyOwner?.loop;
-  const allocation = owner.freshObjectLoop;
-  if (!loop || !allocation || owner.filePath !== file.filePath || !rangeContains(loop, allocation))
-    return loop;
-  // The allocating loop gives the receiver a different identity every time.
-  // Only a nested loop containing this write can carry it to an earlier call.
-  const inside = children.get(rangeKey(allocation));
-  if (!inside) return undefined;
-  const i = partitionPoint(group, inside, (range) => endsBefore(range, site.atRange));
-  const child = inside[i];
-  return child && rangeContains(child, site.atRange) ? child : undefined;
-}
-
-/** The callable-flow solver uses a name cell for stored members. Let ordered
- * dispatch own its invokes only when it accounted for every input to that cell
- * in this execution body. Parameter, logical and ternary assignments still flow. */
-function collectHandledMemberCells(
-  file: ParsedFile,
-  resolved: ReadonlySet<string> | undefined,
-  executionScope: (scope: ScopeId) => ScopeId,
-  handled: Set<string>,
-): void {
-  if (!resolved?.size) return;
-  const indirect = new Set<string>();
-  for (const fact of file.callableFlowSites ?? []) {
-    if (fact.kind !== 'seed' && fact.kind !== 'copy') continue;
-    // Seeds share the same name cell whether the designator was imported or local.
-    const source = fact.kind === 'seed' ? fact.targetRange : fact.source.atRange;
-    const cell = memberCell(executionScope(fact.destination.inScope), fact.destination.name);
-    if (resolved.has(rangeKey(source))) handled.add(cell);
-    else indirect.add(cell);
-  }
-  for (const cell of indirect) handled.delete(cell);
-}
-
-function memberCell(scope: ScopeId, name: string): string {
-  return scope + '\0' + name;
-}
-
-function indexReceiverResets(file: ParsedFile): Map<string, Range[]> {
-  const resets = new Map<string, Range[]>();
-  for (const { declaration, write } of file.propertyOwnerResets ?? []) {
-    const key = rangeKey(declaration);
-    const entries = resets.get(key);
-    if (entries) entries.push(write);
-    else resets.set(key, [write]);
-  }
-  // Redeclaration initializers and assignment expressions can arrive in separate source-ordered runs.
-  for (const entries of resets.values()) {
-    if (entries.some((range, i) => i > 0 && compareStart(entries[i - 1], range) > 0))
-      entries.sort(compareStart);
-  }
-  return resets;
-}
-
-/** Each unconditional literal rebind starts a different receiver lifetime. The
- * same postings serve every key written through this binding. */
-function allocationAt(group: OwnerAssignments, range: Range): number {
-  return group.resets
-    ? partitionPoint(group, group.resets, (reset) => endsBefore(reset, range))
-    : 0;
-}
-
-function indexAssignmentHistory(group: OwnerAssignments): void {
-  // Providers normally emit in source order. Only sort out-of-order captures.
-  if (group.writes.some((w, i, all) => i > 0 && compareSite(all[i - 1].site, w.site) > 0)) {
-    group.writes.sort((a, b) => compareSite(a.site, b.site));
-  }
-  group.consecutive = group.writes.every(
-    (write, i) => i === 0 || write.site.propertyOwner?.straightLine === 'consecutive',
-  );
-  if (group.repeatableOwner) {
-    indexObservableAssignments(group);
-    if (!group.writes.some(isDefiniteClear)) return;
-  }
-  indexLocalAssignments(group);
-}
-
-function indexObservableAssignments(group: OwnerAssignments): void {
-  // A directly following write of another known function leaves no call
-  // between the registrations. Other writes can survive an earlier invocation.
-  group.observableDefs = new Set();
-  for (const [i, write] of group.writes.entries()) {
-    if (write.def && group.writes[i + 1]?.site.propertyOwner?.straightLine !== 'consecutive') {
-      group.observableDefs.add(write.def);
-    }
-  }
-}
-
-function isDefiniteClear(write: Assignment): boolean {
-  return !write.def && !!write.site.propertyOwner?.straightLine;
-}
-
-function indexLocalAssignments(group: OwnerAssignments): void {
-  let allocation = 0;
-  let cleared = false;
-  let defs: SymbolDefinition[] = [];
-  const seen = new Set<SymbolDefinition>();
-  for (const write of group.writes) {
-    const atWrite = allocationAt(group, write.site.atRange);
-    if (write.site.propertyOwner?.straightLine || atWrite !== allocation) {
-      allocation = atWrite;
-      defs = [];
-      seen.clear();
-    }
-    if (write.def && !seen.has(write.def)) {
-      seen.add(write.def);
-      defs.push(write.def);
-    }
-    cleared ||= isDefiniteClear(write);
-    group.history.push({ defs, count: defs.length, allocation, cleared });
-    if (write.def && write.loop) indexLoopAssignment(group, write.loop, write.def);
-  }
-}
-
-function indexLoopAssignment(group: OwnerAssignments, range: Range, def: SymbolDefinition): void {
-  const last = group.loops.at(-1);
-  if (last && compareStart(last.range, range) === 0) last.defs.add(def);
-  else group.loops.push({ range, defs: new Set([def]) });
-}
-
-/** An intervening call could re-enter the writer. Narrow a shared read only
- * when the parser identified this receiver/key's exact, immediately preceding RHS. */
-function precedingSharedTarget(
-  group: OwnerAssignments,
-  call: ReferenceSite,
-): SymbolDefinition | undefined {
-  const expected = call.precedingMemberWrite;
-  if (!expected) return;
-  const end = partitionPoint(group, group.writes, ({ site }) =>
-    endsBefore(site.atRange, call.atRange),
-  );
-  const prior = group.writes[end - 1];
-  const range = prior?.site.atRange;
-  if (
-    range &&
-    compareStart(range, expected) === 0 &&
-    range.endLine === expected.endLine &&
-    range.endCol === expected.endCol
-  )
-    return prior.def;
-}
-
-function sharedReadTargets(group: OwnerAssignments, call: ReferenceSite, local: boolean) {
-  if (!group.observableDefs) return;
-  if (!local) return group.observableDefs;
-  const direct = precedingSharedTarget(group, call);
-  if (direct) return [direct];
-  if (!group.history.length) return group.observableDefs;
-}
-
-function reachingAssignments(
-  group: OwnerAssignments,
-  call: ReferenceSite,
-  scopes: ScopeResolutionIndexes,
-  executionScope: (id: ScopeId) => ScopeId,
-): Iterable<SymbolDefinition> {
-  if (!group.ordered) return group.defs.values();
-  const local = group.scope === executionScope(call.inScope);
-  const shared = sharedReadTargets(group, call, local);
-  if (shared) return shared;
-  if (!local && (!group.consecutive || group.scope !== scopes.moduleScopes.get(group.firstFile))) {
-    // A consumer can run synchronously between module writes, even in another file.
-    return group.defs.values();
-  }
-  const end = local
-    ? partitionPoint(group, group.writes, ({ site }) => endsBefore(site.atRange, call.atRange))
-    : group.writes.length;
-  const reaching = new Set<SymbolDefinition>();
-  const history = group.history[end - 1];
-  if (group.observableDefs && !history?.cleared) return group.observableDefs;
-  if (history && (!local || history.allocation === allocationAt(group, call.atRange))) {
-    for (let i = 0; i < history.count; i++) reaching.add(history.defs[i]);
-  }
-  if (local) addLoopAssignments(group, call, reaching);
-  if (reaching.size < 2) return reaching;
-  if (reaching.size * 2 >= group.defs.size) {
-    return Array.from(group.defs.values()).filter((def) => reaching.has(def));
-  }
-  return inRegistrationOrder([...reaching], group.ranks);
-}
-
-function addLoopAssignments(
-  group: OwnerAssignments,
-  call: ReferenceSite,
-  reaching: Set<SymbolDefinition>,
-): void {
-  if (!group.loops.length) return;
-  const next = partitionPoint(group, group.loops, ({ range }) => endsBefore(range, call.atRange));
-  const loop = group.loops[next];
-  if (loop && rangeContains(loop.range, call.atRange)) {
-    for (const def of loop.defs) reaching.add(def);
-  }
-}
-
-/** Preserve first-registration order without scanning unrelated registrations.
- * JS array indices are at most 32 bits. Small buckets have bounded sort cost. */
-function inRegistrationOrder(
-  defs: SymbolDefinition[],
-  ranks: ReadonlyMap<SymbolDefinition, number>,
-  shift = 24,
-): SymbolDefinition[] {
-  if (defs.length <= 32) return defs.sort((a, b) => ranks.get(a)! - ranks.get(b)!);
-  const buckets: SymbolDefinition[][] = [];
-  for (const def of defs) {
-    const byte = (ranks.get(def)! >>> shift) & 255;
-    buckets[byte] ??= [];
-    buckets[byte].push(def);
-  }
-  const ordered: SymbolDefinition[] = [];
-  for (const bucket of buckets) {
-    if (!bucket) continue;
-    for (const def of shift > 0 ? inRegistrationOrder(bucket, ranks, shift - 8) : bucket)
-      ordered.push(def);
-  }
-  return ordered;
-}
-
-/** Preserve generic-first edge order. Only mixed sites need a membership check. */
-function mergedTargets(
-  generic: ReadonlyMap<string, SymbolDefinition> | undefined,
-  owned: Iterable<SymbolDefinition> | undefined,
-): Iterable<SymbolDefinition> {
-  if (!generic) return owned ?? [];
-  if (!owned) return generic.values();
-  return uniqueTargets(generic, owned);
-}
-
-function* uniqueTargets(
-  generic: ReadonlyMap<string, SymbolDefinition>,
-  owned: Iterable<SymbolDefinition>,
-): Iterable<SymbolDefinition> {
-  yield* generic.values();
-  for (const def of owned) if (!generic.has(def.nodeId)) yield def;
-}
-
-function indexBoundedOwner(
-  group: OwnerAssignments,
-  key: string,
-  generic: ReadonlyMap<string, SymbolDefinition> | undefined,
-  droppedGeneric: ReadonlySet<string>,
-  skippedKeys: Set<string>,
-): void {
-  if (group.defs.size > MAX_PROPERTY_DISPATCH_FANOUT) {
-    group.overCap = true;
-    skippedKeys.add(key);
-    return;
-  }
-  let unionSize = generic?.size ?? 0;
-  for (const [id, def] of group.defs) {
-    group.ranks.set(def, group.ranks.size);
-    if (!generic?.has(id)) unionSize++;
-  }
-  group.unionOverCap = unionSize > MAX_PROPERTY_DISPATCH_FANOUT;
-  if (group.ordered && !group.unionOverCap && !droppedGeneric.has(key))
-    indexAssignmentHistory(group);
-}
-
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -903,7 +426,6 @@ export function emitPropertyDispatchCalls(
   publishesImportedNames = false,
   namespaceOptions?: NamespaceTargetOptions,
   recordSourceBinding?: SourceBindingRecorder,
-  recordHandledCall?: (filePath: string, site: ReferenceSite) => void,
 ): {
   usesEmitted: number;
   callsEmitted: number;
@@ -912,69 +434,28 @@ export function emitPropertyDispatchCalls(
 } {
   const seen = new Set<string>();
   let usesEmitted = 0;
-  const executionScope = makeExecutionScopeLookup(scopes);
 
   // Sweep 1 — resolve every value-ref site: emit the USES registration edge
   // and index dispatchable registrations by property key.
   const registrations = new Map<string, Map<string, SymbolDefinition>>();
-  // Assignment registrations (`api.k = fn`) know their object, so they are
-  // indexed by key AND owner declaration and only dispatch through a receiver
-  // that binds that same declaration. Two objects sharing a key stay apart.
-  const handledCells = new Set<string>();
-  const ownedRegistrations = new Map<string, Map<string, OwnerAssignments>>();
   for (const parsed of parsedFiles) {
-    const loopChildren = indexLoopChildren(parsed);
-    const resets = indexReceiverResets(parsed);
-    const resolved =
-      recordHandledCall && parsed.callableFlowSites?.length ? new Set<string>() : undefined;
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'value-ref') continue;
-      const def = site.propertyOwner?.unknownValue
-        ? undefined
-        : resolveValueRefTarget(
-            site,
-            parsed.filePath,
-            scopes,
-            model,
-            publishesImportedNames,
-            namespaceOptions,
-            recordSourceBinding,
-          );
-      if (
-        def !== undefined &&
-        tryEmitEdge(graph, scopes, nodeLookup, site, def, VALUE_REF_EDGE_REASON, seen)
-      )
-        usesEmitted++;
+      const def = resolveValueRefTarget(
+        site,
+        parsed.filePath,
+        scopes,
+        model,
+        publishesImportedNames,
+        namespaceOptions,
+        recordSourceBinding,
+      );
+      if (def === undefined) continue;
+
+      const ok = tryEmitEdge(graph, scopes, nodeLookup, site, def, VALUE_REF_EDGE_REASON, seen);
+      if (ok) usesEmitted++;
 
       if (site.propertyKey === undefined) continue;
-      if (site.propertyOwner !== undefined) {
-        // An owner this index cannot name is ambiguous: keep the USES edge but
-        // do not dispatch, rather than fan out to every call of the key.
-        if (!site.propertyOwner.name) continue;
-        const owner = dispatchOwner(site, site.propertyOwner.name, scopes);
-        if (owner === undefined) continue;
-        let byOwner = ownedRegistrations.get(site.propertyKey);
-        if (byOwner === undefined) {
-          byOwner = new Map();
-          ownedRegistrations.set(site.propertyKey, byOwner);
-        }
-        const scope = executionScope(site.inScope);
-        const id = dispatchOwnerKey(owner);
-        let group = byOwner.get(id);
-        if (!group) {
-          group = makeOwnerAssignments(owner, scope, scopes, parsed.filePath, resets);
-          byOwner.set(id, group);
-        }
-        if (group.scope !== scope) group.ordered = false;
-        const write = { site, def, loop: effectiveLoop(group, owner, parsed, site, loopChildren) };
-        group.writes.push(write);
-        if (def) {
-          group.defs.set(def.nodeId, def);
-          resolved?.add(rangeKey(site.nameRange ?? site.atRange));
-        }
-        continue;
-      }
-      if (def === undefined) continue;
       let byDef = registrations.get(site.propertyKey);
       if (byDef === undefined) {
         byDef = new Map<string, SymbolDefinition>();
@@ -982,57 +463,32 @@ export function emitPropertyDispatchCalls(
       }
       byDef.set(def.nodeId, def);
     }
-    collectHandledMemberCells(parsed, resolved, executionScope, handledCells);
   }
 
   // Keep the dropped key NAMES (bounded) — an over-cap key means no CALLS
   // are synthesized through it, and a count alone leaves the operator unable
   // to tell WHICH hook table lost coverage (#2522 review).
-  const skippedKeys = new Set<string>();
-  const droppedGeneric = new Set<string>();
+  let skippedKeys = 0;
+  const skippedKeyNames: string[] = [];
   for (const [key, defs] of registrations) {
     if (defs.size > MAX_PROPERTY_DISPATCH_FANOUT) {
       registrations.delete(key);
-      droppedGeneric.add(key);
-      skippedKeys.add(key);
-    }
-  }
-  // Owned registrations fan out only to one owner's functions, so the same cap
-  // applies per owner and key: many objects may share a key, but one object
-  // with too many functions under it is dropped like a promiscuous key.
-  for (const [key, byOwner] of ownedRegistrations) {
-    for (const group of byOwner.values()) {
-      indexBoundedOwner(group, key, registrations.get(key), droppedGeneric, skippedKeys);
+      skippedKeys++;
+      if (skippedKeyNames.length < 20) skippedKeyNames.push(key);
     }
   }
 
   // Sweep 2 — synthesize CALLS from member-call sites through registered keys.
   let callsEmitted = 0;
-  if (registrations.size > 0 || ownedRegistrations.size > 0) {
+  if (registrations.size > 0) {
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        const generic = registrations.get(site.name);
-        const byOwner = ownedRegistrations.get(site.name);
-        if (!generic && !byOwner) continue;
-        const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
-        let owned: OwnerAssignments | undefined;
-        if (byOwner !== undefined && receiverName) {
-          const receiver = dispatchOwner(site, receiverName, scopes);
-          owned = receiver !== undefined ? byOwner.get(dispatchOwnerKey(receiver)) : undefined;
-          if (receiver && handledCells.has(memberCell(executionScope(site.inScope), site.name)))
-            recordHandledCall?.(parsed.filePath, site);
-          if (owned?.overCap) continue;
-          if (owned?.unionOverCap) {
-            skippedKeys.add(site.name);
-            continue;
-          }
-        }
-        if (droppedGeneric.has(site.name) || (!generic && !owned)) continue;
-        const ownedTargets = owned && reachingAssignments(owned, site, scopes, executionScope);
-        for (const def of mergedTargets(generic, ownedTargets)) {
+        const defs = registrations.get(site.name);
+        if (defs === undefined) continue;
+        for (const def of defs.values()) {
           const ok = tryEmitEdge(
             graph,
             scopes,
@@ -1050,10 +506,5 @@ export function emitPropertyDispatchCalls(
       }
     }
   }
-  return {
-    usesEmitted,
-    callsEmitted,
-    skippedKeys: skippedKeys.size,
-    skippedKeyNames: Array.from(skippedKeys).slice(0, 20),
-  };
+  return { usesEmitted, callsEmitted, skippedKeys, skippedKeyNames };
 }

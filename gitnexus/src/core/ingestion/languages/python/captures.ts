@@ -415,8 +415,8 @@ function remapCaptureMatch(
 }
 
 /**
- * Record fixed positional argument counts for inferred method results
- * and missing-member subtype dispatch. Ordinary reference arity stays unchanged:
+ * Record fixed positional argument counts only for Python's conservative
+ * missing-member subtype fallback. Ordinary reference arity stays unchanged:
  * count-only metadata cannot model Python keyword binding or definition order.
  */
 function recordPythonSubtypeCallShape(
@@ -452,13 +452,7 @@ function recordPythonSubtypeCallShape(
     return;
   }
 
-  recordPythonSimplePositionalCall(
-    filePath,
-    callNode,
-    args.length,
-    mapLine,
-    callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined,
-  );
+  recordPythonSimplePositionalCall(filePath, callNode, args.length, mapLine);
 }
 
 /**

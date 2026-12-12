@@ -11,30 +11,6 @@ export interface LexicalBindings {
   ambiguous(bindingId: string): boolean;
 }
 
-// The pipeline builds this scope view before extracting decorators. A standalone
-// AST consumer can request the same value-name claims without a ParsedFile.
-const ownersByTree = new WeakMap<Parser.Tree, LexicalBindings['ownership'] | null>();
-
-/** Whether a bare value reference reaches a declaration or import in the module. */
-export function isModuleValueBinding(
-  reference: Node,
-  filePath: string,
-  standaloneOwnership: (tree: Parser.Tree, filePath: string) => LexicalBindings['ownership'],
-): boolean {
-  const tree = reference.tree;
-  let ownership = ownersByTree.get(tree);
-  if (ownership === undefined) {
-    try {
-      ownership = standaloneOwnership(tree, filePath);
-    } catch {
-      // An incomplete scope tree cannot establish the identity of this value.
-      ownersByTree.set(tree, null);
-      return false;
-    }
-  }
-  return ownership?.(reference, reference.text, true)?.scope?.kind === 'Module';
-}
-
 /** Callable boundaries: the TypeScript function scopes, which cover JavaScript's. */
 export const LEXICAL_FUNCTION_TYPES: ReadonlySet<string> = new Set(FUNCTION_NODE_TYPES);
 const LEXICAL_FUNCTION_TYPE_LIST: string[] = [...FUNCTION_NODE_TYPES];
@@ -294,7 +270,6 @@ export function createLexicalBindings(
       if (id && (parameterNames.has(declaration.text) || uses.has(id))) ambiguous.add(id);
     }
   }
-  ownersByTree.set(rootNode.tree, ownership);
   return {
     ownership,
     bindingId,

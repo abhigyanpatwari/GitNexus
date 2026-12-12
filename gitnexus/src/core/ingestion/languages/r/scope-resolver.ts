@@ -21,7 +21,7 @@
  */
 
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
-import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
+import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   findEnclosingClassDef,
@@ -142,7 +142,7 @@ function emitRVirtualHeritageEdges(
       sourceId: callerGraphId,
       targetId: virtualGraphId,
       type: 'EXTENDS',
-      confidence: EdgeConfidence.resolvedInheritance,
+      confidence: 0.85,
       reason: 'scope-resolution: inherits (virtual)',
     });
   }

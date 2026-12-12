@@ -24,8 +24,6 @@ import {
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
-import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
@@ -73,6 +71,25 @@ const CSHARP_CALLABLE_CAPTURE_OPTIONS = {
     return { destination, source };
   },
 } as const;
+
+const BUILTIN_TYPE_NAMES = new Set([
+  'bool',
+  'byte',
+  'char',
+  'decimal',
+  'double',
+  'float',
+  'int',
+  'long',
+  'object',
+  'sbyte',
+  'short',
+  'string',
+  'uint',
+  'ulong',
+  'ushort',
+  'void',
+]);
 
 function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
   const parent = memberNode.parent;
@@ -128,19 +145,6 @@ export function emitCsharpScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
-    // The grammar ends this node at the semicolon. Its lexical scope includes
-    // the declarations and usings that follow it in the compilation unit.
-    const namespace = grouped['@scope.namespace'];
-    if (namespace && nodeMap['@scope.namespace']?.type === 'file_scoped_namespace_declaration') {
-      grouped['@scope.namespace'] = {
-        ...namespace,
-        range: {
-          ...namespace.range,
-          endLine: tree.rootNode.endPosition.row + 1,
-          endCol: tree.rootNode.endPosition.column,
-        },
-      };
-    }
 
     // Decompose each `using_directive` so `interpretCsharpImport` sees
     // the kind/source/name/alias markers it consumes. Raw query match
@@ -200,18 +204,6 @@ export function emitCsharpScopeCaptures(
     // registry can narrow overloads (C# relies heavily on this). Mirrors
     // Python's captures.ts pattern — one anchor per match, so we find
     // the first tag that matches.
-    const formals = nodeMap['@declaration.type-parameters'];
-    if (formals?.parent && !grouped['@declaration.method']) {
-      const constraints = csharpNullableConstraints(formals.parent);
-      if (constraints) {
-        grouped['@declaration.template-constraints'] = syntheticCapture(
-          '@declaration.template-constraints',
-          formals,
-          JSON.stringify(constraints),
-        );
-      }
-    }
-
     const declTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
     if (declTag !== undefined) {
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
@@ -229,13 +221,6 @@ export function emitCsharpScopeCaptures(
             '@declaration.required-parameter-count',
             fnNode,
             String(arity.requiredParameterCount),
-          );
-        }
-        if (arity.declaredParameterTypes) {
-          grouped['@declaration.declared-parameter-types'] = syntheticCapture(
-            '@declaration.declared-parameter-types',
-            fnNode,
-            JSON.stringify(arity.declaredParameterTypes),
           );
         }
         if (arity.parameterTypes !== undefined) {
@@ -403,7 +388,7 @@ function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): Cap
       for (const base of baseList.namedChildren) {
         if (base === null) continue;
         const n = terminalTypeNameNode(base);
-        if (n === null || isCsharpReservedTypeKeyword(n.text)) continue;
+        if (n === null || BUILTIN_TYPE_NAMES.has(n.text)) continue;
         sawNonBuiltin = true;
         targetNameNode = n;
         break;
@@ -482,7 +467,7 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
       if (base === null) continue;
       const nameNode = terminalTypeNameNode(base);
       if (nameNode === null) continue;
-      if (isCsharpReservedTypeKeyword(nameNode.text)) continue;
+      if (BUILTIN_TYPE_NAMES.has(nameNode.text)) continue;
       out.push({
         '@reference.inherits': nodeToCapture('@reference.inherits', base),
         '@reference.name': nodeToCapture('@reference.name', nameNode),
@@ -505,7 +490,7 @@ function synthesizeGenericTypeArgumentReferences(root: SyntaxNode): CaptureMatch
       if (arg === null) continue;
       const nameNode = terminalTypeNameNode(arg);
       if (nameNode === null) continue;
-      if (isCsharpReservedTypeKeyword(nameNode.text)) continue;
+      if (BUILTIN_TYPE_NAMES.has(nameNode.text)) continue;
       out.push({
         '@reference.type': nodeToCapture('@reference.type', nameNode),
         '@reference.name': nodeToCapture('@reference.name', nameNode),

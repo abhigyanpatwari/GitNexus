@@ -175,7 +175,21 @@ export function extract(
   for (let i = 0; i < scopeDrafts.length; i++) {
     const d = scopeDrafts[i];
     if (d.parent === null && d.kind !== 'Module') {
-      scopeDrafts[i] = { ...d, parent: moduleScope.id };
+      // `ownsReceivers` must be carried across: it is decided from the scope's
+      // own capture in pass 1 and re-parenting does not change what the scope
+      // binds. Dropping it here would silently un-mark every function scope in
+      // a file whose root parsed as ERROR (the only way a scope is orphaned).
+      scopeDrafts[i] = makeDraft(
+        d.id,
+        moduleScope.id,
+        d.kind,
+        d.range,
+        d.filePath,
+        d.ownsReceivers,
+        d.lexicalNames,
+        d.nameClaims,
+        d.lookupPolicy,
+      );
     }
   }
   const scopes = scopeDrafts.map(draftToScope);
@@ -260,12 +274,6 @@ export function extract(
     parsedImports: Object.freeze(parsedImports.slice()),
     localDefs: Object.freeze(localDefs.slice()),
     referenceSites: Object.freeze(referenceSites.slice()),
-    ...(partitioned.propertyResets.length
-      ? { propertyOwnerResets: partitioned.propertyResets }
-      : {}),
-    ...(partitioned.propertyLoops.length
-      ? { propertyLoopChildren: partitioned.propertyLoops }
-      : {}),
     ...(callableFlowSites.length > 0
       ? { callableFlowSites: Object.freeze(callableFlowSites.slice()) }
       : {}),
@@ -285,8 +293,6 @@ interface Partitioned {
   readonly reference: readonly CaptureMatch[];
   readonly callableFlow: readonly CaptureMatch[];
   readonly callResultAssignment: readonly CaptureMatch[];
-  readonly propertyResets: { declaration: Range; write: Range }[];
-  readonly propertyLoops: { parent: Range; child: Range }[];
 }
 
 /**
@@ -307,24 +313,8 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
   const reference: CaptureMatch[] = [];
   const callableFlow: CaptureMatch[] = [];
   const callResultAssignment: CaptureMatch[] = [];
-  const propertyResets: Partitioned['propertyResets'] = [];
-  const propertyLoops: { parent: Range; child: Range }[] = [];
 
   for (const match of matches) {
-    if (match['@property-owner.reset'] && match['@property-owner.declaration']) {
-      propertyResets.push({
-        declaration: match['@property-owner.declaration'].range,
-        write: match['@property-owner.reset'].range,
-      });
-      continue;
-    }
-    if (match['@property-loop.child'] && match['@property-loop.parent']) {
-      propertyLoops.push({
-        parent: match['@property-loop.parent'].range,
-        child: match['@property-loop.child'].range,
-      });
-      continue;
-    }
     for (const topic of topicsOf(match)) {
       switch (topic) {
         case 'scope':
@@ -360,8 +350,6 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
     reference,
     callableFlow,
     callResultAssignment,
-    propertyLoops,
-    propertyResets,
   };
 }
 
@@ -396,7 +384,6 @@ function topicsOf(match: CaptureMatch): ReadonlySet<Topic> {
  * of each pass's writes.
  */
 interface ScopeDraft {
-  readonly typeParameters?: Scope['typeParameters'];
   readonly id: ScopeId;
   readonly parent: ScopeId | null;
   readonly kind: ScopeKind;
@@ -457,7 +444,6 @@ function draftToScope(draft: ScopeDraft): Scope {
     frozenBindings.set(name, Object.freeze(refs.slice()));
   }
   return {
-    ...(draft.typeParameters && { typeParameters: draft.typeParameters }),
     id: draft.id,
     parent: draft.parent,
     kind: draft.kind,
@@ -550,7 +536,6 @@ function pass1BuildScopes(
         parseScopeLexicalNames(cand.match),
         parseJsonCapture(cand.match['@scope.name-claims']) as ScopeDraft['nameClaims'],
         parseJsonCapture(cand.match['@scope.lookup-policy']) as ScopeDraft['lookupPolicy'],
-        cand.match['@scope.type-parameters']?.text,
       ),
     );
     stack.push(cand);
@@ -600,7 +585,6 @@ function makeDraft(
   lexicalNames?: ReadonlySet<string>,
   nameClaims?: ScopeDraft['nameClaims'],
   lookupPolicy?: ScopeDraft['lookupPolicy'],
-  typeParameterList?: string,
 ): ScopeDraft {
   return {
     id,
@@ -608,7 +592,6 @@ function makeDraft(
     kind,
     range,
     filePath,
-    typeParameters: (typeParameterList && parseTypeParameterList(typeParameterList)) || undefined,
     bindings: new Map(),
     ownedDefs: [],
     imports: [],
@@ -776,12 +759,6 @@ function buildDefFromDeclarationMatch(
   const parameterCount = parseIntCapture(match['@declaration.parameter-count']);
   const requiredParameterCount = parseIntCapture(match['@declaration.required-parameter-count']);
   const parameterTypes = parseJsonStringArrayCapture(match['@declaration.parameter-types']);
-  const isOverloadSignature = match['@declaration.overload-signature'] !== undefined;
-  // A signature can share the coarse types unless its provider normalized an
-  // annotation or inserted a marker (such as a trailing variadic sentinel).
-  const declaredParameterTypes =
-    parseJsonStringArrayCapture(match['@declaration.declared-parameter-types']) ??
-    (isOverloadSignature ? parameterTypes : undefined);
   const parameterTypeClasses = parseJsonParameterTypeClassesCapture(
     match['@declaration.parameter-type-classes'],
   );
@@ -797,12 +774,6 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
-  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
-  const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
-  const valueNamespaceRestrictions = parseJsonStringArrayCapture(
-    match['@declaration.value-namespace-restrictions'],
-  );
-  const tupleConstructorArity = parseIntCapture(match['@declaration.tuple-constructor-arity']);
   // Tri-state on purpose: only a producer that saw the file's export surface
   // emits the marker, and both `true` and `false` are verdicts (see
   // `SymbolDefinition.isExported`). Absent stays absent.
@@ -811,7 +782,6 @@ function buildDefFromDeclarationMatch(
   const namedExports = parseJsonStringArrayCapture(match['@declaration.named-exports']);
   const typeOnlyExports = parseJsonStringArrayCapture(match['@declaration.type-only-exports']);
   const graphPosition = match['@declaration.graph-position']?.range;
-  const literalMemberName = match['@declaration.literal-member-name']?.text;
 
   return {
     nodeId: makeDefId(filePath, anchor.range, type, nameCap.text),
@@ -823,11 +793,9 @@ function buildDefFromDeclarationMatch(
       ? { graphPosition: { startLine: graphPosition.startLine, startCol: graphPosition.startCol } }
       : {}),
     ...(qualifiedName !== undefined ? { qualifiedName } : { qualifiedName: nameCap.text }),
-    ...(literalMemberName !== undefined ? { literalMemberName } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
-    ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
     ...(declaredType !== undefined ? { declaredType } : {}),
     ...(returnType !== undefined ? { returnType } : {}),
@@ -835,20 +803,8 @@ function buildDefFromDeclarationMatch(
     ...(typeParameters !== undefined ? { typeParameters } : {}),
     ...(templateConstraints !== undefined ? { templateConstraints } : {}),
     ...(isExplicit === true ? { isExplicit: true } : {}),
-    ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
-    ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
-    ...(typeNamespaceOnly ? { typeNamespaceOnly: true as const } : {}),
-    ...(valueNamespaceRestrictions && { valueNamespaceRestrictions }),
-    ...(tupleConstructorArity !== undefined && { tupleConstructorArity }),
-    ...(match['@declaration.property-owner-origin']
-      ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
-      : {}),
-    ...(match['@declaration.fresh-object'] !== undefined ? { freshObject: true as const } : {}),
-    ...(match['@declaration.fresh-object-loop']
-      ? { freshObjectLoop: match['@declaration.fresh-object-loop'].range }
-      : {}),
     ...(isExported !== undefined ? { isExported } : {}),
     ...(isDefaultExport === true ? { isDefaultExport: true } : {}),
     ...(namedExports !== undefined ? { namedExports } : {}),
@@ -1281,42 +1237,31 @@ function pass4CollectTypeBindings(
     // The binding holds the AWAITED result of the callee it names — a generic
     // sub-tag any emitter may set; see `TypeRef.awaited`.
     const awaited = match['@type-binding.awaited'] !== undefined;
-    // The binding is the receiver's own class — see `TypeRef.receiverRelative`.
-    const receiverRelative = match['@type-binding.receiver-relative'] !== undefined;
-    // Where the written type is looked up. A provider marks a type whose
-    // evaluation is deferred past its declaration (`@type.lookup-deferred`),
-    // and that one is read with no position: a name bound later in the file
-    // is as visible to it as to a call inside a function body.
-    const lookupPosition =
-      match['@type.lookup-deferred'] === undefined
-        ? { lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol } }
-        : {};
-    const lookupPurpose =
-      parsed.lookupPurpose ??
-      (parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
-        ? 'value'
-        : 'type');
     const typeRef: TypeRef =
       declaredSpelling === undefined
         ? {
             rawName: parsed.rawTypeName,
             ...(awaited ? { awaited: true as const } : {}),
-            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
-            ...lookupPosition,
-            lookupPurpose,
+            lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
+            lookupPurpose:
+              parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
+                ? 'value'
+                : 'type',
             source: parsed.source,
           }
         : {
             rawName: parsed.rawTypeName,
             declaredSpelling,
             ...(awaited ? { awaited: true as const } : {}),
-            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
-            ...lookupPosition,
-            lookupPurpose,
+            lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
+            lookupPurpose:
+              parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
+                ? 'value'
+                : 'type',
             source: parsed.source,
           };
     // Prefer stronger sources when multiple matches fire for the same
@@ -1390,14 +1335,6 @@ function followChainedRef(
     );
     const next = claim.typeBinding;
 
-    // The import's target is unavailable during extraction. Keep its type name
-    // for finalization instead of following a local callable's return annotation.
-    if (
-      current.lookupPurpose === 'type' &&
-      next?.source === 'return-annotation' &&
-      claim.claims.some((owner) => owner.kind === 'import')
-    )
-      return current;
     if (next === undefined) return current; // dead end — nothing to chain to
     if (next === current) return current; // self-ref
     if (visited.has(next.rawName)) return current; // cycle guard
@@ -1463,7 +1400,6 @@ function pass5CollectReferences(
     // sibling via the full-path QualifiedNameIndex before the simple-tail walk
     // (#1982). Absent for unqualified references — resolution stays unchanged.
     const qualifiedCap = match['@reference.qualified-name'];
-    const heritageKind = match['@reference.heritage-kind']?.text;
     // Generic ARGUMENTS written on a heritage reference (`: IValidator<string>`);
     // `inherits` only, because a call/read/write anchor spans the whole call
     // expression, whose `<…>` would be an argument list, a comparison, or
@@ -1491,9 +1427,6 @@ function pass5CollectReferences(
     // Object-literal key for value-ref sites (`{ key: fn }` / shorthand);
     // consumed by the property-dispatch pass (#2437).
     const propertyKeyCap = match['@reference.property-key'];
-    // Object written on the left of a property assignment (`api.k = fn`).
-    const propertyOwnerCap = match['@reference.property-owner'];
-    const clobber = match['@reference.property-owner-clobber'] !== undefined;
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -1522,7 +1455,8 @@ function pass5CollectReferences(
     const staticGated = kind === 'call' && match['@reference.static-gated'] !== undefined;
 
     const site: ReferenceSite = {
-      ...(clobber ? { name: '' } : { name: nameCap.text, nameRange: nameCap.range }),
+      name: nameCap.text,
+      nameRange: nameCap.range,
       atRange: anchor.range,
       ...(match['@reference.lookup-purpose']?.text === 'type' ||
       match['@reference.lookup-purpose']?.text === 'value'
@@ -1540,34 +1474,9 @@ function pass5CollectReferences(
       ...(qualifiedCap?.text !== undefined && qualifiedCap.text.length > 0
         ? { rawQualifiedName: qualifiedCap.text }
         : {}),
-      ...(kind === 'inherits' && (heritageKind === 'EXTENDS' || heritageKind === 'IMPLEMENTS')
-        ? { heritageKind }
-        : {}),
       ...(typeArguments !== undefined ? { typeArguments } : {}),
       ...(propertyKeyCap?.text !== undefined && propertyKeyCap.text.length > 0
         ? { propertyKey: propertyKeyCap.text }
-        : {}),
-      ...(match['@reference.preceding-member-write']
-        ? { precedingMemberWrite: match['@reference.preceding-member-write'].range }
-        : {}),
-      ...(propertyOwnerCap !== undefined
-        ? {
-            propertyOwner: {
-              name: propertyOwnerCap.text,
-              ...(match['@reference.property-loop']
-                ? { loop: match['@reference.property-loop'].range }
-                : {}),
-              ...(match['@reference.property-owner-straight']
-                ? {
-                    straightLine:
-                      match['@reference.property-owner-straight'].text === 'consecutive'
-                        ? ('consecutive' as const)
-                        : ('standalone' as const),
-                  }
-                : {}),
-              ...(clobber ? { unknownValue: true as const } : {}),
-            },
-          }
         : {}),
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
@@ -1601,7 +1510,6 @@ function heritageTypeArguments(
   nameCap: Capture,
 ): readonly string[] | undefined {
   const explicit = match['@reference.type-arguments']?.text;
-  if (explicit === '') return [];
   return explicit !== undefined
     ? typeApplicationArguments(explicit)
     : referenceTypeArguments(anchor.text, nameCap.text);
@@ -2055,17 +1963,10 @@ function rangesEqual(a: Range, b: Range): boolean {
  */
 const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@scope.lexical-names',
-  '@scope.type-parameters',
   '@declaration.name',
   '@declaration.qualified_name',
-  '@declaration.literal-member-name',
   '@declaration.graph-position',
   '@declaration.is-synthetic',
-  '@declaration.is-exported',
-  '@declaration.var-owner',
-  '@declaration.property-owner-origin',
-  '@declaration.fresh-object',
-  '@declaration.fresh-object-loop',
   '@declaration.global',
   '@declaration.lexical-method',
   '@import.name',
@@ -2085,7 +1986,6 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.caller-scope',
   '@reference.lookup-scope',
   '@reference.lookup-purpose',
-  '@reference.heritage-kind',
   '@reference.receiver-chain',
   '@reference.qualified-name',
   // The generic arguments a heritage base was written with, when the emitter's
@@ -2093,11 +1993,6 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // usual reason: it spans a sibling node of the anchor, never the site itself.
   '@reference.type-arguments',
   '@reference.property-key',
-  '@reference.property-owner',
-  '@reference.preceding-member-write',
-  '@reference.property-owner-straight',
-  '@reference.property-owner-clobber',
-  '@reference.property-loop',
   '@reference.callee-position',
   '@reference.embedded-pointer',
   '@reference.static-gated',
@@ -2106,13 +2001,9 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.arity',
   '@reference.parameter-types',
   '@reference.parameter-type-classes',
-  '@declaration.tuple-constructor-arity',
-  '@declaration.value-namespace-restrictions',
-  '@declaration.type-namespace-only',
   '@declaration.parameter-count',
   '@declaration.required-parameter-count',
   '@declaration.parameter-types',
-  '@declaration.declared-parameter-types',
   '@declaration.parameter-type-classes',
   '@declaration.return-type',
   '@declaration.template-constraints',
@@ -2125,7 +2016,6 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // `normalizeNodeLabel` would return undefined for it, and the whole class def
   // would be dropped rather than merely losing its parameters.
   '@declaration.type-parameters',
-  '@declaration.overload-signature',
   '@declaration.is-explicit',
   '@declaration.is-deleted',
   // Synthesized on the HOC default-export function node itself, the same span as
