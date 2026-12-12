@@ -384,11 +384,20 @@ const CPP_SCOPE_QUERY = `
   declarator: (reference_declarator
     (identifier) @type-binding.name)) @type-binding.parameter
 
-;; Type bindings — pointer parameter (User* ptr)
+;; Type bindings — pointer parameter (User* ptr or User** ptr).
+;; The capture pass walks nested pointer declarators to the identifier.
 (parameter_declaration
   type: (_) @type-binding.type
   declarator: (pointer_declarator
-    declarator: (identifier) @type-binding.name)) @type-binding.parameter
+    declarator: [(identifier) (pointer_declarator)] @type-binding.name)) @type-binding.parameter
+
+(declaration
+  type: (_) @type-binding.type
+  declarator: [
+    (pointer_declarator declarator: (pointer_declarator) @type-binding.name)
+    (init_declarator
+      declarator: (pointer_declarator declarator: (pointer_declarator) @type-binding.name))
+  ]) @type-binding.annotation
 
 ;; ─── Type bindings — variable with type (init_declarator) ───────────
 ;; Covers: User user("alice"), User user = ..., int x = 0

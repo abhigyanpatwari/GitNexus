@@ -311,7 +311,11 @@ const ROWS: readonly Row[] = [
     member: 'Pick',
     targets: ['Method:Targets.cs:Named.Pick#2~string,int'],
   },
-  { source: 'CallLifted', member: 'Pick', targets: [] },
+  {
+    source: 'CallLifted',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:Lifted.Pick#2~bool?,float'],
+  },
   {
     source: 'CallLiftedPlain',
     member: 'Pick',

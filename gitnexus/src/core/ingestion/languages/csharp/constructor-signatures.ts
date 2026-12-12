@@ -7,11 +7,12 @@ type ConstructorIds = Map<string, string>;
 function constructorGroups(ownerName: string, methods: readonly MethodInfo[]) {
   const groups = new Map<string, MethodInfo[]>();
   for (const method of methods) {
-    if (method.name !== ownerName) continue;
+    const variadic = method.parameters.some((p) => p.isVariadic);
+    if (method.name !== ownerName && !variadic) continue;
     // Ordinary IDs omit the arity for params declarations. Fixed same-arity
     // overloads use the raw parameter types, including in/out/ref modes.
-    const key = method.parameters.some((p) => p.isVariadic)
-      ? 'params'
+    const key = variadic
+      ? 'params:' + method.name
       : JSON.stringify(method.parameters.map((p) => p.rawType ?? p.type));
     const group = groups.get(key);
     if (group) group.push(method);
@@ -21,7 +22,7 @@ function constructorGroups(ownerName: string, methods: readonly MethodInfo[]) {
 }
 
 function collidingSuffix(method: MethodInfo, variadic: boolean): string | undefined {
-  if (method.isStatic) return '#0~static';
+  if (method.isStatic && !variadic) return '#0~static';
   const byRef = method.parameters.some((p) => /^(?:in|out|ref)\s/u.test(p.type ?? ''));
   if (!variadic && !byRef) return undefined;
   const types = method.parameters.map((p) => {
@@ -39,16 +40,15 @@ function collidingConstructorIds(
   for (const [key, group] of constructorGroups(ownerName, methods)) {
     if (group.length < 2) continue;
     for (const method of group) {
-      const suffix = collidingSuffix(method, key === 'params');
+      const suffix = collidingSuffix(method, key.startsWith('params:'));
       if (suffix) ids.set(methodInfoKey(method.name, method.line, method.column), suffix);
     }
   }
   return ids;
 }
 
-/** Give source-distinct constructors their own graph endpoints when the normal
- * raw-type-based id collides. The enclosing callable and its declaration use
- * the same id whether extracted from the type or from the constructor node. */
+/** Keep colliding constructors and variadic overloads distinct. The enclosing
+ * callable and its declaration use the same id on both extraction paths. */
 export function withCsharpConstructorIds(extractor: MethodExtractor): MethodExtractor {
   const byTree = new WeakMap<SyntaxNode['tree'], Map<number, ConstructorIds>>();
   function idsFor(
@@ -86,7 +86,11 @@ export function withCsharpConstructorIds(extractor: MethodExtractor): MethodExtr
     extractFromNode(node, context) {
       const method = extractor.extractFromNode?.(node, context) ?? null;
       const owner = node.parent?.parent;
-      if (method && owner && node.type === 'constructor_declaration')
+      if (
+        method &&
+        owner &&
+        (node.type === 'constructor_declaration' || method.parameters.some((p) => p.isVariadic))
+      )
         applyId(method, idsFor(owner, context));
       return method;
     },

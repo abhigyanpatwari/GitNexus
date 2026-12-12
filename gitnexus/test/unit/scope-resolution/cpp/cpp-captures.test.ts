@@ -679,15 +679,15 @@ describe('C++ pointer parameter — declared spelling', () => {
   it('preserves pointee constness and keeps references and indirect declarators distinct', () => {
     // The pointer map uses the same qualification that g++ reports for decltype(ro).
     const bindings = bindingsFor(
-      'struct User {};\nvoid f(User** grid, User& one, const User* ro, User (*fn)(int)) {}\n',
+      'struct User {};\nvoid f(User** grid, const User* const* view, User& one, const User* ro, User (*fn)(int)) {}\n',
     );
     expect(bindings).toMatchObject({
+      grid: { raw: 'User', spelling: 'User**' },
+      view: { raw: 'User', spelling: 'const User* const*' },
       one: { spelling: undefined },
       ro: { raw: 'User', spelling: 'const User*' },
     });
-    // `User**` matches no type-binding pattern at all, so there is no binding to
-    // carry evidence — the same safe outcome by a different route.
-    expect(bindings).not.toHaveProperty('grid');
+    expect(bindings).not.toHaveProperty('fn');
   });
 });
 

@@ -287,6 +287,14 @@ const GO_SCOPE_QUERY = `
 (type_conversion_expression
   type: (generic_type type: (type_identifier) @reference.name)) @reference.call.free
 
+;; The grammar also uses conversion syntax for a one-argument generic
+;; function call. Keep the qualifier until package lookup distinguishes them.
+(type_conversion_expression
+  type: (generic_type
+    type: (qualified_type
+      package: (package_identifier) @reference.receiver
+      name: (type_identifier) @reference.name))) @reference.call.member
+
 ;; References — member calls
 (call_expression
   function: (selector_expression

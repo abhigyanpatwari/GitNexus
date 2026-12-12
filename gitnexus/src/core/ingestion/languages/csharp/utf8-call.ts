@@ -13,6 +13,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { utf8StringLiteral } from './constructor-collections.js';
 import { constructorNamesFor } from './qualified-type-names.js';
+import { protectedReceiverAllowed } from './invocation-members.js';
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
@@ -159,7 +160,11 @@ export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMe
     if (id !== owner.nodeId && scopes.defs.get(id)?.type === 'Interface') continue;
     const methods = model.methods.lookupAllByOwner(id, name);
     if (!methods.length) continue;
-    const eligible = methods.filter((method) => checkReceiver(method, side, exclude));
+    const eligible = methods.filter(
+      (method) =>
+        checkReceiver(method, side, exclude) &&
+        protectedReceiverAllowed(method, owner, site, scopes),
+    );
     result = names.literalMethod(eligible, site, scopes);
     if (result.kind !== 'inapplicable') return selectedOnReceiver(side, result);
   }

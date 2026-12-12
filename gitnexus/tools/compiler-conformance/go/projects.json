@@ -10,7 +10,7 @@
     "go-child-extends-parent": 2,
     "go-cmd-helper": 1,
     "go-composite-map-key": 6,
-    "go-constant-initializers": 19,
+    "go-constant-initializers": 20,
     "go-constructor-type-inference": 5,
     "go-consumer-before-provider": 3,
     "go-conversion-operands": 15,

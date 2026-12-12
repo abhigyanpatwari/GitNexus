@@ -1356,12 +1356,17 @@ function declaredIdentifierType(identifier: SyntaxNode, depth: number): Argument
       ? callableVariableType(node, name)
       : statementVariableType(node, child, name, identifier.startIndex, depth);
     if (found !== undefined) return found;
+    if (name === 'value' && node.type === 'accessor_declaration') {
+      const accessor = node.childForFieldName('name')?.text;
+      if (accessor === 'set' || accessor === 'init' || accessor === 'add' || accessor === 'remove')
+        return variableTypeSpelling(node.parent?.parent?.childForFieldName('type') ?? null);
+    }
     if (callable && !CAPTURING_SCOPE_TYPES.has(node.type)) break;
   }
   const owner = findEnclosingTypeDeclaration(identifier);
   const primary = owner && findNamedChild(owner, 'parameter_list');
   if (primary && parameterTypeOf(primary, name) !== undefined) return '';
-  return name === 'value' ? '' : undefined;
+  return undefined;
 }
 
 function callableVariableType(scope: SyntaxNode, name: string): ArgumentValue | undefined {

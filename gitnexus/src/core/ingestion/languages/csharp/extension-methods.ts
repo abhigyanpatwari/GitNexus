@@ -57,6 +57,7 @@ import {
   hasScalarOverload,
   lookupInvocationMember,
   namedStaticMethod,
+  protectedReceiverAllowed,
 } from './invocation-members.js';
 import {
   canConvertNumeric,
@@ -82,6 +83,11 @@ export function csharpConversionRank(
   const listRank = frameworkListRank(literal, formal, paramType);
   if (listRank !== undefined) return listRank ?? undefined;
   if (argType === paramType) return 0;
+  if (isArrayType(argType)) {
+    const fit = arrayConversion(argType, paramType);
+    if (fit === 'no') return Infinity;
+    if (fit === 'yes') return isArrayType(paramType) ? 1 : 14;
+  }
   const target = paramType.replace(/\?$/u, '');
   const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;
   if (argType === target) return lift;
@@ -112,7 +118,7 @@ function numericRank(
 csharpConversionRank.unknownArgumentsAreOpaque = true;
 csharpConversionRank.ranksDeclaredParameterTypes = true;
 csharpConversionRank.rankOverloadedReceiversOnly = true;
-csharpConversionRank.variadicParameterMarker = 'params';
+csharpConversionRank.variadicOverloads = csharpVariadicOverloads;
 csharpConversionRank.compareConversionTargets = compareNumericTargets;
 
 const THIS_PARAMETER = /^this\s+/u;
@@ -457,8 +463,34 @@ function variadicCall(
 ): ReceiverMemberResolution | undefined {
   const args = site.argumentTypes;
   if (!args?.length || args.some((arg) => !arg) || methods.length < 2) return undefined;
+  const form = callReceiverForm(owner, site, scopes);
+  if (!form) return undefined;
+  const eligible =
+    form === 'either'
+      ? methods
+      : methods.filter((method) => {
+          const access = methodAccessOf(method, scopes);
+          return !access || access.isStatic === (form === 'static');
+        });
+  if (!accessibleOverloads(owner, eligible, site, scopes)) return undefined;
+  const definition = variadicWinner(eligible, args, site);
+  if (definition) return { kind: 'resolved', definition };
+  // A second ranking over the unfiltered set could select an instance
+  // method from a static caller or a static method through an instance.
+  if (eligible.length === methods.length) return undefined;
+  return {
+    kind: eligible.length ? 'unknown' : 'inapplicable',
+    detail: 'csharp-variadic-receiver',
+    candidateIds: methods.map((method) => method.nodeId),
+  };
+}
+
+function variadicWinner(
+  methods: readonly SymbolDefinition[],
+  args: readonly string[],
+  site: ReferenceSite,
+): SymbolDefinition | undefined {
   const views = csharpVariadicOverloads(methods, args);
-  if (views === methods || !accessibleOverloads(owner, methods, site, scopes)) return undefined;
   const ranked = narrowOverloadCandidates(views, args.length, args, {
     conversionRankFn: csharpConversionRank,
     argumentTypeClasses: site.argumentTypeClasses,
@@ -480,8 +512,7 @@ function variadicCall(
           ),
         ),
     );
-  const definition = known && methods.find((def) => def.nodeId === pick.nodeId);
-  return definition ? { kind: 'resolved', definition } : undefined;
+  return known ? methods.find((def) => def.nodeId === pick.nodeId) : undefined;
 }
 
 /** A sole arity match still needs a legal conversion. Leave unresolved types,
@@ -523,14 +554,34 @@ function rejectIntegerCall(
 function protectedInterfaceInvocation(
   owner: SymbolDefinition,
   methods: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  return (
+    owner.type === 'Interface' &&
+    methods.some((method) => invocationFacts(method, scopes)?.visibility?.includes('protected'))
+  );
+}
+
+function protectedInstanceInvocation(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
   hierarchy: InvocationHierarchy,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
-  if (owner.type !== 'Interface' || !isInstanceReceiverCall(owner, site, scopes)) return undefined;
-  if (!methods.some((method) => invocationFacts(method, scopes)?.visibility?.includes('protected')))
-    return undefined;
+  if (!isInstanceReceiverCall(owner, site, scopes)) return undefined;
+  const hidden = methods.filter((method) => !protectedReceiverAllowed(method, owner, site, scopes));
+  if (!hidden.length && !protectedInterfaceInvocation(owner, methods, scopes)) return undefined;
+  const refusal = {
+    kind: 'inapplicable',
+    detail:
+      owner.type === 'Interface'
+        ? 'csharp-protected-interface-member'
+        : 'csharp-protected-receiver',
+    candidateIds: methods.map((method) => method.nodeId),
+  } as const;
+  if (hidden.length === methods.length) return refusal;
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   const inputs = site.arity === 0 ? [] : path && extensionArguments(scopes, path, site);
   if (!inputs) return undefined;
@@ -545,13 +596,7 @@ function protectedInterfaceInvocation(
     acceptsMethod: (method) => acceptsInstanceCall(method, site, args, scopes),
   });
   if (decision === 'method-group') return undefined;
-  return (
-    decision ?? {
-      kind: 'inapplicable',
-      detail: 'csharp-protected-interface-member',
-      candidateIds: methods.map((method) => method.nodeId),
-    }
-  );
+  return decision ?? refusal;
 }
 
 /** Keep the full element identity when ordinary overloads differ by a
@@ -654,7 +699,7 @@ function ordinaryMemberCall(
   ]);
   return (
     ordinaryArgumentRefusal(owner, methods, site, scopes) ??
-    protectedInterfaceInvocation(owner, methods, hierarchy, site, scopes, model) ??
+    protectedInstanceInvocation(owner, methods, hierarchy, site, scopes, model) ??
     arrayArgumentWinner(owner, methods, site, scopes) ??
     rejectIntegerCall(owner, name, site, scopes, model)
   );

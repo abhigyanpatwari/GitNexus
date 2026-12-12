@@ -254,13 +254,17 @@ function cppTypeParameterCapture(node: SyntaxNode, source: string, existing?: Ca
 
 /** Object cv-qualifiers sit beside the type node. Keep them for overload
  * resolution without qualifying the name used by ordinary class lookup. */
-function preserveCppObjectQualifiers(grouped: Record<string, Capture>, type?: SyntaxNode): void {
-  if (type?.type !== 'type_identifier' || !type.parent) return;
+function preserveCppObjectQualifiers(
+  grouped: Record<string, Capture>,
+  type: SyntaxNode | undefined,
+  pointerChain: boolean,
+): void {
+  if (!type?.parent || (!pointerChain && type.type !== 'type_identifier')) return;
   const declaration = type.parent;
   if (declaration.childForFieldName('type')?.id !== type.id) return;
   const cv = declaration.namedChildren
     .filter((node) => node.type === 'type_qualifier')
-    .map((node) => (node.text === 'constexpr' ? 'const' : node.text))
+    .map((node) => (!pointerChain && node.text === 'constexpr' ? 'const' : node.text))
     .filter((word) => word === 'const' || word === 'volatile');
   if (cv.length)
     grouped['@type-binding.declared-spelling'] = syntheticCapture(
@@ -268,6 +272,35 @@ function preserveCppObjectQualifiers(grouped: Record<string, Capture>, type?: Sy
       type,
       [...cv, type.text].join(' '),
     );
+}
+
+/** A multi-level pointer carries qualifiers on both the base and the
+ * intermediate pointers. Ignore top-level cv for the by-value key. */
+function bindCppPointerChain(
+  grouped: Record<string, Capture>,
+  inner: SyntaxNode,
+  type: SyntaxNode,
+): boolean {
+  let spelling = grouped['@type-binding.declared-spelling']?.text ?? type.text;
+  let node = inner.parent;
+  while (node?.type === 'pointer_declarator') {
+    spelling += '*';
+    const next = node.childForFieldName('declarator');
+    if (next?.type === 'pointer_declarator') {
+      for (const child of node.namedChildren) {
+        if (child.type === 'type_qualifier') spelling += ' ' + child.text;
+      }
+    }
+    node = next;
+  }
+  if (node?.type !== 'identifier') return false;
+  grouped['@type-binding.name'] = nodeToCapture('@type-binding.name', node);
+  grouped['@type-binding.declared-spelling'] = syntheticCapture(
+    '@type-binding.declared-spelling',
+    type,
+    spelling,
+  );
+  return true;
 }
 
 export function emitCppScopeCaptures(
@@ -818,7 +851,11 @@ export function emitCppScopeCaptures(
       if (!isCppLexicalParameter(parameterNode)) continue;
       grouped['@type-binding.lexical-parameter'] = parameterCapture;
     }
-    preserveCppObjectQualifiers(grouped, nodeMap['@type-binding.type']);
+    const pointer = nodeMap['@type-binding.name'];
+    const type = nodeMap['@type-binding.type'];
+    const pointerChain = pointer?.type === 'pointer_declarator';
+    preserveCppObjectQualifiers(grouped, type, pointerChain);
+    if (pointerChain && (!type || !bindCppPointerChain(grouped, pointer, type))) continue;
 
     // Structural receiver chain for a call whose receiver is itself an
     // expression, so resolution can type it by folding over structure

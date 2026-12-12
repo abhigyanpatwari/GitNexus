@@ -370,10 +370,50 @@ function fundamentalIdentity(type: string): string | undefined {
 
 type CppIndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 
+function pointerQualification(part: string): number {
+  return Number(/\bconst\b/.test(part)) | (Number(/\bvolatile\b/.test(part)) << 1);
+}
+
+/** Qualification conversion may add cv at a deeper level only if every
+ * intervening target pointer is const. In particular T** cannot become
+ * const T**, but it can become const T* const*. */
+function hasNestedQualificationMismatch(from: string[], to: string[]): boolean {
+  let interveningConst = true;
+  for (let i = to.length - 1; i >= 0; i--) {
+    const source = pointerQualification(from[i]);
+    const target = pointerQualification(to[i]);
+    if ((source & ~target) !== 0 || (source !== target && !interveningConst)) return true;
+    interveningConst &&= (target & 1) !== 0;
+  }
+  return false;
+}
+
+function knownPointee(base: string, via: CppIndexRoute): string | undefined {
+  const type = stripCppSpecifiers(base);
+  return fundamentalIdentity(type) ?? (namesConcreteClass(type, via) ? type : undefined);
+}
+
+function incompatibleNestedPointers(from: string, to: string, via: CppIndexRoute): boolean {
+  const source = from.split('*');
+  const target = to.split('*');
+  // A template argument or function declarator may itself contain stars.
+  if (/[<>()]/.test(from) || /[<>()]/.test(to)) return false;
+  if (target.length === 1 && stripCppSpecifiers(to) === 'void')
+    return hasNestedQualificationMismatch(source.slice(-1), target);
+  const left = knownPointee(source[0], via);
+  const right = knownPointee(target[0], via);
+  if (!left || !right) return false;
+  return (
+    source.length !== target.length ||
+    left !== right ||
+    hasNestedQualificationMismatch(source, target)
+  );
+}
+
 function incompatiblePointers(key: string, value: string, via: CppIndexRoute): boolean {
   const from = value.slice(0, -1).trimEnd();
   const to = key.slice(0, -1).trimEnd();
-  if (from.includes('*') || to.includes('*')) return false;
+  if (from.includes('*') || to.includes('*')) return incompatibleNestedPointers(from, to, via);
   const lhs = stripCppSpecifiers(from);
   const rhs = stripCppSpecifiers(to);
   const target = fundamentalIdentity(rhs);

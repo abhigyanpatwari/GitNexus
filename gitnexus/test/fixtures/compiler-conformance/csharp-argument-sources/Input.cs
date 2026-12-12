@@ -1,0 +1,29 @@
+using System.Collections.Generic;
+
+public class Target {
+  public int value;
+  public void Pick(int input) {}
+  public void Pick(string input) {}
+  public void ByField() => Pick(value);
+  public void ByParameter(string value) => Pick(value);
+}
+
+public class Arrays {
+  public void TakeList(IList<object> values) {}
+  public void TakeCollection(ICollection<object> values) {}
+  public void Use(string[] items) {
+    TakeList(items);
+    TakeCollection(items);
+  }
+  public void UseInterface(IList<string> items) {
+    TakeList(items);
+    TakeCollection(items);
+  }
+}
+
+public static class Lifted {
+  public static int Pick(bool? b, float f) => 0;
+  public static int Pick(bool b, long l) => 1;
+  public static int CallLifted(bool? b) => Pick(b, 5);
+  public static int CallLiftedPlain(bool b) => Pick(b, 5);
+}

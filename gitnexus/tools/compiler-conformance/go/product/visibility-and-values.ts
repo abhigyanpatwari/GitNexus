@@ -50,6 +50,16 @@ it('preserves package constant evidence and distinguishes imported conversions f
           );
         }
         if (file.filePath !== 'use/levels.go') continue;
+        const generic = file.referenceSites.filter(
+          (site) => site.callForm === 'member' && ['Box', 'Identity'].includes(site.name),
+        );
+        assert.deepEqual(
+          generic.map((site) => [site.explicitReceiver?.name, site.name, site.kind, site.arity]),
+          [
+            ['unit', 'Box', 'type-reference', 1],
+            ['unit', 'Identity', 'call', 1],
+          ],
+        );
         const selected = file.referenceSites.filter(
           (site) => site.name === 'Level' && site.callForm === 'member' && site.arity === 1,
         );

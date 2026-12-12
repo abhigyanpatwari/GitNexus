@@ -8,6 +8,7 @@ const source = `class User {
   optional(x?: number) { return x ?? 3; }
   rest(...xs: number[]) { return xs.length; }
   save() { return this.marker; }
+  pair(left: User, right: { id: number, name: string }) { return left.marker + right.id; }
   get reader() { return (x: number) => x; }
   get typedReader(): (x: number) => number { return x => x; }
   get value() { return 1; }
@@ -19,6 +20,8 @@ function wrongArity(v: User[]) { return v[0].save('x'); }
 function wrongFieldArity(v: User[]) { return v[0].handler('x'); }
 function wrongMixedSpread(v: User[], empty: []) { return v[0].save('x', ...empty); }
 function wrongNonemptySpread(v: User[], one: [number]) { return v[0].save(...one); }
+function wrongObjectSpread(v: User[], one: [User]) { return v[0].pair(...one); }
+function wrongObjectCount(v: User[], pair: [User, User]) { return v[0].save(...pair); }
 function wrongReader(v: User[]) { return v[0].reader(7, 8); }
 function missingReaderArg(v: User[]) { return v[0].reader(); }
 function wrongGetter(v: User[]) { return v[0].value(); }
@@ -32,6 +35,12 @@ function validSpread(v: User[], empty: []) { return v[0].save(...empty); }
 function validReader(v: User[]) { return v[0].reader(7); }
 function validTypedReader(v: User[]) { return v[0].typedReader(7); }
 function validReaderSpread(v: User[], one: [number]) { return v[0].reader(...one); }
+function validObjectSpread(v: User[], both: readonly [User, { id: number, name: string, active?: boolean }]) {
+  return v[0].pair(...both);
+}
+function validMixedSpread(v: User[], rest: [right: { id: number, name: string }]) {
+  return v[0].pair(v[0], ...rest);
+}
 `;
 for (const [file, text] of [
   ['app.ts', source],
@@ -52,6 +61,8 @@ for (const [file, text] of [
         ['wrongFieldArity', 'handler'],
         ['wrongMixedSpread', 'save'],
         ['wrongNonemptySpread', 'save'],
+        ['wrongObjectSpread', 'pair'],
+        ['wrongObjectCount', 'save'],
         ['wrongReader', 'reader'],
         ['missingReaderArg', 'reader'],
         ['wrongGetter', 'value'],
@@ -69,6 +80,8 @@ for (const [file, text] of [
         ['validReader', 'reader'],
         ['validTypedReader', 'typedReader'],
         ['validReaderSpread', 'reader'],
+        ['validObjectSpread', 'pair'],
+        ['validMixedSpread', 'pair'],
       ])
         expect.soft(linked(caller, name), caller).toBe(true);
     });

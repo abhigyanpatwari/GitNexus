@@ -1,16 +1,20 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
-/** Evaluate only non-negative values that fit in every int. Reject results
- * that could depend on width, signedness or the surrounding template. */
-function literalValue(node: SyntaxNode | null, depth = 0): number | undefined {
+/** Non-negative literals are exact even when their C++ type varies by
+ * target. Keep arithmetic independent of integer width and signedness. */
+function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
   if (!node || depth >= 24) return undefined;
-  if (node.type === 'true') return 1;
-  if (node.type === 'false') return 0;
+  if (node.type === 'true') return 1n;
+  if (node.type === 'false') return 0n;
   if (node.type === 'number_literal') {
     const literal = splitIntegerLiteral(node.text.replaceAll("'", ''));
-    const value = literal && integerLiteralValue(literal.digits);
-    return value !== undefined && value <= 32767n ? Number(value) : undefined;
+    if (!literal) return undefined;
+    const value = integerLiteralValue(literal.digits);
+    // Decimal signed literals must fit a signed long long. A size suffix
+    // depends on the target, so keep its original portable range.
+    const max = /z/i.test(literal.suffix) ? 32767n : 0x7fff_ffff_ffff_ffffn;
+    return value !== undefined && value <= max ? value : undefined;
   }
   if (node.type === 'parenthesized_expression') {
     const inner = node.namedChildren.find((child) => !child.isExtra);
@@ -19,34 +23,34 @@ function literalValue(node: SyntaxNode | null, depth = 0): number | undefined {
   if (node.type === 'binary_expression') return binaryValue(node, depth + 1);
   if (node.type !== 'unary_expression' || node.childForFieldName('operator')?.text !== '!') return;
   const operand = literalValue(node.childForFieldName('argument'), depth + 1);
-  return operand === undefined ? undefined : Number(!operand);
+  return operand === undefined ? undefined : BigInt(!operand);
 }
 
-function binaryValue(node: SyntaxNode, depth: number): number | undefined {
+function binaryValue(node: SyntaxNode, depth: number): bigint | undefined {
   const left = literalValue(node.childForFieldName('left'), depth);
   const right = literalValue(node.childForFieldName('right'), depth);
   if (left === undefined || right === undefined) return undefined;
   switch (node.childForFieldName('operator')?.text) {
     case '+':
-      return left + right <= 32767 ? left + right : undefined;
+      return left + right <= 32767n ? left + right : undefined;
     case '-':
       return left >= right ? left - right : undefined;
     case '==':
-      return Number(left === right);
+      return BigInt(left === right);
     case '!=':
-      return Number(left !== right);
+      return BigInt(left !== right);
     case '<':
-      return Number(left < right);
+      return BigInt(left < right);
     case '<=':
-      return Number(left <= right);
+      return BigInt(left <= right);
     case '>':
-      return Number(left > right);
+      return BigInt(left > right);
     case '>=':
-      return Number(left >= right);
+      return BigInt(left >= right);
     case '&&':
-      return Number(Boolean(left && right));
+      return BigInt(Boolean(left && right));
     case '||':
-      return Number(Boolean(left || right));
+      return BigInt(Boolean(left || right));
     default:
       return undefined;
   }
@@ -55,8 +59,8 @@ function binaryValue(node: SyntaxNode, depth: number): number | undefined {
 function literalBoolean(condition: SyntaxNode): boolean | undefined {
   const value = literalValue(condition);
   // A converted constant expression cannot narrow to bool.
-  if (value === 0) return false;
-  if (value === 1) return true;
+  if (value === 0n) return false;
+  if (value === 1n) return true;
   return undefined;
 }
 

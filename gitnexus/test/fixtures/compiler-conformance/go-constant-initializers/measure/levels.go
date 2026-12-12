@@ -38,3 +38,5 @@ func (Rate) Read() float64 { return 1 }
 const Name = Label("x")
 const Active = Flag(true)
 const Half = Rate(0.5)
+
+func Identity[T any](x T) T { return x }

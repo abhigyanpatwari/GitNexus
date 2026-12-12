@@ -94,8 +94,12 @@ export interface ConversionRankFn {
   /** The provider checks sole receiver methods in their declaration scope.
    * Its conversion costs are only meaningful when comparing overloads. */
   readonly rankOverloadedReceiversOnly?: boolean;
-  /** Provider spelling of a trailing marker that repeats for expanded arguments. */
-  readonly variadicParameterMarker?: string;
+  /** Effective signatures for the normal and expanded forms of a variadic call.
+   * Each view retains its declaration's nodeId. */
+  readonly variadicOverloads?: (
+    candidates: readonly SymbolDefinition[],
+    args: readonly string[],
+  ) => readonly SymbolDefinition[];
   /** Order two viable non-identity targets when their preference depends on
    * the pair. Negative favors left, positive favors right, zero ties, and
    * undefined delegates to the individual conversion ranks. */
@@ -181,7 +185,7 @@ export function narrowOverloads(
 ): { candidates: readonly SymbolDefinition[]; unresolved: boolean } {
   const candidates = candidatesByArity(overloads, argCount);
   const ranked: RankedCandidates = argTypes?.length
-    ? candidatesByArgumentTypes(candidates, argTypes, hookCtx)
+    ? rankArgumentViews(candidates, argTypes, hookCtx)
     : { candidates };
   let result = ranked.candidates;
 
@@ -282,10 +286,8 @@ function allConversionSlotsKnown(
   return (
     args.every(Boolean) &&
     candidates.every((def) => {
-      const params = def.parameterTypes;
-      return (
-        params !== undefined && args.every((_, i) => Boolean(parameterTypeAt(params, i, rank)))
-      );
+      const params = rankedParameterTypes(def, rank);
+      return params !== undefined && args.every((_, i) => Boolean(parameterTypeAt(params, i)));
     })
   );
 }
@@ -297,7 +299,7 @@ function hasMissingParameterSlot(
 ): boolean {
   return candidates.some((def) => {
     const params = rankedParameterTypes(def, rank);
-    return !params || args.some((_, index) => !parameterTypeAt(params, index, rank));
+    return !params || args.some((_, index) => !parameterTypeAt(params, index));
   });
 }
 
@@ -313,7 +315,7 @@ function hasDivergentUnknownSlot(
     const slots = new Set(
       candidates.map((d) => {
         const params = rankedParameterTypes(d, rankFn);
-        return params === undefined ? undefined : parameterTypeAt(params, index, rankFn);
+        return params === undefined ? undefined : parameterTypeAt(params, index);
       }),
     );
     return slots.size > 1;
@@ -331,7 +333,7 @@ function excludeIncompatible(
   const applicable = candidates.filter((d) => {
     const params = rankedParameterTypes(d, rankFn);
     return argTypes.every((argType, index) => {
-      const paramType = params && parameterTypeAt(params, index, rankFn);
+      const paramType = params && parameterTypeAt(params, index);
       if (!paramType) {
         unresolved.add(d);
         return true;
@@ -431,6 +433,27 @@ function selectRankedCandidates(
     if (result?.candidates.length) return result;
   }
   return { candidates: typed };
+}
+
+/** Rank provider views, then return the original declarations so the
+ * call-specific parameter list never escapes into dispatch or the graph. */
+function rankArgumentViews(
+  candidates: readonly SymbolDefinition[],
+  args: readonly string[],
+  hooks?: OverloadNarrowingHookCtx,
+): RankedCandidates {
+  const views = hooks?.conversionRankFn?.variadicOverloads?.(candidates, args);
+  if (!views || views === candidates) return candidatesByArgumentTypes(candidates, args, hooks);
+  const ranked = candidatesByArgumentTypes(views, args, hooks);
+  const selected = new Map(
+    ranked.candidates.map((view) => [view.nodeId, ranked.unresolved?.has(view)]),
+  );
+  const declarations = candidates.filter((def) => selected.has(def.nodeId));
+  return {
+    candidates: declarations,
+    unresolved:
+      ranked.unresolved && new Set(declarations.filter((def) => selected.get(def.nodeId))),
+  };
 }
 
 function candidatesByArgumentTypes(
@@ -638,7 +661,7 @@ function conversionRanks(
 ): (number | undefined)[] | undefined {
   const ranks: (number | undefined)[] = [];
   for (const [i, arg] of argTypes.entries()) {
-    const param = parameterTypeAt(params, i, rankFn);
+    const param = parameterTypeAt(params, i);
     if (param === undefined) return undefined;
     const rank =
       arg === ''
@@ -683,8 +706,8 @@ function compareRankedSlot(
   if (right === undefined) return left === 0 ? -1 : undefined;
   if (left === 0 || right === 0) return left - right;
   if (!rankFn.compareConversionTargets) return left - right;
-  const leftType = parameterTypeAt(a.params, i, rankFn);
-  const rightType = parameterTypeAt(b.params, i, rankFn);
+  const leftType = parameterTypeAt(a.params, i);
+  const rightType = parameterTypeAt(b.params, i);
   if (leftType === undefined || rightType === undefined) return undefined;
   return rankFn.compareConversionTargets(leftType, rightType) ?? left - right;
 }
@@ -699,14 +722,10 @@ function rankedParameterTypes(
   return def.parameterTypes;
 }
 
-function parameterTypeAt(
-  params: readonly string[],
-  argIndex: number,
-  rankFn?: ConversionRankFn,
-): string | undefined {
+function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {
   if (argIndex < params.length) return params[argIndex];
   const last = params.at(-1);
-  return last === '...' || last === rankFn?.variadicParameterMarker ? last : undefined;
+  return last === '...' ? last : undefined;
 }
 
 function parameterTypeClassAt(

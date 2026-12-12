@@ -3,6 +3,8 @@ import { assert, beforeAll, describe, expect, it } from 'vitest';
 import type { SymbolDefinition } from 'gitnexus-shared';
 import { runPipelineFromRepo } from '../../../src/core/ingestion/pipeline.js';
 import { csharpVariadicOverloads } from '../../../src/core/ingestion/languages/csharp/variadic-overloads.js';
+import { csharpConversionRank } from '../../../src/core/ingestion/languages/csharp/extension-methods.js';
+import { narrowOverloadCandidates } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 import { FIXTURES, getNodesByLabel, getRelationships } from './helpers.js';
 
 type Call = readonly [caller: string, method: string, target?: string];
@@ -175,4 +177,25 @@ it('expands a nullable params array while preserving its nullable elements', () 
   expect(normal.declaredParameterTypes).toEqual(['int?[]']);
   const [empty] = csharpVariadicOverloads([declaration], []);
   expect(empty.declaredParameterTypes).toEqual([]);
+});
+
+it('ranks params elements and returns the unchanged declaration in both forms', () => {
+  const methods = ['long[]', 'object[]'].map(
+    (type) =>
+      ({
+        nodeId: 'Pick:' + type,
+        parameterTypes: [type, 'params'],
+        declaredParameterTypes: [type, 'params'],
+      }) as SymbolDefinition,
+  );
+  const select = (...args: string[]) =>
+    narrowOverloadCandidates(methods, args.length, args, {
+      conversionRankFn: csharpConversionRank,
+    });
+  expect(select('int', 'int', 'int')).toEqual([methods[0]]);
+  expect(select('int')[0]).toBe(methods[0]);
+  expect(select('long[]')[0]).toBe(methods[0]);
+  expect(select('string[]')).toEqual([methods[1]]);
+  expect(select('')).toEqual(methods);
+  expect(methods[0].declaredParameterTypes).toEqual(['long[]', 'params']);
 });

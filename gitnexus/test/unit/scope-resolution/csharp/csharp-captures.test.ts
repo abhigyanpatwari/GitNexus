@@ -310,6 +310,33 @@ describe('emitCsharpScopeCaptures — identifier argument types', () => {
   it('does not see a local declared after the call', () => {
     expect(argTypes(wrap('Take(v); LogA v = new LogA();'), 'Take')).toEqual([['']]);
   });
+
+  it('distinguishes the implicit accessor value from a member or parameter named value', () => {
+    const source = `using System;
+class Target {
+  int value;
+  int Read() => Pick(value);
+  int Write(string value) => Pick(value);
+  int Count { get => Pick(value); set => Pick(value); }
+  string Name { init => Pick(value); }
+  event Action Changed { add => Pick(value); remove => Pick(value); }
+  int Pick(object input) => 1;
+}`;
+    expect(argTypes(source, 'Pick')).toEqual([
+      [''],
+      ['string'],
+      [''],
+      ['int'],
+      ['string'],
+      ['Action'],
+      ['Action'],
+    ]);
+    // Only Read and the getter fall through to lookup of the field.
+    expect(Object.values(collectExtensionFacts('C.cs')?.members.calls ?? {})).toEqual([
+      [{ name: 'value' }],
+      [{ name: 'value' }],
+    ]);
+  });
 });
 
 it('keeps named arguments in the C# matcher with their values in written order', () => {

@@ -193,5 +193,26 @@
     "sites": 8,
     "edges": 5,
     "diagnostics": ["CS0121", "CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-protected-receivers",
+    "families": ["Decode", "Shared", "Static"],
+    "sites": 11,
+    "edges": 7,
+    "diagnostics": ["CS1540", "CS1540", "CS1540", "CS1540"]
+  },
+  {
+    "project": "csharp-variadic-binding",
+    "families": ["Pick", "Many"],
+    "sites": 14,
+    "edges": 10,
+    "diagnostics": ["CS0120", "CS0120", "CS0121", "CS0176"]
+  },
+  {
+    "project": "csharp-argument-sources",
+    "families": ["Pick", "TakeList", "TakeCollection"],
+    "sites": 8,
+    "edges": 6,
+    "diagnostics": ["CS1503", "CS1503"]
   }
 ]

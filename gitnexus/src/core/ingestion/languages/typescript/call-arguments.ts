@@ -412,12 +412,22 @@ function byPosition(a: Range, b: Range): number {
   return a.startLine - b.startLine || a.startCol - b.startCol;
 }
 
-/** A tuple with a statically known length and primitive element types. */
-function fixedPrimitiveTuple(spelling?: string): string[] | undefined {
+/** A tuple's length is independent of whether its elements can be ranked. */
+function fixedTupleItems(spelling?: string): string[] | undefined {
   const tuple = spelling?.replace(/^readonly\s+/u, '').trim();
   if (!tuple?.startsWith('[') || !tuple.endsWith(']')) return undefined;
   if (/^\[\s*\]$/u.test(tuple)) return [];
   const items = typeApplicationArguments(tuple);
+  const optionalLabel = /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*\s*\?\s*:/u;
+  if (
+    items?.some((item) => item.startsWith('...') || item.endsWith('?') || optionalLabel.test(item))
+  )
+    return undefined;
+  return items;
+}
+
+function fixedPrimitiveTuple(spelling?: string): string[] | undefined {
+  const items = fixedTupleItems(spelling);
   return items?.every((item) => primitiveTypes.has(item)) ? items : undefined;
 }
 
@@ -725,14 +735,19 @@ export function expandedSpreadArity(
   evidence?: readonly (ArgumentEvidence | null)[],
 ): number | undefined {
   if (!site.argumentTypes || !evidence?.some(isSpreadArgument)) return;
-  return expandSpreadArguments({ types: [...site.argumentTypes], evidence }, site, indexes)?.types
-    .length;
+  return expandSpreadArguments(
+    { types: [...site.argumentTypes], evidence },
+    site,
+    indexes,
+    fixedTupleItems,
+  )?.types.length;
 }
 
 function expandSpreadArguments(
   call: CallArguments,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
+  tupleItems = fixedPrimitiveTuple,
 ): CallArguments | undefined {
   if (!call.evidence?.some(isSpreadArgument)) return call;
   const types: string[] = [];
@@ -751,7 +766,7 @@ function expandSpreadArguments(
       purpose: 'value',
       position: site.atRange,
     });
-    const items = fixedPrimitiveTuple(binding?.declaredSpelling ?? binding?.rawName);
+    const items = tupleItems(binding?.declaredSpelling ?? binding?.rawName);
     if (!items) return undefined;
     for (const item of items) {
       types.push(item);

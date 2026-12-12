@@ -32,6 +32,9 @@ struct ExplicitKey { explicit operator int() const { return 0; } };
 struct AlwaysExplicit { explicit(true) operator int() const; };
 struct SumExplicit { explicit(1 + 0) operator int() const; };
 struct SumImplicit { explicit(0 + 0) operator int() const; };
+struct LargeImplicit { explicit(40000 == 0) operator int() const; };
+struct LargeExplicit { explicit(40000 > 32767) operator int() const; };
+struct Precise { explicit(9007199254740992 == 9007199254740993) operator int() const; };
 struct HexExplicit { explicit(0x1u) operator int() const; };
 struct BinaryExplicit { explicit((0b0'1ULL)) operator int() const; };
 struct ZeroKey { explicit(0x0u) operator int() const; };
@@ -60,6 +63,15 @@ int wrongPlainPointer(std::map<char*,User> xs, signed char* p) { return xs[p].sa
 int rightSignedPointer(std::map<signed char*,User> xs, signed char* p) { return xs[p].save(); }
 int rightSignedKey(std::map<int*, User> xs, signed int* p) { return xs[p].save(); }
 int rightSignedMap(std::map<signed int*, User> xs, int* p) { return xs[p].save(); }
+int wrongNestedKey(std::map<int**, User> xs, char** p) { return xs[p].save(); }
+int wrongDepth(std::map<int**, User> xs, int* p) { return xs[p].save(); }
+int wrongNestedConst(std::map<const int**, User> xs, int** p) { return xs[p].save(); }
+int wrongNestedDrop(std::map<int**, User> xs, const int** p) { return xs[p].save(); }
+int wrongLocalNested(std::map<int**, User> xs) { char** p = nullptr; return xs[p].save(); }
+int wrongNestedCast(std::map<int**, User> xs) { return xs[static_cast<char**>(nullptr)].save(); }
+int rightNestedKey(std::map<int**, User> xs, signed int** p) { return xs[p].save(); }
+int rightQualifiedKey(std::map<const int* const*, User> xs, int** p) { return xs[p].save(); }
+int rightVoidKey(std::map<void*, User> xs, int** p) { return xs[p].save(); }
 int wrongCapturing(std::map<bool,User> xs, int n) { return xs[([n] { return n; })].save(); }
 int rightCaptureless(std::map<bool,User> xs) { return xs[([] { return 0; })].save(); }
 int rightSignedByte(std::vector<User> xs) { return xs[static_cast<signed char>(1)].save(); }
@@ -79,6 +91,9 @@ int wrongExplicit(std::vector<User> xs, ExplicitKey key) { return xs[key].save()
 int wrongAlwaysExplicit(std::vector<User> xs, AlwaysExplicit key) { return xs[key].save(); }
 int wrongSumExplicit(std::vector<User> xs, SumExplicit key) { return xs[key].save(); }
 int rightSumImplicit(std::vector<User> xs, SumImplicit key) { return xs[key].save(); }
+int rightLargeImplicit(std::vector<User> xs, LargeImplicit key) { return xs[key].save(); }
+int wrongLargeExplicit(std::vector<User> xs, LargeExplicit key) { return xs[key].save(); }
+int rightPrecise(std::vector<User> xs, Precise key) { return xs[key].save(); }
 int wrongHexExplicit(std::vector<User> xs, HexExplicit key) { return xs[key].save(); }
 int wrongBinaryExplicit(std::vector<User> xs, BinaryExplicit key) { return xs[key].save(); }
 int rightZeroKey(std::vector<User> xs, ZeroKey key) { return xs[key].save(); }
@@ -117,9 +132,13 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightGeneric',
     'rightImplicit',
     'rightKeyConversion',
+    'rightLargeImplicit',
     'rightMixedKey',
     'rightMutable',
+    'rightNestedKey',
     'rightOperator',
+    'rightPrecise',
+    'rightQualifiedKey',
     'rightReadOnly',
     'rightSignedByte',
     'rightSignedKey',
@@ -127,6 +146,7 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightSignedPointer',
     'rightSpacedNamespace',
     'rightSumImplicit',
+    'rightVoidKey',
     'rightZeroKey',
   ]);
 });

@@ -226,6 +226,28 @@ export function visibleFrom(
   return same;
 }
 
+/** The receiver of a protected instance member must have the accessing
+ * type or a subtype. A base access uses the enclosing instance. */
+export function protectedReceiverAllowed(
+  method: SymbolDefinition,
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (!site.explicitReceiver || site.explicitReceiver.name === 'base') return true;
+  const facts = invocationFacts(method, scopes);
+  if (facts?.static || !facts?.visibility?.includes('protected')) return true;
+  const declaring = method.ownerId && scopes.defs.get(method.ownerId);
+  if (!declaring) return false;
+  return (
+    visibleFrom(facts.visibility, declaring, {
+      site,
+      scopes,
+      hierarchy: invocationHierarchy(receiver, scopes),
+    }) === true
+  );
+}
+
 function systemDelegate(type: string, owner: SymbolDefinition, scopes: ScopeResolutionIndexes) {
   const name = type
     .split('<', 1)[0]
