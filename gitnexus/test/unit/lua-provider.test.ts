@@ -1,0 +1,292 @@
+import { afterEach, describe, it, expect } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  SupportedLanguages,
+  getSyntaxLanguageFromFilename,
+  LanguageClassifications,
+} from 'gitnexus-shared';
+import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
+import { getProvider } from '../../src/core/ingestion/languages/index.js';
+import { luaProvider } from '../../src/core/ingestion/languages/lua.js';
+import { emitLuaScopeCaptures } from '../../src/core/ingestion/languages/lua/captures.js';
+import { luaExportChecker } from '../../src/core/ingestion/languages/lua/export-checker.js';
+import { luaIsGlobalNameFallbackPlausible } from '../../src/core/ingestion/languages/lua/name-fallback-visibility.js';
+import { parseLuaTree } from '../../src/core/ingestion/languages/lua/query.js';
+import { analyzeLuaFileOwners } from '../../src/core/ingestion/languages/lua/table-owners.js';
+import { extract as extractScope } from '../../src/core/ingestion/scope-extractor.js';
+import { optionalGrammarGate, describeGrammarPresence } from '../helpers/optional-grammar.js';
+
+const luaGate = optionalGrammarGate(SupportedLanguages.Lua);
+describeGrammarPresence(luaGate);
+
+const roots: string[] = [];
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+});
+
+async function parseLuaFiles(files: Record<string, string>) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lua-provider-'));
+  roots.push(root);
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(root, rel);
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, content);
+  }
+  const result = await runPipelineFromRepo(root, () => undefined, {
+    workerPoolSize: 1,
+    skipGraphPhases: true,
+  });
+  return { graph: result.graph };
+}
+
+describe.skipIf(luaGate.skip)('Lua LanguageProvider (Workstream B)', () => {
+  it('registers Lua as experimental with Prism syntax id "lua" and .lua extension', () => {
+    expect(LanguageClassifications[SupportedLanguages.Lua]).toBe('experimental');
+    expect(getSyntaxLanguageFromFilename('init.lua')).toBe('lua');
+    expect(getProvider(SupportedLanguages.Lua).extensions).toEqual(['.lua']);
+  });
+
+  it('extracts all 6 callable forms, owned tables, nested A.B, factory M$New$self, and drops unowned inline callbacks', async () => {
+    const src =
+      [
+        'local a, b = 1, function() return 42 end',
+        'local A = {}',
+        'A.B = {}',
+        'function A.B.f() end',
+        'local M = { f = function() end }',
+        'function M.New()',
+        '  local self = { x = 1 }',
+        '  function self:Tick() end',
+        '  return self',
+        'end',
+        'function run()',
+        '  dispatch({ cb = function() target() end })',
+        'end',
+        'return M',
+      ].join('\n') + '\n';
+
+    const { graph } = await parseLuaFiles({ 'app.lua': src });
+    const nodes = [...graph.iterNodes()];
+    const byLabelAndName = (label: string, name: string) =>
+      nodes.filter((n) => n.label === label && n.properties.name === name);
+
+    // Multi-LHS positional matching: `a` = Variable, `b` = Function (NOT Variable)
+    expect(byLabelAndName('Variable', 'a')).toHaveLength(1);
+    expect(byLabelAndName('Variable', 'b')).toHaveLength(0);
+    expect(byLabelAndName('Function', 'b')).toHaveLength(1);
+
+    // Nested A.B class & detached method A.B.f attached via lookupClassByQualifiedName
+    const abClass = nodes.find((n) => n.label === 'Class' && n.properties.qualifiedName === 'A.B');
+    const abMethod = nodes.find((n) => n.label === 'Method' && n.id === 'Method:app.lua:A.B.f');
+    expect(abClass).toBeDefined();
+    expect(abMethod).toBeDefined();
+    expect(abMethod?.properties.ownerId).toBe(abClass?.id);
+    expect(
+      [...graph.iterRelationshipsByType('HAS_METHOD')].some(
+        (r) => r.sourceId === abClass?.id && r.targetId === abMethod?.id,
+      ),
+    ).toBe(true);
+
+    // Inline table method M.f owned by Class M
+    const mClass = nodes.find((n) => n.label === 'Class' && n.properties.qualifiedName === 'M');
+    const mMethod = nodes.find((n) => n.label === 'Method' && n.id === 'Method:app.lua:M.f');
+    expect(mClass).toBeDefined();
+    expect(mMethod).toBeDefined();
+    expect(mMethod?.properties.ownerId).toBe(mClass?.id);
+    expect(
+      [...graph.iterRelationshipsByType('HAS_METHOD')].some(
+        (r) => r.sourceId === mClass?.id && r.targetId === mMethod?.id,
+      ),
+    ).toBe(true);
+
+    // Unowned inline table callback `{ cb = function() target() end }` must NOT emit a Method node
+    expect(byLabelAndName('Method', 'cb')).toHaveLength(0);
+    expect(byLabelAndName('Property', 'cb')).toHaveLength(0);
+
+    // Synthetic factory class M$New$self owns Tick and x
+    const factoryClass = nodes.find(
+      (n) => n.label === 'Class' && n.properties.qualifiedName === 'M$New$self',
+    );
+    const tickMethod = nodes.find((n) => n.label === 'Method' && n.properties.name === 'Tick');
+    const xProp = nodes.find((n) => n.label === 'Property' && n.properties.name === 'x');
+    expect(factoryClass).toBeDefined();
+    expect(tickMethod).toBeDefined();
+    expect(tickMethod?.id).toMatch(/^Method:app\.lua:M\.New\.Tick@\d+:\d+$/);
+    expect(tickMethod?.properties.ownerId).toBe(factoryClass?.id);
+    expect(xProp).toBeDefined();
+    expect(xProp?.id).toMatch(/^Property:app\.lua:M\.New\.x@\d+:\d+$/);
+    expect(xProp?.properties.ownerId).toBe(factoryClass?.id);
+    expect(
+      [...graph.iterRelationshipsByType('HAS_METHOD')].some(
+        (r) => r.sourceId === factoryClass?.id && r.targetId === tickMethod?.id,
+      ),
+    ).toBe(true);
+    expect(
+      [...graph.iterRelationshipsByType('HAS_PROPERTY')].some(
+        (r) => r.sourceId === factoryClass?.id && r.targetId === xProp?.id,
+      ),
+    ).toBe(true);
+  });
+
+  it('handles exportChecker, <const> attributes, doc comments, and detached properties', async () => {
+    const src =
+      [
+        'local M = { f = function() end }',
+        'M.X = 10',
+        'local function outer()',
+        '  function g() end',
+        'end',
+        'local c <const>, v = 1, 2',
+        '---',
+        '--- Doc',
+        '---@param x number',
+        'local f = function(x) return x end',
+        'return M',
+      ].join('\n') + '\n';
+
+    const { graph } = await parseLuaFiles({ 'exports.lua': src });
+    const nodes = [...graph.iterNodes()];
+
+    const mf = nodes.find((n) => n.label === 'Method' && n.properties.name === 'f');
+    const g = nodes.find((n) => n.label === 'Function' && n.properties.name === 'g');
+    const outer = nodes.find((n) => n.label === 'Function' && n.properties.name === 'outer');
+    expect(mf?.properties.isExported).toBe(true);
+    expect(g?.properties.isExported).toBe(true);
+    expect(outer?.properties.isExported).toBe(false);
+
+    const cVar = nodes.find((n) => n.label === 'Variable' && n.properties.name === 'c');
+    const vVar = nodes.find((n) => n.label === 'Variable' && n.properties.name === 'v');
+    expect(cVar?.properties.isConst).toBe(true);
+    expect(cVar?.properties.isMutable).toBe(false);
+    expect(vVar?.properties.isConst).toBe(false);
+    expect(vVar?.properties.isMutable).toBe(true);
+
+    const docFn = nodes.find((n) => n.label === 'Function' && n.properties.name === 'f');
+    expect(docFn?.properties.description).toBe('Doc');
+
+    const mxProp = nodes.find((n) => n.label === 'Property' && n.properties.name === 'X');
+    expect(mxProp?.id).toBe('Property:exports.lua:M.X');
+
+    const tree = parseLuaTree('local function priv() end\nfunction pub() end\n');
+    expect(tree).not.toBeNull();
+    const fns = tree!.rootNode.namedChildren.filter((c) => c.type === 'function_declaration');
+    expect(luaExportChecker(fns[0], 'priv')).toBe(false);
+    expect(luaExportChecker(fns[1], 'pub')).toBe(true);
+  });
+
+  it('keeps ok as a local Variable while skipping index-1 module binding in pcall(require, ...)', async () => {
+    const src = 'local ok, mod = pcall(require, "some.mod")\nlocal m2 = require("other")\n';
+    const { graph } = await parseLuaFiles({ 'req.lua': src });
+    const vars = [...graph.iterNodes()].filter((n) => n.label === 'Variable');
+    expect(vars.map((v) => v.properties.name)).toEqual(['ok']);
+  });
+
+  it('builds a valid scope tree when if/elseif/else/while bodies contain a single scoped statement', () => {
+    const src =
+      [
+        'local function check(list, flag)',
+        '  if flag == 1 then',
+        '    for _, item in ipairs(list) do',
+        '      if item.ok then',
+        '        do',
+        '          local inner = item',
+        '        end',
+        '      end',
+        '    end',
+        '  elseif flag == 2 then',
+        '    repeat',
+        '      local step = 1',
+        '    until step > 0',
+        '  else',
+        '    for i = 1, 3 do',
+        '      print(i)',
+        '    end',
+        '  end',
+        '  while flag > 0 do',
+        '    for j = 1, 2 do',
+        '      flag = flag - j',
+        '    end',
+        '  end',
+        '  if flag == 0 then',
+        '    function singleFn()',
+        '      return 1',
+        '    end',
+        '  end',
+        '  if flag == -1 then',
+        '    local SingleClass = { run = function() end }',
+        '  end',
+        'end',
+      ].join('\n') + '\n';
+
+    const tree = parseLuaTree(src);
+    expect(tree).not.toBeNull();
+    const captures = emitLuaScopeCaptures(src, 'nested_blocks.lua', tree!);
+    const parsed = extractScope(captures, 'nested_blocks.lua', luaProvider);
+    luaProvider.collectCaptureSideChannel?.('nested_blocks.lua');
+
+    // Every single-statement control-flow body must nest strictly inside its enclosing branch/loop scope.
+    expect(parsed.scopes.filter((s) => s.kind === 'Block').length).toBeGreaterThanOrEqual(11);
+    expect(parsed.scopes.some((s) => s.kind === 'Class')).toBe(true);
+    expect(parsed.scopes.filter((s) => s.kind === 'Function').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('keeps owned inline table fields/methods for plain and setmetatable tables while skipping unowned nested data tables', async () => {
+    const dataEntries = Array.from(
+      { length: 200 },
+      (_, idx) => `  [${idx + 1}] = { name = "Skill${idx}", cost = { Mana = ${idx} }, crit = 5 },`,
+    ).join('\n');
+    const src =
+      [
+        'local Base = { baseVal = 1, baseFn = function() end }',
+        'local Child = setmetatable({ childVal = 2, childFn = function() end }, { __index = Base })',
+        'local data = {',
+        dataEntries,
+        '}',
+        'return Child',
+      ].join('\n') + '\n';
+
+    const tree = parseLuaTree(src)!;
+    const analysis1 = analyzeLuaFileOwners(tree.rootNode);
+    const analysis2 = analyzeLuaFileOwners(tree.rootNode);
+    expect(analysis1).toBe(analysis2);
+
+    const { graph } = await parseLuaFiles({ 'mixed_data.lua': src });
+    const nodes = [...graph.iterNodes()];
+    const propNames = nodes.filter((n) => n.label === 'Property').map((n) => n.properties.name);
+    const methodNames = nodes.filter((n) => n.label === 'Method').map((n) => n.properties.name);
+
+    expect(propNames).toContain('baseVal');
+    expect(propNames).toContain('childVal');
+    expect(propNames).not.toContain('Mana');
+    expect(propNames).not.toContain('crit');
+    expect(methodNames).toContain('baseFn');
+    expect(methodNames).toContain('childFn');
+  });
+
+  it('tolerates undefined scopes.imports.edgesAt() in luaIsGlobalNameFallbackPlausible', () => {
+    const scopeId = 'scope:app.lua#1:0-10:0:Module';
+    const plausible = luaIsGlobalNameFallbackPlausible({
+      candidate: {
+        nodeId: 'Function:global.lua:helper',
+        name: 'helper',
+        type: 'Function',
+        filePath: 'global.lua',
+        isExported: true,
+      } as never,
+      callerParsed: { filePath: 'app.lua' } as never,
+      site: { name: 'helper', inScope: scopeId } as never,
+      scopes: {
+        scopeTree: {
+          getScope: (id: string) =>
+            id === scopeId ? { id: scopeId, parent: null, nameClaims: undefined } : undefined,
+        },
+        bindings: new Map(),
+        imports: { edgesAt: () => undefined },
+        defs: new Map(),
+      } as never,
+    } as never);
+    expect(plausible).toBe(true);
+  });
+});

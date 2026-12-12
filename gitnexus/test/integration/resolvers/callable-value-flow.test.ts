@@ -49,6 +49,7 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   // R calls are resolved by its ScopeResolver. The provider does not emit
   // callable-value-flow captures (no synthesizeCallableFlowCaptures use).
   [SupportedLanguages.R]: 'not-applicable',
+  [SupportedLanguages.Lua]: 'matrix',
 } as const satisfies Record<SupportedLanguages, CallableFlowCoverage>;
 
 const PROVIDER_FLOW_CASES = [
@@ -264,6 +265,21 @@ pub fn main() void {
     const second = first;
     invoke(second);
 }
+`,
+  },
+  {
+    language: SupportedLanguages.Lua,
+    extension: 'lua',
+    caller: 'invoke',
+    target: 'target',
+    source: `
+local function target() end
+local function invoke(callback) callback() end
+local function main()
+  local first = target
+  local second = first
+  invoke(second)
+end
 `,
   },
 ] as const;

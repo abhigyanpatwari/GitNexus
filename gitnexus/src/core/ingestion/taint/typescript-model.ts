@@ -20,6 +20,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import type { SourceSinkSanitizerSpec } from './source-sink-config.js';
 import { JAVA_TAINT_MODEL } from './java-model.js';
 import { PYTHON_TAINT_MODEL } from './python-model.js';
+import { LUA_TAINT_MODEL } from './lua-model.js';
 import { registerSourceSinkConfig } from './source-sink-registry.js';
 
 /**
@@ -179,6 +180,7 @@ function canonicalJson(value: unknown): string {
 export const BUILTIN_TAINT_MODELS = {
   [SupportedLanguages.Java]: JAVA_TAINT_MODEL,
   [SupportedLanguages.JavaScript]: TS_JS_TAINT_MODEL,
+  [SupportedLanguages.Lua]: LUA_TAINT_MODEL,
   [SupportedLanguages.Python]: PYTHON_TAINT_MODEL,
   [SupportedLanguages.TypeScript]: TS_JS_TAINT_MODEL,
 } as const satisfies Record<string, SourceSinkSanitizerSpec>;
@@ -200,4 +202,5 @@ export function registerBuiltinTaintModels(): void {
   registerSourceSinkConfig(SupportedLanguages.TypeScript, TS_JS_TAINT_MODEL);
   registerSourceSinkConfig(SupportedLanguages.JavaScript, TS_JS_TAINT_MODEL);
   registerSourceSinkConfig(SupportedLanguages.Python, PYTHON_TAINT_MODEL);
+  registerSourceSinkConfig(SupportedLanguages.Lua, LUA_TAINT_MODEL);
 }

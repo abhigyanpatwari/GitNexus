@@ -581,6 +581,19 @@ const FIXTURES: ReadonlyMap<SupportedLanguages, ImportTargetFixture> = new Map<
       minimumParsedFileReads: 0,
     },
   ],
+  [
+    SupportedLanguages.Lua,
+    {
+      files: ['src/main.lua', 'src/util.lua', 'lua/helper.lua'],
+      fromFile: 'src/main.lua',
+      resolutionConfig: undefined,
+      missTarget: (i) => `ghost.mod${i}`,
+      hitTarget: 'util',
+      parsedImport: IGNORES_CONTEXT,
+      minimumScans: 1,
+      minimumParsedFileReads: 0,
+    },
+  ],
 ]);
 
 /**

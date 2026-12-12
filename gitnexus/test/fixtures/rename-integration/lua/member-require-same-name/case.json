@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Rename an exported method imported via same-name member require (rewrites .f only, preserving local f and f()).",
+  "categories": ["member-require", "alias", "cross-file"],
+  "target": { "name": "f", "kind": "Method", "file": "mod.lua", "startLine": 1 },
+  "newName": "renamed",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "caller.lua", "startLine": 1 },
+      "to": { "name": "f", "kind": "Method", "file": "mod.lua", "startLine": 1 }
+    }
+  ]
+}

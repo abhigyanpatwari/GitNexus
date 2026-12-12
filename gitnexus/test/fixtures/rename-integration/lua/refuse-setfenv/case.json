@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming when setfenv dynamically mutates function environments.",
+  "categories": ["reflection", "setfenv", "negative", "unchanged-on-error"],
+  "target": { "name": "foo", "kind": "Function", "file": "model.lua", "startLine": 0 },
+  "newName": "bar",
+  "expect": { "status": "error", "code": "unsupported_occurrence", "planningStatus": "unsupported" }
+}

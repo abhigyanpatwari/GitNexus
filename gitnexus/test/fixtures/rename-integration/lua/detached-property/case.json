@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Rename a detached M.X property including read and write sites via luaRenameReference.",
+  "categories": ["detached-property", "member-access"],
+  "target": { "name": "X", "kind": "Property", "file": "model.lua", "startLine": 1 },
+  "newName": "COUNT",
+  "expect": { "status": "success", "edits": 4 }
+}

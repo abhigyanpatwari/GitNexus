@@ -335,10 +335,12 @@ describe('registry + model identity', () => {
     expect(registeredTaintLanguages().sort()).toEqual([
       'java',
       'javascript',
+      'lua',
       'python',
       'typescript',
     ]);
     expect(getSourceSinkConfig('java')).toBe(BUILTIN_TAINT_MODELS.java);
+    expect(getSourceSinkConfig('lua')).toBe(BUILTIN_TAINT_MODELS.lua);
     expect(getSourceSinkConfig('typescript')).toBe(TS_JS_TAINT_MODEL);
     expect(getSourceSinkConfig('javascript')).toBe(TS_JS_TAINT_MODEL);
     expect(getSourceSinkConfig('python')).toBe(BUILTIN_TAINT_MODELS.python);

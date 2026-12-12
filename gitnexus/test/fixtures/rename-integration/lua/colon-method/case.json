@@ -1,0 +1,20 @@
+{
+  "language": "lua",
+  "description": "Rename a colon method across self and cross-file require receivers.",
+  "categories": ["colon-method", "cross-file", "call-graph"],
+  "target": { "name": "tick", "kind": "Method", "file": "mod.lua", "startLine": 1 },
+  "newName": "advance",
+  "expect": { "status": "success", "edits": 3 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "step", "kind": "Method", "file": "mod.lua", "startLine": 4 },
+      "to": { "name": "tick", "kind": "Method", "file": "mod.lua", "startLine": 1 }
+    },
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "main.lua", "startLine": 1 },
+      "to": { "name": "tick", "kind": "Method", "file": "mod.lua", "startLine": 1 }
+    }
+  ]
+}

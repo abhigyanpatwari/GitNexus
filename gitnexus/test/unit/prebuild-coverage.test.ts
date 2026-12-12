@@ -75,7 +75,11 @@ const KNOWN_NPM_GAPS: Record<string, string[]> = {};
  * Grammars graduate into this set as the build-tree-sitter-prebuilds workflow
  * lands their binaries with all six supported tuples.
  */
-const FULLY_PREBUILT = new Set<string>(['tree-sitter-objc', 'tree-sitter-swift']);
+const FULLY_PREBUILT = new Set<string>([
+  'tree-sitter-objc',
+  'tree-sitter-swift',
+  'tree-sitter-lua',
+]);
 
 function isNapiBinary(file: string): boolean {
   return readFileSync(file).includes(NAPI_SYMBOL);

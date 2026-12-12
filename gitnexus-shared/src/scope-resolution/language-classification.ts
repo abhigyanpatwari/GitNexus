@@ -49,6 +49,7 @@ export const LanguageClassifications: Readonly<Record<SupportedLanguages, Langua
     [SupportedLanguages.Cobol]: 'experimental',
     [SupportedLanguages.Zig]: 'experimental',
     [SupportedLanguages.R]: 'experimental',
+    [SupportedLanguages.Lua]: 'experimental',
   };
 
 /** Convenience predicate: is this language gating Ring 4 retirement? */

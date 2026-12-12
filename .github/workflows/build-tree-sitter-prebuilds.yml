@@ -62,7 +62,7 @@ on:
   workflow_dispatch:
     inputs:
       grammars:
-        description: 'Comma-separated grammar shortnames to build (c,dart,proto,kotlin,objc,swift,zig), or "all".'
+        description: 'Comma-separated grammar shortnames to build (c,dart,proto,kotlin,objc,swift,zig,lua), or "all".'
         required: false
         type: string
         default: 'all'
@@ -176,6 +176,7 @@ jobs:
             // on peerOptional tree-sitter@^0.22.1. Upstream linux-arm64
             // prebuild is a mispackaged x86-64 binary; rebuild here.
             zig:    { name: 'tree-sitter-zig',    kind: 'vendored' },
+            lua:    { name: 'tree-sitter-lua',    kind: 'vendored' },
           };
           const PLATFORMS = [
             { platform_arch: 'linux-x64',    os: 'ubuntu-24.04' },
@@ -509,6 +510,7 @@ jobs:
               objc:   "@interface GNValidationProbe : NSObject\n@end",
               swift:  "func greet() { print(\"hi\") }",
               zig:    "pub fn main() void {}",
+              lua:    "local function main() return 1 end",
             };
             const src = snippets[process.env.GRAMMAR];
             if (!src) throw new Error("no validate snippet for grammar: " + process.env.GRAMMAR);

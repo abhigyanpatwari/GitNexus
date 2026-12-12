@@ -287,4 +287,16 @@ export const GRAMMAR_SOURCES: Record<string, GrammarSource> = {
       '`gitnexus/vendor/tree-sitter-zig`) failed to load. ' +
       'Likely cause: no prebuilt `.node` for this platform/architecture.',
   },
+  [SupportedLanguages.Lua]: {
+    packageName: 'tree-sitter-lua',
+    load() {
+      return requireVendoredGrammar(this.packageName);
+    },
+    optional: true,
+    userSkippable: true,
+    unavailableNote:
+      'Lua parsing disabled: vendored `tree-sitter-lua` (under ' +
+      '`gitnexus/vendor/tree-sitter-lua`) failed to load. ' +
+      'Likely cause: no prebuilt `.node` for this platform/architecture.',
+  },
 };

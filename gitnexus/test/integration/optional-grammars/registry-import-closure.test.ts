@@ -46,7 +46,7 @@ import { probeModuleLoad, type ModuleLoadProbe } from '../../helpers/module-load
 // `tree-sitter-c[\\/]` matches only the exact `tree-sitter-c/` package — NOT
 // `tree-sitter-cpp/` or `tree-sitter-c-sharp/` (those need a non-separator after
 // the `c`), so the required C++/C# eager loads are unaffected.
-const OPTIONAL_GRAMMAR_RE = /tree-sitter-(swift|dart|kotlin|c)[\\/]/;
+const OPTIONAL_GRAMMAR_RE = /tree-sitter-(swift|dart|kotlin|c|zig|lua)[\\/]/;
 
 /** Any tree-sitter grammar package — required ones included. */
 const ANY_GRAMMAR_RE = /tree-sitter-[a-z-]+[\\/]/;

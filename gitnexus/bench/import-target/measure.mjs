@@ -497,6 +497,7 @@ import { cobolScopeResolver } from '../../src/core/ingestion/languages/cobol/sco
 import { resolveSwiftImportTarget } from '../../src/core/ingestion/languages/swift/import-target.ts';
 import { resolveRustImportTarget } from '../../src/core/ingestion/languages/rust/import-target.ts';
 import { resolveZigImportInternal } from '../../src/core/ingestion/languages/zig/import-helpers.ts';
+import { resolveLuaImportTarget } from '../../src/core/ingestion/languages/lua/import-target.ts';
 import { resolvePythonImportTarget } from '../../src/core/ingestion/languages/python/import-target.ts';
 import { makeJsResolveImportTarget } from '../../src/core/ingestion/languages/javascript/import-target.ts';
 import { makeVueResolveImportTarget } from '../../src/core/ingestion/languages/vue/import-target.ts';
@@ -805,6 +806,7 @@ const EXTENSION = {
   objc: '.m',
   zig: '.zig',
   r: '.R',
+  lua: '.lua',
 };
 /** C and C++ resolve `#include` against HEADERS, which reach the resolver
  *  through `resolutionConfig` rather than through `allFilePaths` — see
@@ -943,6 +945,7 @@ function uniqueDir(lang, d, i) {
   // defining one name) both address. Flat on purpose: R has no nested source
   // directories inside `R/`, so there is no `d % 7` nested slice to mint.
   if (lang === 'r') return `pkg${d}/R`;
+  if (lang === 'lua') return 'src';
   throw unwiredLanguage('uniqueDir', lang);
 }
 
@@ -1043,6 +1046,7 @@ function collideDir(lang, d, i) {
   // below is ambiguous across every package and its suffix lookup answers from
   // a bucket that grows with the corpus.
   if (lang === 'r') return `svc${d}/R`;
+  if (lang === 'lua') return 'src/l0/l1/l2/l3/l4';
   throw unwiredLanguage('collideDir', lang);
 }
 
@@ -1556,6 +1560,16 @@ function uniqueTarget(lang, { local, r, d, j, dirs }) {
     if (miss === 1) return `ghost${(r >>> 4) % 97}`;
     return `../vendor${(r >>> 4) % 97}/missing.zig`;
   }
+  if (lang === 'lua') {
+    if (local) {
+      if (d % 7 === 0) return `inner.file${j}`;
+      return (r >>> 3) % 3 === 0 ? `file${j}.lua` : `file${j}`;
+    }
+    const miss = (r >>> 3) % 3;
+    if (miss === 0) return ['string', 'table', 'math', 'os'][(r >>> 4) % 4];
+    if (miss === 1) return `cjson${(r >>> 4) % 97}`;
+    return `vendor${(r >>> 4) % 97}.missing`;
+  }
   if (lang === 'r') {
     // Three import forms, one per leg of the resolver, in the shares R code
     // actually has them:
@@ -1815,6 +1829,16 @@ function collideTarget(lang, { local, r, d, j, dirs }) {
     if (miss === 1) return `ghost${(r >>> 4) % 97}`;
     return `${up}/vendor${(r >>> 4) % 97}/missing.zig`;
   }
+  if (lang === 'lua') {
+    if (local) {
+      if (d % 7 === 0) return `inner.l0.l1.l2.l3.l4.file${j}`;
+      return (r >>> 3) % 3 === 0 ? `file${j}.lua` : `file${j}`;
+    }
+    const miss = (r >>> 3) % 3;
+    if (miss === 0) return ['string', 'table', 'math', 'os'][(r >>> 4) % 4];
+    if (miss === 1) return `cjson${(r >>> 4) % 97}`;
+    return `vendor${(r >>> 4) % 97}.l0.l1.l2.l3.l4.missing`;
+  }
   if (lang === 'r') {
     // The same three forms in the same proportions as the unique arm, so the
     // resolved count is identical by construction (asserted). The source
@@ -2069,6 +2093,7 @@ function resolveOne(lang, from, target, pass) {
   // `null` build config: this arm pins the path walk alone
   // (see the header); the config legs are gated by their own unit tests.
   if (lang === 'zig') return resolveZigImportInternal(from, target, allFilePaths, null);
+  if (lang === 'lua') return resolveLuaImportTarget(target, from, allFilePaths, null);
   if (lang === 'python') {
     // `from <target> import X` — the spelling the orchestrator actually hands
     // the provider, and the ONLY one that reads `context.parsedFiles`: a
@@ -2414,6 +2439,7 @@ const HEAP_PROBE_TARGET = {
   // A vendored `source()` path in no package: the exact-join probe misses and
   // the suffix cascade runs to the end, forcing the workspace file index.
   r: 'vendor0/R/missing.R',
+  lua: 'vendor0.missing',
 };
 
 /**
@@ -2851,6 +2877,7 @@ const LANG_REGISTRY = {
   objc: SupportedLanguages.ObjectiveC,
   zig: SupportedLanguages.Zig,
   r: SupportedLanguages.R,
+  lua: SupportedLanguages.Lua,
 };
 const LANGS = Object.keys(LANG_REGISTRY);
 /**
