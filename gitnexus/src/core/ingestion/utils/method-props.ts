@@ -166,18 +166,42 @@ export function constTagForId(
   return '';
 }
 
+function parameterShapePart(type: string, typeClass: ParameterTypeClass): string {
+  const cv = typeClass.indirection === 'value' ? 'none' : typeClass.cv;
+  // The parser may supply a raw spelling where a scope carries the normalized
+  // name. A preserved identity must yield the same key from either input.
+  const base = typeClass.typeIdentity ? typeClass.base : type;
+  const shape = `${base}:${cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`;
+  // Multi-level pointers that differ only per level (`T* const*` vs `const T**`)
+  // share `cv`; a qualified level joins the shape text. Depth 0 and 1, and
+  // pointers with no qualifier at any level, keep their existing text.
+  const parts = [shape];
+  const levels = typeClass.cvLevels;
+  if (
+    (typeClass.pointerDepth > 1 || typeClass.referenceKind) &&
+    levels?.some((level) => level !== 'none')
+  ) {
+    parts.push(levels.join('.'));
+  }
+  if (typeClass.referenceKind) parts.push(typeClass.referenceKind, typeClass.pointerCv ?? 'none');
+  if (typeClass.typeIdentity) {
+    parts.push(encodeURIComponent(typeClass.typeIdentity));
+  }
+  return parts.join(':');
+}
+
 /**
  * Disambiguate function-template overloads whose normalized parameter types
  * intentionally collapse to the same placeholder token (`T`, `U`, ...), but
  * whose C++ sidecar shape is semantically different (`T` vs `T*` / `T&`).
  *
- * Kept intentionally narrow: concrete types already use the existing raw-type
- * overload tag, and non-template languages should not acquire sidecar-shaped
- * IDs.
+ * Concrete signatures opt in. A value identity can distinguish parameters
+ * sharing a normalized base even when no pointer or reference is present.
  */
 export function parameterShapeIdTag(
   parameterTypes?: readonly string[],
   parameterTypeClasses?: readonly ParameterTypeClass[],
+  includeConcreteShapes = false,
 ): string {
   if (
     parameterTypes === undefined ||
@@ -194,18 +218,11 @@ export function parameterShapeIdTag(
     const typeClass = parameterTypeClasses[i];
     if (typeClass === undefined) return '';
     if (/^[A-Z]\w*$/.test(type)) hasTemplatePlaceholder = true;
-    if (
-      typeClass.indirection !== 'value' ||
-      typeClass.pointerDepth > 0 ||
-      (typeClass.cv !== 'none' && typeClass.cv !== 'unknown')
-    ) {
+    if (typeClass.indirection !== 'value' || (includeConcreteShapes && typeClass.typeIdentity))
       hasDisambiguatingShape = true;
-    }
-    parts.push(
-      `${type}:${typeClass.cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`,
-    );
+    parts.push(parameterShapePart(type, typeClass));
   }
-  if (!hasTemplatePlaceholder || !hasDisambiguatingShape) return '';
+  if (!hasDisambiguatingShape || (!hasTemplatePlaceholder && !includeConcreteShapes)) return '';
   return `~shape:${parts.join('|')}`;
 }
 

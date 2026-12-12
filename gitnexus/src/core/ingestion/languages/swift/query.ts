@@ -208,6 +208,12 @@ const SWIFT_SCOPE_QUERY = `
     rhs: (simple_identifier) @reference.name)
   (call_suffix)) @reference.additive-call
 
+;; A repeated postfix operator can make the grammar split a member call
+;; after the subscript. The emitter checks the preceding operand and spacing.
+(call_expression
+  (prefix_expression target: (simple_identifier) @reference.name)
+  (call_suffix)) @reference.repeated-element
+
 ;; Exact identity for \`let lhs = callee()\`. The call-expression anchor is
 ;; byte-identical to @reference.call.free / member for downstream position join.
 (property_declaration

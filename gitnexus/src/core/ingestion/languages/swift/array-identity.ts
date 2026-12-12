@@ -68,6 +68,7 @@ interface ArrayDeclaration {
   readonly kind: 'nominal' | 'alias' | 'subscript';
   readonly access: string;
   readonly scope?: Range;
+  readonly privateScopes?: readonly Range[];
   readonly line: number;
 }
 
@@ -98,7 +99,11 @@ function subscriptAccess(member: SyntaxNode, extension: SyntaxNode): string {
   const access = modifiers?.namedChildren.find(
     (part) => part.type === 'visibility_modifier' && !part.text.includes('('),
   );
-  return access?.text ?? swiftDeclaredAccess(extension);
+  if (access) return access.text;
+  const inherited = swiftDeclaredAccess(extension);
+  // A private extension defaults its members to file access. An explicit
+  // private member is limited to the type and its same-file extensions.
+  return inherited === 'private' ? 'fileprivate' : inherited;
 }
 
 /** `extension Swift.Array` names the standard type: the compiler keeps the standard
@@ -114,10 +119,34 @@ function declarationKind(node: SyntaxNode, extension: boolean): ArrayDeclaration
   return node.type === 'typealias_declaration' ? 'alias' : 'nominal';
 }
 
+function privateMemberScopes(root: SyntaxNode, name: string): Range[] {
+  return root.namedChildren
+    .filter((node) => {
+      if (node.type !== 'class_declaration') return false;
+      const spelling = canonicalName(node.childForFieldName('name')?.text ?? '');
+      return spelling === name || spelling === 'Swift.' + name;
+    })
+    .map((node) => syntheticCapture('', node, '').range);
+}
+
+function privateSubscriptVisibility(root: SyntaxNode) {
+  const cached = new Map<string, Range[]>();
+  return (name: string, access: string, extension: boolean) => {
+    if (!extension || access !== 'private') return {};
+    let privateScopes = cached.get(name);
+    if (!privateScopes) {
+      privateScopes = privateMemberScopes(root, name);
+      cached.set(name, privateScopes);
+    }
+    return { privateScopes };
+  };
+}
+
 /** Capture declarations that can shadow standard array and optional spellings.
  * Retain the enclosing scope for local/nested declarations. */
 export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
   const declarations: ArrayDeclaration[] = [];
+  const privateVisibility = privateSubscriptVisibility(root);
   for (const node of root.descendantsOfType([
     'class_declaration',
     'protocol_declaration',
@@ -131,10 +160,12 @@ export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
       ? (node.childForFieldName('body')?.namedChildren.filter(hasIndexSubscript) ?? [])
       : [node];
     for (const site of sites) {
+      const access = extension ? subscriptAccess(site, node) : swiftDeclaredAccess(node);
       declarations.push({
         name,
         kind: declarationKind(node, extension),
-        access: extension ? subscriptAccess(site, node) : swiftDeclaredAccess(node),
+        access,
+        ...privateVisibility(name, access, extension),
         line: site.startPosition.row + 1,
         ...(owner !== null && owner.type !== 'source_file'
           ? { scope: syntheticCapture('', owner, '').range }
@@ -378,7 +409,8 @@ function candidateVisible(
   if (declaration.scope) {
     return candidate.file === file && contains(declaration.scope, position);
   }
-  if (candidate.file === file) return true;
+  if (candidate.file === file)
+    return declaration.privateScopes?.some((range) => contains(range, position)) ?? true;
   if (FILE_LOCAL_ACCESS.has(declaration.access)) return false;
   if (moduleKeys.some((key) => view.ownKeySet.has(key))) return true;
   if (packageHidden(view, candidate)) return false;

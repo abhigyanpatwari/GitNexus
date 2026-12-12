@@ -1,5 +1,9 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+import {
+  swiftArraySpelling,
+  swiftOptionalSpelling,
+  swiftOptionalValueType,
+} from './array-spelling.js';
 import {
   CONDITION_BINDING_NODE_TYPES,
   adjacentToken,
@@ -102,16 +106,15 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
 
 const UNTYPED_BINDERS = new Set(['for_statement', 'switch_entry', 'catch_block']);
 
-/** The element type of `for name in name`: the parameter's own elements, when it has a
- * written bracket-array type. Any other loop is typed by what it iterates, which is
- * not read here. */
+/** Resolve the collection where it is evaluated, outside the loop binding.
+ * In `for xs in other`, the element comes from `other` even when a parameter is named `xs`. */
 function loopElementType(loop: SyntaxNode, name: string): WrittenType | undefined {
   if (loop.type !== 'for_statement') return undefined;
   const item = loop.childForFieldName('item');
   const sequence = loop.childForFieldName('collection');
   const bare =
     item?.childForFieldName('bound_identifier')?.text === name && item.namedChildCount === 1;
-  if (!bare || sequence?.type !== 'simple_identifier' || sequence.text !== name) return undefined;
+  if (!bare || sequence?.type !== 'simple_identifier') return undefined;
   const array = swiftArraySpelling(swiftInitializerType(sequence)?.text ?? '');
   return array && !array.arrayHead && !array.requiresUnwrap ? { text: array.element } : undefined;
 }
@@ -222,7 +225,7 @@ function memberType(value: SyntaxNode): WrittenType | undefined {
     !array.requiresUnwrap &&
     (member.text === 'first' || member.text === 'last')
   ) {
-    return { text: `${array.element}?` };
+    return { text: swiftOptionalValueType(array.element) };
   }
   return undefined;
 }
@@ -232,7 +235,7 @@ function castType(value: SyntaxNode): WrittenType | undefined {
   const target = value.childForFieldName('name');
   if (!target) return undefined;
   const conditional = value.children.some((c) => c.type === 'as_operator' && c.text === 'as?');
-  return conditional ? { text: `${target.text}?` } : written(target);
+  return conditional ? { text: swiftOptionalValueType(target.text) } : written(target);
 }
 
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {

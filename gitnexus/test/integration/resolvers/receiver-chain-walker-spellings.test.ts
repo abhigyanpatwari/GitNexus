@@ -175,8 +175,8 @@ function markerRow(source: string, owners: readonly string[], drops: readonly st
 /**
  * Fixture whose functions each shadow, or rebind, a collection parameter. swiftc
  * 6.4 runs `Item.marker` in every `marker` function except `asCastOther`
- * (`Guest.marker`) and `loopCall` / `loopOther` (a `Guest` array, no readable
- * type here), and `Address.save` in the `save` functions.
+ * and `loopOther` / `loopCall` (`Guest.marker`), and `Address.save` in the
+ * `save` functions. The call result in `loopCall` lacks written type evidence.
  */
 const OPTIONAL_SHADOWS = fs.readFileSync(
   new URL('../../fixtures/lang-resolution/swift-optional-shadows/main.swift', import.meta.url),
@@ -1072,11 +1072,9 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
       // `items as? [Guest]` and a loop over another collection are not the
       // parameter's type.
       optionalShadowRow('asCastOther', 'marker', GUEST_MARKER),
-      // swiftc binds a `Guest` array here; its type is not readable, so the
-      // name is unknown and the call is a recorded drop, never `Item.marker`.
-      ...['loopCall', 'loopOther'].map((source) =>
-        optionalShadowRow(source, 'marker', undefined, shadowLine(source)),
-      ),
+      optionalShadowRow('loopOther', 'marker', GUEST_MARKER),
+      // There is no local annotation for the factory's result.
+      optionalShadowRow('loopCall', 'marker', undefined, shadowLine('loopCall')),
       // A written `: Type` on the condition binding is the binding's type.
       ...['typed', 'typedGuard', 'typedVar', 'typedWhile', 'typedParam'].map((source) =>
         optionalShadowRow(source, 'save', ADDRESS_SAVE),
@@ -2000,16 +1998,28 @@ func single(_ xs: Array<Item>) { xs[0].marker() }`,
     language: SupportedLanguages.Swift,
     files: {
       'main.swift': `struct Item { func marker() {} }
-func twice(_ xs: [Item]??) { xs!![0].marker() }
-func chained(_ xs: Array<Item>??) { xs??[0].marker() }
-func regrouped(_ xs: [Item]??) { (xs!)![0].marker() }
-func wrapped(label xs: Optional<Optional<Array<Item>>>) { xs!![0].marker() }
-func variadicElement(_ xs: Item...) { xs[0].marker() }`,
+struct Guest { func marker() {} }
+extension Array { private subscript(_ i: Int) -> Guest { Guest() } }
+func outside(_ xs: Array<Item>) { xs[0].marker() }`,
     },
-    rows: ['twice', 'chained', 'regrouped', 'wrapped', 'variadicElement'].map((name) =>
-      markerRow(name, ['Item']),
-    ),
+    rows: [markerRow('outside', ['Item'])],
   },
+  swiftArrayFixture(
+    'repeated-index.swift',
+    [
+      'twice',
+      'chained',
+      'regrouped',
+      'wrapped',
+      'variadicElement',
+      'forceElement',
+      'chainElement',
+      'mixedElement',
+      'wrappedElement',
+      'groupedElement',
+      'maybeElement',
+    ].map((name) => markerRow(name, ['Item'])),
+  ),
   swiftArrayFixture('custom-optional.swift', [markerRow('customOptional', [], ['main.swift:3'])]),
   swiftArrayFixture('invalid-optionals.swift', [
     markerRow('missingSugar', [], ['main.swift:2']),
