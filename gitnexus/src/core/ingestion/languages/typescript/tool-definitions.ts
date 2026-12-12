@@ -13,6 +13,7 @@ interface Binding {
   name: SyntaxNode;
   scope: Scope;
   kind: 'unknown' | 'sdk' | 'sdk-namespace' | 'variable' | 'parameter' | 'function';
+  sdkVersion?: 'v1' | 'v2';
   value?: SyntaxNode;
   type?: SyntaxNode;
   typeOnly?: boolean;
@@ -36,10 +37,12 @@ const BLOCKS = new Set([
   'catch_clause',
   'class_body',
 ]);
-const SDK_MODULES = new Set([
+const SDK_V1_MODULES = new Set([
   '@modelcontextprotocol/sdk/server/mcp.js',
   '@modelcontextprotocol/sdk/server/mcp',
 ]);
+const SDK_V2_MODULES = new Set(['@modelcontextprotocol/server']);
+const SDK_MODULES = new Set([...SDK_V1_MODULES, ...SDK_V2_MODULES]);
 
 function lookup(scope: Scope, name: string): Binding | undefined {
   for (let current: Scope | undefined = scope; current; current = current.parent) {
@@ -144,14 +147,25 @@ function collectBindings(root: SyntaxNode) {
       }
     } else if (node.type === 'import_statement') {
       const source = node.childForFieldName('source');
-      const sdk = source !== null && SDK_MODULES.has(plainString(source) ?? '');
+      const moduleName = source !== null ? (plainString(source) ?? '') : '';
+      const sdkVersion: Binding['sdkVersion'] = SDK_V1_MODULES.has(moduleName)
+        ? 'v1'
+        : SDK_V2_MODULES.has(moduleName)
+          ? 'v2'
+          : undefined;
+      const sdk = sdkVersion !== undefined;
       const typeOnly = node.children.some((child) => child.type === 'type');
       const clause = node.namedChildren.find((child) => child.type === 'import_clause');
       for (const child of clause?.namedChildren ?? []) {
         if (child.type === 'identifier') declare(scope, child);
         else if (child.type === 'namespace_import') {
           const local = child.namedChildren[0];
-          if (local) declare(scope, local, { kind: sdk ? 'sdk-namespace' : 'unknown', typeOnly });
+          if (local)
+            declare(scope, local, {
+              kind: sdk ? 'sdk-namespace' : 'unknown',
+              ...(sdk ? { sdkVersion } : {}),
+              typeOnly,
+            });
         } else if (child.type === 'named_imports') {
           for (const specifier of child.namedChildren) {
             const imported = specifier.childForFieldName('name');
@@ -159,6 +173,7 @@ function collectBindings(root: SyntaxNode) {
             if (local)
               declare(scope, local, {
                 kind: sdk && imported?.text === 'McpServer' ? 'sdk' : 'unknown',
+                ...(sdk && imported?.text === 'McpServer' ? { sdkVersion } : {}),
                 typeOnly: typeOnly || specifier.children.some((part) => part.type === 'type'),
               });
           }
@@ -237,33 +252,39 @@ function collectBindings(root: SyntaxNode) {
   return { scopes, calls };
 }
 
-function sdkBinding(node: SyntaxNode, scope: Scope, forType = false): boolean {
+function sdkBinding(node: SyntaxNode, scope: Scope, forType = false): Binding['sdkVersion'] {
   let kind: Binding['kind'] = 'sdk';
   if (node.type === (forType ? 'nested_type_identifier' : 'member_expression')) {
     const namespace = node.childForFieldName(forType ? 'module' : 'object');
     const member = node.childForFieldName(forType ? 'name' : 'property');
-    if (namespace?.type !== 'identifier' || member?.text !== 'McpServer') return false;
+    if (namespace?.type !== 'identifier' || member?.text !== 'McpServer') return undefined;
     node = namespace;
     kind = 'sdk-namespace';
   }
-  if (node.type !== 'identifier' && node.type !== 'type_identifier') return false;
+  if (node.type !== 'identifier' && node.type !== 'type_identifier') return undefined;
   const binding = lookup(scope, node.text);
-  return binding?.kind === kind && !binding.invalid && (forType || !binding.typeOnly);
+  return binding?.kind === kind && !binding.invalid && (forType || !binding.typeOnly)
+    ? binding.sdkVersion
+    : undefined;
 }
 
-function sdkReceiver(node: SyntaxNode, scope: Scope, scopes: ReadonlyMap<number, Scope>): boolean {
-  if (node.type !== 'identifier') return false;
+function sdkReceiver(
+  node: SyntaxNode,
+  scope: Scope,
+  scopes: ReadonlyMap<number, Scope>,
+): Binding['sdkVersion'] {
+  if (node.type !== 'identifier') return undefined;
   const binding = lookup(scope, node.text);
-  if (!binding || binding.invalid) return false;
+  if (!binding || binding.invalid) return undefined;
   if (binding.kind === 'parameter' && binding.type) {
     return sdkBinding(binding.type, binding.scope, true);
   }
   const value = binding.value;
-  if (binding.kind !== 'variable' || value?.type !== 'new_expression') return false;
+  if (binding.kind !== 'variable' || value?.type !== 'new_expression') return undefined;
   if (value.endIndex > node.startIndex && variableScope(binding.scope) === variableScope(scope))
-    return false;
+    return undefined;
   const constructor = value.childForFieldName('constructor');
-  return constructor !== null && sdkBinding(constructor, scopes.get(value.id)!);
+  return constructor !== null ? sdkBinding(constructor, scopes.get(value.id)!) : undefined;
 }
 
 /** An unknown later property can replace description; a later explicit property restores proof. */
@@ -332,10 +353,11 @@ export function extractToolDefinitions(
     if (
       !receiver ||
       method?.type !== 'property_identifier' ||
-      (method.text !== 'registerTool' && method.text !== 'tool') ||
-      !sdkReceiver(receiver, scopes.get(call.id)!, scopes)
+      (method.text !== 'registerTool' && method.text !== 'tool')
     )
       continue;
+    const sdkVersion = sdkReceiver(receiver, scopes.get(call.id)!, scopes);
+    if (!sdkVersion || (sdkVersion === 'v2' && method.text !== 'registerTool')) continue;
     const args =
       call
         .childForFieldName('arguments')

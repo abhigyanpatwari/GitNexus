@@ -438,4 +438,50 @@ describe('SDK tool registration extraction', () => {
       tools.every((tool) => tool.handlerNodeId === undefined && tool.allowFileFallback === false),
     ).toBe(true);
   });
+
+  it('recognizes MCP SDK v2 (@modelcontextprotocol/server) value and type imports', () => {
+    const direct = extract(
+      `
+        import { McpServer } from '@modelcontextprotocol/server';
+        const server = new McpServer({ name: 'example', version: '2' });
+        server.registerTool('direct_v2', { description: 'Direct v2 tool' }, handler);
+      `,
+    );
+    expect(direct).toEqual([
+      {
+        filePath: 'src/server.ts',
+        toolName: 'direct_v2',
+        description: 'Direct v2 tool',
+        lineNumber: 4,
+        allowFileFallback: false,
+      },
+    ]);
+
+    const typedParam = extract(
+      `
+        import type { McpServer } from '@modelcontextprotocol/server';
+        export function register(server: McpServer) {
+          server.registerTool('param_v2', { description: 'Typed param v2 tool' }, async () => ({}));
+        }
+      `,
+    );
+    expect(typedParam).toEqual([
+      {
+        filePath: 'src/server.ts',
+        toolName: 'param_v2',
+        description: 'Typed param v2 tool',
+        lineNumber: 4,
+        allowFileFallback: false,
+      },
+    ]);
+
+    const legacyOnV2 = extract(
+      `
+        import { McpServer } from '@modelcontextprotocol/server';
+        const server = new McpServer({ name: 'example', version: '2' });
+        server.tool('legacy', handler);
+      `,
+    );
+    expect(legacyOnV2).toEqual([]);
+  });
 });
