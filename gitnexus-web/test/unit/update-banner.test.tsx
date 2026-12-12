@@ -13,6 +13,8 @@ const appStateConfig = vi.hoisted(() => ({
   initialViewMode: 'onboarding' as 'onboarding' | 'loading' | 'exploring',
 }));
 
+const chatMocks = vi.hoisted(() => ({ restoreChatHistory: vi.fn() }));
+
 const backendMocks = vi.hoisted(() => ({
   fetchServerInfo: vi.fn<() => Promise<ServerInfo>>(),
   fetchRepos: vi.fn(async () => []),
@@ -40,6 +42,7 @@ vi.mock('../../src/hooks/useAppState', async () => {
         setAvailableRepos: vi.fn(),
         switchRepo: vi.fn(async () => {}),
         setCurrentRepo: vi.fn(),
+        restoreChatHistory: chatMocks.restoreChatHistory,
       }).current;
       const [serverDisconnected, setServerDisconnected] = React.useState(false);
       const setQueryServerConnected = React.useCallback(
@@ -89,6 +92,7 @@ const connectResult: ConnectResult = {
     path: '/workspace/demo',
     repoPath: '/workspace/demo',
     indexedAt: '2026-09-04T00:00:00.000Z',
+    branch: 'release',
   },
   graphSkipped: false,
 };
@@ -352,5 +356,36 @@ describe('update banner', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('chat history on connect (#432)', () => {
+  beforeEach(async () => {
+    await i18nReady;
+    appStateConfig.initialViewMode = 'onboarding';
+    backendMocks.fetchServerInfo.mockResolvedValue(updateInfo());
+    backendMocks.connectHeartbeat.mockReturnValue(() => {});
+    chatMocks.restoreChatHistory.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('restores the history of the connected index, branch included (#3199)', async () => {
+    render(<App />);
+    await connectBackend();
+
+    // Two indexes of one repo path differ only by branch, so the branch must
+    // reach the key here as it does on a repo switch. The server URL is pinned
+    // too: an empty one yields an empty key, which disables chat history.
+    await waitFor(() =>
+      expect(chatMocks.restoreChatHistory).toHaveBeenCalledWith(
+        'http://localhost:4747',
+        '/workspace/demo',
+        'release',
+      ),
+    );
   });
 });

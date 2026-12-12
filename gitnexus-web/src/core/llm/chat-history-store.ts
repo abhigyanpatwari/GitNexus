@@ -1,0 +1,248 @@
+/**
+ * Chat history per server and repository that survives page reloads (#432).
+ *
+ * Stored in sessionStorage, like the LLM provider settings
+ * (`settings-service.ts`) and the deploy token (`AUTH_TOKEN_STORAGE_KEY`): a
+ * reload restores the conversation, but closing the tab does not leave code
+ * excerpts from it on disk. It also keeps the history's lifetime in step with
+ * the API key the agent needs to continue it.
+ *
+ * Every function here fails soft: if storage is unavailable, full or holds
+ * something unreadable, chat keeps working in memory exactly as before.
+ */
+import type { ChatMessage } from './types';
+
+export const CHAT_HISTORY_STORAGE_PREFIX = 'gitnexus-chat-history:v1:';
+export const MAX_STORED_CHAT_MESSAGES = 50;
+
+const ROLES: ReadonlySet<string> = new Set(['user', 'assistant', 'tool']);
+
+const storageKey = (repoKey: string): string => `${CHAT_HISTORY_STORAGE_PREFIX}${repoKey}`;
+
+/** `value` without its trailing slashes; a scan, so linear on any input. */
+const withoutTrailingSlashes = (value: string): string => {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return value.slice(0, end);
+};
+
+/**
+ * `serverUrl` reduced to origin plus base path, so spellings of one server
+ * (`HTTP://Host:80/`, `http://host`) share a key and credentials never enter
+ * it. A relative same-origin base resolves against the page.
+ */
+const serverIdentity = (serverUrl: string): string => {
+  const trimmed = serverUrl.trim();
+  try {
+    const base = typeof location === 'undefined' ? undefined : location.href;
+    const url = new URL(trimmed, base);
+    return `${url.origin}${withoutTrailingSlashes(url.pathname)}`;
+  } catch {
+    return withoutTrailingSlashes(trimmed);
+  }
+};
+
+/**
+ * The key a conversation is saved under: the server it came from, the repo's
+ * identity on that server (its path, or its name when the server reports no
+ * path) and the branch its index was built from (`BackendRepo.branch`, absent
+ * on legacy and non-git entries). Each part keeps apart transcripts that would
+ * otherwise share a key, so that one index's code excerpts never show up in,
+ * or get replayed to the agent of, another's chat:
+ * - two servers can each report a repo at the same path;
+ * - since #3199 a branch-pinned analyze registers its own entry for the same
+ *   path, and only `branch` tells those entries apart.
+ * Empty when the server or repo is missing, which loads and saves nothing.
+ */
+export const chatHistoryKey = (serverUrl: string, repoIdentity: string, branch?: string): string =>
+  serverUrl && repoIdentity
+    ? JSON.stringify([serverIdentity(serverUrl), repoIdentity, branch ?? ''])
+    : '';
+
+const getStorage = (): Storage | null => {
+  try {
+    return typeof sessionStorage === 'undefined' ? null : sessionStorage;
+  } catch {
+    // Some browsers throw on access when site data is blocked.
+    return null;
+  }
+};
+
+type Fields = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Fields =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** `value` if it is an array whose every item passes `isItem`, else undefined. */
+const arrayOf = (value: unknown, isItem: (item: Fields) => boolean): unknown[] | undefined =>
+  Array.isArray(value) && value.every((item) => isObject(item) && isItem(item)) ? value : undefined;
+
+/** Absent, or a value of type `type`. */
+const isOptional = (value: unknown, type: 'string'): boolean =>
+  value === undefined || typeof value === type;
+
+const STEP_TYPES: ReadonlySet<string> = new Set(['reasoning', 'tool_call', 'content']);
+const TOOL_CALL_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'running',
+  'completed',
+  'error',
+  'stopped',
+]);
+
+// A ToolCallInfo. ToolCallCard renders `name`, `result` and the status label
+// as they are, so a non-string there would throw while the chat renders.
+const isToolCallInfo = (value: unknown): boolean =>
+  isObject(value) &&
+  typeof value.id === 'string' &&
+  typeof value.name === 'string' &&
+  isObject(value.args) &&
+  isOptional(value.result, 'string') &&
+  typeof value.status === 'string' &&
+  TOOL_CALL_STATUSES.has(value.status);
+
+// A MessageStep. The chat panel renders `content` and `toolCall` as they are.
+const isStep = (s: Fields) =>
+  typeof s.id === 'string' &&
+  typeof s.type === 'string' &&
+  STEP_TYPES.has(s.type) &&
+  isOptional(s.content, 'string') &&
+  (s.toolCall === undefined || isToolCallInfo(s.toolCall));
+
+// An AgentToolCall as normalizeToolCalls writes it: `id` can be missing and
+// `type` is whatever the provider sent, but `name` and `args` are always set.
+const isAgentToolCall = (t: Fields) =>
+  typeof t.name === 'string' &&
+  isObject(t.args) &&
+  isOptional(t.id, 'string') &&
+  isOptional(t.type, 'string');
+
+// Matches AgentHistoryMessage: only assistant turns and tool results, and a
+// tool result must name the call it answers. The agent replays any other role
+// as an assistant message, and passes an assistant turn's `toolCalls` and
+// `reasoningContent` to the model as they are, so anything that does not have
+// that shape is rejected rather than replayed.
+const isHistoryMessage = (h: Fields) => {
+  if (typeof h.content !== 'string') return false;
+  if (h.role === 'assistant') {
+    return (
+      isOptional(h.reasoningContent, 'string') &&
+      (h.toolCalls === undefined || arrayOf(h.toolCalls, isAgentToolCall) !== undefined)
+    );
+  }
+  return h.role === 'tool' && typeof h.toolCallId === 'string' && isOptional(h.name, 'string');
+};
+
+/**
+ * The fields of a message that are stored. The deprecated `toolCalls` is left
+ * out: every tool call is also a `steps` entry, and the chat panel renders
+ * `toolCalls` only for a message without steps, which never has tool calls.
+ */
+const toStoredMessage = (m: ChatMessage): ChatMessage => {
+  const stored: ChatMessage = {
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    timestamp: m.timestamp,
+  };
+  if (m.steps) stored.steps = m.steps;
+  if (m.historyMessages) stored.historyMessages = m.historyMessages;
+  if (m.toolCallId !== undefined) stored.toolCallId = m.toolCallId;
+  return stored;
+};
+
+/**
+ * A stored entry as a ChatMessage, or null if its required fields are
+ * missing. The optional `steps` and `historyMessages` are kept only when they
+ * are arrays of the right shape: the chat panel maps over `steps` and the
+ * agent replays `historyMessages`, so a malformed one is dropped rather than
+ * allowed to break rendering or the next turn.
+ */
+const toChatMessage = (value: unknown): ChatMessage | null => {
+  if (!isObject(value)) return null;
+  const { id, role, content, timestamp } = value;
+  if (
+    typeof id !== 'string' ||
+    typeof role !== 'string' ||
+    !ROLES.has(role) ||
+    typeof content !== 'string' ||
+    typeof timestamp !== 'number'
+  ) {
+    return null;
+  }
+  const message: ChatMessage = {
+    id,
+    role: role as ChatMessage['role'],
+    content,
+    timestamp,
+  };
+  const steps = arrayOf(value.steps, isStep);
+  if (steps) message.steps = steps as ChatMessage['steps'];
+  const historyMessages = arrayOf(value.historyMessages, isHistoryMessage);
+  if (historyMessages) message.historyMessages = historyMessages as ChatMessage['historyMessages'];
+  if (typeof value.toolCallId === 'string') message.toolCallId = value.toolCallId;
+  return message;
+};
+
+/**
+ * The newest `limit` messages, starting at a user message, so a trimmed
+ * transcript never opens with an assistant reply or tool result whose
+ * question was cut away.
+ */
+export const trimChatHistory = (
+  messages: readonly ChatMessage[],
+  limit: number = MAX_STORED_CHAT_MESSAGES,
+): ChatMessage[] => {
+  if (limit <= 0) return [];
+  const tail = messages.slice(-limit);
+  const firstUser = tail.findIndex((m) => m.role === 'user');
+  return firstUser === -1 ? [] : tail.slice(firstUser);
+};
+
+export const loadChatHistory = (repoKey: string): ChatMessage[] => {
+  const storage = getStorage();
+  if (!storage || !repoKey) return [];
+  try {
+    const raw = storage.getItem(storageKey(repoKey));
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const messages = parsed.map(toChatMessage).filter((m): m is ChatMessage => m !== null);
+    return trimChatHistory(messages);
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Store the newest messages for `repoKey`. An empty list removes the entry.
+ *
+ * If the write is refused (usually the storage quota), the oldest whole turns
+ * are dropped one at a time until it fits. If not even the newest turn fits,
+ * the entry saved last time is left as it is: a reload then shows the
+ * conversation up to that point rather than losing all of it.
+ */
+export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[]): void => {
+  const storage = getStorage();
+  if (!storage || !repoKey) return;
+  const key = storageKey(repoKey);
+  const toStore = trimChatHistory(messages).map(toStoredMessage);
+  if (toStore.length === 0) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // Storage unavailable: nothing was stored, so nothing is left behind.
+    }
+    return;
+  }
+  // trimChatHistory starts at a user message, so each turn starts at one.
+  const turnStarts = toStore.flatMap((m, i) => (m.role === 'user' ? [i] : []));
+  for (const start of turnStarts) {
+    try {
+      storage.setItem(key, JSON.stringify(start === 0 ? toStore : toStore.slice(start)));
+      return;
+    } catch {
+      // Too big (or storage refused it): try again without the oldest turn.
+    }
+  }
+};
