@@ -2975,8 +2975,10 @@ function emitReceiverBoundCallsInPass(
         const result = provider.resolveDeclaredReceiverMember?.(ref, memberName, site, scopes);
         if (result?.kind !== 'resolved')
           return suppressProviderResult(result, site, parsed.filePath);
-        providerSelectedMember = true;
-        emitResolvedMember(result.definition);
+        if (!suppressSelectedInvocation(parsed.filePath, site, result.definition)) {
+          providerSelectedMember = true;
+          emitResolvedMember(result.definition);
+        }
         handledSites.add(siteKey);
         return true;
       };

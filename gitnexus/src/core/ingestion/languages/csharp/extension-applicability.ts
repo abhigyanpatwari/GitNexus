@@ -289,7 +289,7 @@ function explicitConstraintFit(
   substitutions: ReadonlyMap<string, string>,
 ): Fit {
   for (const clause of constraints) {
-    const match = /^where([\p{ID_Continue}]+):(class|struct)$/u.exec(clause);
+    const match = /^where(\p{ID_Continue}+):(class|struct)$/u.exec(clause);
     if (!match) return 'unknown';
     const actual = substitutions.get(match[1]);
     if (!actual) return 'unknown';
