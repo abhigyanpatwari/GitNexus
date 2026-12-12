@@ -7,13 +7,23 @@ import {
 import type { RepoMeta } from './repo-meta.js';
 import type { EmbeddingJobState } from './embedding-job-journal.js';
 import { embeddingJobDirectory, readEmbeddingJobRecord } from './embedding-job.js';
-import { embeddingGenerationDirectory, selectVectorGeneration } from './vector-generation.js';
+import {
+  deferredFailure,
+  embeddingGenerationDirectory,
+  selectVectorGeneration,
+} from './vector-generation.js';
 import { getExactScanLimit } from '../core/platform/capabilities.js';
 
 export async function readEmbeddingJobProgress(
   metadataDirectory: string,
   metadata: RepoMeta | null | undefined,
 ): Promise<EmbeddingJobProgress | undefined> {
+  // A deferred generation owns its work in a private snapshot, not the
+  // online slot. Report the attempt state without inventing progress counts.
+  if (metadata?.embeddingDeferred && !metadata.embeddingSkipped)
+    return {
+      phase: (await deferredFailure(metadataDirectory, metadata)) ? 'failed' : 'deferred',
+    };
   const reference = metadata?.embeddingJob;
   if (!reference) {
     if (

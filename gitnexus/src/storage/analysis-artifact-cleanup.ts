@@ -8,6 +8,8 @@ import {
   readLegacyEmbeddingSource,
   readLegacyEmbeddingSourceReceipt,
 } from './legacy-embedding-source.js';
+import { activeDeferredReaders, vectorRetirementLock } from './deferred-vector-readers.js';
+import { acquireFileLock } from './file-lock.js';
 import { logger } from '../core/logger.js';
 
 const GRAPH = /^lbug\.generation\.[a-f0-9]{32}$/;
@@ -26,12 +28,32 @@ export async function reclaimAnalysisArtifacts(
   dropEmbeddings = false,
 ): Promise<void> {
   const warn = log ?? ((message: string) => logger.warn(message));
+  let finishRetirement: (() => Promise<void>) | undefined;
   try {
     const root = await embeddingJobDirectory(directory);
+    if (dropEmbeddings) {
+      finishRetirement = await acquireFileLock(vectorRetirementLock(root), { createParent: false });
+    }
     const entries = await fs.readdir(root, { withFileTypes: true });
     if (entries.some((entry) => entry.name === 'analysis-publication.json')) {
       if (dropEmbeddings) throw new Error('Recover the pending graph before dropping embeddings');
       return;
+    }
+    const exclusiveReaders = dropEmbeddings ? await activeDeferredReaders(root) : undefined;
+    if (exclusiveReaders?.length) throw new Error('Deferred vector readers are still active');
+    // Snapshots are independently owned: their retirement validates the
+    // snapshot receipt and takes its worker lease before removing it.
+    if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
+      const { reclaimDeferredSnapshots } = await import('./deferred-embedding-snapshot.js');
+      await reclaimDeferredSnapshots(
+        root,
+        (metadata.embeddingDeferred ||
+          (metadata.embeddingSkipped && metadata.deferredVectorIdentity)) &&
+          !dropEmbeddings
+          ? metadata.graphGeneration?.id
+          : undefined,
+        dropEmbeddings,
+      );
     }
     const graphs = new Set<string>();
     const jobs = new Set<string>();
@@ -44,6 +66,11 @@ export async function reclaimAnalysisArtifacts(
       if (!ID.test(id)) throw new Error('Invalid referenced embedding identity');
       jobs.add(id);
     };
+    const readers = exclusiveReaders ?? (await activeDeferredReaders(root));
+    for (const reader of readers) {
+      keepGraph(reader.graph);
+      keepJob(reader.artifact);
+    }
     keepGraph(metadata.graphPath);
     keepGraph(previousGraph);
     if (!dropEmbeddings && metadata.legacyVectorSource) legacy.add(metadata.legacyVectorSource);
@@ -60,8 +87,9 @@ export async function reclaimAnalysisArtifacts(
       if (owner.phase === 'pending') keepGraph(`lbug.generation.${owner.graphGeneration}`);
       if (owner.fallbackLegacy) legacy.add(owner.fallbackLegacy);
     }
-    // Validate every reference before the first deletion, including retired
-    // legacy graphs that still contain the only copy of paid vectors.
+    // Validate retained legacy references before the slot-local graph/artifact
+    // deletions below, including graphs that still hold the only paid vectors.
+    // Snapshot retirement above has its own receipt and lease validation.
     for (const identity of legacy) {
       const source = await readLegacyEmbeddingSource(root, identity);
       keepGraph(source.sourceFile);
@@ -178,5 +206,7 @@ export async function reclaimAnalysisArtifacts(
     warn(
       `Retained analysis artifacts because ownership could not be verified (${(error as Error).message}).`,
     );
+  } finally {
+    await finishRetirement?.();
   }
 }

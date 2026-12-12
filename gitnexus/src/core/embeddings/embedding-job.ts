@@ -12,6 +12,7 @@ import {
 } from '../../storage/embedding-job.js';
 import {
   adoptEmbeddingArtifact,
+  embeddingArtifactSpaceKey,
   readEmbeddingArtifactSpace,
   type EmbeddingArtifactOwner,
 } from '../../storage/embedding-artifact.js';
@@ -36,7 +37,7 @@ import { EMBEDDING_TEXT_VERSION } from './embedding-pipeline.js';
 import { embeddingJobIdentity } from './embedding-job-identity.js';
 import { resolveEmbeddingIdentity, type EmbeddingIdentity } from './embedding-identity.js';
 import { resolveEmbeddingConfig } from './config.js';
-import { httpEmbeddingConcurrency } from './http-client.js';
+import { admitEmbeddingBatch, httpEmbeddingConcurrency } from './http-client.js';
 import {
   createEmbeddingWorkManifest,
   loadEmbeddingWorkManifest,
@@ -56,6 +57,7 @@ export interface PublishedEmbeddingJobOptions {
   resources: AnalysisResourceBudget['embedding'];
   config?: Partial<EmbeddingConfig>;
   signal?: AbortSignal;
+  beforeProviderBatch?: () => Promise<void>;
   onProgress?: (state: EmbeddingJobState, peakQueueBytes: number) => void;
   onModelProgress?: ModelProgressCallback;
   log?: (message: string) => void;
@@ -203,6 +205,11 @@ export async function runPublishedEmbeddingJob(
     config,
     contentRetentionFromMeta(metadata),
   );
+  if (
+    metadata.deferredVectorIdentity &&
+    identities.vectorIdentity !== metadata.deferredVectorIdentity
+  )
+    throw new Error('Deferred embedding model identity mismatch');
   const previous = metadata.vectorGeneration;
   if (previous?.identity === identities.identity && !metadata.embeddingJob) {
     await assertOwnedVectorGeneration(root, previous.artifactIdentity ?? previous.identity);
@@ -246,6 +253,14 @@ export async function runPublishedEmbeddingJob(
     dimensions: vector.dimensions,
     schema: VECTOR_STORE_SCHEMA,
   };
+  const retained = metadata.snapshotReuse;
+  const snapshotReuse =
+    retained &&
+    ('spaceKey' in retained
+      ? retained.spaceKey === embeddingArtifactSpaceKey(space)
+      : retained.jobIdentity === identities.identity)
+      ? retained
+      : undefined;
   const validateOwner = async (owner: EmbeddingArtifactOwner) => {
     const directory = await embeddingJobDirectory(path.join(root, 'embeddings', owner.jobIdentity));
     const manifest = await loadEmbeddingWorkManifest(directory, owner.sourceIdentity);
@@ -295,6 +310,7 @@ export async function runPublishedEmbeddingJob(
         ? artifact.owner.jobIdentity !== identities.identity
         : Boolean(artifact.owner.fallbackArtifact || artifact.owner.fallbackLegacy)
       : Boolean(
+          snapshotReuse ||
           legacy ||
           (previousCompatible &&
             (previous.artifactIdentity ?? previous.identity) !== identities.identity),
@@ -407,10 +423,13 @@ export async function runPublishedEmbeddingJob(
       // the vector/text provenance of a different old pending job.
       const legacyStore = await existsOwnedFile(path.join(directory, 'vectors'));
       owner = makeOwner(
-        identities.identity,
+        metadata.deferredVectorIdentity && !legacyStore
+          ? randomBytes(32).toString('hex')
+          : identities.identity,
         false,
-        previousCompatible ? (previous.artifactIdentity ?? previous.identity) : undefined,
-        legacy?.identity,
+        snapshotReuse?.artifactIdentity ??
+          (previousCompatible ? (previous.artifactIdentity ?? previous.identity) : undefined),
+        snapshotReuse ? undefined : legacy?.identity,
       );
       if (owner.fallbackArtifact === owner.artifactIdentity) owner.fallbackArtifact = undefined;
       if (
@@ -480,12 +499,17 @@ export async function runPublishedEmbeddingJob(
     });
     const journal = await EmbeddingJobJournal.recover(directory, identities.identity, manifest);
     if (owner.fallbackArtifact) {
-      const file = await assertOwnedVectorGeneration(root, owner.fallbackArtifact);
+      const partial = snapshotReuse?.artifactIdentity === owner.fallbackArtifact;
+      const file = await assertOwnedVectorGeneration(
+        partial ? path.join(root, 'reuse') : root,
+        owner.fallbackArtifact,
+      );
       reuse = await VectorStore.open({
         directory: path.dirname(file),
         identity: owner.fallbackArtifact,
         dimensions: vector.dimensions,
-        mode: 'read',
+        // A private copy may need native WAL recovery. Only validated complete groups are read.
+        mode: partial ? 'resume' : 'read',
         ...storeResources,
       });
     } else if (owner.fallbackLegacy && !store.isSealed) {
@@ -508,16 +532,19 @@ export async function runPublishedEmbeddingJob(
         legacy.excludedIds,
       );
     }
-    const provider: typeof embedBatch =
-      dependencies.provider ??
-      (async (texts, request) => {
-        if (runtime) return runtime.embedBatch(texts, request);
-        const { embedBatch } = await import('./embedder.js');
-        return embedBatch(texts, {
-          ...request,
-          maxResponseBytes: texts.length * (4096 + 32 * vector.dimensions),
-        });
+    const provider: typeof embedBatch = async (texts, request) => {
+      const localProvider = dependencies.provider ?? runtime?.embedBatch;
+      if (localProvider) {
+        if (options.beforeProviderBatch) await admitEmbeddingBatch(options.beforeProviderBatch);
+        return localProvider(texts, request);
+      }
+      const { embedBatch } = await import('./embedder.js');
+      return embedBatch(texts, {
+        ...request,
+        beforeProviderBatch: options.beforeProviderBatch,
+        maxResponseBytes: texts.length * (4096 + 32 * vector.dimensions),
       });
+    };
     const initializeProvider = async () => {
       if (dependencies.initializeProvider) return dependencies.initializeProvider(config);
       await runtime?.initialize(options.onModelProgress);
@@ -534,7 +561,10 @@ export async function runPublishedEmbeddingJob(
       config,
       queueBytes: resources.queueBytes,
       sourceContext: {
-        repoPath: metadata.repoPath,
+        repoPath:
+          metadata.embeddingDeferred && metadata.deferredVectorIdentity
+            ? path.join(root, 'embedding-snapshot.' + graph.id, 'source')
+            : metadata.repoPath,
         fileHashes: metadata.fileHashes,
         contentRetention: contentRetentionFromMeta(metadata),
       },
