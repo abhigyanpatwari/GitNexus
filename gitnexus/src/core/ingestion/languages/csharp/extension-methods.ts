@@ -46,7 +46,7 @@ import {
   type Fit,
 } from './extension-applicability.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { lookupInvocationMember } from './invocation-members.js';
+import { hasScalarOverload, lookupInvocationMember } from './invocation-members.js';
 import {
   canConvertNumeric,
   compareNumericTargets,
@@ -1134,33 +1134,20 @@ export const resolveCsharpArrayMember: NonNullable<
   });
 };
 
-// The shared ranker sees the erased parameter types. Preserve nullability
-// for the single null-literal comparison even without an extension.
-function hasNullOverload(
+// The shared ranker loses nullability, integer magnitude and user-defined
+// conversions. Keep those comparisons here even without an extension.
+function needsArgumentRanking(
   args: readonly ExtensionArgument[] | undefined,
   owner: SymbolDefinition,
   name: string,
   model: SemanticModel,
+  scopes: ScopeResolutionIndexes,
 ): boolean {
-  return (
-    args?.length === 1 &&
-    args[0].type === 'null' &&
-    model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
-  );
-}
-
-// The shared ranker sees the integer type without its magnitude.
-function hasConstantOverload(
-  args: readonly ExtensionArgument[] | undefined,
-  owner: SymbolDefinition,
-  name: string,
-  model: SemanticModel,
-): boolean {
-  return (
-    args?.length === 1 &&
-    args[0].integer !== undefined &&
-    model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
-  );
+  if (!args?.length) return false;
+  const methods = model.methods.lookupAllByOwner(owner.nodeId, name);
+  if (methods.length < 2) return false;
+  if (args.length === 1 && (args[0].type === 'null' || args[0].integer !== undefined)) return true;
+  return hasScalarOverload(methods, args, scopes);
 }
 
 function unrankedInvocation(
@@ -1204,8 +1191,7 @@ export function resolveCsharpExtensionMember(
   const onlyEvents =
     !candidates &&
     !typeArguments &&
-    !hasConstantOverload(args, ownerDef, memberName, model) &&
-    !hasNullOverload(args, ownerDef, memberName, model);
+    !needsArgumentRanking(args, ownerDef, memberName, model, scopes);
   if (onlyEvents && !hasInvocationEvent(scopes, memberName))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   if (!path || !args) return unrankedInvocation(typeArguments);

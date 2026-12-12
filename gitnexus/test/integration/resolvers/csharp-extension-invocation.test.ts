@@ -65,6 +65,12 @@ checkInvocations(
   ['Program.cs', 'StaticExtensions.cs'],
   [
     ['FromNamed', 'Select', 'Method:Program.cs:Ext.Select#3~R,int,string'],
+    ['NamedText', 'Pack', 'Method:Program.cs:Ext.Pack#2'],
+    ['NamedElement', 'Pack', 'Method:Program.cs:R.Pack'],
+    ['NamedNull', 'Pack', 'Method:Program.cs:R.Pack'],
+    ['NamedArray', 'Pack', 'Method:Program.cs:R.Pack'],
+    ['ScalarForArray', 'Only', 'Method:Program.cs:Ext.Only#2'],
+    ['NullForArray', 'Only', 'Method:Program.cs:R.Only#1'],
     ['FromFileScoped', 'Visible', 'Method:StaticExtensions.cs:StaticExtensions.Visible'],
     ['FromNull', 'Take', 'Method:Program.cs:Ext.Take#2'],
     ['FromDelegate', 'Boxed', 'Method:Program.cs:Ext.Boxed#2'],
@@ -176,8 +182,11 @@ checkInvocations(
 // so the extension method of the same name runs (Roslyn binds Ext.A, Ext.D and Ext.E).
 checkInvocations(
   'native-multi',
-  ['Program.cs'],
+  ['Program.cs', 'Shadow.cs'],
   [
+    ['InOrder', 'Choose', 'Method:Shadow.cs:NativeExtensions.Choose#3'],
+    ['Reordered', 'Choose', 'Method:Shadow.cs:NativeExtensions.Choose#3'],
+    ['Mixed', 'Choose', 'Method:Shadow.cs:NativeExtensions.Choose#3'],
     ['BInst', 'B', 'Method:Program.cs:R.B#1'],
     ['AInst', 'A', 'Method:Program.cs:R.A#2'],
     ['CInst', 'C', 'Method:Program.cs:R.C#2'],
@@ -242,6 +251,9 @@ checkInvocations(
     ['Matrix', 'Sequence', 'Method:Program.cs:Fallback.Sequence#1'],
     ['SameElement', 'Same', 'Method:Program.cs:Extensions.Same#1'],
     ['MutableArray', 'Mutable', 'Method:Program.cs:Extensions.Mutable#1'],
+    ['Vectors', 'Nested', 'Method:Program.cs:Extensions.Nested#1'],
+    ['Values', 'Nested', 'Method:Program.cs:Fallback.Nested#1'],
+    ['Matrices', 'Nested', 'Method:Program.cs:Fallback.Nested#1'],
     ['Label', 'GetValue', 'Method:Program.cs:Extensions.GetValue#2~int[],string'],
   ],
   [
@@ -250,6 +262,7 @@ checkInvocations(
     ['Assign', 'SetValue', 'overload-unknown', 'csharp-array-instance-member'],
     ['Copy', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['ToArray', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
+    ['ToLong', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['ToConvertible', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['Shadow', 'LocalOnly', 'overload-unknown', 'csharp-extension-method-unknown'],
   ],

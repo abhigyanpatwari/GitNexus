@@ -20,7 +20,7 @@ import {
 import { invocationHierarchy } from './invocation-hierarchy.js';
 import { integerConstantValue } from './argument-evidence.js';
 import { conversionType } from './conversion-type.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { isCsharpNativeInteger, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { arrayConversion } from './array-conversions.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
@@ -67,6 +67,7 @@ export function literalRulesOut(argument: ExtensionArgument, type: string): bool
 
 export type Fit = 'yes' | 'no' | 'unknown';
 interface CallContext {
+  unresolvedNative?: boolean;
   scopes: ScopeResolutionIndexes;
   caller: ScopeId;
   declaration: ScopeId;
@@ -159,8 +160,13 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (!arg.type) return 'unknown';
   if (arg.type === 'default') return 'yes';
   if (arg.type === 'null' && (type.endsWith('?') || type.endsWith(']'))) return 'yes';
+  if (isCsharpReservedTypeKeyword(arg.type) && target.endsWith(']')) return 'no';
   if (target === 'object' && hasBuiltinObjectConversion(arg.type)) return 'yes';
   if (!PREDEFINED.has(target)) return undefined;
+  return predefinedArgumentFit(arg, target);
+}
+
+function predefinedArgumentFit(arg: ExtensionArgument, target: string): Fit {
   if (
     !isNativeInteger(arg.type) &&
     (arg.type === target || canConvertNumeric(arg.type, target, false))
@@ -317,6 +323,8 @@ function argumentFit(
   type: string,
   ctx: CallContext,
 ): Fit {
+  if (ctx.unresolvedNative && isCsharpNativeInteger(param.type.replace(/\?$/u, '')))
+    return 'unknown';
   if (arg.mode || param.mode === 'ref' || param.mode === 'out')
     return referenceArgumentFit(arg, param, type);
   if (arg.evidence?.typeofOperand) return typeObjectFit(arg.evidence.typeofOperand, type, ctx);

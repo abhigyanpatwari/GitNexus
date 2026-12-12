@@ -379,6 +379,8 @@ export function recordExtensionCall(
     const label = arg.childForFieldName('name');
     const value: ExtensionArgument = { type: named && expr ? typeOf(expr) : types[i] };
     if (!value.type && expr) value.evidence = expressionEvidence(expr);
+    if (expr?.type === 'array_creation_expression' && value.evidence?.type)
+      value.type = value.evidence.type;
     if (label) value.name = label.text;
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;

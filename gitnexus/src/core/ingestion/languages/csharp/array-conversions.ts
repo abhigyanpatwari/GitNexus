@@ -118,8 +118,10 @@ export function arrayConversion(from: string, to: string, ctx?: TypeContext): Fi
     if (actual.ranks[i] !== rank) return 'no';
   }
   if (actual.ranks.length > formal.ranks.length) {
-    const element = arrayElementIdentity(formal.element, ctx?.declaration, ctx?.scopes);
-    return arrayBaseRank(element, ctx?.declaration, ctx?.scopes) === undefined ? 'unknown' : 'yes';
+    // After matching the outer ranks, the remaining element is itself an array.
+    // Apply its normal reference conversions, including generic vector interfaces.
+    const inner = { element: actual.element, ranks: actual.ranks.slice(formal.ranks.length) };
+    return arraySupertypeFit(inner, formal.element, ctx) ?? 'unknown';
   }
   return elementFit(actual.element, formal.element, ctx);
 }
