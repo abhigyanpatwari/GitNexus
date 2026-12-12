@@ -373,4 +373,44 @@ describe.skipIf(luaGate.skip)('Lua LanguageProvider (Workstream B)', () => {
     expect(walk(decls[2])).toEqual({ className: 'A.B' });
     expect(walk(decls[3])).toBeNull();
   });
+
+  it('aligns luaExportChecker field/method visibility across local private, global, and returned module tables', async () => {
+    const findFirstFieldName = (src: string) => {
+      const tree = parseLuaTree(src)!;
+      const stack = [tree.rootNode];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (cur.type === 'field') return cur.childForFieldName('name')!;
+        for (let i = cur.namedChildCount - 1; i >= 0; i--) {
+          stack.push(cur.namedChild(i)!);
+        }
+      }
+      throw new Error('no field found');
+    };
+
+    expect(luaExportChecker(findFirstFieldName('local T = { value = 1 }\n'), 'value')).toBe(false);
+    expect(luaExportChecker(findFirstFieldName('G = { value = 1 }\n'), 'value')).toBe(true);
+    expect(luaExportChecker(findFirstFieldName('return { value = 1 }\n'), 'value')).toBe(true);
+    expect(
+      luaExportChecker(findFirstFieldName('local M = { value = 1 }\nreturn M\n'), 'value'),
+    ).toBe(true);
+
+    const src = [
+      'local Private = { privVal = 1, privFn = function() end }',
+      'Global = { globVal = 2, globFn = function() end }',
+      'local Exported = { retVal = 3, retFn = function() end }',
+      'return Exported',
+    ].join('\n');
+    const { graph } = await parseLuaFiles({ 'vis.lua': src });
+    const nodes = [...graph.iterNodes()];
+    const exportedOf = (label: string, name: string) =>
+      nodes.find((n) => n.label === label && n.properties.name === name)?.properties.isExported;
+
+    expect(exportedOf('Property', 'privVal')).toBe(false);
+    expect(exportedOf('Method', 'privFn')).toBe(false);
+    expect(exportedOf('Property', 'globVal')).toBe(true);
+    expect(exportedOf('Method', 'globFn')).toBe(true);
+    expect(exportedOf('Property', 'retVal')).toBe(true);
+    expect(exportedOf('Method', 'retFn')).toBe(true);
+  });
 });
