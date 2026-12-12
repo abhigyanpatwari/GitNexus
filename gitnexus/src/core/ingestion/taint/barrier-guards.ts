@@ -1540,8 +1540,10 @@ function memberPropertyWriteIndex(
   // it counts as a write of it too (under-kill), unless the provider read the
   // escaped literal as another name.
   const literalKey = [UNESCAPED_STRING_KEY, ...otherKeys.map(escapeRegExpLiteral)].join('|');
-  const computedKey = String.raw`\[(?!\s*(?:${literalKey})\s*\])[^\]]*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[\s*(?:'${escapedProp}'|"${escapedProp}")\s*\]|${computedKey})`;
+  const wrappedLiteralKey = String.raw`(?:${literalKey}|\(\s*(?:${literalKey})\s*\))`;
+  const computedKey = String.raw`\[(?!\s*${wrappedLiteralKey}\s*\])[^\]]*\]`;
+  const propBracket = String.raw`(?:'${escapedProp}'|"${escapedProp}")`;
+  const memberAccess = String.raw`(\.${escapedProp}|\[\s*(?:${propBracket}|\(\s*${propBracket}\s*\))\s*\]|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
