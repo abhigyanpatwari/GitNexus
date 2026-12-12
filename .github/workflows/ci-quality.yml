@@ -76,6 +76,11 @@ jobs:
       - name: Typecheck tests
         run: npm run typecheck:tests
         working-directory: gitnexus
+      # A Vitest file can read a Go compiler fixture without naming Go in its own path.
+      - name: Check Go fixture ownership
+        if: ${{ !fromJSON(inputs.plan).run.conformance }}
+        run: node tools/compiler-conformance/check-fixture-ownership.mjs go
+        working-directory: gitnexus
 
   typecheck-web:
     if: fromJSON(inputs.plan).run.web

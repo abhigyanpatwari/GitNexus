@@ -47,6 +47,19 @@ const rules = new Map([
       source: /\b(?:class|interface|enum|record)\s+[\p{L}$_]|\b(?:package|import)\s+[\w.$]+\s*;/u,
     },
   ],
+  [
+    'go',
+    {
+      label: 'Go',
+      extension: '.go',
+      mentionsFixture: /\bgo\b|FIXTURES/i,
+      projectPaths: [
+        /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/go-[^/]+(?:\/|$)/,
+      ],
+      source: /\bpackage\s+[\p{L}_]/u,
+      inlineSuites: /(?:^|\/)integration\/(?:resolvers\/|go[-.])/,
+    },
+  ],
   ['python', pythonFixtureRule],
 ]);
 const fixtureRoots = new Map([

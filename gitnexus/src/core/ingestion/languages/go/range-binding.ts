@@ -1,152 +1,90 @@
-import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
+import type { ParsedFile, Scope } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { getGoParser } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
+import { recordGoReceiverCalls } from './receiver-call.js';
+import { indexGoDeclarationPackages } from './declaration-packages.js';
+import { GoRangeSource } from './range-source.js';
 
 export function populateGoRangeBindings(
   parsedFiles: readonly ParsedFile[],
-  _indexes: ScopeResolutionIndexes,
+  indexes: ScopeResolutionIndexes,
   ctx: {
     readonly fileContents: ReadonlyMap<string, string>;
     readonly treeCache?: { get(filePath: string): unknown };
   },
 ): void {
   const parser = getGoParser();
-
-  for (const parsed of parsedFiles) {
-    const sourceText = ctx.fileContents.get(parsed.filePath);
-    if (sourceText === undefined) continue;
-
-    const cachedTree = ctx.treeCache?.get(parsed.filePath) as
-      | ReturnType<typeof parser.parse>
-      | undefined;
-    let tree: ReturnType<typeof parser.parse>;
-    if (cachedTree !== undefined) {
-      tree = cachedTree;
-    } else {
-      try {
-        tree = parseSourceSafe(parser, sourceText, undefined, {
-          bufferSize: getTreeSitterBufferSize(sourceText),
-        });
-      } catch (err) {
-        if (err instanceof ParseTimeoutError) {
-          logger.warn(
-            { file: parsed.filePath },
-            'go range-binding: parse timed out, skipping file',
-          );
-          continue;
-        }
-        throw err;
-      }
-    }
-    const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
-    if (moduleScope === undefined) continue;
-
-    const scopeMap = new Map(parsed.scopes.map((s) => [s.id, s]));
-
-    for (const rangeNode of tree.rootNode.descendantsOfType('for_statement')) {
-      const rangeClause = rangeNode.namedChildren.find((c) => c.type === 'range_clause');
-      if (rangeClause === undefined) continue;
-
-      const left = rangeClause.namedChildren.find((c) => c.type === 'expression_list');
-      if (left === undefined) continue;
-
-      const rangeExpr = rangeClause.namedChildren.find(
-        (c, idx) => c.type !== 'expression_list' && idx > rangeClause.namedChildren.indexOf(left),
-      );
-      if (rangeExpr === undefined) continue;
-
-      // Identify the value variable (skip the `_` discard if present)
-      const idents = left.namedChildren.filter((c) => c.type === 'identifier');
-      let valueVar: string | null = null;
-      if (idents.length >= 2) {
-        valueVar = idents[1].text; // for _, v := range ...
-      } else if (idents.length === 1) {
-        valueVar = idents[0].text; // for v := range ...
-      }
-
-      if (valueVar === null || valueVar === '_') continue;
-
-      // Resolve range expression type
-      let elementType: string | null = null;
-      const functionScope = findEnclosingFunctionScope(rangeNode, scopeMap);
-
-      if (rangeExpr.type === 'identifier') {
-        const binding =
-          functionScope?.typeBindings.get(rangeExpr.text) ??
-          moduleScope.typeBindings.get(rangeExpr.text);
-        if (binding !== null && binding !== undefined) {
-          elementType = extractElementType(binding);
-        }
-      } else if (rangeExpr.type === 'call_expression') {
-        const fnNode = rangeExpr.childForFieldName('function');
-        if (fnNode !== null) {
-          const fnName =
-            fnNode.type === 'selector_expression'
-              ? fnNode.childForFieldName('field')?.text
-              : fnNode.text;
-          if (fnName !== undefined) {
-            const binding = moduleScope.typeBindings.get(fnName);
-            if (binding !== null && binding !== undefined) {
-              elementType = extractElementType(binding);
-            }
-          }
-        }
-      }
-
-      if (elementType !== null && valueVar !== null) {
-        // Inject type binding for the range variable onto the enclosing function scope
-        const targetScope = functionScope ?? moduleScope;
-        const mutable = targetScope.typeBindings as Map<string, TypeRef>;
-        mutable.set(valueVar, {
-          rawName: elementType,
-          declaredAtScope: targetScope.id,
-          source: 'annotation',
-        });
-      }
-    }
+  const files = new Map(parsedFiles.map((file) => [file.filePath, file]));
+  const modules = new Map<string, Scope>();
+  for (const file of parsedFiles) {
+    const scope = file.scopes.find((s) => s.kind === 'Module');
+    if (scope) modules.set(file.filePath, scope);
   }
-}
-
-function extractElementType(binding: TypeRef): string | null {
-  const raw = binding.rawName;
-  const mapMatch = raw.match(/^map\[[^\]]+\]\s*(.+)$/);
-  if (mapMatch) return mapMatch[1].trim();
-  if (raw.startsWith('[]')) return raw.slice(2).trim();
-  const arrMatch = raw.match(/^\[\d+\](.+)$/);
-  if (arrMatch) return arrMatch[1].trim();
-  return raw;
-}
-
-function findEnclosingFunctionScope(
-  node: unknown,
-  scopeMap: ReadonlyMap<string, Scope>,
-): Scope | null {
-  const tsNode = node as {
-    readonly parent: unknown;
-    readonly type: string;
-    readonly startPosition: { readonly row: number; readonly column: number };
+  const load = (file: string) => {
+    const parsed = files.get(file);
+    const module = modules.get(file);
+    const source = ctx.fileContents.get(file);
+    if (!parsed || !module || source === undefined) return undefined;
+    try {
+      const cached = ctx.treeCache?.get(file) as ReturnType<typeof parser.parse> | undefined;
+      const tree =
+        cached ??
+        parseSourceSafe(parser, source, undefined, { bufferSize: getTreeSitterBufferSize(source) });
+      return { parsed, module, root: tree.rootNode };
+    } catch (error) {
+      if (!(error instanceof ParseTimeoutError)) throw error;
+      logger.warn({ file }, 'go range-binding: parse timed out, skipping file');
+      return undefined;
+    }
   };
-  // Walk up the AST to find the enclosing function or method declaration.
-  let current: typeof tsNode | null = tsNode;
-  while (current !== null) {
-    if (current.type === 'function_declaration' || current.type === 'method_declaration') {
-      // Match by source position: the scope whose range starts at the
-      // same line/column as the tree-sitter node.
-      for (const scope of scopeMap.values()) {
-        if (
-          scope.kind === 'Function' &&
-          scope.range.startLine === current.startPosition.row + 1 &&
-          scope.range.startCol === current.startPosition.column
-        ) {
-          return scope;
-        }
-      }
-      break;
+  // Workers cannot transfer native trees. Keep hot declaration files available
+  // across loops without retaining a second syntax tree for every Go file.
+  const recent = new Map<string, ReturnType<typeof load>>();
+  const read = (file: string) => {
+    if (recent.has(file)) {
+      const doc = recent.get(file);
+      recent.delete(file);
+      recent.set(file, doc);
+      return doc;
     }
-    current = (current.parent as typeof tsNode) ?? null;
+    const doc = load(file);
+    if (recent.size === 8) recent.delete(recent.keys().next().value);
+    recent.set(file, doc);
+    return doc;
+  };
+  // Keep the targets selected by this source file until all its loops finish.
+  const declarations = new Map<string, ReturnType<typeof load>>();
+  const projection = new GoRangeSource({
+    indexes,
+    modules,
+    packages: indexGoDeclarationPackages(indexes, modules, ctx.fileContents),
+    read,
+    declaration(file, parsed) {
+      if (!declarations.has(file)) declarations.set(file, parsed ?? read(file));
+      return declarations.get(file);
+    },
+  });
+  for (const file of parsedFiles) {
+    declarations.clear();
+    const doc = read(file.filePath);
+    if (!doc) continue;
+    const imports = indexes.imports?.statementsAt(doc.module.id) ?? [];
+    recordGoReceiverCalls(
+      file,
+      doc.root,
+      new Set(imports.filter((edge) => edge.kind === 'namespace').map((edge) => edge.localName)),
+    );
+    const clauses = doc.root.descendantsOfType('range_clause');
+    if (!clauses.length) continue;
+    const scopes = new Map(file.scopes.map((s) => [`${s.range.startLine}:${s.range.startCol}`, s]));
+    for (const clause of clauses) {
+      const start = clause.parent?.startPosition;
+      if (!start) continue;
+      const block = scopes.get(`${start.row + 1}:${start.column}`);
+      if (block) projection.bind(doc, block, clause);
+    }
   }
-  return null;
 }

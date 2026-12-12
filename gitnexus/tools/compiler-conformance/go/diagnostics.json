@@ -1,0 +1,961 @@
+{
+  "go-constant-initializers": [
+    {
+      "file": "grouped/grouped.go",
+      "line": 10,
+      "column": 1,
+      "code": "typecheck",
+      "message": "\tother declaration of Again",
+      "category": "error"
+    },
+    {
+      "file": "grouped/grouped.go",
+      "line": 11,
+      "column": 1,
+      "code": "typecheck",
+      "message": "Again redeclared in this block",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/ambiguous/levels.go",
+      "line": 4,
+      "column": 1,
+      "code": "typecheck",
+      "message": "\tother declaration of both",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/ambiguous/levels.go",
+      "line": 5,
+      "column": 1,
+      "code": "typecheck-soft",
+      "message": "\"example.org/initializers/relay\" imported as both and not used",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/ambiguous/levels.go",
+      "line": 5,
+      "column": 1,
+      "code": "typecheck",
+      "message": "both redeclared in this block",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/ambiguous/levels.go",
+      "line": 10,
+      "column": 10,
+      "code": "typecheck",
+      "message": "x.Mark undefined (type int has no field or method Mark)",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/ambiguous/levels.go",
+      "line": 13,
+      "column": 37,
+      "code": "typecheck",
+      "message": "both.Pick.Mark undefined (type untyped int has no field or method Mark)",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 10,
+      "column": 6,
+      "code": "typecheck",
+      "message": "\tother declaration of Duplicate",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 11,
+      "column": 6,
+      "code": "typecheck",
+      "message": "Duplicate redeclared in this block",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 12,
+      "column": 20,
+      "code": "typecheck",
+      "message": "name small not exported by package measure",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 16,
+      "column": 10,
+      "code": "typecheck",
+      "message": "x.Mark undefined (type int has no field or method Mark)",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 21,
+      "column": 12,
+      "code": "typecheck",
+      "message": "missing init expr for Missing",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 24,
+      "column": 3,
+      "code": "typecheck-soft",
+      "message": "no new variables on left side of :=",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/levels.go",
+      "line": 25,
+      "column": 1,
+      "code": "typecheck",
+      "message": "non-name dst.Items on left side of :=",
+      "category": "error"
+    },
+    {
+      "file": "zrejected/overflow/levels.go",
+      "line": 5,
+      "column": 26,
+      "code": "typecheck",
+      "message": "constant -129 overflows measure.Level",
+      "category": "error"
+    }
+  ],
+  "go-conversion-operands": [
+    {
+      "file": "rejected/ambiguous.go",
+      "line": 4,
+      "column": 1,
+      "code": "typecheck",
+      "message": "\tother declaration of other",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ambiguous.go",
+      "line": 5,
+      "column": 1,
+      "code": "typecheck-soft",
+      "message": "\"example.org/operands/other\" imported and not used",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ambiguous.go",
+      "line": 5,
+      "column": 1,
+      "code": "typecheck",
+      "message": "other redeclared in this block",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ambiguous.go",
+      "line": 8,
+      "column": 36,
+      "code": "typecheck",
+      "message": "undefined: other.Other",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 5,
+      "column": 61,
+      "code": "typecheck",
+      "message": "constant -1 overflows numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 6,
+      "column": 61,
+      "code": "typecheck",
+      "message": "constant 256 overflows numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 7,
+      "column": 61,
+      "code": "typecheck",
+      "message": "cannot convert 1.5 (untyped float constant) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 8,
+      "column": 61,
+      "code": "typecheck",
+      "message": "cannot convert s (variable of type string) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 9,
+      "column": 61,
+      "code": "typecheck",
+      "message": "undefined: missing",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 10,
+      "column": 61,
+      "code": "typecheck",
+      "message": "cannot convert s (variable of type byte/* type parameter */ constrained by ~string) to type numeric.Byte: cannot convert string (in byte/* type parameter */) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 11,
+      "column": 64,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 16,
+      "column": 68,
+      "code": "typecheck",
+      "message": "cannot convert s (variable of type byte/* type parameter */ constrained by ~string) to type numeric.Byte: cannot convert string (in byte/* type parameter */) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 17,
+      "column": 68,
+      "code": "typecheck",
+      "message": "cannot convert s (variable of type byte/* type parameter */ constrained by ~string) to type numeric.Byte: cannot convert string (in byte/* type parameter */) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 18,
+      "column": 71,
+      "code": "typecheck",
+      "message": "too many arguments in conversion to numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 21,
+      "column": 56,
+      "code": "typecheck",
+      "message": "cannot convert x (variable of type *byte) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/arguments.go",
+      "line": 22,
+      "column": 56,
+      "code": "typecheck",
+      "message": "cannot convert x (variable of type []byte) to type numeric.Byte",
+      "category": "error"
+    },
+    {
+      "file": "rejected/nominal/owner.go",
+      "line": 10,
+      "column": 61,
+      "code": "typecheck",
+      "message": "Count(v).Value undefined (type Count has no field or method Value)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/redeclared/first.go",
+      "line": 3,
+      "column": 5,
+      "code": "typecheck",
+      "message": "\tother declaration of Status",
+      "category": "error"
+    },
+    {
+      "file": "rejected/redeclared/mixed/first.go",
+      "line": 3,
+      "column": 5,
+      "code": "typecheck",
+      "message": "\tother declaration of Choice",
+      "category": "error"
+    },
+    {
+      "file": "rejected/redeclared/mixed/second.go",
+      "line": 3,
+      "column": 5,
+      "code": "typecheck",
+      "message": "Choice redeclared in this block",
+      "category": "error"
+    },
+    {
+      "file": "rejected/redeclared/second.go",
+      "line": 3,
+      "column": 5,
+      "code": "typecheck",
+      "message": "Status redeclared in this block",
+      "category": "error"
+    },
+    {
+      "file": "rejected/shadow.go",
+      "line": 8,
+      "column": 45,
+      "code": "typecheck",
+      "message": "cannot convert 1 (untyped int constant) to type alias.Count",
+      "category": "error"
+    },
+    {
+      "file": "rejected/shadow.go",
+      "line": 9,
+      "column": 41,
+      "code": "typecheck",
+      "message": "name hidden not exported by package numeric",
+      "category": "error"
+    }
+  ],
+  "go-extern-qualified-signatures": [
+    {
+      "file": "alpha/alpha.go",
+      "line": 3,
+      "column": 7,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/alpha-vendor/client: import lookup disabled by -mod=readonly",
+      "category": "error"
+    },
+    {
+      "file": "beta/beta.go",
+      "line": 3,
+      "column": 7,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/beta-vendor/client: import lookup disabled by -mod=readonly",
+      "category": "error"
+    }
+  ],
+  "go-external-test-visibility": [
+    {
+      "file": "pkg/a.go",
+      "line": 8,
+      "column": 8,
+      "code": "typecheck",
+      "message": "undefined: onlyInInternalTest",
+      "category": "error"
+    },
+    {
+      "file": "pkg/a_ext_test.go",
+      "line": 10,
+      "column": 8,
+      "code": "typecheck",
+      "message": "undefined: NewThing",
+      "category": "error"
+    }
+  ],
+  "go-make-builtin": [
+    {
+      "file": "main.go",
+      "line": 8,
+      "column": 10,
+      "code": "typecheck",
+      "message": "cannot call pointer method Greet on User",
+      "category": "error"
+    }
+  ],
+  "go-map-element-methods": [
+    {
+      "file": "rejected.go",
+      "line": 3,
+      "column": 50,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on V",
+      "category": "error"
+    },
+    {
+      "file": "rejected.go",
+      "line": 4,
+      "column": 41,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on V",
+      "category": "error"
+    }
+  ],
+  "go-module-visibility-excluded-importer": [
+    {
+      "file": "orders/main.go",
+      "line": 3,
+      "column": 7,
+      "code": "go-list",
+      "message": "pattern ./...: directory prefix . does not contain modules listed in go.work or their selected dependencies",
+      "category": "error"
+    }
+  ],
+  "go-module-visibility-independent": [
+    {
+      "file": "orders/main.go",
+      "line": 3,
+      "column": 7,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/billing/repository: import lookup disabled by -mod=readonly",
+      "category": "error"
+    }
+  ],
+  "go-module-visibility-nearest": [
+    {
+      "file": "orders/main.go",
+      "line": 3,
+      "column": 7,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/billing/repository: import lookup disabled by -mod=readonly",
+      "category": "error"
+    }
+  ],
+  "go-namespace-visibility": [
+    {
+      "file": "api/api_test.go",
+      "line": 7,
+      "column": 37,
+      "code": "typecheck",
+      "message": "name target not exported by package api",
+      "category": "error"
+    },
+    {
+      "file": "dot/dot.go",
+      "line": 7,
+      "column": 29,
+      "code": "typecheck",
+      "message": "undefined: target",
+      "category": "error"
+    },
+    {
+      "file": "main/main.go",
+      "line": 8,
+      "column": 34,
+      "code": "typecheck",
+      "message": "name target not exported by package api",
+      "category": "error"
+    },
+    {
+      "file": "main/main.go",
+      "line": 12,
+      "column": 36,
+      "code": "typecheck",
+      "message": "name target not exported by package api",
+      "category": "error"
+    },
+    {
+      "file": "main/main.go",
+      "line": 16,
+      "column": 27,
+      "code": "typecheck",
+      "message": "name thing not exported by package api",
+      "category": "error"
+    },
+    {
+      "file": "main/main.go",
+      "line": 20,
+      "column": 34,
+      "code": "typecheck",
+      "message": "name hidden not exported by package api",
+      "category": "error"
+    },
+    {
+      "file": "main/main.go",
+      "line": 24,
+      "column": 24,
+      "code": "typecheck",
+      "message": "name helper not exported by package api",
+      "category": "error"
+    }
+  ],
+  "go-private-fallback": [
+    {
+      "file": "b/c.go",
+      "line": 3,
+      "column": 15,
+      "code": "typecheck",
+      "message": "undefined: uniqueWidget",
+      "category": "error"
+    },
+    {
+      "file": "b/caller.go",
+      "line": 4,
+      "column": 8,
+      "code": "typecheck",
+      "message": "undefined: uniqueHelperXyz",
+      "category": "error"
+    }
+  ],
+  "go-qualified-declared-types": [
+    {
+      "file": "services/foreign.go",
+      "line": 4,
+      "column": 1,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/elsewhere/ext: import lookup disabled by -mod=readonly",
+      "category": "error"
+    },
+    {
+      "file": "services/foreign.go",
+      "line": 5,
+      "column": 1,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/elsewhere/gadgets: import lookup disabled by -mod=readonly",
+      "category": "error"
+    }
+  ],
+  "go-range-bindings": [
+    {
+      "file": "rejected/builtin/shadows.go",
+      "line": 18,
+      "column": 8,
+      "code": "typecheck",
+      "message": "index.Mark undefined (type int has no field or method Mark)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/builtin/shadows.go",
+      "line": 23,
+      "column": 20,
+      "code": "typecheck-soft",
+      "message": "cannot range over sequence (variable of type func(func(Item) bool)): func must be func(yield func(...) bool): yield func does not return bool",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ranges.go",
+      "line": 12,
+      "column": 8,
+      "code": "typecheck",
+      "message": "value.Close undefined (type Item has no field or method Close)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ranges.go",
+      "line": 17,
+      "column": 26,
+      "code": "typecheck-soft",
+      "message": [
+        "cannot range over ch (variable of type chan<- Item): receive from send-only channel",
+        "cannot range over ch (variable of type chan<- Item): receive from send-only channel chan<- Item"
+      ],
+      "category": "error"
+    },
+    {
+      "file": "rejected/ranges.go",
+      "line": 23,
+      "column": 11,
+      "code": "typecheck-soft",
+      "message": "cannot range over n (variable of type float32)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ranges.go",
+      "line": 28,
+      "column": 11,
+      "code": "typecheck-soft",
+      "message": "cannot range over sequence (variable of type func(func(Item) int)): func must be func(yield func(...) bool): yield func does not return bool",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ranges.go",
+      "line": 34,
+      "column": 8,
+      "code": "typecheck",
+      "message": "index.Save undefined (type int has no field or method Save)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/ranges.go",
+      "line": 44,
+      "column": 8,
+      "code": "typecheck",
+      "message": "value.Mark undefined (type Item has no field or method Mark)",
+      "category": "error"
+    }
+  ],
+  "go-selector-addressability-claims": [
+    {
+      "file": "rejected/rejected.go",
+      "line": 14,
+      "column": 7,
+      "code": "typecheck",
+      "message": "after.Outer undefined (type Name has no field or method Outer)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 20,
+      "column": 7,
+      "code": "typecheck",
+      "message": "after.Outer undefined (type Name has no field or method Outer)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 23,
+      "column": 58,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on model.Item",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 24,
+      "column": 64,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on model.Item",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 30,
+      "column": 42,
+      "code": "typecheck",
+      "message": "f.Item.Value undefined (type func() model.Item has no field or method Value)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 32,
+      "column": 62,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on model.Item",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 33,
+      "column": 67,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on model.Item",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 38,
+      "column": 34,
+      "code": "typecheck",
+      "message": "a.Absent undefined (type CycleA has no field or method Absent)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 42,
+      "column": 4,
+      "code": "typecheck",
+      "message": "fn.Value undefined (type func() model.Item has no field or method Value)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 45,
+      "column": 65,
+      "code": "typecheck",
+      "message": "cannot call pointer method Pointer on model.Item",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 50,
+      "column": 15,
+      "code": "typecheck",
+      "message": "model.Item undefined (type NoItem has no field or method Item)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 54,
+      "column": 65,
+      "code": "typecheck",
+      "message": "new(Name).Outer undefined (type int has no field or method Outer)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/rejected.go",
+      "line": 55,
+      "column": 66,
+      "code": "typecheck",
+      "message": "cannot use value (variable of type int) as Name value in argument to Name.Outer",
+      "category": "error"
+    }
+  ],
+  "go-selector-rejections": [
+    {
+      "file": "invalid.go",
+      "line": 17,
+      "column": 38,
+      "code": "typecheck",
+      "message": "ambiguous selector v.Member",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 18,
+      "column": 38,
+      "code": "typecheck",
+      "message": "ambiguous selector v.Echo",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 19,
+      "column": 38,
+      "code": "typecheck",
+      "message": "v.secret undefined (cannot refer to unexported field secret)",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 20,
+      "column": 38,
+      "code": "typecheck",
+      "message": "v.private undefined (cannot refer to unexported method private)",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 23,
+      "column": 6,
+      "code": "typecheck",
+      "message": "lib.Target (type) is not an expression",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 29,
+      "column": 3,
+      "code": "typecheck",
+      "message": "x.Who undefined (type func() lib.Target has no field or method Who)",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 33,
+      "column": 11,
+      "code": "typecheck",
+      "message": "ambiguous selector v.Member",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 38,
+      "column": 11,
+      "code": "typecheck",
+      "message": "v.secret undefined (cannot refer to unexported field secret)",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 43,
+      "column": 12,
+      "code": "typecheck",
+      "message": "assignment mismatch: 2 variables but 1 value",
+      "category": "error"
+    },
+    {
+      "file": "invalid.go",
+      "line": 48,
+      "column": 13,
+      "code": "typecheck",
+      "message": "assignment mismatch: 2 variables but 1 value",
+      "category": "error"
+    },
+    {
+      "file": "lib/external_test.go",
+      "line": 5,
+      "column": 39,
+      "code": "typecheck",
+      "message": "v.secret undefined (cannot refer to unexported field secret)",
+      "category": "error"
+    },
+    {
+      "file": "lib/external_test.go",
+      "line": 6,
+      "column": 39,
+      "code": "typecheck",
+      "message": "v.private undefined (cannot refer to unexported method private)",
+      "category": "error"
+    }
+  ],
+  "go-type-assertion": [
+    {
+      "file": "main.go",
+      "line": 4,
+      "column": 9,
+      "code": "typecheck",
+      "message": "impossible type assertion: s.(User)\n\tUser does not implement Saver (method Save has pointer receiver)",
+      "category": "error"
+    }
+  ],
+  "go-typed-package-constants": [
+    {
+      "file": "rejected/builtin/decl.go",
+      "line": 8,
+      "column": 31,
+      "code": "typecheck",
+      "message": "cannot convert 1 (untyped int constant) to type T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 5,
+      "column": 38,
+      "code": "typecheck",
+      "message": "cannot convert \"x\" (untyped string constant) to type model.T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 6,
+      "column": 38,
+      "code": "typecheck",
+      "message": "cannot convert 1e40 (untyped float constant 10000000000000000000000000000000000000000) to type model.T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 7,
+      "column": 38,
+      "code": "typecheck",
+      "message": "missing argument in conversion to model.T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 8,
+      "column": 41,
+      "code": "typecheck",
+      "message": "too many arguments in conversion to model.T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 9,
+      "column": 49,
+      "code": "typecheck",
+      "message": "T(1).M undefined (type T has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 10,
+      "column": 41,
+      "code": "typecheck",
+      "message": "cannot call pointer method P on model.T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 12,
+      "column": 44,
+      "code": "typecheck",
+      "message": "not enough arguments in call to pkg.T.M\n\thave ()\n\twant (model.T)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 13,
+      "column": 44,
+      "code": "typecheck",
+      "message": "cannot use \"no\" (untyped string constant) as model.T value in argument to pkg.T.M",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 24,
+      "column": 12,
+      "code": "typecheck",
+      "message": "T(1).M undefined (type T has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 29,
+      "column": 55,
+      "code": "typecheck",
+      "message": "pkg.C.M undefined (type int has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/conversions.go",
+      "line": 33,
+      "column": 10,
+      "code": "typecheck",
+      "message": "cannot convert 1 (untyped int constant) to type T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 10,
+      "column": 10,
+      "code": "typecheck",
+      "message": "c.M undefined (type int has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 15,
+      "column": 10,
+      "code": "typecheck",
+      "message": "c.M undefined (type int has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 18,
+      "column": 34,
+      "code": "typecheck",
+      "message": "cannot call pointer method P on model.T",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 22,
+      "column": 42,
+      "code": "typecheck",
+      "message": "pkg.C undefined (type Empty has no field or method C)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 26,
+      "column": 10,
+      "code": "typecheck",
+      "message": "c.M undefined (type int has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 29,
+      "column": 54,
+      "code": "typecheck",
+      "message": "c.M undefined (type int has no field or method M)",
+      "category": "error"
+    },
+    {
+      "file": "rejected/untyped.go",
+      "line": 30,
+      "column": 55,
+      "code": "typecheck",
+      "message": "c.M undefined (type int has no field or method M)",
+      "category": "error"
+    }
+  ],
+  "go-undecided-satisfaction": [
+    {
+      "file": "repo.go",
+      "line": 6,
+      "column": 7,
+      "code": "go-list",
+      "message": "cannot find module providing package example.com/vendor/shapes: import lookup disabled by -mod=readonly",
+      "category": "error"
+    },
+    {
+      "file": "repo.go",
+      "line": 9,
+      "column": 8,
+      "code": "typecheck",
+      "message": "undefined: shapes",
+      "category": "error"
+    },
+    {
+      "file": "repo.go",
+      "line": 14,
+      "column": 24,
+      "code": "typecheck",
+      "message": "undefined: shapes",
+      "category": "error"
+    }
+  ]
+}

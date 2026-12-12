@@ -19,14 +19,14 @@ import { describe, it, before, after } from 'node:test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 import {
   CONTAINING_FILES_QUERY,
   CONTAINING_QUERY,
   HttpRouteExtractor,
-} from '../../../../src/core/group/extractors/http-route-extractor.js';
-import type { CypherExecutor } from '../../../../src/core/group/contract-extractor.js';
-import type { RepoHandle } from '../../../../src/core/group/types.js';
+} from '../../../../dist/core/group/extractors/http-route-extractor.js';
+import type { CypherExecutor } from '../../../../dist/core/group/contract-extractor.js';
+import type { RepoHandle } from '../../../../dist/core/group/types.js';
 
 let tmpBase: string;
 let repoDir: string;
@@ -142,7 +142,7 @@ before(
     await fs.mkdir(dbPath, { recursive: true });
 
     const result = await runPipelineFromRepo(repoDir, () => {}, {});
-    const adapter = await import('../../../../src/core/lbug/lbug-adapter.js');
+    const adapter = await import('../../../../dist/core/lbug/lbug-adapter.js');
     await adapter.initLbug(dbPath);
     await adapter.loadGraphToLbug(result.graph, repoDir, storagePath);
   },
@@ -151,7 +151,7 @@ before(
 
 after(async () => {
   try {
-    const adapter = await import('../../../../src/core/lbug/lbug-adapter.js');
+    const adapter = await import('../../../../dist/core/lbug/lbug-adapter.js');
     await adapter.closeLbug();
   } catch {
     /* may not have opened */
@@ -164,7 +164,7 @@ after(async () => {
 });
 
 const realExecutor = async (): Promise<CypherExecutor> => {
-  const adapter = await import('../../../../src/core/lbug/lbug-adapter.js');
+  const adapter = await import('../../../../dist/core/lbug/lbug-adapter.js');
   return (query, params = {}) => adapter.executePrepared(query, params);
 };
 

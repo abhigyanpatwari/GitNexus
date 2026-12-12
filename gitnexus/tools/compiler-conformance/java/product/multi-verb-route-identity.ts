@@ -19,10 +19,10 @@
 import assert from 'node:assert/strict';
 import { describe, it, before } from 'node:test';
 import path from 'node:path';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
-import { generateId } from '../../../../src/lib/utils.js';
-import { routeNodeKey } from '../../../../src/core/ingestion/route-extractors/route-path.js';
-import type { PipelineResult } from '../../../../src/types/pipeline.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
+import { generateId } from '../../../../dist/lib/utils.js';
+import { routeNodeKey } from '../../../../dist/core/ingestion/route-extractors/route-path.js';
+import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 
 const FIXTURE = path.resolve(
   import.meta.dirname,

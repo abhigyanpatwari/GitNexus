@@ -481,10 +481,65 @@ function uniqueInterfaceNamed(
   return exact ?? simple;
 }
 
+/** Once a substituted interface is satisfied, its method names select unique
+ * concrete declarations. Report the original contract declarations to the graph. */
+function recordInstantiatedMethods(
+  actual: MethodSet,
+  contracts: MethodSet,
+  instance: MethodSet,
+  matches: Map<SymbolDefinition, Set<SymbolDefinition>>,
+): void {
+  if (instance === contracts) return;
+  for (const [name, declarations] of contracts) {
+    const candidates = actual.get(name);
+    const method = candidates?.length === 1 ? candidates[0] : undefined;
+    if (!method) continue;
+    const selected = matches.get(method) ?? new Set<SymbolDefinition>();
+    for (const declaration of declarations) selected.add(declaration);
+    matches.set(method, selected);
+  }
+}
+
+const valueMethodsByResolution = new WeakMap<
+  ScopeResolutionIndexes['defs'],
+  DetectionIndexes['valueMethodsByStructId']
+>();
+const embeddedParentsByResolution = new WeakMap<
+  ScopeResolutionIndexes['defs'],
+  DetectionIndexes['parentStructIdsByStructId']
+>();
+
+/** Selecting a promoted field through an embedded pointer dereferences it. */
+export function goEmbedsPointer(
+  scopes: ScopeResolutionIndexes,
+  ownerId: string,
+  parentId: string,
+): boolean {
+  const parents = embeddedParentsByResolution.get(scopes.defs)?.get(ownerId);
+  return parents?.some((parent) => parent.structId === parentId && parent.asPointer) === true;
+}
+
+/** A value can call a promoted pointer method when an embedded pointer supplied it. */
+export function goValueMethodSetContains(
+  scopes: ScopeResolutionIndexes,
+  owner: SymbolDefinition,
+  method: SymbolDefinition,
+): boolean | undefined {
+  const methods = valueMethodsByResolution.get(scopes.defs)?.get(owner.nodeId);
+  if (!methods) return undefined;
+  for (const overloads of methods.values()) {
+    if (overloads.some((candidate) => candidate.nodeId === method.nodeId)) return true;
+  }
+  return false;
+}
+
 function detectGoInterfaceImplementationsFromIndexes(
   indexes: DetectionIndexes,
 ): StructuralImplementationResult {
+  valueMethodsByResolution.set(indexes.scopeIndexes.defs, indexes.valueMethodsByStructId);
+  embeddedParentsByResolution.set(indexes.scopeIndexes.defs, indexes.parentStructIdsByStructId);
   const implementations = new Map<string, GoStructuralImplementor[]>();
+  const methodImplementations = new Map<SymbolDefinition, Set<SymbolDefinition>>();
   const undecided: UndecidedSatisfaction[] = [];
   const methodSetCache = new Map<string, MutableMethodSet>();
   for (const iface of indexes.interfaces) {
@@ -524,6 +579,7 @@ function detectGoInterfaceImplementationsFromIndexes(
           if (verdict === 'undecided') undecidedStructIds.add(structId);
           continue;
         }
+        recordInstantiatedMethods(pointerSet, required, candidateSet, methodImplementations);
         // Then ask the narrower question separately — does the VALUE type satisfy?
         // This is the distinction `var x I = T{}` turns on, and it is a fact about
         // the program, not a heuristic.
@@ -556,7 +612,7 @@ function detectGoInterfaceImplementationsFromIndexes(
     }
   }
 
-  return { implementations, undecided };
+  return { implementations, undecided, methodImplementations };
 }
 
 /**

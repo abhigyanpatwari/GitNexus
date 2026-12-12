@@ -26,6 +26,7 @@ import { goMethodConfig } from '../method-extractors/configs/go.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { goVariableConfig } from '../variable-extractors/configs/go.js';
 import { resolveGoRouteHandler } from './go/route-handler.js';
+import { collectGoConstantCaptures } from './go/constant-captures.js';
 import { extractGoRouteFacts, resolveGoRouteFacts } from './go/route-facts.js';
 import { goPackageDir } from './go/package-clause.js';
 import { isGoResolutionConfigFile } from './go/resolution-config-files.js';
@@ -138,7 +139,12 @@ export const goProvider = defineLanguage({
       patterns: ['grpc.Server', 'RegisterServer', 'pb.Unimplemented'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: GO_QUERIES,
+  treeSitterQueries: `${GO_QUERIES}
+; Only a package type can own receiver methods.
+(source_file (type_declaration
+  (type_spec name: (type_identifier) @name
+    type: [(type_identifier) (qualified_type)]) @definition.class))
+`,
   typeConfig: goConfig,
   exportChecker: goExportChecker,
   callExtractor: createCallExtractor(goCallConfig),
@@ -171,6 +177,7 @@ export const goProvider = defineLanguage({
 
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitGoScopeCaptures,
+  collectCaptureSideChannel: collectGoConstantCaptures,
   cfgVisitor: createGoCfgVisitor(),
   interpretImport: interpretGoImport,
   interpretTypeBinding: interpretGoTypeBinding,

@@ -108,7 +108,7 @@ import {
   type CalleeIdCaptureCtx,
 } from '../graph-bridge/edges.js';
 import { constructionSiteReason } from './free-call-fallback.js';
-import { bindQualifiedCalleeResolver } from './imported-return-types.js';
+import { bindQualifiedCalleeResolver, typeRefLookupPurpose } from './imported-return-types.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
   foldReceiverChainPosition,
@@ -530,6 +530,27 @@ export function namespaceImportTargets(
     }
   }
   return out;
+}
+
+/** An assigned selector reads its qualifier as a value at the assignment. */
+function namespaceFilesForBinding(
+  binding: TypeRef,
+  qualifier: string,
+  namespaceTargets: ReadonlyMap<string, readonly string[]>,
+  scopes: ScopeResolutionIndexes,
+  skipEnclosingClasses?: boolean,
+): readonly string[] | undefined {
+  const files = namespaceTargets.get(qualifier);
+  if (files === undefined || typeRefLookupPurpose(binding) !== 'value') return files;
+  return isNamespaceNameShadowed(
+    qualifier,
+    binding.declaredAtScope,
+    scopes,
+    skipEnclosingClasses,
+    binding.lookupPosition,
+  )
+    ? undefined
+    : files;
 }
 
 /**
@@ -2351,6 +2372,13 @@ function emitReceiverBoundCallsInPass(
       // the end of the site loop, not here — a later case may still resolve
       // the site, and only a site that survives every case is a real drop.
       let compoundReceiverUnresolved = false;
+      const receiverTypeId = site.explicitReceiver.typeId;
+      if (receiverTypeId !== undefined) {
+        const owner = receiverTypeId === null ? undefined : scopes.defs.get(receiverTypeId);
+        if (owner) emitFoldedMember(owner, owner.qualifiedName);
+        handledSites.add(siteKey);
+        continue;
+      }
       // The punctuation test is a C-family heuristic and it is the reason
       // `repos[0].save()` is INVISIBLE in all 14 languages: a subscript receiver
       // contains neither `.` nor `(`, so this case never fired, the fold was
@@ -2982,10 +3010,25 @@ function emitReceiverBoundCallsInPass(
       // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
       // namespace chain by Case 3 / 3b first.
       const unionOwner = unionOwnerAt(typeRef, parsed.filePath, site, memberName);
-      if (typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')) {
+      const chainHead =
+        typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')
+          ? typeRef.rawName.split('.', 1)[0]
+          : undefined;
+      let bindingNamespaceFiles: readonly string[] | undefined;
+      if (typeRef !== undefined && chainHead !== undefined) {
         sourceBindingGrounded = true;
-        const [nsName, ...classNameParts] = typeRef.rawName.split('.');
-        const className = classNameParts.join('.');
+        const className = typeRef.rawName.slice(chainHead.length + 1);
+        const bindingNamespaces = namespaceTargetsAt(
+          typeRef.declaredAtScope,
+          typeRef.lookupPosition,
+        );
+        bindingNamespaceFiles = namespaceFilesForBinding(
+          typeRef,
+          chainHead,
+          bindingNamespaces,
+          scopes,
+          provider.namespaceSkipsEnclosingClasses,
+        );
         // With the chain walk the dotted type is resolved as a whole
         // (`x: mod.Outer.Inner`, `t: hub.sub.Thing`); the candidate list then
         // has one entry or none. Without it: the historical one-hop split.
@@ -2993,7 +3036,7 @@ function emitReceiverBoundCallsInPass(
           ? resolveNamespaceQualifiedClass(
               typeRef.rawName,
               typeRef.declaredAtScope,
-              namespaceTargetsAt(typeRef.declaredAtScope, typeRef.lookupPosition),
+              bindingNamespaces,
               typeRef.lookupPosition,
             )
           : undefined;
@@ -3001,7 +3044,7 @@ function emitReceiverBoundCallsInPass(
           ? chainDef3 === undefined
             ? undefined
             : [chainDef3.filePath]
-          : namespaceTargets.get(nsName);
+          : bindingNamespaceFiles;
         if (targetFiles3 !== undefined && className.length > 0) {
           let found3 = false;
           for (const targetFile3 of targetFiles3) {
@@ -3009,7 +3052,7 @@ function emitReceiverBoundCallsInPass(
               !walkChains &&
               !namespaceImportAllowsMember(
                 typeRef.declaredAtScope,
-                nsName,
+                chainHead,
                 className,
                 scopes,
                 typeRef.lookupPosition,
@@ -3099,11 +3142,7 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
-      const chainHead =
-        typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')
-          ? (typeRef.rawName.split('.', 1)[0] ?? '')
-          : undefined;
-      if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
+      if (typeRef !== undefined && chainHead !== undefined && bindingNamespaceFiles === undefined) {
         sourceBindingGrounded = true;
         // Try the plain dotted-field walk first — covers property /
         // collection-accessor shapes (`.Values`, Kotlin `.size`) and

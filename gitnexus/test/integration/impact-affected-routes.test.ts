@@ -2,9 +2,9 @@
  * `impact` upstream from a service method names the HTTP route its handler
  * serves (#3402), against a real LadybugDB.
  *
- * The seed is the shape `go-gin-route-pipeline.test.ts` proves the pipeline
- * emits for the issue's router: the handler CALLS the service, and
- * (handler)-[HANDLES_ROUTE]->Route. Before #3402 the walk stopped at the handler
+ * In the graph checked by `tools/compiler-conformance/go/product/gin-route-pipeline.ts`,
+ * the handler CALLS the service and has a HANDLES_ROUTE edge to its Route.
+ * Before #3402 the walk stopped at the handler
  * and the route never appeared; the unit test mocks the database, so this is
  * the only place the enrichment query runs against the real engine.
  */

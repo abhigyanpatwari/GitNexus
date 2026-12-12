@@ -440,6 +440,9 @@ export interface UndecidedSatisfaction {
  *  questions it could not answer. */
 export interface StructuralImplementationResult {
   readonly implementations: Map<string, readonly StructuralImplementor[]>;
+  /** Concrete methods matched to contract declarations by the provider after
+   * substituting the arguments of an observed generic interface. */
+  readonly methodImplementations?: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>>;
   readonly undecided: readonly UndecidedSatisfaction[];
 }
 
@@ -926,6 +929,14 @@ export interface ScopeResolver {
       readonly resolutionConfig?: unknown;
     },
   ) => void;
+
+  /** Refine ambiguous expressions once their imported declarations are known.
+   * Return replacements for the current resolution run; extraction snapshots stay reusable. */
+  readonly refineImportedReferences?: (
+    files: readonly ParsedFile[],
+    scopes: ScopeResolutionIndexes,
+    fileContents: ReadonlyMap<string, string>,
+  ) => ReadonlyMap<ReferenceSite, ReferenceSite>;
 
   /** Bind selected type references after workspace scopes and imports are finalized.
    * Other sites continue through the ordinary type registry. */

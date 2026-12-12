@@ -7,19 +7,19 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { before, after, describe, it } from 'node:test';
 import { getRelationships, writeFixtureRepo } from '../../../../test/helpers/resolution-graph.js';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
-import type { PipelineResult } from '../../../../src/types/pipeline.js';
-import { runtimeParseIdentity } from '../../../../test/helpers/runtime-parse-identity.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
+import type { PipelineResult } from '../../../../dist/types/pipeline.js';
+import { runtimeParseIdentity } from '../../bundled-worker.mjs';
 import {
   loadParseCache,
   pruneCache,
   saveParseCache,
   type ParseCache,
-} from '../../../../src/storage/parse-cache.js';
+} from '../../../../dist/storage/parse-cache.js';
 import {
   getDurableParsedFileDir,
   pruneAndSaveDurableParsedFileStore,
-} from '../../../../src/storage/parsedfile-store.js';
+} from '../../../../dist/storage/parsedfile-store.js';
 
 const sources = {
   'Repo.java': `import org.springframework.stereotype.Repository;

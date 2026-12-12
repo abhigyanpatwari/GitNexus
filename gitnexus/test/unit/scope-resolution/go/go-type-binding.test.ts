@@ -50,7 +50,8 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const matches = synthesizeGoTypeBindings(tree.rootNode as any);
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('sl');
-    expect(makeMatch?.['@type-binding.type']?.text).toBe('User');
+    expect(makeMatch?.['@type-binding.type']?.text).toBe('[]User');
+    expect(makeMatch && interpretGoTypeBinding(makeMatch)?.rawTypeName).toBe('User');
   });
 
   it('synthesizes make(map[K]V) type binding', () => {
@@ -59,7 +60,8 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const matches = synthesizeGoTypeBindings(tree.rootNode as any);
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('m');
-    expect(makeMatch?.['@type-binding.type']?.text).toBe('User');
+    expect(makeMatch?.['@type-binding.type']?.text).toBe('map[string]User');
+    expect(makeMatch && interpretGoTypeBinding(makeMatch)?.rawTypeName).toBe('User');
   });
 
   it('supplements qualified type constructor: pkg.Foo{}', () => {
@@ -71,7 +73,7 @@ describe('Go type binding synthesis — 7 patterns', () => {
     expect(qMatch).toBeDefined();
   });
 
-  it('prefers concrete RHS composite literal type for explicit interface var declarations', () => {
+  it('captures the interface annotation and the concrete initializer separately', () => {
     const src = `package main
 type Repository interface{ Save(User) error }
 type User struct{}
@@ -88,6 +90,54 @@ func main() {
         m['@type-binding.type']?.text === 'SqlRepository',
     );
     expect(concreteMatch).toBeDefined();
+    const annotation = matches.find(
+      (m) => m['@type-binding.assignment'] && m['@type-binding.name']?.text === 'repo',
+    );
+    expect(annotation && interpretGoTypeBinding(annotation)).toEqual({
+      boundName: 'repo',
+      rawTypeName: 'Repository',
+      source: 'annotation',
+    });
+  });
+
+  it('preserves pkg.Type qualifier for var-spec composite literal constructors', () => {
+    const src = `package main
+func main() {
+  var saver api.Saver = store.GoodStore{}
+  _ = saver
+}`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const qMatch = matches.find(
+      (m) =>
+        m['@type-binding.constructor'] !== undefined &&
+        m['@type-binding.name']?.text === 'saver' &&
+        m['@type-binding.type']?.text === 'store.GoodStore',
+    );
+    expect(qMatch).toBeDefined();
+    if (!qMatch) return;
+    expect(interpretGoTypeBinding(qMatch)).toEqual({
+      boundName: 'saver',
+      rawTypeName: 'GoodStore',
+      source: 'constructor-inferred',
+    });
+  });
+
+  it('synthesizes member-access bindings for short var and untyped var selector chains', () => {
+    const src = `package main
+func main() {
+  addr := user.Address
+  var city = user.Address.City
+  _ = addr
+  _ = city
+}`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const memberBindings = matches
+      .filter((m) => m['@type-binding.member-access'] !== undefined)
+      .map((m) => interpretGoTypeBinding(m));
+    expect(memberBindings).toEqual([
+      { boundName: 'city', rawTypeName: 'user.Address.City', source: 'assignment-inferred' },
+      { boundName: 'addr', rawTypeName: 'user.Address', source: 'assignment-inferred' },
+    ]);
   });
 
   it('supplements generic type constructor: Box[User]{}', () => {

@@ -65,6 +65,12 @@ const GO_SCOPE_QUERY = `
   (type_spec name: (type_identifier) @declaration.name
     type: (interface_type)) @declaration.interface)
 
+;; A package type defined from a named type has its own method set. Its
+;; type_spec declares the owner without opening a class-body scope.
+(source_file (type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: [(type_identifier) (qualified_type)] @declaration.field-type) @declaration.class))
+
 ;; Declarations — function
 (function_declaration
   name: (identifier) @declaration.name) @declaration.function
@@ -128,14 +134,14 @@ const GO_SCOPE_QUERY = `
   parameters: (parameter_list
     (parameter_declaration
       name: (identifier) @type-binding.name
-      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (struct_type) (generic_type)] @type-binding.type))) @type-binding.parameter
 
 (method_declaration
   name: (field_identifier) @_fn_name
   parameters: (parameter_list
     (parameter_declaration
       name: (identifier) @type-binding.name
-      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (generic_type)] @type-binding.type))) @type-binding.parameter
+      type: [(type_identifier) (qualified_type) (pointer_type) (slice_type) (map_type) (channel_type) (array_type) (function_type) (interface_type) (struct_type) (generic_type)] @type-binding.type))) @type-binding.parameter
 
 ;; Type bindings — constructor-inferred (:= T{})
 (short_var_declaration
@@ -172,6 +178,12 @@ const GO_SCOPE_QUERY = `
   (var_spec
     name: (identifier) @type-binding.name
     type: (_) @type-binding.type)) @type-binding.assignment
+
+;; Every identifier directly under const_spec shares its explicit type. The
+;; grammar labels only the first identifier of a comma-separated list as name.
+(const_spec
+  (identifier) @type-binding.name
+  type: (_) @type-binding.type) @type-binding.assignment
 
 ;; Type bindings — call-return inference (:= Func(args))
 (short_var_declaration

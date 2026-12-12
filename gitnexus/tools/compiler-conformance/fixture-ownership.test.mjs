@@ -318,3 +318,48 @@ test('follows a local writer and rename fixture factory while leaving virtual ma
     ['stage', 'rename'],
   );
 });
+
+test('finds Go compiler projects through aliased resolver roots and path operations', () => {
+  const source = `
+    import { readFile as read } from 'node:fs/promises';
+    import { join } from 'node:path';
+    import { FIXTURES as roots, CROSS_FILE_FIXTURES as cross } from './resolvers/helpers.js';
+    import { runPipelineFromRepo as analyze } from '../pipeline.js';
+    analyze(join(roots, 'go-qualified-base'));
+    analyze(join(cross, 'go-cross-file'));
+    read('fixtures/compiler-conformance/go-promoted-methods/main.go');
+  `;
+  const calls = fixtureUses('go', source, 'integration/shared.test.ts');
+  assert.deepEqual(
+    calls.filter(({ method }) => method !== 'join').map(({ method, path }) => [method, path]),
+    [
+      ['runPipelineFromRepo', 'fixtures/lang-resolution/go-qualified-base'],
+      ['runPipelineFromRepo', 'fixtures/cross-file-binding/go-cross-file'],
+      ['readFile', 'fixtures/compiler-conformance/go-promoted-methods/main.go'],
+    ],
+  );
+});
+
+test('requires Go resolver source maps and local fixture writers to live in conformance', () => {
+  const source = `
+    import fs from 'node:fs';
+    import { writeFixtureRepo as write } from './helpers.js';
+    const files = { 'api/api.go': ['package api', 'func Lookup() {}'].join('\\n') };
+    write(dir, { ...files });
+    function stage(name) { fs.writeFileSync(name, 'package main'); }
+    stage('main.go');
+  `;
+  const uses = fixtureUses('go', source, 'integration/resolvers/selector.test.ts');
+  assert.deepEqual(
+    uses.map(({ method, path }) => [method, path]),
+    [
+      ['writeFixtureRepo', 'api/api.go'],
+      ['stage', 'main.go'],
+    ],
+  );
+  const outsideResolver = fixtureUses('go', source, 'unit/scope-resolution/go/captures.test.ts');
+  assert.deepEqual(
+    outsideResolver.map(({ method, path }) => [method, path]),
+    [['writeFixtureRepo', 'api/api.go']],
+  );
+});

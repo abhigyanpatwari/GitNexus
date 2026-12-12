@@ -1,0 +1,92 @@
+import type { ParsedFile, ReferenceSite, Scope, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { isNamespaceNameShadowed } from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { isExportedGoName } from './name-fallback-visibility.js';
+import {
+  goDerivedConstant,
+  prepareGoConstantBindings,
+  type GoConstantFileEvidence,
+} from './constant-bindings.js';
+import { goNamespaceFilesAreUnique } from './declaration-packages.js';
+import { namespaceTargets } from './namespace-mirror.js';
+import { createGoTypeConversionRefiner, findGoPackageDeclaration } from './type-conversions.js';
+
+type Modules = ReadonlyMap<string, Scope>;
+
+function moduleScopes(files: readonly ParsedFile[], indexes: ScopeResolutionIndexes): Modules {
+  const modules = new Map<string, Scope>();
+  for (const file of files) {
+    modules.set(file.filePath, indexes.scopeTree.getScope(file.moduleScope));
+  }
+  return modules;
+}
+
+function constantReceiver(
+  site: ReferenceSite,
+  targets: ReadonlyMap<string, ReadonlySet<string>>,
+  modules: Modules,
+  indexes: ScopeResolutionIndexes,
+): ReferenceSite | undefined {
+  if (site.kind !== 'call' || !site.explicitReceiver) return undefined;
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (chain?.steps.length !== 1 || chain.truncated) return undefined;
+  const step = chain.steps[0];
+  if (step.kind !== 'field' || !isExportedGoName(step.name)) return undefined;
+  const files = targets.get(chain.baseReceiverName);
+  if (
+    !files ||
+    isNamespaceNameShadowed(chain.baseReceiverName, site.inScope, indexes, false, site.atRange)
+  ) {
+    return undefined;
+  }
+  const unique = goNamespaceFilesAreUnique(indexes, files);
+  const def = unique ? findGoPackageDeclaration(step.name, files, modules) : undefined;
+  if (!unique || def?.type === 'Class') {
+    // An ambiguous qualifier or a type method expression supplies no implicit receiver.
+    return { ...site, explicitReceiver: { ...site.explicitReceiver, typeId: null } };
+  }
+  const owner = def?.type === 'Const' ? goDerivedConstant(indexes, def)?.owner : undefined;
+  if (!owner) return undefined;
+  return {
+    ...site,
+    explicitReceiver: { ...site.explicitReceiver, typeId: owner.nodeId, addressable: false },
+  };
+}
+
+/** A package selector can denote a constant, a conversion type, or a function.
+ * Classify it after import linking so local variables and other packages cannot supply its meaning. */
+export function refineGoImportedReferences(
+  parsedFiles: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  fileContents: ReadonlyMap<string, string>,
+): ReadonlyMap<ReferenceSite, ReferenceSite> {
+  const modules = moduleScopes(parsedFiles, indexes);
+  const refineConversions = createGoTypeConversionRefiner(indexes, modules, fileContents);
+  const replacements = new Map<ReferenceSite, ReferenceSite>();
+  const evidence = new Map<string, GoConstantFileEvidence>();
+  for (const file of parsedFiles) {
+    const module = modules.get(file.filePath);
+    const namespaces = namespaceTargets(module, indexes);
+    const conversions = new Map<string, SymbolDefinition>();
+    evidence.set(file.filePath, { namespaces, conversions });
+    for (const [site, converted] of refineConversions(
+      file.filePath,
+      file.referenceSites,
+      namespaces,
+      conversions,
+    )) {
+      replacements.set(site, converted);
+    }
+  }
+  prepareGoConstantBindings(parsedFiles, modules, indexes, fileContents, evidence);
+  for (const file of parsedFiles) {
+    const targets = evidence.get(file.filePath).namespaces;
+    if (targets.size === 0) continue;
+    for (const site of file.referenceSites) {
+      const typed = constantReceiver(site, targets, modules, indexes);
+      if (typed) replacements.set(site, typed);
+    }
+  }
+  return replacements;
+}

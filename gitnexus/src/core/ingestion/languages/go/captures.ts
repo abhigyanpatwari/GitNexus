@@ -8,8 +8,10 @@ import {
 import { getGoParser, getGoScopeQuery } from './query.js';
 import { recordGoCacheHit, recordGoCacheMiss } from './cache-stats.js';
 import { computeGoCallArity, computeGoDeclarationArity } from './arity-metadata.js';
+import { recordGoConstantCaptures } from './constant-captures.js';
 import { splitGoImportStatement } from './import-decomposer.js';
 import { synthesizeGoReceiverBinding } from './receiver-binding.js';
+import { addGoTypeNameClaims, goFunctionTypeNameClaims } from './local-type-claims.js';
 import { synthesizeGoTypeBindings, extractSimpleTypeNameText } from './type-binding.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -153,6 +155,8 @@ export function emitGoScopeCaptures(
       }
     }
 
+    addGoTypeNameClaims(grouped, nodeMap['@scope.module'] ?? nodeMap['@scope.block']);
+
     if (grouped['@scope.function'] !== undefined) {
       // @scope.function captures function_declaration | method_declaration |
       // func_literal. The original looked for a function_declaration or
@@ -165,6 +169,8 @@ export function emitGoScopeCaptures(
           ? scopeNode
           : null;
       if (fnNode !== null) {
+        const claims = goFunctionTypeNameClaims(fnNode);
+        if (claims) grouped[claims.name] = claims;
         const receiver = synthesizeGoReceiverBinding(fnNode);
         if (receiver !== null) out.push(receiver);
       }
@@ -280,6 +286,7 @@ export function emitGoScopeCaptures(
   }
 
   // Layer on type-binding synthesis (new/make/qualified composite literal)
+  recordGoConstantCaptures(_filePath, tree.rootNode);
   const synthesized = synthesizeGoTypeBindings(tree.rootNode);
   out.push(...synthesized);
 
@@ -343,17 +350,8 @@ export function emitGoScopeCaptures(
  *     unnamed token, so `field_declaration.type` already points at the inner
  *     shape above; no `pointer_type` unwrap is needed in this grammar version.
  *
- * The captured `@reference.name` is reduced to its bare simple identifier so the
- * V1 simple-name `findClassBindingInScope` contract keeps holding — `pkg.Base`
- * → `Base`, `Box[T]` → `Box`. {@link goEmbedBaseNameNode} returns the node whose
- * `.text` EQUALS `normalizeSupertypeName(base)` for every shape (verified by
- * real-parse), so this synth stays at parity with the legacy leg's reduction.
- * For a bare `type_identifier` it returns the same node, keeping the simple-base
- * path byte-identical.
- *
- * The EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved
- * target's symbol kind (`preEmitInheritanceEdges`): an embedded struct resolves
- * to EXTENDS, an embedded interface to IMPLEMENTS.
+ * The captured name retains its package qualifier and omits type arguments.
+ * Thus an embed of foreign.T[int] cannot select a same-named local T.
  */
 function synthesizeGoInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
   const out: CaptureMatch[] = [];
@@ -398,8 +396,7 @@ function synthesizeGoInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
 
 /**
  * Emit one `@reference.inherits` / `@reference.name` match for a Go embed base
- * node, reducing the name to its bare simple identifier. No-ops when `baseNode`
- * is null or not one of the embed shapes.
+ * node when it names a type supported by the grammar.
  */
 function emitGoEmbedInheritance(
   baseNode: SyntaxNode | null,
@@ -409,34 +406,22 @@ function emitGoEmbedInheritance(
   if (baseNode === null) return;
   const nameNode = goEmbedBaseNameNode(baseNode);
   if (nameNode === null) return;
+  const qualified = nameNode.type === 'qualified_type';
   out.push({
     '@reference.inherits': nodeToCapture('@reference.inherits', baseNode),
     '@reference.name': nodeToCapture('@reference.name', nameNode),
+    ...(qualified
+      ? { '@reference.qualified-name': nodeToCapture('@reference.qualified-name', nameNode) }
+      : {}),
     // Added ONLY for the pointer form, so a value embed's capture set is
     // byte-identical to what it was before this marker existed.
     ...(embeddedAsPointer ? { '@reference.embedded-pointer': EMBEDDED_POINTER_MARKER } : {}),
   });
 }
 
-/**
- * Reduce a Go embed base node to its trailing bare `type_identifier`, matching
- * the node shapes the legacy heritage query accepted (`goHeritageShapes`) and
- * the reduction `normalizeSupertypeName` performs (verified by real-parse to
- * yield an identical `.text` for each shape):
- *   - `type_identifier`                          → the node itself (`Base`)
- *   - `qualified_type` name: (type_identifier)   → the trailing `name:` id
- *                                                  (`pkg.Base` → `Base`)
- *   - `generic_type` type: <any of the above>    → recurse into `type:`
- *                                                  (`Box[T]` → `Box`)
- * Any other node type returns null (no edge), keeping this emitter at parity
- * with the legacy leg.
- */
+/** Retain the qualifier of an embedded type and strip its type arguments. */
 function goEmbedBaseNameNode(node: SyntaxNode): SyntaxNode | null {
-  if (node.type === 'type_identifier') return node;
-  if (node.type === 'qualified_type') {
-    const name = node.childForFieldName('name');
-    return name !== null ? goEmbedBaseNameNode(name) : null;
-  }
+  if (node.type === 'type_identifier' || node.type === 'qualified_type') return node;
   if (node.type === 'generic_type') {
     const inner = node.childForFieldName('type');
     return inner !== null ? goEmbedBaseNameNode(inner) : null;

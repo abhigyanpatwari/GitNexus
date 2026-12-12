@@ -31,7 +31,11 @@ execFileSync(
   ],
   {
     stdio: 'inherit',
-    env: { ...process.env, GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(files) },
+    env: {
+      ...process.env,
+      GITNEXUS_E2E_CLI: 'dist',
+      GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(files),
+    },
   },
 );
 if (platform) {

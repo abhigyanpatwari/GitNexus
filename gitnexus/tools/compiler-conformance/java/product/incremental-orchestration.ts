@@ -305,7 +305,7 @@ it(
   async () => {
     const repo = await setupJavaEnumHeritageIncrementalRepo();
     try {
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
       const { storagePath } = getStoragePaths(repo.dbPath);
       const meta = await loadMeta(storagePath);
@@ -347,7 +347,7 @@ it(
     const repo = await setupSpringBeanIncrementalRepo();
     try {
       process.env.GITNEXUS_SPRING_VENDOR_PREFIXES = 'Win';
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
       const { storagePath } = getStoragePaths(repo.dbPath);
       assert.equal((await loadMeta(storagePath))?.springVendorPrefixes, springVendorPrefixesKey());
@@ -383,7 +383,7 @@ it(
   async () => {
     const repo = await setupSpringAopIncrementalRepo();
     try {
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
       const firstSnapshot = await readSpringAopSnapshot(repo.dbPath);
       assertSpringAopSnapshotShape(firstSnapshot, 'first');
@@ -462,7 +462,7 @@ it(
   async () => {
     const repo = await setupSpringBeanIncrementalRepo();
     try {
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
       assert.deepEqual(await readWildcardServiceAnnotations(repo.dbPath), [SPRING_SERVICE]);
 
@@ -490,7 +490,7 @@ it(
   async () => {
     const repo = await setupSpringBeanFactoryIncrementalRepo();
     try {
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
       assert.equal(await countSpringBeanFactoryDeclarations(repo.dbPath), 1);
 
@@ -526,7 +526,7 @@ it(
       );
       gitCommitAll(repo.dbPath, 'add java di fixture');
 
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
 
       // Full index: Consumer.foos fans out to the two IFoo implementers.
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
@@ -581,7 +581,7 @@ it(
       );
       gitCommitAll(repo.dbPath, 'add auto configuration metadata');
 
-      const { runFullAnalysis } = await import('../../../../src/core/run-analyze.js');
+      const { runFullAnalysis } = await import('../../../../dist/core/run-analyze.js');
       await runFullAnalysis(repo.dbPath, { skipAgentsMd: true }, { onProgress: () => {} });
       assert.equal(await countSpringAutoConfigurationDeclarations(repo.dbPath), 1);
       assert.equal(await countSpringAutoConfigurationSyntheticClasses(repo.dbPath), 1);
