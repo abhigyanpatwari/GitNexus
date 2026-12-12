@@ -18,7 +18,7 @@ function allowsBoundIndex(
   array: ReturnType<typeof swiftIndexedArraySpelling>,
   unwraps: number,
 ): boolean {
-  if (!array) return true;
+  if (!array) return array !== null;
   if (unwraps < array.required || unwraps > array.depth) return false;
   const element = swiftOptionalSpelling(array.element);
   return (
@@ -141,5 +141,5 @@ export function swiftOptionalIndexAllowed(subscript: SyntaxNode): boolean {
   }
   if (base?.type !== 'simple_identifier') return true;
   const array = visibleArray(subscript, base);
-  return array !== null && allowsBoundIndex(subscript, array, unwraps);
+  return allowsBoundIndex(subscript, array, unwraps);
 }

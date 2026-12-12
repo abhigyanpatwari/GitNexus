@@ -64,6 +64,17 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ['[Int]???', '(items!)![0]', false],
       ['[Int]?', '(items!)![0]', false],
       ['Optional<Optional<[Int]>>', 'items?[0]', false],
+      ['[() -> Item?]', 'items[0]', true],
+      ['[(Int) async throws -> Item?]', 'items[0]', true],
+      ['[() -> () -> Item?]', 'items[0]', true],
+      ['[(() -> Item?)?]', 'items[0]', false],
+      ['[Optional<() -> Item?>]', 'items[0]', false],
+      ['[() -> Item?]?', 'items[0]', false],
+      ['[() -> Item?]?', 'items?[0]', true],
+      ['[Int: Other]', 'items[0]', false],
+      ['[Int: Other]?', 'items?[0]', false],
+      ['[[Int: Other]]', 'items[0]', true],
+      ['[(id: Int, name: String)]', 'items[0]', true],
     ] as const)('checks the optional container %s at %s', (type, access, allowed) => {
       const source = `func read(_ items: ${type}) { _ = ${access} }`;
       const root = getSwiftParser().parse(source).rootNode;
@@ -105,6 +116,9 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
 
     it.each([
       ['let items: [Int: Other] = [:]', 'items[0]', false],
+      ['let dict: [Int: Other] = [:]', 'dict[0]', false],
+      ['let dict: Optional<[Int: Other]> = nil', 'dict?[0]', false],
+      ['', 'self.lookup[0]', false],
       ['let items: [Other] = []', 'items[0]', true],
       ['let items: ([Other]) = []', 'items[0]', true],
       ['let items: ([Other], Int) = ([], 1)', 'items[0]', false],
@@ -124,6 +138,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
     ] as const)('checks the visible array for %s before %s', (declaration, access, allowed) => {
       const source = `struct Host {
         var rows: [Guest]?
+        var lookup: [Int: Other]
         func read(_ items: [Guest], other: Other) {
           ${declaration}
           _ = ${access}

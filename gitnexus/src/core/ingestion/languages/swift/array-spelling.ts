@@ -8,6 +8,21 @@ export interface SwiftArraySpelling {
   readonly optionalHead?: 'Optional' | 'Swift';
 }
 
+/** In () -> T? the suffix belongs to the result. An arrow inside a grouped
+ * function, collection or type argument does not determine the outer type. */
+function hasOuterFunctionArrow(text: string): boolean {
+  if (!text.includes('->')) return false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '>' && text[i - 1] === '-') {
+      if (depth === 0) return true;
+    } else if (c === '(' || c === '[' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '>') depth--;
+  }
+  return false;
+}
+
 export function swiftOptionalSpelling(type: string):
   | {
       wrapped: string;
@@ -16,6 +31,7 @@ export function swiftOptionalSpelling(type: string):
     }
   | undefined {
   const text = type.trim();
+  if (hasOuterFunctionArrow(text)) return undefined;
   if (text.endsWith('?') || text.endsWith('!')) {
     return { wrapped: text.slice(0, -1).trimEnd(), optional: text.endsWith('?') };
   }
@@ -27,14 +43,15 @@ export function swiftOptionalSpelling(type: string):
 
 /** `[T]` as a whole. A colon directly inside the outer brackets makes a dictionary
  * (`[K: V]`), and a bracket that closes before the end is only the first of two types
- * (`[A] -> [B]`); a colon in a nested type (`[[K: V]]`, `[(name: A)]`) is part of the element. */
-function isBracketArray(type: string): boolean {
-  if (!type.startsWith('[') || !type.endsWith(']')) return false;
+ * (`[A] -> [B]`); a colon in a nested type (`[[K: V]]`, `[(name: A)]`) is part of the element.
+ * Return false only for a dictionary and undefined for other spellings. */
+function isBracketArray(type: string): boolean | undefined {
+  if (!type.startsWith('[') || !type.endsWith(']')) return undefined;
   let depth = 0;
   let closed = false;
   let previous = '';
   for (const char of type) {
-    if (closed) return false;
+    if (closed) return undefined;
     if (char === ':' && depth === 1) return false;
     if (char === '[' || char === '(' || char === '<') depth++;
     // The `>` of `->` does not close an angle bracket.
@@ -42,7 +59,7 @@ function isBracketArray(type: string): boolean {
     closed = depth === 0;
     previous = char;
   }
-  return closed;
+  return closed || undefined;
 }
 
 export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined {
@@ -65,7 +82,8 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
 }
 
 /** Indexing can explicitly unwrap several layers. Preserve the name used for
- * workspace lookup and decline a mix of qualified and bare wrapper names. */
+ * workspace lookup and decline a mix of qualified and bare wrapper names.
+ * A dictionary (null) rules out an array even when its keys are integers. */
 export function swiftIndexedArraySpelling(type: string) {
   let text = type;
   let depth = 0;
@@ -80,6 +98,7 @@ export function swiftIndexedArraySpelling(type: string) {
   }
   const array = swiftArraySpelling(text);
   if (array) return { ...array, optionalHead, optional: required > 0, depth, required };
+  if (isBracketArray(text.trim()) === false) return null;
 }
 
 export function mentionsSwiftTypeParameter(raw: string, names: ReadonlySet<string>): boolean {
