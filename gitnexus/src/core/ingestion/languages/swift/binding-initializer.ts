@@ -101,16 +101,15 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
 
 const UNTYPED_BINDERS = new Set(['for_statement', 'switch_entry', 'catch_block']);
 
-/** The element type of `for name in name`: the parameter's own elements, when it has a
- * written bracket-array type. Any other loop is typed by what it iterates, which is
- * not read here. */
+/** Resolve the collection where it is evaluated, outside the loop binding.
+ * In `for xs in other`, the element comes from `other` even when a parameter is named `xs`. */
 function loopElementType(loop: SyntaxNode, name: string): WrittenType | undefined {
   if (loop.type !== 'for_statement') return undefined;
   const item = loop.childForFieldName('item');
   const sequence = loop.childForFieldName('collection');
   const bare =
     item?.childForFieldName('bound_identifier')?.text === name && item.namedChildCount === 1;
-  if (!bare || sequence?.type !== 'simple_identifier' || sequence.text !== name) return undefined;
+  if (!bare || sequence?.type !== 'simple_identifier') return undefined;
   const array = swiftArraySpelling(swiftInitializerType(sequence)?.text ?? '');
   return array && !array.arrayHead && !array.optional ? { text: array.element } : undefined;
 }

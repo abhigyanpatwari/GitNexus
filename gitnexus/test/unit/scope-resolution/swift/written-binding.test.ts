@@ -75,6 +75,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
     it.each([
       ['[Item]??', 'xs!![0].marker()', true],
       ['[Item]??', 'xs??[0].marker()', true],
+      ['[Item]??', 'xs??[0].marker() ?? "empty"', true],
+      ['[Item]??', 'xs ?? [0].marker() ?? nil', false],
       ['Array<Item>??', 'xs!?[0].marker()', true],
       ['Optional<Optional<[Item]>>', 'xs!![0].marker()', true],
       ['[Item]??', 'xs ?? [0].marker()', false],
@@ -208,6 +210,18 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       expect(initializer('func probe(_ value: Any) { let cast = value as? [Int]? }', 'cast')).toBe(
         '[Int]??',
       );
+    });
+
+    it.each([
+      ['', 'String?'],
+      ['let other: [[Bool]] = []', 'Bool?'],
+      ['let other = makeGroups()', undefined],
+    ])('types a loop from the visible collection after %s', (declaration, expected) => {
+      const source = `func probe(_ xs: [[Int]], _ other: [[String]]) {
+        ${declaration}
+        for xs in other { let first = xs.first }
+      }`;
+      expect(initializer(source, 'first')).toBe(expected);
     });
 
     it('uses the tuple component of the local declaration that shadows an array parameter', () => {

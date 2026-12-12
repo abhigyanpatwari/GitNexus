@@ -106,12 +106,21 @@ function visibleArray(site: SyntaxNode, base: SyntaxNode) {
 }
 
 /** The Swift grammar parses xs!![0].f() as an infix expression with an
- * array literal on its right. Only contiguous unwraps on a known binding
- * can recover an index. In particular, xs ?? [0].f() is nil coalescing. */
+ * array literal on its right. Swift lexes each left-bound '?' as a single
+ * postfix token before looking for binary operators. Thus xs??[0] chains
+ * twice, while xs ?? [0].f() uses nil coalescing. See repeated-index.swift. */
 export function swiftRepeatedIndexBase(literal: SyntaxNode): string | undefined {
   const call = literal.parent?.parent;
   if (call?.type !== 'call_expression' || call.startIndex !== literal.startIndex) return;
-  const operator = call.previousSibling;
+  // With a trailing fallback (`xs??[0].f() ?? value`), the grammar groups
+  // the literal-based call and its fallback as a single right operand.
+  let operand = call;
+  while (
+    operand.parent?.type === 'nil_coalescing_expression' &&
+    operand.parent.startIndex === literal.startIndex
+  )
+    operand = operand.parent;
+  const operator = operand.previousSibling;
   const base = operator?.previousSibling;
   if (!operator || base?.type !== 'simple_identifier' || !/^[?!]{2,}$/.test(operator.text)) return;
   if (base.endIndex !== operator.startIndex || operator.endIndex !== literal.startIndex) return;
