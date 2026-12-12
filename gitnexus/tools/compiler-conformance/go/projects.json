@@ -82,6 +82,7 @@
     "go-selector-addressability-claims": 40,
     "go-selector-promotion": 26,
     "go-selector-rejections": 3,
+    "go-signature-aliases": 6,
     "go-split-method-owner": 2,
     "go-struct-literals": 2,
     "go-struct-map-key": 7,

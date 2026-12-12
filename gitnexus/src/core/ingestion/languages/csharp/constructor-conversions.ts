@@ -145,11 +145,22 @@ function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefi
     const actual = types.nativeIntegerType ? types.nativeIntegerType(name, owner) : name;
     return actual ? builtin(actual) : { name, category: 'unknown' };
   }
+  return collectionOrUnknown(name, types, owner);
+}
+
+function collectionOrUnknown(
+  name: string,
+  types: ConstructorTypeContext,
+  owner?: SymbolDefinition,
+): Operand {
   const collection = types.collectionTypeOf?.(name, owner);
   if (!collection)
     return types.isBuiltinType?.(name, frameworkGuid, owner)
       ? builtin(frameworkGuid)
       : { name, category: 'unknown' };
+  // A using alias can name an array directly. Compare its element and rank
+  // with the same rules that apply when the brackets appear at the call.
+  if (csharpArraySuffix(collection.path)) return constructorOperand(collection.path, types, owner);
   const item = collection.path.endsWith('`1')
     ? constructorOperand(collection.argument ?? '', types, owner)
     : undefined;

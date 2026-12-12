@@ -125,11 +125,23 @@ export const cScopeResolver: ScopeResolver = {
       purpose: 'value',
       callee: true,
     });
-    if (
-      !candidates.length ||
-      candidates.some((def) => cArityCompatibility(def, site) !== 'incompatible')
-    )
-      return;
+    // The binding list also includes definitions later in this file.
+    // An old-style declaration leaves arity open only until a prototype
+    // becomes visible. It cannot relax an earlier prototype.
+    const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+    const call = site.atRange;
+    const conflict = candidates.some((def) => {
+      const name = def.nameRange;
+      if (
+        name &&
+        def.filePath === file &&
+        (name.startLine > call.startLine ||
+          (name.startLine === call.startLine && name.startCol > call.startCol))
+      )
+        return false;
+      return cArityCompatibility(def, site) === 'incompatible';
+    });
+    if (!conflict) return;
     return {
       kind: 'inapplicable',
       detail: 'c-prototype-arity',

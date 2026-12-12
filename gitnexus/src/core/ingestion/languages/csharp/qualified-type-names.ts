@@ -1,5 +1,5 @@
 import type { NullableConstraints } from './nullable-heritage.js';
-import { frameworkCollectionMember } from './constructor-collections.js';
+import { frameworkCollectionMember, stringInterfaces } from './constructor-collections.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ConstructorTypeContext } from './constructor-conversions.js';
 import { selectImportedConstructor, selectLiteralMethod } from './constructor-overload.js';
@@ -255,15 +255,6 @@ const arrayCollections = new Set([
   'System.Collections.IEnumerable',
   'System.Collections.ICollection',
   'System.Collections.IList',
-]);
-const stringInterfaces = new Map([
-  ['System.IComparable', ''],
-  ['System.IConvertible', ''],
-  ['System.ICloneable', ''],
-  ['System.Collections.IEnumerable', ''],
-  ['System.IComparable`1', 'string'],
-  ['System.IEquatable`1', 'string'],
-  ['System.Collections.Generic.IEnumerable`1', 'char'],
 ]);
 const frameworkPrimitives: Compilation = {
   owner: undefined,
@@ -768,6 +759,8 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 
 /** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
 class CsharpConstructorNames {
+  /** A negative prefilter only. Lexical and compilation lookup decide which alias is visible. */
+  readonly aliasNames: ReadonlySet<string>;
   /** A nested type can also be inherited; a namespace-only test cannot disprove its visibility. */
   readonly topLevelTypes = new Set<string>();
   readonly missingSources = new Set<Project>();
@@ -794,6 +787,13 @@ class CsharpConstructorNames {
   ) {
     this.unknownMembership = projects?.opaque === true;
     this.sourcesUnknown = this.collectMissingSources(files, config);
+    this.aliasNames = new Set(
+      files.flatMap((file) =>
+        file.parsedImports
+          .filter((imp) => imp.kind === 'alias')
+          .map((imp) => canonicalName(imp.localName)),
+      ),
+    );
     for (const file of files) {
       const scopes = new Set(csharpNameScopes(file).values());
       this.files.set(file.filePath, file);
@@ -1030,6 +1030,15 @@ class CsharpConstructorNames {
     const raw = directive.writtenTarget ?? directive.targetRaw;
     if (directive.kind === 'alias' && isCsharpReservedTypeKeyword(raw))
       return { path: raw, space: this.space(owner), predefinedType: raw };
+    // An array has no named declaration to find. Only carry the written
+    // element and ranks to another scope when the spelling is portable.
+    if (
+      space?.includeFrameworkCollections &&
+      directive.kind === 'alias' &&
+      csharpArraySuffix(raw) &&
+      stableType(raw)
+    )
+      return { path: raw, space, frameworkCollection: true };
     return this.lookup(raw, scope, owner, true, undefined, space);
   }
 
@@ -1096,13 +1105,18 @@ class CsharpConstructorNames {
   ): boolean {
     if (hasRealArgument(call)) return true;
     return (
-      call?.site.argumentTypes?.some((type) => {
-        if (csharpArraySuffix(type)) return true;
-        if (!type.includes('<')) return false;
-        const identity = this.frameworkIdentity(type, start);
-        return identity
-          ? arrayInterfaces.has(identity)
-          : this.frameworkBinding(type, start, frameworkLists) === listDefinition;
+      call?.site.argumentTypes?.some((type) => this.constructorCollection(type, start)) ?? false
+    );
+  }
+
+  private constructorCollection(type: string, start: NameScope): boolean {
+    if (csharpArraySuffix(type)) return true;
+    const name = type.endsWith('?') ? type.slice(0, -1).trimEnd() : type;
+    if (!name.includes('<') && !this.aliasNames.has(canonicalName(name))) return false;
+    return (
+      this.knownOwners(start.file)?.some((owner) => {
+        const space = { ...this.space(owner), includeFrameworkCollections: true };
+        return this.lookup(name, start, owner, false, undefined, space)?.frameworkCollection;
       }) ?? false
     );
   }
@@ -2661,15 +2675,6 @@ export function createCsharpInvocationTypeNames(
   const names = new CsharpConstructorNames(files, projects, config, true);
   const owners = new Map<string, NameScope>();
   const parsed = new Map(files.map((file) => [file.filePath, file]));
-  // A negative prefilter only. The declaring scope and compilation decide
-  // whether an alias actually owns this receiver spelling.
-  const aliasNames = new Set(
-    files.flatMap((file) =>
-      file.parsedImports
-        .filter((imp) => imp.kind === 'alias')
-        .map((imp) => canonicalName(imp.localName)),
-    ),
-  );
   const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
   const genericNames = new Set<string>();
   for (const file of files) {
@@ -2775,7 +2780,7 @@ export function createCsharpInvocationTypeNames(
     },
     receiverAlias(filePath: string, id: ScopeId, raw: string) {
       const name = canonicalName(raw);
-      if (!aliasNames.has(name)) return undefined;
+      if (!names.aliasNames.has(name)) return undefined;
       const file = parsed.get(filePath);
       const scope = file && csharpNameScopes(file).get(id);
       if (!scope || !visibleTypeAlias(scope, name, names.globalUsings(filePath, 'alias')))

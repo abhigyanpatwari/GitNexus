@@ -8,7 +8,13 @@ public class Target {
   public void ByParameter(string value) => Pick(value);
 }
 
+public record class TextRow;
+public record struct NumberRow;
 public class Arrays {
+  public void Inspect(object[] rows) {}
+  public void Inspect(object rows) {}
+  public void References(TextRow[] rows) => Inspect(rows);
+  public void Values(NumberRow[] rows) => Inspect(rows);
   public void TakeList(IList<object> values) {}
   public void TakeCollection(ICollection<object> values) {}
   public void TakeRows(object[][] rows) {}

@@ -241,7 +241,7 @@ export function csharpIndexMemberDeclaration(
   receiver: string,
   member: string,
   ctx: Context,
-): SymbolDefinition | undefined {
+): { definition: SymbolDefinition; body: Scope } | undefined {
   const { inScope, atRange } = ctx.useSite;
   const claim = lookupNameClaim(inScope, receiver, ctx.indexes, {
     purpose: 'value',
@@ -259,10 +259,30 @@ export function csharpIndexMemberDeclaration(
   const body = ctx.indexes.scopeTree.getScope(
     makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' }),
   );
-  const fields = body?.ownedDefs.filter(
+  if (!body) return;
+  // The C# query captures both field declarators and properties as Property.
+  const fields = body.ownedDefs.filter(
     (def) => def.type === 'Property' && def.qualifiedName?.split('.').at(-1) === member,
   );
-  if (fields?.length === 1) return fields[0];
+  if (fields.length === 1) return { definition: fields[0], body };
+}
+
+/** A member's enum name binds in its declaring class, even when the caller
+ * has another type of the same name. */
+function memberEnumeration(marker: string, ctx: Context): SymbolDefinition | undefined {
+  if (!marker.startsWith('<member>.')) return;
+  const [receiver, member, extra] = marker.slice('<member>.'.length).split('.');
+  if (!member || extra !== undefined) return;
+  const field = csharpIndexMemberDeclaration(receiver, member, ctx);
+  const binding = field?.body.typeBindings.get(member);
+  if (!field || !binding) return;
+  const type = typeAt(
+    binding.declaredSpelling ?? binding.rawName,
+    binding.declaredAtScope ?? field.body.id,
+    ctx,
+    binding.lookupPosition ?? field.definition.nameRange,
+  );
+  return type?.type === 'Enum' ? type : undefined;
 }
 
 /** A nominal source can supply a conversion operator, including through a base class. */
@@ -323,6 +343,10 @@ export function incompatibleCsharpDeclaredKey(
   )
     return false;
   if (NON_NUMERIC_KEY_OPERANDS.has(source) || source.endsWith('*')) return true;
+  if (target.type === 'Enum') {
+    const enumeration = memberEnumeration(source, ctx);
+    if (enumeration) return enumeration.nodeId !== target.nodeId;
+  }
   if (!isCsharpReservedTypeKeyword(source))
     return excludesCsharpPrimitiveConversion(via, tiers, target);
   // Numeric constants equal to zero convert to every enum, including 0L and 0.0.

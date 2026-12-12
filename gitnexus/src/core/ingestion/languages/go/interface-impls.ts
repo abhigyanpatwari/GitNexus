@@ -8,6 +8,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { resolveInheritanceBaseInScope } from '../../scope-resolution/scope/walkers.js';
 import { goPackageDir } from './package-clause.js';
+import { goSignatureAlias } from './method-owners.js';
 import { writtenGoType } from './index-structure.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { selectGoName } from './index-scalar.js';
@@ -59,8 +60,9 @@ export type GoStructuralImplementor = {
   readonly receiverForm: GoReceiverForm;
 };
 type SignatureContext = {
+  readonly file: ParsedFile;
+  readonly byFile: ReadonlyMap<string, SignatureContext>;
   readonly packageQualifier: string | undefined;
-  readonly moduleScope: ParsedFile['moduleScope'];
   readonly indexes: ScopeResolutionIndexes;
   /** Every token this file may write before a `.`, mapped to the package it
    *  names. Keyed on the token the SOURCE uses, which is the import's local name
@@ -168,7 +170,7 @@ function buildDetectionIndexes(
   const signatureContextByFilePath = new Map<string, SignatureContext>();
 
   for (const parsed of parsedFiles) {
-    const signatureContext = signatureContextForFile(parsed, indexes);
+    const signatureContext = signatureContextForFile(parsed, indexes, signatureContextByFilePath);
     signatureContextByFilePath.set(parsed.filePath, signatureContext);
     for (const def of parsed.localDefs) {
       signatureContextByDefId.set(def.nodeId, signatureContext);
@@ -1376,7 +1378,7 @@ function signatureSpelling(typeName: string): string | undefined {
   // A result may be a list of types. Keep the outer variadic marker
   // separate because it is valid on a parameter, never on a type.
   const prefix = typeName.startsWith('...') ? '...' : '';
-  const fn = writtenGoType('func() ' + typeName.slice(prefix.length), 'function_type');
+  const fn = writtenGoType('func() ' + typeName.slice(prefix.length) + '\n', 'function_type');
   const result = fn?.childForFieldName('result');
   if (!result) return undefined;
   const spelling = signatureSyntax(result, 0);
@@ -1413,44 +1415,77 @@ function universeSignatureName(name: string) {
   return GO_BUILTIN_TYPES.has(name) ? name : undefined;
 }
 
-/** Follow simple aliases in their own declaration scopes. A definition
- * without '=' retains its distinct package-qualified identity. */
-function signatureName(name: string, context: SignatureContext): string | undefined {
-  let scope = context.moduleScope;
-  const seen = new Set<string>();
-  for (;;) {
-    if (seen.has(name)) return undefined;
-    seen.add(name);
-    // An isolated signature comparison may have import facts without a
-    // lexical scope. Built-in names still have their universe meaning.
-    const selected = context.indexes.scopeTree.getScope(scope)
-      ? selectGoName(name, { scope }, context.indexes, 'type')
-      : 'predeclared';
-    if (selected === 'predeclared') {
-      const builtin = universeSignatureName(name);
-      if (builtin) return builtin;
-      break;
-    }
-    if (selected?.def.type !== 'TypeAlias') break;
-    const target = selected.def.declaredType?.trim();
-    if (!target || !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(target)) break;
-    scope = selected.scope;
-    name = target;
+/** Go aliases are transparent, including inside a composite type. Each
+ * right-hand side uses the imports and scope of its declaration. Bound
+ * both recursion and total work for cyclic or repeated nested aliases. */
+type AliasExpansion = { active: Set<string>; remaining: number };
+
+function aliasSignature(
+  definition: SymbolDefinition,
+  context: SignatureContext,
+  expansion: AliasExpansion,
+): string | undefined {
+  const owner = context.byFile.get(definition.filePath);
+  const rhs = definition.declaredType?.trim();
+  const id = definition.nodeId;
+  if (!owner || !rhs || expansion.active.has(id) || expansion.active.size >= 64) return undefined;
+  expansion.remaining -= rhs.length;
+  if (expansion.remaining < 0) return undefined;
+  const spelling = signatureSpelling(rhs);
+  if (spelling === undefined) return undefined;
+  expansion.active.add(id);
+  const type = qualifyGoSignatureTypes(spelling.replace(/\s+/gu, ''), owner, expansion);
+  expansion.active.delete(id);
+  return type;
+}
+
+/** A definition without '=' retains its own package-qualified identity. */
+function signatureName(
+  name: string,
+  context: SignatureContext,
+  expansion: AliasExpansion,
+): string | undefined {
+  // Type constructors are language keywords, independent of the enclosing package.
+  if (
+    name === 'func' ||
+    name === 'map' ||
+    name === 'chan' ||
+    name === 'struct' ||
+    name === 'interface'
+  )
+    return name;
+  const scope = context.file.moduleScope;
+  const selected = context.indexes.scopeTree.getScope(scope)
+    ? selectGoName(name, { scope }, context.indexes, 'type')
+    : 'predeclared';
+  if (selected !== 'predeclared' && selected?.def.type === 'TypeAlias') {
+    return aliasSignature(selected.def, context, expansion);
+  }
+  if (selected === 'predeclared' || selected?.def.type === 'Method') {
+    const alias = goSignatureAlias(context.file, name);
+    if (alias === null) return undefined;
+    if (alias) return aliasSignature(alias, context, expansion);
+    const builtin = universeSignatureName(name);
+    if (builtin) return builtin;
   }
   return context.packageQualifier === undefined ? name : `${context.packageQualifier}.${name}`;
 }
 
-function qualifyGoSignatureTypes(typeName: string, context: SignatureContext): string | undefined {
+function qualifyGoSignatureTypes(
+  typeName: string,
+  context: SignatureContext,
+  expansion: AliasExpansion = { active: new Set(), remaining: 65536 },
+): string | undefined {
   let unresolvedQualifier = false;
-  const qualified = typeName.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (token, offset, source) => {
-    if (hasPackageQualifierDot(source, offset)) return token;
+  const qualified = typeName.replace(/[\p{L}_][\p{L}\p{Nd}_]*/gu, (token, offset, source) => {
+    if (unresolvedQualifier || hasPackageQualifierDot(source, offset)) return token;
     if (source[offset + token.length] === '.') {
       const qualifier = context.importQualifiers.get(token);
       if (qualifier !== undefined) return qualifier;
       unresolvedQualifier = true;
       return token;
     }
-    const local = signatureName(token, context);
+    const local = signatureName(token, context, expansion);
     if (local === undefined) unresolvedQualifier = true;
     return local ?? token;
   });
@@ -1464,6 +1499,7 @@ function hasPackageQualifierDot(source: string, offset: number): boolean {
 function signatureContextForFile(
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
+  byFile: ReadonlyMap<string, SignatureContext>,
 ): SignatureContext {
   // A key present with an `undefined` value means "in-repo, but no directory to
   // name it by" — a repo-ROOT package, whose own file spells its types bare, so
@@ -1491,8 +1527,9 @@ function signatureContextForFile(
     importQualifiers.set(token, externalPackageQualifier(directive.targetRaw));
   }
   return {
+    file: parsed,
+    byFile,
     packageQualifier: packageQualifierForFile(parsed.filePath),
-    moduleScope: parsed.moduleScope,
     indexes,
     importQualifiers,
   };

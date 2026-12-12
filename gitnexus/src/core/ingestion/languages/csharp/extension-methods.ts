@@ -623,7 +623,12 @@ function applicableArrayTargets(
     )
       return;
     const parameter = facts.parameters[0];
-    if (parameter.mode || parameter.variadic || !isArrayType(parameter.type)) return;
+    if (parameter.mode || parameter.variadic) return;
+    if (
+      !isArrayType(parameter.type) &&
+      arrayBaseRank(parameter.type, declaration, scopes) === undefined
+    )
+      return;
     const fit = arrayConversion(type, parameter.type, { caller, declaration, scopes });
     if (fit !== 'yes' && fit !== 'no') return;
     if (fit === 'yes') matches.push({ definition, target: parameter.type });
@@ -638,6 +643,11 @@ function argumentArrayPreference(
   to: ScopeId,
   scopes: ScopeResolutionIndexes,
 ) {
+  // For an applicable array conversion the order is a concrete array,
+  // then System.Array, then object. Compare element types within the first group.
+  const leftRank = arrayBaseRank(left, from, scopes) ?? 0;
+  const rightRank = arrayBaseRank(right, to, scopes) ?? 0;
+  if (leftRank !== rightRank) return leftRank < rightRank;
   return (
     arrayConversion(left, right, { caller: from, declaration: to, scopes }) === 'yes' &&
     arrayConversion(right, left, { caller: to, declaration: from, scopes }) === 'no'

@@ -197,9 +197,20 @@ describe('C# declared dictionary key and range conversions', () => {
     'Keys.cs': `using System.Collections.Generic;
 class User { public int Marker = 1; public int Save() => Marker; }
 enum Choice { Zero, Other }
+enum Another { Zero }
+class Options {
+  public Choice Field;
+  public Choice Property { get; set; }
+  public Another OtherField;
+  public Another OtherProperty { get; set; }
+}
 struct RecordKey {}
 struct Converted { public static implicit operator Choice(Converted v) => Choice.Other; }
 class Keys {
+  public static int RowEnumField(Dictionary<Choice, User> d, Options x) => d[x.Field].Save();
+  public static int RowEnumProperty(Dictionary<Choice, User> d, Options x) => d[x.Property].Save();
+  public static int RowWrongField(Dictionary<Choice, User> d, Options x) => d[x.OtherField].Save();
+  public static int RowWrongProperty(Dictionary<Choice, User> d, Options x) => d[x.OtherProperty].Save();
   public static int RowEnumZero(Dictionary<Choice, User> d) => d[0].Save();
   public static int RowEnumZeroSuffix(Dictionary<Choice, User> d) => d[0L].Save();
   public static int RowEnumZeroFloat(Dictionary<Choice, User> d) => d[0.0].Save();
@@ -220,6 +231,8 @@ class Keys {
     expect(linkedIndexRows(result())).toEqual([
       'RowEnumConstant',
       'RowEnumConversion',
+      'RowEnumField',
+      'RowEnumProperty',
       'RowEnumZero',
       'RowEnumZeroFloat',
       'RowEnumZeroSuffix',

@@ -569,6 +569,7 @@ function cppRejectsTypedOperand(
       pointer ||
       NON_ARITHMETIC_EXPRESSIONS.has(type) ||
       fact?.plain === true ||
+      fact?.pointerConversionsOnly === true ||
       fact?.explicitConversionsOnly === true ||
       fact?.kind === 'scoped-enum' ||
       (written.endsWith('*') && FLOATING.test(stripCppSpecifiers(type)))

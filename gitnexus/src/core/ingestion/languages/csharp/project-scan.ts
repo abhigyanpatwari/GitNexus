@@ -27,8 +27,8 @@ export interface CSharpNamespaceEvidence {
   /** csproj RootNamespace values plus the top-level segment of each declared
    *  namespace — the anchor set for the parent-namespace gate direction. */
   readonly rootNamespaces?: ReadonlySet<string>;
-  /** True when the BFS hit its dir/depth cap, so the namespace set may be
-   *  incomplete; the gate fails open (allows) in that case. */
+  /** True when scan limits, unreadable inputs or a partially parsed namespace
+   *  may leave the namespace set incomplete. The gate then allows unmatched usings. */
   readonly truncated?: boolean;
 }
 

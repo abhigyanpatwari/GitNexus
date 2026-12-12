@@ -101,9 +101,9 @@
   },
   {
     "project": "csharp-string-ordinary",
-    "families": ["Show"],
-    "sites": 1,
-    "edges": 1
+    "families": ["Show", "Pick", "Numeric"],
+    "sites": 9,
+    "edges": 9
   },
   {
     "project": "csharp-string-local",
@@ -210,16 +210,16 @@
   },
   {
     "project": "csharp-argument-sources",
-    "families": ["Pick", "TakeList", "TakeCollection", "TakeRows"],
-    "sites": 10,
-    "edges": 7,
+    "families": ["Pick", "TakeList", "TakeCollection", "TakeRows", "Inspect"],
+    "sites": 12,
+    "edges": 9,
     "diagnostics": ["CS1503", "CS1503", "CS1503"]
   },
   {
     "project": "csharp-constructor-collections",
     "families": ["Only", "ObjectList", "Bucket"],
-    "sites": 11,
-    "edges": 9,
-    "diagnostics": ["CS1503", "CS1503"]
+    "sites": 17,
+    "edges": 14,
+    "diagnostics": ["CS1503", "CS1503", "CS1503"]
   }
 ]

@@ -1,4 +1,5 @@
 import type { Match, Operand } from './constructor-conversions.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
 
 // Only these framework declarations participate in the modeled array, collection and span conversions.
 const array = 'System.Array';
@@ -26,6 +27,21 @@ const genericInterfaces = new Set([
   readList,
 ]);
 const nongenericInterfaces = [enumerable, collection, list];
+const comparable = 'System.IComparable';
+const convertible = 'System.IConvertible';
+const comparableOf = 'System.IComparable`1';
+const equatableOf = 'System.IEquatable`1';
+// Metadata names are checked against source declarations before use. The
+// value is the required type argument, or an empty string for a non-generic interface.
+export const stringInterfaces: ReadonlyMap<string, string> = new Map([
+  [comparable, ''],
+  [convertible, ''],
+  ['System.ICloneable', ''],
+  [enumerable, ''],
+  [comparableOf, 'string'],
+  [equatableOf, 'string'],
+  [sequence, 'char'],
+]);
 const collectionTypes = new Set([
   array,
   span,
@@ -33,11 +49,12 @@ const collectionTypes = new Set([
   concreteList,
   ...genericInterfaces,
   ...nongenericInterfaces,
+  ...stringInterfaces.keys(),
 ]);
 const namespaces = new Set(['System', 'System.Collections', 'System.Collections.Generic']);
 const covariant = new Set([sequence, readCollection, readList]);
 const implemented: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  [array, new Set(nongenericInterfaces)],
+  [array, new Set([...nongenericInterfaces, 'System.ICloneable'])],
   [concreteList, new Set([...genericInterfaces, ...nongenericInterfaces])],
   [list, new Set([collection, enumerable])],
   [collection, new Set([enumerable])],
@@ -117,10 +134,29 @@ function declaredCollection(from: CollectionType, to: CollectionType, convert: C
 }
 
 function stringCollection(target: CollectionType): Match {
-  if (target.path === enumerable) return 'applicable';
-  return target.path === sequence && target.item?.identity === 'char'
+  const required = stringInterfaces.get(target.path);
+  return required !== undefined && (required === '' || target.item?.identity === required)
     ? 'applicable'
     : 'inapplicable';
+}
+
+/** The value operands known here are primitives, Guid, tuples and enums.
+ * Enums implement only the non-generic comparison and conversion interfaces.
+ * For a generic interface, boxing must preserve the exact type argument. */
+function boxedFrameworkInterface(from: Operand, target: CollectionType): Match {
+  if (from.category === 'ref-like') return 'inapplicable';
+  const enumeration = from.parts?.[0]?.type === 'Enum';
+  // Other source types may inherit interfaces through unindexed metadata.
+  if (from.parts && !enumeration) return 'unknown';
+  if (from.category !== 'value' || !from.identity) return 'inapplicable';
+  if (target.path === comparable) return 'applicable';
+  if (target.path === convertible)
+    return enumeration || isCsharpReservedTypeKeyword(from.identity)
+      ? 'applicable'
+      : 'inapplicable';
+  if (enumeration || (target.path !== comparableOf && target.path !== equatableOf))
+    return 'inapplicable';
+  return target.item?.identity === from.identity ? 'applicable' : 'inapplicable';
 }
 
 export function collectionConversion(
@@ -140,9 +176,7 @@ export function collectionConversion(
   if (from.collection) return declaredCollection(from.collection, target, convert);
   if (from.name === 'string') return stringCollection(target);
   if (from.underlying) return convert(from.underlying, to);
-  if (from.category === 'ref-like') return 'inapplicable';
-  // A source type may inherit framework interfaces through unindexed metadata.
-  return from.parts ? 'unknown' : 'inapplicable';
+  return boxedFrameworkInterface(from, target);
 }
 
 /** An array or string can prefer a span over an interface without a conversion

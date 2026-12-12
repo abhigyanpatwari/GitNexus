@@ -2,6 +2,40 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as flow from '../../../src/core/ingestion/scope-resolution/passes/callable-value-flow.js';
 import { getRelationships, useFixture } from './helpers.js';
 
+describe('visible C prototypes alongside old-style declarations', () => {
+  const result = useFixture(
+    'c-prototype-order',
+    {
+      'main.c': `int first();
+int first(int value);
+int last(int value);
+int last();
+int legacy();
+int wrongFirst(void) { return first(); }
+int wrongLast(void) { return last(1, 2); }
+int valid(void) { return first(1) + last(2); }
+int before(void) { return legacy(); }
+int legacy(int value) { return value; }
+int after(void) { return legacy(); }
+int first(int value) { return value; }
+int last(int value) { return value; }`,
+    },
+    { skipGraphPhases: true },
+  );
+
+  it('uses the prototype in either order and never applies a later prototype retroactively', () => {
+    const calls = getRelationships(result(), 'CALLS').map(({ source, target }) => [source, target]);
+    expect(calls).toHaveLength(3);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        ['valid', 'first'],
+        ['valid', 'last'],
+        ['before', 'legacy'],
+      ]),
+    );
+  });
+});
+
 describe.each(['int **p', 'int *(*p)'])('C callback parameter declared as %s', (param) => {
   const result = useFixture(
     'c-callback-declarator',

@@ -208,6 +208,21 @@ describe('Go grouped type declaration scoping (#2837)', () => {
   });
 });
 
+it('expands composite aliases in the declaring file and keeps defined types distinct', async () => {
+  const result = await analyzeFixture('compiler-conformance/go-signature-aliases');
+  const relationships = getRelationships(result, 'IMPLEMENTS').filter((edge) =>
+    edge.rel.reason?.startsWith('go-structural-implements'),
+  );
+  assert.deepEqual(edgeSet(relationships), [
+    'Clock → Timer',
+    'Consumer → Service',
+    'Raw → ByteStore',
+    'Runner → Callable',
+    'Store → MapStore',
+    'Worker → Handler',
+  ]);
+});
+
 describe('Go signatures naming out-of-repo packages', () => {
   let result: PipelineResult;
   before(async () => {

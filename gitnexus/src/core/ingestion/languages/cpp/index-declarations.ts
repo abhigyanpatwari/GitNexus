@@ -29,6 +29,7 @@ export interface CppIndexDeclaration {
   readonly column?: number;
   readonly plain?: true;
   readonly arithmeticConversion?: true;
+  readonly pointerConversionsOnly?: true;
   readonly explicitConversionsOnly?: true;
   readonly key?: string | number;
   readonly subscripts?: readonly Subscript[];
@@ -148,6 +149,11 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
     keys,
     subscripts: plain && keys.length && keys.length === subscripts.length ? subscripts : undefined,
     arithmeticConversion: implicit.length > 0 && implicit.every(onlyArithmeticConversion),
+    pointerConversionsOnly:
+      implicit.length > 0 &&
+      implicit.every(
+        (cast) => cast.childForFieldName('declarator')?.type === 'abstract_pointer_declarator',
+      ),
     explicitConversionsOnly: conversions.length > 0 && implicit.length === 0,
   };
 }
@@ -161,6 +167,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
   if (
     facts.plain ||
     facts.arithmeticConversion ||
+    facts.pointerConversionsOnly ||
     facts.explicitConversionsOnly ||
     key !== undefined
   )
@@ -169,6 +176,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
       kind: 'class',
       plain: facts.plain || undefined,
       arithmeticConversion: facts.arithmeticConversion || undefined,
+      pointerConversionsOnly: facts.pointerConversionsOnly || undefined,
       explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
       subscripts: facts.subscripts,
       key,

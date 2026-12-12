@@ -206,8 +206,8 @@ function primitiveIndexValue(via: Route, name?: string): string | undefined {
   if (via.operand?.kind === 'literal' && marker?.startsWith('<member>.')) {
     const [receiver, member] = marker.slice('<member>.'.length).split('.');
     if (!member) return;
-    const def = csharpIndexMemberDeclaration(receiver, member, ctx);
-    if (def) return primitiveAtDeclaration(def, table);
+    const field = csharpIndexMemberDeclaration(receiver, member, ctx);
+    if (field) return primitiveAtDeclaration(field.definition, table);
     return qualifiedConstantValue(receiver, member, ctx);
   }
   if (name) {
