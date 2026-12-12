@@ -15,7 +15,34 @@ import { GITNEXUS_MANAGED_PATH_EXCLUDES, isGitNexusManagedPath } from './gitnexu
 
 // Git utilities for repository detection, commit tracking, and diff analysis
 
-const chompGitOutput = (value: Buffer): string => value.toString().replace(/\r?\n$/, '');
+const chompGitOutput = (value: Buffer): string => {
+  const output = value.toString();
+  // Git appends a line terminator. On POSIX a trailing CR can belong to the
+  // actual pathname, so strip CRLF only on Windows.
+  if (process.platform === 'win32' && output.endsWith('\r\n')) return output.slice(0, -2);
+  return output.endsWith('\n') ? output.slice(0, -1) : output;
+};
+export function linkedAnalysisSource(repo: string, source: string): string {
+  const root = realpathSync(source);
+  const gitPath = (cwd: string, flag: string) =>
+    realpathSync(
+      chompGitOutput(
+        execFileSync('git', ['rev-parse', '--path-format=absolute', flag], {
+          cwd,
+          windowsHide: true,
+        }),
+      ),
+    );
+  if (
+    root === realpathSync(repo) ||
+    !lstatSync(path.join(root, '.git')).isFile() ||
+    gitPath(root, '--show-toplevel') !== root ||
+    gitPath(root, '--git-common-dir') !== gitPath(repo, '--git-common-dir')
+  )
+    throw new Error('Expected a linked source worktree of the destination repository');
+  return root;
+}
+
 const GIT_PATH_LIST_MAX_BUFFER = 64 * 1024 * 1024;
 
 /**
@@ -148,6 +175,8 @@ export const listUntrackedPaths = (repoPath: string): string[] | null => {
         '--no-optional-locks',
         'status',
         '--porcelain=v1',
+        // A rename's second NUL-delimited path can itself start with the untracked marker.
+        '--no-renames',
         '-z',
         '--untracked-files=all',
         '--',
@@ -930,8 +959,10 @@ export const getInferredRepoName = (repoPath: string): string | null => {
 };
 
 /**
- * An inclusive run of changed lines in the NEW file, 1-based like `@@` headers
- * and every other git line number. Graph rows are 0-based (#2377), so a consumer
+ * An inclusive run of changed lines on one side of a diff, 1-based like `@@`
+ * headers and every other git line number. {@link FileDiff} hunks are in the NEW
+ * file; {@link FileDiffPreImage} hunks are in the OLD file and may be empty (an
+ * insertion gap). Graph rows are 0-based (#2377), so a consumer
  * comparing the two converts one side first — see `coalesceHunks` callers.
  */
 export interface DiffHunk {
@@ -948,10 +979,34 @@ export interface FileDiff {
   hunks: DiffHunk[];
 }
 
+/**
+ * One file's diff seen from the OLD side, for an index that still holds the
+ * pre-image (#4136).
+ */
+export interface FileDiffPreImage {
+  /**
+   * The hunks in the old file's line space. A removed or replaced run is its old
+   * lines. A pure insertion removes nothing, so it is the EMPTY range
+   * `{ startLine: n + 1, endLine: n }` for "between old lines n and n + 1": that
+   * overlaps exactly the symbols spanning the gap, the ones the inserted text
+   * lands inside (see {@link coalesceHunks}). An insertion before old line 1
+   * lands inside no symbol and is omitted.
+   */
+  hunks: DiffHunk[];
+  /** Blob ids from the `index <old>..<new>` header, when git printed one. */
+  oldBlob?: string;
+  newBlob?: string;
+}
+
 /** `parseDiffHunks` plus how many `diff --git` headers could not be decoded. */
 export interface DiffHunkParseResult {
   files: FileDiff[];
   unparsedGitHeaders: number;
+}
+
+/** {@link DiffHunkParseResult} plus each parsed file's old side. */
+export interface DiffParseWithPreImage extends DiffHunkParseResult {
+  preImages: Map<FileDiff, FileDiffPreImage>;
 }
 
 const DIFF_GIT_PREFIX = 'diff --git ';
@@ -1156,69 +1211,142 @@ export function parseDiffHunks(diffOutput: string): FileDiff[] {
  * previous file.
  */
 export function parseDiffHunksResult(diffOutput: string): DiffHunkParseResult {
-  const files: FileDiff[] = [];
-  let current: FileDiff | null = null;
-  let unparsedGitHeaders = 0;
+  const { files, unparsedGitHeaders } = parseDiffWithPreImage(diffOutput);
+  return { files, unparsedGitHeaders };
+}
+
+/**
+ * Same as {@link parseDiffHunksResult}, plus every file's old side (see
+ * {@link FileDiffPreImage}). `detect_changes` maps a file with those ranges
+ * when the index holds its pre-image (#4136).
+ */
+export function parseDiffWithPreImage(diffOutput: string): DiffParseWithPreImage {
+  const state: DiffParseState = {
+    files: [],
+    preImages: new Map(),
+    current: null,
+    unparsedGitHeaders: 0,
+    inHunk: false,
+    currentFileDeleted: false,
+  };
+  for (const line of diffOutput.split('\n')) applyDiffLine(state, line);
+  return {
+    files: state.files,
+    unparsedGitHeaders: state.unparsedGitHeaders,
+    preImages: state.preImages,
+  };
+}
+
+interface DiffParseState {
+  files: FileDiff[];
+  preImages: Map<FileDiff, FileDiffPreImage>;
+  current: FileDiff | null;
+  unparsedGitHeaders: number;
   // `+++` after the first `@@` of a file is hunk body (`+` plus source text
   // that itself starts `++ …`), not another file header.
-  let inHunk = false;
+  inHunk: boolean;
   // A deleted file has no new-side coordinates. Its indexed symbols still use
   // the pre-delete file, so map those hunks with the old-side range instead.
-  let currentFileDeleted = false;
-  for (const line of diffOutput.split('\n')) {
-    if (line.startsWith(DIFF_GIT_PREFIX)) {
-      // Drop the previous file first: an unparsed header must not leave
-      // `current` live for a later `@@` / quoted `+++` to steal.
-      current = null;
-      inHunk = false;
-      currentFileDeleted = false;
-      const filePath = filePathFromGitHeader(line);
-      if (filePath) {
-        current = { filePath, hunks: [] };
-        files.push(current);
-      } else {
-        unparsedGitHeaders++;
-      }
-    } else if (!inHunk && line.startsWith('rename from ')) {
-      const oldFilePath = decodeGitPathToken(line.slice('rename from '.length));
-      if (current && oldFilePath) current.oldFilePath = oldFilePath;
-    } else if (!inHunk && line.startsWith('rename to ')) {
-      const filePath = pathFromRenameTo(line);
-      if (!filePath) continue;
-      if (current) current.filePath = filePath;
-      else {
-        current = { filePath, hunks: [] };
-        files.push(current);
-      }
-    } else if (!inHunk && line === '+++ /dev/null') {
-      currentFileDeleted = true;
-    } else if (!inHunk && line.startsWith('+++ ')) {
-      const filePath = pathFromPlusPlusPlus(line);
-      if (!filePath) continue;
-      if (!current || current.filePath !== filePath) {
-        current = { filePath, hunks: [] };
-        files.push(current);
-      }
-    } else if (line.startsWith('@@') && current) {
-      inHunk = true;
-      const match = line.match(/@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-      if (match) {
-        const sideOffset = currentFileDeleted ? 1 : 3;
-        const start = parseInt(match[sideOffset], 10);
-        const rawCount = match[sideOffset + 1];
-        const count = rawCount !== undefined ? parseInt(rawCount, 10) : 1;
-        if (count > 0) {
-          current.hunks.push({ startLine: start, endLine: start + count - 1 });
-        } else {
-          // Deletion: anchor on the line the removed text followed, clamped to
-          // 1 for a `+0,0` deletion at the head of the file (see above).
-          const anchor = Math.max(start, 1);
-          current.hunks.push({ startLine: anchor, endLine: anchor });
-        }
-      }
-    }
+  currentFileDeleted: boolean;
+}
+
+function openFileDiff(state: DiffParseState, filePath: string): void {
+  state.current = { filePath, hunks: [] };
+  state.files.push(state.current);
+}
+
+function preImageOf(state: DiffParseState, file: FileDiff): FileDiffPreImage {
+  let preImage = state.preImages.get(file);
+  if (!preImage) {
+    preImage = { hunks: [] };
+    state.preImages.set(file, preImage);
   }
-  return { files, unparsedGitHeaders };
+  return preImage;
+}
+
+function applyDiffLine(state: DiffParseState, line: string): void {
+  if (line.startsWith(DIFF_GIT_PREFIX)) {
+    applyGitHeader(state, line);
+  } else if (state.inHunk) {
+    if (line.startsWith('@@')) applyHunkHeader(state, line);
+  } else if (line.startsWith('rename from ')) {
+    applyRenameFrom(state, line);
+  } else if (line.startsWith('rename to ')) {
+    applyRenameTo(state, line);
+  } else if (line.startsWith('index ')) {
+    applyIndexLine(state, line);
+  } else if (line === '+++ /dev/null') {
+    state.currentFileDeleted = true;
+  } else if (line.startsWith('+++ ')) {
+    applyPlusPlusPlus(state, line);
+  } else if (line.startsWith('@@')) {
+    applyHunkHeader(state, line);
+  }
+}
+
+function applyGitHeader(state: DiffParseState, line: string): void {
+  // Drop the previous file first: an unparsed header must not leave
+  // `current` live for a later `@@` / quoted `+++` to steal.
+  state.current = null;
+  state.inHunk = false;
+  state.currentFileDeleted = false;
+  const filePath = filePathFromGitHeader(line);
+  if (filePath) openFileDiff(state, filePath);
+  else state.unparsedGitHeaders++;
+}
+
+function applyRenameFrom(state: DiffParseState, line: string): void {
+  const oldFilePath = decodeGitPathToken(line.slice('rename from '.length));
+  if (state.current && oldFilePath) state.current.oldFilePath = oldFilePath;
+}
+
+function applyRenameTo(state: DiffParseState, line: string): void {
+  const filePath = pathFromRenameTo(line);
+  if (!filePath) return;
+  if (state.current) state.current.filePath = filePath;
+  else openFileDiff(state, filePath);
+}
+
+function applyIndexLine(state: DiffParseState, line: string): void {
+  const blobs = state.current ? /^index ([0-9a-f]+)\.\.([0-9a-f]+)/.exec(line) : null;
+  if (!state.current || !blobs) return;
+  const preImage = preImageOf(state, state.current);
+  preImage.oldBlob = blobs[1];
+  preImage.newBlob = blobs[2];
+}
+
+function applyPlusPlusPlus(state: DiffParseState, line: string): void {
+  const filePath = pathFromPlusPlusPlus(line);
+  if (!filePath) return;
+  if (state.current?.filePath !== filePath) openFileDiff(state, filePath);
+}
+
+function applyHunkHeader(state: DiffParseState, line: string): void {
+  const current = state.current;
+  if (!current) return;
+  state.inHunk = true;
+  const match = /@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+  if (!match) return;
+  const sideOffset = state.currentFileDeleted ? 1 : 3;
+  const start = Number.parseInt(match[sideOffset], 10);
+  const rawCount = match[sideOffset + 1];
+  const count = rawCount !== undefined ? Number.parseInt(rawCount, 10) : 1;
+  if (count > 0) {
+    current.hunks.push({ startLine: start, endLine: start + count - 1 });
+  } else {
+    // Deletion: anchor on the line the removed text followed, clamped to
+    // 1 for a `+0,0` deletion at the head of the file (see above).
+    const anchor = Math.max(start, 1);
+    current.hunks.push({ startLine: anchor, endLine: anchor });
+  }
+  const oldStart = Number.parseInt(match[1], 10);
+  const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+  const oldHunks = preImageOf(state, current).hunks;
+  if (oldCount > 0) {
+    oldHunks.push({ startLine: oldStart, endLine: oldStart + oldCount - 1 });
+  } else if (oldStart > 0) {
+    oldHunks.push({ startLine: oldStart + 1, endLine: oldStart });
+  }
 }
 
 /**
@@ -1238,15 +1366,50 @@ export function parseDiffHunksResult(diffOutput: string): DiffHunkParseResult {
  */
 export function coalesceHunks(hunks: readonly GraphLineRange[]): GraphLineRange[] {
   if (hunks.length === 0) return [];
-  const sorted = [...hunks].sort((a, b) => a.startLine - b.startLine);
-  const merged: GraphLineRange[] = [{ ...sorted[0] }];
-  for (let i = 1; i < sorted.length; i++) {
-    const last = merged[merged.length - 1];
-    const next = sorted[i];
-    if (next.startLine <= last.endLine + 1) last.endLine = Math.max(last.endLine, next.endLine);
-    else merged.push({ ...next });
-  }
+  // Ties put an empty range (a pre-image insertion gap, see FileDiffPreImage)
+  // first, so endLine stays ascending for the binary search in hunksOverlapRange.
+  const sorted = [...hunks].sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+  let last: GraphLineRange = { ...sorted[0] };
+  const merged: GraphLineRange[] = [last];
+  for (let i = 1; i < sorted.length; i++) last = appendRange(merged, last, sorted[i]);
   return merged;
+}
+
+const isEmptyRange = (range: GraphLineRange): boolean => range.startLine > range.endLine;
+
+/**
+ * A gap after line g is spanned only by symbols containing g. If `last`
+ * already covers g (or is the same gap), those symbols overlap `last`.
+ */
+function gapCovered(last: GraphLineRange, g: number): boolean {
+  return isEmptyRange(last) ? last.endLine === g : last.startLine <= g && g <= last.endLine;
+}
+
+function pushRange(merged: GraphLineRange[], range: GraphLineRange): GraphLineRange {
+  const copy = { ...range };
+  merged.push(copy);
+  return copy;
+}
+
+/** Fold `next` into `merged`, whose last range is `last`; returns the new last. */
+function appendRange(
+  merged: GraphLineRange[],
+  last: GraphLineRange,
+  next: GraphLineRange,
+): GraphLineRange {
+  if (isEmptyRange(next)) {
+    return gapCovered(last, next.endLine) ? last : pushRange(merged, next);
+  }
+  if (isEmptyRange(last)) {
+    // Abutting an empty gap must not widen it into the line before: replace
+    // the gap only when `next` starts right after it, where every symbol
+    // spanning the gap also overlaps `next`.
+    if (next.startLine === last.startLine) merged.pop();
+    return pushRange(merged, next);
+  }
+  if (next.startLine > last.endLine + 1) return pushRange(merged, next);
+  last.endLine = Math.max(last.endLine, next.endLine);
+  return last;
 }
 
 /**

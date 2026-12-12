@@ -16,7 +16,6 @@ import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
-import { isStorageWriteRefusal, preflightAnalyzeStorage } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -39,6 +38,7 @@ import {
 import {
   getGitRoot,
   hasGitDir,
+  linkedAnalysisSource,
   getDefaultBranch,
   selfCommitContextFiles,
   snapshotSelfCommitSafety,
@@ -1186,24 +1186,18 @@ const analyzeCommandImpl = async (
     }
   }
 
-  // A blank `--name` would reach the registry as is, and the registry's strict
-  // reader refuses a row without a name together with the whole file: every
-  // later analyze, remove and query on this machine then fails until
-  // registry.json is edited by hand. `.gitnexusrc` already refuses an empty
-  // `name`; refuse the flag here, before any analysis runs.
-  if (cliOptions?.name?.trim() === '') {
-    cliError('  --name must not be empty.\n');
-    process.exitCode = 1;
-    return;
-  }
-
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
   let options: AnalyzeOptions;
   let resolvedDefaultBranch: string;
   try {
-    const fileConfig = loadAnalyzeConfig(repoPath);
+    if (cliOptions?.sourceWorktree) {
+      if (!cliOptions.branch || !cliOptions.indexOnly)
+        throw new Error('--source-worktree requires --branch and --index-only');
+      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
+    }
+    const fileConfig = loadAnalyzeConfig(cliOptions?.sourceWorktree ?? repoPath);
     options = mergeAnalyzeOptions(cliOptions ?? {}, fileConfig);
 
     // Resolve the default branch threaded into generated context:
@@ -1240,21 +1234,23 @@ const analyzeCommandImpl = async (
     return;
   }
 
+  if (
+    options.deferEmbeddings &&
+    (cliOptions?.embeddings === true || options.dropEmbeddings || options.repairFts)
+  ) {
+    cliError(
+      '  --defer-embeddings conflicts with bare --embeddings, --drop-embeddings and --repair-fts. Use --embeddings <limit> to cap deferred work.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   if (options.verbose) {
     process.env.GITNEXUS_VERBOSE = '1';
   }
 
-  if (options.maxFileSize !== undefined) {
-    try {
-      process.env.GITNEXUS_MAX_FILE_SIZE = String(
-        parseIntegerOption(options.maxFileSize, '--max-file-size', { minimum: 1 }),
-      );
-    } catch (error) {
-      if (!(error instanceof IntegerOptionError)) throw error;
-      cliError(`  ${error.message}.\n`);
-      process.exitCode = 1;
-      return;
-    }
+  if (options.maxFileSize) {
+    process.env.GITNEXUS_MAX_FILE_SIZE = options.maxFileSize;
   }
 
   if (options.workerTimeout) {
@@ -1264,9 +1260,8 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
-    // Keep finite seconds finite in the environment so the pool can apply its timer limit.
     process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = String(
-      Math.min(Math.round(workerTimeoutSeconds * 1000), Number.MAX_SAFE_INTEGER),
+      Math.round(workerTimeoutSeconds * 1000),
     );
   }
 
@@ -1278,68 +1273,6 @@ const analyzeCommandImpl = async (
       return;
     }
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
-  }
-
-  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
-    {
-      maxProcesses: options.maxProcesses,
-      maxProcessBranching: options.maxProcessBranching,
-      maxProcessTraceDepth: options.maxProcessTraceDepth,
-      maxEntryPointCandidates: options.maxEntryPointCandidates,
-    },
-    (flag, raw) => {
-      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
-    },
-  );
-  // Resolved once: the preflight must compare the index against the budget
-  // this run will use, not the default.
-  const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
-  // The run's publication mode; the preflight judges the index under the same one.
-  const graphPublication = 'auto' as const;
-
-  // Preflight storage writability before heap respawn, globbing, and pipeline
-  // work. A run that may not write skips the probe: on Linux and Windows the
-  // index lock needs no write access, so a read-only up-to-date index still
-  // reaches the `Already up to date` fast path there. The file lock used on
-  // other platforms needs a writable index directory and refuses it.
-  if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
-    try {
-      await preflightAnalyzeStorage(
-        repoPath,
-        {
-          force: options.force,
-          skills: options.skills,
-          useParseCache: options.parseCache !== false,
-          noShare: options.share === false,
-          shareWith: options.shareWith,
-          branch: cliOptions?.branch,
-          repoHasGit,
-        },
-        {
-          options: {
-            force: options.force,
-            skills: options.skills,
-            repairFts: options.repairFts,
-            useParseCache: options.parseCache !== false,
-            dropEmbeddings: options.dropEmbeddings,
-            graphPublication,
-            pdg: options.pdg,
-            routeHookConfig: {
-              routeFrameworkAliases: options.routeFrameworkAliases,
-              routeHandlerWrappers: options.routeHandlerWrappers,
-            },
-            springActuatorPath: options.springActuator,
-            asyncApiSpecPath: options.asyncapiSpec,
-          },
-          processDetectionBudget,
-        },
-      );
-    } catch (err) {
-      if (!isStorageWriteRefusal(err)) throw err;
-      cliError(`  ${err.message}\n`);
-      process.exitCode = 1;
-      return;
-    }
   }
 
   // `--workers` is threaded through `runFullAnalysis` options → PipelineOptions
@@ -1364,11 +1297,27 @@ const analyzeCommandImpl = async (
     }
   }
 
+  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
+    },
+  );
+
   // Parse `--embeddings [limit]`: `true` → default cap, string → numeric cap
   // (0 disables the cap entirely). Validated up here so failures match the
   // sibling-validation pattern (exit before bar.start() — otherwise
   // process.exit() leaves the progress bar's hidden cursor uncleared).
   let embeddingsNodeLimit: number | undefined;
+  if (options.deferEmbeddings && options.embeddings === true) {
+    const { DEFAULT_EMBEDDING_NODE_LIMIT } = await import('../core/embedding-mode.js');
+    embeddingsNodeLimit = DEFAULT_EMBEDDING_NODE_LIMIT;
+  }
   if (typeof options.embeddings === 'string') {
     try {
       embeddingsNodeLimit = parseIntegerOption(options.embeddings, '--embeddings', {
@@ -1384,7 +1333,7 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-  const embeddingsEnabled = !!options.embeddings;
+  const embeddingsEnabled = !options.deferEmbeddings && !!options.embeddings;
 
   const setPositiveEnv = (
     optionName: string,
@@ -1538,6 +1487,7 @@ const analyzeCommandImpl = async (
       includeEmbeddings: await analysisMayEmbed(repoPath, {
         embeddings: embeddingsEnabled,
         force: options.force,
+        deferEmbeddings: options.deferEmbeddings,
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),
@@ -1610,20 +1560,6 @@ const analyzeCommandImpl = async (
     );
   }
 
-  // Reject invalid flag combinations before the embedding runtime setup below,
-  // which can download and install packages.
-  if (
-    options.repairFts &&
-    (options.force || options.parseCache === false || options.dropEmbeddings)
-  ) {
-    cliError(
-      '  Cannot combine `--repair-fts` with a full rebuild. ' +
-        'Use `--repair-fts` alone for fast FTS-only repair.\n',
-    );
-    process.exitCode = 1;
-    return;
-  }
-
   // Local embeddings: refuse Intel Mac / unloadable prefix before any registry
   // download, then auto-heal a missing stack. Analyze uses a short install
   // timeout so a blackholed proxy cannot stall the index run.
@@ -1672,6 +1608,15 @@ const analyzeCommandImpl = async (
         return;
       }
     }
+  }
+
+  if (options.repairFts && (options.force || options.parseCache === false)) {
+    cliError(
+      '  Cannot combine `--repair-fts` with a full rebuild. ' +
+        'Use `--repair-fts` alone for fast FTS-only repair.\n',
+    );
+    process.exitCode = 1;
+    return;
   }
 
   // `--index-only` is the stronger contract — it suppresses every form of file
@@ -1725,7 +1670,9 @@ const analyzeCommandImpl = async (
   if (maxFileSizeBanner) {
     console.log(`${maxFileSizeBanner}\n`);
   }
-  const processDetectionBanner = formatProcessDetectionBudgetBanner(processDetectionBudget);
+  const processDetectionBanner = formatProcessDetectionBudgetBanner(
+    resolveProcessDetectionBudget(processDetectionFromFlags),
+  );
   if (processDetectionBanner) {
     console.log(`${processDetectionBanner}\n`);
   }
@@ -1846,7 +1793,7 @@ const analyzeCommandImpl = async (
     const skipAgentsMd = skipAll || options.skipAgentsMd;
     const skipSkills = skipAll || options.skipSkills;
     const runOptions = {
-      graphPublication,
+      graphPublication: 'auto' as const,
       resources,
       // The user's own --force only. --skills (skill generation needs a fresh
       // pipelineResult) and --no-parse-cache (bypassing parser output means
@@ -1859,6 +1806,9 @@ const analyzeCommandImpl = async (
       skipFts: options.skipFts,
       embeddings: embeddingsEnabled,
       embeddingsNodeLimit,
+      primaryWorktreeBranch: cliOptions?.indexOnly ? cliOptions.defaultBranch : undefined,
+      sourceWorktree: cliOptions?.sourceWorktree,
+      deferEmbeddings: options.deferEmbeddings,
       dropEmbeddings: options.dropEmbeddings,
       verbose: options.verbose,
       skipGit: options.skipGit,
@@ -2463,12 +2413,6 @@ const analyzeCommandImpl = async (
       cliError(`  ${msg.replace(/\n/g, '\n  ')}\n`, {
         recoveryHint: 'embedding-dims-invalid',
       });
-      process.exitCode = 1;
-      return;
-    }
-
-    if (isStorageWriteRefusal(err)) {
-      cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;
     }

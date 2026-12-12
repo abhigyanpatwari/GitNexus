@@ -34,14 +34,7 @@ import {
   shouldRefuseRepairFtsWhileDirty,
   shouldStampFtsDirtyPhase,
 } from './search/fts-crash-marker.js';
-import {
-  evaluateAnalyzeWriteNeed,
-  pdgForExistingIndex,
-  pdgModeMismatch,
-  resolveAnalyzeStorageSlot,
-  resolvePdgConfig,
-} from './analyze-write-preflight.js';
-export { pdgModeMismatch, resolvePdgConfig };
+import { isChunkableLabel } from './embeddings/types.js';
 import { PDG_EDGE_TYPES } from './lbug/pdg-emit-sink.js';
 import path from 'path';
 import fs from 'fs/promises';
@@ -66,10 +59,6 @@ import {
   logUnresolvedReceiverFiles,
   summarizeUnresolvedReceivers,
 } from './ingestion/scope-resolution/unresolved-receivers.js';
-import {
-  competingBindingCoverageComplete,
-  summarizeCompetingBindingDrops,
-} from './ingestion/scope-resolution/competing-binding-drops.js';
 import { summarizeUndecidedSatisfaction } from './ingestion/scope-resolution/undecided-satisfaction.js';
 import { summarizeScopeExtractionFailures } from './ingestion/scope-resolution/scope-extraction-failures.js';
 import { summarizeUnresolvedOverloads } from './ingestion/scope-resolution/unresolved-overloads.js';
@@ -105,7 +94,6 @@ import {
   deleteAllInterprocTaintPaths,
   deleteAllCallSummaries,
   deleteGlobalResolutionEdges,
-  updateRouteConsumerCounts,
   deleteAllDestinations,
   deleteSpringAopEvidenceNodes,
   deleteSpringAutoConfigurationDeclarations,
@@ -128,7 +116,7 @@ import {
   isStorageVersionMismatchError,
   type StagedBuildMode,
 } from './lbug/lbug-config.js';
-import { escapeCypherString } from 'gitnexus-shared';
+import { escapeCypherString } from './lbug/cypher-escape.js';
 import { chunk } from '../lib/utils.js';
 import {
   buildSearchIndexesOrDegrade,
@@ -198,7 +186,7 @@ import {
   isReadOnlyFilesystemError,
   isRepoRegistered,
   cleanupOldKuzuFiles,
-  reconcileMetadataFiles,
+  reconcileMetaDir,
   ensureStoragePathWritable,
   isMissingFilesystemError,
   INDEX_METADATA_FILE,
@@ -208,13 +196,18 @@ import {
   type RepoMeta,
 } from '../storage/repo-manager.js';
 import {
-  probeStoragePathWritable,
+  ANALYZE_FORCE_STORAGE_REQUIREMENTS,
+  ANALYZE_STORAGE_REQUIREMENTS,
+  defaultStoragePath,
   requireRegisteredStoragePath,
   requireStoragePath,
+  resolveStoragePath,
 } from '../storage/storage-resolver.js';
 import {
+  isSharedStoreDisabled,
   resolveGraphPath,
   resolveGraphWritePath,
+  resolveSharedStore,
   storeRootOfCheckoutSlot,
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
@@ -225,6 +218,7 @@ import {
   optedInSlotToLeave,
   registerLeftStore,
   publishSharedGraph,
+  resolveOptedInStore,
   seedSharedSlot,
 } from './shared-store-analyze.js';
 import {
@@ -237,9 +231,24 @@ import {
   prepareAnalysisPublication,
   publishPreparedAnalysis,
   readPreparedAnalysis,
+  syncPublishedMetadata,
 } from './analysis-publication.js';
 import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
-
+import {
+  DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
+  DEFAULT_PDG_MAX_REACHING_DEF_EDGES_PER_FUNCTION,
+  DEFAULT_PDG_MAX_CDG_EDGES_PER_FUNCTION,
+} from './ingestion/cfg/emit.js';
+import {
+  DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
+  DEFAULT_PDG_MAX_TAINT_HOPS,
+} from './ingestion/taint/propagate.js';
+import {
+  DEFAULT_MAX_INTERPROC_HOPS,
+  DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
+} from './ingestion/taint/interproc-solver.js';
+import { DEFAULT_PDG_MAX_INTERPROC_EDGES } from './ingestion/taint/interproc-emit.js';
+import { taintModelVersion } from './ingestion/taint/typescript-model.js';
 import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
 import {
@@ -299,7 +308,7 @@ import {
 import { isGitNexusManagedPath } from '../storage/gitnexus-managed-paths.js';
 import { walkRepositoryPaths } from './ingestion/filesystem-walker.js';
 import { getMaxFileSizeBytes } from './ingestion/utils/max-file-size.js';
-import { includeDotDirsCoverage } from './ingestion/utils/include-dot-dirs.js';
+import { getIncludeDotDirs, includeDotDirsCoverage } from './ingestion/utils/include-dot-dirs.js';
 import {
   cacheRowCount,
   discardScopedEmbeddingSpills,
@@ -534,6 +543,10 @@ export interface AnalyzeOptions {
    * silently wipes existing embeddings when run without --embeddings).
    */
   dropEmbeddings?: boolean;
+  /** Publish the graph now and let an independent embedding worker fill it. */
+  primaryWorktreeBranch?: string;
+  sourceWorktree?: string;
+  deferEmbeddings?: boolean;
   skipGit?: boolean;
   /** Skip AGENTS.md and CLAUDE.md gitnexus block updates. */
   skipAgentsMd?: boolean;
@@ -915,6 +928,7 @@ export type { EmbeddingMode } from './embedding-mode.js';
 import {
   deriveEmbeddingMode as _deriveEmbeddingMode,
   deriveEmbeddingCap,
+  deferredEmbeddingSkip,
   DEFAULT_EMBEDDING_NODE_LIMIT,
 } from './embedding-mode.js';
 import type { GraphEmitManifest } from './lbug/graph-emit-sink.js';
@@ -1115,9 +1129,68 @@ export const collectBranchCacheKeys = async (
  * defaults so an explicit-default run compares equal to a default run
  * (`0` = unlimited is preserved as `0`). Pure + exported for testing.
  */
-// PdgOptions, resolvePdgConfig, and pdgModeMismatch live in
-// ./analyze-write-preflight.ts and are re-exported above so CLI and core share
-// the exact same configuration and mismatch logic.
+type PdgOptions = Pick<
+  AnalyzeOptions,
+  | 'pdg'
+  | 'pdgMaxFunctionLines'
+  | 'pdgMaxEdgesPerFunction'
+  | 'pdgMaxReachingDefEdgesPerFunction'
+  | 'pdgMaxCdgEdgesPerFunction'
+  | 'pdgMaxTaintFindingsPerFunction'
+  | 'pdgMaxTaintHops'
+  | 'pdgMaxInterprocFindings'
+  | 'pdgMaxInterprocHops'
+  | 'pdgMaxInterprocEdges'
+>;
+
+export const resolvePdgConfig = (options: PdgOptions): RepoMeta['pdg'] =>
+  options.pdg === true
+    ? {
+        maxFunctionLines: options.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
+        maxEdgesPerFunction: options.pdgMaxEdgesPerFunction ?? DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
+        maxReachingDefEdgesPerFunction:
+          options.pdgMaxReachingDefEdgesPerFunction ??
+          DEFAULT_PDG_MAX_REACHING_DEF_EDGES_PER_FUNCTION,
+        // #2085 M5: control-dependence cap. Absent on any pre-M5 (M2/M3/M4-era)
+        // stamp → the key-union pdgModeMismatch trips the first CDG-aware run
+        // over an existing `--pdg` index and forces the full writeback that
+        // materialises CDG edges for every file without `--force`.
+        maxCdgEdgesPerFunction:
+          options.pdgMaxCdgEdgesPerFunction ?? DEFAULT_PDG_MAX_CDG_EDGES_PER_FUNCTION,
+        // #2083 M3: taint caps + model identity. The key-union comparator in
+        // pdgModeMismatch picks these up structurally — an M2-era stamp lacks
+        // all three, so the first M3 run over an M2 `--pdg` index trips a full
+        // writeback that populates TAINTED/SANITIZES rows without `--force`.
+        maxTaintFindingsPerFunction:
+          options.pdgMaxTaintFindingsPerFunction ?? DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
+        maxTaintHops: options.pdgMaxTaintHops ?? DEFAULT_PDG_MAX_TAINT_HOPS,
+        // #2084 review P1-3: cross-function caps. Absent on an M3-era stamp →
+        // pdgModeMismatch trips the first run that adds them (key-union),
+        // forcing the full writeback that re-materialises TAINT_PATH bounded.
+        maxInterprocFindings: options.pdgMaxInterprocFindings ?? DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
+        maxInterprocHops: options.pdgMaxInterprocHops ?? DEFAULT_MAX_INTERPROC_HOPS,
+        maxInterprocEdges: options.pdgMaxInterprocEdges ?? DEFAULT_PDG_MAX_INTERPROC_EDGES,
+        // Built-in model digest (KTD7/R7): persisted findings must never
+        // outlive the model that produced them — ANY model-content change
+        // ships as a new digest and repopulates the taint edges.
+        taintModelVersion,
+        // #2201 review R3: reaching-defs solver identity. The SSA-sparse rewrite
+        // computes full facts for deep-loop functions the dense worklist used to
+        // truncate to empty, so an existing `--pdg` index carries stale-truncated
+        // REACHING_DEF rows. Absent on any pre-#2201 stamp → the key-union
+        // pdgModeMismatch trips on the first upgraded run and forces the full
+        // writeback that recomputes the fuller coverage (no `--force` needed).
+        // Bump this tag on any future change to which facts the solver emits.
+        reachingDefSolver: 'ssa-sparse-v1',
+        // PDG FU-C: this run records CALL_SUMMARY return-value-ascent edges.
+        // Absent on any pre-FU-C (v3) stamp → the key-union pdgModeMismatch trips
+        // the first FU-C-aware run over an existing `--pdg` index and forces the
+        // full writeback that materialises CALL_SUMMARY edges without `--force`;
+        // and `impact`'s PDG mode reads its absence to note "no return-value
+        // ascent (re-index for CALL_SUMMARY)" on a v3 index (intra slice intact).
+        hasCallSummary: true,
+      }
+    : undefined;
 
 /**
  * Whether streaming/chunked PDG graph emit (#2202) engages this run.
@@ -1202,7 +1275,34 @@ export const resolvePdgEmitChunkSize = (options: {
  * freshly built CFG layer, on→off would strand zombie BasicBlocks — so the
  * caller forces a full writeback. Pure + exported for testing.
  */
-// pdgModeMismatch is re-exported from ./analyze-write-preflight.ts above.
+export const pdgModeMismatch = (recorded: RepoMeta['pdg'], options: PdgOptions): boolean => {
+  const requested = resolvePdgConfig(options);
+  if (!requested && !recorded) return false;
+  if (!requested || !recorded) return true;
+  // Structural comparison over the KEY UNION of both resolved records — not a
+  // hand-maintained field list. Both sides come fully resolved from
+  // resolvePdgConfig, so any new emit-affecting knob added there joins the
+  // comparison automatically (M1's hand-extended comparator was the trap this
+  // closes: a knob it missed would silently strand a stale projection). It is
+  // also what makes the M1→M2 upgrade work with zero extra code: an M1-era
+  // stamp lacks maxReachingDefEdgesPerFunction, so `4000 !== undefined` trips
+  // a full writeback that populates REACHING_DEF rows without `--force`.
+  const reqRecord = requested as Record<string, unknown>;
+  const recRecord = recorded as Record<string, unknown>;
+  // INVARIANT: every value stamped by resolvePdgConfig MUST be a SCALAR (string /
+  // number / boolean). This comparison is a shallow `!==`, so an OBJECT or ARRAY
+  // value would compare by REFERENCE — two structurally-equal values from
+  // different runs would always be `!==`, tripping pdgModeMismatch on every
+  // re-analyze and forcing a needless full writeback. e.g. do NOT change
+  // `hasCallSummary: true` to a per-language object like `{ ts: true, ... }`; keep
+  // any diagnostic refinement in the impact CONSUMER (see pdg-impact.ts
+  // assemblePdgImpactResult, which reports empty ascent from the persisted
+  // CALL_SUMMARY data), not in this version discriminator.
+  for (const key of new Set([...Object.keys(reqRecord), ...Object.keys(recRecord)])) {
+    if (reqRecord[key] !== recRecord[key]) return true;
+  }
+  return false;
+};
 
 /**
  * The storage paths + resolved branch placement a run will write to. Computed
@@ -1229,6 +1329,35 @@ interface WriteTarget {
   sharedStore?: SharedStoreLayout;
 }
 
+/** Adoption must not move the checkout away from its unfinished private work.
+ * Only inspected during a local-to-shared transition; established shared slots
+ * keep their existing fast path. Branch jobs belong to the same local root. */
+async function hasRetainedAnalysisWork(root: string): Promise<boolean> {
+  const pending = async (slot: string): Promise<boolean> => {
+    try {
+      await fs.lstat(path.join(slot, 'analysis-publication.json'));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const meta = await loadMeta(slot);
+    return Boolean(meta?.incrementalInProgress || meta?.embeddingJob || meta?.embeddingCheckpoint);
+  };
+  if (await pending(root)) return true;
+  let branches;
+  try {
+    branches = await fs.opendir(path.join(root, 'branches'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  for await (const branch of branches) {
+    if (branch.isDirectory() && (await pending(path.join(root, 'branches', branch.name))))
+      return true;
+  }
+  return false;
+}
+
 /**
  * Resolve which storage slot this analyze writes to, including branch
  * placement (#2106/#2354). Extracted from the top of the pipeline so the lock
@@ -1237,10 +1366,53 @@ interface WriteTarget {
  * that failure still surfaces before any lock is taken.
  */
 async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Promise<WriteTarget> {
-  const { explicitStorage, sharedStore, storageRequirements } = await resolveAnalyzeStorageSlot(
-    repoPath,
-    options,
-  );
+  // `storagePath` is ALWAYS the flat `.gitnexus` — content-addressed caches
+  // (parse-cache, parsedfile-store) and kuzu-migration cleanup live there and
+  // are shared across branches (#2106 KTD7). Always re-run requireStoragePath:
+  // a cached path string must not skip ownership (STORAGE_PATH can move to a
+  // foreign slot while the lock is waited out). `--force` may adopt a
+  // repository-local foreign slot; so may `--skills` or a parse-cache bypass —
+  // each forces the rebuild just as `--force` does (#3137), just under its own
+  // named reason instead of being folded into `options.force` itself, so this
+  // check re-derives the same predicate the pre-#3137 folded `force` used. The
+  // non-force set stays ANALYZE_STORAGE. A linked-worktree checkout writes its
+  // own slot in the shared store (#3352); that slot replaces any
+  // repository-local `.gitnexus`, which is left untouched.
+  const storageRequirements =
+    options.force || options.skills || options.useParseCache === false
+      ? ANALYZE_FORCE_STORAGE_REQUIREMENTS
+      : ANALYZE_STORAGE_REQUIREMENTS;
+  if (options.noShare && resolveSharedStore(repoPath)) {
+    // Fail before any lock or indexing; only an opted-in clone can leave.
+    throw new Error(
+      '--no-share: linked worktrees always use the shared index store. ' +
+        'Set GITNEXUS_SHARED_STORE=off to index every checkout into its own .gitnexus.',
+    );
+  }
+  const sharingOff = options.noShare || isSharedStoreDisabled();
+  let sharedStore = sharingOff
+    ? undefined
+    : (resolveSharedStore(repoPath) ?? (await resolveOptedInStore(repoPath, options.shareWith)));
+  const previousStorage = resolveStoragePath(repoPath);
+  let retainedStorage: string | undefined;
+  if (
+    sharedStore &&
+    path.resolve(previousStorage) !== path.resolve(sharedStore.checkoutSlot) &&
+    !storeRootOfCheckoutSlot(previousStorage) &&
+    (await hasRetainedAnalysisWork(previousStorage))
+  ) {
+    // Re-resolved after ordinary lock acquisition as well: if the previous
+    // writer completes while we wait, adoption can proceed on the next lock.
+    retainedStorage = previousStorage;
+    sharedStore = undefined;
+  }
+  // A checkout still registered in a store after sharing was turned off
+  // indexes into its own `.gitnexus` again; its slot is left for `clean --gc`.
+  const leavingStore = !sharedStore && storeRootOfCheckoutSlot(previousStorage) !== null;
+  const explicitStorage =
+    retainedStorage ??
+    sharedStore?.checkoutSlot ??
+    (leavingStore ? defaultStoragePath(repoPath) : undefined);
   const storagePath = explicitStorage
     ? await requireRegisteredStoragePath(
         { path: repoPath, storagePath: explicitStorage },
@@ -1248,7 +1420,9 @@ async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Pr
       )
     : await requireStoragePath(repoPath, storageRequirements);
   const repoHasGit = hasGitDir(repoPath);
-  const checkout = repoHasGit ? getCurrentCheckout(repoPath) : { commit: '', branch: null };
+  const checkout = repoHasGit
+    ? getCurrentCheckout(options.sourceWorktree ?? repoPath)
+    : { commit: '', branch: null };
   const currentCommit = checkout.commit;
   // Normalize the auto-detected branch the same way an explicit `--branch` is
   // validated (#2106 R1): a git ref the branch-name rules forbid becomes `null`
@@ -1271,6 +1445,39 @@ async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Pr
     );
   }
   const branchLabel = options.branch ?? checkedOutBranch;
+  // Claim the default slot before the first detached writer creates a branch
+  // directory. Readers and embedding workers use this same persisted label.
+  const canClaimPrimary = (meta: RepoMeta | null) =>
+    !meta ||
+    (meta.repoPath === repoPath &&
+      meta.lastCommit === '' &&
+      !meta.branch &&
+      !meta.graphGeneration &&
+      !meta.incrementalInProgress &&
+      !meta.graphWriteCollapsed);
+  if (
+    options.primaryWorktreeBranch &&
+    options.primaryWorktreeBranch === getCurrentCheckout(repoPath).branch &&
+    canClaimPrimary(await loadMeta(storagePath))
+  ) {
+    const claim = await acquireAnalysisSlotLock(storagePath);
+    try {
+      requireExclusiveIndexLock(claim, 'Cannot claim the primary index slot');
+      const previous = await loadMeta(storagePath);
+      if (canClaimPrimary(previous)) {
+        await saveMeta(storagePath, {
+          repoPath,
+          storagePath,
+          lastCommit: '',
+          indexedAt: new Date().toISOString(),
+          ...previous,
+          branch: options.primaryWorktreeBranch,
+        });
+      }
+    } finally {
+      claim?.release();
+    }
+  }
   const placement = options.branch
     ? await resolveBranchPlacement(repoPath, branchLabel, storagePath)
     : {};
@@ -1356,9 +1563,9 @@ async function recoverPreparedGraph(
       pendingCache = await loadAnalysisParseCache(target.metaDir, alreadyPublished);
     } catch (error) {
       log(`Warning: could not recover the prepared parse cache (${(error as Error).message}).`);
-      return undefined;
+      if (!options.sourceWorktree) return undefined;
     }
-    if (!pendingCache) return undefined;
+    if (!pendingCache && !options.sourceWorktree) return undefined;
   }
   if (!options.resources) throw new Error('Graph publication requires admitted resources');
   const metadata =
@@ -1392,7 +1599,9 @@ async function recoverPreparedGraph(
       await publishAnalysisParseCache(cache, {
         storagePath: target.storagePath,
         metadataDirectory: target.metaDir,
-        cacheRoot: target.sharedStore?.cachesDir ?? target.storagePath,
+        cacheRoot:
+          target.sharedStore?.cachesDir ??
+          (options.sourceWorktree ? target.metaDir : target.storagePath),
         publishedGeneration: metadata.graphGeneration?.id,
         sharedStore: target.sharedStore,
         collectBranchKeys: collectBranchCacheKeys,
@@ -1483,7 +1692,9 @@ export async function continuePreparedAnalysis(
           await publishAnalysisParseCache(cache, {
             storagePath: target.storagePath,
             metadataDirectory: target.metaDir,
-            cacheRoot: target.sharedStore?.cachesDir ?? target.storagePath,
+            cacheRoot:
+              target.sharedStore?.cachesDir ??
+              (options.sourceWorktree ? target.metaDir : target.storagePath),
             publishedGeneration: published.graphGeneration?.id,
             sharedStore: target.sharedStore,
             collectBranchKeys: collectBranchCacheKeys,
@@ -1494,23 +1705,14 @@ export async function continuePreparedAnalysis(
         log(`Warning: could not publish the prepared parse cache (${(error as Error).message}).`);
       }
       callbacks.onProgress('graph-ready', 90, 'Graph published', { graphPhase: 'ready' });
-      if (
-        !_deriveEmbeddingMode(options, published.stats?.embeddings ?? 0).shouldGenerateEmbeddings &&
-        !published.embeddingJob &&
-        !published.embeddingCheckpoint
-      )
-        await callbacks.onGraphPublished?.();
+      if (!shouldRunEmbeddingContinuation(options, published)) await callbacks.onGraphPublished?.();
       return published;
     },
     signal,
     log,
     onWaitStart: () => callbacks.onProgress('lock', 0, 'Waiting to publish the prepared graph…'),
   });
-  const generate = _deriveEmbeddingMode(
-    options,
-    metadata.stats?.embeddings ?? 0,
-  ).shouldGenerateEmbeddings;
-  if (generate || metadata.embeddingJob || metadata.embeddingCheckpoint) {
+  if (shouldRunEmbeddingContinuation(options, metadata)) {
     signal?.throwIfAborted();
     const lock = await acquireAnalysisSlotLock(handoff.metadataDirectory, { sweep: false, log });
     try {
@@ -1546,6 +1748,20 @@ export async function continuePreparedAnalysis(
   }
   callbacks.onProgress('done', 100, 'Done', { graphPhase: 'ready' });
   return metadata;
+}
+
+function shouldRunEmbeddingContinuation(options: AnalyzeOptions, metadata: RepoMeta): boolean {
+  return (
+    !options.deferEmbeddings &&
+    (!metadata.embeddingSkipped ||
+      (!!options.embeddings &&
+        !deriveEmbeddingCap(metadata.stats?.nodes ?? 0, options.embeddingsNodeLimit).skipForCap)) &&
+    Boolean(
+      metadata.embeddingJob ||
+      metadata.embeddingCheckpoint ||
+      _deriveEmbeddingMode(options, metadata.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
+    )
+  );
 }
 
 function effectiveParseCacheIdentity(
@@ -1586,6 +1802,8 @@ export async function runFullAnalysis(
   runnerIdentityAtBootstrap?: AnalyzerRunnerIdentity,
 ): Promise<AnalyzeResult> {
   callbacks.signal?.throwIfAborted();
+  if (options.deferEmbeddings && !options.graphPublication)
+    options = { ...options, graphPublication: 'auto' };
   if (options.graphPublication && !options.resources)
     throw new Error('Graph publication requires admitted resources');
   if (options.graphPublication === 'after-exit' && !options.skipNativeCloseOnExit)
@@ -1597,10 +1815,6 @@ export async function runFullAnalysis(
   // cached value via getSearchFTSStemmer.)
   if (options.repairFts && resolveFtsDisableReason(options.skipFts)) {
     throw new Error('--repair-fts cannot be used with --skip-fts or GITNEXUS_SKIP_FTS=1.');
-  }
-  // --drop-embeddings forces a full rebuild, which the FTS-only path never runs.
-  if (options.repairFts && options.dropEmbeddings) {
-    throw new Error('--repair-fts cannot be used with --drop-embeddings.');
   }
   initialiseSearchFTSStemmer();
   initialiseSearchFTSCjkSegmentation();
@@ -1627,33 +1841,6 @@ export async function runFullAnalysis(
   };
 
   let writeTarget = await resolveWriteTarget(repoPath, options);
-  const preflightMeta = await loadMeta(writeTarget.metaDir).catch(() => null);
-  const preflightVerdict = evaluateAnalyzeWriteNeed({
-    existingMeta: preflightMeta,
-    currentCommit: writeTarget.currentCommit,
-    storagePath: writeTarget.storagePath,
-    graphPath: writeTarget.placement.branch
-      ? writeTarget.lbugPath
-      : resolveGraphPath(writeTarget.storagePath),
-    options,
-    contentRetention,
-    cjkSegmentation: getSearchFTSCjkSegmentation(),
-    processDetectionBudget: resolveProcessDetectionBudget(
-      {
-        maxProcesses: options.maxProcesses,
-        maxProcessBranching: options.maxProcessBranching,
-        maxProcessTraceDepth: options.maxProcessTraceDepth,
-        maxEntryPointCandidates: options.maxEntryPointCandidates,
-      },
-      process.env,
-    ),
-  });
-  if (preflightVerdict.needsWrite === true) {
-    await probeStoragePathWritable(writeTarget.storagePath);
-    if (writeTarget.metaDir !== writeTarget.storagePath) {
-      await probeStoragePathWritable(writeTarget.metaDir);
-    }
-  }
   let lock = await acquireAnalysisSlotLock(writeTarget.metaDir, acquireOpts);
   let retainParseStage = false;
   return withEmbeddingSpillScope(async () => {
@@ -1709,6 +1896,8 @@ export async function runFullAnalysis(
       if (options.graphPublication === 'auto') {
         const prior = await loadMeta(writeTarget.metaDir);
         const separate = Boolean(
+          options.sourceWorktree ||
+          options.deferEmbeddings ||
           (await retainsPreparedGraph(writeTarget.metaDir)) ||
           prior?.graphGeneration ||
           prior?.embeddingJob ||
@@ -1743,7 +1932,10 @@ export async function runFullAnalysis(
         await seedSharedSlot(flatShared, repoPath, log, (meta) => {
           if (options.repairFts) return true;
           const resolved = parseRun.resolve();
-          const pdg = pdgForExistingIndex(options, meta);
+          const pdg =
+            options.preserveExistingPdg && options.pdg === undefined
+              ? meta.pdg !== undefined
+              : options.pdg;
           return (
             resolved.ok &&
             isDeepStrictEqual(
@@ -1761,8 +1953,8 @@ export async function runFullAnalysis(
             await import('../storage/analysis-artifact-cleanup.js');
           await reclaimAnalysisArtifacts(writeTarget.metaDir, prior, undefined, log, true);
         }
-        // The rebuild this implies is a collected `drop-embeddings` reason in
-        // runFullAnalysisInner, not a `force` rebind that reads as `--force`.
+        // Even an empty or pending vector job must lose its metadata references.
+        options = { ...options, force: true };
       }
       const result = await runFullAnalysisInner(
         repoPath,
@@ -1802,11 +1994,7 @@ export async function runFullAnalysis(
         (options.graphPublication === 'after-exit' && result.alreadyUpToDate)
       ) {
         let published = await loadMeta(writeTarget.metaDir);
-        const generate = _deriveEmbeddingMode(
-          options,
-          published?.stats?.embeddings ?? 0,
-        ).shouldGenerateEmbeddings;
-        if (published && (generate || published.embeddingJob || published.embeddingCheckpoint)) {
+        if (published && shouldRunEmbeddingContinuation(options, published)) {
           if (flatShared && !published.graphGeneration) {
             if (!(await ensurePrivateSharedGraph(writeTarget.metaDir, log)))
               throw new Error('The shared graph is unavailable; re-run analyze to rebuild it.');
@@ -1880,41 +2068,6 @@ export async function runFullAnalysis(
   });
 }
 
-function scannedPathDigest(paths: string[]): string {
-  // Preserve code-unit order so persisted digests do not depend on the host locale.
-  const inputs = paths
-    .filter((rel) => !isGitNexusManagedPath(rel))
-    .sort((left, right) => {
-      if (left < right) return -1;
-      if (left > right) return 1;
-      return 0;
-    });
-  return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
-}
-
-/** Git can be clean while a local ignore rule changes the input set. */
-async function matchesCleanIndexCoverage(repoPath: string, meta: RepoMeta): Promise<boolean> {
-  if (!meta.fileHashes) return true;
-  // Older receipts have only indexed file paths. Use them for the first
-  // comparison; subsequent runs stamp the scan even if some inputs produce
-  // no hashed File node.
-  const recorded =
-    meta.indexCoverage?.scannedPathDigest ?? scannedPathDigest(Object.keys(meta.fileHashes));
-  try {
-    // Unlike status, analyze must honor the current scan settings so an
-    // explicit policy change that admits or excludes files triggers a refresh.
-    const inputs = await walkRepositoryPaths(repoPath, undefined, {
-      quiet: true,
-      failOnEnumerationError: true,
-      failStatForPaths: new Set(Object.keys(meta.fileHashes)),
-    });
-    return scannedPathDigest(inputs.map((file) => file.path)) === recorded;
-  } catch {
-    // An incomplete scan cannot prove freshness.
-    return false;
-  }
-}
-
 /** Prove that a previously indexed dirty snapshot still covers the same readable bytes. */
 async function matchesIndexedDirtyWorktree(repoPath: string, meta: RepoMeta): Promise<boolean> {
   const { fileHashes, indexCoverage } = meta;
@@ -1952,8 +2105,7 @@ async function matchesIndexedDirtyWorktree(repoPath: string, meta: RepoMeta): Pr
       quiet: true,
       // Enable the walker's enumeration-error reporting: an unreadable subtree
       // must not be mistaken for an unchanged input set.
-      failOnEnumerationError: true,
-      failStatForPaths: new Set(Object.keys(fileHashes)),
+      onPathsDiscovered: async () => {},
     });
     const currentPaths = files
       .map((file) => file.path)
@@ -1983,6 +2135,7 @@ async function runFullAnalysisInner(
   parseRun: ParseIdentityRun,
   runnerIdentityAtBootstrap?: AnalyzerRunnerIdentity,
 ): Promise<AnalyzeResult> {
+  const sourcePath = options.sourceWorktree ?? repoPath;
   const ftsDisabledReason = resolveFtsDisableReason(options.skipFts);
   const initAnalysisLbug = (dbPath: string, readOnly = false) => {
     const budget = options.resources;
@@ -2033,14 +2186,6 @@ async function runFullAnalysisInner(
       text: 'parser cache bypass requested — unchanged files will be re-parsed.',
     });
   }
-  if (options.dropEmbeddings === true) {
-    // Even an empty or pending vector job must lose its metadata references,
-    // so the drop forces a rebuild with or without a stored checkpoint.
-    collector.add({
-      key: 'drop-embeddings',
-      text: 'embeddings are being dropped (--drop-embeddings).',
-    });
-  }
   /**
    * The collected reasons as the crash-recovery marker's optional `reasons`
    * field (#3137 R9): spread into every `incrementalInProgress` writer, and
@@ -2077,7 +2222,8 @@ async function runFullAnalysisInner(
     writeTarget;
   // Content-addressed caches live once per shared store (#3352), else in the
   // flat slot shared by its branch slots (#2106 KTD7).
-  const cacheRoot = writeTarget.sharedStore?.cachesDir ?? storagePath;
+  const cacheRoot =
+    writeTarget.sharedStore?.cachesDir ?? (options.sourceWorktree ? metaDir : storagePath);
   let storageWritable: Promise<void> | undefined;
   const ensureWritableStorage = (): Promise<void> => {
     storageWritable ??= ensureStoragePathWritable(storagePath);
@@ -2103,7 +2249,7 @@ async function runFullAnalysisInner(
   setBufferPoolSizeHint(undefined);
 
   // Clean up stale KuzuDB files from before the LadybugDB migration.
-  const kuzuResult = await cleanupOldKuzuFiles(storagePath);
+  const kuzuResult = await cleanupOldKuzuFiles(metaDir);
   if (kuzuResult.found && kuzuResult.needsReindex) {
     log('Migrating from KuzuDB to LadybugDB — rebuilding index...');
   }
@@ -2114,7 +2260,7 @@ async function runFullAnalysisInner(
   // own legacy fallback, so a reconciliation failure (read-only mount, full
   // disk) must never abort the analyze run.
   try {
-    await reconcileMetadataFiles(repoPath, storagePath);
+    await reconcileMetaDir(metaDir);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     log(`Metadata reconciliation failed (non-critical${code ? `, ${code}` : ''}); continuing.`);
@@ -2140,7 +2286,7 @@ async function runFullAnalysisInner(
   if (loadedMeta?.incrementalInProgress || options.repairFts) await ensurePrivateGraph();
   if (options.preserveExistingPdg && options.pdg === undefined) {
     if (loadedMeta) {
-      options = { ...options, pdg: pdgForExistingIndex(options, loadedMeta) };
+      options = { ...options, pdg: loadedMeta.pdg !== undefined };
     } else {
       try {
         await fs.stat(lbugPath);
@@ -2487,7 +2633,13 @@ async function runFullAnalysisInner(
   // set" from "the retry failed the same way again" and bound the latter — see
   // `nextAttemptCount` in embedding-checkpoint.ts (#2790).
   let resumedEmbeddingCheckpoint: EmbeddingCheckpoint | undefined;
-  if (existingMeta?.embeddingCheckpoint) {
+  if (options.deferEmbeddings && existingMeta?.embeddingCheckpoint) {
+    // Keep paid work and its unsafe-node exclusions. Identity checks and the
+    // retry budget belong to the later vector worker.
+    resumedEmbeddingCheckpoint = existingMeta.embeddingCheckpoint;
+    resumeEmbeddingCheckpoint = true;
+    pendingEmbeddingNodeIds = new Set(resumedEmbeddingCheckpoint.pendingNodeIds);
+  } else if (existingMeta?.embeddingCheckpoint) {
     const checkpoint = existingMeta.embeddingCheckpoint;
     // The verdict itself lives in embedding-checkpoint.ts, shared with
     // `POST /api/embed` — two readers of one marker must not be able to
@@ -2517,6 +2669,14 @@ async function runFullAnalysisInner(
             `${decision.pendingNodeIds.size} pending node(s).`
         : decision.log,
     );
+    if (options.dropEmbeddings) {
+      // --drop-embeddings has always implied a rebuild here; the decision only
+      // covers the marker.
+      collector.add({
+        key: 'drop-embeddings',
+        text: 'embeddings are being dropped (--drop-embeddings) along with their resume checkpoint.',
+      });
+    }
     if (decision.action === 'resume') {
       resumeEmbeddingCheckpoint = true;
       pendingEmbeddingNodeIds = new Set(decision.pendingNodeIds);
@@ -2932,8 +3092,8 @@ async function runFullAnalysisInner(
     ? previousActuatorInputs.filter((input): input is string => typeof input === 'string')
     : [];
   if (springActuatorRequested) {
-    const resolvedRepo = path.resolve(repoPath);
-    const resolvedInput = path.resolve(repoPath, options.springActuatorPath!);
+    const resolvedRepo = path.resolve(sourcePath);
+    const resolvedInput = path.resolve(sourcePath, options.springActuatorPath!);
     const relativeInput = path.relative(resolvedRepo, resolvedInput);
     const springActuatorRepoRelativeInput =
       relativeInput === ''
@@ -3047,28 +3207,65 @@ async function runFullAnalysisInner(
   // Checkpoint 1 (pre-pipeline): every reason the fast path must honor is in.
   // `ensurePrivateGraph` below can still add one; the checkpoint re-runs after
   // it, before any reader that plans the rebuild.
+  const expectedSkip = deferredEmbeddingSkip(
+    existingMeta?.stats?.nodes ?? 0,
+    options.embeddingsNodeLimit,
+  );
+  const skipPolicyChanged = expectedSkip?.nodeLimit !== existingMeta?.embeddingSkipped?.nodeLimit;
+  // An enrolled graph skipped during upgrade can already own checkpointed
+  // vectors. Change only its admission status while the snapshot still matches.
+  let keepSkippedSnapshot = false;
+  if (
+    options.deferEmbeddings &&
+    skipPolicyChanged &&
+    existingMeta?.embeddingSkipped &&
+    existingMeta.deferredVectorIdentity &&
+    existingMeta.graphGeneration
+  ) {
+    const { embeddingVectorIdentity } = await import('./embeddings/embedding-job-identity.js');
+    const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
+    const { deferredSnapshotPath } = await import('../storage/deferred-embedding-snapshot.js');
+    keepSkippedSnapshot =
+      existingMeta.deferredVectorIdentity === embeddingVectorIdentity(resolveEmbeddingIdentity()) &&
+      existsSync(
+        path.join(deferredSnapshotPath(metaDir, existingMeta.graphGeneration.id), 'snapshot.json'),
+      );
+  }
+  const needsDeferredCoverage =
+    !expectedSkip &&
+    !existingMeta?.embeddingDeferred &&
+    (!existingMeta?.graphGeneration ||
+      existingMeta.vectorGeneration?.graphGeneration !== existingMeta.graphGeneration.id);
+  if (
+    options.deferEmbeddings &&
+    existingMeta &&
+    !keepSkippedSnapshot &&
+    (skipPolicyChanged || needsDeferredCoverage)
+  ) {
+    collector.add({
+      key: 'defer-embeddings',
+      text: 'Publishing a graph with deferred vector coverage.',
+    });
+  }
   applyCollectedForce();
 
   // ── Early-return: already up to date ──────────────────────────────
-  const prePipelineWriteNeed = evaluateAnalyzeWriteNeed({
-    existingMeta,
-    currentCommit,
-    storagePath,
-    graphPath: placement.branch ? lbugPath : resolveGraphPath(storagePath),
-    options,
-    contentRetention,
-    cjkSegmentation: getSearchFTSCjkSegmentation(),
-    processDetectionBudget,
-    resumesEmbeddingCheckpoint: resumeEmbeddingCheckpoint,
-    expensiveGates: {
-      parserIdentityMismatch: false,
-      runnerIdentityMismatch: false,
-      ftsModeChanged,
-      storageCompactionNeeded: Boolean(storageCompactionReason),
-      workingTreeNeedsWrite: false,
-    },
-  });
-  if (existingMeta && prePipelineWriteNeed.needsWrite !== true) {
+  const includeDotDirsChanged =
+    JSON.stringify(existingMeta?.indexCoverage?.includeDotDirs ?? []) !==
+    JSON.stringify(getIncludeDotDirs());
+  if (
+    existingMeta &&
+    (!existingMeta.embeddingCheckpoint ||
+      (options.graphPublication &&
+        resumeEmbeddingCheckpoint &&
+        !existingMeta.embeddingCheckpoint.recovery)) &&
+    !options.force &&
+    !storageCompactionReason &&
+    existingMeta.lastCommit === currentCommit &&
+    !ftsModeChanged &&
+    !processDetectionMismatch &&
+    !includeDotDirsChanged
+  ) {
     // Non-git folders have currentCommit = '' — always rebuild since we can't detect changes
     if (currentCommit !== '') {
       // For git repos, even if HEAD matches lastCommit, the working tree
@@ -3082,11 +3279,11 @@ async function runFullAnalysisInner(
       // Counting them as dirty would perpetually defeat the up-to-date
       // fast path because the previous analyze just wrote them
       // (regression vs PR #1233 behavior).
-      const dirty = isWorkingTreeDirty(repoPath);
+      const dirty = isWorkingTreeDirty(sourcePath);
       const dirtySnapshotMatches =
         dirty &&
         existsSync(placement.branch ? lbugPath : resolveGraphPath(storagePath)) &&
-        (await matchesIndexedDirtyWorktree(repoPath, existingMeta));
+        (await matchesIndexedDirtyWorktree(sourcePath, existingMeta));
       // A clean porcelain status is not enough when the previous index captured
       // uncommitted content at this same HEAD: assume-unchanged and skip-worktree
       // paths are deliberately absent from porcelain. Re-hash only the paths
@@ -3101,14 +3298,14 @@ async function runFullAnalysisInner(
         // paths that were absent from the previous receipt. Include the live
         // hidden-path set in the bounded comparison so those edits cannot take
         // the fast path and publish stale content for HEAD.
-        const liveDirtyPaths = listWorkingTreeDirtyPaths(repoPath);
+        const liveDirtyPaths = listWorkingTreeDirtyPaths(sourcePath);
         if (liveDirtyPaths === null) {
           indexedContentChanged = true;
         } else {
           const pathsToCheck = [...new Set([...indexedDirtyPaths, ...liveDirtyPaths])].filter(
             (rel) => existingMeta.fileHashes?.[rel] !== undefined,
           );
-          const currentDirtyHashes = await computeFileHashes(repoPath, pathsToCheck);
+          const currentDirtyHashes = await computeFileHashes(sourcePath, pathsToCheck);
           indexedContentChanged = pathsToCheck.some(
             (rel) => currentDirtyHashes.get(rel) !== existingMeta.fileHashes?.[rel],
           );
@@ -3119,10 +3316,6 @@ async function runFullAnalysisInner(
           reconciledCleanCoverage =
             !indexedContentChanged && indexedDirtyPaths.length > 0 && liveDirtyPaths.length === 0;
         }
-      }
-      if (!dirty && !indexedContentChanged) {
-        indexedContentChanged = !(await matchesCleanIndexCoverage(repoPath, existingMeta));
-        reconciledCleanCoverage &&= !indexedContentChanged;
       }
       // Registration wrinkle around the fast path (#2264). A prior
       // `analyze --name X` that hit a name collision writes meta.json (meta-save
@@ -3167,6 +3360,12 @@ async function runFullAnalysisInner(
       // later read on a host where it loads — which is a legitimate, common
       // state, and the invariant `analyzer-identity-cli.test.ts` pins.
       if (((!dirty && !indexedContentChanged) || dirtySnapshotMatches) && !healUnregistered) {
+        if (keepSkippedSnapshot) {
+          existingMeta.embeddingDeferred = expectedSkip ? undefined : true;
+          existingMeta.embeddingSkipped = expectedSkip;
+          await saveMeta(metaDir, existingMeta);
+          await syncPublishedMetadata(metaDir, existingMeta);
+        }
         const processDetectionStamp =
           existingMeta.processDetection ?? toProcessDetectionStamp(processDetectionBudget);
         if (options.registryName) {
@@ -3357,7 +3556,8 @@ async function runFullAnalysisInner(
     shouldGenerateEmbeddings: derivedShouldGenerateEmbeddings,
     shouldLoadCache: derivedShouldLoadCache,
   } = _deriveEmbeddingMode(options, existingEmbeddingCount);
-  const shouldGenerateEmbeddings = derivedShouldGenerateEmbeddings || resumeEmbeddingCheckpoint;
+  const shouldGenerateEmbeddings =
+    !options.deferEmbeddings && (derivedShouldGenerateEmbeddings || resumeEmbeddingCheckpoint);
   const shouldLoadCache =
     !(options.graphPublication && (existingMeta?.vectorGeneration || existingMeta?.embeddingJob)) &&
     (derivedShouldLoadCache || resumeEmbeddingCheckpoint);
@@ -3369,7 +3569,9 @@ async function runFullAnalysisInner(
     ...(stagedRecovery?.unsafeNodeIds ?? []),
   ]);
 
-  if (options.dropEmbeddings && existingEmbeddingCount > 0) {
+  if (options.deferEmbeddings) {
+    log('Publishing the graph with embeddings deferred.');
+  } else if (options.dropEmbeddings && existingEmbeddingCount > 0) {
     log(
       `Dropping ${existingEmbeddingCount} existing embeddings (--drop-embeddings). ` +
         `Re-run with --embeddings to regenerate.`,
@@ -3527,9 +3729,7 @@ async function runFullAnalysisInner(
     const matchesIdentity =
       marker.model === embeddingIdentityForRun.model &&
       marker.dimensions === embeddingIdentityForRun.dimensions &&
-      marker.provider === embeddingIdentityForRun.provider &&
-      (embeddingIdentityForRun.provider !== 'local' ||
-        marker.runtimeVersion === embeddingIdentityForRun.runtimeVersion);
+      marker.provider === embeddingIdentityForRun.provider;
     if (matchesIdentity && stagedRecovery.schemaFingerprint === SCHEMA_FINGERPRINT) {
       // A force-discarded pending decision must not turn a known incomplete
       // inherited group into a reusable cache merely because its hash matches.
@@ -3640,29 +3840,24 @@ async function runFullAnalysisInner(
   // ── Phase 1: Full Pipeline (0–60%) ────────────────────────────────
   let pipelineResult;
   let inputFileHashes: Map<string, string> | undefined;
-  let inputScannedPathDigest: string | undefined;
-  const previouslyIndexedPaths = existingMeta?.fileHashes
-    ? new Set(Object.keys(existingMeta.fileHashes))
-    : undefined;
   try {
     if (repoHasGit) {
       // Capture freshness before parsing. Hashing afterward can certify an edit
       // the graph never saw and let the dirty fast path preserve stale results.
       // A concurrent edit now differs from this receipt on the next analysis.
-      const inputs = await walkRepositoryPaths(repoPath, undefined, {
+      const inputs = await walkRepositoryPaths(sourcePath, undefined, {
         quiet: true,
-        failOnEnumerationError: true,
-        failStatForPaths: previouslyIndexedPaths,
+        onPathsDiscovered: async () => {},
       });
-      // Use the returned paths after size filtering, just like the clean check.
-      const inputPaths = inputs.map((file) => file.path);
-      inputScannedPathDigest = scannedPathDigest(inputPaths);
-      inputFileHashes = await computeFileHashes(repoPath, inputPaths);
+      inputFileHashes = await computeFileHashes(
+        sourcePath,
+        inputs.map((file) => file.path),
+      );
     }
     callbacks.signal?.throwIfAborted();
     const { runPipelineFromRepo } = await import('./ingestion/pipeline.js');
     pipelineResult = await runPipelineFromRepo(
-      repoPath,
+      sourcePath,
       (p) => {
         const phaseLabel = PHASE_LABELS[p.phase] || p.phase;
         const scaled = Math.round(p.percent * 0.6);
@@ -3713,12 +3908,11 @@ async function runFullAnalysisInner(
         // unconditionally would leak one temp dir per analyze even with the flag
         // off. The PDG sibling resolves inside its guard for the same reason.
         graphEmitCsvDir: streamGraphEmitActive
-          ? resolveNativeSafeStorageDir(storagePath, 'graph-csv')
+          ? resolveNativeSafeStorageDir(metaDir, 'graph-csv')
           : undefined,
         fetchWrappers: options.fetchWrappers,
         routeHookConfig: options.routeHookConfig,
         skipDerivedGraphPhases,
-        previouslyIndexedPaths,
         springActuatorPath: options.springActuatorPath,
         asyncApiSpecPath: options.asyncApiSpecPath,
         springActuatorScanExclusions,
@@ -3756,19 +3950,19 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
-  const freshRoutes = new Map<string, { owner: string; unverifiedConsumers: number }>();
+  // Only chunkable symbols may ask the embedding reader for original source.
+  // Keep every such file regardless of the worker's eventual chunk size.
+  const deferredSourceFiles =
+    options.deferEmbeddings && contentRetention === 'full' ? new Set<string>() : undefined;
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
+    if (deferredSourceFiles && isChunkableLabel(n.label) && n.properties.filePath)
+      deferredSourceFiles.add(n.properties.filePath);
     const description = n.properties?.description;
     if (typeof description === 'string') descriptionBytes += Buffer.byteLength(description);
     if (n.label === 'File') {
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
-    } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
-      freshRoutes.set(n.id, {
-        owner: n.properties.filePath,
-        unverifiedConsumers: n.properties.unverifiedConsumers ?? 0,
-      });
     }
   });
   const newFileHashes = inputFileHashes
@@ -3778,7 +3972,7 @@ async function runFullAnalysisInner(
           return hash === undefined ? [] : [[rel, hash] as const];
         }),
       )
-    : await computeFileHashes(repoPath, allFilePaths);
+    : await computeFileHashes(sourcePath, allFilePaths);
   const currentAnalysisFeatures = resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, allFilePaths);
   const currentAnalysisFeatureMismatches = existingMeta
     ? findAnalysisFeatureMismatches(existingMeta.analysisFeatures, currentAnalysisFeatures)
@@ -3811,6 +4005,7 @@ async function runFullAnalysisInner(
   // could skip the embedding cache load and then take the full-rebuild
   // path, silently losing embeddings).
   const incrementalEligible =
+    !options.sourceWorktree &&
     !options.force &&
     !!existingMeta &&
     // Belt and braces, not a second gate: the guard above already set `force`
@@ -3831,10 +4026,7 @@ async function runFullAnalysisInner(
   }
 
   const hashDiff = isIncremental
-    ? diffFileHashes(newFileHashes, existingMeta!.fileHashes, {
-        current: pipelineResult.fileParseContexts,
-        stored: existingMeta!.fileParseContexts,
-      })
+    ? diffFileHashes(newFileHashes, existingMeta!.fileHashes)
     : undefined;
 
   // #3016: `skipDerivedGraphPhases` was decided BEFORE the pipeline, from the
@@ -4365,35 +4557,6 @@ async function runFullAnalysisInner(
       //    leave stale rows or PK-conflict at COPY time.
       const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
 
-      // A mount can disappear along with its import while the route's handler file
-      // stays unchanged. The new graph has no boundary edge to that old route.
-      const deletedFiles = new Set(hashDiff.deleted);
-      const routeCountChanges: { id: string; count: number }[] = [];
-      const persistedRoutes = await executeQuery(
-        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath, ' +
-          'r.unverifiedConsumers AS unverifiedConsumers',
-      ).catch(async (error: unknown) => {
-        // This read can trip a blocked checkpoint before write-set expansion is complete.
-        await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
-        throw error;
-      });
-      for (const { id, filePath, unverifiedConsumers } of persistedRoutes) {
-        if (typeof id !== 'string' || typeof filePath !== 'string') continue;
-        const fresh = freshRoutes.get(id);
-        // Matching a client elsewhere can change the count on an unchanged route.
-        if (fresh?.owner === filePath) {
-          if (fresh.unverifiedConsumers !== Number(unverifiedConsumers ?? 0)) {
-            routeCountChanges.push({ id, count: fresh.unverifiedConsumers });
-          }
-          freshRoutes.delete(id);
-          continue;
-        }
-
-        if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
-      }
-      // Includes newly distinct routes that previously shared an ID with a different owner.
-      for (const { owner } of freshRoutes.values()) effectiveWriteSet.add(owner);
-
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||
         hashDiff.deleted.some((filePath) => classifySpringConfigFile(filePath) !== null);
@@ -4824,7 +4987,7 @@ async function runFullAnalysisInner(
         await loadGraphToLbug(
           pipelineResult.graph,
           pipelineResult.repoPath,
-          storagePath,
+          metaDir,
           (msg) => {
             lbugMsgCount++;
             const pct = Math.min(84, 65 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 19));
@@ -4910,9 +5073,6 @@ async function runFullAnalysisInner(
         //     must surface instead of silently skipping (that silent skip was
         //     how #2409 hid its root cause).
         progress('lbug', 62, `Removing rows for changed files (0/${filesToDelete.length})...`);
-        // A count belongs to the Route row. Update it before owned nodes are
-        // removed; any owner already selected for replacement gets its fresh graph row.
-        if (routeCountChanges.length > 0) await updateRouteConsumerCounts(routeCountChanges);
         await deleteNodesForFiles(filesToDelete, {
           onChunk: (done, total) =>
             progress('lbug', 62, `Removing rows for changed files (${done}/${total})...`),
@@ -4990,7 +5150,7 @@ async function runFullAnalysisInner(
         await loadGraphToLbug(
           subgraph,
           pipelineResult.repoPath,
-          storagePath,
+          metaDir,
           (msg) => {
             lbugMsgCount++;
             const pct = Math.min(84, 65 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 19));
@@ -5013,7 +5173,7 @@ async function runFullAnalysisInner(
       await loadGraphToLbug(
         pipelineResult.graph,
         pipelineResult.repoPath,
-        storagePath,
+        metaDir,
         (msg) => {
           lbugMsgCount++;
           const pct = Math.min(84, 60 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 24));
@@ -5740,7 +5900,7 @@ async function runFullAnalysisInner(
         cachedSnapshot.embeddingNodeIds.size > 0 ? cachedSnapshot.embeddingNodeIds : undefined,
         existingEmbeddings,
         {
-          source: { repoPath, fileHashes: newFileHashes, contentRetention },
+          source: { repoPath: sourcePath, fileHashes: newFileHashes, contentRetention },
           forceReembedNodeIds: pendingEmbeddingNodeIds,
           onCheckpointWindowStart: async ({ nodeIds, ...checkpoint }) => {
             const handoff = stagedRecoveryEnabled && !recoveryGenerationDurable;
@@ -5991,9 +6151,17 @@ async function runFullAnalysisInner(
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
     // literal widens the vectorSearch.status ternary to `string` and the
     // honesty contract silently decays to "whatever interpolates".
+    const skip = options.deferEmbeddings
+      ? deferredEmbeddingSkip(stats.nodes, options.embeddingsNodeLimit)
+      : undefined;
     let meta: RepoMeta = {
       repoPath,
       storagePath,
+      ...(skip
+        ? { embeddingSkipped: skip }
+        : options.deferEmbeddings
+          ? { embeddingDeferred: true }
+          : {}),
       ...(options.graphPublication && !options.dropEmbeddings
         ? {
             graphGeneration: existingMeta?.graphGeneration,
@@ -6124,12 +6292,8 @@ async function runFullAnalysisInner(
       schemaFingerprint:
         options.graphPublication || hasGitDir(repoPath) ? SCHEMA_FINGERPRINT : undefined,
       unresolvedReceiverMembers: summarizeUnresolvedReceivers(resolutionOutcomes),
-      // Resolution runs again on warm parse-cache hits. Replace each receipt,
+      // Resolution runs again on warm parse-cache hits. Replace the receipt,
       // including complete-empty, so corrected/deleted source clears old gaps.
-      competingBindingDrops: summarizeCompetingBindingDrops(
-        resolutionOutcomes,
-        competingBindingCoverageComplete(pipelineResult),
-      ),
       unresolvedOverloads: summarizeUnresolvedOverloads(
         resolutionOutcomes,
         pipelineResult.resolutionOutcomes !== undefined,
@@ -6168,9 +6332,6 @@ async function runFullAnalysisInner(
       // Embedding sync also needs snapshot identity for non-git checkouts.
       // Incremental DB eligibility still independently requires repoHasGit.
       fileHashes: newFileHashesRecord,
-      ...(pipelineResult.fileParseContexts?.size
-        ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
-        : {}),
       // Recorded only where a resolution group exists. A file's entry moves
       // to its new digest only when this run wrote that file's rows.
       fileRowDigests:
@@ -6187,9 +6348,8 @@ async function runFullAnalysisInner(
             // Stamped only when set, so indexes built without the option keep
             // their existing metadata shape.
             ...includeDotDirsCoverage(),
-            scannedPathDigest: inputScannedPathDigest,
             dirtyPaths: (
-              listWorkingTreeDirtyPaths(repoPath) ?? Object.keys(newFileHashesRecord)
+              listWorkingTreeDirtyPaths(sourcePath) ?? Object.keys(newFileHashesRecord)
             ).filter(
               (rel) => newFileHashesRecord[rel] !== undefined && !isGitNexusManagedPath(rel),
             ),
@@ -6331,13 +6491,14 @@ async function runFullAnalysisInner(
         buildPath,
         meta,
         content.digest('hex'),
-        useAtomicSwap
-          ? { waitForProcessExit: options.graphPublication === 'after-exit' }
-          : {
-              mode: 'in-place',
-              attemptId: inPlaceAttempt!,
-              waitForProcessExit: options.graphPublication === 'after-exit',
-            },
+        {
+          ...(useAtomicSwap
+            ? { mode: 'staged' as const }
+            : { mode: 'in-place' as const, attemptId: inPlaceAttempt! }),
+          waitForProcessExit: options.graphPublication === 'after-exit',
+          deferredSourceRoot: sourcePath,
+          deferredSourceFiles,
+        },
       );
       if (parseCache) {
         try {

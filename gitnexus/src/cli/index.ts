@@ -90,6 +90,14 @@ program
       'Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
   )
   .option(
+    '--source-worktree <path>',
+    'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
+  )
+  .option(
+    '--defer-embeddings',
+    'Publish the graph before embedding. Combine with --embeddings <limit> to skip oversized graphs (0 is unlimited)',
+  )
+  .option(
     '--drop-embeddings',
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` ' +
       'preserves any embeddings already present in the index.',
@@ -416,6 +424,12 @@ embeddings
 embeddings
   .command('sync [path]')
   .description(t('help.command.embeddings.sync.description'))
+  .option('--branch <name>', 'Select the published index for this branch')
+  .option('--generation <id>', 'Sync only this published graph generation')
+  .option(
+    '--node-limit <n>',
+    'Apply the node cap to the pinned deferred generation (0 is unlimited)',
+  )
   .addHelpText('after', () => t('help.analyze.environment'))
   .action(createLbugLazyAction(() => import('./embeddings-sync.js'), 'embeddingsSyncCommand'));
 
@@ -475,10 +489,6 @@ program
   .option(
     '--max-completion-tokens <n>',
     'Max completion tokens for each LLM request (default: 16384)',
-  )
-  .option(
-    '--context-window <n>',
-    'Model context window in tokens; wiki prompts are trimmed to fit (default: 128000)',
   )
   .option(
     '--allow-insecure-connection <host>',
@@ -578,10 +588,8 @@ program
   .action(createLbugLazyAction(() => import('./tool.js'), 'impactCommand'));
 
 program
-  .command('trace [from] [to]')
-  .description(
-    'Find the shortest directed path between two symbols (call + class-member edges); each endpoint takes a name or its --from-uid/--to-uid (a lone name always fills from)',
-  )
+  .command('trace <from> <to>')
+  .description('Find the shortest directed path between two symbols (call + class-member edges)')
   .option('--from-uid <uid>', 'Source symbol UID (zero-ambiguity)')
   .option('-f, --file <path>', 'Source file path hint (alias for --from-file)')
   .option('--from-file <path>', 'Source file path hint')
