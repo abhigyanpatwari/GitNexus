@@ -11,8 +11,12 @@ import {
 import {
   normalizeSwiftTypeName,
   swiftElementType,
+  swiftIndexedTypeName,
 } from '../../../../src/core/ingestion/languages/swift/interpret.js';
-import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
+import {
+  getSwiftParser,
+  getSwiftScopeQuery,
+} from '../../../../src/core/ingestion/languages/swift/query.js';
 import { swiftOptionalIndexAllowed } from '../../../../src/core/ingestion/languages/swift/optional-index.js';
 import { mentionsSwiftTypeParameter } from '../../../../src/core/ingestion/languages/swift/array-spelling.js';
 import { swiftInitializerType } from '../../../../src/core/ingestion/languages/swift/binding-initializer.js';
@@ -43,6 +47,30 @@ it('preserves the qualification of a function result inside an array', () => {
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
   'Swift written initializer types',
   () => {
+    it('only considers a leading dot for repeated element recovery', () => {
+      const root = getSwiftParser().parse(
+        'func f() { handler!(); handler?(); handler(); _ = !check(); _ = -number(); xs[0]!!.save() }',
+      ).rootNode;
+      expect(root.hasError).toBe(false);
+      const repeated = getSwiftScopeQuery()
+        .matches(root)
+        .flatMap((m) =>
+          m.captures.filter((c) => c.name === 'reference.repeated-element').map((c) => c.node.text),
+        );
+      expect(repeated).toEqual(['.save()']);
+    });
+
+    it.each([
+      ['Array<Item>??', 'Array'],
+      ['Optional<Optional<Array<Item>>>', 'Array'],
+      ['Swift.Optional<Swift.Optional<Array<Item>>>', 'Array'],
+      ['Coll.Array<Item>??', 'Coll.Array'],
+      ['Swift.Array<Item>??', undefined],
+      ['[Item]??', undefined],
+    ] as const)('identifies the indexed declaration inside %s', (spelling, expected) => {
+      expect(swiftIndexedTypeName(spelling)).toBe(expected);
+    });
+
     it('records each one-index overload at its own line and access level', () => {
       const root = getSwiftParser().parse(`public extension Array {
   private subscript(_ i: Int) -> Int { 0 }
@@ -61,6 +89,11 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
 
     it.each([
       ['[Int]?', 'items?[0]', true],
+      ['[Int]!', 'items[0]', true],
+      ['[Int]!', 'items?[0]', true],
+      ['[Int]!', 'items![0]', true],
+      ['[Int]!', '(items!)![0]', false],
+      ['[Int?]!', 'items[0]', false],
       ['Array<Int>?', 'items![0]', true],
       ['Optional<[Int]>', 'items?[0]', true],
       ['Swift.Optional<Array<Int>>', 'items?[0]', true],

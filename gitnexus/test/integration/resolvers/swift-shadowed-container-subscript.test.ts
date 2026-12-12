@@ -93,6 +93,24 @@ function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
 
 const CASES: readonly FixtureCase[] = [
   {
+    name: 'nested optional wrappers around a declared Array',
+    files: {
+      'main.swift': `struct Item { func save() {} }
+struct Actual { func save() {} }
+struct Array<X> { subscript(_ i: Int) -> Actual { Actual() } }
+func twice(_ xs: Array<Item>??) { (xs!)![0].save() }
+func named(_ xs: Optional<Optional<Array<Item>>>) { (xs!)![0].save() }
+func qualified(_ xs: Swift.Optional<Swift.Optional<Array<Item>>>) { (xs!)![0].save() }
+func implicitly(_ xs: [Item]!) { xs[0].save() }`,
+    },
+    rows: [
+      requiredTarget('twice', 'Actual'),
+      requiredTarget('named', 'Actual'),
+      requiredTarget('qualified', 'Actual'),
+      requiredTarget('implicitly', 'Item'),
+    ],
+  },
+  {
     name: 'a package Array method across SwiftPM targets',
     files: {
       'Package.swift': `// swift-tools-version:5.9

@@ -110,7 +110,7 @@ function optionalLayers(type: string, head?: SwiftArraySpelling['optionalHead'])
     if (optionalHead && layer.optionalHead && optionalHead !== layer.optionalHead) return;
     optionalHead ??= layer.optionalHead;
     depth++;
-    if (layer.optional) required++;
+    if (!layer.implicitlyUnwrapped) required++;
     text = layer.wrapped;
   }
   return { text, depth, required, optionalHead };
@@ -129,7 +129,8 @@ export function swiftIndexedArraySpelling(type: string) {
   return {
     ...array,
     optionalHead: payload.optionalHead,
-    optional: outer.required > 0,
+    optional: outer.depth > 0,
+    requiresUnwrap: outer.required > 0,
     depth: outer.depth,
     required: outer.required,
     payload,

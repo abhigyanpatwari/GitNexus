@@ -147,7 +147,14 @@ const INDEXED_TYPE_SPELLING = new RegExp(
  * identifier syntax, so `Größe<User>` → `Größe`.
  */
 export function swiftIndexedTypeName(type: string): string | undefined {
-  const container = stripOptional(type.trim());
+  // Array identity has already distinguished any shadowing Optional declaration.
+  // Read the same nested wrappers as the element lookup before testing the name.
+  const array = swiftIndexedArraySpelling(type);
+  if (array) return array.arrayHead === 'Array' ? 'Array' : undefined;
+  let container = type.trim();
+  while (container.endsWith('?') || container.endsWith('!')) {
+    container = container.slice(0, -1).trimEnd();
+  }
   const name = INDEXED_TYPE_SPELLING.exec(container)?.[1]?.split('.').map(canonicalName).join('.');
   if (name === undefined || name.startsWith('Swift.')) return undefined;
   return name;
