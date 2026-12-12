@@ -154,6 +154,11 @@ const arrayInterfaces = new Set(
     (name) => 'System.Collections.Generic.' + name + '`1',
   ),
 );
+const arrayCollections = new Set([
+  'System.Collections.IEnumerable',
+  'System.Collections.ICollection',
+  'System.Collections.IList',
+]);
 const frameworkPrimitives: Compilation = {
   types: new Map(
     Array.from(
@@ -164,7 +169,8 @@ const frameworkPrimitives: Compilation = {
   namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
   globals: [],
 };
-for (const identity of arrayInterfaces) frameworkPrimitives.types.set(identity, []);
+for (const identity of [...arrayInterfaces, ...arrayCollections])
+  frameworkPrimitives.types.set(identity, []);
 
 export interface DirectiveSite {
   readonly directive: Directive;
@@ -441,6 +447,16 @@ class CsharpConstructorNames {
    * or nothing was found while some file's membership is unknown.
    */
   targets(raw: string, start: NameScope): readonly (readonly SymbolDefinition[])[] | undefined {
+    const declarations = this.typeDeclarations(raw, start);
+    return declarations === null ? [] : declarations;
+  }
+
+  // Conversion lookup must distinguish a lexical ambiguity from a miss before
+  // it tries a class-only binding. Constructors refuse both with an empty list.
+  typeDeclarations(
+    raw: string,
+    start: NameScope,
+  ): readonly (readonly SymbolDefinition[])[] | null | undefined {
     const owners = this.ownersOf(start.file);
     if (!owners?.length) return undefined;
     // Inputs the manifests do not show can add or remove a type, so no answer here is certain.
@@ -449,7 +465,7 @@ class CsharpConstructorNames {
     const types = new Map<string, readonly SymbolDefinition[]>();
     for (const owner of owners) {
       const bound = this.lookup(raw, start, owner);
-      if (bound === null) return [];
+      if (bound === null) return null;
       // One entry per distinct type; compilations that bind the same declarations share it.
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
@@ -644,11 +660,17 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
-    lookupAt(filePath: string | undefined, id: ScopeId, spelling: string) {
+    lookupAt(
+      filePath: string | undefined,
+      id: ScopeId,
+      spelling: string,
+      owner?: SymbolDefinition,
+    ) {
       const file = filePath === undefined ? undefined : byPath.get(filePath);
-      const scope = file && csharpNameScopes(file).get(id);
-      const groups = scope && names.targets(spelling, scope);
-      return groups?.length === 1 ? groups[0] : undefined;
+      const scope = owner ? owners.get(owner.nodeId) : file && csharpNameScopes(file).get(id);
+      const groups = scope && names.typeDeclarations(spelling, scope);
+      if (groups === null || (groups && groups.length > 1)) return null;
+      return groups?.[0];
     },
     isFrameworkArray(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
@@ -658,6 +680,11 @@ export function createCsharpInvocationTypeNames(
       const scope = owners.get(owner.nodeId);
       const identity = scope && names.frameworkIdentity(name, scope);
       return !!identity && arrayInterfaces.has(identity);
+    },
+    arrayCollection(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      const identity = scope && names.frameworkIdentity(name, scope);
+      return identity && arrayCollections.has(identity) ? identity : undefined;
     },
     isFrameworkObject(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);

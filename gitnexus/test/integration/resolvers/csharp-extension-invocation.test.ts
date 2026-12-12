@@ -217,8 +217,18 @@ checkInvocations(
 
 checkInvocations(
   'review-array-interfaces',
-  ['Program.cs', 'Rejected.cs', 'Copy.cs'],
+  ['Program.cs', 'Rejected.cs', 'Copy.cs', 'Collections.cs', 'Ambiguity.cs'],
   [
+    ['Vector', 'Enumerate', 'Method:Collections.cs:CollectionExtensions.Enumerate#1'],
+    ['Rectangular', 'Collect', 'Method:Collections.cs:CollectionExtensions.Collect#1'],
+    ['Explicit', 'View', 'Method:Collections.cs:CollectionExtensions.View#1'],
+    ['BestList', 'Pick', 'Method:Collections.cs:CollectionExtensions.Pick#1'],
+    ['BestArray', 'Rank', 'Method:Collections.cs:CollectionExtensions.Rank#1'],
+    ['Second', 'Accept', 'Method:Collections.cs:CollectionExtensions.Accept#2'],
+    ['NamedElements', 'Select', 'Method:Collections.cs:OtherCollections.Select#1'],
+    ['Integers', 'Select', 'Method:Collections.cs:CollectionExtensions.Select#1'],
+    ['KnownClass', 'Place', 'Method:Ambiguity.cs:Parts.Place#2'],
+    ['KnownDelegate', 'Invoke', 'Method:Ambiguity.cs:Parts.Invoke#2'],
     ['ToObject', 'CopyTo', 'Method:Copy.cs:CopyExtensions.CopyTo#3'],
     ['ToUnrelated', 'CopyTo', 'Method:Copy.cs:CopyExtensions.CopyTo#3'],
     ['Covariant', 'Sequence', 'Method:Program.cs:Extensions.Sequence#1'],
@@ -255,6 +265,8 @@ checkInvocations(
     ['ToLong', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['ToConvertible', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
     ['Shadow', 'LocalOnly', 'overload-unknown', 'csharp-extension-method-unknown'],
+    ['Collision', 'Shadowed', 'overload-unknown', 'csharp-extension-method-unknown'],
+    ['Ambiguous', 'Place', 'overload-unknown', 'csharp-extension-method-unknown'],
   ],
 );
 

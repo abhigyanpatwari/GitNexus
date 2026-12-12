@@ -17,7 +17,7 @@ import {
   isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
-import { arrayBaseRank, arrayConversion } from './array-conversions.js';
+import { arrayBaseRank, arrayCollectionType, arrayConversion } from './array-conversions.js';
 import { conversionType } from './conversion-type.js';
 
 import {
@@ -516,8 +516,8 @@ function arrayReceiverMatch(candidate: ExtensionCandidate, call: CallEvidence): 
   const rank = isArrayType(candidate.spelling)
     ? 0
     : arrayBaseRank(candidate.spelling, candidate.scope, call.scopes);
-  // Generic array interfaces and System.Array both outrank object.
-  // Neither is implicitly convertible to the other.
+  // The applicable interfaces and System.Array all outrank object.
+  // Compare conversions between those targets in arrayPreference.
   return { fit: fit ?? 'unknown', rank: rank ?? (fit === 'yes' ? 1 : Infinity) };
 }
 
@@ -535,6 +535,23 @@ function arrayTargetFit(
   });
 }
 
+/** System.Array implements IList, which extends ICollection and IEnumerable.
+ * The generic vector interfaces also extend non-generic IEnumerable. */
+function arrayCollectionPreference(
+  left: ExtensionCandidate,
+  right: ExtensionCandidate,
+  scopes: ScopeResolutionIndexes,
+) {
+  const to = arrayCollectionType(right.spelling, right.scope, scopes);
+  if (!to) return 'incomparable';
+  const from = arrayCollectionType(left.spelling, left.scope, scopes);
+  if (from === to) return 'equal';
+  if (to === 'System.Collections.IEnumerable') return 'better';
+  if (from === 'System.Collections.IList' && to === 'System.Collections.ICollection')
+    return 'better';
+  return arrayBaseRank(left.spelling, left.scope, scopes) === 1 ? 'better' : 'incomparable';
+}
+
 /** Equal ranks do not imply comparable targets. An array overload can
  * outrank a generic interface only if that array actually implements it. */
 function arrayPreference(a: RankedCandidate, b: RankedCandidate, scopes: ScopeResolutionIndexes) {
@@ -546,7 +563,7 @@ function arrayPreference(a: RankedCandidate, b: RankedCandidate, scopes: ScopeRe
     return b.receiver > 0 || arrayTargetFit(right, left, scopes) === 'no' ? 'better' : 'equal';
   }
   if (a.receiver === 1 && b.receiver === 1 && left.spelling !== right.spelling)
-    return 'incomparable';
+    return arrayCollectionPreference(left, right, scopes);
   return undefined;
 }
 

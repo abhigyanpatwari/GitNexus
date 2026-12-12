@@ -43,8 +43,10 @@ export function conversionType(
       );
     if (shadowed) return undefined;
     const path = scopes.scopeTree.getScope(scope)?.filePath;
-    const matches = owner ? names.lookup(owner, spelling) : names.lookupAt(path, scope, spelling);
-    if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
+    const matches = names.lookupAt(path, scope, spelling, owner);
+    if (matches === null) return undefined;
+    if (matches?.some((def) => def.type === 'Delegate'))
+      return matches.length === 1 ? matches[0] : undefined;
   }
   return findClassBindingInScope(scope, spelling, scopes, undefined, {
     uniqueQualifiedNameFallback,

@@ -68,6 +68,7 @@ function elementFit(from: string, to: string, ctx: TypeContext): Fit {
   const actual = conversionType(ctx.caller, from.replace(/\?$/u, ''), ctx.scopes, false);
   if (!actual) return 'unknown';
   if (to === 'object') return referenceElement(actual, ctx.scopes) ? 'yes' : 'no';
+  if (isCsharpReservedTypeKeyword(to.replace(/\?$/u, ''))) return 'no';
   const formal = conversionType(ctx.declaration, to.replace(/\?$/u, ''), ctx.scopes, false);
   if (!formal) return 'unknown';
   if (actual.nodeId === formal.nodeId)
@@ -102,14 +103,22 @@ export function arrayBaseRank(
   return owner && invocationTypeNames(scopes)?.isFrameworkArray(owner, target) ? 1 : undefined;
 }
 
+/** Even rectangular arrays inherit the non-generic interfaces of System.Array. */
+export function arrayCollectionType(to: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const owner = findEnclosingClassDef(scope, scopes);
+  return owner && invocationTypeNames(scopes)?.arrayCollection(owner, to.replace(/\?$/u, ''));
+}
+
 function arraySupertypeFit(
   actual: NonNullable<ReturnType<typeof csharpArraySuffix>>,
   to: string,
   ctx: TypeContext,
 ): Fit | undefined {
   const target = interfaceElement(to, ctx.declaration, ctx.scopes);
-  if (!target)
+  if (!target) {
+    if (arrayCollectionType(to, ctx.declaration, ctx.scopes)) return 'yes';
     return arrayBaseRank(to, ctx.declaration, ctx.scopes) === undefined ? undefined : 'yes';
+  }
   if (actual.ranks[0] !== '[]') return 'no';
   if (actual.ranks.length === 1) return elementFit(actual.element, target, ctx);
   const inner = actual.element + actual.ranks.slice(1).join('');
