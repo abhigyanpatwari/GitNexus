@@ -95,6 +95,22 @@ void shadowedNull(User* xs, std::nullptr_t key) { xs[key].save(); }
     calls: ['specializedVector', 'shadowedNull'],
   },
   {
+    language: SupportedLanguages.CPlusPlus,
+    file: 'Partial.cpp',
+    owner: 'Selected',
+    source: `#include <vector>
+struct Selected { void save() {} };
+struct Other { void save() {} };
+template<class T> struct Box {};
+template<class A> struct std::vector<Selected, A> { Selected& operator[](const char*); };
+template<class T> struct std::vector<Box<T>> { Box<T>& operator[](const char*); };
+template<class T> struct std::vector<T*> { T*& operator[](const char*); };
+void partialVector(std::vector<Selected> xs) { xs["key"].save(); }
+void ordinaryPartial(std::vector<Other> xs) { xs["key"].save(); }
+`,
+    calls: ['partialVector'],
+  },
+  {
     language: SupportedLanguages.Kotlin,
     file: 'Main.kt',
     source: `class User { fun save() {} }

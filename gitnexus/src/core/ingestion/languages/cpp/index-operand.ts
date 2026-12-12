@@ -185,6 +185,8 @@ const FLOATING = /^(?:(?:long\s+)?double|float)$/;
 export interface CppIndexSpecialization {
   readonly collection: string;
   readonly firstType?: string;
+  /** A pointer pattern cannot match a declared class, regardless of its template arguments. */
+  readonly pointerPattern?: true;
 }
 
 const fileSpecializations = new Map<string, CppIndexSpecialization[]>();
@@ -195,7 +197,10 @@ const workspaceSpecializations = new WeakMap<
 
 function firstTypeName(written: string): string | undefined {
   const first = extractTemplateArguments(written)?.[0];
-  return first && /^\w+$/.test(first) ? first : undefined;
+  // The class template name is enough to distinguish Box<T> from an
+  // unrelated class. The same template still needs its arguments checked.
+  const head = first?.endsWith('>') ? first.split('<', 1)[0].trim() : first;
+  return head && /^\w+$/.test(head) ? head : undefined;
 }
 
 export function resetCppIndexSpecializations(filePath: string): void {
@@ -219,9 +224,16 @@ export function recordCppIndexSpecialization(node: SyntaxNode | undefined, fileP
   }
   const collection = CPP_STANDARD_INDEX_CONTAINER.exec(written)?.[1];
   if (!collection) return;
-  const complete = node.parent.childForFieldName('parameters')?.namedChildCount === 0;
+  const parameters = node.parent.childForFieldName('parameters')?.namedChildren ?? [];
+  const first = extractTemplateArguments(written)?.[0];
+  const firstType = firstTypeName(written);
+  const dependent = parameters.some((p) => p.lastNamedChild?.text === firstType);
   const names = fileSpecializations.get(filePath) ?? [];
-  names.push({ collection, firstType: complete ? firstTypeName(written) : undefined });
+  names.push({
+    collection,
+    firstType: dependent ? undefined : firstType,
+    ...(first?.endsWith('*') ? { pointerPattern: true as const } : {}),
+  });
   fileSpecializations.set(filePath, names);
 }
 
@@ -258,10 +270,11 @@ function mayUseCustomOperator(
   if (!known) return false;
   const item = firstTypeName(written);
   if (!item || !namesConcreteClass(item, via)) return true;
-  // Distinct named classes cannot be the same specialization argument. An
-  // alias, a partial specialization or an unbound name keeps the key unknown.
+  // A partial specialization may fix the element while leaving the allocator
+  // or mapped type open. A dependent or aliased element remains undecided.
   return known.some(
-    ({ firstType }) => !firstType || item === firstType || !namesConcreteClass(firstType, via),
+    ({ firstType, pointerPattern }) =>
+      !pointerPattern && (!firstType || item === firstType || !namesConcreteClass(firstType, via)),
   );
 }
 
@@ -375,7 +388,11 @@ function incompatiblePointerKey(key: string, value: string, via: CppIndexRoute):
 
 type KeyFact = ReturnType<typeof cppIndexDeclaration>;
 function incompatibleClassPointerSource(fact: KeyFact): boolean {
-  return nonConvertingClassOrEnum(fact) || fact?.arithmeticConversion === true;
+  return (
+    nonConvertingClassOrEnum(fact) ||
+    fact?.arithmeticConversion === true ||
+    fact?.explicitConversionsOnly === true
+  );
 }
 
 function nonConvertingClassOrEnum(fact: KeyFact): boolean {
@@ -406,7 +423,12 @@ function incompatibleArithmeticKey(
 ): boolean {
   if (value === '<capturing-lambda>') return true;
   if (value === '<lambda>' || value === '<function>') return builtin !== 'bool';
-  if (value === '<std-string>' || sourceFact?.plain || sourceFact?.kind === 'scoped-enum')
+  if (
+    value === '<std-string>' ||
+    sourceFact?.plain ||
+    sourceFact?.explicitConversionsOnly ||
+    sourceFact?.kind === 'scoped-enum'
+  )
     return true;
   return nullPointer || (value.endsWith('*') && builtin !== 'bool');
 }
@@ -484,6 +506,7 @@ function cppRejectsTypedOperand(
       pointer ||
       NON_ARITHMETIC_EXPRESSIONS.has(type) ||
       fact?.plain === true ||
+      fact?.explicitConversionsOnly === true ||
       fact?.kind === 'scoped-enum' ||
       (written.endsWith('*') && FLOATING.test(stripCppSpecifiers(type)))
     );

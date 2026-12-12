@@ -198,11 +198,9 @@ const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
  * the pointer is reconstructed here — at the capture layer, from the anchor,
  * which spans the whole declaration.
  *
- * EXACT SHAPE ONLY: the declaration must be precisely `<type> * <name>` once
- * whitespace is removed. `const T*`, `T**`, an array declarator, a reference,
- * a function pointer — none match, and none get a spelling, so the index step
- * declines for them. A loose match would hand back container evidence that is
- * not there and re-mint the confidently wrong edge this exists to prevent.
+ * Match exactly `<type> * <name>` after removing whitespace and cv-qualifiers.
+ * The result preserves pointee qualifiers in `const T*` and `T const*`.
+ * Double pointers, arrays, references and function pointers still decline.
  */
 function cppPointerSpelling(
   captures: CaptureMatch,

@@ -1,4 +1,5 @@
 import { pythonKeyDefinitions } from './index-declarations.js';
+import { invocationFacts, setInvocationFacts, type PythonInvocationFacts } from './invocation.js';
 import type { CaptureMatch, ParsedFile } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
@@ -37,6 +38,7 @@ export interface PythonCallResultAssignmentFact {
 export interface PythonCaptureSideChannel {
   readonly kind: 'python-capture';
   readonly indexKeys?: ReturnType<typeof pythonKeyDefinitions>;
+  readonly invocation?: PythonInvocationFacts;
   readonly subtypeDispatch?: PythonSubtypeDispatchSideChannel;
   readonly moduleAccessors: readonly PythonModuleAccessorFact[];
   readonly callResultAssignments: readonly PythonCallResultAssignmentFact[];
@@ -49,6 +51,7 @@ const assignmentsByFile = new Map<string, Map<string, PythonCallResultAssignment
 const literalAllByFile = new Map<string, readonly string[]>();
 
 export function beginPythonModuleAccessorCapture(filePath: string): void {
+  setInvocationFacts(filePath);
   accessorsByFile.delete(filePath);
   assignmentsByFile.delete(filePath);
   literalAllByFile.delete(filePath);
@@ -281,12 +284,14 @@ export function recordPythonLiteralAll(filePath: string, root: SyntaxNode): void
 export function collectPythonCaptureSideChannel(
   filePath: string,
 ): PythonCaptureSideChannel | undefined {
+  const invocation = invocationFacts(filePath);
   const subtypeDispatch = collectPythonSubtypeDispatchSideChannel(filePath);
   const moduleAccessors = [...(accessorsByFile.get(filePath)?.values() ?? [])];
   const callResultAssignments = [...(assignmentsByFile.get(filePath)?.values() ?? [])];
   const literalAll = literalAllByFile.get(filePath);
   const indexKeys = pythonKeyDefinitions(filePath);
   if (
+    invocation === undefined &&
     subtypeDispatch === undefined &&
     moduleAccessors.length === 0 &&
     callResultAssignments.length === 0 &&
@@ -296,7 +301,8 @@ export function collectPythonCaptureSideChannel(
     return undefined;
   return {
     kind: 'python-capture',
-    ...(indexKeys ? { indexKeys } : {}),
+    ...(indexKeys && { indexKeys }),
+    ...(invocation && { invocation }),
     ...(subtypeDispatch === undefined ? {} : { subtypeDispatch }),
     moduleAccessors,
     callResultAssignments,
@@ -337,6 +343,7 @@ export function applyPythonCaptureSideChannel(parsed: ParsedFile): void {
     applyPythonSubtypeDispatchSideChannel(parsed);
     return;
   }
+  setInvocationFacts(parsed.filePath, data.invocation);
   applyPythonSubtypeDispatchSideChannel({ ...parsed, captureSideChannel: data.subtypeDispatch });
 
   const facts = new Map<string, PythonModuleAccessorFact>();

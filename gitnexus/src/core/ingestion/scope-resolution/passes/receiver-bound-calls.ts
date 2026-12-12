@@ -149,6 +149,8 @@ import {
   callSuppressionIdentities,
   callResultBindingKey,
   providerCallOutcome,
+  recordCallSuppression,
+  selectedInvocationRejection,
   selectedCallKey,
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
@@ -386,6 +388,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'createReceiverNamespaceResolver'
   | 'selectReceiverTypeOwner'
   | 'resolveReceiverMember'
+  | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
   | 'receiverCallSite'
   | 'interfaceMembersAreTypeOnly'
@@ -983,28 +986,27 @@ function emitReceiverBoundCallsInPass(
     filePath: string,
   ): boolean => {
     if (result === undefined || result.kind === 'resolved') return false;
-    if (site.kind === 'call') {
-      const key = selectedCallKey(filePath, site.atRange);
-      options.selectedCalls?.set(key, null);
-      options.onSelectedCall?.(key, null);
-      options.pendingCallReceivers?.delete(key);
-    }
-    options.recordSourceBinding?.(site, {
-      status:
-        result.kind === 'ambiguous'
-          ? 'ambiguous'
-          : result.kind === 'inapplicable'
-            ? 'blocked'
-            : 'unresolved',
-      targetDefIds: result.candidateIds,
-      basis: result.kind === 'ambiguous' ? 'member-lookup-ambiguous' : `overload-${result.kind}`,
-    });
-    options.recordResolutionOutcome?.(
-      providerCallOutcome(result, site, filePath, 'receiver-bound-calls', outcomeContext),
-    );
+    recordCallSuppression(result, site, filePath, 'receiver-bound-calls', outcomeContext, options);
     handledSites.add(`${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`);
     return true;
   };
+  const suppressSelectedInvocation = (
+    filePath: string,
+    site: ReferenceSite,
+    definition: SymbolDefinition,
+  ): boolean =>
+    suppressDeletedCallTarget(
+      options.recordResolutionOutcome,
+      filePath,
+      site,
+      definition,
+      options.recordSourceBinding,
+    ) ||
+    suppressProviderResult(
+      selectedInvocationRejection(provider.invocationRejection, definition, site, filePath, scopes),
+      site,
+      filePath,
+    );
   // Active only while a source site is being resolved; nested class/chain
   // lookups report a name guess at the actual decision that made it.
   let onNameFallback: (() => void) | undefined;
@@ -2147,15 +2149,7 @@ function emitReceiverBoundCallsInPass(
           return true;
         }
         if (member === undefined) return false;
-        if (
-          !suppressDeletedCallTarget(
-            options.recordResolutionOutcome,
-            parsed.filePath,
-            site,
-            member,
-            options.recordSourceBinding,
-          )
-        ) {
+        if (!suppressSelectedInvocation(parsed.filePath, site, member)) {
           recordMember(member);
           if (
             tryEmitEdge(
@@ -2352,13 +2346,7 @@ function emitReceiverBoundCallsInPass(
         }
         if (
           result.memberDef !== undefined &&
-          !suppressDeletedCallTarget(
-            options.recordResolutionOutcome,
-            parsed.filePath,
-            site,
-            result.memberDef,
-            options.recordSourceBinding,
-          )
+          !suppressSelectedInvocation(parsed.filePath, site, result.memberDef)
         ) {
           providerSelectedMember = result.providerSelected;
           const reason = edgeReasonForMember(site.kind, result.memberDef.filePath, parsed.filePath);
@@ -2447,15 +2435,7 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -2651,15 +2631,7 @@ function emitReceiverBoundCallsInPass(
           providerSelectedMember = languageResolution?.kind === 'resolved';
           if (languageResolution?.kind === 'resolved') {
             const memberDef = languageResolution.definition;
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -2740,15 +2712,7 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -2839,15 +2803,7 @@ function emitReceiverBoundCallsInPass(
               ? lookupNamespaceMember(targetFile, memberName)
               : namespaceMembers.get(targetFile);
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               found = true;
               break;
@@ -2946,15 +2902,7 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         if (memberDef !== undefined) {
-          if (
-            suppressDeletedCallTarget(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              memberDef,
-              options.recordSourceBinding,
-            )
-          ) {
+          if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
             handledSites.add(siteKey);
             continue;
           }
@@ -3088,15 +3036,7 @@ function emitReceiverBoundCallsInPass(
         if (memberDef === undefined && walkChains && site.callForm === 'constructor') {
           const nested = findNestedClass(classDef, memberName);
           if (nested !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                nested,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, nested)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -3123,15 +3063,7 @@ function emitReceiverBoundCallsInPass(
           }
         }
         if (memberDef !== undefined) {
-          if (
-            suppressDeletedCallTarget(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              memberDef,
-              options.recordSourceBinding,
-            )
-          ) {
+          if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
             handledSites.add(siteKey);
             continue;
           }
@@ -3224,15 +3156,7 @@ function emitReceiverBoundCallsInPass(
               }
               if (picked !== undefined) {
                 const memberDef = picked;
-                if (
-                  suppressDeletedCallTarget(
-                    options.recordResolutionOutcome,
-                    parsed.filePath,
-                    site,
-                    memberDef,
-                    options.recordSourceBinding,
-                  )
-                ) {
+                if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
                   handledSites.add(siteKey);
                   found3 = true;
                   break;
@@ -3573,15 +3497,7 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
+            if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
               handledSites.add(siteKey);
               continue;
             }
@@ -3881,15 +3797,7 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         if (picked !== undefined) {
-          if (
-            suppressDeletedCallTarget(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              picked,
-              options.recordSourceBinding,
-            )
-          ) {
+          if (suppressSelectedInvocation(parsed.filePath, site, picked)) {
             handledSites.add(siteKey);
             continue;
           }
@@ -4092,15 +4000,7 @@ function emitReceiverBoundCallsInPass(
               continue;
             }
             if (memberDef !== undefined) {
-              if (
-                suppressDeletedCallTarget(
-                  options.recordResolutionOutcome,
-                  parsed.filePath,
-                  site,
-                  memberDef,
-                  options.recordSourceBinding,
-                )
-              ) {
+              if (suppressSelectedInvocation(parsed.filePath, site, memberDef)) {
                 handledSites.add(siteKey);
                 continue;
               }

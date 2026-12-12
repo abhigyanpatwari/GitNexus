@@ -104,8 +104,8 @@ export function populateGoRangeBindings(
       }
 
       if (elementType !== null && valueVar !== null) {
-        // `:=` declares the variable in the scope of its for statement, so its
-        // type belongs there. An assignment leaves the declared variable alone.
+        // `:=` binds the variable in the loop. For assignment and missing loop
+        // scopes, keep recording the inferred type on the enclosing function or module.
         const targetScope = rangeTargetScope(rangeClause, loopScope, functionScope, moduleScope);
         const mutable = targetScope.typeBindings as Map<string, TypeRef>;
         mutable.set(valueVar, {

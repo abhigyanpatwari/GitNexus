@@ -220,22 +220,39 @@ function bindsTargetModule(
   return (dot === -1 ? file : file.slice(0, dot)) === edge.localName;
 }
 
-/** The target modules `edge` binds its local name to. A grouped module import
- * (`ImportVisibility.statementsAt`) is asked once per file, as its per-file
- * edges would be, with each file's module scope. */
+/** A provider may expose a different module under the imported local name than
+ * the file the import loaded. An empty list means no parsed module owns it. */
+function providerBoundModules(
+  edge: ImportEdge,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+): ScopeId[] | undefined {
+  const paths = scopes.namespaceReceiverPaths?.(
+    {
+      localName: edge.localName,
+      importPath: edge.targetExportedName,
+      targetFile: edge.namespaceTargetFile ?? file,
+      explicitAlias: edge.explicitAlias,
+    },
+    (candidate) => scopes.moduleScopes.has(candidate),
+  );
+  return paths?.flatMap(([name, path]) => {
+    const scope = name === edge.localName ? scopes.moduleScopes.get(path) : undefined;
+    return scope === undefined ? [] : [scope];
+  });
+}
+
+/** The target modules `edge` binds its local name to. Grouped imports use the
+ * same lookup as a separate statement for each file. */
 function boundTargetModules(edge: ImportEdge, scopes: ScopeResolutionIndexes): ScopeId[] {
-  const grouped = edge.groupsFiles === true ? importEdgeFiles(edge, scopes.imports) : undefined;
-  if (grouped === undefined)
-    return bindsTargetModule(edge) && edge.targetModuleScope !== undefined
-      ? [edge.targetModuleScope]
-      : [];
-  const modules: ScopeId[] = [];
-  for (const targetFile of grouped) {
-    const moduleScope = scopes.moduleScopes.get(targetFile);
-    if (moduleScope !== undefined && bindsTargetModule(edge, targetFile, moduleScope))
-      modules.push(moduleScope);
-  }
-  return modules;
+  if (edge.kind !== 'namespace' || edge.linkStatus === 'unresolved') return [];
+  return importEdgeFiles(edge, scopes.imports).flatMap((file) => {
+    const provided = providerBoundModules(edge, file, scopes);
+    if (provided !== undefined) return provided;
+    const scope =
+      edge.groupsFiles === true ? scopes.moduleScopes.get(file) : edge.targetModuleScope;
+    return scope !== undefined && bindsTargetModule(edge, file, scope) ? [scope] : [];
+  });
 }
 
 function namespaceLocalNames(scopes: ScopeResolutionIndexes): ReadonlySet<string> {

@@ -22,6 +22,7 @@ export interface CppIndexDeclaration {
   readonly column?: number;
   readonly plain?: true;
   readonly arithmeticConversion?: true;
+  readonly explicitConversionsOnly?: true;
   readonly key?: string | number;
 }
 
@@ -76,6 +77,17 @@ function onlyArithmeticConversion(node: SyntaxNode): boolean {
   );
 }
 
+/** The specifier belongs to the declaration enclosing operator_cast.
+ * Keep dependent conditions undecided: explicit(false) permits conversion. */
+function definitelyExplicit(cast: SyntaxNode): boolean {
+  const specifier = cast.parent?.namedChildren.find(
+    (c) => c.type === 'explicit_function_specifier',
+  );
+  if (!specifier) return false;
+  const condition = specifier.namedChildren.find((c) => !c.isExtra);
+  return !condition || condition.type === 'true' || condition.text === '1';
+}
+
 function indexableMembers(members: SyntaxNode, plain: boolean) {
   const keys: string[] = [];
   const conversions: SyntaxNode[] = [];
@@ -88,10 +100,12 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
     const key = singleIndexParameter(member);
     if (key !== undefined) keys.push(key);
   }
+  const implicit = conversions.filter((cast) => !definitelyExplicit(cast));
   return {
     plain,
     keys,
-    arithmeticConversion: conversions.length > 0 && conversions.every(onlyArithmeticConversion),
+    arithmeticConversion: implicit.length > 0 && implicit.every(onlyArithmeticConversion),
+    explicitConversionsOnly: conversions.length > 0 && implicit.length === 0,
   };
 }
 
@@ -101,12 +115,18 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
   const facts = indexableMembers(members, node.parent?.type !== 'template_declaration');
   if (!facts) return;
   const key = facts.keys.length === 1 ? declaredKey(node, facts.keys[0]) : undefined;
-  if (facts.plain || facts.arithmeticConversion || key !== undefined)
+  if (
+    facts.plain ||
+    facts.arithmeticConversion ||
+    facts.explicitConversionsOnly ||
+    key !== undefined
+  )
     return {
       name,
       kind: 'class',
       plain: facts.plain || undefined,
       arithmeticConversion: facts.arithmeticConversion || undefined,
+      explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
       key,
     };
 }

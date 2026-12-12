@@ -35,6 +35,10 @@ interface GoScalar {
 
 export type GoIndexType = GoScalar | GoStructure;
 
+// '$' cannot occur in a Go identifier. A builtin's result still denotes the
+// predeclared int even inside a block that redeclares the identifier int.
+export const GO_BUILTIN_INT = '$builtin-int';
+
 function predeclaredScalar(name: string, identity?: string): GoScalar | undefined {
   if (!GO_INDEX_SCALAR.test(name)) return undefined;
   let base = name;
@@ -185,8 +189,12 @@ export function goArrayLength(
       if (!selected || selected === 'predeclared' || (onlyUntyped && selected.def.declaredType))
         return;
       const expression = goConstantInitializer(selected.def, indexes);
-      if (expression !== undefined)
-        return evaluate(expression, { scope: selected.scope, position: selected.def.nameRange });
+      if (expression === undefined) return;
+      // Local constants enter scope at the end of their ConstSpec. Resolve
+      // its RHS just before the spec, where outer names are still visible.
+      const atSpec = selected.def.declarationRange ?? selected.def.nameRange;
+      const position = atSpec && { startLine: atSpec.startLine, startCol: atSpec.startCol - 1 };
+      return evaluate(expression, { scope: selected.scope, position });
     });
   return evaluate(text, site);
 }
@@ -196,6 +204,7 @@ export function goIndexType(
   via: IndexRoute,
   role: 'key' | 'operand',
 ): GoIndexType | undefined {
+  if (role === 'operand' && name === GO_BUILTIN_INT) return predeclaredScalar('int');
   const ctx = via.declarationContext;
   if (ctx === undefined)
     return via.hasDeclaration?.(name)

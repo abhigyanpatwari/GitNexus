@@ -17,6 +17,7 @@ import {
   resolveCompoundReceiverClass,
 } from '../../../src/core/ingestion/scope-resolution/passes/compound-receiver.js';
 import { decodeReceiverChain } from '../../../src/core/ingestion/utils/receiver-chain-codec.js';
+import { IndexOperandCheck } from '../../../src/core/ingestion/scope-resolution/passes/index-access.js';
 import { buildScopeModel, type ScopeModelFixture } from '../../helpers/scope-model.js';
 
 const SOURCE = `export class Address {
@@ -283,6 +284,29 @@ describe('foldReceiverChain', () => {
  * `repos: User[]` and `grid: Grid`, so identity could not tell an element from
  * the thing that holds it.
  */
+it('preserves the selected member only on the final repeated subscript in a compound fold', () => {
+  const receiverChain = '3|nested|iln:p:0|iln:p:0';
+  const check = IndexOperandCheck.forChain(decodeReceiverChain(receiverChain), 'save');
+  const seen: (string | undefined)[] = [];
+  const result = resolveCompoundReceiverClass(
+    'nested[0][0]',
+    ctx.inScope,
+    tsFixture.scopes,
+    tsFixture.index,
+    {
+      receiverChain,
+      indexOperandCheck: check,
+      validatingIndexOperands: true,
+      elementTypeOf: (spelling, route) => {
+        if (route.kind === 'index') seen.push(route.selectedMember);
+        return typescriptScopeResolver.indexValidationElementType?.(spelling, route);
+      },
+    },
+  );
+  expect(result?.qualifiedName).toBe('User');
+  expect(seen).toEqual([undefined, 'save']);
+});
+
 describe('foldReceiverChain — index step', () => {
   it('declines a subscript on a non-container class whose member name collides with the element type', () => {
     // `Grid` declares `[i: number]: Item` AND its own `run`. Identity kept the

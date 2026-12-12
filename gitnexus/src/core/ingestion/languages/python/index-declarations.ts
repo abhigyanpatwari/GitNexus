@@ -36,7 +36,7 @@ function enumMember(statement: SyntaxNode): string | undefined {
 }
 function ordinaryEnum(node: SyntaxNode, enumNames: Set<string>): string[] | undefined {
   const bases = node.childForFieldName('superclasses')?.namedChildren;
-  if (bases?.length !== 1 || !enumNames.has(bases[0].text)) return;
+  if (bases?.length !== 1 || !enumNames.has(bases[0].text.replaceAll(/\s/gu, ''))) return;
   const body = node.childForFieldName('body')?.namedChildren.filter((n) => !n.isExtra);
   const names = body?.map(enumMember);
   if (names?.length && names.every((n): n is string => n !== undefined)) return names;
@@ -58,6 +58,23 @@ function declaredKey(node: SyntaxNode, enumNames: Set<string>): KeyFact | undefi
   if (members) return { ...at, kind: 'enum', members };
 }
 
+function forgetEnumName(names: Set<string>, name: string): void {
+  names.delete(name);
+  names.delete(name + '.Enum');
+}
+
+function rememberEnumImports(node: SyntaxNode, names: Set<string>): void {
+  const direct =
+    node.type === 'import_from_statement' && node.childForFieldName('module_name')?.text === 'enum';
+  if (!direct && node.type !== 'import_statement') return;
+  for (const entry of node.childrenForFieldName('name')) {
+    const name = entry.childForFieldName('name') ?? entry;
+    const alias = entry.childForFieldName('alias')?.text ?? name.text;
+    if (direct && name.text === 'Enum') names.add(alias);
+    if (!direct && name.text === 'enum') names.add(alias + '.Enum');
+  }
+}
+
 // A later write, alternate definition or wildcard import leaves the runtime binding open.
 function updateNames(node: SyntaxNode, enumNames: Set<string>, items: Map<string, KeyFact>): void {
   if (
@@ -69,18 +86,10 @@ function updateNames(node: SyntaxNode, enumNames: Set<string>, items: Map<string
     return;
   }
   for (const id of node.descendantsOfType('identifier')) {
-    enumNames.delete(id.text);
+    forgetEnumName(enumNames, id.text);
     items.delete(id.text);
   }
-  if (
-    node.type !== 'import_from_statement' ||
-    node.childForFieldName('module_name')?.text !== 'enum'
-  )
-    return;
-  for (const entry of node.childrenForFieldName('name')) {
-    const name = entry.childForFieldName('name') ?? entry;
-    if (name.text === 'Enum') enumNames.add(entry.childForFieldName('alias')?.text ?? name.text);
-  }
+  rememberEnumImports(node, enumNames);
 }
 function mutatedKeyClass(node: SyntaxNode): string | undefined {
   const lhs = node.childForFieldName('left');
@@ -103,7 +112,7 @@ function updateKeyDefinition(
   if (node.type === 'class_definition' || node.type === 'function_definition') {
     const name = node.childForFieldName('name')?.text;
     if (!name) return;
-    enumNames.delete(name);
+    forgetEnumName(enumNames, name);
     const fact = declaredKey(node, enumNames);
     if (fact) items.set(name, fact);
     else items.delete(name);

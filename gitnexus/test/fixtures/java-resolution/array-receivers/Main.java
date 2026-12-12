@@ -82,3 +82,9 @@ class OuterLong<A extends Long, K extends A> {
 }
 class Key {}
 enum Flag { VALUE }
+@SuppressWarnings("removal")
+class ConstructedKeys {
+  void invalidShadowedCreation(User[] v) { class Integer {} v[new Integer()].save(); }
+  void validQualifiedCreation(User[] v) { class Integer {} v[new java.lang.Integer(0)].save(); }
+  void validSimpleCreation(User[] v) { v[new Integer(0)].save(); }
+}

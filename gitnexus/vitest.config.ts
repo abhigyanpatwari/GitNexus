@@ -43,6 +43,7 @@ const LBUG_DB_TESTS = [
   'test/integration/go-incremental-method-owners.test.ts',
   'test/integration/swift-incremental-on-demand.test.ts',
   incrementalFetchRoutesTest,
+  'test/integration/fetch-url-base-incremental.test.ts',
   'test/integration/r-namespace-edit-incremental.test.ts',
   'test/integration/r-virtual-placeholder-incremental.test.ts',
   'test/integration/server-route-hook-config.test.ts',
@@ -244,6 +245,7 @@ export default defineConfig({
         test: {
           name: 'default',
           sequence: { groupOrder: 3 },
+          // Python resolver projects and their product checks run via test:conformance:python.
           include: ['test/{unit,integration}/**/*.test.ts'],
           exclude: [...LBUG_DB_TESTS, ...CLI_E2E_TESTS],
         },

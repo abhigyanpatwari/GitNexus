@@ -4,7 +4,7 @@ import {
   goInterfaceLayers,
   type GoScopedSignature,
 } from './index-signatures.js';
-import { goReceiverMethod } from './index-constant.js';
+import { goIndexPackage, goReceiverMethod } from './index-constant.js';
 import { goElementType, type GoIndexType } from './index-scalar.js';
 import { knownGoTypesDiffer, type GoElementSpelling, type GoStructure } from './index-structure.js';
 
@@ -15,15 +15,29 @@ export function goInterfaceNeedsMethod(key: GoStructure, via: Route): boolean {
   return false;
 }
 
+type Selector = { name: string; owner?: string };
+
+function methodPackage(site: GoStructure['site'], via: Route): string | undefined {
+  const indexes = via.declarationContext?.indexes;
+  if (site && indexes)
+    return goIndexPackage(indexes.scopeTree.getScope(site.scope)?.filePath, indexes);
+}
+
+// Unexported names from another package neither implement nor shadow this selector.
+function differentPackage(selector: Selector, owner?: string): boolean {
+  return !!selector.owner && !!owner && selector.owner !== owner;
+}
+
 function interfaceMethod(
   source: GoStructure,
-  name: string,
+  selector: Selector,
   via: Route,
 ): GoScopedSignature | false | undefined {
   let complete = true;
   for (const layer of goInterfaceLayers(source, (type) => goElementType(type, via))) {
-    const method = layer?.methods?.find((candidate) => candidate.name === name);
-    if (method) return { signature: method, site: layer.site };
+    const method = layer?.methods?.find((candidate) => candidate.name === selector.name);
+    if (method && !differentPackage(selector, methodPackage(layer.site, via)))
+      return { signature: method, site: layer.site };
     if (layer?.needsMethod === undefined) complete = false;
   }
   return complete ? false : undefined;
@@ -39,7 +53,7 @@ type Receiver = {
 };
 type MethodVisit = { depth: number; repeated: boolean };
 
-function declaredMethod(receiver: Receiver, name: string, via: Route): DirectLookup {
+function declaredMethod(receiver: Receiver, selector: Selector, via: Route): DirectLookup {
   const { type, pointer } = receiver;
   const def = type?.declaration;
   if (!def) {
@@ -48,6 +62,9 @@ function declaredMethod(receiver: Receiver, name: string, via: Route): DirectLoo
   }
   const indexes = via.declarationContext?.indexes;
   if (!indexes) return;
+  if (selector.owner && differentPackage(selector, goIndexPackage(def.filePath, indexes)))
+    return 'absent';
+  const { name } = selector;
   const method = goReceiverMethod(def, name, true, indexes);
   if (method === undefined) return;
   if (method === false) return 'absent';
@@ -72,19 +89,24 @@ function embeddedReceiver(
 
 function methodAtReceiver(
   receiver: Receiver,
-  name: string,
+  selector: Selector,
   via: Route,
   pending: Receiver[],
 ): DirectLookup {
   const { type } = receiver;
   if (!type) return;
   if (type.kind === 'interface') {
-    const method = interfaceMethod(type, name, via);
+    const method = interfaceMethod(type, selector, via);
     return method === false ? 'absent' : method;
   }
   const fields = type.kind === 'struct' ? type.fields?.() : undefined;
-  if (fields?.some((field) => field.name === name)) return false;
-  const direct = declaredMethod(receiver, name, via);
+  if (
+    type.kind === 'struct' &&
+    !differentPackage(selector, type.fieldPackage) &&
+    fields?.some((field) => field.name === selector.name)
+  )
+    return false;
+  const direct = declaredMethod(receiver, selector, via);
   if (direct !== 'absent' || type.kind !== 'struct') return direct;
   if (!fields) return;
   for (const field of fields) {
@@ -113,7 +135,7 @@ function skipMethodVisit(receiver: Receiver, seen: Map<string, MethodVisit>): bo
 function receiverMethod(
   base: GoIndexType,
   pointer: boolean,
-  name: string,
+  selector: Selector,
   via: Route,
 ): GoScopedSignature | false | undefined {
   const pending: Receiver[] = [{ type: base, pointer, depth: 0 }];
@@ -123,7 +145,7 @@ function receiverMethod(
   for (const receiver of pending) {
     if (receiver.depth > matchDepth) break;
     if (skipMethodVisit(receiver, seen)) continue;
-    const candidate = methodAtReceiver(receiver, name, via, pending);
+    const candidate = methodAtReceiver(receiver, selector, via, pending);
     if (candidate === undefined) return;
     if (candidate === 'absent') continue;
     if (match !== undefined) return false;
@@ -144,7 +166,9 @@ export function goMissingRequiredMethod(
   const resolve = (shape: GoElementSpelling) => goElementType(shape, via);
   for (const layer of goInterfaceLayers(key, resolve)) {
     for (const signature of layer?.methods ?? []) {
-      const method = receiverMethod(base, pointer, signature.name, via);
+      const { name } = signature;
+      const owner = /^\p{Lu}/u.test(name) ? undefined : methodPackage(layer.site, via);
+      const method = receiverMethod(base, pointer, { name, owner }, via);
       if (
         method === false ||
         (method &&

@@ -1,5 +1,5 @@
 {
-  "diagnostics": {"compiler.err.array.req.but.found": 1, "compiler.err.cant.resolve.location.args": 4, "compiler.err.override.meth": 1, "compiler.err.prob.found.req": 24},
+  "diagnostics": {"compiler.err.array.req.but.found": 1, "compiler.err.cant.resolve.location.args": 4, "compiler.err.override.meth": 1, "compiler.err.prob.found.req": 25},
   "calls": [
     {"caller": "parameter", "member": "save", "source": ["Main.java#14:2"]},
     {"caller": "trailingParameter", "member": "save", "source": ["Main.java#15:2"]},
@@ -61,6 +61,9 @@
     {"caller": "validShadowedTypeName", "member": "save", "source": ["Main.java#74:2"]},
     {"caller": "validIntBound", "member": "save", "source": ["Main.java#75:2"]},
     {"caller": "validOuterBound", "member": "save", "source": ["Main.java#78:2"]},
-    {"caller": "invalidOuterBound", "member": "save", "source": ["Main.java#81:2"], "targets": 0}
+    {"caller": "invalidOuterBound", "member": "save", "source": ["Main.java#81:2"], "targets": 0},
+    {"caller": "invalidShadowedCreation", "member": "save", "source": ["Main.java#87:2"], "targets": 0},
+    {"caller": "validQualifiedCreation", "member": "save", "source": ["Main.java#88:2"]},
+    {"caller": "validSimpleCreation", "member": "save", "source": ["Main.java#89:2"]}
   ]
 }

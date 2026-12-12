@@ -2,9 +2,10 @@ import { makeScopeId, type ScopeId, type SourcePosition, type TypeRef } from 'gi
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { goConstantInitializer } from './index-constant.js';
-import { goIndexType, selectGoName } from './index-scalar.js';
+import { GO_BUILTIN_INT, GO_INDEX_SCALAR, goIndexType, selectGoName } from './index-scalar.js';
 
 const TYPE_DECLARATIONS = new Set(['Typedef', 'TypeAlias', 'Struct', 'Interface']);
+const INT_RESULT_BUILTINS = new Set(['len', 'cap', 'copy']);
 export const GO_PREDECLARED_VALUES = new Set(['true', 'false', 'nil']);
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
@@ -43,7 +44,12 @@ export function calledGoOperand(name: string, route: IndexRoute): IndexRoute {
   if (!ctx) return { ...route, operand: undefined };
   const site = useSite(ctx);
   const selected = selectGoName(name, site, ctx.indexes, 'value');
-  if (selected === 'predeclared') return typedRoute(name, site, route);
+  if (selected === 'predeclared') {
+    if (INT_RESULT_BUILTINS.has(name)) return typedRoute(GO_BUILTIN_INT, site, route);
+    if (GO_INDEX_SCALAR.test(name) || name === 'any' || name === 'error')
+      return typedRoute(name, site, route);
+    return { ...route, operand: undefined };
+  }
   if (!selected) return { ...route, operand: undefined };
   const { def } = selected;
   if (TYPE_DECLARATIONS.has(def.type)) return typedRoute(name, site, route);

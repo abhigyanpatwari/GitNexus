@@ -31,7 +31,7 @@ export class IndexOperandCheck {
   };
 
   private constructor(
-    chain: DecodedReceiverChain,
+    readonly chain: DecodedReceiverChain,
     private readonly memberName?: string,
   ) {
     this.rejected = hasRejectedIndexOperand(chain);

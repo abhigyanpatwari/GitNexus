@@ -99,10 +99,10 @@ export function javaIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
   }
   if (!node) return undefined;
   if (node.type === 'identifier') return { kind: 'binding', value: node.text };
-  if (node.type === 'cast_expression') {
+  if (node.type === 'cast_expression' || node.type === 'object_creation_expression') {
     const type = node.childForFieldName('type');
     if (type?.type === 'type_identifier' || type?.type === 'scoped_type_identifier')
-      return { kind: 'literal', value: 'cast.' + type.text };
+      return { kind: 'literal', value: 'type.' + type.text };
   }
   const field = enumFieldToken(node);
   if (field) return { kind: 'literal', value: field };
@@ -219,11 +219,13 @@ function enumIndexField(value: string, context: IndexRoute['declarationContext']
 export function invalidJavaIndex(via: IndexRoute): boolean {
   const operand = via.operand;
   if (operand === undefined) return false;
-  const cast = operand.kind === 'literal' && operand.value.startsWith('cast.');
-  if (operand.kind === 'literal' && !cast)
+  // Both casts and constructor expressions resolve their written type at the use site.
+  // Older capture caches use cast. for the same evidence.
+  const typed = operand.kind === 'literal' && /^(?:type|cast)\./.test(operand.value);
+  if (operand.kind === 'literal' && !typed)
     return operand.value === 'invalid' || enumIndexField(operand.value, via.declarationContext);
   const type = writtenIndexType(
-    cast ? operand.value.slice(5) : operand.value,
+    typed ? operand.value.slice(5) : operand.value,
     via.declarationContext,
   );
   if (!type?.name || type.name === 'var' || /[@/]/.test(type.name)) return false;

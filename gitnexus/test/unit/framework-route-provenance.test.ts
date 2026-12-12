@@ -1715,6 +1715,176 @@ function handler() {} function other() {}`);
       expect(urls(`${header} ${body}`)).toEqual(expected);
     });
 
+    // Each row below was compiled with the repository's TypeScript (`tsc --ignoreConfig`, default
+    // options, and again with `--isolatedModules` and `--preserveConstEnums`) and run in Node 22
+    // against Express 5.3.0. A regular `enum` and a `namespace` compile to a `var` and a function
+    // that fills it, so a member read earlier throws a TypeError (all three settings) and the
+    // registration never happens. A `const enum` is inlined by default and with
+    // `--preserveConstEnums`, so the read runs; under `--isolatedModules` it throws a TypeError.
+    // A `declare` emits nothing: the read throws a ReferenceError unless the runtime supplies the
+    // name. The tool reads no compiler options, so a const enum or a declared name read earlier
+    // gives no path and keeps the chain.
+    it.each([
+      ['enum', `app.get(E.X, h).get('/chain', h); enum E { X = '/x' }`, []],
+      ['exported enum', `app.get(E.X, h).get('/chain', h); export enum E { X = '/x' }`, []],
+      ['namespace', `app.get(N.X, h).get('/chain', h); namespace N { export const X = '/x'; }`, []],
+      ['class static member', `app.get(C.X, h).get('/chain', h); class C { static X = '/x'; }`, []],
+      ['const enum', `app.get(E.X, h).get('/chain', h); const enum E { X = '/x' }`, ['GET /chain']],
+      [
+        'exported const enum',
+        `app.get(E.X, h).get('/chain', h); export const enum E { X = '/x' }`,
+        ['GET /chain'],
+      ],
+      [
+        'const enum with a computed member',
+        `app.get(E.Y, h).get('/chain', h); const enum E { X = '/x', Y = X }`,
+        ['GET /chain'],
+      ],
+      [
+        'declared enum',
+        `app.get(E.X, h).get('/chain', h); declare enum E { X = '/x' }`,
+        ['GET /chain'],
+      ],
+      [
+        'declared const enum',
+        `app.get(E.X, h).get('/chain', h); declare const enum E { X = '/x' }`,
+        ['GET /chain'],
+      ],
+      [
+        'declared namespace',
+        `app.get(N.X, h).get('/chain', h); declare namespace N { const X = '/x'; }`,
+        ['GET /chain'],
+      ],
+      // Declared first, every setting runs the read: the member folds.
+      [
+        'enum declared first',
+        `enum E { X = '/x' } app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'const enum declared first',
+        `const enum E { X = '/x' } app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'enum member beside a numeric one',
+        `enum E { N = 1, X = '/x' } app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'const enum in a block, read before',
+        "{ app.get(E.X, h).get('/chain', h); const enum E { X = '/x' } }",
+        ['GET /chain'],
+      ],
+      [
+        'const enum in a block, declared first',
+        "{ const enum E { X = '/x' } app.get(E.X, h).get('/chain', h); }",
+        ['GET /chain'],
+      ],
+      [
+        'const enum in a function',
+        "function f() { const enum E { X = '/x' } app.get(E.X, h).get('/chain', h); } f();",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named constructor',
+        "enum E { constructor = '/c' } app.get(E.constructor, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'enum read at the inherited constructor',
+        "enum E { X = '/x' } app.get(E.constructor, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named constructor',
+        "const T = { constructor: '/c' }; app.get(T.constructor, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'table read at the inherited constructor',
+        "const T = { a: '/a' }; app.get(T.constructor, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named toString',
+        "enum E { toString = '/c' } app.get(E.toString, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'enum read at the inherited toString',
+        "enum E { X = '/x' } app.get(E.toString, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named toString',
+        "const T = { toString: '/c' }; app.get(T.toString, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'table read at the inherited toString',
+        "const T = { a: '/a' }; app.get(T.toString, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named hasOwnProperty',
+        "enum E { hasOwnProperty = '/c' } app.get(E.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'enum read at the inherited hasOwnProperty',
+        "enum E { X = '/x' } app.get(E.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named hasOwnProperty',
+        "const T = { hasOwnProperty: '/c' }; app.get(T.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'table read at the inherited hasOwnProperty',
+        "const T = { a: '/a' }; app.get(T.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named __proto__',
+        "enum E { __proto__ = '/x', Y = '/y' } app.get(E.__proto__, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum with a member named __proto__, another member read',
+        "enum E { __proto__ = '/x', Y = '/y' } app.get(E.Y, h).get('/chain', h);",
+        ['GET /chain', 'GET /y'],
+      ],
+      [
+        'const enum member named __proto__',
+        "const enum E { __proto__ = '/x' } app.get(E.__proto__, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named __proto__',
+        "const T = { __proto__: '/x' }; app.get(T.__proto__, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum read as a whole',
+        `enum E { X = '/x' } app.get(E.X, h).get('/chain', h); use(E);`,
+        ['GET /chain'],
+      ],
+      [
+        'enum member written',
+        `enum E { X = '/x' } E.X = '/y'; app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain'],
+      ],
+      [
+        'enum member that is not a string',
+        `enum E { N = 1 } app.get(E.N, h).get('/chain', h);`,
+        ['GET /chain'],
+      ],
+    ])('%s', (_kind, body, expected) => {
+      expect(urls(`${header} ${body}`)).toEqual(expected);
+    });
+
     it.each(['^4.21.2', '^5.3.0'])(
       'ends the chain under the Express declaration %s too',
       async (range) => {
@@ -2195,6 +2365,26 @@ describe('the Express 5 path predicate against the installed registration', () =
       .filter(({ path, error }) => expressFiveRejects(path) !== (error !== null))
       .map(({ path, error }) => `${JSON.stringify(path)} ${error?.message.split('\n')[0] ?? 'ok'}`);
     expect(disagreements).toEqual([]);
+  });
+
+  // A route path is source text of the scanned repository: the predicate answers for any length,
+  // and a path of thousands of nested or sibling groups never overflows its stack.
+  it.each([
+    ['a chain of 255 nested groups', '/' + '{a'.repeat(255) + '}'.repeat(255), false],
+    ['a chain of 256 nested groups', '/' + '{a'.repeat(256) + '}'.repeat(256), true],
+    ['8 sibling groups', '/' + '{a}'.repeat(8), false],
+    ['9 sibling groups', '/' + '{a}'.repeat(9), true],
+    ['5,000 nested groups', '/' + '{a'.repeat(5_000) + '}'.repeat(5_000), true],
+    ['50,000 nested groups', '/' + '{a'.repeat(50_000) + '}'.repeat(50_000), true],
+    ['50,000 nested groups that never close', '/' + '{a'.repeat(50_000), true],
+    ['50,000 sibling groups', '/' + '{a}'.repeat(50_000), true],
+    ['100 kB of text', '/' + 'a'.repeat(100_000), false],
+  ])('answers for %s as Express does, in bounded time', (_label, path, rejects) => {
+    const start = Date.now();
+    expect(expressFiveRejects(path)).toBe(rejects);
+    expect(Date.now() - start).toBeLessThan(2_000);
+    // The installed Express is the judge of the rows it can register.
+    expect(registrationError(path) !== null).toBe(rejects);
   });
 
   it('draws a sample with both outcomes and every throw reason of the parser', () => {

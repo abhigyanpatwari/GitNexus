@@ -44,6 +44,36 @@ class Cases {
   public static string RefusedRead(Derived<User> v) => v["bad"].Marker;
 }`;
 
+const interfaces = useFixture('csharp-inherited-interface-indexers', {
+  'Base.cs': `interface IBase<T> { T this[bool k] { get; } }
+interface IDerived<T> : IBase<T> {}
+interface ILeaf : IDerived<Item> {}
+interface IAlt { Other this[bool k] { get; } }
+interface IAmbiguous : IAlt, ILeaf {}
+class Item { public int Save() => 1; public int Id => 1; }
+class Other { public int Save() => 2; public int Id => 2; }
+class Lookup {
+    int Inherited(IDerived<Item> a) => a[true].Save();
+    int Read(ILeaf a) => a[false].Id;
+    int WrongKey(IDerived<Item> a) => a[1].Save();
+    int Conflicting(IAmbiguous a) => a[true].Save();
+}`,
+});
+
+it('substitutes inherited interface indexers and declines competing base interfaces', () => {
+  const graph = interfaces();
+  expect(
+    getRelationships(graph, 'CALLS')
+      .filter((e) => e.target === 'Save')
+      .map((e) => [e.source, e.rel.targetId]),
+  ).toEqual([['Inherited', 'Method:Base.cs:Item.Save#0']]);
+  expect(
+    getRelationships(graph, 'ACCESSES')
+      .filter((e) => e.target === 'Id')
+      .map((e) => [e.source, e.rel.targetId]),
+  ).toEqual([['Read', 'Property:Base.cs:Item.Id']]);
+});
+
 describe('C# indexer member lookup', () => {
   const result = useFixture('csharp-indexer-inheritance', { 'Cases.cs': program });
   it('uses the first applicable class indexer and its substituted result type', () => {

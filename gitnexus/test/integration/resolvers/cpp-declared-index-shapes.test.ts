@@ -12,6 +12,10 @@ struct Catalog { :: std :: vector<User> items; };
 int rightSpacedNamespace(Catalog& catalog) { return catalog.items[0].save(); }
 int wrongSpacedNamespace(Catalog& catalog) { return catalog.items["key"].save(); }
 struct Converts { operator int() const { return 0; } };
+struct ExplicitKey { explicit operator int() const { return 0; } };
+struct AlwaysExplicit { explicit(true) operator int() const; };
+struct ImplicitKey { explicit(false) operator int() const; };
+struct MixedKey { explicit operator int() const; operator short() const; };
 struct AcceptsInt { AcceptsInt(int); bool operator<(const AcceptsInt&) const; };
 struct ConvertsToKey { operator Key() const; };
 enum class Mode { first };
@@ -45,6 +49,10 @@ int wrongEnum(std::vector<User> xs) { return xs[Mode::first].save(); }
 int rightEnum(std::vector<User> xs) { return xs[Legacy::first].save(); }
 int wrongClass(std::vector<User> xs, Key key) { return xs[key].save(); }
 int rightConverted(std::vector<User> xs, Converts key) { return xs[key].save(); }
+int wrongExplicit(std::vector<User> xs, ExplicitKey key) { return xs[key].save(); }
+int wrongAlwaysExplicit(std::vector<User> xs, AlwaysExplicit key) { return xs[key].save(); }
+int rightImplicit(std::vector<User> xs, ImplicitKey key) { return xs[key].save(); }
+int rightMixedKey(std::vector<User> xs, MixedKey key) { return xs[key].save(); }
 int wrongKeyClass(std::map<Key,User> xs) { return xs[24].save(); }
 int rightConstruct(std::map<AcceptsInt,User> xs) { return xs[24].save(); }
 int rightConversion(std::map<Key,User> xs, ConvertsToKey k) { return xs[k].save(); }
@@ -75,7 +83,9 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightFormatted',
     'rightFunction',
     'rightGeneric',
+    'rightImplicit',
     'rightKeyConversion',
+    'rightMixedKey',
     'rightOperator',
     'rightSignedByte',
     'rightSpacedNamespace',

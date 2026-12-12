@@ -2,7 +2,7 @@ import type { SourcePosition, ScopeId } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { matchingGoDelimiter, splitTopLevelGoList } from './generic-type-parameters.js';
 import { goParameterConstraint } from './index-constant.js';
@@ -56,17 +56,19 @@ export function goInstantiatedFieldKey(
   ).declarationContext?.operandBinding;
   if (!annotation) return;
   const raw = annotation.declaredSpelling ?? annotation.rawName;
-  const match = /^\*?\s*([\p{L}_][\p{L}\p{Nd}_]*)\s*\[/u.exec(raw);
+  const match = /^\*?\s*([\p{L}_][\p{L}\p{Nd}_]*(?:\s*\.\s*[\p{L}_][\p{L}\p{Nd}_]*)?)\s*\[/u.exec(
+    raw,
+  );
   if (!match || matchingGoDelimiter(raw, match[0].length - 1) !== raw.length - 1) return;
   const scope = annotation.declaredAtScope,
     where = annotation.lookupPosition;
-  const selected = selectGoName(match[1], { scope, position: where }, ctx.indexes, 'type');
-  if (
-    !selected ||
-    selected === 'predeclared' ||
-    goTypeDeclarationKey(selected.def) !== goTypeDeclarationKey(owner)
-  )
-    return;
+  const name = match[1].replaceAll(/\s/gu, '');
+  const selected = name.includes('.')
+    ? findClassBindingInScope(scope, name, ctx.indexes, undefined, { position: where })
+    : selectGoName(name, { scope, position: where }, ctx.indexes, 'type');
+  if (!selected || selected === 'predeclared') return;
+  const target = 'def' in selected ? selected.def : selected;
+  if (goTypeDeclarationKey(target) !== goTypeDeclarationKey(owner)) return;
   const parameters = claim.scope.ownedDefs.filter(
     (d) => d.type === 'Typedef' && goParameterConstraint(d, ctx.indexes),
   );

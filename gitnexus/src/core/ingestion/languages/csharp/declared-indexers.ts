@@ -129,7 +129,7 @@ function lookupIndexerOwner(
   );
   if (!owner?.declarationRange || !visibleOwner(owner, spelling, tiers(scope))) return;
   // A class cannot inherit an indexer from the interfaces it implements.
-  if (parent && owner.type === 'Interface') return null;
+  if (parent && parent.owner.type !== 'Interface' && owner.type === 'Interface') return null;
   if (!INDEXER_OWNER_TYPES.has(owner.type)) return;
   const args = typeApplicationArguments(written);
   if ((owner.typeParameters?.length ?? 0) !== (args?.length ?? 0)) return;
@@ -140,7 +140,6 @@ function lookupIndexerOwner(
   });
   const body = ctx.indexes.scopeTree.getScope(id);
   if (!body) return;
-  if (owner.type === 'Interface' && csharpIndexerBase(body, ctx.indexes.scopeTree) !== '') return;
   const actuals = parent ? args?.map((arg) => atomAtUse(arg, parent, ctx)) : args;
   return { scope: body, owner, actuals };
 }

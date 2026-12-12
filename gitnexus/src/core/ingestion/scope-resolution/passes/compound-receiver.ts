@@ -1328,7 +1328,9 @@ function foldCapturedReceiver(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
 ): SymbolDefinition | null | undefined {
-  const decoded = decodeReceiverChain(options.receiverChain);
+  // memberAfter identifies the last operand by reference. Preserve the
+  // validation walk's objects, including for repeated identical subscripts.
+  const decoded = options.indexOperandCheck?.chain ?? decodeReceiverChain(options.receiverChain);
   if (!decoded) return undefined;
   const indexOperandCheck = options.indexOperandCheck ?? IndexOperandCheck.forChain(decoded);
   const folded = foldReceiverChain(decoded, inScope, scopes, index, {

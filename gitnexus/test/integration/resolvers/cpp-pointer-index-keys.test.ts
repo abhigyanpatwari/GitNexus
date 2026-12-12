@@ -29,6 +29,8 @@ int rightText(std::map<const char*, User> xs) { return xs["ok"].save(); }
 int rightWide(std::map<const wchar_t*, User> xs) { return xs[L"ok"].save(); }
 int rightRaw(std::map<const char16_t*, User> xs) { return xs[uR"(ok)"].save(); }
 int wrongMixed(std::map<int*, User> xs, float* key) { return xs[key].save(); }
+int wrongConstMixed(std::map<const int*, User> xs, float* key) { return xs[key].save(); }
+int wrongTrailingMixed(std::map<int const*, User> xs, const float* key) { return xs[key].save(); }
 int wrongVoid(std::map<int*, User> xs, void* key) { return xs[key].save(); }
 int rightAlias(std::map<Alias*, User> xs, int* key) { return xs[key].save(); }
 int rightAliasCV(std::map<Readonly*, User> xs, const int* key) { return xs[key].save(); }
