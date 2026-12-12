@@ -28,7 +28,7 @@
     "go-kratos-mini-program": 8,
     "go-local-shadow": 1,
     "go-make-builtin": 1,
-    "go-map-element-methods": 14,
+    "go-map-element-methods": 20,
     "go-map-range": 1,
     "go-member-calls": 2,
     "go-method-chain-binding": 4,

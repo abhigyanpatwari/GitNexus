@@ -24,3 +24,8 @@ func fromPointer(s Source)                   { s.Pointers()["k"].Pointer() }
 
 func arrayPointer() *[2]Address { return nil }
 func fromArrayPointer()         { arrayPointer()[0].Pointer() }
+
+func pointerResult() *Address { return nil }
+func valueResult() Address    { return Address{} }
+func onPointer()              { pointerResult().Pointer() }
+func onValue()                { valueResult().Value() }

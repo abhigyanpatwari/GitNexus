@@ -89,6 +89,7 @@ for (const [name, grammar, provider] of grammars) {
 
     it.each([
       ["{...options, url: options.url, method: 'patch'}", 'PATCH'],
+      ["{url: options.url, method: ''}", ''],
       ["{method: 'PATCH', ...options, url: options.url}", undefined],
       ['{url: options.url, method: options.method}', undefined],
       [String.raw`{url: options.u\u0072l, method: options.m\u0065thod}`, undefined],

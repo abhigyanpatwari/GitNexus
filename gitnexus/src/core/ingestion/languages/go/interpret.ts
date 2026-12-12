@@ -39,7 +39,7 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const type = captures['@type-binding.type']?.text;
   if (type === undefined) return null;
 
-  let source: TypeRef['source'] | undefined;
+  let source: TypeRef['source'] = 'annotation';
   let normalize = normalizeGoTypeName;
   if (captures['@type-binding.self']) {
     // The receiver's pointer spelling determines its method set.
@@ -47,13 +47,10 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     normalize = (value) => value.trim();
   } else if (captures['@type-binding.constructor'] || captures['@type-binding.call-return']) {
     source = 'constructor-inferred';
-  } else if (captures['@type-binding.assertion']) {
-    source = 'annotation';
   } else if (captures['@type-binding.new']) {
     source = 'constructor-inferred';
   } else if (captures['@type-binding.field']) {
     // Struct fields carry an explicit type in the declaring file.
-    source = 'annotation';
     normalize = normalizeGoReturnType;
   } else if (
     captures['@type-binding.range'] ||
@@ -67,10 +64,12 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     normalize = normalizeGoReturnType;
   } else if (captures['@type-binding.alias']) {
     source = 'assignment-inferred';
-  } else if (!captures['@type-binding.assignment'] && captures['@type-binding.parameter']) {
+  } else if (captures['@type-binding.parameter']) {
     source = 'parameter-annotation';
   }
-  return { boundName: name, rawTypeName: normalize(type), source: source ?? 'annotation' };
+  // The assignment capture is the explicit type of a var_spec or const_spec.
+  // Copies (x := y) use the alias capture above, never this annotation.
+  return { boundName: name, rawTypeName: normalize(type), source };
 }
 
 // Go's capture-time normalization expects a single-line element after any leading whitespace.

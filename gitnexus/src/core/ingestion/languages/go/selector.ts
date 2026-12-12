@@ -238,7 +238,10 @@ function fieldAddress(
 /** Function results start as temporary values. Indexing a slice or a
  * pointer to an array can supply an address even when its source cannot. */
 export function projectGoIndexedResult(binding: TypeRef, depth: number) {
-  let result: ReceiverAddress | undefined = { binding, lacksAddress: true };
+  // A returned pointer already supplies the indirection for pointer methods.
+  // Only a non-pointer temporary needs an implicit address that Go cannot take.
+  const pointer = (binding.declaredSpelling ?? binding.rawName).trimStart().startsWith('*');
+  let result: ReceiverAddress | undefined = { binding, lacksAddress: !pointer };
   for (let i = 0; i < depth && result; i++) result = indexedAddress(result);
   if (!result) return undefined;
   return {

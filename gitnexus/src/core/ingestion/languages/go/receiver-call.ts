@@ -35,7 +35,7 @@ function indexedProducer(receiver: SyntaxNode | null) {
   return { node, indexDepth, member, receiver: callee?.childForFieldName('operand') };
 }
 
-/** Remember the call expression that supplies the receiver of pkg.make().Use().
+/** Remember the call expression that supplies the receiver of makeT().Use() or pkg.makeT().Use().
  * A method named make elsewhere in the package cannot supply its result. */
 export function recordGoReceiverCalls(
   file: ParsedFile,
@@ -50,7 +50,11 @@ export function recordGoReceiverCalls(
     );
     if (!producer) continue;
     const { node, indexDepth, member, receiver } = producer;
-    if (!indexDepth && (receiver?.type !== 'identifier' || !namespaces.has(receiver.text)))
+    if (
+      !indexDepth &&
+      receiver &&
+      (receiver.type !== 'identifier' || !namespaces.has(receiver.text))
+    )
       continue;
     const outerRange = syntheticCapture('', call, '').range;
     const site = sites.get(sourceRangeKey(outerRange));
@@ -58,9 +62,7 @@ export function recordGoReceiverCalls(
       producers.set(site, {
         name: member.text,
         range: syntheticCapture('', node, '').range,
-        ...(indexDepth > 0 && {
-          projectIndexedResult: (result: TypeRef) => projectGoIndexedResult(result, indexDepth),
-        }),
+        projectIndexedResult: (result) => projectGoIndexedResult(result, indexDepth),
       });
   }
 }

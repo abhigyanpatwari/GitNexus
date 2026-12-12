@@ -112,7 +112,7 @@ function explicitMethod(
   )
     return { receiver };
   const method = requestLiteral(resolveOption(value, initializer))?.toUpperCase();
-  return method ? { receiver, method } : undefined;
+  return method === undefined ? undefined : { receiver, method };
 }
 
 /** Keep a proven verb override separate from a pass-through of the caller's verb. */

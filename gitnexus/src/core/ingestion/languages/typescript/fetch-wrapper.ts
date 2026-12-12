@@ -1653,7 +1653,7 @@ export function createFetchWrapperContext(
     if (!sinks?.length) return {};
     const optionsMethod = sinks[0].method;
     if (sinks.some((sink) => sink.method !== optionsMethod)) return {};
-    return { forwardsOptions: true, ...(optionsMethod && { optionsMethod }) };
+    return { forwardsOptions: true, ...(optionsMethod !== undefined && { optionsMethod }) };
   };
   const facts: FetchWrapperContext['facts'] = (definition, nameNode) => {
     const fn = findFunction(definition, nameNode);

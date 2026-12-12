@@ -143,6 +143,8 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
                   nameNode,
                   nameNode.text,
                 ),
+                // Preserve the full declaredSpelling for indexing. interpretGoTypeBinding
+                // extracts the element's rawTypeName via normalizeGoTypeName.
                 '@type-binding.type': syntheticCapture(
                   '@type-binding.type',
                   sliceOrMap,

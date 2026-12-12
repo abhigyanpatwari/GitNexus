@@ -82,6 +82,7 @@ if (!fs.existsSync(tscJs)) {
 }
 
 const sourceMaps = process.env.GITNEXUS_BUILD_SOURCE_MAPS === '1';
+const mapFlags = sourceMaps ? ['--sourceMap', '--inlineSources'] : [];
 
 function runTsc(cwd, flags = []) {
   execFileSync(process.execPath, [tscJs, ...flags], {
@@ -93,11 +94,11 @@ function runTsc(cwd, flags = []) {
 
 // ── 1. Build gitnexus-shared ───────────────────────────────────────
 console.log('[build] compiling gitnexus-shared…');
-runTsc(SHARED_ROOT, sourceMaps ? ['--inlineSources'] : []);
+runTsc(SHARED_ROOT, mapFlags);
 
 // ── 2. Build gitnexus ──────────────────────────────────────────────
 console.log('[build] compiling gitnexus…');
-runTsc(ROOT, sourceMaps ? ['--sourceMap', '--inlineSources'] : []);
+runTsc(ROOT, mapFlags);
 
 // Package the thin launcher from its single authored source. It contains no
 // hook behavior; setup installs it to recover if an npm execution cache moves.

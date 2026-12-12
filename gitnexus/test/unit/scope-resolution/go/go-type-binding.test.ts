@@ -117,6 +117,24 @@ func main() {
     });
   });
 
+  it('distinguishes a typed constant from an inferred copy', () => {
+    const matches = emitGoScopeCaptures(
+      'package p\nconst Initial Level = 2\nfunc f(){ copy := Initial }',
+      'level.go',
+    );
+    const bindings = matches.map(interpretGoTypeBinding).filter(Boolean);
+    expect(bindings).toContainEqual({
+      boundName: 'Initial',
+      rawTypeName: 'Level',
+      source: 'annotation',
+    });
+    expect(bindings).toContainEqual({
+      boundName: 'copy',
+      rawTypeName: 'Initial',
+      source: 'assignment-inferred',
+    });
+  });
+
   it('preserves pkg.Type qualifier for var-spec composite literal constructors', () => {
     const src = `package main
 func main() {
