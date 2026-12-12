@@ -343,6 +343,32 @@
       "category": "error"
     }
   ],
+  "go-indexed-pointer-arrays": [
+    {
+      "file": "index.go",
+      "line": 12,
+      "column": 32,
+      "code": "typecheck",
+      "message": "invalid operation: cannot index p (variable of type *[]User)",
+      "category": "error"
+    },
+    {
+      "file": "index.go",
+      "line": 13,
+      "column": 35,
+      "code": "typecheck",
+      "message": "invalid operation: cannot index p (variable of type *map[int]User)",
+      "category": "error"
+    },
+    {
+      "file": "index.go",
+      "line": 14,
+      "column": 34,
+      "code": "typecheck",
+      "message": "invalid operation: cannot index p (variable of type **[3]User)",
+      "category": "error"
+    }
+  ],
   "go-make-builtin": [
     {
       "file": "main.go",

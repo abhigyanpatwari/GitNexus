@@ -97,9 +97,46 @@ export function goMapValueType(text: string): string | undefined {
   return head ? bracketSuffix(text, head[0].length, false) : undefined;
 }
 
+/** Skip Go whitespace and comments between tokens in a captured type spelling. */
+function skipGoTypeTrivia(text: string, start: number): number | undefined {
+  let i = start;
+  while (i < text.length) {
+    if (/\s/.test(text[i]!)) {
+      i++;
+    } else if (text.startsWith('/*', i)) {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) return undefined;
+      i = end + 2;
+    } else if (text.startsWith('//', i)) {
+      const end = text.indexOf('\n', i + 2);
+      if (end < 0) return undefined;
+      i = end + 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+/** Go permits indexing a pointer to an array, but not a pointer to a slice. */
+function goPointerArrayElement(text: string): string | undefined {
+  const start = skipGoTypeTrivia(text, 1);
+  if (start === undefined || text[start] !== '[') return undefined;
+  const bound = skipGoTypeTrivia(text, start + 1);
+  if (bound === undefined || text[bound] === ']') return undefined;
+  const end = matchingGoDelimiter(text, start);
+  if (text[end] !== ']') return undefined;
+  const element = skipGoTypeTrivia(text, end + 1);
+  if (element === undefined || element >= text.length) return undefined;
+  if (text[element] !== '*') return text.slice(element);
+  const pointed = skipGoTypeTrivia(text, element + 1);
+  return pointed !== undefined && pointed < text.length ? '*' + text.slice(pointed) : undefined;
+}
+
 /** Keep the element's pointer and package spelling across an index step. */
 export function goIndexedElementType(text: string): string | undefined {
   const spelling = text.trim();
+  if (spelling.startsWith('*')) return goPointerArrayElement(spelling);
   return spelling.startsWith('[') ? bracketSuffix(spelling, 1, true) : goMapValueType(spelling);
 }
 

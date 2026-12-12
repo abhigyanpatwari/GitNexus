@@ -22,6 +22,7 @@
     "go-for-call-expr": 4,
     "go-grouped-type-decl": 3,
     "go-inc-dec-write-access": 0,
+    "go-indexed-pointer-arrays": 5,
     "go-interface-decorator-dispatch": 7,
     "go-interface-field-dispatch": 12,
     "go-local-shadow": 1,
