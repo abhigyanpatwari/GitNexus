@@ -491,4 +491,134 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it('admits Cargo target model on raw standard-library globs (use r#std::*) (#4448)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-raw-std-glob-'));
+    try {
+      writeFixtureRepo(dir, {
+        'Cargo.toml':
+          '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n\n' +
+          '[dependencies]\nremote = { package = "actual", path = "actual" }\n',
+        'src/main.rs':
+          'use r#std::*;\nuse remote::signal;\npub fn probe() { println!("hi"); signal(); }\n',
+        'actual/Cargo.toml': '[package]\nname="actual"\nversion="0.1.0"\nedition="2021"\n',
+        'actual/src/lib.rs': 'pub fn signal() {}\n',
+      });
+      expect(await loadRustCargoTargets(dir)).toBeDefined();
+      const result = await runPipelineFromRepo(dir, () => {});
+      const calls = getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'probe' && edge.target === 'signal',
+      );
+      expect(calls.map((edge) => edge.targetFilePath)).toEqual(['actual/src/lib.rs']);
+      const imports = getRelationships(result, 'IMPORTS').filter(
+        (edge) => edge.sourceFilePath === 'src/main.rs',
+      );
+      expect(imports.map((edge) => edge.targetFilePath)).toEqual(['actual/src/lib.rs']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it.each([
+    [
+      '#[path] remapped mod r#type with crate::',
+      {
+        'src/lib.rs':
+          '#[path = "kinds/real.rs"]\nmod r#type;\n' +
+          'pub mod decoy { pub fn f() {} }\npub fn caller() { crate::r#type::f(); }\n',
+        'src/kinds/real.rs': 'pub fn f() -> u8 { 5 }\n',
+      },
+      'Function:src/kinds/real.rs:f',
+    ],
+    [
+      '#[path] remapped mod r#type with self::',
+      {
+        'src/lib.rs':
+          '#[path = "kinds/real.rs"]\nmod r#type;\n' +
+          'pub mod decoy { pub fn f() {} }\npub fn caller() { self::r#type::f(); }\n',
+        'src/kinds/real.rs': 'pub fn f() -> u8 { 5 }\n',
+      },
+      'Function:src/kinds/real.rs:f',
+    ],
+    [
+      'flat type.rs module with crate::r#type::f()',
+      {
+        'src/lib.rs':
+          'mod r#type;\npub mod decoy { pub fn f() {} }\n' +
+          'pub fn caller() { crate::r#type::f(); }\n',
+        'src/type.rs': 'pub fn f() -> u8 { 5 }\n',
+      },
+      'Function:src/type.rs:f',
+    ],
+    [
+      'raw callee crate::r#type::r#match() via #[path]',
+      {
+        'src/lib.rs':
+          '#[path = "kinds/real.rs"]\nmod r#type;\n' +
+          'pub mod decoy { pub fn r#match() {} }\npub fn caller() { crate::r#type::r#match(); }\n',
+        'src/kinds/real.rs': 'pub fn r#match() -> u8 { 5 }\n',
+      },
+      'Function:src/kinds/real.rs:r#match',
+    ],
+    [
+      'associated raw fn crate::r#type::S::r#new() via #[path]',
+      {
+        'src/lib.rs':
+          '#[path = "kinds/real.rs"]\nmod r#type;\n' +
+          'pub mod decoy { pub fn r#new() {} }\npub fn caller() { crate::r#type::S::r#new(); }\n',
+        'src/kinds/real.rs': 'pub struct S;\nimpl S { pub fn r#new() -> u8 { 5 } }\n',
+      },
+      'Function:src/kinds/real.rs:S.r#new#0',
+    ],
+    [
+      'imported flat type.rs with use crate::r#type; r#type::f()',
+      {
+        'src/lib.rs':
+          'mod r#type;\npub mod decoy { pub fn f() {} }\n' +
+          'pub fn caller() { use crate::r#type; r#type::f(); }\n',
+        'src/type.rs': 'pub fn f() -> u8 { 5 }\n',
+      },
+      'Function:src/type.rs:f',
+    ],
+    [
+      'unqualified flat r#type::f() after decoy',
+      {
+        'src/lib.rs':
+          'pub mod decoy { pub fn f() {} }\nmod r#type;\npub fn caller() { r#type::f(); }\n',
+        'src/type.rs': 'pub fn f() -> u8 { 5 }\n',
+      },
+      'Function:src/type.rs:f',
+    ],
+    [
+      'inline mod r#type after decoy with crate::r#type::f()',
+      {
+        'src/lib.rs':
+          'pub mod decoy { pub fn f() {} }\nmod r#type { pub fn f() -> u8 { 5 } }\n' +
+          'pub fn caller() { crate::r#type::f(); }\n',
+      },
+      'Function:src/lib.rs:r#type.f',
+    ],
+  ] as const)(
+    'resolves qualified calls through raw identifiers: %s (#4448)',
+    async (_label, sources, expectedTargetId) => {
+      for (const withManifest of [true, false]) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-raw-mod-call-'));
+        try {
+          writeFixtureRepo(dir, {
+            ...(withManifest
+              ? { 'Cargo.toml': '[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n' }
+              : {}),
+            ...sources,
+          });
+          const result = await runPipelineFromRepo(dir, () => {});
+          const calls = [...result.graph.iterRelationships()].filter(
+            (edge) => edge.type === 'CALLS' && edge.sourceId === 'Function:src/lib.rs:caller',
+          );
+          expect(calls.map((edge) => edge.targetId)).toEqual([expectedTargetId]);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        }
+      }
+    },
+  );
 });

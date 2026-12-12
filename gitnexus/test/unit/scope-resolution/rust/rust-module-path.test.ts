@@ -107,6 +107,12 @@ describe('moduleOfDef', () => {
   it('leaves the file module alone when there is no prefix', () => {
     expect(moduleOfDef('src/tools.rs', undefined, SINGLE)).toMatchObject({ segments: ['tools'] });
   });
+
+  it('strips raw-identifier prefixes from inline mod prefixes', () => {
+    expect(moduleOfDef('src/main.rs', 'r#outer.r#type', SINGLE)).toMatchObject({
+      segments: ['outer', 'type'],
+    });
+  });
 });
 
 describe('resolveAnchoredModulePath', () => {

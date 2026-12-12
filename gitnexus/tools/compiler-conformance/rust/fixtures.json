@@ -24,6 +24,11 @@
     "edges": 1,
     "declarations": 2
   },
+  "rust-raw-identifiers": {
+    "path": "compiler-conformance/rust-raw-identifiers",
+    "edges": 1,
+    "declarations": 3
+  },
   "rust-super-self-paths": {
     "path": "compiler-conformance/rust-super-self-paths",
     "edges": 3,
