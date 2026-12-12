@@ -761,6 +761,13 @@ interface LanguageProviderConfig {
    */
   readonly extractTextRoutes?: (filePath: string, content: string) => ExtractedRoute[];
 
+  /**
+   * Template files this provider's frameworks own, read as text, and the files
+   * each one references (layouts, partials, components). The template-links
+   * phase adds one IMPORTS edge per resolved file. Default: undefined.
+   */
+  readonly templateLinker?: TemplateLinker;
+
   /** Extract tool registrations after captures, using only emitted callable identities.
    * The map keys are declaration-name AST node IDs, local to this parsed tree. */
   readonly extractToolDefinitions?: (
@@ -1588,6 +1595,23 @@ interface LanguageProviderConfig {
     def: SymbolDefinition,
     callsite: Callsite,
   ) => 'compatible' | 'unknown' | 'incompatible';
+}
+
+/** A framework's template files and what each one references, for {@link LanguageProviderConfig.templateLinker}. */
+export interface TemplateLinker {
+  /** Whether a scanned path is one of these templates. */
+  readonly isTemplate: (filePath: string) => boolean;
+  /** Persisted reason of the template-to-file IMPORTS edges. */
+  readonly reason: string;
+  /**
+   * The existing files a template references, resolved the way its framework
+   * resolves them; `allPathSet` holds every scanned path.
+   */
+  readonly references: (
+    filePath: string,
+    content: string,
+    allPathSet: ReadonlySet<string>,
+  ) => readonly string[];
 }
 
 /** Runtime type — same as LanguageProviderConfig but with defaults guaranteed present. */
