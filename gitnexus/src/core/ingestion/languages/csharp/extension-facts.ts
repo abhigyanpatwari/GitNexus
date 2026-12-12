@@ -56,6 +56,7 @@ interface FileFacts {
   invocations: Record<string, InvocationFacts>;
   events: string[];
   calls: Record<string, ExtensionArgument[]>;
+  typeArguments?: Record<string, string[]>;
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
   integerDeclarations?: Record<string, Pick<ExtensionArgument, 'type' | 'integer' | 'nonConstant'>>;
@@ -238,6 +239,13 @@ export function recordExtensionCall(
   types: readonly string[],
   expressions: readonly (SyntaxNode | undefined)[],
 ): void {
+  const generic = name.parent;
+  if (generic?.type === 'generic_name') {
+    const list = generic.namedChildren.find((node) => node.type === 'type_argument_list');
+    const argumentsList = list?.namedChildren.filter((node) => node.type !== 'comment') ?? [];
+    facts.typeArguments ??= {};
+    facts.typeArguments[nodePosition(name)] = argumentsList.map((node) => node.text);
+  }
   if (!args.length) return;
   const values = args.map((arg, i) => {
     const expr = expressions[i];
@@ -381,6 +389,17 @@ export function scalarMemberOf(
     classCandidateFilter: (candidate) => visible.has(candidate.namespacePrefix ?? ''),
   });
   return type ? member : undefined;
+}
+
+export function invocationTypeArguments(
+  scopes: ScopeResolutionIndexes,
+  site: ReferenceSite,
+): readonly string[] | undefined {
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!path || !site.nameRange) return undefined;
+  return workspaces.get(scopes.scopeTree)?.files.get(path)?.typeArguments?.[
+    position(site.nameRange)
+  ];
 }
 
 export function extensionArguments(

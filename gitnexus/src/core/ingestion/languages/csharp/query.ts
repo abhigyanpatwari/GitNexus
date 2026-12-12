@@ -580,18 +580,9 @@ const CSHARP_SCOPE_QUERY = `
 ;; patterns to emit a receiver capture.
 (invocation_expression
   function: (member_access_expression
-    expression: (_) @reference.receiver
-    name: (identifier) @reference.name)) @reference.call.member
-
-(invocation_expression
-  function: (member_access_expression
-    expression: "this" @reference.receiver
-    name: (identifier) @reference.name)) @reference.call.member
-
-(invocation_expression
-  function: (member_access_expression
-    expression: "base" @reference.receiver
-    name: (identifier) @reference.name)) @reference.call.member
+    expression: [(_) "this" "base"] @reference.receiver
+    name: [(identifier) @reference.name
+           (generic_name (identifier) @reference.name)])) @reference.call.member
 
 ;; References — null-conditional member calls: \`obj?.Method()\`
 ;; conditional_access_expression wraps a receiver followed by a
@@ -604,7 +595,8 @@ const CSHARP_SCOPE_QUERY = `
   function: (conditional_access_expression
     (_) @reference.receiver
     (member_binding_expression
-      (identifier) @reference.name))) @reference.call.member
+      [(identifier) @reference.name
+       (generic_name (identifier) @reference.name)]))) @reference.call.member
 
 ;; References — constructor calls: \`new User(...)\`
 (object_creation_expression

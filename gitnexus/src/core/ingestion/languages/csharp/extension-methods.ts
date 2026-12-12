@@ -24,6 +24,7 @@ import {
   extensionLookupTiers,
   hasInvocationEvent,
   invocationFacts,
+  invocationTypeArguments,
   signatureOf,
   valueTypeOf,
   writableParameter,
@@ -452,6 +453,7 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
 
 interface CallEvidence {
   args: readonly ExtensionArgument[];
+  typeArguments?: readonly string[];
   scope: ScopeId;
   path: string;
   owner?: SymbolDefinition;
@@ -470,7 +472,7 @@ function checkCandidate(
   if (signature.privateMember && !insideOwner(def, call)) return undefined;
   const receiver = receiverMatch(candidate, call);
   if (receiver.fit === 'no') return undefined;
-  const generic = genericArguments(def, signature, call.args);
+  const generic = genericArguments(def, signature, call.args, call.typeArguments);
   if (generic.fit === 'no') return undefined;
   const { fit, types } = matchExtensionArguments(call.args, generic.params, {
     caller: call.scope,
@@ -641,7 +643,8 @@ export const resolveCsharpArrayMember: NonNullable<
   if (!path) return undefined;
   const args = site.arity === 0 ? [] : extensionArguments(scopes, path, site);
   if (!args) return undefined;
-  if (arrayInstanceMember(name, args))
+  const typeArguments = invocationTypeArguments(scopes, site);
+  if (!typeArguments && arrayInstanceMember(name, args))
     return {
       kind: 'unknown',
       detail: 'csharp-array-instance-member',
@@ -650,6 +653,7 @@ export const resolveCsharpArrayMember: NonNullable<
     };
   return lookupExtensionCandidates(candidates, {
     args: actualArguments(args, site.inScope, scopes),
+    typeArguments,
     scope: site.inScope,
     path,
     spelling,
@@ -658,6 +662,34 @@ export const resolveCsharpArrayMember: NonNullable<
     writableReceiver: false,
   });
 };
+
+// The shared ranker sees the erased parameter types. Preserve nullability
+// for the single null-literal comparison even without an extension.
+function hasNullOverload(
+  args: readonly ExtensionArgument[] | undefined,
+  owner: SymbolDefinition,
+  name: string,
+  model: SemanticModel,
+): boolean {
+  return (
+    args?.length === 1 &&
+    args[0].type === 'null' &&
+    model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
+  );
+}
+
+function unrankedInvocation(
+  typeArguments?: readonly string[],
+): ReceiverMemberResolution | undefined {
+  // The shared ranker cannot distinguish method type arities.
+  if (!typeArguments) return undefined;
+  return {
+    kind: 'unknown',
+    detail: 'csharp-explicit-method-type-arguments',
+    candidateIds: [],
+    candidateSetComplete: false,
+  };
+}
 
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
@@ -673,13 +705,10 @@ export function resolveCsharpExtensionMember(
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
   if (!args) return undefined;
-  // The shared ranker sees the erased parameter types. Preserve nullability
-  // for the single null-literal comparison even without an extension.
-  const nullOverload =
-    args.length === 1 &&
-    args[0].type === 'null' &&
-    model.methods.lookupAllByOwner(ownerDef.nodeId, memberName).length > 1;
-  if (!candidates && !nullOverload && !hasInvocationEvent(scopes, memberName)) return undefined;
+  const nullOverload = hasNullOverload(args, ownerDef, memberName, model);
+  const typeArguments = invocationTypeArguments(scopes, site);
+  const onlyEvents = !candidates && !nullOverload && !typeArguments;
+  if (onlyEvents && !hasInvocationEvent(scopes, memberName)) return undefined;
   const hierarchy = invocationHierarchy(ownerDef, scopes);
   const actual = actualArguments(args, site.inScope, scopes);
   const ordinary = lookupInvocationMember({
@@ -688,11 +717,11 @@ export function resolveCsharpExtensionMember(
     model,
     hierarchy,
     args: actual,
-    onlyEvents: !candidates && !nullOverload,
+    onlyEvents,
     acceptsMethod: (member) => acceptsInstanceCall(member, site, args, scopes),
   });
-  if (ordinary === 'method-group') return undefined;
-  if (ordinary || !candidates) return ordinary;
+  if (ordinary && ordinary !== 'method-group') return ordinary;
+  if (ordinary === 'method-group' || !candidates) return unrankedInvocation(typeArguments);
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   // Some type bindings project a collection to its element for chain lookup.
@@ -703,6 +732,7 @@ export function resolveCsharpExtensionMember(
   }
   const call: CallEvidence = {
     args: actual,
+    typeArguments,
     scope: site.inScope,
     path,
     owner: ownerDef,
