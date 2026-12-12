@@ -83,11 +83,8 @@ export function csharpConversionRank(
   const listRank = frameworkListRank(literal, formal, paramType);
   if (listRank !== undefined) return listRank ?? undefined;
   if (argType === paramType) return 0;
-  if (isArrayType(argType)) {
-    const fit = arrayConversion(argType, paramType);
-    if (fit === 'no') return Infinity;
-    if (fit === 'yes') return isArrayType(paramType) ? 1 : 14;
-  }
+  const arrayRank = arrayArgumentRank(argType, paramType);
+  if (arrayRank !== undefined) return arrayRank;
   const target = paramType.replace(/\?$/u, '');
   const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;
   if (argType === target) return lift;
@@ -97,6 +94,14 @@ export function csharpConversionRank(
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;
   return numericRank(argType, target, literal);
+}
+
+function arrayArgumentRank(argType: string, paramType: string): number | undefined {
+  if (!isArrayType(argType)) return undefined;
+  const fit = arrayConversion(argType, paramType);
+  if (fit === 'no') return Infinity;
+  if (fit === 'yes') return isArrayType(paramType) ? 1 : 14;
+  return undefined;
 }
 
 function numericRank(

@@ -5,4 +5,5 @@ class Pick
     public Pick(string text) { }
     public static Pick FromFloat(float x) => new Pick((Shade)x);
     public static Pick FromDouble(double x) => new Pick((Shade)x);
+    public static Pick FromDecimal(decimal x) => new Pick((Shade)x);
 }

@@ -34,6 +34,9 @@ struct SumExplicit { explicit(1 + 0) operator int() const; };
 struct SumImplicit { explicit(0 + 0) operator int() const; };
 struct LargeImplicit { explicit(40000 == 0) operator int() const; };
 struct LargeExplicit { explicit(40000 > 32767) operator int() const; };
+struct Sum { explicit(40000 + 0 == 40000) operator int() const; };
+struct LargerSum { explicit(40000 + 30000 != 70000) operator int() const; };
+struct Wrapping { explicit(4294967295u + 1u == 0) operator int() const; };
 struct Precise { explicit(9007199254740992 == 9007199254740993) operator int() const; };
 struct HexExplicit { explicit(0x1u) operator int() const; };
 struct BinaryExplicit { explicit((0b0'1ULL)) operator int() const; };
@@ -93,6 +96,9 @@ int wrongSumExplicit(std::vector<User> xs, SumExplicit key) { return xs[key].sav
 int rightSumImplicit(std::vector<User> xs, SumImplicit key) { return xs[key].save(); }
 int rightLargeImplicit(std::vector<User> xs, LargeImplicit key) { return xs[key].save(); }
 int wrongLargeExplicit(std::vector<User> xs, LargeExplicit key) { return xs[key].save(); }
+int wrongSum(std::vector<User> xs, Sum key) { return xs[key].save(); }
+int rightLargerSum(std::vector<User> xs, LargerSum key) { return xs[key].save(); }
+int wrongWrapping(std::vector<User> xs, Wrapping key) { return xs[key].save(); }
 int rightPrecise(std::vector<User> xs, Precise key) { return xs[key].save(); }
 int wrongHexExplicit(std::vector<User> xs, HexExplicit key) { return xs[key].save(); }
 int wrongBinaryExplicit(std::vector<User> xs, BinaryExplicit key) { return xs[key].save(); }
@@ -133,6 +139,7 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightImplicit',
     'rightKeyConversion',
     'rightLargeImplicit',
+    'rightLargerSum',
     'rightMixedKey',
     'rightMutable',
     'rightNestedKey',

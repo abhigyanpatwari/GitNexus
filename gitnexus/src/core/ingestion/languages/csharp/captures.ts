@@ -1345,6 +1345,12 @@ const CAPTURING_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'anonymous_method_expression',
 ]);
 
+function isValueAccessor(node: SyntaxNode): boolean {
+  if (node.type !== 'accessor_declaration') return false;
+  const accessor = node.childForFieldName('name')?.text;
+  return accessor === 'set' || accessor === 'init' || accessor === 'add' || accessor === 'remove';
+}
+
 /** An empty spelling is a claimed but opaque value. Only a genuine lexical
  * miss may fall back to a member on the enclosing type. */
 function declaredIdentifierType(identifier: SyntaxNode, depth: number): ArgumentValue | undefined {
@@ -1356,11 +1362,8 @@ function declaredIdentifierType(identifier: SyntaxNode, depth: number): Argument
       ? callableVariableType(node, name)
       : statementVariableType(node, child, name, identifier.startIndex, depth);
     if (found !== undefined) return found;
-    if (name === 'value' && node.type === 'accessor_declaration') {
-      const accessor = node.childForFieldName('name')?.text;
-      if (accessor === 'set' || accessor === 'init' || accessor === 'add' || accessor === 'remove')
-        return variableTypeSpelling(node.parent?.parent?.childForFieldName('type') ?? null);
-    }
+    if (name === 'value' && isValueAccessor(node))
+      return variableTypeSpelling(node.parent?.parent?.childForFieldName('type') ?? null);
     if (callable && !CAPTURING_SCOPE_TYPES.has(node.type)) break;
   }
   const owner = findEnclosingTypeDeclaration(identifier);

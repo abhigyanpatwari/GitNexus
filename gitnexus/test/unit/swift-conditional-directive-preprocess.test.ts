@@ -7,6 +7,24 @@ import {
 } from '../../src/core/ingestion/languages/swift/conditional-directive-preprocess.js';
 
 it.each([
+  ['#if true', false],
+  ['#if false\n#else', false],
+  ['#if false\n#elseif true', false],
+  ['#if true\n#if true', false],
+  ['#if DEBUG', true],
+  ['#if DEBUG\n#if true', true],
+  ['#if DEBUG\n#elseif true', true],
+  ['#if true\n#if DEBUG', true],
+] as const)('classifies the final unclosed Swift branch after %s', (prefix, uncertain) => {
+  const source = prefix + '\nstruct A {}\n';
+  const line = prefix.split('\n').length + 1;
+  expect(swiftConditionalLines(source).has(line)).toBe(uncertain);
+  expect(swiftUnavailableLines(source).has(line)).toBe(uncertain);
+  expect(swiftInactiveLines(source).has(line)).toBe(false);
+  expect(preprocessSwiftConditionalDirectives(source)).toBe(source);
+});
+
+it.each([
   ['#if false', 'func excluded() {}'],
   ['#if DEBUG\n#if false', 'func excluded() {}'],
   ['#if true\nfunc live() {}\n#else', 'func excluded() {}'],

@@ -11,6 +11,11 @@ public class Target {
 public class Arrays {
   public void TakeList(IList<object> values) {}
   public void TakeCollection(ICollection<object> values) {}
+  public void TakeRows(object[][] rows) {}
+  public void UseRows(int[][] numbers, string[][] words) {
+    TakeRows(numbers);
+    TakeRows(words);
+  }
   public void Use(string[] items) {
     TakeList(items);
     TakeCollection(items);

@@ -1,6 +1,8 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
+const maximumInteger = 2n ** 63n - 1n;
+
 /** Non-negative literals are exact even when their C++ type varies by
  * target. Keep arithmetic independent of integer width and signedness. */
 function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
@@ -13,7 +15,7 @@ function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
     const value = integerLiteralValue(literal.digits);
     // Decimal signed literals must fit a signed long long. A size suffix
     // depends on the target, so keep its original portable range.
-    const max = /z/i.test(literal.suffix) ? 32767n : 0x7fff_ffff_ffff_ffffn;
+    const max = /z/i.test(literal.suffix) ? 32767n : maximumInteger;
     return value !== undefined && value <= max ? value : undefined;
   }
   if (node.type === 'parenthesized_expression') {
@@ -26,13 +28,26 @@ function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
   return operand === undefined ? undefined : BigInt(!operand);
 }
 
+/** Signed overflow is forbidden in a constant expression. Unsigned addition
+ * can wrap, so keep a potentially unsigned sum only when no width can wrap it. */
+function integerSum(node: SyntaxNode, left: bigint, right: bigint): bigint | undefined {
+  const sum = left + right;
+  if (sum > maximumInteger) return undefined;
+  if (left === 0n || right === 0n || sum <= 0xffffn) return sum;
+  // Unsuffixed hexadecimal, octal and binary literals can also be unsigned.
+  const signed = node
+    .descendantsOfType('number_literal')
+    .every((literal) => /^(?:0|[1-9][0-9']*)[lL]{0,2}$/u.test(literal.text));
+  return signed ? sum : undefined;
+}
+
 function binaryValue(node: SyntaxNode, depth: number): bigint | undefined {
   const left = literalValue(node.childForFieldName('left'), depth);
   const right = literalValue(node.childForFieldName('right'), depth);
   if (left === undefined || right === undefined) return undefined;
   switch (node.childForFieldName('operator')?.text) {
     case '+':
-      return left + right <= 32767n ? left + right : undefined;
+      return integerSum(node, left, right);
     case '-':
       return left >= right ? left - right : undefined;
     case '==':

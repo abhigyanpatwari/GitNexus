@@ -50,8 +50,8 @@
   {
     "project": "cpp-explicit-condition",
     "families": ["selectNumber"],
-    "sites": 3,
-    "edges": 3
+    "sites": 5,
+    "edges": 5
   },
   {
     "project": "cpp-nested-index",

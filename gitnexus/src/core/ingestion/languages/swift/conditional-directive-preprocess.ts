@@ -273,17 +273,6 @@ function visitUncertainBranches(
   }
 }
 
-function finishInactiveBranches(
-  parts: readonly string[],
-  openGroups: readonly DirectiveGroup[],
-  visit: (firstLine: number, lastLine: number) => void,
-): void {
-  for (const group of openGroups) {
-    group.directiveLines.push(parts.length + 1);
-    visitInactiveBranches(parts, group, visit);
-  }
-}
-
 function scanSwiftConditionalGroups(
   sourceText: string,
   visitGroup?: (firstLine: number, lastLine: number) => void,
@@ -301,6 +290,11 @@ function scanSwiftConditionalGroups(
   };
   const openGroups: DirectiveGroup[] = [];
   let blankedAny = false;
+
+  function classifyBranches(group: DirectiveGroup): void {
+    if (visitInactive) visitInactiveBranches(parts, group, visitInactive);
+    if (visitGroup) visitUncertainBranches(parts, group, visitGroup);
+  }
 
   function visitDirective(
     kind: string,
@@ -330,8 +324,7 @@ function scanSwiftConditionalGroups(
     if (kind !== 'endif') return;
 
     openGroups.pop();
-    if (visitInactive) visitInactiveBranches(parts, openGroup, visitInactive);
-    if (visitGroup) visitUncertainBranches(parts, openGroup, visitGroup);
+    classifyBranches(openGroup);
     const parentGroup = openGroups[openGroups.length - 1];
     // Every branch survives preprocessing, so the enclosing branch sees the sum
     // — not one branch's delta.
@@ -365,11 +358,11 @@ function scanSwiftConditionalGroups(
     visitDirective(directive, index, braceDepthAtStart, openGroup);
   }
 
-  const unclosed = openGroups[0];
-  if (unclosed !== undefined) {
-    visitGroup?.(unclosed.directiveLines[0]! / 2 + 1, (parts.length + 1) / 2);
-    // End the last branch at EOF for lookup only. Keep malformed source intact.
-    if (visitInactive) finishInactiveBranches(parts, openGroups, visitInactive);
+  // Classify the last branch of every unfinished group as if it ended
+  // at EOF. The source itself must keep the unbalanced directives.
+  for (const group of openGroups) {
+    group.directiveLines.push(parts.length + 1);
+    classifyBranches(group);
   }
   return blankedAny ? parts.join('') : sourceText;
 }

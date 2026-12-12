@@ -1071,7 +1071,7 @@ class CsharpConstructorNames {
     if (!owners) return undefined;
     const selectConstructor =
       call?.site.constructorInitializer !== undefined ||
-      hasRealArgument(call) ||
+      this.needsConstructorConversions(call, start) ||
       this.seesStaticImport(start) ||
       (call !== undefined && bare && this.declaresNestedType(start, written.path, owners));
     if (bare && !selectConstructor) return undefined;
@@ -1085,6 +1085,26 @@ class CsharpConstructorNames {
     // name is a definitive refusal and cannot fall back to an unrelated type.
     if (declarations === undefined) return undefined;
     return declarations ?? [];
+  }
+
+  /** A raw name cannot distinguish an array's interface conversion from
+   * the variance of a constructed list or interface. Use the same typed
+   * conversion checks for ordinary and statically imported constructors. */
+  private needsConstructorConversions(
+    call: ConstructorCallSite | undefined,
+    start: NameScope,
+  ): boolean {
+    if (hasRealArgument(call)) return true;
+    return (
+      call?.site.argumentTypes?.some((type) => {
+        if (csharpArraySuffix(type)) return true;
+        if (!type.includes('<')) return false;
+        const identity = this.frameworkIdentity(type, start);
+        return identity
+          ? arrayInterfaces.has(identity)
+          : this.frameworkBinding(type, start, frameworkLists) === listDefinition;
+      }) ?? false
+    );
   }
 
   /** A nested type is visible in the enclosing types and all their partial declarations. */
@@ -2320,7 +2340,7 @@ class CsharpConstructorNames {
       !call.site.constructorInitializer &&
       !parent &&
       !bound.viaStaticImport &&
-      !hasRealArgument(call)
+      !this.needsConstructorConversions(call, start)
     )
       return undefined;
     if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);
