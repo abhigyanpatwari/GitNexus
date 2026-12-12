@@ -24,6 +24,24 @@ function ctorRefs(src: string) {
 
 const wrap = (expr: string) => `class C { void M() { ${expr} } }`;
 
+it('recovers adjacent native-named type parameters without moving later declarations or calls', () => {
+  const source = `class Native {
+    public static void A<nint>() { Alpha(); }
+    public static void B<nuint>() { Beta(); }
+    public void Tail() { Gamma(); }
+  }`;
+  const groups = emitCsharpScopeCaptures(source, 'Native.cs');
+  const lines = source.split('\n');
+  const names = groups.flatMap((group) => {
+    const name = group['@declaration.name'] ?? group['@reference.name'];
+    if (!name) return [];
+    const { startLine, startCol, endCol } = name.range;
+    expect(lines[startLine - 1].slice(startCol, endCol)).toBe(name.text);
+    return [name.text];
+  });
+  expect(names).toEqual(['Native', 'A', 'Alpha', 'B', 'Beta', 'Tail', 'Gamma']);
+});
+
 describe('emitCsharpScopeCaptures — qualified constructor names (F35)', () => {
   it('binds the simple name for an unqualified `new Foo()`', () => {
     expect(ctorRefs(wrap('var x = new Foo();'))).toContainEqual({

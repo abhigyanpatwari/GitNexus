@@ -8,6 +8,9 @@ namespace App {
     public string Parameter(Box<Other> r, User x) => r.Pick(x);
     public string Qualified(Data.Box<Other> r, User x) => r.Pick(x);
     public string Shadow(Box<User> repo, User x) => this.repo.Pick(x);
+    public string OtherIn(Box<Other> r, User x) => r.Inspect(in x);
+    public string WrongMode(Box<User> r, User x) => r.Inspect(out x);
+    public string InvalidStorage(Box<User> r) => r.Inspect(in new User());
   }
 }
 namespace Outside {

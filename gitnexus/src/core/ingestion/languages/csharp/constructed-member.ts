@@ -185,6 +185,20 @@ export function rejectConstructedTypeConstraint(
     : undefined;
 }
 
+/** Explicit in (or ref with CS9191) requires addressable storage and identity.
+ * Omitting the modifier allows a converted temporary instead. */
+function explicitInFit(
+  input: ExtensionArgument,
+  actual: KnownTypeArgument | undefined,
+  target: KnownTypeArgument,
+): Fit {
+  if (input.mode !== 'in' && input.mode !== 'ref') return 'no';
+  if (!input.variable || input.storage === 'invalid') return 'no';
+  if (input.mode === 'ref' && input.storage === 'readonly') return 'no';
+  if (!actual || (input.storage !== 'writable' && input.storage !== 'readonly')) return 'unknown';
+  return actual.identity === target.identity ? 'yes' : 'no';
+}
+
 function nominalInputFit(
   input: ExtensionArgument,
   formal: ExtensionParameter,
@@ -194,11 +208,12 @@ function nominalInputFit(
 ): Fit | undefined {
   if (input.name && input.name !== formal.name) return 'no';
   if (input.mode && !formal.mode) return 'no';
-  if (formal.mode || input.mode || formal.variadic) return undefined;
+  if (formal.variadic || (formal.mode && formal.mode !== 'in')) return undefined;
+  const actual = knownTypeArgument(input.type, actualScope, scopes);
+  if (input.mode) return explicitInFit(input, actual, target);
   if (input.type === 'default') return 'yes';
   if (input.type === 'null' && target.kind === 'parameter') return 'unknown';
   if (input.type === 'null') return target.kind === 'value' ? 'no' : 'yes';
-  const actual = knownTypeArgument(input.type, actualScope, scopes);
   if (actual?.identity === target.identity) return 'yes';
   return referenceInputFit(actual, target, scopes);
 }

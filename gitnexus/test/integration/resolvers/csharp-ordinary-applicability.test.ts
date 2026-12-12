@@ -467,25 +467,39 @@ describe('C# members of a constructed receiver', () => {
       expect(calls.map((edge) => edge.rel.targetId)).toEqual([`Method:Box.cs:Box.${member}#1`]);
     },
   );
-  it.each(['Field', 'Local', 'Parameter', 'Qualified', 'Shadow', 'NoImport'])(
-    '%s records the rejected invocation',
+  it.each(['OmittedIn', 'ExplicitIn', 'ReadonlyIn', 'OpenIn', 'RefIn'])(
+    '%s binds the constructed readonly parameter',
     (caller) => {
-      const result = invalid();
-      expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual(
-        [],
-      );
-      const name = caller === 'NoImport' ? 'Ordinary' : 'Pick';
-      expect(result.resolutionOutcomes).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            kind: 'suppressed',
-            name,
-            callerId: expect.stringContaining('.' + caller + '#'),
-          }),
-        ]),
-      );
+      const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+      expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Box.cs:Box.Inspect#1']);
     },
   );
+  it.each([
+    ['Field', 'Pick'],
+    ['Local', 'Pick'],
+    ['Parameter', 'Pick'],
+    ['Qualified', 'Pick'],
+    ['Shadow', 'Pick'],
+    ['NoImport', 'Ordinary'],
+    ['OtherIn', 'Inspect'],
+    ['WrongMode', 'Inspect'],
+    ['InvalidStorage', 'Inspect'],
+  ])('%s records the rejected invocation', (caller, name) => {
+    const result = invalid();
+    const calls = getRelationships(result, 'CALLS').filter((edge) => edge.source === caller);
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(
+      caller === 'InvalidStorage' ? ['Class:Box.cs:User'] : [],
+    );
+    expect(result.resolutionOutcomes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'suppressed',
+          name,
+          callerId: expect.stringContaining('.' + caller + '#'),
+        }),
+      ]),
+    );
+  });
 });
 
 describe('C# lexical type arguments and receiver constraints', () => {

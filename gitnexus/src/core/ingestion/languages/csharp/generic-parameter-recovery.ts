@@ -29,8 +29,16 @@ function misparsedParameters(generic: Parser.SyntaxNode): readonly Parser.Syntax
 export function recoverNativeTypeParameters(tree: Parser.Tree, source: string): Parser.Tree {
   if (!tree.rootNode.hasError || (!source.includes('nint') && !source.includes('nuint')))
     return tree;
-  const parameters = tree.rootNode.descendantsOfType('generic_name').flatMap(misparsedParameters);
-  if (!parameters.length) return tree;
+  const parameters = tree.rootNode
+    .descendantsOfType(['generic_name', 'type_parameter'])
+    .flatMap((node) => {
+      if (node.type === 'generic_name') return misparsedParameters(node);
+      // A malformed method can make its sibling parse as a local function. Repair
+      // both in one pass, before the second declaration changes context.
+      const name = node.childForFieldName('name');
+      return name && isCsharpNativeInteger(name.text) ? [name] : [];
+    });
+  if (!parameters.some((token) => token.type === 'predefined_type')) return tree;
   const chunks: string[] = [];
   let end = 0;
   for (const token of parameters) {
