@@ -9,15 +9,34 @@ import type { ThriftDetection, ThriftLanguagePlugin } from './types.js';
 
 const GENERATED_MEMBER_TYPES = new Set(['Iface', 'Client']);
 const SERVICE_TYPE_RE = /^[A-Z][A-Za-z0-9]*(?:Service|Management)$/;
+const JAVA_TYPE_BODIES = new Set([
+  'class_body',
+  'enum_body',
+  'interface_body',
+  'annotation_type_body',
+]);
+const LOCAL_VARIABLE_SCOPES = new Set([
+  'block',
+  'constructor_body',
+  'for_statement',
+  'switch_block',
+]);
+const OBJECT_METHOD_ARITIES = new Map([
+  ['clone', [0]],
+  ['equals', [1]],
+  ['finalize', [0]],
+  ['getClass', [0]],
+  ['hashCode', [0]],
+  ['notify', [0]],
+  ['notifyAll', [0]],
+  ['toString', [0]],
+  ['wait', [0, 1, 2]],
+]);
 
 interface VariableBinding {
-  name: string;
-  serviceName: string;
-  usesGeneratedServiceMember: boolean;
-  scopeStart: number;
-  scopeEnd: number;
-  declarationEnd: number;
-  scopeSize: number;
+  service: ServiceTypeMatch | null;
+  scope: Parser.SyntaxNode;
+  visibleFrom: number;
 }
 
 interface ServiceTypeMatch {
@@ -32,27 +51,30 @@ const VARIABLE_PATTERNS = compilePatterns({
     {
       meta: {},
       query: `
-        (field_declaration
-          type: (_) @type
-          declarator: (variable_declarator
-            name: (identifier) @var))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (local_variable_declaration
-          type: (_) @type
-          declarator: (variable_declarator
-            name: (identifier) @var))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (formal_parameter
-          type: (_) @type
-          name: (identifier) @var)
+        [
+          (field_declaration
+            type: (_) @type
+            declarator: (variable_declarator name: (identifier) @var))
+          (local_variable_declaration
+            type: (_) @type
+            declarator: (variable_declarator name: (identifier) @var))
+          (formal_parameter type: (_) @type name: (identifier) @var)
+          (spread_parameter (variable_declarator name: (identifier) @var))
+          (enhanced_for_statement type: (_) @type name: (identifier) @var)
+          (try_with_resources_statement
+            resources: (resource_specification
+              (resource type: (_) @type name: (identifier) @var)))
+          (catch_clause (catch_formal_parameter name: (identifier) @var))
+          (lambda_expression parameters: [
+            (identifier) @var
+            (inferred_parameters (identifier) @var)
+          ])
+          (instanceof_expression right: (_) @type name: (identifier) @var)
+          (switch_rule
+            (switch_label
+              (pattern
+                (type_pattern (_) @type (identifier) @var))))
+        ] @declaration
       `,
     },
   ],
@@ -67,7 +89,8 @@ const CALL_PATTERNS = compilePatterns({
       query: `
         (method_invocation
           object: (identifier) @receiver
-          name: (identifier) @method)
+          name: (identifier) @method
+          arguments: (argument_list) @arguments)
       `,
     },
     {
@@ -75,9 +98,10 @@ const CALL_PATTERNS = compilePatterns({
       query: `
         (method_invocation
           object: (field_access
-            object: (this)
+            object: (this) @this_receiver
             field: (identifier) @receiver)
-          name: (identifier) @method)
+          name: (identifier) @method
+          arguments: (argument_list) @arguments)
       `,
     },
   ],
@@ -113,6 +137,37 @@ function serviceFromType(typeText: string): ServiceTypeMatch | null {
     : null;
 }
 
+export function serviceFromAnnotatedClient(
+  typeText: string,
+  annotationName: string,
+): ServiceTypeMatch | null {
+  // Trim whitespace next to dots while preserving the annotation's outer whitespace.
+  const qualifiers = annotationName.split('.').map((segment, index, segments) => {
+    const startTrimmed = index === 0 ? segment : segment.trimStart();
+    return index === segments.length - 1 ? startTrimmed : startTrimmed.trimEnd();
+  });
+  const annotationSimpleName = qualifiers.pop() ?? '';
+  const isThriftClient =
+    /Thrift(?:Rpc)?Client$/.test(annotationSimpleName) ||
+    (annotationSimpleName.endsWith('RpcClient') && qualifiers.includes('thrift'));
+  const isNegating = /^(?:Not|Non|Disabled?|Skip(?:ped)?|Ignored?)(?=[A-Z_])/.test(
+    annotationSimpleName,
+  );
+  if (!isThriftClient || isNegating) {
+    return null;
+  }
+
+  const segments = typeText.split('.');
+  let last = segments.pop();
+  while (last === '') last = segments.pop();
+  if (!last) return null;
+
+  // Prefer stripping the interface prefix when it precedes a service name.
+  const clientMatch =
+    /^I([A-Z][A-Za-z0-9]*)Client$/.exec(last) ?? /^([A-Z][A-Za-z0-9]*)Client$/.exec(last);
+  return clientMatch ? { serviceName: clientMatch[1], usesGeneratedServiceMember: true } : null;
+}
+
 function methodNamesInClassBody(body: Parser.SyntaxNode): string[] {
   const names: string[] = [];
   for (let i = 0; i < body.namedChildCount; i++) {
@@ -133,54 +188,118 @@ function nearestAncestor(node: Parser.SyntaxNode, types: Set<string>): Parser.Sy
   return null;
 }
 
-function bindingScope(varNode: Parser.SyntaxNode): {
+function bindingScope(
+  declaration: Parser.SyntaxNode,
+  nameEnd: number,
+): {
   scope: Parser.SyntaxNode;
-  declarationEnd: number;
+  visibleFrom: number;
 } | null {
-  const declaration = nearestAncestor(
-    varNode,
-    new Set(['field_declaration', 'local_variable_declaration', 'formal_parameter']),
-  );
-  if (!declaration) return null;
+  const parent = declaration.parent;
+  const owner = parent?.type === 'formal_parameters' ? parent.parent : declaration;
+  let scope: Parser.SyntaxNode | null | undefined;
+  switch (declaration.type) {
+    case 'field_declaration':
+      scope = nearestAncestor(declaration, JAVA_TYPE_BODIES);
+      break;
+    case 'local_variable_declaration':
+      scope = nearestAncestor(declaration, LOCAL_VARIABLE_SCOPES);
+      break;
+    case 'instanceof_expression': {
+      const ifStmt = nearestAncestor(declaration, new Set(['if_statement']));
+      scope = ifStmt?.childForFieldName('consequence');
+      break;
+    }
+    case 'switch_rule':
+      scope = declaration;
+      break;
+    default:
+      // This also selects the record class body for its component fields.
+      scope = owner?.childForFieldName('body');
+      break;
+  }
+  if (!scope) return null;
+  // Resources are visible in later resource initializers, but never in catch or finally.
+  const visibleFrom =
+    declaration.type === 'local_variable_declaration' ||
+    declaration.type === 'try_with_resources_statement'
+      ? nameEnd
+      : scope.startIndex;
+  return { scope, visibleFrom };
+}
 
-  if (declaration.type === 'field_declaration') {
-    const classBody = nearestAncestor(declaration, new Set(['class_body']));
-    if (!classBody) return null;
-    return { scope: classBody, declarationEnd: 0 };
+function serviceFromFieldAnnotations(
+  declaration: Parser.SyntaxNode,
+  typeText: string,
+  imports: ReadonlyMap<string, string>,
+): ServiceTypeMatch | null {
+  const modifiers = declaration.namedChildren.find((node) => node.type === 'modifiers');
+  for (const modifier of modifiers?.namedChildren ?? []) {
+    if (modifier.type !== 'marker_annotation' && modifier.type !== 'annotation') continue;
+    const name = modifier.childForFieldName('name')?.text;
+    if (!name) continue;
+    const service = serviceFromAnnotatedClient(typeText, imports.get(name) ?? name);
+    if (service) return service;
+  }
+  return null;
+}
+
+function simpleImportName(qualifiedName: string): string {
+  const lastDot = qualifiedName.lastIndexOf('.');
+  return lastDot === -1 ? qualifiedName : qualifiedName.slice(lastDot + 1).trimStart();
+}
+
+function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, VariableBinding[]> {
+  const imports = new Map<string, string>();
+  for (const node of tree.rootNode.namedChildren) {
+    if (node.type !== 'import_declaration') continue;
+    const [name, wildcard] = node.namedChildren.filter((child) => !child.isExtra);
+    if (wildcard || name?.type !== 'scoped_identifier') continue;
+    const qualifiedName = name.text;
+    imports.set(simpleImportName(qualifiedName), qualifiedName);
   }
 
-  if (declaration.type === 'formal_parameter') {
-    const callable = nearestAncestor(
-      declaration,
-      new Set(['method_declaration', 'constructor_declaration']),
-    );
-    if (!callable) return null;
-    return { scope: callable, declarationEnd: 0 };
+  const bindings = new Map<string, VariableBinding[]>();
+  for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
+    const { declaration, type: typeNode, var: varNode } = match.captures;
+    if (!declaration || !varNode) continue;
+    const scope = bindingScope(declaration, varNode.endIndex);
+    if (!scope) continue;
+    // Keep unrecognized declarations so they can shadow an outer client.
+    const typeText = typeNode?.text ?? '';
+    const service =
+      serviceFromType(typeText) ??
+      (declaration.type === 'field_declaration'
+        ? serviceFromFieldAnnotations(declaration, typeText, imports)
+        : null);
+    const name = varNode.text;
+    const binding = { ...scope, service };
+    const existing = bindings.get(name);
+    if (existing) existing.push(binding);
+    else bindings.set(name, [binding]);
   }
-
-  const block = nearestAncestor(declaration, new Set(['block']));
-  if (!block) return null;
-  return { scope: block, declarationEnd: declaration.endIndex };
+  return bindings;
 }
 
 function resolveServiceForReceiver(
   bindings: VariableBinding[],
-  receiver: string,
   callNode: Parser.SyntaxNode,
-): VariableBinding | null {
+  explicitThis: boolean,
+): ServiceTypeMatch | null {
   const callStart = callNode.startIndex;
+  const receiverBody = explicitThis ? nearestAncestor(callNode, JAVA_TYPE_BODIES) : null;
   const candidates = bindings.filter(
     (binding) =>
-      binding.name === receiver &&
-      binding.scopeStart <= callStart &&
-      callStart <= binding.scopeEnd &&
-      binding.declarationEnd <= callStart,
+      (!explicitThis || binding.scope.id === receiverBody?.id) &&
+      binding.visibleFrom <= callStart &&
+      callStart < binding.scope.endIndex,
   );
   candidates.sort((a, b) => {
-    if (a.scopeSize !== b.scopeSize) return a.scopeSize - b.scopeSize;
-    return b.declarationEnd - a.declarationEnd;
+    const aSize = a.scope.endIndex - a.visibleFrom;
+    const bSize = b.scope.endIndex - b.visibleFrom;
+    return aSize - bSize || b.visibleFrom - a.visibleFrom;
   });
-  return candidates[0] ?? null;
+  return candidates[0]?.service ?? null;
 }
 
 export const JAVA_THRIFT_PLUGIN: ThriftLanguagePlugin = {
@@ -188,44 +307,33 @@ export const JAVA_THRIFT_PLUGIN: ThriftLanguagePlugin = {
   language: Java,
   scan(tree) {
     const out: ThriftDetection[] = [];
-    const bindings: VariableBinding[] = [];
-
-    for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
-      const typeNode = match.captures.type;
-      const varNode = match.captures.var;
-      if (!typeNode || !varNode) continue;
-      const service = serviceFromType(typeNode.text);
-      if (!service) continue;
-      const scope = bindingScope(varNode);
-      if (!scope) continue;
-      bindings.push({
-        name: varNode.text,
-        serviceName: service.serviceName,
-        usesGeneratedServiceMember: service.usesGeneratedServiceMember,
-        scopeStart: scope.scope.startIndex,
-        scopeEnd: scope.scope.endIndex,
-        declarationEnd: scope.declarationEnd,
-        scopeSize: scope.scope.endIndex - scope.scope.startIndex,
-      });
-    }
+    const bindings = collectVariableBindings(tree);
 
     for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
       const receiver = match.captures.receiver?.text;
       const methodName = match.captures.method?.text;
-      const callNode = match.captures.receiver?.parent;
-      if (!receiver || !methodName) continue;
-      if (!callNode) continue;
-      const binding = resolveServiceForReceiver(bindings, receiver, callNode);
-      if (!binding) continue;
+      const callNode = match.captures.method?.parent;
+      if (!receiver || !methodName || !callNode) continue;
+      const candidates = bindings.get(receiver);
+      if (!candidates) continue;
+      const service = resolveServiceForReceiver(
+        candidates,
+        callNode,
+        !!match.captures.this_receiver,
+      );
+      if (!service) continue;
+      const isObjectMethod = OBJECT_METHOD_ARITIES.get(methodName)?.includes(
+        match.captures.arguments.namedChildren.filter((node) => !node.isExtra).length,
+      );
       out.push({
         role: 'consumer',
-        serviceName: binding.serviceName,
+        serviceName: service.serviceName,
         methodName,
         symbolName: `${receiver}.${methodName}`,
         source: 'java_thrift_consumer',
         confidenceWithIdl: 0.75,
-        confidenceWithoutIdl: 0.45,
-        usesGeneratedServiceMember: binding.usesGeneratedServiceMember,
+        confidenceWithoutIdl: isObjectMethod ? 0 : 0.45,
+        usesGeneratedServiceMember: service.usesGeneratedServiceMember,
       });
     }
 
