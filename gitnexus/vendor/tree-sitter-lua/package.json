@@ -1,0 +1,19 @@
+{
+  "name": "tree-sitter-lua",
+  "version": "0.4.1-g816840c",
+  "description": "Lua grammar for tree-sitter",
+  "repository": "https://github.com/tree-sitter-grammars/tree-sitter-lua",
+  "license": "MIT",
+  "main": "bindings/node/index.js",
+  "types": "bindings/node/index.d.ts",
+  "_vendoredBy": "gitnexus — upstream generated src/, prebuilds/, and bindings/node/binding.cc copied byte-for-byte from @tree-sitter-grammars/tree-sitter-lua@0.4.1 (https://github.com/tree-sitter-grammars/tree-sitter-lua@816840c592ab973500ae9750763c707b447e7fef). GitNexus keeps its synchronous CommonJS loader and hardened binding.gyp. Prebuilds can also be rebuilt from these sources by build-tree-sitter-prebuilds.yml. Do not edit generated C by hand.",
+  "peerDependencies": {
+    "tree-sitter": "0.25.1"
+  },
+  "peerDependenciesMeta": {
+    "tree-sitter": {
+      "optional": true
+    }
+  },
+  "_upstreamCommit": "816840c592ab973500ae9750763c707b447e7fef"
+}

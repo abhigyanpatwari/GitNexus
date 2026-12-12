@@ -78,6 +78,7 @@ GRAMMARS: dict[str, tuple[str, str, str]] = {
     "tree-sitter-objc":       ("tree-sitter-grammars/tree-sitter-objc", "master", "src/parser.c"),
     "tree-sitter-proto":      ("coder3101/tree-sitter-proto",        "main",   "src/parser.c"),
     "tree-sitter-zig":        ("tree-sitter-grammars/tree-sitter-zig", "master", "src/parser.c"),
+    "tree-sitter-lua":        ("tree-sitter-grammars/tree-sitter-lua", "main",   "src/parser.c"),
 }
 
 # npm-installed grammars deliberately held below npm latest (surfaced so reviewers

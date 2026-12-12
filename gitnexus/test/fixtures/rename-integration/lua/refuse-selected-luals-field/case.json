@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming a selected comment-only LuaLS ---@field property.",
+  "categories": ["luals", "comment-anchored", "negative", "unchanged-on-error"],
+  "target": { "name": "x", "kind": "Property", "file": "model.lua", "startLine": 1 },
+  "newName": "y",
+  "expect": { "status": "error", "code": "unsupported_occurrence", "planningStatus": "unsupported" }
+}

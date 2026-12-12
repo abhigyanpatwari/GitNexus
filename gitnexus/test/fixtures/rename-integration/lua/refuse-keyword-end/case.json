@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming to Lua reserved keyword 'end'.",
+  "categories": ["invalid-name", "negative", "unchanged-on-error"],
+  "target": { "name": "target", "kind": "Function", "file": "model.lua", "startLine": 0 },
+  "newName": "end",
+  "expect": { "status": "error", "code": "invalid_name", "planningStatus": "blocked" }
+}

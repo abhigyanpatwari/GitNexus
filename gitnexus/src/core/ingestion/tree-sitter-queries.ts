@@ -3309,6 +3309,58 @@ import { SupportedLanguages } from 'gitnexus-shared';
 
 const OBJECTIVE_C_QUERIES = `((translation_unit) @objc.root)`;
 
+export const LUA_QUERIES = `
+;; Free & local function declarations
+(function_declaration
+  name: (identifier) @name) @definition.function
+
+;; Dot & colon table methods (including arbitrarily nested A.B.f / A.B:f)
+(function_declaration
+  name: (dot_index_expression
+    field: (identifier) @name)) @definition.method
+(function_declaration
+  name: (method_index_expression
+    method: (identifier) @name)) @definition.method
+
+;; Assignment-bound functions anchored on inner function_definition (lhsIndex===rhsIndex filtered in shouldSkipDefinitionCapture)
+(assignment_statement
+  (variable_list name: (identifier) @name)
+  (expression_list value: (function_definition) @definition.function))
+(assignment_statement
+  (variable_list name: (dot_index_expression field: (identifier) @name))
+  (expression_list value: (function_definition) @definition.method))
+
+;; Table-constructor methods & inline properties (filtered to owned tables in shouldSkipDefinitionCapture)
+(field
+  name: (identifier) @name
+  value: (function_definition) @definition.method)
+(field
+  name: (identifier) @name
+  value: (_) @val) @definition.property
+
+;; Local variables anchored per LHS identifier (unique matchDefinitions offset; skipped for fn/class/index-1 require RHS in shouldSkipDefinitionCapture)
+(variable_declaration
+  (assignment_statement (variable_list name: (identifier) @name @definition.variable)))
+(variable_declaration
+  (variable_list name: (identifier) @name @definition.variable))
+
+;; Static string imports (require / pcall(require, ...) / dofile / loadfile)
+(function_call
+  name: (identifier) @_fn
+  arguments: (arguments (string content: (string_content) @import.source))
+  (#any-of? @_fn "require" "dofile" "loadfile")) @import
+(function_call
+  name: (identifier) @_pcall
+  arguments: (arguments (identifier) @_req (string content: (string_content) @import.source))
+  (#eq? @_pcall "pcall")
+  (#eq? @_req "require")) @import
+
+;; Calls (CallExtractor parity; scope-resolution owns production CALLS edges)
+(function_call name: (identifier) @call.name) @call
+(function_call name: (dot_index_expression field: (identifier) @call.name)) @call
+(function_call name: (method_index_expression method: (identifier) @call.name)) @call
+`;
+
 export const LANGUAGE_QUERIES: Record<SupportedLanguages, string> = {
   [SupportedLanguages.TypeScript]: TYPESCRIPT_QUERIES,
   [SupportedLanguages.JavaScript]: JAVASCRIPT_QUERIES,
@@ -3329,4 +3381,5 @@ export const LANGUAGE_QUERIES: Record<SupportedLanguages, string> = {
   [SupportedLanguages.R]: R_QUERIES,
   [SupportedLanguages.Cobol]: '', // Standalone regex processor — no tree-sitter queries
   [SupportedLanguages.Zig]: ZIG_QUERIES,
+  [SupportedLanguages.Lua]: LUA_QUERIES,
 };

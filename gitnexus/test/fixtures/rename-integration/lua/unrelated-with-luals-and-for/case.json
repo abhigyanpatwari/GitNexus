@@ -1,0 +1,15 @@
+{
+  "language": "lua",
+  "description": "Unrelated function rename succeeds in a workspace containing unselected ---@field annotations and for loop binders.",
+  "categories": ["luals-unrelated", "for-binder"],
+  "target": { "name": "target", "kind": "Function", "file": "model.lua", "startLine": 2 },
+  "newName": "tally",
+  "expect": { "status": "success", "edits": 2 },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "run", "kind": "Function", "file": "model.lua", "startLine": 9 },
+      "to": { "name": "target", "kind": "Function", "file": "model.lua", "startLine": 2 }
+    }
+  ]
+}

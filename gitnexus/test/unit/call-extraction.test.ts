@@ -149,6 +149,7 @@ describe('callExtractor on LanguageProvider', () => {
       SupportedLanguages.Swift,
       SupportedLanguages.Dart,
       SupportedLanguages.Vue,
+      SupportedLanguages.Lua,
     ];
     for (const lang of languages) {
       const provider = getProvider(lang);

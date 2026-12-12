@@ -31,6 +31,7 @@ const fixtures: Partial<Record<SupportedLanguages, [filename: string, source?: s
   vue: ['vue-hazards.vue'],
   zig: ['sample.zig', 'fn choose(x: i32) i32 { if (x > 0) { return 1; } return 2; }'],
   r: ['sample.R', 'choose <- function(x) {\n  if (x) 1 else 2\n}\n'],
+  lua: ['sample.lua', 'local function choose(x)\n  if x then return 1 end\n  return 2\nend\n'],
   'objective-c': [
     'sample.m',
     '@interface Counter\n- (int)get:(int)x;\n@end\n@implementation Counter\n- (int)get:(int)x { if (x) return 1; return 2; }\n@end\n',

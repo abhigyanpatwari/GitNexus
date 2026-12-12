@@ -173,8 +173,14 @@ describe('getLanguageFromFilename', () => {
     });
   });
 
+  describe('Lua', () => {
+    it('detects .lua files', () => {
+      expect(getLanguageFromFilename('main.lua')).toBe(SupportedLanguages.Lua);
+    });
+  });
+
   describe('unsupported', () => {
-    it.each(['.scala', '.lua', '.txt', '.md', '.json', '.yaml'])(
+    it.each(['.scala', '.elixir', '.txt', '.md', '.json', '.yaml'])(
       'returns null for %s files',
       (ext) => {
         expect(getLanguageFromFilename(`file${ext}`)).toBeNull();

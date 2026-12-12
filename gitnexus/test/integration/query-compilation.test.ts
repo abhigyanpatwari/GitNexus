@@ -34,6 +34,7 @@ describe('Query compilation smoke tests', () => {
     [SupportedLanguages.Swift]: 'test.swift',
     [SupportedLanguages.Dart]: 'test.dart',
     [SupportedLanguages.R]: 'test.R',
+    [SupportedLanguages.Lua]: 'test.lua',
   };
 
   // Known query compilation failures — remove from this set as PRs fix them

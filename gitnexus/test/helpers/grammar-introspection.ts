@@ -79,6 +79,10 @@ const GRAMMAR_PACKAGES: Partial<Record<SupportedLanguages, { pkg: string; subpat
     pkg: 'tree-sitter-zig',
     subpaths: ['src/node-types.json'],
   },
+  [SupportedLanguages.Lua]: {
+    pkg: 'tree-sitter-lua',
+    subpaths: ['src/node-types.json'],
+  },
 };
 
 /** Languages the gate validates (everything with a grammar package). */

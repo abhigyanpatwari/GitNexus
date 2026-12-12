@@ -21,6 +21,7 @@ export const VENDORED_GRAMMAR_PACKAGES: ReadonlySet<string> = new Set([
   'tree-sitter-kotlin',
   'tree-sitter-objc',
   'tree-sitter-zig',
+  'tree-sitter-lua',
 ]);
 
 /** Absolute directory of a vendored grammar package under `vendor/`. */

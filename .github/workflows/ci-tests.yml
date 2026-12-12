@@ -32,6 +32,7 @@ jobs:
       GITNEXUS_REQUIRE_FTS: '1'
       GITNEXUS_REQUIRE_VECTOR: '1'
       GITNEXUS_REQUIRE_ZIG: '1'
+      GITNEXUS_REQUIRE_LUA: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -486,6 +487,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       GITNEXUS_REQUIRE_ZIG: '1'
+      GITNEXUS_REQUIRE_LUA: '1'
       GITNEXUS_REQUIRE_VECTOR: '1'
     steps:
       # persist-credentials: false — runs tests + uploads a blob artifact; the
@@ -1091,6 +1093,7 @@ jobs:
         run: npx vitest run test/unit/parser-loader-abi.test.ts test/unit/group/grpc-extractor.test.ts
         env:
           GITNEXUS_REQUIRE_ZIG: '1'
+          GITNEXUS_REQUIRE_LUA: '1'
         working-directory: gitnexus
 
   # End-to-end smoke test for the #1728 packaging fix: pack the published

@@ -195,6 +195,19 @@ ${members(n, (j) => `  pub fn make${i}_${j}(self: C${i}) C${i} { return self; }`
 ${previous(i, (p) => `pub fn usePrevious(value: previous.C${p}) previous.C${p} { return value.make${p}_0().make${p}_1(); }`)}
 `,
   }),
+  lua: (i: number, n: number): SourceFile => ({
+    path: `src/c${i}.lua`,
+    content:
+      [
+        previous(i, (p) => `local prev = require("src.c${p}")`),
+        `local C${i} = {}`,
+        members(n, (j) => `---@return C${i}\nfunction C${i}:make${i}_${j}() return self end`),
+        previous(i, (p) => `function C${i}:usePrevious() return prev:make${p}_0():make${p}_1() end`),
+        `return C${i}`,
+      ]
+        .filter(Boolean)
+        .join('\n') + '\n',
+  }),
 } satisfies Record<SupportedLanguages, Generator>;
 
 export function corpus(language: SupportedLanguages, count: number, methods: number) {

@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming when rawget looks up the selected symbol name.",
+  "categories": ["reflection", "rawget", "negative", "unchanged-on-error"],
+  "target": { "name": "foo", "kind": "Method", "file": "model.lua", "startLine": 1 },
+  "newName": "bar",
+  "expect": { "status": "error", "code": "unsupported_occurrence", "planningStatus": "unsupported" }
+}

@@ -1,0 +1,8 @@
+{
+  "language": "lua",
+  "description": "Refuse renaming when the destination name is lexically shadowed by a local variable at a call site.",
+  "categories": ["shadowing", "name-collision", "negative", "unchanged-on-error"],
+  "target": { "name": "target", "kind": "Function", "file": "model.lua", "startLine": 0 },
+  "newName": "shadow",
+  "expect": { "status": "error", "code": "name_collision", "planningStatus": "blocked" }
+}
