@@ -68,6 +68,18 @@ function elementFit(from: string, to: string, ctx: TypeContext): Fit {
     : 'unknown';
 }
 
+/** A vector converts to the framework's generic collection interfaces by
+ * identity or reference conversion of the element, including IList<T>.
+ * A source interface with the same name does not get this conversion. */
+function interfaceElement(type: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const target = type.replace(/\?$/u, '');
+  const open = target.indexOf('<');
+  if (open <= 0 || !target.endsWith('>')) return;
+  const owner = findEnclosingClassDef(scope, scopes);
+  if (!owner || !invocationTypeNames(scopes)?.isArrayInterface(owner, target)) return;
+  return target.slice(open + 1, -1).trim();
+}
+
 /** A typed array has a better conversion to System.Array than to object. */
 export function arrayBaseRank(
   to: string,
@@ -80,13 +92,25 @@ export function arrayBaseRank(
   return owner && invocationTypeNames(scopes)?.isFrameworkArray(owner, target) ? 1 : undefined;
 }
 
+function arraySupertypeFit(
+  actual: NonNullable<ReturnType<typeof csharpArraySuffix>>,
+  to: string,
+  ctx: TypeContext,
+): Fit | undefined {
+  const target = interfaceElement(to, ctx.declaration, ctx.scopes);
+  if (!target)
+    return arrayBaseRank(to, ctx.declaration, ctx.scopes) === undefined ? undefined : 'yes';
+  if (actual.ranks[0] !== '[]') return 'no';
+  if (actual.ranks.length === 1) return elementFit(actual.element, target, ctx);
+  const inner = actual.element + actual.ranks.slice(1).join('');
+  return arrayConversion(inner, target, ctx) ?? 'unknown';
+}
+
 export function arrayConversion(from: string, to: string, ctx: TypeContext): Fit | undefined {
   const actual = csharpArraySuffix(from);
   if (!actual) return undefined;
   const formal = csharpArraySuffix(to);
-  if (!formal) {
-    return arrayBaseRank(to, ctx.declaration, ctx.scopes) === undefined ? undefined : 'yes';
-  }
+  if (!formal) return arraySupertypeFit(actual, to, ctx);
   for (const [i, rank] of formal.ranks.entries()) {
     if (actual.ranks[i] !== rank) return 'no';
   }

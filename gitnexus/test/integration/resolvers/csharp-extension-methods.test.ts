@@ -559,10 +559,8 @@ const ROWS: readonly Row[] = [
   },
   // The null literal converts to both parameters. Only int? converts to object.
   { source: 'RateNull', member: 'Rate', targets: [`Method:${MODELS_FILE}:Order.Rate#1~int?`] },
-  // Roslyn binds order.Pick(1000) to Pick(object): the constant does not fit byte. Whether an
-  // `int` constant fits depends on its value, which this ranker does not carry, so it must
-  // not link Pick(byte) (it would for 1) and records no target for either overload.
-  { source: 'PickLarge', member: 'Pick', targets: [] },
+  // 1000 exceeds the byte range, so Roslyn calls the object overload.
+  { source: 'PickLarge', member: 'Pick', targets: [`Method:${MODELS_FILE}:Order.Pick#1~object`] },
   // A conversion that holds for every value still outranks `object`.
   {
     source: 'ToneFloat',

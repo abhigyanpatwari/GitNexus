@@ -149,6 +149,11 @@ interface Compilation {
   readonly namespaces: Set<string>;
   readonly globals: DirectiveSite[];
 }
+const arrayInterfaces = new Set(
+  ['IEnumerable', 'IReadOnlyCollection', 'IReadOnlyList', 'ICollection', 'IList'].map(
+    (name) => 'System.Collections.Generic.' + name + '`1',
+  ),
+);
 const frameworkPrimitives: Compilation = {
   types: new Map(
     Array.from(
@@ -156,9 +161,10 @@ const frameworkPrimitives: Compilation = {
       (name): [string, SymbolDefinition[]] => ['System.' + name, []],
     ),
   ),
-  namespaces: new Set(['System']),
+  namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
   globals: [],
 };
+for (const identity of arrayInterfaces) frameworkPrimitives.types.set(identity, []);
 
 export interface DirectiveSite {
   readonly directive: Directive;
@@ -647,6 +653,11 @@ export function createCsharpInvocationTypeNames(
     isFrameworkArray(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return !!scope && names.frameworkIdentity(name, scope) === 'System.Array';
+    },
+    isArrayInterface(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      const identity = scope && names.frameworkIdentity(name, scope);
+      return !!identity && arrayInterfaces.has(identity);
     },
     isFrameworkObject(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
