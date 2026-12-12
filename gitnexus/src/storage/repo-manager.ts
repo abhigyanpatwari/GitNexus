@@ -24,6 +24,7 @@ import {
   resolveRepoIdentityRoot,
   stripUrlCredentials,
 } from './git.js';
+import { contentRetentionFromMeta } from '../core/content-retention.js';
 import { compareCodeUnits, stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { writeFileAtomic } from './fs-atomic.js';
 import { getGlobalDir } from './global-dir.js';
@@ -1955,8 +1956,8 @@ export const findRegistryEntryByName = (
 
 // On a cold mirror a detached branch may finish while the primary is still
 // building. Admit its registry entry only with its own generation evidence.
-async function hasPublishedBranch(entry: RegistryEntry): Promise<boolean> {
-  if (!Array.isArray(entry.branches)) return false;
+async function findPublishedBranch(entry: RegistryEntry): Promise<DiscoveryStorage | undefined> {
+  if (!Array.isArray(entry.branches)) return undefined;
   for (const summary of entry.branches) {
     if (typeof summary?.branch !== 'string' || !summary.branch) continue;
     const dir = path.join(entry.storagePath, BRANCHES_DIR, branchSlug(summary.branch));
@@ -1980,12 +1981,17 @@ async function hasPublishedBranch(entry: RegistryEntry): Promise<boolean> {
       )
         continue;
       const file = await fs.lstat(resolveGraphPath(dir, meta));
-      if (file.isFile() && file.size > 0) return true;
+      if (file.isFile() && file.size > 0) {
+        return {
+          graphPath: resolveGraphPath(dir, meta),
+          contentRetention: contentRetentionFromMeta(meta),
+        };
+      }
     } catch {
       /* A stale branch summary cannot certify this entry. */
     }
   }
-  return false;
+  return undefined;
 }
 
 /**
@@ -2003,6 +2009,7 @@ export function listRegisteredRepos(opts: {
   validate: true;
   discovery: DiscoveryMetadataCache;
 }): Promise<DiscoveredRegistryEntry[]>;
+export function listRegisteredRepos(opts: { validate: true }): Promise<DiscoveredRegistryEntry[]>;
 export function listRegisteredRepos(opts?: { validate?: boolean }): Promise<RegistryEntry[]>;
 export async function listRegisteredRepos(opts?: {
   validate?: boolean;
@@ -2037,21 +2044,30 @@ export async function listRegisteredRepos(opts?: {
   for (const [entry, inspection] of entries.map(
     (entry, i) => [entry, inspections[i]] as [RegistryEntry, (typeof inspections)[number]],
   )) {
+    const publishedBranch =
+      LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB &&
+      inspection.state === 'owned' &&
+      !inspection.hasCodeIndexDB
+        ? await findPublishedBranch(entry)
+        : undefined;
     const meetsRequirements =
       LIST_STORAGE_REQUIREMENTS.allowedStates.includes(inspection.state) &&
       (!LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB ||
         inspection.hasCodeIndexDB ||
-        (inspection.state === 'owned' && (await hasPublishedBranch(entry))));
+        Boolean(publishedBranch));
     if (meetsRequirements || isTransientStorageInspection(inspection)) {
       // A transient filesystem failure keeps the row visible, without evidence
       // of usable storage. Only this inspection can supply that evidence.
       if (discovery) {
         const row: DiscoveredRegistryEntry = { ...entry };
-        if (meetsRequirements && inspection.discovery) row.discovery = inspection.discovery;
+        if (meetsRequirements && (inspection.discovery || publishedBranch))
+          row.discovery = inspection.discovery ?? publishedBranch;
         else delete row.discovery;
         valid.push(row);
       } else {
-        valid.push(entry);
+        valid.push(
+          meetsRequirements && publishedBranch ? { ...entry, discovery: publishedBranch } : entry,
+        );
       }
     } else if (isSafelyPrunable(inspection)) {
       // A missing/empty directory or a registry slot with no ownership

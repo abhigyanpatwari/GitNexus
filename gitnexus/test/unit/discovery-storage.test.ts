@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
 import { DiscoveryMetadataCache, inspectStoragePath } from '../../src/storage/storage-resolver.js';
+import { BRANCHES_DIR, branchSlug } from '../../src/storage/branch-index.js';
 
 let repo: string;
 let slot: string;
@@ -123,6 +124,40 @@ it('reuses the published commit graph of a shared checkout slot', async () => {
     state: 'owned',
     discovery: { graphPath: commit, contentRetention: 'full' },
   });
+});
+
+it('routes a cold mirror through the published branch graph that validates it', async () => {
+  vi.stubEnv('GITNEXUS_HOME', repo);
+  const branch = 'feature/remote';
+  const branchDir = path.join(slot, BRANCHES_DIR, branchSlug(branch));
+  const graphPath = path.join(branchDir, generation);
+  await writeMetadata(primary);
+  await fs.unlink(path.join(slot, 'lbug'));
+  await fs.mkdir(branchDir, { recursive: true });
+  await fs.writeFile(graphPath, 'published graph');
+  await writeMetadata(path.join(branchDir, 'gitnexus.json'), {
+    branch,
+    graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'digest' },
+    graphPath: generation,
+    contentRetention: 'symbol',
+  });
+  const entry = {
+    name: 'example',
+    path: repo,
+    storagePath: slot,
+    indexedAt: '2026-09-05T00:00:00.000Z',
+    lastCommit: 'abc1234',
+    branches: [{ branch, indexedAt: '2026-09-05T00:00:00.000Z', lastCommit: 'abc1234' }],
+  };
+  await fs.writeFile(path.join(repo, 'registry.json'), JSON.stringify([entry]));
+
+  const expected = { graphPath, contentRetention: 'symbol' };
+  await expect(listRegisteredRepos({ validate: true, discovery: cache })).resolves.toMatchObject([
+    { ...entry, discovery: expected },
+  ]);
+  await expect(listRegisteredRepos({ validate: true })).resolves.toMatchObject([
+    { ...entry, discovery: expected },
+  ]);
 });
 
 it('a later page reads the replacement while the older metadata parse is pending', async () => {
