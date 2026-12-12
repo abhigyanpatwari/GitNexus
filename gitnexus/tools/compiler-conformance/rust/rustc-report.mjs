@@ -93,7 +93,7 @@ export function parseRustLlvmIr(llText, fixtureDir) {
         ? path.resolve(filename)
         : path.resolve(directory, filename);
       const rel = path.relative(rootAbs, abs);
-      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      if (rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
         files.set(id, toPosix(rel));
       }
     } else if (kind === 'DISubprogram') {

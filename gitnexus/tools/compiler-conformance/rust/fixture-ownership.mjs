@@ -30,7 +30,8 @@ export const rustFixtureRule = {
   extension: '.rs',
   mentionsFixture: /rust|qualified-over-local-rust|FIXTURES|\.rs\b/i,
   ownsProject,
-  source: /\b(?:fn|struct|enum|trait|impl|mod|use)\s+[\p{XID_Start}_]/u,
+  source:
+    /\b(?:fn|struct|enum|trait|mod|use)\s+[\p{XID_Start}_]|\bimpl(?:\s*<|\s+[\p{XID_Start}_])/u,
   inlineSuites: /(?:^|\/)(?:integration\/(?:resolvers\/|rust[-.])|conformance\/rust\/)/,
   // Shared cross-language suites that legitimately test Rust alongside other languages.
   independentSuites: new Set([
