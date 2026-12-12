@@ -99,6 +99,16 @@ describe('mergeResult', () => {
     expect(target.fetchWrapperReexports).toEqual([named, star]);
   });
 
+  it('retains exported URL bases across sub-batches', () => {
+    const target = emptyResult();
+    const api = { filePath: 'constants.ts', exportedNames: ['API'], path: '/api' };
+    const admin = { filePath: 'admin.ts', exportedNames: ['ADMIN', 'default'], path: '/admin' };
+    mergeResult(target, { ...emptyResult(), fetchUrlConstants: [api] });
+    mergeResult(target, emptyResult());
+    mergeResult(target, { ...emptyResult(), fetchUrlConstants: [admin] });
+    expect(target.fetchUrlConstants).toEqual([api, admin]);
+  });
+
   it('sums every CFG skip bucket by language across worker sub-batches', () => {
     const target = emptyResult();
     const first = {

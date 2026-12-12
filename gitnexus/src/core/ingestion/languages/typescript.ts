@@ -144,8 +144,9 @@ import {
 } from '../route-extractors/nest-inherited-routes.js';
 import {
   createFetchWrapperContext,
+  snapshotDependencies,
   type FetchWrapperContext,
-} from '../route-extractors/fetch-wrapper.js';
+} from './typescript/fetch-wrapper.js';
 import { importsExpressFour } from './typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
@@ -571,6 +572,7 @@ function httpContext(
   return context;
 }
 const httpExtraction = {
+  snapshotDependencies,
   fetchMountEvidence: (
     tree: Parser.Tree,
     parsed: ParsedFile,
@@ -598,7 +600,11 @@ const httpExtraction = {
   extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).calls(),
   extractFetchWrapperReexports: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
-    httpContext(tree, parsedFile, lineOffset).reexports(),
+    httpContext(tree, parsedFile, lineOffset).reexports(true),
+  extractFetchUrlBase: (url: Parser.SyntaxNode, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(url.tree, parsedFile, lineOffset).urlBase(url, true),
+  extractFetchUrlConstants: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(tree, parsedFile, lineOffset).urlConstants(true),
   extractFetchWrapperFacts: (
     definition: Parser.SyntaxNode,
     name: Parser.SyntaxNode | undefined,

@@ -27,6 +27,15 @@ interface ExpressionType {
 
 const unknown: ExpressionType = { type: '' };
 
+function uncheckedConstantCast(node: SyntaxNode, value: ExpressionType): boolean {
+  if (value.conversion) return value.conversion.sourceUnchecked === true;
+  if (value.constantValue === undefined) return false;
+  // Both checked and unchecked share the same syntax nodes. The closest context wins.
+  return (
+    node.closest(['checked_expression', 'checked_statement'])?.firstChild?.type === 'unchecked'
+  );
+}
+
 interface DecimalMagnitude {
   /** Decimal places to the left of the point; zero sorts below every nonzero value. */
   places: number;
@@ -987,6 +996,7 @@ export class CsharpConstructorArguments {
       conversion: {
         source: original?.source ?? value.type,
         sourceInteger: original ? original.sourceInteger : value.constantValue,
+        ...(uncheckedConstantCast(node, value) && { sourceUnchecked: true as const }),
         sourceVariable: original ? original.sourceVariable : sourceVariable,
         sourceCall: original?.sourceCall ?? value.sourceCall,
         steps: [...(original?.steps ?? []), { target, ...(conditional && { conditional: true }) }],
@@ -1027,7 +1037,7 @@ export class CsharpConstructorArguments {
     }
     const value = this.branchValue(inner, depth + 1);
     // Checked user-defined conversions can select a different operator.
-    return value.type || value.invalidReason ? value : unknown;
+    return value.type || value.invalidReason || value.conversion?.sourceUnchecked ? value : unknown;
   }
 
   private conditional(node: SyntaxNode, depth: number): ExpressionType {

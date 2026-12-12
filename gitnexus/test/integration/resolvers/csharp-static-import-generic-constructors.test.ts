@@ -344,13 +344,18 @@ namespace AliasValue {
 
 describe('C# interface constraints on outer and nested constructor owners', () => {
   const calls = usePersistedMethodCalls({
-    'Types.cs': `using static Lib.Shelf;
+    'Types.cs': `#nullable enable
+using static Lib.Shelf;
 namespace Lib {
     public interface IMark {}
     public class Yes : IMark {}
     public class No {}
     public static class Shelf {
         public class Outer<T> where T : IMark {
+            public class Annotated<U> where U : Lib.IMark? {
+                public Annotated(int x) {}
+                public Annotated(string x) {}
+            }
             public class Inner<U> where U : IMark {
                 public Inner(int x) { System.Console.WriteLine("inner(int)"); }
                 public Inner(string x) { System.Console.WriteLine("inner(string)"); }
@@ -361,12 +366,14 @@ namespace Lib {
     'Valid.cs': `using static Lib.Shelf;
 public class Valid {
     public static object Both() => new Outer<Lib.Yes>.Inner<Lib.Yes>(42);
+    public static object WithAnnotation() => new Outer<Lib.Yes>.Annotated<Lib.Yes>(42);
     public static void Main() => _ = Both();
 }`,
     'Invalid.cs': `using static Lib.Shelf;
 public class Reject {
     public object Outer() => new Lib.Shelf.Outer<Lib.No>.Inner<Lib.Yes>(42);
     public object Inner() => new Lib.Shelf.Outer<Lib.Yes>.Inner<Lib.No>(42);
+    public object WithAnnotation() => new Lib.Shelf.Outer<Lib.Yes>.Annotated<Lib.No>(42);
 }`,
   });
 
@@ -376,13 +383,22 @@ public class Reject {
     ]);
   });
 
-  it.each(['Outer', 'Inner'])('records the constraint failure on %s', (method) => {
-    const callerId = `Method:Invalid.cs:Reject.${method}#0`;
-    expect(calls.targetsOf(callerId)).toEqual([]);
-    expect(calls.outcomes).toContainEqual(
-      expect.objectContaining({ callerId, detail: 'type argument violates its constraint' }),
-    );
+  it('keeps the interface bound through a nullable reference annotation', () => {
+    expect(calls.targetsOf('Method:Valid.cs:Valid.WithAnnotation#0')).toEqual([
+      'Constructor:Types.cs:Annotated.Annotated#1~int',
+    ]);
   });
+
+  it.each(['Outer', 'Inner', 'WithAnnotation'])(
+    'records the constraint failure on %s',
+    (method) => {
+      const callerId = `Method:Invalid.cs:Reject.${method}#0`;
+      expect(calls.targetsOf(callerId)).toEqual([]);
+      expect(calls.outcomes).toContainEqual(
+        expect.objectContaining({ callerId, detail: 'type argument violates its constraint' }),
+      );
+    },
+  );
 });
 
 describe('C# public parameterless constructor constraints', () => {

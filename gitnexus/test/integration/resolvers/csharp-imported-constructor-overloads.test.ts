@@ -223,6 +223,9 @@ namespace Client {
         public string ExplicitOne() => new EnumValue((E)1).Tag;
         public string ExplicitLimit() => new EnumValue((E)255).Tag;
         public string ExplicitOverflow() => new EnumValue((E)256).Tag;
+        public string ExplicitUnchecked() => new EnumValue(unchecked((E)300)).Tag;
+        public string UncheckedBlock() { unchecked { return new EnumValue((E)300).Tag; } }
+        public string CheckedInsideUnchecked() { unchecked { return new EnumValue(checked((E)300)).Tag; } }
         public string ExplicitVariable(int x) => new EnumValue((E)x).Tag;
         public string Signed() => new EnumValue(0).Tag;
         public string Unsigned() => new EnumValue(0U).Tag;
@@ -248,11 +251,14 @@ namespace Client {
 
   it('declines a constant outside the enum underlying range', () => {
     expect(calls.targetsOf('Method:Specificity.cs:Examples.ExplicitOverflow#0')).toEqual([]);
+    expect(calls.targetsOf('Method:Specificity.cs:Examples.CheckedInsideUnchecked#0')).toEqual([]);
   });
 
   it.each([
     ['ExplicitOne', 0, 'EnumValue.EnumValue#1~E'],
     ['ExplicitLimit', 0, 'EnumValue.EnumValue#1~E'],
+    ['ExplicitUnchecked', 0, 'EnumValue.EnumValue#1~E'],
+    ['UncheckedBlock', 0, 'EnumValue.EnumValue#1~E'],
     ['ExplicitVariable', 1, 'EnumValue.EnumValue#1~E'],
     ['ShadowDefault', 0, 'EnumValue.EnumValue#1~object'],
     ['Signed', 0, 'EnumValue.EnumValue#1~E'],

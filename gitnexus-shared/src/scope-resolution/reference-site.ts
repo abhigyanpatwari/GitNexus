@@ -191,6 +191,8 @@ export interface ReferenceSite {
       readonly source: string;
       /** Value of an integral constant before the first conversion. */
       readonly sourceInteger?: string;
+      /** The first integral conversion explicitly allows wrapping on overflow. */
+      readonly sourceUnchecked?: true;
       /** The original operand reads storage at runtime. */
       readonly sourceVariable?: true;
       /** Source construction that must bind before its value has this type. */

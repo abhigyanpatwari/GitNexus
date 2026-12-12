@@ -26,3 +26,8 @@ The `.ts` suffix keeps these fixtures outside Vitest's `*.test.ts` discovery.
 The recall audit reads the fixtures referenced by `audit.json`, so it can
 check the original pairs without running retired callbacks as unit tests.
 The seven other `stripNullable` cases remain in `type-env.test.ts`.
+
+`retired-python-cross-file.ts` preserves both sides of the four Python cross-file
+positive pairs from `d6c39ab9e`. The conformance command now runs that project.
+The audit still fingerprints both original callbacks, including their suite names
+and setup, as inputs to its duplicate retrieval test.

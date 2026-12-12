@@ -1,6 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
+describe('C# nullable struct arguments without an explicit cast', () => {
+  const calls = usePersistedMethodCalls({
+    'Boxing.cs': `using static Matrix.Shelf;
+namespace Matrix;
+public static class Shelf {
+  public interface IMark {}
+  public struct Number : IMark {}
+  public class Pick {
+    public Pick(Number x) {}
+    public Pick(object x) {}
+  }
+  public class ViaInterface {
+    public ViaInterface(Number x) {}
+    public ViaInterface(IMark x) {}
+  }
+}
+public class Call {
+  public static object Box(Number? value) => new Pick(value);
+  public static object ToInterface(Number? value) => new ViaInterface(value);
+  public static object Direct(Number value) => new Pick(value);
+}`,
+  });
+  it.each([
+    ['Box', 'Pick.Pick#1~object'],
+    ['ToInterface', 'ViaInterface.ViaInterface#1~IMark'],
+    ['Direct', 'Pick.Pick#1~Number'],
+  ])('checks the selected constructor for %s', (caller, target) => {
+    expect(calls.targetsOf(`Method:Boxing.cs:Call.${caller}#1`)).toEqual([
+      `Constructor:Boxing.cs:${target}`,
+    ]);
+  });
+});
+
 describe('C# explicit casts from nullable constructor arguments', () => {
   const calls = usePersistedMethodCalls({
     'Explicit.cs': `using static Matrix.Shelf;

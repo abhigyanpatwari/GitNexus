@@ -1779,6 +1779,7 @@ function validArgumentConversion(value: unknown): boolean {
   return (
     (!('sourceInteger' in value) ||
       (typeof value.sourceInteger === 'string' && /^-?\d{1,20}$/u.test(value.sourceInteger))) &&
+    (!('sourceUnchecked' in value) || value.sourceUnchecked === true) &&
     (!('sourceVariable' in value) || value.sourceVariable === true) &&
     (!('sourceCall' in value) || validArgumentSourcePosition(value.sourceCall)) &&
     'steps' in value &&

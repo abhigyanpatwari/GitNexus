@@ -85,7 +85,11 @@ function explicitEnumCast(from: Operand, to: Operand, source?: Conversion): Matc
   if (integer === undefined) return 'unknown';
   const target = targetEnum ? targetType.parts?.[0]?.declaredType : targetType.name;
   if (!target) return 'unknown';
-  const result = integralCast(target, { type: sourceType.name, constantValue: integer });
+  const result = integralCast(
+    target,
+    { type: sourceType.name, constantValue: integer },
+    source?.sourceUnchecked === true,
+  );
   return result.type ? 'applicable' : 'unknown';
 }
 

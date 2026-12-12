@@ -103,6 +103,10 @@ export const PYTHON_SCOPE_QUERY = `
   left: (identifier) @type-binding.name
   right: (identifier) @type-binding.type) @type-binding.alias
 
+(named_expression
+  name: (identifier) @type-binding.name
+  value: (identifier) @type-binding.type) @type-binding.alias
+
 ;; A nullable alternative preserves the non-None arm's inferred type. Keep
 ;; these patterns limited to a literal None arm: two value-producing arms do
 ;; not establish one receiver type.
@@ -212,24 +216,6 @@ export const PYTHON_SCOPE_QUERY = `
     (tuple_pattern
       (identifier)
       (identifier) @type-binding.name))
-  right: (call
-    function: (identifier) @_enum
-    arguments: (argument_list
-      (call
-        function: (attribute
-          object: (identifier) @type-binding.type
-          attribute: (identifier) @_items))))
-  (#eq? @_enum "enumerate")
-  (#eq? @_items "items")) @type-binding.alias
-
-;; for i, k, v in enumerate(d.items()) — 3-var flat destructuring of
-;; the (i, (k,v)) tuple emitted by enumerate over items(). Bind v
-;; (last id) to d.
-(for_statement
-  left: (pattern_list
-    (identifier)
-    (identifier)
-    (identifier) @type-binding.name)
   right: (call
     function: (identifier) @_enum
     arguments: (argument_list

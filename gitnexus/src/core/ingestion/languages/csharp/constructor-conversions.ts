@@ -301,8 +301,12 @@ function valueConversion(
 ): Match {
   if (to.underlying)
     return standardConversion(from.underlying ?? from, to.underlying, context, constant);
+  // Nullable values can box to an implemented interface. Sharing the
+  // underlying declaration with a value parameter does not unwrap them.
   if (from.underlying)
-    return inherits(from.underlying, to, context) ? 'applicable' : 'inapplicable';
+    return to.category === 'reference' && inherits(from.underlying, to, context)
+      ? 'applicable'
+      : 'inapplicable';
   if (from.category === 'ref-like' && to.category === 'reference') return 'inapplicable';
   if (to.element) return arrayConversion(from, to, context);
   if (from.tuple && to.tuple) return tupleConversion(from.tuple, to.tuple, context);

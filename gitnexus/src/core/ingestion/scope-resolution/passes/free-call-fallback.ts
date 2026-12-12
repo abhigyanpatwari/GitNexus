@@ -42,6 +42,8 @@ import type {
 import {
   callSuppressionIdentities,
   providerCallOutcome,
+  recordCallSuppression,
+  selectedInvocationRejection,
   selectedCallKey,
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
@@ -73,6 +75,13 @@ import {
   narrowOverloadCandidates,
   type ConversionRankFn,
 } from './overload-narrowing.js';
+
+export interface PublishedFreeCallSite {
+  readonly filePath: string;
+  readonly range: ReferenceSite['atRange'];
+  readonly callerId: string;
+  readonly targetId: string;
+}
 
 export function emitFreeCallFallback(
   graph: KnowledgeGraph,
@@ -114,6 +123,7 @@ export function emitFreeCallFallback(
     /** Whether a type named through a written qualifier (`ns.Type{}`) is
      *  nameable from outside its namespace — `ScopeResolver.isNamespaceMemberVisible`. */
     readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
+    readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
     readonly resolveAdlCandidates?: (
       site: {
@@ -158,6 +168,7 @@ export function emitFreeCallFallback(
     readonly implicitThisWalksMro?: boolean;
     readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
     readonly recordSourceBinding?: SourceBindingRecorder;
+    readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
     /** Call sites owned by a later precise pass (for example callable-value-flow). */
     readonly skipSites?: ReadonlySet<string>;
     /** Resolved-callee-id capture sink (#2227 U2). Threaded in under `--pdg`
@@ -590,26 +601,13 @@ export function emitFreeCallFallback(
         fnDef = resolution.definition;
         fnDefFromProvider = true;
       } else if (resolution !== undefined) {
-        const key = selectedCallKey(parsed.filePath, site.atRange);
-        options.selectedCalls?.set(key, null);
-        options.onSelectedCall?.(key, null);
-        const status = resolution.kind === 'inapplicable' ? 'blocked' : 'unresolved';
-        options.recordSourceBinding?.(site, {
-          status: resolution.kind === 'ambiguous' ? 'ambiguous' : status,
-          targetDefIds: resolution.candidateIds,
-          basis:
-            resolution.kind === 'ambiguous'
-              ? 'member-lookup-ambiguous'
-              : `overload-${resolution.kind}`,
-        });
-        options.recordResolutionOutcome?.(
-          providerCallOutcome(
-            resolution,
-            site,
-            parsed.filePath,
-            'free-call-fallback',
-            outcomeContext,
-          ),
+        recordCallSuppression(
+          resolution,
+          site,
+          parsed.filePath,
+          'free-call-fallback',
+          outcomeContext,
+          options,
         );
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
@@ -1094,6 +1092,25 @@ export function emitFreeCallFallback(
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
       }
+      const rejection = selectedInvocationRejection(
+        options.invocationRejection,
+        fnDef,
+        site,
+        parsed.filePath,
+        scopes,
+      );
+      if (rejection !== undefined) {
+        recordCallSuppression(
+          rejection,
+          site,
+          parsed.filePath,
+          'free-call-fallback',
+          outcomeContext,
+          options,
+        );
+        handledSites.add(siteKey(parsed.filePath, site));
+        continue;
+      }
       // Observe the source declaration BEFORE constructor retargeting, caller
       // mapping and edge collapse can discard or change its identity.
       if (
@@ -1186,7 +1203,16 @@ export function emitFreeCallFallback(
       const selectedCallTargets = new Set([fnDef, ...extraTargets]);
       for (const target of selectedCallTargets) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
-        if (tgtGraphId === undefined || callerGraphId === undefined) continue;
+        if (
+          tgtGraphId === undefined ||
+          callerGraphId === undefined ||
+          (fnDefFromGlobalNameFallback &&
+            (!graph.getNode(callerGraphId) || !graph.getNode(tgtGraphId)))
+        ) {
+          // A guess describes an emitted edge. Without both endpoints only
+          // the unresolved source binding above remains observable.
+          continue;
+        }
         // Always mark the site as handled — even when the dedup-collapse
         // means we don't add a new edge — so `emit-references` skips its
         // potentially-wrong fallback for the same site.
@@ -1197,6 +1223,12 @@ export function emitFreeCallFallback(
         // `seen.has` would lose every same-target call past the first — capture
         // here, per site, keyed on `site.atRange` (byte-equal to U1's
         // SiteRecord.at: 1-based line / 0-based col).
+        options.onFreeCallSite?.({
+          filePath: parsed.filePath,
+          range: site.atRange,
+          callerId: callerGraphId,
+          targetId: tgtGraphId,
+        });
         options.calleeIdSink?.add(
           parsed.filePath,
           site.atRange.startLine,

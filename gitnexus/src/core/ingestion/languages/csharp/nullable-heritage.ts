@@ -34,7 +34,10 @@ export interface NullableConstraints {
 
 /** A qualified source type can be resolved in the constraint's declaration scope. */
 export function csharpNominalConstraint(constraint: SyntaxNode): string | undefined {
-  const type = constraint.childForFieldName('type');
+  const written = constraint.childForFieldName('type');
+  // The nullable annotation changes nullability diagnostics, not the
+  // nominal class or interface a type argument must satisfy.
+  const type = written?.type === 'nullable_type' ? written.childForFieldName('type') : written;
   if (!type || !['identifier', 'qualified_name', 'alias_qualified_name'].includes(type.type))
     return undefined;
   const name = withoutTypeComments(type.text).trim();
