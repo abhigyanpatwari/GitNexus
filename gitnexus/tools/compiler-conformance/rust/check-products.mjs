@@ -5,9 +5,10 @@ import path from 'node:path';
 import { compareCodeUnits } from '../compare.mjs';
 
 const directory = import.meta.dirname;
-const checks = globSync(['product/*.ts', 'test/provider/*.ts'], { cwd: directory }).sort(
-  compareCodeUnits,
-);
+const checks = [
+  ...globSync('product/*.ts', { cwd: directory }),
+  ...globSync('test/provider/*.ts', { cwd: directory }),
+].sort(compareCodeUnits);
 const files = checks.map((name) => path.join(directory, name));
 assert.ok(files.length, 'No Rust product conformance checks found');
 

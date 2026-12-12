@@ -3,7 +3,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before, describe as nodeDescribe, it as nodeIt, mock } from 'node:test';
+import {
+  after,
+  before as nodeBefore,
+  describe as nodeDescribe,
+  it as nodeIt,
+  mock,
+} from 'node:test';
 import {
   runPipelineFromRepo,
   type PipelineOptions,
@@ -28,9 +34,15 @@ export function edgeSet(edges: Array<{ source: string; target: string }>): strin
 import { withTestLbugDB } from '../../../../test/helpers/test-indexed-db.js';
 import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
 
+export function before(
+  fn: Parameters<typeof nodeBefore>[0],
+  options?: Parameters<typeof nodeBefore>[1],
+): void {
+  nodeBefore(fn, options);
+}
+
 export {
   after,
-  before,
   cleanupTempDirSync,
   findDanglingEdges,
   getNodesByLabel,
@@ -294,7 +306,23 @@ function createMatchers(actual: unknown, negated: boolean, label?: string, soft 
       runAssertion(() => {
         assert.ok(typeof actual === 'function', `${prefix}Expected a function for toThrow`);
         if (negated) {
-          assert.doesNotThrow(actual as () => unknown);
+          if (pattern === undefined) {
+            assert.doesNotThrow(actual as () => unknown);
+          } else {
+            const re = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
+            let threw = false;
+            let err: unknown;
+            try {
+              (actual as () => unknown)();
+            } catch (caught) {
+              threw = true;
+              err = caught;
+            }
+            if (threw) {
+              const msg = err instanceof Error ? err.message : String(err);
+              assert.ok(!re.test(msg), `${prefix}Expected function not to throw matching ${re}`);
+            }
+          }
         } else if (pattern !== undefined) {
           const re = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
           assert.throws(actual as () => unknown, re);

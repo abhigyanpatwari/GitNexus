@@ -63,7 +63,7 @@ describe('Rust qualified factory boundaries', () => {
     { timeout: 120000 },
     async () => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-qualified-disk-'));
-      const store = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-qualified-store-'));
+      let store: string | undefined;
       const previous = process.env.GITNEXUS_DISK_SCOPE_INDEX;
       const original = TransitionalScopeTree.prototype.seal;
       let seals = 0;
@@ -72,6 +72,7 @@ describe('Rust qualified factory boundaries', () => {
         return original.apply(this, args);
       };
       try {
+        store = await fs.mkdtemp(path.join(os.tmpdir(), 'rust-qualified-store-'));
         process.env.GITNEXUS_DISK_SCOPE_INDEX = '1';
         await fs.writeFile(
           path.join(root, 'main.rs'),
@@ -99,7 +100,7 @@ describe('Rust qualified factory boundaries', () => {
         if (previous === undefined) delete process.env.GITNEXUS_DISK_SCOPE_INDEX;
         else process.env.GITNEXUS_DISK_SCOPE_INDEX = previous;
         await fs.rm(root, { recursive: true, force: true });
-        await fs.rm(store, { recursive: true, force: true });
+        if (store !== undefined) await fs.rm(store, { recursive: true, force: true });
       }
     },
   );
