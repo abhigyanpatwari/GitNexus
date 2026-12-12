@@ -45,8 +45,5 @@ export function interpretLuaTypeBinding(match: CaptureMatch): ParsedTypeBinding 
   if (match['@type-binding.self'] !== undefined) {
     return { boundName, rawTypeName, source: 'self' };
   }
-  if (match['@type-binding.return'] !== undefined) {
-    return { boundName, rawTypeName, source: 'return-annotation' };
-  }
   return { boundName, rawTypeName, source: 'annotation' };
 }
