@@ -309,7 +309,8 @@ export const csharpMethodConfig: MethodExtractionConfig = {
       receiverType: null,
       returnType: null,
       parameters,
-      // The member is public even on a private nested type. An abstract type's primary constructor is protected.
+      // Local modifiers only. The scope resolver combines partial declarations
+      // per compilation before publishing the effective constructor visibility.
       visibility: hasModifier(ownerNode, 'modifier', 'abstract') ? 'protected' : 'public',
       isStatic: false,
       isAbstract: false,

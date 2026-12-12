@@ -8,13 +8,17 @@
 
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
+import type { KnowledgeGraph } from '../../../graph/types.js';
+import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
+import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import {
   populateClassOwnedMembers,
   resolveSameNamespaceInheritanceBase,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
+  constructorNamesFor,
   csharpQualifiedHeritageTypePattern,
   csharpTupleTypeOperands,
   csharpOverrideTypeNeedsScope,
@@ -53,6 +57,35 @@ const declarationImports = new WeakMap<
   readonly ParsedFile[],
   ReadonlyMap<string, readonly string[]>
 >();
+
+function* partialPrimaries(files: readonly ParsedFile[]) {
+  for (const file of files) {
+    for (const scope of file.scopes) {
+      if (scope.kind !== 'Class') continue;
+      const primary = scope.ownedDefs.find(
+        (def) =>
+          def.type === 'Constructor' && def.valueNamespaceRestrictions?.includes('partial-primary'),
+      );
+      if (primary) yield { file, scopeId: scope.id, primary };
+    }
+  }
+}
+
+function completePrimaryVisibility(
+  graph: KnowledgeGraph,
+  files: readonly ParsedFile[],
+  lookup: GraphNodeLookup,
+  config?: CsharpResolutionConfig,
+): void {
+  for (const { file, scopeId, primary } of partialPrimaries(files)) {
+    const id = resolveDefGraphId(file.filePath, primary, lookup);
+    const node = id && graph.getNode(id);
+    if (!node || node.label !== 'Constructor') continue;
+    const visibility = constructorNamesFor(files, config).primaryVisibility(file, scopeId);
+    if (visibility) node.properties.visibility = visibility;
+    else delete node.properties.visibility;
+  }
+}
 
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
@@ -221,6 +254,7 @@ const csharpScopeResolver: ScopeResolver = {
   // workspace implementor).
   emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, _indexes, ctx) => {
     const config = ctx.resolutionConfig as CsharpResolutionConfig | undefined;
+    completePrimaryVisibility(graph, parsedFiles, nodeLookup, config);
     emitRazorViewComponentEdges(
       graph,
       parsedFiles,

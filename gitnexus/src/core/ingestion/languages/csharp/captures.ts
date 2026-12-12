@@ -881,7 +881,13 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): C
   };
   captureConstructorParameterTypes(m, paramList, params);
   const visibility = '@declaration.value-namespace-restrictions';
-  m[visibility] = syntheticCapture(visibility, paramList, JSON.stringify([primary.visibility]));
+  // The abstract modifier may be on a different declaration of this type.
+  const defer =
+    primary.visibility === 'public' &&
+    typeNode.type !== 'struct_declaration' &&
+    csharpMethodConfig.isPartial?.(typeNode);
+  const access = defer ? 'partial-primary' : primary.visibility;
+  m[visibility] = syntheticCapture(visibility, paramList, JSON.stringify([access]));
   return m;
 }
 

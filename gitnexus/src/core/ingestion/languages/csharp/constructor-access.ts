@@ -23,6 +23,22 @@ export function constructorRefusal(
   };
 }
 
+/** Another declaration of a partial type can supply the abstract modifier. */
+export function primaryConstructorVisibility(parts: readonly SymbolDefinition[]) {
+  return parts.some((part) => part.valueNamespaceRestrictions?.includes('abstract'))
+    ? 'protected'
+    : 'public';
+}
+
+function accessModifiers(
+  declarations: readonly SymbolDefinition[],
+  declaringType: readonly SymbolDefinition[],
+) {
+  const modifiers = new Set(declarations.flatMap((part) => part.valueNamespaceRestrictions ?? []));
+  if (modifiers.has('partial-primary')) modifiers.add(primaryConstructorVisibility(declaringType));
+  return modifiers;
+}
+
 /** A nested type is protected through its declaring type. A protected instance
  * constructor can only be used by a derived class through a base initializer. */
 export function accessibleDeclaration(
@@ -31,7 +47,7 @@ export function accessibleDeclaration(
   access: ConstructorAccess,
   instanceConstructor = false,
 ): boolean {
-  const modifiers = new Set(declarations.flatMap((part) => part.valueNamespaceRestrictions ?? []));
+  const modifiers = accessModifiers(declarations, declaringType);
   if (modifiers.has('public')) return true;
   if (modifiers.has('file')) return declarations.some((part) => part.filePath === access.file);
   if (declaringType.some((part) => access.enclosing.has(part.nodeId))) return true;

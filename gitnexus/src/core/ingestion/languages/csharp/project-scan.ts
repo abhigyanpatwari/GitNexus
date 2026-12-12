@@ -193,7 +193,7 @@ async function scanDirectory(dir: string, depth: number, queue: { dir: string; d
   };
 }
 
-/** Whether a symbolic link may hide sources: a linked `.cs` file, a directory, or a dangling target. */
+/** A linked source or project, directory or dangling target can hide compilation inputs. */
 async function skippedLinks(dir: string, entries: readonly Dirent[]): Promise<boolean> {
   const links = entries.filter(
     (entry) => entry.isSymbolicLink() && !CSHARP_SCAN_SKIP_DIRS.has(entry.name),
@@ -201,7 +201,7 @@ async function skippedLinks(dir: string, entries: readonly Dirent[]): Promise<bo
   const skipped = await mapConcurrent(
     links,
     async ({ name }) => {
-      if (/\.cs$/i.test(name)) return true;
+      if (/\.(?:cs|csproj)$/i.test(name)) return true;
       // A linked directory can supply SDK compile items through its descendants.
       const target = await fs.stat(path.join(dir, name)).catch(() => undefined);
       return target?.isDirectory() ?? true;

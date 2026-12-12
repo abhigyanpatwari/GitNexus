@@ -24,6 +24,7 @@ import {
   accessibleDeclaration,
   constructorRefusal,
   nonconstructibleType,
+  primaryConstructorVisibility,
   type ConstructorAccess,
 } from './constructor-access.js';
 import { repoPath, type CsharpConstructorProjects } from './constructor-projects.js';
@@ -730,6 +731,22 @@ class CsharpConstructorNames {
     return this.projects ? this.projects.owners(file) : [undefined];
   }
 
+  /** Linked files can participate in multiple compilations. Publish one access
+   * level only when all compilations see the same complete set of modifiers. */
+  primaryVisibility(file: ParsedFile, scopeId: ScopeId): 'public' | 'protected' | undefined {
+    const scope = csharpNameScopes(file).get(scopeId);
+    const owners = this.ownersOf(file.filePath);
+    if (!scope?.def || !owners?.length || this.sourcesUnknown) return;
+    const levels = new Set<'public' | 'protected'>();
+    for (const owner of owners) {
+      if (this.missingSources.has(owner) || (owner && this.projects?.inputsUnknown(owner))) return;
+      const parts = this.compilations.get(owner)?.types.get(scope.path);
+      if (!parts?.length) return;
+      levels.add(primaryConstructorVisibility(parts));
+    }
+    if (levels.size === 1) return levels.values().next().value;
+  }
+
   private add(owner: Project, scopes: ReadonlySet<NameScope>): void {
     let compilation = this.compilations.get(owner);
     if (!compilation) {
@@ -939,11 +956,17 @@ class CsharpConstructorNames {
     return this.declaredTargets(raw, start, owners, bare);
   }
 
-  /** A direct member of the containing type is in scope across all its partial declarations. */
+  /** A nested type is visible in the enclosing types and all their partial declarations. */
   private declaresNestedType(scope: NameScope, name: string, owners: readonly Project[]): boolean {
-    if (scope.kind !== 'Class') return false;
-    const path = joinName(scope.path, name);
-    return owners.every((owner) => this.compilations.get(owner)?.types.has(path));
+    for (
+      let current: NameScope | undefined = scope;
+      current?.kind === 'Class';
+      current = current.parent
+    ) {
+      const path = joinName(current.path, name);
+      if (owners.every((owner) => this.compilations.get(owner)?.types.has(path))) return true;
+    }
+    return false;
   }
 
   private declaredTargets(
