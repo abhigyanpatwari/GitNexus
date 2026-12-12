@@ -33,6 +33,13 @@ import {
   REPO_SCOPED_TOOLS,
 } from './tools.js';
 import { installGlobalStdoutSentinel } from './stdio-context.js';
+import {
+  createFaultScope,
+  faultOf,
+  markFault,
+  type FaultClass,
+  type FaultScope,
+} from '../core/fault-class.js';
 import type { LocalBackend, McpToolCallContext } from './local/local-backend.js';
 import { getResourceDefinitions, getResourceTemplates, readResource } from './resources.js';
 import { mcpServerInstructions } from './tool-usage-policy.js';
@@ -67,6 +74,58 @@ import {
 } from './response-filter.js';
 
 /**
+ * `_meta` key with the fault class of a failed `tools/call`: `client` when the
+ * caller can fix the call, `server` for engine, storage and server faults. It
+ * is set on `isError` results and on results that report `{ error }`, and is
+ * `server` on any other result when part of the work failed on the server side
+ * (a repository, group member or trace segment); otherwise it is absent, so a
+ * proxy or gateway in front of the server can tell them apart without parsing
+ * the text. Timeouts and fallbacks report nothing, so a missing key does not
+ * prove the answer complete.
+ */
+export const MCP_FAULT_META_KEY = 'io.github.abhigyanpatwari.gitnexus/fault';
+
+/** A tool result that reports a failure as `{ error }` instead of throwing. */
+function hasToolError(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'error' in value &&
+    (value as { error?: unknown }).error !== undefined
+  );
+}
+
+/**
+ * Mark a budget the result cannot meet: the caller's only when the call set
+ * `maxTokens`; the GITNEXUS_MCP_DEFAULT_MAX_TOKENS default is the operator's.
+ */
+function markBudgetFault(error: unknown, args: Record<string, unknown> | undefined): void {
+  if (error instanceof McpBudgetExceededError) {
+    markFault(error, args?.maxTokens !== undefined ? 'client' : 'server');
+  }
+}
+
+/**
+ * The `_meta` of a returned result: a returned error is the caller's unless
+ * the tool reported a server fault. A result without one carries `server` when
+ * the tool reported a server fault while it ran, since part of the work
+ * failed, and no `_meta` otherwise; a client report alone does not flag it.
+ */
+function returnedFaultMeta(
+  result: unknown,
+  scope: FaultScope,
+): { _meta?: Record<string, FaultClass> } {
+  const server = scope.fault() === 'server';
+  if (!hasToolError(result)) return server ? { _meta: { [MCP_FAULT_META_KEY]: 'server' } } : {};
+  return { _meta: { [MCP_FAULT_META_KEY]: server ? 'server' : 'client' } };
+}
+
+/** The `_meta` of a thrown error: its class, or server for an unclassified one. */
+function thrownFaultMeta(error: unknown): Record<string, FaultClass> {
+  return { [MCP_FAULT_META_KEY]: faultOf(error) ?? 'server' };
+}
+
+/**
  * Next-step hints appended to tool responses.
  *
  * Agents often stop after one tool call. These hints guide them to the
@@ -86,12 +145,7 @@ export function getNextStepHint(
   const repoPath = repo || '{name}';
 
   if ((toolName === 'query' || toolName === 'search') && Array.isArray(repo)) {
-    const failed =
-      toolResult !== null &&
-      typeof toolResult === 'object' &&
-      'error' in toolResult &&
-      toolResult.error !== undefined;
-    const hint = failed
+    const hint = hasToolError(toolResult)
       ? 'Resolve the reported error before retrying this search.'
       : `For a returned symbol, use context({uid: "<id>", repo: "<row._repo>"}) to inspect its references and processes.${args?.include_content === true ? ' Source previews marked content_truncated are incomplete; use context({uid: "<id>", repo: "<row._repo>", include_content: true}) or read_file with a bounded line range for more.' : ''}`;
     return toolName === 'search' ? `\n\n---\n**Next:** ${hint}` : hint;
@@ -338,6 +392,8 @@ export function createMCPServer(
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args } = request.params;
     let maxTokens: number | undefined;
+    // Collects the classes of errors the tool catches and returns as results.
+    const faultScope = createFaultScope();
 
     try {
       const typedArgs = args as Record<string, unknown> | undefined;
@@ -364,9 +420,11 @@ export function createMCPServer(
           ? refreshProgress(request.params._meta?.progressToken, extra)
           : undefined;
       const rawResult = applyMcpResponseFilter(
-        await (callContext
-          ? scopedBackend.callTool(name, backendArgs, callContext)
-          : scopedBackend.callTool(name, backendArgs)),
+        await faultScope.run(() =>
+          callContext
+            ? scopedBackend.callTool(name, backendArgs, callContext)
+            : scopedBackend.callTool(name, backendArgs),
+        ),
         responseFilter,
       );
       const hint = getNextStepHint(
@@ -404,8 +462,10 @@ export function createMCPServer(
             text: applyMcpMaxTokens(resultText, maxTokens),
           },
         ],
+        ...returnedFaultMeta(rawResult, faultScope),
       };
     } catch (error) {
+      markBudgetFault(error, args);
       return {
         content: [
           {
@@ -417,6 +477,7 @@ export function createMCPServer(
           },
         ],
         isError: true,
+        _meta: thrownFaultMeta(error),
       };
     }
   });

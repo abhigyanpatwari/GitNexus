@@ -1961,16 +1961,22 @@ export const findRegistryEntryByName = (
  * persisted on a best-effort basis. A storage entry that cannot be inspected
  * because of a transient filesystem error is kept in the returned view, so an
  * I/O storm cannot make the registry disappear; it remains unconfirmed until a
- * later validating read succeeds.
+ * later validating read succeeds. Rows this read drops, skipped or pruned, are
+ * appended to `unusable` when the caller passes one.
  */
 export function listRegisteredRepos(opts: {
   validate: true;
   discovery: DiscoveryMetadataCache;
+  unusable?: RegistryEntry[];
 }): Promise<DiscoveredRegistryEntry[]>;
-export function listRegisteredRepos(opts?: { validate?: boolean }): Promise<RegistryEntry[]>;
+export function listRegisteredRepos(opts?: {
+  validate?: boolean;
+  unusable?: RegistryEntry[];
+}): Promise<RegistryEntry[]>;
 export async function listRegisteredRepos(opts?: {
   validate?: boolean;
   discovery?: DiscoveryMetadataCache;
+  unusable?: RegistryEntry[];
 }): Promise<DiscoveredRegistryEntry[]> {
   const entries = await readRegistry();
   if (!opts?.validate) return entries;
@@ -2020,7 +2026,9 @@ export async function listRegisteredRepos(opts?: {
       // metadata is not a usable index. Removing only the registry row is
       // safe; the storage directory itself is never deleted here.
       prunedSlots.add(registrySlotKey(entry));
+      opts.unusable?.push(entry);
     } else {
+      opts.unusable?.push(entry);
       logger.warn(
         {
           name: entry.name,

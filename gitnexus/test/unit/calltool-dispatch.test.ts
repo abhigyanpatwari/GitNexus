@@ -289,7 +289,7 @@ describe('LocalBackend.init', () => {
   it('calls listRegisteredRepos with validate: true', async () => {
     setupSingleRepo();
     await backend.init();
-    expect(listRegisteredRepos).toHaveBeenCalledWith({ validate: true });
+    expect(listRegisteredRepos).toHaveBeenCalledWith(expect.objectContaining({ validate: true }));
   });
 
   it('does not delete legacy Kuzu files while initializing a read backend', async () => {
@@ -326,7 +326,7 @@ describe('LocalBackend.countRepos', () => {
 
     await expect(backend.countRepos()).resolves.toBe(1);
     expect(backend.cachedRepoCount()).toBe(0);
-    expect(listRegisteredRepos).toHaveBeenCalledWith({ validate: true });
+    expect(listRegisteredRepos).toHaveBeenCalledWith(expect.objectContaining({ validate: true }));
   });
 
   it('returns 0 when every registry row is a ghost', async () => {
@@ -350,7 +350,7 @@ describe('LocalBackend.countRepos', () => {
     );
 
     await expect(backend.countRepos()).resolves.toBe(0);
-    expect(listRegisteredRepos).toHaveBeenCalledWith({ validate: true });
+    expect(listRegisteredRepos).toHaveBeenCalledWith(expect.objectContaining({ validate: true }));
   });
 
   it('reports the in-memory size after refresh, not the raw registry file', async () => {

@@ -19,6 +19,15 @@ import fs from 'fs/promises';
 import lbug from '@ladybugdb/core';
 import { isReadOnlyDbError, loadFTSExtension, loadVectorExtension } from './lbug-adapter.js';
 import { closeQueryResults } from './query-result-utils.js';
+import {
+  carryEngineFault,
+  markEngineFault,
+  markFault,
+  markQueryStage,
+  markStatementRefusal,
+  type QueryStage,
+} from '../fault-class.js';
+import { engineExceptionFault, PREPARE_FAILED } from './engine-exception.js';
 import { warnIfQueryTextUnbounded } from './query-batch.js';
 import { queryMemoryGuard } from './query-memory-guard.js';
 import {
@@ -939,7 +948,21 @@ export function ladybugUnavailableError(
  * bookkeeping on "did the pool actually roll over" (LocalBackend) use the
  * return value; callers that only need the pool ready can ignore it.
  */
-export const initLbug = async (
+export const initLbug = (
+  repoId: string,
+  dbPath: string,
+  artifactOptions?: VectorPoolOptions,
+): Promise<boolean> => initLbugUnmarked(repoId, dbPath, artifactOptions).catch(throwServerFault);
+
+/**
+ * Errors that leave the read pool are server faults for an MCP tool call. The
+ * same error object is rethrown; only a non-enumerable mark is added.
+ */
+function throwServerFault(err: unknown): never {
+  throw markFault(err, 'server');
+}
+
+const initLbugUnmarked = async (
   repoId: string,
   dbPath: string,
   artifactOptions?: VectorPoolOptions,
@@ -1341,7 +1364,11 @@ async function initLbugWithDbInner(
  * lives on SharedDB because extension scope is per Database, and also joins
  * concurrent first semantic requests onto one LOAD attempt.
  */
-export async function ensureVectorExtension(repoId: string): Promise<boolean> {
+export function ensureVectorExtension(repoId: string): Promise<boolean> {
+  return ensureVectorExtensionUnmarked(repoId).catch(throwServerFault);
+}
+
+async function ensureVectorExtensionUnmarked(repoId: string): Promise<boolean> {
   const entry = pool.get(repoId);
   if (!entry) {
     throw new Error(`LadybugDB not initialized for repo "${repoId}". Call initLbug first.`);
@@ -1546,11 +1573,14 @@ function checkin(entry: PoolEntry, conn: lbug.Connection): void {
  * Execute a query on a specific repo's connection pool.
  * Automatically checks out a connection, runs the query, and returns it.
  */
-/** Race a promise against a timeout */
+/** Race a query against its timeout, a refusal of the caller's statement. */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    timer = setTimeout(
+      () => reject(markStatementRefusal(new Error(`${label} timed out after ${ms}ms`))),
+      ms,
+    );
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -1565,7 +1595,24 @@ export const executeQuery = async (repoId: string, cypher: string): Promise<any[
  * Execute a parameterized query on a specific repo's connection pool.
  * Uses prepare/execute pattern to prevent Cypher injection.
  */
-export const executeParameterized = async (
+export const executeParameterized = (
+  repoId: string,
+  cypher: string,
+  params: Record<string, any>,
+): Promise<any[]> => executeParameterizedUnmarked(repoId, cypher, params).catch(throwServerFault);
+
+/** Run a native engine call; a throw or rejection carries its engine class. */
+const engineCall = <T>(call: () => T | Promise<T>): Promise<T> =>
+  Promise.resolve()
+    .then(call)
+    .catch((err: unknown) => {
+      throw markEngineFault(
+        err,
+        engineExceptionFault((err as { message?: unknown } | null)?.message),
+      );
+    });
+
+const executeParameterizedUnmarked = async (
   repoId: string,
   cypher: string,
   params: Record<string, any>,
@@ -1587,7 +1634,8 @@ export const executeParameterized = async (
   // ensureVectorExtension performs its own checkout, so holding one here could
   // make a saturated pool wait for a connection that every caller is holding.
   // A load rejection must not replace the query's own diagnostic.
-  if (callsVectorIndex(cypher)) {
+  const vectorQuery = callsVectorIndex(cypher);
+  if (vectorQuery) {
     await ensureVectorExtension(repoId).catch(() => false);
 
     // The preflight suspends, so close/re-init may replace the pool entry.
@@ -1601,6 +1649,13 @@ export const executeParameterized = async (
   }
 
   const conn = await checkout(entry);
+  // Without the VECTOR extension a vector query cannot run whatever its text, so
+  // its failure belongs to the engine, not to the caller's statement. Only the
+  // Database this connection belongs to counts, whatever the preflight saw: a
+  // re-init may have replaced the one it loaded VECTOR on, or loaded VECTOR on
+  // the one it failed for.
+  const vectorUnavailable =
+    vectorQuery && dbCache.get(entry.dbCacheKey ?? entry.dbPath)?.vectorLoaded !== true;
   entry.lastUsed = Date.now();
   silenceStdout();
   activeQueryCount++;
@@ -1610,35 +1665,60 @@ export const executeParameterized = async (
   const deadline = performance.now() + QUERY_TIMEOUT_MS;
   const checkDeadline = () => {
     if (performance.now() >= deadline) {
-      throw new Error(`Query timed out after ${QUERY_TIMEOUT_MS}ms`);
+      throw staged(
+        markStatementRefusal(new Error(`Query timed out after ${QUERY_TIMEOUT_MS}ms`)),
+        stage,
+      );
     }
   };
+  // Errors raised while preparing or running the statement carry their stage,
+  // engine errors also their engine class (engineCall) and the pool's own
+  // refusals of the statement a refusal mark, so a tool running a
+  // caller-written query can tell them from pool failures,
+  // unless a vector query runs on a Database without VECTOR: then nothing about
+  // the text is at fault.
+  let stage: QueryStage = 'prepare';
+  const staged = <T>(err: T, at: QueryStage): T =>
+    vectorUnavailable ? err : markQueryStage(err, at);
   const nativeQuery = (async () => {
     try {
-      const stmt = await conn.prepare(cypher);
+      const stmt = await engineCall(() => conn.prepare(cypher));
       checkDeadline();
-      if (!stmt.isSuccess()) {
-        const errMsg = await stmt.getErrorMessage();
-        throw new Error(`Prepare failed: ${errMsg}`);
+      if (!(await engineCall(() => stmt.isSuccess()))) {
+        const errMsg = await engineCall(() => stmt.getErrorMessage());
+        // The engine's own message, so its category is the engine's.
+        throw markEngineFault(
+          new Error(`${PREPARE_FAILED}${errMsg}`),
+          engineExceptionFault(errMsg),
+        );
       }
-      queryResult = await conn.execute(stmt, params);
+      stage = 'execute';
+      queryResult = await engineCall(() => conn.execute(stmt, params));
       checkDeadline();
       const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
-      const rows = await result.getAll();
+      const rows = await engineCall(() => result.getAll());
       rowCount = rows.length;
       return rows;
     } catch (err) {
       if (isReadOnlyDbError(err)) {
         // Preserve the native error as `cause` so the original frame/message is
         // not lost behind the friendly read-only message (#2068 follow-up).
-        throw new Error('Write operations are not allowed. The pool adapter is read-only.', {
-          cause: err,
-        });
+        throw staged(
+          markStatementRefusal(
+            new Error('Write operations are not allowed. The pool adapter is read-only.', {
+              cause: err,
+            }),
+          ),
+          'execute',
+        );
       }
       // An explicit reservation (the vector lane) is not resized by the env
       // knob the remedy names. Mark its errors so an outer read-only withLbugDb
       // leaves them alone too.
-      throw entry.artifactOptions ? withReservedPoolError(err) : withReadBufferPoolRemedy(err);
+      const wrapped = entry.artifactOptions
+        ? withReservedPoolError(err)
+        : withReadBufferPoolRemedy(err);
+      throw staged(carryEngineFault(wrapped, err), stage);
     } finally {
       // Close the native QueryResult cursor(s) before returning the connection —
       // getAll() drains rows but does not release the native cursor, so without
@@ -1654,7 +1734,11 @@ export const executeParameterized = async (
   })();
   // A JS timeout cannot cancel native work. Keep its guard, cursor and checked-out
   // connection until that work settles, including results delivered after timeout.
-  return withTimeout(nativeQuery, QUERY_TIMEOUT_MS, 'Query');
+  // The timeout fires while the statement is prepared or run, so it carries the
+  // stage the query had reached.
+  return withTimeout(nativeQuery, QUERY_TIMEOUT_MS, 'Query').catch((err) => {
+    throw staged(err, stage);
+  });
 };
 
 /**

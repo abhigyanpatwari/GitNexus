@@ -421,15 +421,24 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'win32')(
       second.release();
     });
 
-    it('reports the holder as unknown on timeout — never a bogus "pid -1" (#2658 review M3)', async () => {
+    it('reports the holder as unknown on timeout — never a bogus "pid -1" (#2658 review M3)', async (ctx) => {
       // The OS socket lock exposes no owner metadata, so a contended-wait timeout
       // must not surface the unknownHolder() placeholder pid (-1) as if it were a
       // real process the operator can look up.
-      const first = await acquireIndexLock(dir, { timeoutMs: 2000 });
+      const logs: string[] = [];
+      const first = await acquireIndexLock(dir, { timeoutMs: 2000, log: (m) => logs.push(m) });
+      // Where the socket lock is unavailable the file lock serves instead, which
+      // names its holder and proves it live only from /proc: not this backend.
+      if (logs.some((message) => message.includes('using the file lock'))) {
+        first.release();
+        ctx.skip();
+      }
       try {
         const err = await acquireIndexLock(dir, { timeoutMs: 200, pollMs: 20 }).catch((e) => e);
         expect(err).toBeInstanceOf(IndexLockTimeoutError);
         expect((err as IndexLockTimeoutError).holderKnown).toBe(false);
+        // The bind itself proves a live holder.
+        expect((err as IndexLockTimeoutError).liveHolder).toBe(true);
         expect((err as IndexLockTimeoutError).message).not.toContain('pid -1');
       } finally {
         first.release();

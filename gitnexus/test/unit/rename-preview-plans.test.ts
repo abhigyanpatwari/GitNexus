@@ -11,6 +11,8 @@ import {
   renameResolutionVersion,
   validateRenameResolution,
 } from '../../src/mcp/local/rename/resolution-version.js';
+import { faultOf } from '../../src/core/fault-class.js';
+import { renameFailureFault } from '../../src/mcp/local/rename/rename-plan.js';
 
 describe('immutable rename preview capabilities', () => {
   let root: string;
@@ -241,4 +243,74 @@ describe('immutable rename preview capabilities', () => {
     await fs.symlink(path.join(root, '.second'), link, kind);
     await expect(take(token)).rejects.toMatchObject({ code: 'source_changed' });
   });
+  it('a source replaced by a directory after preview is a client fault with its own error', async () => {
+    await fs.mkdir(path.join(root, '.first'));
+    await fs.writeFile(path.join(root, '.first', 'a.ts'), 'old();');
+    await fs.mkdir(path.join(root, '.second', 'a.ts'), { recursive: true });
+    const link = path.join(root, 'linked');
+    const kind = process.platform === 'win32' ? 'junction' : 'dir';
+    await fs.symlink(path.join(root, '.first'), link, kind);
+    plan.snapshots = new Map([[path.join(link, 'a.ts'), 'old();']]);
+    plan.edits = [
+      { file_path: 'linked/a.ts', start: 0, length: 3, old_text: 'old', new_text: 'newName' },
+    ];
+    const token = await store.remember(root, plan, nodes, [], await renameSourceInventory(root));
+    await fs.unlink(link);
+    await fs.symlink(path.join(root, '.second'), link, kind);
+    const error = await take(token).catch((e: NodeJS.ErrnoException) => e);
+    expect(error).toMatchObject({ code: 'EISDIR' });
+    expect(faultOf(error)).toBe('client');
+  });
+  it('a source replaced by a symlink loop after preview is a client fault with its own error', async (ctx) => {
+    const token = await save();
+    const source = path.join(root, 'a.ts');
+    await fs.rm(source);
+    try {
+      await fs.symlink('a.loop', source);
+      await fs.symlink('a.ts', path.join(root, 'a.loop'));
+    } catch (error) {
+      if (!['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      ctx.skip();
+    }
+    const error = await take(token).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'ELOOP' });
+    expect(faultOf(error)).toBe('client');
+  });
+  // A path code other than ENOENT and ENOTDIR keeps its own error; a missing
+  // one is still the server's once the repository root is gone.
+  it('a source read failing with EISDIR after the repository root went is a server fault', async () => {
+    const token = await save();
+    const source = path.join(root, 'a.ts');
+    const realpath = fs.realpath.bind(fs);
+    vi.spyOn(fs, 'realpath').mockImplementation(async (file, ...rest) => {
+      if (file !== source) return realpath(file, ...rest);
+      await fs.rm(root, { recursive: true, force: true });
+      throw Object.assign(new Error('EISDIR: injected, realpath'), { code: 'EISDIR' });
+    });
+    const error = await take(token).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'EISDIR' });
+    expect(renameFailureFault(error)).toBe('server');
+  });
+  // The source set is read first, so only a removal during the version check reaches it.
+  it.each([
+    ['the source', 'client', () => path.join(root, 'a.ts')],
+    ['the repository root', 'server', () => root],
+  ] as const)(
+    'a source missing because %s vanished during apply is a %s fault with the same text',
+    async (_label, expected, removed) => {
+      const token = await save();
+      const source = path.join(root, 'a.ts');
+      const realpath = fs.realpath.bind(fs);
+      vi.spyOn(fs, 'realpath').mockImplementation(async (file, ...rest) => {
+        if (file === source) await fs.rm(removed(), { recursive: true, force: true });
+        return realpath(file, ...rest);
+      });
+      const error = await take(token).catch((e: unknown) => e);
+      expect(error).toMatchObject({
+        code: 'source_changed',
+        message: 'Source contents or target changed after preview: a.ts. Review a fresh preview.',
+      });
+      expect(renameFailureFault(error)).toBe(expected);
+    },
+  );
 });

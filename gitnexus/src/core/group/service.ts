@@ -22,7 +22,13 @@ import {
 } from '../../storage/repo-manager.js';
 import { crossRepoCompleteness } from './completeness.js';
 import { recordedMatchStages, recordedRepoList } from './completeness.js';
-import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
+import {
+  GroupNotFoundError,
+  groupNameTooLong,
+  groupNeverSynced,
+  loadGroupConfig,
+} from './config-parser.js';
+import { reportCaughtFault, reportFault } from '../fault-class.js';
 import {
   fileMatchesServicePrefix,
   normalizeServicePrefix,
@@ -296,7 +302,13 @@ async function loadContractRegistryResilient(
   try {
     raw = await fsp.readFile(filePath, 'utf-8');
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+    // A group that was never synced has no registry yet; group_sync creates it.
+    const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
+    const callerFault =
+      (missing && (await groupNeverSynced(groupDir))) ||
+      groupNameTooLong(e, path.basename(groupDir));
+    reportFault(callerFault ? 'client' : 'server');
+    if (missing) {
       return { ok: false, error: `No contracts.json for this group. Run group_sync first.` };
     }
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -306,10 +318,12 @@ async function loadContractRegistryResilient(
   try {
     root = JSON.parse(raw);
   } catch {
+    reportFault('server');
     return { ok: false, error: 'contracts.json is not valid JSON' };
   }
 
   if (!root || typeof root !== 'object' || Array.isArray(root)) {
+    reportFault('server');
     return { ok: false, error: 'contracts.json has an invalid root object' };
   }
 
@@ -512,6 +526,7 @@ export class GroupService {
     try {
       config = await loadGroupConfig(groupDir);
     } catch (err) {
+      reportCaughtFault(err);
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
@@ -539,6 +554,7 @@ export class GroupService {
     try {
       config = await loadGroupConfig(groupDir);
     } catch (err) {
+      reportCaughtFault(err);
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
@@ -562,9 +578,13 @@ export class GroupService {
         // expects. `SyncOptions.verbose` stays for the CLI, which can see them.
       });
     } catch (err) {
+      // Two registry entries share a member's name: the caller fixes it with
+      // `analyze --name`, so it is not an unclassified (server) failure.
       if (err instanceof RegistryAmbiguousTargetError) {
+        reportFault('client');
         return { error: formatGroupSyncAmbiguousError(err) };
       }
+      reportCaughtFault(err);
       // Fails closed (R9): this sync could not be protected against a concurrent
       // one, so it did not run and wrote nothing. Return it through the same
       // error channel a missing group uses — NEVER as a success payload of zeroes,
@@ -713,6 +733,7 @@ export class GroupService {
     try {
       config = await loadGroupConfig(groupDir);
     } catch (e) {
+      reportCaughtFault(e);
       if (e instanceof GroupNotFoundError)
         return {
           group: name,
@@ -758,6 +779,7 @@ export class GroupService {
 
             return { repoPath, registryName, payload };
           } catch (e) {
+            reportCaughtFault(e);
             return {
               repoPath,
               registryName,
@@ -820,6 +842,7 @@ export class GroupService {
     try {
       config = await loadGroupConfig(groupDir);
     } catch (err) {
+      reportCaughtFault(err);
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
@@ -873,6 +896,9 @@ export class GroupService {
               integrityError: undefined,
             };
           } catch (error) {
+            // A failed member answers like an empty one, so its class is the
+            // only sign that the result is missing its hits.
+            reportCaughtFault(error);
             return {
               repo: repoPath,
               score: 0,
@@ -921,6 +947,7 @@ export class GroupService {
     try {
       config = await loadGroupConfig(groupDir);
     } catch (err) {
+      reportCaughtFault(err);
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
