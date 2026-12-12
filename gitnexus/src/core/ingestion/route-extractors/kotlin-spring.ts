@@ -7,7 +7,10 @@
  */
 import type Parser from 'tree-sitter';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
+
 import {
+  boundSpringAnnotationName,
+  type SpringAnnotationBinding,
   intersectSpringHttpMethods,
   isClassLevelMappingAnnotation,
   springAnnotationHttpMethods,
@@ -22,6 +25,8 @@ import {
   type Operand,
 } from './kotlin-const-resolver.js';
 
+export type KotlinAnnotationBinder = (annotation: Parser.SyntaxNode) => SpringAnnotationBinding;
+
 /** Direct declaration annotations in source order. */
 function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
@@ -29,7 +34,10 @@ function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
 }
 
 /** `@Foo`, `@Foo(...)`, or `@a.b.Foo(...)` → `Foo`. */
-function annotationName(annotation: Parser.SyntaxNode): string | null {
+function annotationName(
+  annotation: Parser.SyntaxNode,
+  bind: KotlinAnnotationBinder,
+): string | undefined {
   const constructor = annotation.namedChildren.find(
     (child) => child.type === 'constructor_invocation',
   );
@@ -39,7 +47,9 @@ function annotationName(annotation: Parser.SyntaxNode): string | null {
   const identifiers =
     userType?.namedChildren.filter((child) => child.type === 'type_identifier') ?? [];
   const identifier = identifiers.at(-1);
-  return identifier ? unquoteKotlinIdentifier(identifier.text) : null;
+  return identifier
+    ? boundSpringAnnotationName(bind(annotation), unquoteKotlinIdentifier(identifier.text))
+    : undefined;
 }
 
 function annotationArguments(annotation: Parser.SyntaxNode): Parser.SyntaxNode[] {
@@ -112,6 +122,11 @@ function isEmptyKotlinPathCollection(node: Parser.SyntaxNode): boolean {
 
 function isKotlinInterface(node: Parser.SyntaxNode): boolean {
   return node.children.some((child) => child.type === 'interface');
+}
+
+/** An `enum class` is no handler type (component scanning cannot instantiate an enum). */
+function isKotlinEnumClass(node: Parser.SyntaxNode): boolean {
+  return node.children.some((child) => child.type === 'enum');
 }
 
 function isAbstractOrSealedClass(node: Parser.SyntaxNode): boolean {
@@ -204,9 +219,12 @@ interface ClassMapping {
  * or absent; constants, interpolation, non-empty collections, duplicate
  * mappings, and dynamic expressions fail closed for the whole class.
  */
-function classMapping(annotations: readonly Parser.SyntaxNode[]): ClassMapping | null {
+function classMapping(
+  annotations: readonly Parser.SyntaxNode[],
+  bind: KotlinAnnotationBinder,
+): ClassMapping | null {
   const mappings = annotations.filter((annotation) =>
-    isClassLevelMappingAnnotation(annotationName(annotation) ?? ''),
+    isClassLevelMappingAnnotation(annotationName(annotation, bind) ?? ''),
   );
   if (mappings.length === 0) return { prefix: '', methods: ['*'] };
   if (mappings.length !== 1) return null;
@@ -229,7 +247,7 @@ function classMapping(annotations: readonly Parser.SyntaxNode[]): ClassMapping |
     }
   }
 
-  const mappingName = annotationName(mapping);
+  const mappingName = annotationName(mapping, bind);
   if (!mappingName) return null;
   const methods = springAnnotationHttpMethods(mappingName, mapping.text);
   return methods.length === 0 ? null : { prefix, methods };
@@ -241,19 +259,22 @@ function classMapping(annotations: readonly Parser.SyntaxNode[]): ClassMapping |
 export function extractKotlinSpringRoutes(
   tree: Parser.Tree,
   filePath: string,
+  bind: KotlinAnnotationBinder,
   lineOffset = 0,
 ): ExtractedDecoratorRoute[] {
   const routes: ExtractedDecoratorRoute[] = [];
   let moduleConstants: KotlinModuleConstants | undefined;
 
   for (const classNode of tree.rootNode.descendantsOfType('class_declaration')) {
-    if (isKotlinInterface(classNode) || isAbstractOrSealedClass(classNode)) continue;
+    if (isKotlinInterface(classNode) || isKotlinEnumClass(classNode)) continue;
+    if (isAbstractOrSealedClass(classNode)) continue;
     const annotations = declarationAnnotations(classNode);
-    const annotationNames = annotations.map(annotationName);
-    if (!annotationNames.includes('RestController')) continue;
-    if (annotationNames.includes('FeignClient')) continue;
+    // A marker counts only where its name binds to the framework's annotation, as in the group scan.
+    const marked = (name: string): boolean =>
+      annotations.some((ann) => annotationName(ann, bind) === name);
+    if (!marked('RestController') || marked('FeignClient')) continue;
 
-    const ownerMapping = classMapping(annotations);
+    const ownerMapping = classMapping(annotations, bind);
     if (ownerMapping === null) continue;
 
     for (const functionNode of directFunctions(classNode)) {
@@ -261,7 +282,7 @@ export function extractKotlinSpringRoutes(
       if (!handlerName) continue;
 
       for (const annotation of declarationAnnotations(functionNode)) {
-        const decoratorName = annotationName(annotation);
+        const decoratorName = annotationName(annotation, bind);
         if (!decoratorName) continue;
 
         const methodMethods = springAnnotationHttpMethods(decoratorName, annotation.text);

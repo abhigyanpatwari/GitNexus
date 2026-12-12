@@ -3,7 +3,7 @@
  * #2138 follow-up).
  *
  * GitNexus parses Spring `@(Get|Post|...)Mapping` annotations in TWO places:
- *   - ingestion `route-extractors/spring.ts` → `extractSpringRoutes` (produces
+ *   - ingestion `languages/java/spring-routes.ts` → `extractSpringRoutes` (produces
  *     graph `Route` nodes)
  *   - group `http-patterns/java.ts` → `JAVA_HTTP_PLUGIN.scan` (produces
  *     cross-repo HTTP contracts)
@@ -14,23 +14,14 @@
  * the divergence behind the #2265 array-form gap (the group query matched
  * `@GetMapping({"/a","/b"})`, ingestion's didn't). This test runs one shared
  * fixture through both and asserts the provider sets are identical for the
- * shapes ingestion claims to cover: bare, named-arg, and array-form method
- * routes under a *scalar* (or absent) class prefix.
- *
- * Known, deliberate divergence (NOT covered by the equality assertions): a
- * method-level array route nested under a class-level *array-form*
- * @RequestMapping. Ingestion suppresses it (it can't resolve which of several
- * class prefixes to apply, and a dropped-prefix route is a wrong signal), while
- * the group layer emits the full cross-product. The last test pins this so the
- * suppression can't silently regress into emitting wrong routes; full
- * class-array support is tracked in #2280.
+ * covered shapes, including the cross-product of class and method path arrays.
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
-import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
+import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
 
 function parse(src: string): Parser.Tree {
   const p = new Parser();
@@ -71,6 +62,23 @@ function groupConsumers(src: string): Set<string> {
 }
 
 describe('Spring route extractor parity — ingestion spring.ts vs group java.ts', () => {
+  it('withholds Java text blocks while retaining ordinary mapping paths', () => {
+    const source = `import org.springframework.web.bind.annotation.*;
+@RestController class Case {
+  @GetMapping("""
+      /block
+      /part""") String block() { return ""; }
+  @GetMapping({"""
+      /other""", "/plain"}) String plain() { return ""; }
+}
+@RestController @RequestMapping("""
+      /prefix""") class Prefix {
+  @GetMapping("/child") String child() { return ""; }
+}`;
+    assert.deepEqual(groupProviders(source), new Set(['GET /plain']));
+    assert.deepEqual(ingestionProviders(source), new Set(['GET /plain']));
+  });
+
   it('agree on bare, named-arg, and array-form method routes under a class prefix', () => {
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;
@@ -206,7 +214,7 @@ public class ConstrainedController {
     assert.deepEqual(ingestionProviders(src), expected);
   });
 
-  it('uses GET for verb-less Feign RequestMapping and rejects multi-method contracts', () => {
+  it('rejects a Feign interface with a type-level MVC mapping before reading its methods', () => {
     const src = `package com.example;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.*;
@@ -220,7 +228,15 @@ public interface OrdersClient {
 }
 `;
 
-    assert.deepEqual(groupConsumers(src), new Set(['GET /api/default']));
+    assert.deepEqual(groupConsumers(src), new Set());
+    const valid = `package com.example;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.RequestMapping;
+@FeignClient(name = "valid")
+public interface DefaultClient {
+  @RequestMapping("/default") Object defaultCall();
+}`;
+    assert.deepEqual(groupConsumers(valid), new Set(['GET /default']));
   });
   it('fails closed when @RequestMapping method is not statically resolvable', () => {
     const src = `package com.example;
@@ -276,12 +292,12 @@ public class ConsumesOnlyController {
     assert.deepEqual(ingestionProviders(consumesOnly), new Set(['POST /', 'PUT /']));
   });
 
-  it('pins the deliberate class-array divergence: ingestion suppresses, group emits cross-product (#2280)', () => {
-    // A method-level array under a class-level ARRAY-form @RequestMapping. There
-    // is no single class prefix to apply, so ingestion suppresses the route
-    // rather than emit it unprefixed (a wrong signal). The group layer emits the
-    // full cross-product. This is a KNOWN gap (#2280), pinned here so the
-    // suppression can't silently regress into emitting wrong unprefixed routes.
+  it('emits the cross-product of a class-level array and a method-level array on both sides (#2280)', () => {
+    // A method-level array under a class-level ARRAY-form @RequestMapping: Spring
+    // registers the handler under every class prefix and every method path. A Route
+    // node is keyed by method and URL, so ingestion publishes one per combination,
+    // as the group layer does. A constant class arm is not readable and is left out
+    // on both sides; `java-const-route-parity.ts` pins those rows.
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;
 
@@ -304,10 +320,7 @@ public class MultiPrefixController {
         'GET /base/two/alias',
       ]),
     );
-    // ingestion: suppressed — emits NO route for the array method (never a wrong
-    // unprefixed `GET /primary` / `GET /alias`).
-    assert.deepEqual(ingestion, new Set());
-    // And the divergence is asymmetric-by-design: ingestion ⊊ group here.
-    assert.notDeepEqual(ingestion, group);
+    // ingestion: the same four routes, never an unprefixed `GET /primary` / `GET /alias`.
+    assert.deepEqual(ingestion, group);
   });
 });

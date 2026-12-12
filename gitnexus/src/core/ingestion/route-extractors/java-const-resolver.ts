@@ -190,6 +190,8 @@ function stringLiteralValue(node: Parser.SyntaxNode): string | null {
   return unquoteSpringLiteral(node.text);
 }
 
+export { stringLiteralValue as javaRouteStringLiteral };
+
 /**
  * Flatten a qualified-name expression (`ApiPaths`, `com.example.ApiPaths`) to
  * its dotted text, or null when any segment is not a plain identifier (calls,
@@ -666,14 +668,16 @@ function foldOperands(
 /**
  * Fold an inline operand list (e.g. `API_CIS_V1 + "summary/save"`) against
  * `fileKey`, or null when any piece is unresolvable (skip floor).
+ *
+ * A resolved empty string is a valid method path. An empty operand list is unresolved.
  */
 export function foldJavaOperands(
   fileKey: string,
   operands: readonly Operand[],
   repo: RepoConstants,
 ): string | null {
-  const out = foldOperands(fileKey, operands, newFoldState(repo), 0);
-  return out === '' ? null : out;
+  if (operands.length === 0) return null;
+  return foldOperands(fileKey, operands, newFoldState(repo), 0);
 }
 
 /**

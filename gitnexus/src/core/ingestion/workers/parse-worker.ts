@@ -407,6 +407,8 @@ export interface ExtractedDecoratorRoute {
    * attribute access), in which case the route is dropped at resolution.
    */
   routePathOperands?: Operand[];
+  /** An empty path can be unresolved or explicitly attributed to its file. */
+  emptyPathTarget?: 'unresolved' | 'file';
   /**
    * FastAPI `app.include_router(prefix='/x')` prefix that applies to
    * this route. Filled by parse-impl after cross-file aggregation; the

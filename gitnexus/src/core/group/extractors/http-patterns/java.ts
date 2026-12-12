@@ -1,19 +1,22 @@
+import {
+  SpringAnnotationProject,
+  type AnnotationLookup,
+} from '../../../ingestion/route-extractors/spring-annotation-project.js';
 import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
-import Java from 'tree-sitter-java';
+import { springRouteSyntax, springProjectSources } from './jvm.js';
+import type { Operand } from '../../../ingestion/route-extractors/constant-resolver.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
   compilePatterns,
   runCompiledPatterns,
   unquoteLiteral,
+  type CaptureMap,
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
 import {
-  springAnnotationHttpMethods,
   intersectSpringHttpMethods,
-  isRouteMemberKey,
   findEnclosingClass,
-  isClassLevelMappingAnnotation,
   joinPath,
   type SharedSpringType,
 } from '../../../ingestion/route-extractors/spring-shared.js';
@@ -23,7 +26,6 @@ import {
   WEB_CLIENT_LONG_VERB_RE,
   EXCHANGE_ANNOTATION_TO_HTTP,
   parseRequestLine,
-  pushPrefix,
   springProviderPath,
   scanSpringInheritanceProject,
   OPENFEIGN_FRAMEWORK,
@@ -61,6 +63,26 @@ import {
   thisFieldOwner,
 } from './java-static-path.js';
 import type { HttpDetection, HttpLanguagePlugin, HttpProjectScan } from './types.js';
+
+const {
+  language: Java,
+  annotationName,
+  controllerAnnotations,
+  declarationAnnotations,
+  declaredName,
+  directMethods: collectDirectMethods,
+  hasSpringAnnotation,
+  implementedInterfaceNames: collectImplementedInterfaces,
+  isRouteMemberKey,
+  memberKeyName,
+  mappingHttpMethods,
+  nonClassOwnerServes,
+  annotationHasRouteMember,
+  springAnnotationBinder,
+  springMethodOwner,
+  springTypeMappings,
+  typeRequestMethods,
+} = springRouteSyntax;
 
 /**
  * Java HTTP plugin. Handles:
@@ -128,13 +150,11 @@ import type { HttpDetection, HttpLanguagePlugin, HttpProjectScan } from './types
 //
 // FULLY-QUALIFIED route annotations ARE matched. `@ann` binds either an
 // `identifier` (simple name) or a `scoped_identifier` (a FQN annotation such as
-// `@org.springframework…GetMapping("/x")`); the for-loop normalizes the name to
-// its trailing segment via `simpleName` before discriminating. This is a node-
-// type widening only — the query stays predicate-free, so it does NOT reintroduce
-// the bucket hazard above, and a simple name maps to itself so existing Java
-// contracts are unchanged (only previously-unmatched FQN annotations gain
-// routes). This brings Java to parity with the Kotlin plugin, whose grammar
-// already matches FQN route annotations.
+// `@org.springframework…GetMapping("/x")`); the for-loop discriminates on the trailing
+// segment and reads the annotation only where `springAnnotationBinder` says the name
+// is not another type's (a qualified name is the framework's only when its qualifier is
+// the framework's package). This is a node-type widening only — the query stays
+// predicate-free, so it does NOT reintroduce the bucket hazard above.
 const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
   name: 'java-route-annotation',
   language: Java,
@@ -188,7 +208,7 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
             (modifiers
               (annotation
                 name: [(identifier) (scoped_identifier)] @ann
-                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr])))) @node
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
           (class_declaration
             (modifiers
               (annotation
@@ -196,12 +216,25 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
                 arguments: (annotation_argument_list
                   (element_value_pair
                     key: (identifier) @key
-                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr]))))) @node
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
+          (interface_declaration
+            (modifiers
+              (annotation
+                name: [(identifier) (scoped_identifier)] @ann
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
+          (interface_declaration
+            (modifiers
+              (annotation
+                name: [(identifier) (scoped_identifier)] @ann
+                arguments: (annotation_argument_list
+                  (element_value_pair
+                    key: (identifier) @key
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
           (method_declaration
             (modifiers
               (annotation
                 name: [(identifier) (scoped_identifier)] @ann
-                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr])))
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))
             name: (identifier) @member) @node
           (method_declaration
             (modifiers
@@ -210,7 +243,7 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
                 arguments: (annotation_argument_list
                   (element_value_pair
                     key: (identifier) @key
-                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr]))))
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))
             name: (identifier) @member) @node
         ]
       `,
@@ -228,6 +261,7 @@ const SPRING_TYPE_DECLARATION_PATTERNS = compilePatterns({
         [
           (class_declaration name: (identifier) @type_name) @type
           (interface_declaration name: (identifier) @type_name) @type
+          (record_declaration name: (identifier) @type_name) @type
         ]
       `,
     },
@@ -436,68 +470,6 @@ function getNodeName(node: Parser.SyntaxNode): string | null {
   return node.childForFieldName('name')?.text ?? null;
 }
 
-/**
- * Trailing segment of a possibly fully-qualified annotation name
- * (`org.springframework.web.bind.annotation.GetMapping` → `GetMapping`). The
- * route query binds `@ann` to either an `identifier` (simple) or a
- * `scoped_identifier` (FQN); normalizing here lets the one for-loop discriminate
- * on the simple name in both cases. A simple name maps to itself, so this never
- * changes how a non-FQN annotation is classified.
- */
-function simpleName(text: string): string {
-  return text.split('.').pop() ?? text;
-}
-
-function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
-  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
-  if (!modifiers) return [];
-  return modifiers.namedChildren.filter(
-    (child) => child.type === 'annotation' || child.type === 'marker_annotation',
-  );
-}
-
-function annotationHasRouteMember(annotation: Parser.SyntaxNode): boolean {
-  const args = annotation.childForFieldName('arguments');
-  if (!args) return false;
-  for (const child of args.namedChildren) {
-    if (child.type !== 'element_value_pair') return true;
-    const key = child.childForFieldName('key');
-    if (isRouteMemberKey(key ?? undefined)) return true;
-  }
-  return false;
-}
-
-function typeRequestMethods(typeNode: Parser.SyntaxNode): readonly string[] {
-  const mappings = declarationAnnotations(typeNode).filter((annotation) =>
-    isClassLevelMappingAnnotation(simpleName(annotation.childForFieldName('name')?.text ?? '')),
-  );
-  if (mappings.length === 0) return ['*'];
-  if (mappings.length !== 1) return [];
-  return springAnnotationHttpMethods(
-    simpleName(mappings[0].childForFieldName('name')?.text ?? 'RequestMapping'),
-    mappings[0].text,
-  );
-}
-
-function hasAnnotation(node: Parser.SyntaxNode, names: string | readonly string[]): boolean {
-  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
-  if (!modifiers) return false;
-  const allowed = new Set(typeof names === 'string' ? [names] : names);
-  const stack = [...modifiers.namedChildren];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    const annotationName = cur.childForFieldName('name')?.text ?? '';
-    if (
-      (cur.type === 'annotation' || cur.type === 'marker_annotation') &&
-      (allowed.has(annotationName) || allowed.has(simpleName(annotationName)))
-    ) {
-      return true;
-    }
-    stack.push(...cur.namedChildren);
-  }
-  return false;
-}
-
 // The statically-resolvable consumer path helpers (URI.create /
 // UriComponentsBuilder resolution) and the OkHttp / HttpClient builder verb-walks
 // (`inferOkHttpMethod` / `inferHttpClientMethod`) live in ./java-static-path.ts
@@ -515,7 +487,7 @@ interface MethodRouteAnnotation {
    * annotation value is not a string literal. Resolved against the repo-wide
    * Java constant map in scan(); a failed fold drops the route (skip floor).
    */
-  pathOperands?: readonly import('../../../ingestion/route-extractors/constant-resolver.js').Operand[];
+  pathOperands?: readonly Operand[];
 }
 
 interface RequestLineAnnotation {
@@ -525,28 +497,21 @@ interface RequestLineAnnotation {
 }
 
 interface RouteAnnotationScan {
-  /** Spring `@RequestMapping` URL prefixes per class/interface node id (one per array element). */
-  prefixByTypeId: Map<number, string[]>;
-  /** OpenFeign interface prefixes per interface node id; `@FeignClient(path)` wins over `@RequestMapping`. */
-  feignPrefixByInterfaceId: Map<number, string[]>;
-  /** Spring HTTP Interface `@HttpExchange(url|value)` type-level prefixes per class/interface node id. */
-  httpExchangePrefixByTypeId: Map<number, string[]>;
-  /**
-   * Class node ids whose `@RequestMapping` prefix is a constant reference or
-   * concat rather than a literal. Folding a TYPE-level prefix would need the
-   * repo constant map inside `scanRouteAnnotations`, which has no access to it,
-   * so `scan()` suppresses every method route under such a class instead of
-   * emitting it with the prefix silently dropped (a wrong path, not a missing
-   * one). Ingestion's `extractSpringRoutes` applies the identical rule — R4
-   * parity.
-   */
-  typesWithUnfoldablePrefix: Set<number>;
+  exchangeTypeAnnotations: Map<number, Parser.SyntaxNode>;
+  mappingFor: ReturnType<typeof springTypeMappings>;
+  /** Whether an annotation name binds to the framework's type (`springAnnotationBinder`). */
+  bind: ReturnType<typeof springAnnotationBinder>;
   /** Resolved Spring shortcut/`@RequestMapping` routes — paths × verbs yield one entry each. */
   methodRoutes: MethodRouteAnnotation[];
   /** One entry per OpenFeign `@RequestLine` whose value parses to a verb + path. */
   requestLines: RequestLineAnnotation[];
   /** One entry per Spring HTTP Interface `@(Get|...)Exchange` method — always a consumer. */
   exchangeRoutes: MethodRouteAnnotation[];
+}
+
+function feignMethod(methods: readonly string[]): string | null {
+  if (methods.length !== 1) return null;
+  return methods[0] === '*' ? 'GET' : methods[0];
 }
 
 /**
@@ -559,262 +524,276 @@ interface RouteAnnotationScan {
  * (`METHOD_ANNOTATION_TO_HTTP`) and the `path`/`value` key filter
  * (`isRouteMemberKey`) live here rather than in the query (see its header).
  */
-function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
-  const matches = runCompiledPatterns(JAVA_ROUTE_ANNOTATION_PATTERNS, tree);
+function annotationLookup(
+  tree: Parser.Tree,
+  file: string | undefined,
+  context: unknown,
+): AnnotationLookup | undefined {
+  const annotations = (context as { annotations?: SpringAnnotationProject } | undefined)
+    ?.annotations;
+  return annotations && file !== undefined
+    ? annotations.lookup(file, springProjectSources.java.packageOf(tree.rootNode))
+    : undefined;
+}
 
-  // The two prefix maps intentionally diverge for the same interface node:
-  // `prefixByTypeId` feeds the Spring *provider* path (class prefix +
-  // collectSpringTypes cross-file inheritance), while `feignPrefixByInterfaceId`
-  // feeds the OpenFeign *consumer* path in scan(). An interface carrying both
-  // `@RequestMapping` and `@FeignClient(path)` lands a different value in each.
-  const prefixByTypeId = new Map<number, string[]>();
-  const typesWithUnfoldablePrefix = new Set<number>();
-  const feignPrefixByInterfaceId = new Map<number, string[]>();
-  const httpExchangePrefixByTypeId = new Map<number, string[]>();
-  const methodRoutes: MethodRouteAnnotation[] = [];
-  const requestLines: RequestLineAnnotation[] = [];
-  const exchangeRoutes: MethodRouteAnnotation[] = [];
-  const httpMethodsByAnnotationId = new Map<number, readonly string[]>();
-  // Interface `@RequestMapping` prefixes rank below `@FeignClient(path)`;
-  // collect them and apply only after the FeignClient pass below.
-  const interfaceRequestMappingPrefixes: Array<{ id: number; prefix: string }> = [];
-  // `pushPrefix` (the de-duping accumulator) is shared from
-  // spring-consumer-shared.ts so Java and Kotlin build prefix maps identically.
+type MethodPath = Pick<MethodRouteAnnotation, 'rawPath' | 'pathOperands'>;
 
-  for (const { captures } of matches) {
-    const annNode = captures.ann;
-    const node = captures.node;
-    const valueNode = captures.value;
-    // A non-literal annotation value (constant ref / `+`-concat) is captured
-    // as @value_expr instead of @value — one of the two must be present.
-    const valueExprNode = captures.value_expr;
-    if (!annNode || !node || (!valueNode && !valueExprNode)) continue;
-    // Discrimination is on the trailing segment only (`simpleName`), so a
-    // non-Spring annotation whose last segment collides with a route annotation
-    // (e.g. `@com.evil.GetMapping("/x")`) is treated as a route. This is the
-    // same accepted trailing-segment trade-off `hasAnnotation` already makes and
-    // the intended parity with the Kotlin plugin — package-origin gating would
-    // break that parity and is deliberately not done.
-    const ann = simpleName(annNode.text);
-    const keyNode = captures.key; // undefined for the positional shape
+function capturedLiteral(node: Parser.SyntaxNode): string | null {
+  const operands = parseJavaConstOperands(node);
+  return operands?.length === 1 && operands[0].kind === 'literal' ? operands[0].value : null;
+}
 
-    if (node.type === 'method_declaration') {
-      // Method-level: a Spring shortcut/`@RequestMapping` route, or native `@RequestLine`.
-      const annotationNode = annNode.parent;
-      if (!annotationNode) continue;
-      let httpMethods = httpMethodsByAnnotationId.get(annotationNode.id);
-      if (!httpMethods) {
-        httpMethods = springAnnotationHttpMethods(ann, annotationNode.text);
-        httpMethodsByAnnotationId.set(annotationNode.id, httpMethods);
-      }
-      if (httpMethods.length > 0) {
-        const feignHttpMethod =
-          httpMethods.length === 1 ? (httpMethods[0] === '*' ? 'GET' : httpMethods[0]) : null;
-        if (!isRouteMemberKey(keyNode)) continue;
-        const rawPath = valueNode ? unquoteLiteral(valueNode.text) : null;
-        if (rawPath !== null) {
-          for (const httpMethod of httpMethods) {
-            methodRoutes.push({
-              methodNode: node,
-              methodName: captures.member?.text ?? null,
-              httpMethod,
-              rawPath,
-              feignHttpMethod,
-            });
-          }
-        } else {
-          // Non-literal path (a constant reference or `+`-concatenation).
-          // Defer to scan(): the fold needs the repo-wide constant map built
-          // by prepareRepo. Capture the operand list now; resolution happens
-          // in scan() against JavaRepoContext, and an unresolvable operand
-          // list leaves the route skipped (KTD5 skip floor).
-          const operands = parseJavaConstOperands(valueExprNode);
-          if (operands !== null) {
-            for (const httpMethod of httpMethods) {
-              methodRoutes.push({
-                methodNode: node,
-                methodName: captures.member?.text ?? null,
-                httpMethod,
-                rawPath: '',
-                feignHttpMethod,
-                pathOperands: operands,
-              });
-            }
-          }
-        }
-      } else if (ann === 'RequestLine') {
-        // Feign packs verb + path in one literal; its only named argument is `value`.
-        if (keyNode && keyNode.text !== 'value') continue;
-        // A constant-valued `@RequestLine` arrives as @value_expr, not @value —
-        // `valueNode` is undefined in that shape. Skip rather than dereference
-        // (constant folding for Feign verb+path literals is out of scope here).
-        if (!valueNode) continue;
-        const raw = unquoteLiteral(valueNode.text);
-        const parsed = raw !== null ? parseRequestLine(raw) : null;
-        if (parsed) {
-          requestLines.push({
-            methodNode: node,
-            methodName: captures.member?.text ?? null,
-            parsed,
-          });
-        }
-      } else if (EXCHANGE_ANNOTATION_TO_HTTP[ann]) {
-        // Spring 6 HTTP Interface `@(Get|...)Exchange` — the path lives in the
-        // `url` or `value` attribute (or positionally); other attributes
-        // (`accept`, `contentType`, …) are not routes.
-        if (keyNode && keyNode.text !== 'url' && keyNode.text !== 'value') continue;
-        const rawPath = valueNode ? unquoteLiteral(valueNode.text) : null;
-        if (rawPath !== null) {
-          exchangeRoutes.push({
-            methodNode: node,
-            methodName: captures.member?.text ?? null,
-            httpMethod: EXCHANGE_ANNOTATION_TO_HTTP[ann],
-            rawPath,
-          });
-        }
-      }
-      continue;
+function capturedMethodPath(captures: CaptureMap): MethodPath | undefined {
+  if (!isRouteMemberKey(captures.key)) return undefined;
+  const literal = captures.value && capturedLiteral(captures.value);
+  if (literal != null) return { rawPath: literal };
+  // Only a constant expression that the repository can subsequently fold supplies a path.
+  const pathOperands = parseJavaConstOperands(captures.value_expr);
+  return pathOperands === null ? undefined : { rawPath: '', pathOperands };
+}
+
+function addMappedMethods(
+  routes: MethodRouteAnnotation[],
+  methodNode: Parser.SyntaxNode,
+  methodName: string | null,
+  verbs: readonly string[],
+  path: MethodPath,
+): void {
+  const feignHttpMethod = feignMethod(verbs);
+  for (const httpMethod of verbs)
+    routes.push({ methodNode, methodName, httpMethod, ...path, feignHttpMethod });
+}
+
+function collectClientAnnotation(
+  captures: CaptureMap,
+  node: Parser.SyntaxNode,
+  name: string,
+  scan: RouteAnnotationScan,
+): void {
+  if (node.type !== 'method_declaration' || !captures.value) return;
+  const key = captures.key?.text;
+  if (key !== undefined && key !== 'value' && key !== 'url') return;
+  const rawPath = capturedLiteral(captures.value);
+  if (rawPath === null) return;
+  const methodName = captures.member?.text ?? null;
+  if (name === 'RequestLine') {
+    // Feign's single literal contains both verb and path. Its only named argument is value.
+    const parsed = key !== 'url' && parseRequestLine(rawPath);
+    if (parsed) scan.requestLines.push({ methodNode: node, methodName, parsed });
+    return;
+  }
+  const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[name];
+  if (httpMethod) scan.exchangeRoutes.push({ methodNode: node, methodName, httpMethod, rawPath });
+}
+
+function collectRouteAnnotation(
+  captures: CaptureMap,
+  scan: RouteAnnotationScan,
+  methodsById: Map<number, readonly string[]>,
+): void {
+  const annotation = captures.ann?.parent;
+  const node = captures.node;
+  if (!annotation || !node || (!captures.value && !captures.value_expr)) return;
+  if (scan.bind(annotation) === 'foreign') return;
+  if (node.type === 'method_declaration') {
+    let verbs = methodsById.get(annotation.id);
+    if (!verbs) {
+      verbs = mappingHttpMethods(annotation, scan.bind);
+      methodsById.set(annotation.id, verbs);
     }
-
-    // Type-level (class or interface): a Spring `@RequestMapping` URL prefix, or
-    // — on an interface — an OpenFeign `@FeignClient(path = "...")` prefix.
-    if (isClassLevelMappingAnnotation(ann)) {
-      if (!isRouteMemberKey(keyNode)) continue;
-      if (!valueNode) {
-        // Constant-valued class prefix — see `typesWithUnfoldablePrefix`.
-        typesWithUnfoldablePrefix.add(node.id);
-        continue;
-      }
-      const prefix = unquoteLiteral(valueNode.text);
-      if (prefix !== null) {
-        pushPrefix(prefixByTypeId, node.id, prefix);
-        if (node.type === 'interface_declaration') {
-          interfaceRequestMappingPrefixes.push({ id: node.id, prefix });
-        }
-      }
-    } else if (ann === 'FeignClient' && node.type === 'interface_declaration') {
-      // Feign's `name`/`value` identify a service, not a path — only `path` is a prefix.
-      if (!keyNode || keyNode.text !== 'path') continue;
-      const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
-      if (prefix !== null) pushPrefix(feignPrefixByInterfaceId, node.id, prefix);
-    } else if (ann === 'HttpExchange') {
-      // Spring HTTP Interface type-level prefix: the path lives in `url`/`value`
-      // (or positionally). Applies to its `@(Get|...)Exchange` consumer methods.
-      if (keyNode && keyNode.text !== 'url' && keyNode.text !== 'value') continue;
-      const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
-      if (prefix !== null) pushPrefix(httpExchangePrefixByTypeId, node.id, prefix);
+    if (verbs.length) {
+      const path = capturedMethodPath(captures);
+      if (path)
+        addMappedMethods(scan.methodRoutes, node, captures.member?.text ?? null, verbs, path);
+      return;
     }
   }
+  collectClientAnnotation(captures, node, annotationName(annotation), scan);
+}
 
-  const classHttpMethodsByTypeId = new Map<number, readonly string[]>();
+function exchangePathArguments(annotation: Parser.SyntaxNode): Parser.SyntaxNode[] {
+  const args = annotation.childForFieldName('arguments');
+  return (
+    args?.namedChildren.filter((arg) => {
+      if (arg.isExtra) return false;
+      const key = arg.childForFieldName('key');
+      return !key || ['url', 'value'].includes(memberKeyName(key));
+    }) ?? []
+  );
+}
+
+/** Spring's url and value members are aliases for one scalar path. */
+function exchangeTypePrefix(
+  annotation: Parser.SyntaxNode,
+  resolve: (value: Parser.SyntaxNode) => string | null,
+): string | null {
+  // The binder already recovered the annotation name, including Unicode escapes.
+  const args = annotation.childForFieldName('arguments');
+  if (args ? args.hasError : annotation.type !== 'marker_annotation') return null;
+  let prefix = '';
+  for (const arg of exchangePathArguments(annotation)) {
+    const value = arg.type === 'element_value_pair' ? arg.childForFieldName('value') : arg;
+    if (!value) return null;
+    const path = capturedLiteral(value) ?? resolve(value);
+    if (path === null || path.includes('${') || path.includes('#{') || path.includes('\\'))
+      return null;
+    if (prefix && path && prefix !== path) return null;
+    if (path) prefix = path;
+  }
+  return prefix;
+}
+
+function collectDefaultExchange(
+  method: Parser.SyntaxNode,
+  annotation: Parser.SyntaxNode,
+  scan: RouteAnnotationScan,
+): void {
+  const name = annotationName(annotation);
+  if (
+    !Object.hasOwn(EXCHANGE_ANNOTATION_TO_HTTP, name) ||
+    scan.bind(annotation) !== 'spring' ||
+    annotation.hasError ||
+    exchangePathArguments(annotation).length !== 0
+  )
+    return;
+  scan.exchangeRoutes.push({
+    methodNode: method,
+    methodName: getNodeName(method),
+    httpMethod: EXCHANGE_ANNOTATION_TO_HTTP[name],
+    rawPath: '',
+  });
+}
+
+function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotationScan): void {
+  const exchange = declarationAnnotations(type).find(
+    (annotation) =>
+      annotationName(annotation) === 'HttpExchange' && scan.bind(annotation) !== 'foreign',
+  );
+  if (exchange) scan.exchangeTypeAnnotations.set(type.id, exchange);
+  for (const method of collectDirectMethods(type)) {
+    for (const annotation of declarationAnnotations(method)) {
+      collectDefaultExchange(method, annotation, scan);
+      if (annotationHasRouteMember(annotation)) continue;
+      const verbs = mappingHttpMethods(annotation, scan.bind);
+      if (!verbs.length) continue;
+      addMappedMethods(scan.methodRoutes, method, getNodeName(method), verbs, { rawPath: '' });
+    }
+  }
+}
+
+function scanRouteAnnotations(tree: Parser.Tree, lookup?: AnnotationLookup): RouteAnnotationScan {
+  const bind = springAnnotationBinder(tree.rootNode, lookup);
+  const scan: RouteAnnotationScan = {
+    mappingFor: springTypeMappings(bind),
+    bind,
+    exchangeTypeAnnotations: new Map(),
+    methodRoutes: [],
+    requestLines: [],
+    exchangeRoutes: [],
+  };
+  const methodsById = new Map<number, readonly string[]>();
+  for (const match of runCompiledPatterns(JAVA_ROUTE_ANNOTATION_PATTERNS, tree)) {
+    collectRouteAnnotation(match.captures, scan, methodsById);
+  }
+  const classMethodsById = new Map<number, readonly string[]>();
   for (const match of runCompiledPatterns(SPRING_TYPE_DECLARATION_PATTERNS, tree)) {
-    const typeNode = match.captures.type;
-    if (!typeNode) continue;
-    const classMethods = typeRequestMethods(typeNode);
-    classHttpMethodsByTypeId.set(typeNode.id, classMethods);
-    for (const methodNode of collectDirectMethods(typeNode)) {
-      for (const annotationNode of declarationAnnotations(methodNode)) {
-        if (annotationHasRouteMember(annotationNode)) continue;
-        const ann = simpleName(annotationNode.childForFieldName('name')?.text ?? '');
-        const httpMethods = springAnnotationHttpMethods(ann, annotationNode.text);
-        if (httpMethods.length === 0) continue;
-        const feignHttpMethod =
-          httpMethods.length === 1 ? (httpMethods[0] === '*' ? 'GET' : httpMethods[0]) : null;
-        for (const httpMethod of httpMethods) {
-          methodRoutes.push({
-            methodNode,
-            methodName: getNodeName(methodNode),
-            httpMethod,
-            rawPath: '',
-            feignHttpMethod,
-          });
-        }
-      }
-    }
+    const type = match.captures.type;
+    if (!type) continue;
+    classMethodsById.set(type.id, typeRequestMethods(type, bind));
+    collectDefaultMethodRoutes(type, scan);
   }
-
-  const constrainedMethodRoutes = methodRoutes.flatMap((route) => {
-    const typeNode =
-      findEnclosingInterface(route.methodNode) ?? findEnclosingClass(route.methodNode);
-    const classMethods = typeNode ? (classHttpMethodsByTypeId.get(typeNode.id) ?? ['*']) : ['*'];
-    return intersectSpringHttpMethods(classMethods, [route.httpMethod]).map((httpMethod) => ({
+  scan.methodRoutes = scan.methodRoutes.flatMap((route) => {
+    const type = springMethodOwner(route.methodNode);
+    const verbs = (type && classMethodsById.get(type.id)) ?? ['*'];
+    return intersectSpringHttpMethods(verbs, [route.httpMethod]).map((httpMethod) => ({
       ...route,
       httpMethod,
     }));
   });
-
-  // `@RequestMapping` on a Feign interface is the fallback prefix, but only when
-  // the interface has no `@FeignClient(path)` of its own (path wins).
-  for (const { id, prefix } of interfaceRequestMappingPrefixes) {
-    if (!feignPrefixByInterfaceId.has(id)) pushPrefix(feignPrefixByInterfaceId, id, prefix);
-  }
-
-  return {
-    prefixByTypeId,
-    typesWithUnfoldablePrefix,
-    feignPrefixByInterfaceId,
-    httpExchangePrefixByTypeId,
-    methodRoutes: constrainedMethodRoutes,
-    requestLines,
-    exchangeRoutes,
-  };
+  return scan;
 }
 
-function collectDirectMethods(typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] {
-  const out: Parser.SyntaxNode[] = [];
-  const visit = (node: Parser.SyntaxNode): void => {
-    for (const child of node.namedChildren) {
-      if (child.type === 'method_declaration') {
-        out.push(child);
-        continue;
+type JavaRouteContext = { constants: RepoConstants; constantIndex: JavaConstantIndex };
+
+function fileRouteConstants(
+  tree: Parser.Tree,
+  fileRel: string | undefined,
+  javaCtx?: JavaRouteContext,
+) {
+  const effectiveFileRel = fileRel ?? '__local__.java';
+  let foldConstants: RepoConstants | undefined;
+  return (): RepoConstants | undefined => {
+    if (foldConstants !== undefined) return foldConstants;
+    if (!javaCtx?.constants) {
+      try {
+        const mc = extractJavaModuleConstants(tree);
+        if (mc.literals.size > 0 || mc.exprs.size > 0) {
+          foldConstants = new Map([[effectiveFileRel, mc]]);
+          return foldConstants;
+        }
+      } catch {
+        // ignore
       }
-      if (
-        child !== typeNode &&
-        (child.type === 'class_declaration' || child.type === 'interface_declaration')
-      ) {
-        continue;
+      return undefined;
+    }
+    foldConstants = javaCtx.constants;
+    if (!fileRel || javaCtx.constants.has(fileRel)) return foldConstants;
+    try {
+      const mc = extractJavaModuleConstants(tree);
+      // A file carrying ONLY wildcard static imports has an empty import
+      // table pre-expansion — overlay it too, then materialize the promised
+      // bindings against the repo map before it becomes a fold target.
+      if (mc.imports.size > 0 || (mc.wildcardImports?.length ?? 0) > 0) {
+        const merged = new Map(javaCtx.constants);
+        expandJavaWildcardStaticImports(mc, fileRel, merged, javaCtx.constantIndex);
+        merged.set(fileRel, mc);
+        foldConstants = merged;
       }
-      visit(child);
+    } catch {
+      // fold falls back to the repo-wide map (imports stay unresolved)
     }
+    return foldConstants;
   };
-  visit(typeNode);
-  return out;
 }
 
-function collectImplementedInterfaces(typeNode: Parser.SyntaxNode): string[] {
-  const interfacesNode = typeNode.childForFieldName('interfaces');
-  if (!interfacesNode) return [];
-  const out: string[] = [];
-  const visit = (node: Parser.SyntaxNode): void => {
-    if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
-      out.push(node.text.split('.').pop() ?? node.text);
-      return;
-    }
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(interfacesNode);
-  return out;
+function inheritedMethodRoute(
+  filePath: string,
+  route: MethodRouteAnnotation,
+  getConstants: () => RepoConstants | undefined,
+): SharedSpringType['methods'][number]['routes'][number] {
+  const method = route.httpMethod;
+  if (!route.pathOperands) return { method, path: route.rawPath };
+  const constants = getConstants();
+  const path = constants && foldJavaOperands(filePath, route.pathOperands, constants);
+  return path == null ? { method, pathOperands: route.pathOperands } : { method, path };
 }
 
-function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringType[] {
-  const { prefixByTypeId, typesWithUnfoldablePrefix, methodRoutes } = scanRouteAnnotations(tree);
-  const routesByMethodId = new Map<number, Array<{ method: string; path: string }>>();
-  for (const route of methodRoutes) {
-    // Constant-valued class prefix: no single prefix string exists here, so the
-    // inheritance view would publish this route unprefixed. Skip — same rule as
-    // scan() and as ingestion (R4 parity).
+function routesForInheritance(
+  filePath: string,
+  scan: RouteAnnotationScan,
+  getConstants: () => RepoConstants | undefined,
+) {
+  const routesByMethodId = new Map<number, SharedSpringType['methods'][number]['routes']>();
+  for (const route of scan.methodRoutes) {
+    // The inheritance pass cannot fold a class prefix against repository constants.
     const owner = findEnclosingClass(route.methodNode);
-    if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
-    // A constant-referencing route still carries `rawPath: ''` here — folding
-    // happens in scan() against the repo constant map, which this
-    // inheritance-view collector has no access to. Emitting it as an empty
-    // path would publish `POST /`-shaped noise into the shared type view;
-    // skip instead (ingestion keeps the same skip floor — R4 parity).
-    if (route.pathOperands) continue;
+    if (owner && scan.mappingFor(owner).prefix?.paths.length === 0) continue;
     const routes = routesByMethodId.get(route.methodNode.id) ?? [];
-    routes.push({ method: route.httpMethod, path: route.rawPath });
+    routes.push(inheritedMethodRoute(filePath, route, getConstants));
     routesByMethodId.set(route.methodNode.id, routes);
   }
+  return routesByMethodId;
+}
+
+function collectSpringTypes(
+  filePath: string,
+  tree: Parser.Tree,
+  context?: unknown,
+): SharedSpringType[] {
+  const scan = scanRouteAnnotations(tree, annotationLookup(tree, filePath, context));
+  const getConstants = fileRouteConstants(tree, filePath, context as JavaRouteContext | undefined);
+  const { bind, mappingFor } = scan;
+  const routesByMethodId = routesForInheritance(filePath, scan, getConstants);
   const out: SharedSpringType[] = [];
 
   for (const match of runCompiledPatterns(SPRING_TYPE_DECLARATION_PATTERNS, tree)) {
@@ -822,23 +801,25 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
     const typeNameNode = match.captures.type_name;
     if (!typeNode || !typeNameNode) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
+    const prefix = mappingFor(typeNode).prefix;
     const methods = collectDirectMethods(typeNode)
       .map((methodNode) => ({
         name: getNodeName(methodNode),
         routes: routesByMethodId.get(methodNode.id) ?? [],
       }))
-      .filter(
-        (method): method is { name: string; routes: Array<{ method: string; path: string }> } =>
-          method.name !== null,
-      );
+      .filter((method): method is typeof method & { name: string } => method.name !== null);
 
     out.push({
       filePath,
       kind,
-      name: typeNameNode.text,
-      classPrefixes: prefixByTypeId.get(typeNode.id) ?? [],
+      name: declaredName(typeNode) ?? typeNameNode.text,
+      classPrefixes: prefix?.paths ?? [],
+      ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? collectImplementedInterfaces(typeNode) : [],
-      isController: kind === 'class' && hasAnnotation(typeNode, ['RestController', 'Controller']),
+      isController:
+        kind === 'class' &&
+        hasSpringAnnotation(typeNode, controllerAnnotations, bind) &&
+        ownerServes(typeNode, mappingFor),
       methods,
     });
   }
@@ -849,10 +830,87 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
 // The interface-based-controller inheritance algorithm is shared with kotlin.ts
 // (`scanSpringInheritanceProject`); this collects the `SharedSpringType` view and
 // delegates so Java and Kotlin emit byte-identical provider contracts.
-const JAVA_PROJECT_SCAN: HttpProjectScan<SharedSpringType[]> = {
-  collect: ({ filePath, tree }) => collectSpringTypes(filePath, tree),
-  resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
+interface JavaInheritanceFacts {
+  filePath: string;
+  types: SharedSpringType[];
+  module?: ReturnType<typeof extractJavaModuleConstants>;
+}
+
+const JAVA_PROJECT_SCAN: HttpProjectScan<JavaInheritanceFacts> = {
+  collect({ filePath, tree }, context) {
+    const types = collectSpringTypes(filePath, tree, context);
+    const deferred = types.some((type) =>
+      type.methods.some((method) => method.routes.some((route) => route.pathOperands)),
+    );
+    // Import-only interfaces are absent from prepareRepo's constant-definition index.
+    // Keep their imports while the tree is live so resolution can fold in the declaring scope.
+    return deferred
+      ? { filePath, types, module: extractJavaModuleConstants(tree) }
+      : { filePath, types };
+  },
+  resolve(facts, context) {
+    const repo = context as JavaRouteContext | undefined;
+    const types = facts.flatMap((file) => file.types);
+    if (!repo?.constants) return scanSpringInheritanceProject(types);
+    const deferred = facts.filter((file) => file.module && !repo.constants.has(file.filePath));
+    if (!deferred.length)
+      return scanSpringInheritanceProject(types, (file, operands) =>
+        foldJavaOperands(file, operands, repo.constants),
+      );
+    const constants = new Map(repo.constants);
+    for (const { filePath, module } of deferred) {
+      if (!module) continue;
+      const local = { ...module, imports: new Map(module.imports) };
+      expandJavaWildcardStaticImports(local, filePath, constants, repo.constantIndex);
+      constants.set(filePath, local);
+    }
+    return scanSpringInheritanceProject(types, (file, operands) =>
+      foldJavaOperands(file, operands, constants),
+    );
+  },
 };
+
+/** Whether the type `owner` can be a handler: a class always, a record and an enum by `nonClassOwnerServes`. */
+function ownerServes(
+  owner: Parser.SyntaxNode,
+  mappingFor: ReturnType<typeof springTypeMappings>,
+): boolean {
+  return owner.type === 'class_declaration' || nonClassOwnerServes(owner, mappingFor(owner));
+}
+
+function directSpringDetections(
+  route: MethodRouteAnnotation,
+  path: string,
+  mappingFor: ReturnType<typeof springTypeMappings>,
+): HttpDetection[] {
+  const owner = springMethodOwner(route.methodNode);
+  if (!owner) return [];
+  const mapping = mappingFor(owner);
+  if (route.pathOperands && path === '' && !mapping.permitsEmptyFold) return [];
+  if (owner.type === 'interface_declaration') {
+    if (!mapping.isFeign || mapping.rejectedClient || !route.feignHttpMethod) return [];
+    const method = route.feignHttpMethod;
+    return (mapping.clientPrefix?.paths ?? ['']).map((prefix) => ({
+      role: 'consumer',
+      framework: OPENFEIGN_FRAMEWORK,
+      method,
+      path: joinPath(prefix, path),
+      name: route.methodName,
+      line: route.methodNode.startPosition.row + 1,
+      confidence: FEIGN_CONFIDENCE,
+    }));
+  }
+  if (!ownerServes(owner, mappingFor)) return [];
+  return (mapping.prefix?.paths ?? ['']).map((prefix) => ({
+    role: 'provider',
+    framework: 'spring',
+    method: route.httpMethod,
+    path: springProviderPath(prefix, path),
+    name: route.methodName,
+    line: route.methodName ? route.methodNode.startPosition.row + 1 : undefined,
+    confidence: 0.8,
+  }));
+}
 
 const MAX_JAVA_HTTP_PATH_LENGTH = 2_048;
 
@@ -973,17 +1031,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'java-http',
   language: Java,
   // routeCoverage intentionally LEFT at the default 'partial' (#2138 Part 2).
-  // The graph provider set is a strict *subset* of this scan()'s provider set —
-  // ingestion does NOT emit a Route node for a method-level array route nested
-  // under a class-level array-form `@RequestMapping` (ingestion suppresses it
-  // rather than drop the prefix; bare/scalar-prefixed array methods ARE now
-  // emitted — see #2280). Interface-inherited Spring routes ARE now emitted by
-  // ingestion (#2288), and same-URL multi-verb routes are now per-`(method,url)`
-  // Route nodes (#2289), so they are no longer coverage gaps. Declaring
-  // 'complete' here would let the parse-skip drop the remaining group-only
-  // providers (the array-prefix gap above). Java flips to 'complete' only once
-  // ingestion provider extraction matches this scan — class-level array-form
-  // prefix support is the final follow-up tracked in #2280.
+  // Graph ingestion and the source scan both publish a route per readable class
+  // prefix; consumers of this plugin keep the source scan until the flip.
   // `hasConsumerSignals` below is kept ready for that flip.
   // Consumer signals this plugin's scan() can detect: RestTemplate / WebClient /
   // OkHttp / Java-HttpClient / Apache-HttpClient call sites, OpenFeign
@@ -1014,6 +1063,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       string,
       import('../../../ingestion/route-extractors/constant-resolver.js').ModuleConstants
     >();
+    const annotations = new SpringAnnotationProject();
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
     await inSeries(args.files, async (rel) => {
       if (!rel.endsWith('.java')) return;
@@ -1032,13 +1082,15 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         // two subsystems agree on which files define constants. Its previous
         // local spelling missed `final static String` and lowercase interface
         // names, and admitted an interface that ingestion's gate rejected.
-        if (!src || !isJavaConstantFile(src)) {
-          return;
-        }
+        if (!src) return;
+        const hasConstants = isJavaConstantFile(src);
+        if (!hasConstants && !springProjectSources.java.mayDefine(src)) return;
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         const tree = args.parseSource(args.parser, src);
         if (!tree) return;
+        annotations.add(rel, structuredClone(springProjectSources.java.facts(tree.rootNode)));
+        if (!hasConstants) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         const mc = structuredClone(extractJavaModuleConstants(tree));
@@ -1063,27 +1115,18 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // degrades to the fold's skip floor. In-place: each entry is owned by
     // this map, and every file is expanded exactly once.
     const constantIndex = prepareJavaRouteConstants(constants);
-    return { constants, constantIndex };
+    return { constants, constantIndex, annotations };
   },
   scan(tree, repoContext, fileRel) {
     const out: HttpDetection[] = [];
-    const javaCtx = repoContext as
-      | { constants: RepoConstants; constantIndex: JavaConstantIndex }
-      | undefined;
+    const javaCtx = repoContext as JavaRouteContext | undefined;
 
     // ─── Spring providers + OpenFeign consumers (one query pass) ────
     // `scanRouteAnnotations` resolves every route-defining annotation —
     // class/interface prefixes, method shortcut/`@RequestMapping`s and native
     // `@RequestLine`s — from a single `matches()` pass over the tree.
-    const {
-      prefixByTypeId,
-      typesWithUnfoldablePrefix,
-      feignPrefixByInterfaceId,
-      httpExchangePrefixByTypeId,
-      methodRoutes,
-      requestLines,
-      exchangeRoutes,
-    } = scanRouteAnnotations(tree);
+    const { exchangeTypeAnnotations, mappingFor, methodRoutes, requestLines, exchangeRoutes } =
+      scanRouteAnnotations(tree, annotationLookup(tree, fileRel, repoContext));
 
     // A `@(Get|...)Mapping` inside a `@FeignClient` interface is an OpenFeign
     // *consumer* (it describes a remote call); the same annotation inside a
@@ -1097,39 +1140,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // parses) and overlay it for the fold. Files whose routes are all
     // literal — the overwhelming majority — never pay this cost.
     const effectiveFileRel = fileRel ?? '__local__.java';
-    let foldConstants: RepoConstants | undefined;
-    const getFoldConstants = (): RepoConstants | undefined => {
-      if (foldConstants !== undefined) return foldConstants;
-      if (!javaCtx?.constants) {
-        try {
-          const mc = extractJavaModuleConstants(tree);
-          if (mc.literals.size > 0 || mc.exprs.size > 0) {
-            foldConstants = new Map([[effectiveFileRel, mc]]);
-            return foldConstants;
-          }
-        } catch {
-          // ignore
-        }
-        return undefined;
-      }
-      foldConstants = javaCtx.constants;
-      if (!fileRel || javaCtx.constants.has(fileRel)) return foldConstants;
-      try {
-        const mc = extractJavaModuleConstants(tree);
-        // A file carrying ONLY wildcard static imports has an empty import
-        // table pre-expansion — overlay it too, then materialize the promised
-        // bindings against the repo map before it becomes a fold target.
-        if (mc.imports.size > 0 || (mc.wildcardImports?.length ?? 0) > 0) {
-          const merged = new Map(javaCtx.constants);
-          expandJavaWildcardStaticImports(mc, fileRel, merged, javaCtx.constantIndex);
-          merged.set(fileRel, mc);
-          foldConstants = merged;
-        }
-      } catch {
-        // fold falls back to the repo-wide map (imports stay unresolved)
-      }
-      return foldConstants;
-    };
+    const getFoldConstants = fileRouteConstants(tree, fileRel, javaCtx);
 
     const getPackageName = (): string | null => {
       for (const child of tree.rootNode.namedChildren) {
@@ -1294,77 +1305,24 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     ): string | null => boundedConsumerPath(resolveConstOrConcat(node, opts));
 
     for (const route of methodRoutes) {
-      // A constant-valued CLASS prefix cannot be folded here, so every method
-      // route under such a class is suppressed rather than emitted at a wrong
-      // (unprefixed) path — the same rule `classesWithArrayPrefix` already
-      // encodes for the array form, and the same rule ingestion applies.
-      const owner = findEnclosingClass(route.methodNode);
-      if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
-      // Non-literal route path: fold the operand list against the repo-wide
-      // constant map. Skip (never a guessed path) when the fold fails or the
-      // repo context is absent (context-less fallback scanning).
-      if (route.pathOperands && javaCtx && fileRel) {
+      let path = route.rawPath;
+      if (route.pathOperands) {
+        if (!javaCtx || !fileRel) continue;
         const resolved = foldJavaOperands(fileRel, route.pathOperands, getFoldConstants()!);
         if (resolved === null) continue;
-        route.rawPath = resolved;
-      } else if (route.pathOperands) {
-        continue;
+        path = resolved;
       }
-      const enclosingInterface = findEnclosingInterface(route.methodNode);
-      if (enclosingInterface && hasAnnotation(enclosingInterface, 'FeignClient')) {
-        if (!route.feignHttpMethod) continue;
-        const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
-        for (const prefix of prefixes) {
-          out.push({
-            role: 'consumer',
-            framework: OPENFEIGN_FRAMEWORK,
-            method: route.feignHttpMethod,
-            path: joinPath(prefix, route.rawPath),
-            name: route.methodName,
-            line: route.methodNode.startPosition.row + 1,
-            confidence: FEIGN_CONFIDENCE,
-          });
-        }
-        continue;
-      }
-      const enclosingClass = findEnclosingClass(route.methodNode);
-      if (!enclosingClass) continue;
-      // A multi-element class `@RequestMapping({"/a","/b"})` registers the method
-      // under each prefix — emit one provider per (prefix × this route).
-      const prefixes = prefixByTypeId.get(enclosingClass.id) ?? [''];
-      for (const prefix of prefixes) {
-        out.push({
-          role: 'provider',
-          framework: 'spring',
-          method: route.httpMethod,
-          path: springProviderPath(prefix, route.rawPath),
-          name: route.methodName,
-          // Spring providers are named controller methods resolved BY NAME, so
-          // `line` is inert — a named provider never falls through to line-span
-          // containment. Gate it on a present name so a (grammar-impossible)
-          // nameless provider degrades to file-level rather than resolving by
-          // containment to the enclosing class. Wired for consumer-emit parity
-          // and a future inline DSL.
-          line: route.methodName ? route.methodNode.startPosition.row + 1 : undefined,
-          confidence: 0.8,
-        });
-      }
+      out.push(...directSpringDetections(route, path, mappingFor));
     }
 
-    // Native OpenFeign `@RequestLine("METHOD /path")`. Method-level only and
-    // always declared on an interface (Feign builds a proxy from the interface).
-    // We do NOT require an enclosing `@FeignClient`: `@RequestLine` is a core
-    // `feign.*` annotation used with `Feign.builder()`, whereas `@FeignClient`
-    // is the Spring Cloud variant that uses Spring MVC annotations instead — the
-    // two are effectively mutually exclusive, so requiring `@FeignClient` here
-    // would miss the annotation's primary use. The `RequestLine` name is itself
-    // a strong, framework-specific signal, so a structural interface check is
-    // enough to keep false positives away. A `@FeignClient(path=...)` prefix is
-    // still applied when present (rare, but harmless).
+    // Native Feign also supports interfaces without the Spring Cloud client annotation.
     for (const requestLine of requestLines) {
-      const enclosingInterface = findEnclosingInterface(requestLine.methodNode);
-      if (!enclosingInterface) continue;
-      const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
+      const enclosingInterface = springMethodOwner(requestLine.methodNode);
+      if (enclosingInterface?.type !== 'interface_declaration') continue;
+      const mapping = mappingFor(enclosingInterface);
+      if (mapping.rejectedClient) continue;
+      const base = mapping.isFeign ? mapping.clientPrefix : mapping.prefix;
+      const prefixes = base?.paths ?? [''];
       for (const prefix of prefixes) {
         out.push({
           role: 'consumer',
@@ -1383,21 +1341,24 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // (over RestClient / WebClient / RestTemplate). Always a consumer — no
     // provider ambiguity — with an optional type-level `@HttpExchange(url)`
     // prefix. The verb comes from the annotation name (`@GetExchange` → GET).
+    const exchangePrefixes = new Map<number, string | null>();
+    for (const [typeId, annotation] of exchangeTypeAnnotations) {
+      exchangePrefixes.set(typeId, exchangeTypePrefix(annotation, resolveConstant));
+    }
     for (const route of exchangeRoutes) {
       const enclosing =
         findEnclosingInterface(route.methodNode) ?? findEnclosingClass(route.methodNode);
-      const prefixes = enclosing ? (httpExchangePrefixByTypeId.get(enclosing.id) ?? ['']) : [''];
-      for (const prefix of prefixes) {
-        out.push({
-          role: 'consumer',
-          framework: HTTP_INTERFACE_FRAMEWORK,
-          method: route.httpMethod,
-          path: joinPath(prefix, route.rawPath),
-          name: route.methodName,
-          line: route.methodNode.startPosition.row + 1,
-          confidence: EXCHANGE_CONFIDENCE,
-        });
-      }
+      const prefix = enclosing ? exchangePrefixes.get(enclosing.id) : undefined;
+      if (prefix === null) continue;
+      out.push({
+        role: 'consumer',
+        framework: HTTP_INTERFACE_FRAMEWORK,
+        method: route.httpMethod,
+        path: springProviderPath(prefix ?? '', route.rawPath),
+        name: route.methodName,
+        line: route.methodNode.startPosition.row + 1,
+        confidence: EXCHANGE_CONFIDENCE,
+      });
     }
 
     // ─── Consumers: RestTemplate & WebClient (type-aware receivers) ─

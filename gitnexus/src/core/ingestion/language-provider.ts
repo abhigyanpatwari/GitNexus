@@ -813,6 +813,14 @@ interface LanguageProviderConfig {
     files: readonly { filePath: string; facts: unknown }[],
     context: {
       readonly routeHookConfig?: RouteHookConfig;
+      /** Read the source of a fact-bearing file when other files settle its bindings. */
+      readonly readRouteSource?: (filePath: string) => string | undefined;
+      /** Displace that file's first-pass routes, including a result with zero routes. */
+      readonly replaceFileRoutes?: (
+        filePath: string,
+        inheritance?: readonly SharedSpringType[],
+        retainFirstPass?: (capture: ExtractedDecoratorRoute | SharedSpringType) => boolean,
+      ) => void;
       readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },
@@ -1090,10 +1098,7 @@ interface LanguageProviderConfig {
    * Fold one file's non-literal route-path operand list
    * (`routePathExpr`/`routePathOperands` of an `ExtractedDecoratorRoute`)
    * against the repo-wide, file-path-keyed constant map, or null when it cannot
-   * be fully folded (skip floor — never a phantom path). Languages whose
-   * qualified refs resolve through class imports (`Outer.CONST`,
-   * `com.example.ApiPaths.USERS`) need this hook because the shared fold has no
-   * notion of qualified names; Python's bare-name refs use the shared default.
+   * be fully folded. An empty string represents a successfully folded empty path.
    *
    * Default: undefined (the parse phase falls back to the shared
    * language-agnostic operand fold).

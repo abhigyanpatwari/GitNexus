@@ -1,0 +1,410 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Parser from 'tree-sitter';
+import Java from 'tree-sitter-java';
+import {
+  declaredName,
+  javaAnnotationFacts,
+} from '../../../../../dist/core/ingestion/languages/java/spring-annotation-scope.js';
+import {
+  extractSpringRoutes,
+  extractSpringTypes,
+} from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import { projectAnnotationRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-annotation-project.js';
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
+import { KOTLIN_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/kotlin.js';
+import type { HttpLanguagePlugin } from '../../../../../dist/core/group/extractors/http-patterns/types.js';
+import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
+import { writeFixtureRepo } from '../../../../../test/helpers/resolution-graph.js';
+import { runProjectScan } from '../../../../../test/helpers/run-project-scan.js';
+
+const web = 'org.springframework.web.bind.annotation';
+const java = 'app/src/main/java/';
+const kt = 'app/src/main/kotlin/';
+const files: Record<string, string> = {
+  [java + 'custom/WinGetMapping.java']:
+    'package custom; import java.lang.annotation.Retention; import java.lang.annotation.RetentionPolicy; @Retention(RetentionPolicy.RUNTIME) public @interface WinGetMapping { String value(); }',
+  [java + 'uses/Vendor.java']:
+    `package uses; import org.springframework.web.bind.annotation.RestController; import custom.WinGetMapping; @RestController class Vendor { @WinGetMapping("/foreign-vendor") public String run() { return ""; } }`,
+
+  [java + 'escaped/ImportComment.java']: String.raw`package escaped;
+import sibling./* embedded ; static ignored */Get\u004dapping;
+import ${web}.RestController;
+@RestController class ImportComment {
+  @GetMapping("/foreign-import-comment") void ignore() {}
+  @${web}.GetMapping("/import-control") void keep() {}
+}`,
+  [java + 'escaped/ImportLine.java']: String.raw`package escaped;
+import ${web}.// embedded ; ignored
+Get\u004dapping;
+import ${web}.RestController;
+@RestController class ImportLine { @GetMapping("/import-line") void keep() {} }`,
+  [kt + 'nested/NestedAlias.kt']: `package nested
+import ${web}.RestController
+class Outer {
+  class Layer { typealias GetMapping = ${web}.GetMapping }
+  class Local { typealias GetMapping = standin.Fake }
+}
+@RestController class NestedAlias {
+  @nested.Outer.Layer.GetMapping("/qualified-alias") fun keep() {}
+  @nested.Outer.Local.GetMapping("/foreign-qualified-alias") fun ignore() {}
+}`,
+  [java + 'p/Paths.java']:
+    'package p; public class Paths { public static final int /* before */ GetMapping /* after */ = 1; }',
+  [java + 'p/Types.java']:
+    'package p; public class Types { public @interface GetMapping { String value(); } }',
+  [java + 'sibling/GetMapping.java']:
+    'package sibling; public @interface GetMapping { String value(); }',
+  [java + 'metadata/SuppressWarnings.java']: `package metadata;
+@${web}.RequestMapping("/actual")
+public @interface SuppressWarnings { String value(); }`,
+  [java + 'metadata/Shadow.java']: `package metadata;
+import ${web}.*;
+@RestController @SuppressWarnings("custom") class Shadow {
+  static final String EMPTY = ""; @GetMapping(EMPTY) void root() {}
+}`,
+  [kt + 'row/RelativeAlias.kt']: 'package row\ntypealias GetMapping = Holder.Layer.GetMapping',
+  [kt + 'relative/AliasUser.kt']: `package relative
+import row.GetMapping
+import ${web}.RestController
+@RestController class AliasUser { @GetMapping("/relative-foreign") fun get() {} }`,
+  [java + 'hidden/GetMapping.java']: 'package hidden; @interface GetMapping { String value(); }',
+  [java + 'wild/Foreign.java']: `package wild; import sibling.*; import ${web}.RestController;
+@RestController class Foreign {
+  @GetMapping("/wild-foreign") void wrong() {}
+  @sibling.GetMapping("/qualified-foreign") void qualified() {}
+  @${web}.GetMapping("/wild-independent") void real() {}
+}`,
+  [java + 'wild/Member.java']: `package wild; import static p.Types.*; import ${web}.RestController;
+@RestController class Member { @GetMapping("/wild-member") void ignored() {} }`,
+  [java + 'wild/Ambiguous.java']: `package wild; import sibling.*; import ${web}.*;
+@RestController class Ambiguous { @GetMapping("/ambiguous") void ignored() {} }`,
+  [java + 'wild/Explicit.java']:
+    `package wild; import sibling.*; import ${web}.GetMapping; import ${web}.RestController;
+@RestController class Explicit { @GetMapping("/wild-explicit") void route() {} }`,
+  [java + 'wild/Values.java']:
+    `package wild; import static p.Paths.*; import hidden.*; import ${web}.*;
+@RestController class Values { @GetMapping("/wild-field") void route() {} }`,
+  [java + 'sibling/Unqualified.java']: `package sibling;
+import ${web}.*;
+@RestController class Unqualified { @GetMapping("/wrong") void run() {} }`,
+  [java + 'sibling/Explicit.java']: `package sibling;
+import ${web}.GetMapping; import ${web}.RestController;
+@RestController class Explicit { @GetMapping("/explicit") void run() {} }`,
+  [java + 'escaped/Currency.java']: String.raw`package escaped;
+class \u20ACOuter { @interface GetMapping { String value(); } }
+class \u203FOwner { @interface GetMapping { String value(); } }
+@${web}.RestController class Currency {
+  @\u20ACOuter.GetMapping("/wrong-currency") void first() {}
+  @\u203FOwner.GetMapping("/wrong-connector") void second() {}
+  @${web}.GetMapping("/currency-control") void actualSpringRoute() {}
+}`,
+  [java + 'escaped/ForeignPrefix.java']: String.raw`package escaped;
+@${web}.RestController @for\u0065ign.RequestMapping("/bad") public class ForeignPrefix {
+  @${web}.GetMapping("/independent") public void handle() {}
+}`,
+  [java + 'escaped/SpringPrefix.java']: String.raw`package escaped;
+@${web}.RestController @org.springframework.web.bind.annotat\u0069on.RequestMapping("/real") public class SpringPrefix {
+  @${web}.GetMapping("/requires-prefix") public void handle() {}
+}`,
+  [java + 'isolated/Api.java']: `package isolated; import ${web}.*;
+@RestController class Api { @GetMapping("/isolated") void run() {} }`,
+  'elsewhere/src/main/java/isolated/GetMapping.java':
+    'package isolated; public @interface GetMapping { String value(); }',
+  [java + 'constants/ApiPaths.java']: `package constants;
+public class ApiPaths { public static final String ROOT="/fixed", EMPTY=""; }`,
+  [java + 'inherit/Routes.java']: `package inherit; import constants.ApiPaths; import ${web}.*;
+public interface Routes {
+  @GetMapping(path={ApiPaths.ROOT,"/literal",java.util.jar.JarFile.MANIFEST_NAME}) String get();
+  @PostMapping(ApiPaths.EMPTY) String empty();
+  @DeleteMapping(java.util.jar.JarFile.MANIFEST_NAME) String unknown();
+}`,
+  [java + 'inherit/Controller.java']: `package inherit; import ${web}.*;
+@RestController @RequestMapping("/base") public class Controller implements Routes {
+  public String get(){return "";} public String empty(){return "";} public String unknown(){return "";}
+}`,
+  [java + 'app/JavaApi.java']: `package app;
+import static p.Paths.GetMapping;
+import ${web}.*;
+@RestController public class JavaApi { @GetMapping("/field") public String field() { return ""; } }`,
+  [java + 'app/OtherApi.java']: `package app;
+import static p.Types.GetMapping;
+import ${web}.*;
+@RestController class OtherApi { @GetMapping("/member-type") public void ignored() {} }`,
+  [java + 'app/Contract.java']: `package app;
+import static p.Paths.GetMapping;
+import ${web}.*;
+public interface Contract { @GetMapping("/inherited") String inherited(); }`,
+  [java + 'app/Implementor.java']: `package app;
+import ${web}.RestController;
+@RestController class Implementor implements Contract { public String inherited() { return ""; } }`,
+  [kt + 'shared/Aliases.kt']: `package shared
+import origin.Route as Declared
+private typealias LocalRoute = Declared
+typealias GetMapping = LocalRoute`,
+  [kt + 'origin/Route.kt']: `package origin
+typealias Route = ${web}.GetMapping`,
+  [kt + 'visibility/Hidden.kt']:
+    'package visibility\nprivate annotation class GetMapping(val value: String)\nclass Hidden { @GetMapping("/hidden") fun hidden() {} }',
+  [kt + 'visibility/Public.kt']: `package visibility
+import ${web}.*
+@RestController class Public { @GetMapping("/visible") fun route() {} }`,
+  [java + 'app/Shadow.java']: `package app;
+import ${web}.*;
+@RestController class Shadow { class GetMapping {} @GetMapping("/invalid") void route() {} }`,
+  [kt + 'row/Holder.kt']:
+    'package row\nclass Holder { class Layer { annotation class GetMapping(val value:String) }; annotation class PostMapping(val value:String) }',
+  [kt + 'app/MemberApi.kt']: `package app
+import row.Holder.*
+import row.Holder.Layer.*
+import ${web}.RestController
+@RestController class MemberApi {
+  @GetMapping("/nested-foreign") fun get() {}
+  @PostMapping("/other-foreign") fun post() {}
+  @${web}.GetMapping("/nested-real") fun real() {}
+}`,
+  [java + 'comment/ChildC.java']: String.raw`package comment; import ${web}.*;
+class Base { @interface GetMapping { String value(); } }
+@RestController class Child\u0043 // extends Base
+{ @GetMapping("/comment") void handle() {} }`,
+  [kt + 'standin/Fake.kt']: 'package standin\nannotation class Fake(val value: String)',
+  [kt + 'foreign/Foreign.kt']: 'package foreign\ntypealias GetMapping = standin.Fake',
+  [kt + 'app/KotlinApi.kt']: `package app
+import shared.GetMapping
+import ${web}.RestController
+@RestController class KotlinApi {
+  @GetMapping("/alias") fun aliased(): String = ""
+}`,
+  [kt + 'app/KotlinForeign.kt']: `package app
+import foreign.GetMapping
+import ${web}.RestController
+@RestController class KotlinForeign {
+  @GetMapping("/foreign") fun ignored(): String = ""
+}`,
+  [kt + 'org/springframework/web/bind/annotation/GetMapping.kt']:
+    'package org.springframework.web.bind.annotation\nannotation class GetMapping(val value: String)',
+  // The file-local wildcard alone would publish this route. The declaration
+  // in the controller's own package takes precedence when all files are known.
+  [kt + 'own/Alias.kt']: 'package own\ntypealias GetMapping = standin.Fake',
+  [kt + 'own/SamePackage.kt']: `package own
+import ${web}.*
+@RestController class SamePackage {
+  @GetMapping("/shadowed") fun ignored(): String = ""
+}`,
+  [kt + 'app/Wildcard.kt']: `package app
+import ${web}.*
+@RestController class Wildcard {
+  @GetMapping("/wildcard") fun wildcard(): String = ""
+}`,
+  // A different module owns the same FQN. Its alias cannot change the app's classifier.
+  'sibling/src/main/kotlin/shared/Aliases.kt':
+    'package shared\ntypealias GetMapping = standin.Fake',
+};
+
+async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<string[]> {
+  const paths = Object.keys(files).filter((file) => file.endsWith(ext));
+  const parser = new Parser();
+  const context = await plugin.prepareRepo?.({
+    repoPath: '.',
+    files: paths,
+    parser,
+    readFile: (file) => files[file],
+    parseSource: (p, source) => p.parse(source),
+  });
+  const inputs = paths.map((filePath) => ({ filePath, tree: parser.parse(files[filePath]) }));
+  const routes = inputs.flatMap(({ filePath, tree }) => plugin.scan(tree, context, filePath));
+  for (const file of runProjectScan(plugin, inputs, context)) routes.push(...file.detections);
+  return routes
+    .filter((route) => route.role === 'provider')
+    .map((route) => route.path)
+    .sort();
+}
+
+it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
+  assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), [
+    '/base',
+    '/base/fixed',
+    '/base/literal',
+    '/comment',
+    '/currency-control',
+    '/explicit',
+    '/field',
+    '/import-control',
+    '/import-line',
+    '/independent',
+    '/inherited',
+    '/isolated',
+    '/real/requires-prefix',
+    '/wild-explicit',
+    '/wild-field',
+    '/wild-independent',
+  ]);
+});
+
+if (KOTLIN_HTTP_PLUGIN)
+  it('binds imported alias chains in their declaring package and source set', async () => {
+    assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), [
+      '/alias',
+      '/nested-real',
+      '/qualified-alias',
+      '/visible',
+      '/wildcard',
+    ]);
+  });
+
+it('emits the same routes on the worker-backed ingestion path', { timeout: 120000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spring-annotation-project-'));
+  try {
+    writeFixtureRepo(root, files);
+    const result = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+    const routes = [...result.graph.iterNodes()]
+      .filter((n) => n.label === 'Route')
+      .map((n) => [n.properties.name, n.properties.filePath])
+      .sort();
+    const expected = [
+      ['/base', java + 'inherit/Controller.java'],
+      ['/base/fixed', java + 'inherit/Controller.java'],
+      ['/base/literal', java + 'inherit/Controller.java'],
+      ['/comment', java + 'comment/ChildC.java'],
+      ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
+      ['/currency-control', java + 'escaped/Currency.java'],
+      ['/import-control', java + 'escaped/ImportComment.java'],
+      ['/import-line', java + 'escaped/ImportLine.java'],
+      ['/wild-explicit', java + 'wild/Explicit.java'],
+      ['/wild-field', java + 'wild/Values.java'],
+      ['/wild-independent', java + 'wild/Foreign.java'],
+      ['/explicit', java + 'sibling/Explicit.java'],
+      ['/field', java + 'app/JavaApi.java'],
+      ['/isolated', java + 'isolated/Api.java'],
+      ['/independent', java + 'escaped/ForeignPrefix.java'],
+      ['/inherited', java + 'app/Implementor.java'],
+    ];
+    if (KOTLIN_HTTP_PLUGIN)
+      expected.push(
+        ['/nested-real', kt + 'app/MemberApi.kt'],
+        ['/qualified-alias', kt + 'nested/NestedAlias.kt'],
+        ['/alias', kt + 'app/KotlinApi.kt'],
+        ['/wildcard', kt + 'app/Wildcard.kt'],
+        ['/visible', kt + 'visibility/Public.kt'],
+      );
+    assert.deepEqual(routes, expected.sort());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('retains independent first-pass routes on timeout, continues with the next reader, and propagates other failures', (t) => {
+  const parser = new Parser();
+  parser.setLanguage(Java);
+  const parse = parser.parse.bind(parser);
+  const failed = new Error('ordinary parse failure');
+  t.mock.method(parser, 'parse', (source: string) => {
+    if (source === 'timeout') return null;
+    if (source === 'fail') throw failed;
+    return parse(source);
+  });
+  const slowSource = `package app;
+import org.springframework.web.bind.annotation.*;
+@org.springframework.web.bind.annotation.RestController class Slow {
+  @GetMapping("/uncertain") void bad() {}
+  @org.springframework.web.bind.annotation.GetMapping("/stable") void good() {}
+}
+@org.springframework.web.bind.annotation.RestController class Independent {
+  @org.springframework.web.bind.annotation.GetMapping("/other") void other() {}
+}`;
+  const slowFile = 'app/Slow.java';
+  const original = parse(slowSource);
+  const capturedRoutes = extractSpringRoutes(original, slowFile, 0);
+  const inherited = extractSpringTypes(original, slowFile);
+  assert.deepEqual(capturedRoutes.map((r) => r.routePath).sort(), [
+    '/other',
+    '/stable',
+    '/uncertain',
+  ]);
+  const reader = { packageName: 'app', definitions: [], requests: ['app.GetMapping'] };
+  const facts = [
+    {
+      filePath: 'app/GetMapping.java',
+      facts: {
+        packageName: 'app',
+        definitions: [{ name: 'app.GetMapping', kind: 'type' }],
+        requests: [],
+      },
+    },
+    { filePath: slowFile, facts: javaAnnotationFacts(original.rootNode, 0) },
+    { filePath: 'app/Good.java', facts: reader },
+    { filePath: 'app/Legacy.java', facts: reader },
+    { filePath: 'app/Empty.java', facts: { ...reader, reads: [] } },
+  ];
+  const replaced: string[] = [];
+  const resolve = projectAnnotationRoutes(
+    () => parser,
+    (_, filePath) => ({
+      routes: [
+        {
+          filePath,
+          routePath: '/good',
+          httpMethod: 'GET',
+          decoratorName: 'GetMapping',
+          lineNumber: 1,
+        },
+      ],
+    }),
+  );
+  const context = {
+    readRouteSource(file: string) {
+      if (file === slowFile) return 'timeout';
+      if (file === 'app/Good.java') return 'class Good {}';
+      return undefined;
+    },
+    replaceFileRoutes: (
+      file: string,
+      _replacement?: typeof inherited,
+      retain?: (capture: (typeof capturedRoutes)[number] | (typeof inherited)[number]) => boolean,
+    ) => {
+      replaced.push(file);
+      if (file !== slowFile) return;
+      assert.ok(retain);
+      assert.deepEqual(
+        capturedRoutes
+          .filter(retain)
+          .map((r) => r.routePath)
+          .sort(),
+        ['/other', '/stable'],
+      );
+      assert.deepEqual(
+        inherited.filter(retain).map((type) => type.name),
+        ['Independent'],
+      );
+    },
+    resolveImportTargets: () => [],
+  };
+  assert.deepEqual(
+    resolve(facts, context).map((route) => route.filePath),
+    ['app/Good.java'],
+  );
+  assert.deepEqual(replaced, ['app/Slow.java', 'app/Good.java']);
+  assert.throws(
+    () => resolve(facts, { ...context, readRouteSource: () => 'fail' }),
+    (err) => err === failed,
+  );
+});
+
+it('recovers escaped Java identifiers using the JLS start and part characters', () => {
+  const parser = new Parser();
+  parser.setLanguage(Java);
+  for (const [source, expected] of [
+    [String.raw`\u20ACOuter`, '€Outer'],
+    [String.raw`\u203FOwner`, '‿Owner'],
+    [String.raw`Cafe\u0301`, 'Café'],
+  ]) {
+    const declaration = parser
+      .parse(`class ${source} {}`)
+      .rootNode.descendantsOfType('class_declaration')[0];
+    assert.ok(declaration, source);
+    assert.equal(declaredName(declaration), expected);
+  }
+});

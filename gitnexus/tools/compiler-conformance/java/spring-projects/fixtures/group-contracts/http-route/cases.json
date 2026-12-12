@@ -1332,52 +1332,14 @@
     "expected": []
   },
   {
-    "name": "extracts OpenFeign clients with @RequestMapping interface prefixes",
+    "name": "rejects a type-level MVC mapping on a Feign client",
     "project": "openfeign-clients-with-requestmapping",
-    "expected": [
-      {
-        "contractId": "http::GET::/api/inventory/{param}",
-        "type": "http",
-        "role": "consumer",
-        "symbolUid": "",
-        "symbolRef": {
-          "filePath": "src/InventoryClient.java",
-          "name": "fetch"
-        },
-        "symbolName": "fetch",
-        "confidence": 0.7,
-        "meta": {
-          "method": "GET",
-          "path": "/api/inventory/{param}",
-          "extractionStrategy": "source_scan",
-          "framework": "openfeign"
-        }
-      }
-    ]
+    "expected": []
   },
   {
-    "name": "prefers @FeignClient(path=...) over @RequestMapping prefixes on OpenFeign clients",
+    "name": "rejects a type-level MVC mapping after a Feign client path",
     "project": "prefers-feignclient-path-over-requestmapping",
-    "expected": [
-      {
-        "contractId": "http::GET::/feign-path/orders",
-        "type": "http",
-        "role": "consumer",
-        "symbolUid": "",
-        "symbolRef": {
-          "filePath": "src/PrecedenceClient.java",
-          "name": "fetch"
-        },
-        "symbolName": "fetch",
-        "confidence": 0.7,
-        "meta": {
-          "method": "GET",
-          "path": "/feign-path/orders",
-          "extractionStrategy": "source_scan",
-          "framework": "openfeign"
-        }
-      }
-    ]
+    "expected": []
   },
   {
     "name": "extracts native @RequestLine consumers on @FeignClient interfaces",
@@ -1611,31 +1573,12 @@
     "expected": []
   },
   {
-    "name": "prefers @FeignClient(path=...) over @RequestMapping when @RequestMapping appears first",
+    "name": "rejects a type-level MVC mapping before a Feign client path",
     "project": "prefers-feignclient-path-over-requestmapping-when-requestmapping-appears-first",
-    "expected": [
-      {
-        "contractId": "http::GET::/feign-path/orders",
-        "type": "http",
-        "role": "consumer",
-        "symbolUid": "",
-        "symbolRef": {
-          "filePath": "src/ReversedPrecedenceClient.java",
-          "name": "fetch"
-        },
-        "symbolName": "fetch",
-        "confidence": 0.7,
-        "meta": {
-          "method": "GET",
-          "path": "/feign-path/orders",
-          "extractionStrategy": "source_scan",
-          "framework": "openfeign"
-        }
-      }
-    ]
+    "expected": []
   },
   {
-    "name": "a @FeignClient API interface implemented by a controller yields both a consumer and a provider (Java)",
+    "name": "keeps the implementing controller route for an invalid Feign client interface",
     "project": "a-feignclient-api-interface-implemented-by-a",
     "expected": [
       {
@@ -1655,24 +1598,6 @@
           "pathSegments": ["warehouses", "{param}", "stock"],
           "extractionStrategy": "source_scan",
           "framework": "spring"
-        }
-      },
-      {
-        "contractId": "http::GET::/warehouses/{param}/stock",
-        "type": "http",
-        "role": "consumer",
-        "symbolUid": "",
-        "symbolRef": {
-          "filePath": "src/rest/WarehouseApi.java",
-          "name": "fetch"
-        },
-        "symbolName": "fetch",
-        "confidence": 0.7,
-        "meta": {
-          "method": "GET",
-          "path": "/warehouses/{param}/stock",
-          "extractionStrategy": "source_scan",
-          "framework": "openfeign"
         }
       }
     ]

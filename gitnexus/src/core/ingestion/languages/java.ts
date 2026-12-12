@@ -1,3 +1,6 @@
+import { javaAnnotationFacts, springAnnotationBinder } from './java/spring-annotation-scope.js';
+import { projectAnnotationRoutes } from '../route-extractors/spring-annotation-project.js';
+import { getJavaParser as annotationParser } from './java/query.js';
 /**
  * Java language provider.
  *
@@ -15,7 +18,7 @@ import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { javaTypeConfig } from '../type-extractors/jvm.js';
-import { extractSpringRoutes, extractSpringTypes } from '../route-extractors/spring.js';
+import { extractSpringRoutes, extractSpringTypes } from './java/spring-routes.js';
 import {
   extractJavaModuleConstants,
   foldJavaOperands,
@@ -250,6 +253,17 @@ export const javaProvider = defineLanguage({
   orderSameNameTypeCandidates: orderJavaSameNameTypeCandidates,
 
   // ── Route extraction ──
+  extractRouteFacts: (tree, _file, lineOffset) => {
+    const facts = javaAnnotationFacts(tree.rootNode, lineOffset);
+    return facts.definitions.length || facts.requests.length ? facts : undefined;
+  },
+  resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {
+    const bind = springAnnotationBinder(tree.rootNode, lookup);
+    return {
+      routes: extractSpringRoutes(tree, file, 0, bind),
+      inherited: extractSpringTypes(tree, file, bind),
+    };
+  }),
   extractDecoratorRoutes: extractSpringRoutes,
   extractRouteInheritanceTypes: extractSpringTypes,
 

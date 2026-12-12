@@ -17,9 +17,9 @@ import assert from 'node:assert/strict';
 import { describe, it, afterEach, beforeEach } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
-import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
-import { normalizeExtractedRoutePath } from '../../../../../src/core/ingestion/route-extractors/route-path.js';
+import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
+import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
 
 function parse(code: string): Parser.Tree {
   const parser = new Parser();

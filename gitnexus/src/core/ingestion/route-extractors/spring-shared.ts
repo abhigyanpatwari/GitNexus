@@ -2,7 +2,7 @@
  * Shared Spring route-annotation primitives.
  *
  * These are the low-level building blocks the two Spring route extractors —
- * the ingestion-layer `route-extractors/spring.ts` (produces graph `Route`
+ * the Spring ingestion provider (produces graph `Route`
  * nodes) and the group-layer `group/extractors/http-patterns/java.ts`
  * (produces cross-repo HTTP contracts) — would otherwise each maintain
  * independently. Centralising the annotation→method map, the enclosing-class
@@ -17,6 +17,7 @@
  */
 
 import type Parser from 'tree-sitter';
+import type { Operand } from './constant-resolver.js';
 import { parseSpringAnnotationArguments } from '../frameworks/spring/annotation-arguments.js';
 import { springVendorPrefixes } from '../frameworks/spring/vendor-prefixes.js';
 
@@ -45,6 +46,60 @@ const SPRING_MAPPING_NAMES: readonly string[] = [
   ...Object.keys(METHOD_ANNOTATION_TO_HTTP),
   'RequestMapping',
 ].sort((a, b) => b.length - a.length);
+
+const WEB = 'org.springframework.web.bind.annotation';
+const SERVICE = 'org.springframework.web.service.annotation';
+const FEIGN_CLIENT = [
+  'org.springframework.cloud.openfeign',
+  'org.springframework.cloud.netflix.feign',
+];
+
+/**
+ * A proven framework annotation keeps its canonical name when the source uses an alias.
+ * A foreign annotation is excluded. Without binding evidence the readers use the written name.
+ */
+export type SpringAnnotationBinding =
+  | 'spring'
+  | 'foreign'
+  | 'unproven'
+  | { readonly springName: string };
+
+export function boundSpringAnnotationName(
+  binding: SpringAnnotationBinding,
+  written: string,
+): string | undefined {
+  if (binding === 'foreign') return undefined;
+  return typeof binding === 'string' ? written : binding.springName;
+}
+
+/** The packages that declare each annotation the route extractors recognise by name. */
+const HOMES = new Map<string, readonly string[]>([
+  ...[
+    'RequestMapping',
+    'GetMapping',
+    'PostMapping',
+    'PutMapping',
+    'DeleteMapping',
+    'PatchMapping',
+    'RestController',
+  ].map((name): [string, readonly string[]] => [name, [WEB]]),
+  ['Controller', ['org.springframework.stereotype']],
+  ['FeignClient', FEIGN_CLIENT],
+  ['RequestLine', ['feign']],
+  ...[
+    'HttpExchange',
+    'GetExchange',
+    'PostExchange',
+    'PutExchange',
+    'DeleteExchange',
+    'PatchExchange',
+  ].map((name): [string, readonly string[]] => [name, [SERVICE]]),
+]);
+
+/** The packages that declare the Spring or Feign annotation `name`, or undefined for any other name. */
+export function springAnnotationHomes(name: string): readonly string[] | undefined {
+  return HOMES.get(name);
+}
 
 /**
  * Resolve a REGISTERED vendor-derived Spring mapping annotation to its base.
@@ -197,17 +252,6 @@ export function intersectSpringHttpMethods(
 }
 
 /**
- * A named annotation argument contributes a route only when its member key is
- * `path` or `value`; a positional argument (no key node) always qualifies.
- * Drops Spring's non-route string attributes (`produces`, `consumes`,
- * `headers`, `name`, `params`) that would otherwise be mis-read as routes.
- */
-export function isRouteMemberKey(keyNode: Parser.SyntaxNode | undefined): boolean {
-  if (!keyNode) return true;
-  return keyNode.text === 'path' || keyNode.text === 'value';
-}
-
-/**
  * Find the nearest enclosing `class_declaration` ancestor for a node, or null
  * if the node is top-level. Tree-sitter's `SyntaxNode.parent` walks one level
  * at a time.
@@ -327,9 +371,8 @@ export function joinInheritedSpringPath(
  * shape, so the ingestion route extractor and the group Java/Kotlin plugins
  * share one algorithm and cannot drift.
  *
- * `methods[].routes` carry only `{ method, path }` — the interface's own class
- * prefix is applied *inside* `resolveInheritedSpringRoutes` (it is not part of
- * the collector's output).
+ * A method path can be a literal or constant operands scoped to the declaring
+ * file. The project pass folds the operands before it joins the class prefixes.
  */
 export interface SharedSpringType {
   filePath: string;
@@ -337,10 +380,21 @@ export interface SharedSpringType {
   name: string;
   /** Class-level `@RequestMapping` prefixes — one per array element. */
   classPrefixes: string[];
+  /**
+   * The class-level mapping carries an arm the collector cannot read (a constant, a
+   * placeholder). `classPrefixes` holds the readable arms only: the type publishes
+   * inherited routes under those, and none when no arm is readable, since a route
+   * published without its prefix is one the application does not serve.
+   */
+  prefixUnreadable?: boolean;
   implementedInterfaces: string[];
   isController: boolean;
-  methods: Array<{ name: string; routes: Array<{ method: string; path: string }> }>;
+  methods: Array<{ name: string; routes: Array<{ method: string } & SpringMethodPath> }>;
 }
+
+export type SpringMethodPath =
+  | { path: string; pathOperands?: never }
+  | { path?: never; pathOperands: readonly Operand[] };
 
 /** One provider route a concrete controller inherits from an interface. */
 interface InheritedSpringRoute {
@@ -362,6 +416,100 @@ interface IntermediateRoute {
   ownerPrefix: string;
 }
 
+/** A prefix the collector could not read at all: every arm of it is unreadable. */
+function noReadablePrefix(type: SharedSpringType): boolean {
+  return type.prefixUnreadable === true && type.classPrefixes.length === 0;
+}
+
+type FoldInheritedPath = (declaringFile: string, operands: readonly Operand[]) => string | null;
+
+function routesByInterfaceMethod(type: SharedSpringType, foldPath?: FoldInheritedPath) {
+  const prefixes = type.classPrefixes.length ? type.classPrefixes : [''];
+  const methodMap = new Map<string, IntermediateRoute[]>();
+  for (const method of type.methods) {
+    // Cross-product the interface's class prefixes with each method route, so a
+    // multi-element `@RequestMapping(["/a","/b"])` interface yields N bindings.
+    const routes = method.routes.flatMap((route) => {
+      const path = route.pathOperands ? foldPath?.(type.filePath, route.pathOperands) : route.path;
+      if (path == null) return [];
+      return prefixes.map((ownerPrefix) => ({ method: route.method, path, ownerPrefix }));
+    });
+    if (routes.length > 0) methodMap.set(method.name, routes);
+  }
+  return methodMap;
+}
+
+function indexInterfaceRoutes(types: readonly SharedSpringType[], foldPath?: FoldInheritedPath) {
+  // interface name → (method name → routes). `null` marks an ambiguous
+  // (duplicated) interface name. `IntermediateRoute` is declared at module scope.
+  const interfaceRoutes = new Map<string, Map<string, IntermediateRoute[]> | null>();
+  for (const type of types) {
+    if (type.kind !== 'interface') continue;
+    if (interfaceRoutes.has(type.name)) {
+      interfaceRoutes.set(type.name, null);
+      continue;
+    }
+    if (noReadablePrefix(type)) {
+      interfaceRoutes.set(type.name, new Map());
+      continue;
+    }
+    interfaceRoutes.set(type.name, routesByInterfaceMethod(type, foldPath));
+  }
+  return interfaceRoutes;
+}
+
+function inheritedRoutesForMethod(
+  interfaces: readonly string[],
+  methodName: string,
+  controllerPrefixes: readonly string[],
+  interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
+) {
+  return interfaces.flatMap((iface) => {
+    const routeMap = interfaceRoutes.get(iface);
+    if (!routeMap) return [];
+    const routes = routeMap.get(methodName) ?? [];
+    return routes.flatMap((route) =>
+      controllerPrefixes.map((controllerPrefix) => ({
+        method: route.method,
+        path: joinInheritedSpringPath(controllerPrefix, route.path, route.ownerPrefix),
+      })),
+    );
+  });
+}
+
+function inheritedControllerRoutes(
+  type: SharedSpringType,
+  interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
+) {
+  const out: InheritedSpringRoute[] = [];
+  // Cross-product the controller's own class prefixes with each inherited
+  // route; `['']` keeps the common no-prefix controller emitting the
+  // interface path unchanged.
+  const controllerPrefixes = type.classPrefixes.length ? type.classPrefixes : [''];
+  for (const method of type.methods) {
+    if (method.routes.length > 0) continue; // own @*Mapping → already a provider
+    const inherited = inheritedRoutesForMethod(
+      type.implementedInterfaces,
+      method.name,
+      controllerPrefixes,
+      interfaceRoutes,
+    );
+    const seen = new Set<string>();
+    for (const route of inherited) {
+      const key = `${route.method} ${route.path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        filePath: type.filePath,
+        methodName: method.name,
+        method: route.method,
+        path: route.path,
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Resolve interface-based-controller provider routes (#1743): a concrete
  * `@RestController`/`@Controller` class inherits the `@(Get|...)Mapping` routes
@@ -375,67 +523,12 @@ interface IntermediateRoute {
  * avoids doubling a prefix the interface already baked in (#2057). Duplicate
  * `(method, path)` results per controller method are de-duped.
  */
-export function resolveInheritedSpringRoutes(types: SharedSpringType[]): InheritedSpringRoute[] {
-  // interface name → (method name → routes). `null` marks an ambiguous
-  // (duplicated) interface name. `IntermediateRoute` is declared at module scope.
-  const interfaceRoutes = new Map<string, Map<string, IntermediateRoute[]> | null>();
-  for (const type of types) {
-    if (type.kind !== 'interface') continue;
-    if (interfaceRoutes.has(type.name)) {
-      interfaceRoutes.set(type.name, null);
-      continue;
-    }
-    const prefixes = type.classPrefixes.length ? type.classPrefixes : [''];
-    const methodMap = new Map<string, IntermediateRoute[]>();
-    for (const method of type.methods) {
-      // Cross-product the interface's class prefixes with each method route, so a
-      // multi-element `@RequestMapping(["/a","/b"])` interface yields N bindings.
-      const routes = method.routes.flatMap((route) =>
-        prefixes.map((prefix) => ({
-          method: route.method,
-          path: route.path,
-          ownerPrefix: prefix,
-        })),
-      );
-      if (routes.length > 0) methodMap.set(method.name, routes);
-    }
-    interfaceRoutes.set(type.name, methodMap);
-  }
-
-  const out: InheritedSpringRoute[] = [];
-  for (const type of types) {
-    if (type.kind !== 'class' || !type.isController) continue;
-    // Cross-product the controller's own class prefixes with each inherited
-    // route; `['']` keeps the common no-prefix controller emitting the
-    // interface path unchanged.
-    const controllerPrefixes = type.classPrefixes.length ? type.classPrefixes : [''];
-    for (const method of type.methods) {
-      if (method.routes.length > 0) continue; // own @*Mapping → already a provider
-      const inherited = type.implementedInterfaces.flatMap((iface) => {
-        const routeMap = interfaceRoutes.get(iface);
-        if (!routeMap) return [];
-        const routes = routeMap.get(method.name) ?? [];
-        return routes.flatMap((route) =>
-          controllerPrefixes.map((controllerPrefix) => ({
-            method: route.method,
-            path: joinInheritedSpringPath(controllerPrefix, route.path, route.ownerPrefix),
-          })),
-        );
-      });
-      const seen = new Set<string>();
-      for (const route of inherited) {
-        const key = `${route.method} ${route.path}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          filePath: type.filePath,
-          methodName: method.name,
-          method: route.method,
-          path: route.path,
-        });
-      }
-    }
-  }
-
-  return out;
+export function resolveInheritedSpringRoutes(
+  types: SharedSpringType[],
+  foldPath?: FoldInheritedPath,
+): InheritedSpringRoute[] {
+  const interfaceRoutes = indexInterfaceRoutes(types, foldPath);
+  return types
+    .filter((type) => type.kind === 'class' && type.isController && !noReadablePrefix(type))
+    .flatMap((type) => inheritedControllerRoutes(type, interfaceRoutes));
 }

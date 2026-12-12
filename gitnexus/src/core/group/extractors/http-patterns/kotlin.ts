@@ -1,4 +1,9 @@
+import {
+  SpringAnnotationProject,
+  type AnnotationLookup,
+} from '../../../ingestion/route-extractors/spring-annotation-project.js';
 import { inSeries } from '../../../../lib/utils.js';
+import { springAnnotationBinders, springProjectSources } from './jvm.js';
 import type Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
@@ -11,6 +16,7 @@ import {
 import type { HttpDetection, HttpLanguagePlugin, HttpProjectScan } from './types.js';
 import {
   findEnclosingClass,
+  boundSpringAnnotationName,
   intersectSpringHttpMethods,
   isClassLevelMappingAnnotation,
   joinPath,
@@ -67,11 +73,8 @@ import {
  * `@RequestMapping("/lit", ApiPaths.BASE)`) still publishes its resolvable arm:
  * suppression exists to avoid wrong routes, not to discard right ones. An EMPTY
  * path array (`@RequestMapping(arrayOf())`) is not a prefix at all and
- * suppresses nothing — see `classifyPathArgument`. On a
- * `@FeignClient` the same rule is applied to whichever prefix GOVERNS, in the
- * "path wins" order the URL is assembled in — `@FeignClient(path)` first, then
- * the interface's `@RequestMapping` — and to both consumer lanes, `@(Get|...)Mapping`
- * and `@RequestLine`.
+ * suppresses nothing — see `classifyPathArgument`. The default Spring MVC contract rejects a type-level
+ * `@RequestMapping` on a Feign client. Its base path comes from `@FeignClient(path)`.
  *
  * **Consumers** — four call-site patterns common in Kotlin
  * Spring projects:
@@ -215,12 +218,15 @@ function normalizeRel(rel: string): string {
  * query. Non-route keys (`produces`, `consumes`, `headers`, …) return null,
  * matching the `#match? @key "^(path|value)$"` guard the literal patterns use.
  */
-function kotlinRouteArgumentExpression(arg: Parser.SyntaxNode): Parser.SyntaxNode | null {
+function kotlinRouteArgumentExpression(
+  arg: Parser.SyntaxNode,
+  pathKey: 'path' | 'url' = 'path',
+): Parser.SyntaxNode | null {
   const first = arg.namedChild(0);
   if (!first) return null;
   if (!arg.children.some((c) => c.type === '=')) return first; // positional
   if (first.type !== 'simple_identifier') return null;
-  if (first.text !== 'path' && first.text !== 'value') return null;
+  if (first.text !== pathKey && first.text !== 'value') return null;
   return arg.namedChild(1);
 }
 
@@ -264,6 +270,21 @@ function isPlainStringLiteral(node: Parser.SyntaxNode): boolean {
   return node.namedChildren.every((child) => child.type === 'string_content');
 }
 
+/** A property placeholder (`${…}`), a SpEL expression (`#{…}`) or an escape in a path literal. */
+const NEEDS_RESOLUTION = /\$\{|#\{|\\/;
+
+/**
+ * The path a string literal designates, or null when the extractor cannot read it: not a plain
+ * literal (an interpolation), or one that needs the application's own resolution (a placeholder, a
+ * SpEL expression, an escape). The one test every class-level path goes through, so a prefix is
+ * either read on every path that uses it or withheld on all of them.
+ */
+function readablePath(node: Parser.SyntaxNode): string | null {
+  if (!isPlainStringLiteral(node)) return null;
+  const path = unquoteLiteral(node.text);
+  return path === null || NEEDS_RESOLUTION.test(path) ? null : path;
+}
+
 /**
  * Element expressions of a Kotlin `arrayOf(...)` call, or null when `node` is
  * not one. The JS mirror of the {@link arrayOfArg} query fragment, so the
@@ -287,32 +308,52 @@ function kotlinArrayOfElements(node: Parser.SyntaxNode): Parser.SyntaxNode[] | n
  * What a route-annotation path argument says about the prefix it designates.
  * Only `'unresolvable'` may suppress a route:
  *
- *  - `'literal'` — at least one element is a plain literal, already harvested by
- *    the literal prefix patterns, so there is nothing to suppress.
+ *  - `'literal'` — at least one element is a readable literal (`readablePath`),
+ *    already harvested by the literal prefix patterns, so there is nothing to
+ *    suppress: the readable arms are published, as the Java side does.
  *  - `'none'` — no prefix. Empty `arrayOf()` or `[]` is Spring's "map at the root".
  *    Kept distinct from `'unresolvable'` because conflating them suppressed even
  *    plain literal routes below such a class, which no constant fold was ever
  *    involved in. tree-sitter-kotlin (fwcd) represents empty `[]` with a
  *    zero-width recovery child; filtering it is required for route interfaces,
  *    which do parse as `class_declaration`.
- *  - `'unresolvable'` — a non-empty argument with no literal element
- *    (`ApiPaths.BASE`, `buildPath()`, a template). Served path is unknowable.
+ *  - `'unresolvable'` — a non-empty argument with no readable literal element
+ *    (`ApiPaths.BASE`, `buildPath()`, a template, a placeholder `"\${base}"`, a SpEL
+ *    `"#{base}"`). Served path is unknowable.
  */
 type PathArgumentPrefix = 'literal' | 'none' | 'unresolvable';
 
 function classifyPathArgument(expr: Parser.SyntaxNode): PathArgumentPrefix {
-  if (isPlainStringLiteral(expr)) return 'literal';
-  if (expr.type === 'collection_literal') {
-    const elements = expr.namedChildren.filter((child) => child.text.length > 0);
-    if (elements.length === 0) return 'none';
-    return elements.some(isPlainStringLiteral) ? 'literal' : 'unresolvable';
-  }
-  const elements = kotlinArrayOfElements(expr);
-  if (elements) {
-    if (elements.length === 0) return 'none';
-    return elements.some(isPlainStringLiteral) ? 'literal' : 'unresolvable';
-  }
-  return 'unresolvable';
+  if (readablePath(expr) !== null) return 'literal';
+  const elements =
+    expr.type === 'collection_literal'
+      ? expr.namedChildren.filter((child) => child.text.length > 0)
+      : kotlinArrayOfElements(expr);
+  if (!elements) return 'unresolvable';
+  if (elements.length === 0) return 'none';
+  return elements.some((element) => readablePath(element) !== null) ? 'literal' : 'unresolvable';
+}
+
+/**
+ * Whether every path a class-level mapping writes is a literal the shared type view can carry,
+ * the Kotlin counterpart of the Java collector's `prefix.complete`. A constant, an interpolation,
+ * a property placeholder (`${…}`), a SpEL expression (`#{…}`) or an escape needs the
+ * application's own resolution, and an inherited route published without it is a route the
+ * application does not serve.
+ */
+function kotlinMappingPathsAreLiteral(mapping: Parser.SyntaxNode): boolean {
+  const args = mapping.namedChildren
+    .find((child) => child.type === 'constructor_invocation')
+    ?.namedChildren.find((child) => child.type === 'value_arguments');
+  return (args?.namedChildren ?? []).every((arg) => {
+    const expr = arg.type === 'value_argument' ? kotlinRouteArgumentExpression(arg) : null;
+    if (!expr) return true; // not a path: `method = …`, `produces = …`
+    const elements =
+      expr.type === 'collection_literal'
+        ? expr.namedChildren.filter((child) => child.text.length > 0)
+        : (kotlinArrayOfElements(expr) ?? [expr]);
+    return elements.every((element) => readablePath(element) !== null);
+  });
 }
 
 /**
@@ -455,6 +496,46 @@ function enclosingAnnotationText(node: Parser.SyntaxNode): string {
   return node.text;
 }
 
+function annotationLookup(
+  tree: Parser.Tree,
+  file: string | undefined,
+  context: unknown,
+): AnnotationLookup | undefined {
+  const annotations = (context as { annotations?: SpringAnnotationProject } | undefined)
+    ?.annotations;
+  return annotations && file !== undefined
+    ? annotations.lookup(file, springProjectSources.kotlin.packageOf(tree.rootNode))
+    : undefined;
+}
+
+const { kotlin: bindNames } = springAnnotationBinders;
+const annotationBinders = new WeakMap<Parser.Tree, ReturnType<typeof bindNames>>();
+
+function frameworkName(
+  node: Parser.SyntaxNode,
+  written = unquoteKotlinIdentifier(node.text),
+): string | undefined {
+  for (let current: Parser.SyntaxNode | null = node; current; current = current.parent) {
+    if (current.type !== 'annotation') continue;
+    let bind = annotationBinders.get(current.tree);
+    if (!bind) {
+      bind = bindNames(current.tree.rootNode);
+      annotationBinders.set(current.tree, bind);
+    }
+    return boundSpringAnnotationName(bind(current), written);
+  }
+  return written;
+}
+
+/** A query for an exact marker also checks its resolved name. */
+function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
+  return !node || frameworkName(node) === unquoteKotlinIdentifier(node.text);
+}
+
+/** Whether `node` names Spring's class-level mapping annotation (or a registered alias of it). */
+const isClassLevelMapping = (node: Parser.SyntaxNode): boolean =>
+  isClassLevelMappingAnnotation(frameworkName(node) ?? '');
+
 /**
  * Build the plugin only if the Kotlin grammar is available. Compiling
  * the queries against a null grammar would throw at module load time
@@ -492,7 +573,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))
             (type_identifier) @cls) @class
@@ -505,7 +586,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -520,7 +601,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@prefix')})))))
             (type_identifier) @cls) @class
@@ -533,7 +614,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -559,7 +640,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @path (collection_literal (string_literal) @path)])))))
             (simple_identifier) @method_name) @method
@@ -572,7 +653,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -587,7 +668,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@path')})))))
             (simple_identifier) @method_name) @method
@@ -600,7 +681,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -636,7 +717,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments (value_argument) @arg))))
             (type_identifier) @cls) @class
         `,
@@ -655,7 +736,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments (value_argument) @arg))))
             (simple_identifier) @method_name) @method
         `,
@@ -674,7 +755,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
                   (value_arguments (value_argument) @arg))))) @class
         `,
       },
@@ -722,7 +803,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const classNode = match.captures.class;
       const annNode = match.captures.ann;
       if (!argNode || !classNode) continue;
-      if (annNode && !isClassLevelMappingAnnotation(annNode.text)) continue;
+      if (annNode && !isClassLevelMapping(annNode)) continue;
       if ((resolvedPrefixes.get(classNode.id) ?? []).length > 0) continue;
       const expr = kotlinRouteArgumentExpression(argNode);
       if (!expr || classifyPathArgument(expr) !== 'unresolvable') continue;
@@ -735,22 +816,14 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
    * Ids of `@FeignClient` interfaces whose `path` argument is present but not
    * resolvable to a literal.
    *
-   * `collectUnfoldablePrefixClassIds` cannot see these: it matches
-   * `@RequestMapping` only, so `@FeignClient(path = ApiPaths.BASE)` fell through
-   * to the `['']` prefix fallback and published the consumer at its unprefixed
-   * path — a call the service never makes. Kept as its own set rather than
-   * merged into the `@RequestMapping` one because `path` OUTRANKS
-   * `@RequestMapping` on a Feign client: an unresolvable `path` is fatal
-   * whatever the `@RequestMapping` says, and a resolvable `path` rescues a route
-   * whose `@RequestMapping` is a constant. The consumer lanes therefore consult
-   * the two in that same "path wins" order.
+   * A method on such a client cannot be assigned a known consumer URL.
    */
   const collectFeignUnfoldablePathClassIds = (tree: Parser.Tree): Set<number> => {
     const ids = new Set<number>();
     for (const match of runCompiledPatterns(SPRING_CONST_FEIGN_PATH_PATTERNS, tree)) {
       const argNode = match.captures.arg;
       const classNode = match.captures.class;
-      if (!argNode || !classNode) continue;
+      if (!argNode || !classNode || !denotesFramework(match.captures.ann)) continue;
       const expr = kotlinFeignPathArgumentExpression(argNode);
       if (!expr || classifyPathArgument(expr) !== 'unresolvable') continue;
       ids.add(classNode.id);
@@ -949,7 +1022,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient")))))) @class
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$")))))) @class
         `,
       },
       {
@@ -959,7 +1032,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "path")
@@ -973,7 +1046,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "path")
@@ -998,7 +1071,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @path (collection_literal (string_literal) @path)])))))
             (simple_identifier) @method_name) @method
@@ -1011,7 +1084,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(url|value)$")
@@ -1026,7 +1099,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@path')})))))
             (simple_identifier) @method_name) @method
@@ -1039,7 +1112,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(url|value)$")
@@ -1057,55 +1130,10 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     patterns: [
       {
         meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
-                  (value_arguments
-                    (value_argument . [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))) @class
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
-                  (value_arguments
-                    (value_argument
-                      (simple_identifier) @key (#match? @key "^(url|value)$")
-                      [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))) @class
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
-                  (value_arguments
-                    (value_argument . ${arrayOfArg('@prefix')})))))) @class
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
-                  (value_arguments
-                    (value_argument
-                      (simple_identifier) @key (#match? @key "^(url|value)$")
-                      ${arrayOfArg('@prefix')})))))) @class
-        `,
+        query: `(class_declaration
+        (modifiers (annotation (constructor_invocation
+          (user_type (type_identifier) @ann)
+          (value_arguments (value_argument) @arg))))) @class`,
       },
     ],
   } satisfies LanguagePatterns<Record<string, never>>);
@@ -1128,7 +1156,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "RequestLine"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?RequestLine\`?$"))
                   (value_arguments
                     (value_argument . (string_literal) @value)))))
             (simple_identifier) @method_name) @method
@@ -1141,7 +1169,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "RequestLine"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?RequestLine\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "value")
@@ -1168,6 +1196,14 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   const isKotlinInterface = (node: Parser.SyntaxNode): boolean =>
     node.children.some((c) => c.type === 'interface');
 
+  /**
+   * An `enum class` is not a handler type: component scanning cannot make a bean of an enum, and a
+   * bean made from an enum constant by a factory method is a registration this scan does not read.
+   * The Java scan reads no route from an enum either (`nonClassOwnerServes`).
+   */
+  const isKotlinEnumClass = (node: Parser.SyntaxNode): boolean =>
+    node.children.some((c) => c.type === 'enum');
+
   /** Resolve an `annotation` node's simple name: `@Foo` / `@Foo(...)` / `@a.b.Foo` → "Foo". */
   const kotlinAnnotationName = (annotation: Parser.SyntaxNode): string | null => {
     const direct = annotation.namedChildren.find((c) => c.type === 'user_type');
@@ -1179,7 +1215,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     // to "org" and miss the controller.
     const idents = userType?.namedChildren.filter((c) => c.type === 'type_identifier') ?? [];
     const ident = idents.at(-1);
-    return ident ? ident.text : null;
+    return ident ? (frameworkName(annotation, unquoteKotlinIdentifier(ident.text)) ?? null) : null;
   };
 
   /**
@@ -1212,7 +1248,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       // trailing one is the simple name (taking the first would yield "a").
       const idents = userType?.namedChildren.filter((c) => c.type === 'type_identifier') ?? [];
       const ident = idents.at(-1);
-      if (ident) out.push(ident.text);
+      if (ident) out.push(unquoteKotlinIdentifier(ident.text));
     }
     return out;
   };
@@ -1224,15 +1260,22 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     return body.namedChildren.filter((c) => c.type === 'function_declaration');
   };
 
-  const kotlinFunctionName = (fn: Parser.SyntaxNode): string | null =>
-    fn.namedChildren.find((c) => c.type === 'simple_identifier')?.text ?? null;
+  const kotlinFunctionName = (fn: Parser.SyntaxNode): string | null => {
+    const identifier = fn.namedChildren.find((c) => c.type === 'simple_identifier');
+    return identifier ? unquoteKotlinIdentifier(identifier.text) : null;
+  };
+
+  const kotlinTypeMappings = (typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] => {
+    const modifiers = typeNode.namedChildren.find((child) => child.type === 'modifiers');
+    return (modifiers?.namedChildren ?? []).filter((annotation) => {
+      if (annotation.type !== 'annotation') return false;
+      const name = kotlinAnnotationName(annotation) ?? '';
+      return isClassLevelMappingAnnotation(name);
+    });
+  };
 
   const kotlinTypeRequestMethods = (typeNode: Parser.SyntaxNode): readonly string[] => {
-    const modifiers = typeNode.namedChildren.find((child) => child.type === 'modifiers');
-    const mappings = (modifiers?.namedChildren ?? []).filter((annotation) => {
-      if (annotation.type !== 'annotation') return false;
-      return isClassLevelMappingAnnotation(kotlinAnnotationName(annotation) ?? '');
-    });
+    const mappings = kotlinTypeMappings(typeNode);
     if (mappings.length === 0) return ['*'];
     if (mappings.length !== 1) return [];
     const mapping = mappings[0];
@@ -1256,14 +1299,13 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const classNode = match.captures.class;
       const annNode = match.captures.ann;
       if (!prefixNode || !classNode) continue;
-      if (annNode && !isClassLevelMappingAnnotation(annNode.text)) continue;
-      // An INTERPOLATED literal (`"${ApiPaths.BASE}"`) is not a path — unquoting
-      // its raw text would carry the source spelling into the shared type view
-      // as a served prefix. Refusing it here is also what lets the unfoldable
-      // analysis below mark such a class (it skips classes with a resolved
-      // prefix), so the two stay one decision rather than two.
-      if (!isPlainStringLiteral(prefixNode)) continue;
-      const prefix = unquoteLiteral(prefixNode.text);
+      if (annNode && !isClassLevelMapping(annNode)) continue;
+      // An INTERPOLATED literal (`"${ApiPaths.BASE}"`), a placeholder or a SpEL arm is not a
+      // readable prefix: unquoting its raw text would carry the source spelling into the shared
+      // view as a served prefix. The shared view carries the readable arms only; refusing the
+      // rest here is also what lets the unfoldable analysis below mark a class with no readable
+      // arm (it skips classes with a resolved prefix), so the two stay one decision.
+      const prefix = readablePath(prefixNode);
       if (prefix !== null) pushPrefix(prefixByClassId, classNode.id, prefix);
     }
     // Method @(Get|...)Mapping routes keyed by the function_declaration node id.
@@ -1282,7 +1324,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const methodNode = match.captures.method;
       if (!annNode || !pathNode || !methodNode) continue;
       const httpMethods = springAnnotationHttpMethods(
-        annNode.text,
+        frameworkName(annNode) ?? '',
         enclosingAnnotationText(annNode),
       );
       if (httpMethods.length === 0) continue;
@@ -1308,6 +1350,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const typeNode = match.captures.type;
       const nameNode = match.captures.name;
       if (!typeNode || !nameNode) continue;
+      // An enum is no handler, so it neither serves routes nor inherits them from an interface.
+      if (isKotlinEnumClass(typeNode)) continue;
       const kind = isKotlinInterface(typeNode) ? 'interface' : 'class';
       const methods = collectKotlinDirectMethods(typeNode)
         .map((fn) => ({ name: kotlinFunctionName(fn), routes: routesByMethodId.get(fn.id) ?? [] }))
@@ -1317,9 +1361,12 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       out.push({
         filePath,
         kind,
-        name: nameNode.text,
+        name: unquoteKotlinIdentifier(nameNode.text),
         isController: kind === 'class' ? kotlinClassIsController(typeNode) : false,
         classPrefixes: prefixByClassId.get(typeNode.id) ?? [],
+        ...(!kotlinTypeMappings(typeNode).every(kotlinMappingPathsAreLiteral) && {
+          prefixUnreadable: true,
+        }),
         implementedInterfaces: kind === 'class' ? collectKotlinSupertypes(typeNode) : [],
         methods,
       });
@@ -1333,7 +1380,13 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   // controller form (bare, paired, and the arg-form `@RestController("bean")`)
   // via the `modifiers` `annotation`/`constructor_invocation` shape.
   const kotlinProjectScan: HttpProjectScan<SharedSpringType[]> = {
-    collect: ({ filePath, tree }) => collectKotlinSpringTypes(filePath, tree),
+    collect: ({ filePath, tree }, context) => {
+      annotationBinders.set(
+        tree,
+        bindNames(tree.rootNode, annotationLookup(tree, filePath, context)),
+      );
+      return collectKotlinSpringTypes(filePath, tree);
+    },
     resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
   };
 
@@ -1352,6 +1405,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         // per-file try/catch below then skips everything harmlessly.
       }
       const constants = new Map<string, ModuleConstants>();
+      const annotations = new SpringAnnotationProject();
       const releaseTrees = args.releaseTrees ?? createTreeReleaser();
       await inSeries(args.files, async (rel) => {
         if (!rel.endsWith('.kt') && !rel.endsWith('.kts')) return;
@@ -1363,11 +1417,15 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           // import table from the tree it already holds, on demand, for the
           // rare file that actually references a constant. A gate that also
           // matched `import …` would parse the entire repository here.
-          if (!src || !isKotlinConstantFile(src)) return;
+          if (!src) return;
+          const hasConstants = isKotlinConstantFile(src);
+          if (!hasConstants && !/\btypealias\b|\bannotation\s+class\b/.test(src)) return;
           // Lets the previous iterations' dropped trees be freed.
           await releaseTrees();
           const tree = args.parseSource(args.parser, src);
           if (!tree) return;
+          annotations.add(rel, structuredClone(springProjectSources.kotlin.facts(tree.rootNode)));
+          if (!hasConstants) return;
           // The context outlives this file; the clone copies the strings sliced
           // from its source, so they do not keep the whole source alive.
           const mc = structuredClone(extractKotlinModuleConstants(tree));
@@ -1386,9 +1444,13 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           // not forfeit the whole repo's constant map.
         }
       });
-      return { constants, index: buildKotlinConstantIndex(constants) };
+      return { constants, index: buildKotlinConstantIndex(constants), annotations };
     },
     scan(tree, repoContext, fileRel) {
+      annotationBinders.set(
+        tree,
+        bindNames(tree.rootNode, annotationLookup(tree, fileRel, repoContext)),
+      );
       const out: HttpDetection[] = [];
       const kotlinCtx = repoContext as
         | { constants: RepoConstants; index: KotlinConstantIndex }
@@ -1438,13 +1500,11 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const classNode = match.captures.class;
         const annNode = match.captures.ann;
         if (!prefixNode || !classNode) continue;
-        if (annNode && !isClassLevelMappingAnnotation(annNode.text)) continue;
-        // An INTERPOLATED literal (`"${ApiPaths.BASE}"`) is not a path — see
-        // `isPlainStringLiteral`. Refusing it here also lets the unfoldable
-        // analysis below mark such a class, since that skips classes whose
-        // prefix already resolved.
-        if (!isPlainStringLiteral(prefixNode)) continue;
-        const prefix = unquoteLiteral(prefixNode.text);
+        if (annNode && !isClassLevelMapping(annNode)) continue;
+        // An unreadable arm (an interpolation, a placeholder, a SpEL expression) is not a path —
+        // see `readablePath`. Refusing it here also lets the unfoldable analysis below mark a
+        // class with no readable arm, since that skips classes whose prefix already resolved.
+        const prefix = readablePath(prefixNode);
         if (prefix !== null) pushPrefix(prefixByClassId, classNode.id, prefix);
       }
 
@@ -1456,25 +1516,37 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       // mis-emitted as providers. Collect the FeignClient class ids (and their
       // optional `path` prefix) so the method-route loop can reclassify them.
       const feignClassIds = new Set<number>();
+      const blockedFeignClients = collectFeignUnfoldablePathClassIds(tree);
       const feignPrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_FEIGN_CLIENT_PATTERNS, tree)) {
         const classNode = match.captures.class;
-        if (!classNode) continue;
+        if (!classNode || !denotesFramework(match.captures.ann)) continue;
         feignClassIds.add(classNode.id);
+        if (kotlinTypeMappings(classNode).length) blockedFeignClients.add(classNode.id);
         const prefixNode = match.captures.prefix;
-        if (prefixNode && isPlainStringLiteral(prefixNode)) {
-          const prefix = unquoteLiteral(prefixNode.text);
-          if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
-        }
+        const prefix = prefixNode ? readablePath(prefixNode) : null;
+        if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
       }
-      const feignClassesWithUnfoldablePath = collectFeignUnfoldablePathClassIds(tree);
       const httpExchangePrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_HTTP_EXCHANGE_CLASS_PATTERNS, tree)) {
         const classNode = match.captures.class;
-        const prefixNode = match.captures.prefix;
-        if (!classNode || !prefixNode) continue;
-        const prefix = unquoteLiteral(prefixNode.text);
-        if (prefix !== null) pushPrefix(httpExchangePrefixByClassId, classNode.id, prefix);
+        const arg = match.captures.arg;
+        const name = match.captures.ann;
+        if (!classNode || !arg || !name || frameworkName(name) !== 'HttpExchange') continue;
+        const expr = kotlinRouteArgumentExpression(arg, 'url');
+        if (!expr) continue;
+        const elements =
+          expr.type === 'collection_literal'
+            ? expr.namedChildren
+            : (kotlinArrayOfElements(expr) ?? [expr]);
+        if (!elements.length) continue;
+        // An explicitly unreadable base must also suppress the method-only fallback.
+        if (!httpExchangePrefixByClassId.has(classNode.id))
+          httpExchangePrefixByClassId.set(classNode.id, []);
+        for (const element of elements) {
+          const prefix = readablePath(element);
+          if (prefix !== null) pushPrefix(httpExchangePrefixByClassId, classNode.id, prefix);
+        }
       }
 
       // ─── Method routes (Spring providers) + OpenFeign consumers ─────
@@ -1493,7 +1565,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const methodNode = match.captures.method;
         if (!annNode || !pathNode || !methodNode) continue;
         const httpMethods = springAnnotationHttpMethods(
-          annNode.text,
+          frameworkName(annNode) ?? '',
           enclosingAnnotationText(annNode),
         );
         if (httpMethods.length === 0) continue;
@@ -1514,7 +1586,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const methodNode = match.captures.method;
         if (!annNode || !argNode || !methodNode) continue;
         const httpMethods = springAnnotationHttpMethods(
-          annNode.text,
+          frameworkName(annNode) ?? '',
           enclosingAnnotationText(annNode),
         );
         if (httpMethods.length === 0) continue;
@@ -1562,27 +1634,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         // A @(Get|...)Mapping inside a @FeignClient interface is an OpenFeign
         // consumer (a remote call), not a route this service serves.
         if (enclosingClass && feignClassIds.has(enclosingClass.id)) {
-          // Whichever prefix GOVERNS must be resolvable, or the remote URL is
-          // unknowable and an unprefixed consumer would be a call this service
-          // never makes. Checked in the same "path wins" order the fallback
-          // below resolves in, so an unresolvable `@RequestMapping` does not
-          // suppress a client whose literal `@FeignClient(path)` outranks it,
-          // and an unresolvable `path` is fatal even when `@RequestMapping` is
-          // a literal.
-          //
-          // This reaches a Feign INTERFACE at all because tree-sitter-kotlin
-          // models `interface` as a `class_declaration`, and it should: Spring
-          // Cloud prepends the governing prefix to every method of the client.
-          // Java diverges only by accident of its grammar — `findEnclosingClass`
-          // skips `interface_declaration`, so `java.ts` still emits such a
-          // consumer at its unprefixed path. Aligning Java is a change to Java's
-          // behavior and belongs in its own follow-up, not in the Kotlin binding.
-          if (feignClassesWithUnfoldablePath.has(enclosingClass.id)) continue;
-          const feignPrefixes = feignPrefixByClassId.get(enclosingClass.id);
-          if (!feignPrefixes && classesWithUnfoldablePrefix.has(enclosingClass.id)) continue;
-          // @FeignClient(path) wins over @RequestMapping; a multi-element prefix
-          // yields one consumer per (prefix × this route).
-          const prefixes = feignPrefixes ?? prefixByClassId.get(enclosingClass.id) ?? [''];
+          // SpringMvcContract rejects a type-level MVC mapping on a Feign client.
+          if (blockedFeignClients.has(enclosingClass.id)) continue;
+          const prefixes = feignPrefixByClassId.get(enclosingClass.id) ?? [''];
           for (const prefix of prefixes) {
             out.push({
               role: 'consumer',
@@ -1607,6 +1661,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         // null for an interface_declaration); tree-sitter-kotlin models an
         // interface as a class_declaration, so skip it explicitly here.
         if (enclosingClass && isKotlinInterface(enclosingClass)) continue;
+        if (enclosingClass && isKotlinEnumClass(enclosingClass)) continue;
         // A multi-element class `@RequestMapping(["/a","/b"])` registers the method
         // under each prefix — emit one provider per (prefix × this route).
         const prefixes = enclosingClass ? (prefixByClassId.get(enclosingClass.id) ?? ['']) : [''];
@@ -1729,9 +1784,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
         if (!annNode || !pathNode || !methodNode) continue;
-        const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[annNode.text];
+        const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[frameworkName(annNode) ?? ''];
         if (!httpMethod) continue;
-        const rawPath = unquoteLiteral(pathNode.text);
+        const rawPath = readablePath(pathNode);
         if (rawPath === null) continue;
         const enclosingClass = findEnclosingClass(methodNode);
         const prefixes = enclosingClass
@@ -1763,26 +1818,16 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const valueNode = match.captures.value;
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
-        if (!valueNode || !methodNode) continue;
+        if (!valueNode || !methodNode || !denotesFramework(match.captures.ann)) continue;
         const raw = unquoteLiteral(valueNode.text);
         const parsed = raw !== null ? parseRequestLine(raw) : null;
         if (!parsed) continue;
         const enclosingClass = findEnclosingClass(methodNode);
         if (!enclosingClass || !isKotlinInterface(enclosingClass)) continue;
-        // The same governing-prefix resolvability guard the @(Get|...)Mapping-in-Feign
-        // lane applies, in the same "path wins" order — this loop resolves through
-        // the identical fallback chain, so an unresolvable governing prefix leaves
-        // the remote URL just as unknowable here. Without it a single interface
-        // could suppress its @(Get|...)Mapping routes and publish its @RequestLine
-        // routes under the very same unresolvable prefix.
-        if (feignClassesWithUnfoldablePath.has(enclosingClass.id)) continue;
+        if (blockedFeignClients.has(enclosingClass.id)) continue;
         const feignPrefixes = feignPrefixByClassId.get(enclosingClass.id);
         if (!feignPrefixes && classesWithUnfoldablePrefix.has(enclosingClass.id)) continue;
-        // Mirror java.ts (which pre-merges the @RequestMapping fallback into
-        // feignPrefixByInterfaceId, "path wins"): @FeignClient(path) wins, else
-        // the interface's class-level @RequestMapping prefix, else none. Without
-        // the prefixByClassId fallback Kotlin dropped the class prefix that Java
-        // applies — the same fallback chain the @GetMapping-in-Feign path uses above.
+        // Plain Feign interfaces using the native contract also use this lane.
         const prefixes = feignPrefixes ?? prefixByClassId.get(enclosingClass.id) ?? [''];
         for (const prefix of prefixes) {
           out.push({

@@ -20,6 +20,8 @@
  *  - same-package simple-name collision floors to skip across Maven modules
  *  - FQN-qualified annotation value (4 occurrences)
  *  - unresolvable references floor to skip (never a phantom path)
+ *  - an empty-valued constant folds to `''` (success), distinct from the
+ *    `null` skip floor
  *
  * NOT covered, deliberately: the vendor alias `@WinPostMapping`. The corpus is
  * dominated by it, but Spring alias recognition is an EXACT-NAME map
@@ -43,9 +45,23 @@ import {
   resolveJavaConstant,
   resolveJavaImport,
   type RepoConstants,
-} from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
-import { javaProvider } from '../../../../../src/core/ingestion/languages/java.js';
-import { unquoteSpringLiteral } from '../../../../../src/core/ingestion/route-extractors/spring-shared.js';
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+import { javaProvider } from '../../../../../dist/core/ingestion/languages/java.js';
+import { unquoteSpringLiteral } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
+import { createKnowledgeGraph } from '../../../../../dist/core/graph/graph.js';
+import type { KnowledgeGraph } from '../../../../../dist/core/graph/types.js';
+import {
+  setJavaSpringMessageProducerFacts,
+  setJavaSpringNonHttpHandlerFacts,
+} from '../../../../../dist/core/ingestion/languages/java/capture-side-channel.js';
+import {
+  springDestinationsPhase,
+  type SpringDestinationsOutput,
+} from '../../../../../dist/core/ingestion/pipeline-phases/spring-destinations.js';
+import type {
+  PhaseResult,
+  PipelineContext,
+} from '../../../../../dist/core/ingestion/pipeline-phases/types.js';
 
 const parser = new Parser();
 parser.setLanguage(Java);
@@ -296,7 +312,7 @@ describe('parseJavaConstOperands', () => {
 describe('extractSpringRoutes constant value', () => {
   it('emits routePathExpr + operands for @Mapping(CONSTS.X)', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
@@ -313,7 +329,7 @@ public class DemoController {
 
   it('keeps literal routes unchanged', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
@@ -999,5 +1015,175 @@ describe('resolveJavaImport POSIX key compare', () => {
       resolveJavaImport(String.raw`a\A.java`, 'com.x.ApiPath', keys),
       String.raw`src\main\java\com\x\ApiPath.java`,
     );
+  });
+});
+
+describe('an empty fold is a success, not a skip', () => {
+  // `null` from this fold is the SKIP FLOOR: it means "a piece was
+  // unresolvable", and every caller acts on it by dropping the route. An
+  // empty-valued constant is not that case — it resolved, to the empty string.
+  // Spring reads `@GetMapping(ROOT)` with `ROOT = ""` exactly as it reads
+  // `@GetMapping("")`, and the group extractor's literal branch already keeps
+  // the latter. Collapsing the two silently lost the route for the constant
+  // spelling alone.
+  const EMPTY = 'src/main/java/com/example/Paths.java';
+
+  it('concatenating empty constants folds to the empty string', () => {
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths {
+  public static final String A = "";
+  public static final String B = "";
+}`,
+    });
+    assert.equal(
+      foldJavaOperands(
+        EMPTY,
+        [
+          { kind: 'ref', name: 'A' },
+          { kind: 'ref', name: 'B' },
+        ],
+        repo,
+      ),
+      '',
+    );
+  });
+
+  it('still floors to skip when a piece is genuinely unresolvable', () => {
+    // The control: the two outcomes have to stay distinguishable, or the fix
+    // would trade one conflation for another.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = compute(); }`,
+    });
+    assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), null);
+  });
+
+  it('floors to skip when an empty piece precedes an unresolvable one', () => {
+    // Order matters: the empty constant comes FIRST, so an empty accumulator
+    // must not mask the later failure.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths {
+  public static final String ROOT = "";
+  public static final String BAD = compute();
+}`,
+    });
+    assert.equal(
+      foldJavaOperands(
+        EMPTY,
+        [
+          { kind: 'ref', name: 'ROOT' },
+          { kind: 'ref', name: 'BAD' },
+        ],
+        repo,
+      ),
+      null,
+    );
+  });
+
+  it('floors to skip when there are no operands at all', () => {
+    // No operands is not a resolved-empty path: nothing was folded, so the
+    // empty accumulator must not be reported as a success.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = ""; }`,
+    });
+    assert.equal(foldJavaOperands(EMPTY, [], repo), null);
+  });
+
+  it('agrees with resolveJavaConstant, which never collapsed empty to null', () => {
+    // The binding used to disagree with itself: the single-constant resolver
+    // returns `""` (pinned by the 30-level DAG case above, whose every
+    // intermediate value is empty), and `resolveOperands` in the shared
+    // language-agnostic core returns `foldExpr` unfiltered. Only this fold
+    // collapsed.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = ""; }`,
+    });
+    assert.equal(resolveJavaConstant(EMPTY, 'ROOT', repo), '');
+    assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), '');
+  });
+});
+
+describe('a Java messaging destination named by an empty constant', () => {
+  // The spring-destinations phase reaches the same fold through the provider's
+  // `foldRoutePathOperands` hook. A resolved-empty constant now folds to `''`
+  // instead of `null`, so the cascade files it as `empty-constant-address`
+  // rather than `unresolved-constant`; either way no address is minted.
+  const FILE = 'src/main/java/com/example/Orders.java';
+  const RANGE = { startLine: 4, startCol: 4, endLine: 6, endCol: 5 } as const;
+
+  async function runPhase(topic: string): Promise<{
+    output: SpringDestinationsOutput;
+    graph: KnowledgeGraph;
+  }> {
+    const moduleConstants = repoOf({
+      [FILE]: `package com.example;
+public class Orders {
+  static final String TOPIC = "${topic}";
+}`,
+    });
+    setJavaSpringNonHttpHandlerFacts(FILE, [
+      {
+        ownerScopeId: `${FILE}#consume` as never,
+        ownerFilePath: FILE,
+        ownerRange: RANGE,
+        annotations: [
+          {
+            name: 'KafkaListener',
+            line: 3,
+            text: '@KafkaListener(topics = TOPIC)',
+            args: [{ name: 'topics', text: 'TOPIC' }],
+          },
+        ],
+      },
+    ]);
+    setJavaSpringMessageProducerFacts(FILE, [
+      {
+        ownerScopeId: `${FILE}#publish` as never,
+        ownerRange: RANGE,
+        template: 'kafka',
+        receiverName: 'kafkaTemplate',
+        methodName: 'send',
+        args: [{ text: 'TOPIC' }, { text: 'payload' }],
+      },
+    ]);
+    const graph = createKnowledgeGraph();
+    const deps = new Map<string, PhaseResult<unknown>>([
+      [
+        'parse',
+        { phaseName: 'parse', durationMs: 0, output: { allPaths: [FILE], moduleConstants } },
+      ],
+      ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+      ['springConfig', { phaseName: 'springConfig', durationMs: 0, output: {} }],
+    ]);
+    const ctx = {
+      repoPath: '/repo',
+      graph,
+      onProgress: () => {},
+      pipelineStart: 0,
+    } as unknown as PipelineContext;
+    const output = (await springDestinationsPhase.execute(ctx, deps)) as SpringDestinationsOutput;
+    return { output, graph };
+  }
+
+  const addresses = (graph: KnowledgeGraph): unknown[] =>
+    [...graph.iterNodes()]
+      .filter((node) => node.label === 'Destination' && node.properties.address !== undefined)
+      .map((node) => node.properties.address);
+
+  it('resolves a non-empty constant (the premise: the fold is reached)', async () => {
+    const { output, graph } = await runPhase('orders');
+    assert.deepEqual(output.refusalsByReason, {});
+    assert.deepEqual(addresses(graph), ['orders']);
+  });
+
+  it('refuses an empty constant as empty-constant-address and mints no address', async () => {
+    const { output, graph } = await runPhase('');
+    assert.deepEqual(output.refusalsByReason, { 'empty-constant-address': 2 });
+    assert.equal(output.resolvedDestinations, 0);
+    assert.deepEqual(addresses(graph), []);
   });
 });
