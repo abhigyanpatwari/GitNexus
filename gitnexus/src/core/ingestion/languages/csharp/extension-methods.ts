@@ -881,7 +881,9 @@ function arrayReceiverMatch(candidate: ExtensionCandidate, call: CallEvidence): 
   const rank = isArrayType(candidate.spelling)
     ? 0
     : arrayBaseRank(candidate.spelling, candidate.scope, call.scopes);
-  return { fit: fit ?? 'unknown', rank: rank ?? Infinity };
+  // Generic array interfaces and System.Array both outrank object.
+  // Neither is implicitly convertible to the other.
+  return { fit: fit ?? 'unknown', rank: rank ?? (fit === 'yes' ? 1 : Infinity) };
 }
 
 /** Compare the declared targets in their own scopes, including when the
@@ -898,6 +900,21 @@ function arrayTargetFit(
   });
 }
 
+/** Equal ranks do not imply comparable targets. An array overload can
+ * outrank a generic interface only if that array actually implements it. */
+function arrayPreference(a: RankedCandidate, b: RankedCandidate, scopes: ScopeResolutionIndexes) {
+  const left = a.arrayReceiver;
+  const right = b.arrayReceiver;
+  if (!left || !right) return undefined;
+  if (a.receiver === 0 && b.receiver < 2) {
+    if (arrayTargetFit(left, right, scopes) !== 'yes') return 'incomparable';
+    return b.receiver > 0 || arrayTargetFit(right, left, scopes) === 'no' ? 'better' : 'equal';
+  }
+  if (a.receiver === 1 && b.receiver === 1 && left.spelling !== right.spelling)
+    return 'incomparable';
+  return undefined;
+}
+
 /** A better receiver cannot compensate for a worse argument, or vice versa.
  * Distinct conversion targets with tied costs have no proven preference. */
 function better(
@@ -908,11 +925,9 @@ function better(
 ): boolean {
   const left = a.receiverDefinition;
   const right = b.receiverDefinition;
-  let improved = a.receiver < b.receiver;
-  if (a.arrayReceiver && b.arrayReceiver && a.receiver === 0 && b.receiver === 0) {
-    if (arrayTargetFit(a.arrayReceiver, b.arrayReceiver, scopes) !== 'yes') return false;
-    improved = arrayTargetFit(b.arrayReceiver, a.arrayReceiver, scopes) === 'no';
-  }
+  const preference = arrayPreference(a, b, scopes);
+  if (preference === 'incomparable') return false;
+  let improved = preference === 'better' || a.receiver < b.receiver;
   if (left && right && left.nodeId !== right.nodeId) {
     // The better conversion target converts to the other target. A redundant
     // implements clause changes graph distance but does not change this ordering.
@@ -997,9 +1012,47 @@ const parameterlessArrayMembers = new Set([
   'Initialize',
 ]);
 
+function arrayIndexArgument(arg: ExtensionArgument): boolean {
+  return !literalRulesOut(arg, 'int') || !literalRulesOut(arg, 'long');
+}
+
+/** GetValue and SetValue take one to three scalar indices or a params
+ * array of indices. Named calls may put the value after the indices. */
+function arrayValueMember(args: readonly ExtensionArgument[], set: boolean): boolean {
+  if (args.some((arg) => arg.mode) || (set && !args.length)) return false;
+  const namedValue = args.findIndex((arg) => arg.name === 'value');
+  const value = namedValue < 0 ? 0 : namedValue;
+  if (set && args[value].name && args[value].name !== 'value') return false;
+  const indices = set ? args.filter((_, i) => i !== value) : args;
+  if (indices.length === 1) {
+    const arg = indices[0];
+    const array = ['int[]', 'long[]', 'null', 'default', ''].includes(arg.type);
+    if (arg.name === 'indices') return array;
+    if (!arg.name && array) return true;
+    return (!arg.name || arg.name === 'index') && arrayIndexArgument(arg);
+  }
+  const names = new Set(['index1', 'index2']);
+  if (indices.length === 3) names.add('index3');
+  return indices.every(
+    (arg) => (!arg.name || (indices.length <= 3 && names.has(arg.name))) && arrayIndexArgument(arg),
+  );
+}
+
+function arrayCopyMember(args: readonly ExtensionArgument[]): boolean {
+  if (args.length !== 2 || args.some((arg) => arg.mode)) return false;
+  const [array, index] = args[0].name === 'index' ? [args[1], args[0]] : args;
+  if ((array.name && array.name !== 'array') || (index.name && index.name !== 'index'))
+    return false;
+  if (isCsharpReservedTypeKeyword(array.type)) return false;
+  return arrayIndexArgument(index);
+}
+
 /** These framework members are applicable before extension lookup. Preserve
  * other arities, including extension overloads with the same name. */
 function arrayInstanceMember(name: string, args: readonly ExtensionArgument[]): boolean {
+  if (name === 'GetValue' || name === 'SetValue')
+    return arrayValueMember(args, name === 'SetValue');
+  if (name === 'CopyTo') return arrayCopyMember(args);
   if (args.length === 0) return parameterlessArrayMembers.has(name);
   if (args.length !== 1 || args[0].mode) return false;
   const argument = args[0];
@@ -1027,7 +1080,8 @@ export const resolveCsharpArrayMember: NonNullable<
   const args = site.arity === 0 ? [] : extensionArguments(scopes, path, site);
   if (!args) return undefined;
   const typeArguments = invocationTypeArguments(scopes, site);
-  if (!typeArguments && arrayInstanceMember(name, args))
+  const actual = actualArguments(args, site.inScope, scopes);
+  if (!typeArguments && arrayInstanceMember(name, actual))
     return {
       kind: 'unknown',
       detail: 'csharp-array-instance-member',
@@ -1035,7 +1089,7 @@ export const resolveCsharpArrayMember: NonNullable<
       candidateSetComplete: false,
     };
   return lookupExtensionCandidates(candidates, {
-    args: actualArguments(args, site.inScope, scopes),
+    args: actual,
     argumentShapes: site.argumentTypeClasses,
     typeArguments,
     scope: site.inScope,
@@ -1058,6 +1112,20 @@ function hasNullOverload(
   return (
     args?.length === 1 &&
     args[0].type === 'null' &&
+    model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
+  );
+}
+
+// The shared ranker sees the integer type without its magnitude.
+function hasConstantOverload(
+  args: readonly ExtensionArgument[] | undefined,
+  owner: SymbolDefinition,
+  name: string,
+  model: SemanticModel,
+): boolean {
+  return (
+    args?.length === 1 &&
+    args[0].integer !== undefined &&
     model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
   );
 }
@@ -1101,7 +1169,10 @@ export function resolveCsharpExtensionMember(
   const args = path ? extensionArguments(scopes, path, site) : undefined;
   const typeArguments = invocationTypeArguments(scopes, site);
   const onlyEvents =
-    !candidates && !typeArguments && !hasNullOverload(args, ownerDef, memberName, model);
+    !candidates &&
+    !typeArguments &&
+    !hasConstantOverload(args, ownerDef, memberName, model) &&
+    !hasNullOverload(args, ownerDef, memberName, model);
   if (onlyEvents && !hasInvocationEvent(scopes, memberName))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   if (!path || !args) return unrankedInvocation(typeArguments);

@@ -375,7 +375,7 @@ function excludeIncompatible(
       return rank === undefined || Number.isFinite(rank);
     });
   });
-  return applicable.length > 0 ? applicable : candidates;
+  return applicable;
 }
 
 function hasConversionOnlyArgType(

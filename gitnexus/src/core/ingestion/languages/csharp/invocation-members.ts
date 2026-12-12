@@ -6,10 +6,14 @@ import {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
+  hasImplicitConstruction,
   invocationFacts,
   invocationTypeArguments,
   invocationTypeNames,
@@ -79,6 +83,62 @@ function protectedAccess(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const derived = invocationHierarchy(caller, ctx.scopes);
   return derived.owners.has(owner.nodeId) && ctx.hierarchy.owners.has(caller.nodeId);
 }
+
+function acceptsConstructorArity(
+  parameters: readonly ExtensionParameter[],
+  count: number,
+): boolean {
+  const minimum = parameters.filter((p) => !p.optional && !p.variadic).length;
+  return count >= minimum && (count <= parameters.length || parameters.some((p) => p.variadic));
+}
+
+/** Bare type lookup can select the part in the caller's file, even when
+ * the instance constructor is declared on a different part. */
+export const resolveCsharpConstruction: NonNullable<ScopeResolver['resolveConstructorCall']> = (
+  owner,
+  constructors,
+  site,
+  scopes,
+  model,
+) => {
+  const count = site.arity;
+  if (count === undefined) return undefined;
+  if (hasImplicitConstruction(owner, scopes)) {
+    if (!count) return { kind: 'resolved', definition: owner };
+    if (constructors.length && owner.type !== 'Class') return undefined;
+    return refusal('inapplicable', 'csharp-implicit-constructor-arity', owner);
+  }
+  if (owner.type !== 'Class' || !invocationFacts(owner, scopes)?.partial) return undefined;
+  const parts = invocationTypeNames(scopes)?.parts(owner);
+  if (
+    !parts?.length ||
+    !parts.every((part) => part.type === 'Class' && invocationFacts(part, scopes)?.partial)
+  )
+    return undefined;
+  if (parts.some((part) => invocationFacts(part, scopes)?.abstract))
+    return refusal('inapplicable', 'csharp-abstract-construction', owner);
+  const candidates = parts
+    .flatMap((part) =>
+      model.methods.lookupAllByOwner(
+        part.nodeId,
+        part.qualifiedName?.split('.').at(-1) ?? site.name,
+      ),
+    )
+    .filter((def) => def.type === 'Constructor');
+  if (!candidates.length) return undefined;
+  const ctx = { site, scopes, hierarchy: invocationHierarchy(owner, scopes) };
+  const applicable = candidates.filter((def) => {
+    const facts = invocationFacts(def, scopes);
+    return (
+      !facts?.static &&
+      facts?.parameters &&
+      acceptsConstructorArity(facts.parameters, count) &&
+      visibleFrom(facts.visibility, owner, ctx)
+    );
+  });
+  if (applicable.length === 1) return { kind: 'resolved', definition: applicable[0]! };
+  return refusal('unknown', 'csharp-partial-constructor', owner);
+};
 
 function accessible(
   member: SymbolDefinition,

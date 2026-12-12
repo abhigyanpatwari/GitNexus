@@ -198,7 +198,20 @@ function nominalInputFit(
   if (input.type === 'default') return 'yes';
   if (input.type === 'null' && target.kind === 'parameter') return 'unknown';
   if (input.type === 'null') return target.kind === 'value' ? 'no' : 'yes';
-  return knownTypeArgument(input.type, actualScope, scopes)?.identity === target.identity
+  const actual = knownTypeArgument(input.type, actualScope, scopes);
+  if (actual?.identity === target.identity) return 'yes';
+  return referenceInputFit(actual, target, scopes);
+}
+
+function referenceInputFit(
+  actual: KnownTypeArgument | undefined,
+  target: KnownTypeArgument,
+  scopes: ScopeResolutionIndexes,
+): Fit | undefined {
+  if (actual?.kind !== 'reference' || target.kind !== 'reference') return undefined;
+  if (target.identity === 'object') return 'yes';
+  const source = scopes.defs.get(actual.identity);
+  return source && invocationHierarchy(source, scopes).owners.has(target.identity)
     ? 'yes'
     : undefined;
 }

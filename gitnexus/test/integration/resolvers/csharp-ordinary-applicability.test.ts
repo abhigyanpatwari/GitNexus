@@ -411,6 +411,45 @@ describe('C# enum arguments from const locals', () => {
   });
 });
 
+describe('C# receiver and argument identities across files', () => {
+  const result = useFixture('csharp-binding-identities', {
+    'Types.cs': fixture('BindingTypes'),
+    'Calls.cs': fixture('BindingCalls'),
+    'Rejected.cs': fixture('BindingRejected'),
+  });
+  function targets(caller: string, method: string) {
+    return getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller && edge.target === method)
+      .map((edge) => edge.rel.targetId);
+  }
+
+  it.each([
+    ['Alias', 'ViaAlias', 'Types.cs:Receiver.ViaAlias#0'],
+    ['Implicit', 'Take', 'Types.cs:Receiver.Take#1'],
+    ['Derived', 'Put', 'Types.cs:Box.Put#1'],
+    ['Implemented', 'Put', 'Types.cs:Box.Put#1'],
+    ['ClassBound', 'Bound', 'Types.cs:Methods.Bound#2'],
+    ['Covariant', 'Matrix', 'Types.cs:Receiver.Matrix#1'],
+    ['Query', 'Pick', 'Calls.cs:Calls.Pick#1~string'],
+    ['After', 'Pick', 'Calls.cs:Calls.Pick#1~string'],
+  ])('%s reaches the compiler-selected declaration', (caller, name, target) => {
+    expect(targets(caller, name)).toEqual(['Method:' + target]);
+  });
+
+  it('checks the arity of implicit and explicit constructors across all parts', () => {
+    expect(targets('DefaultPiece', 'Piece')).toHaveLength(1);
+    expect(targets('WithArgument', 'Explicit')).toEqual([
+      'Constructor:Types.cs:Explicit.Explicit#1',
+    ]);
+    expect(targets('Missing', 'Explicit')).toEqual([]);
+    expect(targets('Extra', 'Piece')).toEqual([]);
+  });
+
+  it('rejects a value argument under a reference type constraint', () => {
+    expect(targets('WrongConstraint', 'Bound')).toEqual([]);
+  });
+});
+
 describe('C# members of a constructed receiver', () => {
   const valid = useFixture('csharp-constructed-member', {
     'Box.cs': fixture('ConstructedTypes'),

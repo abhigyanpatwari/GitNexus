@@ -1,11 +1,29 @@
-import type { ScopeId } from 'gitnexus-shared';
+import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
 } from '../../scope-resolution/scope/walkers.js';
-import { invocationTypeNames } from './extension-facts.js';
+import { invocationFacts, invocationTypeNames } from './extension-facts.js';
 import { canonicalName } from './identifiers.js';
+
+/** The name lookup has already grouped declarations by qualified type.
+ * Use a stable identity for every part, even when the caller and callee
+ * see different file-local declarations first. */
+function partialIdentity(parts: readonly SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const names = invocationTypeNames(scopes);
+  const first = parts[0];
+  if (
+    !parts.every(
+      (part) =>
+        part.type === first.type &&
+        invocationFacts(part, scopes)?.partial === true &&
+        names?.sameAssembly(part.filePath, first.filePath),
+    )
+  )
+    return;
+  return parts.reduce((a, b) => (a.nodeId < b.nodeId ? a : b));
+}
 
 // Delegate declarations also take part in C# lexical type lookup.
 export function conversionType(
@@ -28,6 +46,7 @@ export function conversionType(
     const path = scopes.scopeTree.getScope(scope)?.filePath;
     const matches = owner ? names.lookup(owner, spelling) : names.lookupAt(path, scope, spelling);
     if (matches?.length === 1 && matches[0].type === 'Delegate') return matches[0];
+    if (matches && matches.length > 1) return partialIdentity(matches, scopes);
   }
   return findClassBindingInScope(scope, spelling, scopes, undefined, {
     uniqueQualifiedNameFallback,

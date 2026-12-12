@@ -49,6 +49,25 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     }
   });
 
+  it('drops every incompatible overload even when another argument is opaque', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const defs = ['A', 'B'].map((type) => ({
+      ...prototype,
+      nodeId: type,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', type],
+    }));
+    expect(narrowOverloadCandidates(defs, 2, ['Event', ''], { conversionRankFn: rank })).toEqual(
+      [],
+    );
+    expect(narrowOverloadCandidates(defs, 2, ['int', ''], { conversionRankFn: rank })).toEqual(
+      defs,
+    );
+  });
+
   it('rejects a known incompatible local prototype only when requested', () => {
     expect(narrowOverloadCandidates([prototype], 1, ['Event'], { conversionRankFn })).toEqual([
       prototype,

@@ -12,11 +12,13 @@ import {
   findReceiverTypeBinding,
 } from '../../scope-resolution/scope/walkers.js';
 import { isClosedPredefined } from './conversion-rank.js';
+import { conversionType } from './conversion-type.js';
 import { constructedMemberReceiver, constructedParameterFit } from './constructed-member.js';
 import { actualArguments, matchExtensionArguments, type Fit } from './extension-applicability.js';
 import {
   extensionArguments,
   hasEnclosingInstance,
+  hasImplicitConstruction,
   invocationFacts,
   invocationTypeNames,
   valueTypeOf,
@@ -39,10 +41,8 @@ function argumentEvidence(arg: ExtensionArgument, ctx: Caller): ExtensionArgumen
   const names = invocationTypeNames(ctx.scopes);
   if (path && names?.typeParameterAt(path, ctx.caller, evidence.type)) return arg;
   if (evidence.defaultConstruction) {
-    const actual = findClassBindingInScope(ctx.caller, evidence.type, ctx.scopes, undefined, {
-      uniqueQualifiedNameFallback: false,
-    });
-    if (!actual || !invocationFacts(actual, ctx.scopes)?.implicitDefaultConstructor) return arg;
+    const actual = conversionType(ctx.caller, evidence.type, ctx.scopes, false);
+    if (!actual || !hasImplicitConstruction(actual, ctx.scopes)) return arg;
   }
   if (isNativeInteger(evidence.type)) {
     const enclosing = findEnclosingClassDef(ctx.caller, ctx.scopes);

@@ -232,6 +232,26 @@ checkInvocations(
 );
 
 checkInvocations(
+  'review-array-interfaces',
+  ['Program.cs', 'Rejected.cs'],
+  [
+    ['Covariant', 'Sequence', 'Method:Program.cs:Extensions.Sequence#1'],
+    ['ValueArray', 'Sequence', 'Method:Program.cs:Fallback.Sequence#1'],
+    ['Matrix', 'Sequence', 'Method:Program.cs:Fallback.Sequence#1'],
+    ['SameElement', 'Same', 'Method:Program.cs:Extensions.Same#1'],
+    ['MutableArray', 'Mutable', 'Method:Program.cs:Extensions.Mutable#1'],
+    ['Label', 'GetValue', 'Method:Program.cs:Extensions.GetValue#2~int[],string'],
+  ],
+  [
+    ['Index', 'GetValue', 'overload-unknown', 'csharp-array-instance-member'],
+    ['TwoIndices', 'GetValue', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Assign', 'SetValue', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Copy', 'CopyTo', 'overload-unknown', 'csharp-array-instance-member'],
+    ['Shadow', 'LocalOnly', 'overload-unknown', 'csharp-extension-method-unknown'],
+  ],
+);
+
+checkInvocations(
   'review-lookup',
   ['Program.cs'],
   [

@@ -453,6 +453,27 @@ export function invocationFacts(
   return def.nameRange && facts?.invocations?.[position(def.nameRange)];
 }
 
+/** An instance constructor or an abstract declaration on any part can
+ * invalidate the implicit construction inferred from another part. */
+export function hasImplicitConstruction(
+  owner: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const local = invocationFacts(owner, scopes);
+  if (!local?.implicitDefaultConstructor) return false;
+  if (!local.partial) return true;
+  const parts = invocationTypeNames(scopes)?.parts(owner);
+  if (!parts?.some((part) => part.nodeId === owner.nodeId)) return false;
+  return parts.every((part) => {
+    const facts = invocationFacts(part, scopes);
+    return (
+      part.type === owner.type &&
+      facts?.partial === true &&
+      facts.implicitDefaultConstructor === true
+    );
+  });
+}
+
 export function extensionLookupTiers(
   scopes: ScopeResolutionIndexes,
 ): ExtensionScope['tiers'] | undefined {

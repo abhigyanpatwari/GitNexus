@@ -470,7 +470,7 @@ export function genericArguments(
     formals.length !== 1 ||
     params.length !== 1 ||
     params[0].type !== name ||
-    !PREDEFINED.has(type)
+    (!PREDEFINED.has(type) && type !== 'object')
   ) {
     return { fit: 'unknown', params };
   }
@@ -480,7 +480,7 @@ export function genericArguments(
     (constraints.length && constraints[0] !== 'where' + name + ':class')
   )
     return { fit: 'unknown', params };
-  if (constraints.length && type !== 'string') return { fit: 'no', params };
+  if (constraints.length && type !== 'string' && type !== 'object') return { fit: 'no', params };
   return { fit: 'yes', params: [{ ...params[0], type }] };
 }
 

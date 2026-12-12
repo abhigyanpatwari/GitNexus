@@ -863,7 +863,7 @@ function callableVariableType(scope: SyntaxNode, name: string): ArgumentValue | 
   return shadowNames(scope).has(name) ? '' : undefined;
 }
 
-// Pattern/out variables, query bindings and local functions can shadow a
+// Pattern/out variables and local functions can shadow a
 // member. A claim elsewhere in this callable conservatively vetoes the fallback.
 const shadowNamesByTree = new WeakMap<object, Map<number, Set<string>>>();
 function shadowNames(scope: SyntaxNode): ReadonlySet<string> {
@@ -883,7 +883,6 @@ function shadowNames(scope: SyntaxNode): ReadonlySet<string> {
     'parenthesized_variable_designation',
     'tuple_pattern',
     'var_pattern',
-    'query_expression',
     'local_function_statement',
     'type_parameter',
   ]);
@@ -897,6 +896,35 @@ function shadowNames(scope: SyntaxNode): ReadonlySet<string> {
   return names;
 }
 
+function rangeName(clause: SyntaxNode): string | undefined {
+  if (clause.type === 'identifier') return canonicalName(clause.text); // select/group ... into
+  if (clause.type === 'from_clause')
+    return canonicalName(clause.childForFieldName('name')?.text ?? '');
+  if (!['let_clause', 'join_clause', 'join_into_clause'].includes(clause.type)) return;
+  const type = clause.childForFieldName('type');
+  const id = clause.namedChildren.find((n) => n.type === 'identifier' && n.id !== type?.id);
+  return id && canonicalName(id.text);
+}
+
+/** A range variable starts after its source. The two keys of a join have
+ * different scopes and a query continuation replaces all prior names. */
+function queryClaims(query: SyntaxNode, use: SyntaxNode, name: string, at: number): boolean {
+  if (use.type === 'join_clause') {
+    const on = use.children.find((part) => part.type === 'on');
+    const equals = use.children.find((part) => part.type === 'equals');
+    if (equals && at >= equals.endIndex) return rangeName(use) === name;
+    if (!on || at < on.endIndex) return false;
+  }
+  let claimed = false;
+  for (const clause of query.namedChildren) {
+    if (clause.id === use.id) break;
+    if (clause.type === 'identifier') claimed = false;
+    const into = clause.type === 'join_clause' && findNamedChild(clause, 'join_into_clause');
+    if (rangeName(into || clause) === name) claimed = true;
+  }
+  return claimed;
+}
+
 /** A variable `node` declares and `use` (a child of `node`) can see. */
 function statementVariableType(
   node: SyntaxNode,
@@ -906,6 +934,8 @@ function statementVariableType(
   depth: number,
 ): ArgumentValue | undefined {
   switch (node.type) {
+    case 'query_expression':
+      return queryClaims(node, use, name, at) ? '' : undefined;
     case 'block':
     case 'switch_section':
       return localTypeBefore(node, name, at, depth);

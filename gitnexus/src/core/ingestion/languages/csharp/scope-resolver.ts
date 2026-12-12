@@ -7,7 +7,7 @@
  */
 
 import { reportExplicitInvocations } from './explicit-invocations.js';
-import { invocationFacts } from './extension-facts.js';
+import { resolveCsharpConstruction } from './invocation-members.js';
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
 import { compareCodeUnits } from '../../../../lib/utils.js';
@@ -145,16 +145,7 @@ const csharpScopeResolver: ScopeResolver = {
   qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
   heritageTypeOperands: csharpTupleTypeOperands,
   resolveQualifiedConstructor: resolveCsharpQualifiedConstructor,
-  resolveConstructorCall: (owner, constructors, site, scopes) => {
-    if (!invocationFacts(owner, scopes)?.implicitDefaultConstructor) return undefined;
-    if (site.arity === 0) return { kind: 'resolved', definition: owner };
-    if (constructors.length || site.arity === undefined) return undefined;
-    return {
-      kind: 'inapplicable',
-      detail: 'csharp-implicit-constructor-arity',
-      candidateIds: [owner.nodeId],
-    };
-  },
+  resolveConstructorCall: resolveCsharpConstruction,
   needsScopedOverrideType: csharpOverrideTypeNeedsScope,
   needsHeritageTypeNormalization: (type) =>
     type.includes('[') || type.includes('(') || csharpFrameworkTypeNeedsScope(type),

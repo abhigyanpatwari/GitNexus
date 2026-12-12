@@ -10,6 +10,7 @@ export interface InvocationFacts {
   implicitNativeInputs?: (string | null)[];
   partial?: boolean;
   implicitDefaultConstructor?: true;
+  abstract?: true;
   recordKind?: 'class' | 'struct';
   topLevelVisibility?: 'public' | 'internal' | 'file';
   bases?: readonly string[];
@@ -66,11 +67,11 @@ function implicitNativeInputs(
 }
 
 /** Parameterized instance constructors suppress the default constructor only on classes. */
-function hasImplicitDefaultConstructor(decl: SyntaxNode, partial: boolean): boolean {
+function hasImplicitDefaultConstructor(decl: SyntaxNode): boolean {
   const struct =
     decl.type === 'struct_declaration' ||
     (decl.type === 'record_declaration' && decl.children.some((c) => c.type === 'struct'));
-  if ((!struct && decl.type !== 'class_declaration') || partial || decl.hasError) return false;
+  if ((!struct && decl.type !== 'class_declaration') || decl.hasError) return false;
   const modifiers = collectModifierTexts(decl);
   if (modifiers.has('abstract') || modifiers.has('static')) return false;
   const suppressesDefault = (parameters: SyntaxNode | null | undefined) =>
@@ -105,12 +106,13 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
   const inputs = implicitNativeInputs(decl, parametersOf);
   return {
     partial,
+    ...(partial && collectModifierTexts(decl).has('abstract') && { abstract: true }),
     topLevelVisibility: topLevelVisibility(decl),
     ...(decl.namedChildren.some((node) => node.type === 'type_parameter_list') && {
       constraints: csharpMethodConstraints(decl),
     }),
     static: csharpConfig.isStatic(decl),
-    ...(hasImplicitDefaultConstructor(decl, partial) && { implicitDefaultConstructor: true }),
+    ...(hasImplicitDefaultConstructor(decl) && { implicitDefaultConstructor: true }),
     ...(decl.type === 'record_declaration' && {
       recordKind: decl.children.some((node) => node.type === 'struct')
         ? ('struct' as const)
@@ -160,7 +162,10 @@ export function captureInvocationFacts(
   if (owner) return typeFacts(owner, parametersOf);
   const delegate = nodes['@declaration.delegate'];
   if (delegate) return { parameters: parametersOf(delegate) };
-  const decl = nodes['@declaration.property'] ?? nodes['@declaration.method'];
+  const decl =
+    nodes['@declaration.property'] ??
+    nodes['@declaration.method'] ??
+    nodes['@declaration.constructor'];
   if (!decl) return undefined;
   const variable = decl.namedChildren.find((n) => n.type === 'variable_declaration');
   const type = (variable ?? decl).childForFieldName('type');
@@ -170,6 +175,7 @@ export function captureInvocationFacts(
     type: type?.text,
     getter: getterVisibility(decl),
   };
+  if (decl.type === 'constructor_declaration') facts.parameters = parametersOf(decl);
   if (decl.type === 'method_declaration') {
     facts.parameters = parametersOf(decl);
     if (decl.childForFieldName('type_parameters'))

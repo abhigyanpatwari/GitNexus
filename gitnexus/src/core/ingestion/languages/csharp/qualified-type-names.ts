@@ -191,6 +191,11 @@ const exceptionTypes: Compilation = {
   globals: [],
 };
 
+const arrayInterfaces = new Set(
+  ['IEnumerable', 'IReadOnlyCollection', 'IReadOnlyList', 'ICollection', 'IList'].map(
+    (name) => 'System.Collections.Generic.' + name + '`1',
+  ),
+);
 const frameworkPrimitives: Compilation = {
   types: new Map(
     Array.from(
@@ -198,9 +203,10 @@ const frameworkPrimitives: Compilation = {
       (name): [string, SymbolDefinition[]] => ['System.' + name, []],
     ),
   ),
-  namespaces: new Set(['System']),
+  namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
   globals: [],
 };
+for (const identity of arrayInterfaces) frameworkPrimitives.types.set(identity, []);
 
 export interface DirectiveSite {
   readonly directive: Directive;
@@ -560,7 +566,10 @@ class CsharpConstructorNames {
       .join('|');
   }
 
-  globalUsings(file: string): readonly Directive[] | undefined {
+  globalUsings(
+    file: string,
+    kind: 'namespace' | 'alias' = 'namespace',
+  ): readonly Directive[] | undefined {
     const owners = this.ownersOf(file);
     if (!owners?.length || this.unknownMembership) return undefined;
     let known: readonly Directive[] | undefined;
@@ -569,11 +578,17 @@ class CsharpConstructorNames {
       if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
       const globals = (this.compilations.get(owner)?.globals ?? [])
         .map((site) => site.directive)
-        .filter((directive) => directive.kind === 'namespace');
+        .filter((directive) => directive.kind === kind);
       if (owners.length === 1) return globals;
       const key = JSON.stringify(
         globals
-          .map((d) => JSON.stringify([d.targetRaw, d.importsMembers === true]))
+          .map((d) =>
+            JSON.stringify([
+              d.targetRaw,
+              d.importsMembers === true,
+              d.kind === 'alias' ? d.localName : undefined,
+            ]),
+          )
           .sort(compareCodeUnits),
       );
       if (signature !== undefined && signature !== key) return undefined;
@@ -883,6 +898,11 @@ export function createCsharpInvocationTypeNames(
       const scope = owners.get(owner.nodeId);
       return !!scope && names.frameworkIdentity(name, scope) === 'System.Array';
     },
+    isArrayInterface(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      const identity = scope && names.frameworkIdentity(name, scope);
+      return !!identity && arrayInterfaces.has(identity);
+    },
     isFrameworkObject(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return !!scope && names.isFrameworkObject(name, scope);
@@ -923,7 +943,8 @@ export function createCsharpInvocationTypeNames(
       if (!aliasNames.has(name)) return undefined;
       const file = parsed.get(filePath);
       const scope = file && csharpNameScopes(file).get(id);
-      if (!scope || !visibleTypeAlias(scope, name, names.globalUsings(filePath))) return undefined;
+      if (!scope || !visibleTypeAlias(scope, name, names.globalUsings(filePath, 'alias')))
+        return undefined;
       const groups = names.targets(raw, scope);
       const parts = groups?.length === 1 ? groups[0] : undefined;
       return parts?.length === 1 ? parts[0] : null;
