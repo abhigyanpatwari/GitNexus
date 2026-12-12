@@ -316,7 +316,7 @@ export function rustModuleFiles(
   }
   const unproven: { path: string; module: string; lexical: boolean }[] = [];
   for (const { node, path: imported } of globs) {
-    const parts = imported.split('::').filter(Boolean);
+    const parts = imported.split('::').filter(Boolean).map(canonicalRustIdent);
     const head = parts[0] ?? '';
     // Cargo aliases for these names are rejected by the loader. A local
     // module/import can still shadow a standard-library path in this file.
@@ -422,7 +422,7 @@ export function rustModuleFiles(
       if (macro) {
         const name = macro.childForFieldName('macro')?.text;
         const tokens = macro.namedChildren.find((child) => child.type === 'token_tree');
-        const parts = name?.split('::').filter(Boolean) ?? [];
+        const parts = (name?.split('::').filter(Boolean) ?? []).map(canonicalRustIdent);
         const standard =
           parts.length === 1 ||
           (parts.length === 2 && ['std', 'core', 'alloc'].includes(parts[0]!));
