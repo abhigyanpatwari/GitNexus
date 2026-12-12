@@ -4,7 +4,11 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType, normalizeCppParamType, typeSpelling } from './arity-metadata.js';
 import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
 import { cppConversionBaseNames } from './member-lookup.js';
-import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
+import {
+  compareCppConversions,
+  cppStandardConversionRank,
+  isArithmeticType,
+} from './standard-conversions.js';
 
 const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
@@ -20,6 +24,7 @@ interface CppConversion {
   readonly receiver?: CppImplicitObject;
   readonly requiresSelection?: boolean;
   readonly constructorParameter?: ParameterTypeClass;
+  readonly deducedPackSource?: boolean;
 }
 
 interface PendingUserDefinedConversion extends CppConversion {
@@ -60,7 +65,7 @@ function conversionTargetMatchesParam(
     )
       return false;
   }
-  if (argTypeClass && conversion.constructorParameter) {
+  if (argTypeClass && conversion.constructorParameter && !conversion.deducedPackSource) {
     const source = conversion.constructorParameter;
     if (
       !Number.isFinite(
@@ -83,19 +88,36 @@ function conversionResultRank(result: ParameterTypeClass, param: ParameterTypeCl
   return cppStandardConversionRank(result.base, param.base, { ...result, valueCategory }, param);
 }
 
+/** A class passed by value can still need an inaccessible or deleted copy constructor. */
+function needsConversionSelection(
+  conversion: CppConversion,
+  type: string,
+  shape?: ParameterTypeClass,
+): boolean {
+  if (conversion.requiresSelection) return true;
+  if (!conversion.deducedPackSource) return false;
+  return (
+    !isArithmeticType(shape?.typeIdentity ?? type) &&
+    type !== 'null' &&
+    !type.startsWith('enum:') &&
+    shape?.indirection !== 'pointer'
+  );
+}
+
 export function hasCppUserDefinedConversion(
   argType: string,
   paramType: string,
   paramTypeClass?: ParameterTypeClass,
   argTypeClass?: ParameterTypeClass,
 ): boolean {
-  return (
-    lookupConversionTargets(argType, paramType)?.some(
-      (conversion) =>
-        !conversion.requiresSelection &&
-        conversionTargetMatchesParam(conversion, argTypeClass, paramTypeClass),
-    ) ?? false
-  );
+  for (const conversion of conversionCandidates(argType, paramType, false)) {
+    if (
+      !needsConversionSelection(conversion, argType, argTypeClass) &&
+      conversionTargetMatchesParam(conversion, argTypeClass, paramTypeClass)
+    )
+      return true;
+  }
+  return false;
 }
 
 /** Conversion functions hide by conversion-type-id, irrespective of the receiver
@@ -147,8 +169,10 @@ function conversionCandidates(
   shapesKnown: boolean,
 ): Set<CppConversion> {
   const candidates = new Set(lookupConversionTargets(argType, paramType));
+  for (const candidate of lookupConversionTargets('*', paramType) ?? []) {
+    if (shapesKnown || candidate.deducedPackSource) candidates.add(candidate);
+  }
   if (!shapesKnown) return candidates;
-  for (const candidate of lookupConversionTargets('*', paramType) ?? []) candidates.add(candidate);
   for (const candidate of lookupConversionTargets(argType, '*') ?? []) candidates.add(candidate);
   return candidates;
 }
@@ -173,7 +197,7 @@ function soleConversion(
     if (!conversionTargetMatchesParam(candidate, arg, param)) continue;
     // A deleted conversion participates in overload resolution. Multiple viable
     // conversion functions or constructors require selection within that set.
-    if (candidate.requiresSelection || match) return 'unresolved';
+    if (needsConversionSelection(candidate, argType, arg) || match) return 'unresolved';
     match = candidate;
   }
   if (inheritedConversionMayApply(argType, paramType, arg, param)) return 'unresolved';
@@ -268,14 +292,13 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
         def.parameterTypes?.[0] &&
         (def.requiredParameterCount ?? def.parameterTypes.length) <= 1
       ) {
+        const constraints = def.templateConstraints as CppConstraintPayload | undefined;
         for (const target of ownerNames) {
           registerPendingCppUserDefinedConversion(def.parameterTypes[0], target, target, {
             targetTypeClass: classifyCppParameterType(target),
             constructorParameter: def.parameterTypeClasses?.[0],
-            requiresSelection:
-              requiresSelection ||
-              (def.templateConstraints as CppConstraintPayload | undefined)
-                ?.emptyPackNeedsSelection,
+            deducedPackSource: constraints?.deducedPackSource,
+            requiresSelection: requiresSelection || constraints?.emptyPackNeedsSelection,
           });
         }
         continue;

@@ -109,6 +109,11 @@ struct DefaultPack { template<class... Ts, int N = 0> DefaultPack(int, Ts...) {}
 int packCall(DefaultPack) { return 1; }
 int packCall(...) { return 2; }
 int zeroPackDefault() { return packCall(1); }
+struct DeducedPack { template<class T, class... Ts> DeducedPack(T, Ts...) {} };
+int deducePack(DeducedPack) { return 1; }
+int deducePack(...) { return 2; }
+int literalPack() { return deducePack(1); }
+int namedPack(long value) { return deducePack(value); }
 struct LargeDefault { template<class... Ts, int N = 40000> LargeDefault(int, Ts...) {} };
 int largePack(LargeDefault) { return 1; }
 int largePack(...) { return 2; }
@@ -129,6 +134,8 @@ const afterConversionTargets = [
   ['qualifiedConstructor', 'qualifiedBuild', 'int qualifiedBuild(app::Box)'],
   ['inheritedNamespace', 'qualifiedBase', 'int qualifiedBase(alpha::Base const&)'],
   ['zeroPackDefault', 'packCall', 'int packCall(DefaultPack)'],
+  ['literalPack', 'deducePack', 'int deducePack(DeducedPack)'],
+  ['namedPack', 'deducePack', 'int deducePack(DeducedPack)'],
   ['largeDefaultCall', 'largePack', 'int largePack(LargeDefault)'],
   ['fromFirst', 'qualifiedOp', 'int qualifiedOp(int)'],
   ['fromSecond', 'qualifiedOp', 'int qualifiedOp(...)'],
