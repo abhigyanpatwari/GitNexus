@@ -15,6 +15,7 @@ import { luaExportChecker } from '../../src/core/ingestion/languages/lua/export-
 import { luaIsGlobalNameFallbackPlausible } from '../../src/core/ingestion/languages/lua/name-fallback-visibility.js';
 import { luaResolveDetachedOwnerName } from '../../src/core/ingestion/languages/lua/owner-hooks.js';
 import { parseLuaTree } from '../../src/core/ingestion/languages/lua/query.js';
+import { luaScopeResolver } from '../../src/core/ingestion/languages/lua/scope-resolver.js';
 import { analyzeLuaFileOwners } from '../../src/core/ingestion/languages/lua/table-owners.js';
 import { extract as extractScope } from '../../src/core/ingestion/scope-extractor.js';
 import { findEnclosingClassInfo } from '../../src/core/ingestion/utils/ast-helpers.js';
@@ -183,6 +184,52 @@ describe.skipIf(luaGate.skip)('Lua LanguageProvider (Workstream B)', () => {
     const { graph } = await parseLuaFiles({ 'req.lua': src });
     const vars = [...graph.iterNodes()].filter((n) => n.label === 'Variable');
     expect(vars.map((v) => v.properties.name)).toEqual(['ok']);
+  });
+
+  it('keeps second local as a normal Variable when pcall(require, ...) is not the sole RHS expression', async () => {
+    const src = [
+      'local ok1, mod1 = pcall(require, "some.mod")',
+      'local ok2, val2 = pcall(require, "some.mod"), makeValue()',
+      'gOk1, gMod = pcall(require, "some.mod")',
+      'gOk2, gVal = pcall(require, "some.mod"), makeValue()',
+    ].join('\n');
+
+    const { graph } = await parseLuaFiles({ 'multi_rhs.lua': src });
+    const varNames = [...graph.iterNodes()]
+      .filter((n) => n.label === 'Variable')
+      .map((v) => v.properties.name);
+    expect(varNames).toContain('ok1');
+    expect(varNames).not.toContain('mod1');
+    expect(varNames).toContain('ok2');
+    expect(varNames).toContain('val2');
+
+    // Verify scope captures emit @import.name only for sole-RHS pcall(require, ...), and keep a local NameClaim for `val2`.
+    const tree = parseLuaTree(src)!;
+    const captures = emitLuaScopeCaptures(src, 'multi_rhs.lua', tree);
+    const parsed = extractScope(captures, 'multi_rhs.lua', luaProvider);
+    luaProvider.collectCaptureSideChannel?.('multi_rhs.lua');
+
+    const importNames = captures
+      .filter((m) => m['@import.name'] !== undefined)
+      .map((m) => m['@import.name']!.text);
+    expect(importNames).toEqual(['mod1', 'gMod']);
+
+    const moduleClaims = parsed.scopes.find((s) => s.kind === 'Module')?.nameClaims ?? [];
+    expect(moduleClaims.some((c) => c.name === 'val2')).toBe(true);
+    expect(moduleClaims.some((c) => c.name === 'mod1')).toBe(false);
+
+    // Verify rename treats sole-RHS `gMod` as an import target (no referenceSite) while `gVal` keeps a referenceSite.
+    const renameSrc = await luaProvider.rename!.parseSource({
+      filePath: 'multi_rhs.lua',
+      content: src,
+      languageProvider: luaProvider,
+      scopeResolver: luaScopeResolver,
+      tree,
+    });
+    const gModOcc = renameSrc.occurrences.find((o) => o.name === 'gMod');
+    const gValOcc = renameSrc.occurrences.find((o) => o.name === 'gVal');
+    expect(gModOcc?.referenceSite).toBeUndefined();
+    expect(gValOcc?.referenceSite).toBeDefined();
   });
 
   it('builds a valid scope tree when if/elseif/else/while bodies contain a single scoped statement', () => {

@@ -23,7 +23,7 @@ import { assertCloneable } from '../workers/clone-safety.js';
 import {
   climbLuaDocAnchor,
   extractLuaStaticDirectImport,
-  extractLuaStaticPcallRequire,
+  extractSoleRhsStaticPcallRequire,
   LUA_BUILT_IN_NAMES,
   LUA_STDLIB_MODULES,
   matchesPositionalLhsRhs,
@@ -94,12 +94,8 @@ function isRequireModuleBinding(lhsId: SyntaxNode): boolean {
     }
   }
   // Multi-return: `local ok, m = pcall(require, "a")` -> index 1 (`m`) is import binding, index 0 (`ok`) stays Variable!
-  if (lhsIndex === 1) {
-    const exprList = assignNode.namedChildren.find((c) => c.type === 'expression_list');
-    const firstRhs = exprList?.namedChildren.find((c) => c.type !== 'comment');
-    if (firstRhs?.type === 'function_call' && extractLuaStaticPcallRequire(firstRhs) !== null) {
-      return true;
-    }
+  if (lhsIndex === 1 && extractSoleRhsStaticPcallRequire(assignNode) !== null) {
+    return true;
   }
   return false;
 }

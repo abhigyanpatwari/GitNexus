@@ -454,6 +454,20 @@ export function extractLuaStaticPcallRequire(
   return { specifier };
 }
 
+/**
+ * Extract static `pcall(require, "s")` only when it is the SOLE non-comment RHS expression
+ * of `assignNode`. In Lua, a call followed by another RHS expression is adjusted to 1 result,
+ * so `local ok, m = pcall(require, "a"), makeValue()` binds `m` to `makeValue()`, not the module.
+ */
+export function extractSoleRhsStaticPcallRequire(
+  assignNode: SyntaxNode,
+): { readonly specifier: string } | null {
+  const { exprList } = assignmentLists(assignNode);
+  const rhsValues = expressionListValues(exprList);
+  if (rhsValues.length !== 1) return null;
+  return extractLuaStaticPcallRequire(rhsValues[0]);
+}
+
 /** True when `callNode` is a static `require("...")`, `dofile("...")`, or `loadfile("...")` call (NOT `pcall(require, ...)`). */
 export function isLuaStaticImportCall(callNode: SyntaxNode): boolean {
   return extractLuaStaticDirectImport(callNode) !== null;

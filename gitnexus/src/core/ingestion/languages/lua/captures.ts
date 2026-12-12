@@ -24,6 +24,7 @@ import {
   extractLuaMixedChain,
   extractLuaStaticDirectImport,
   extractLuaStaticPcallRequire,
+  extractSoleRhsStaticPcallRequire,
   getLuaCallArguments,
   isLuaPcallOrXpcallCall,
   isLuaStaticImportCall,
@@ -169,12 +170,8 @@ function isRequireLhsBinding(lhsId: SyntaxNode): boolean {
       }
     }
   }
-  if (lhsIndex === 1) {
-    const exprList = assignNode.namedChildren.find((c) => c.type === 'expression_list');
-    const firstRhs = expressionListValues(exprList)[0];
-    if (firstRhs?.type === 'function_call' && extractLuaStaticPcallRequire(firstRhs) !== null) {
-      return true;
-    }
+  if (lhsIndex === 1 && extractSoleRhsStaticPcallRequire(assignNode) !== null) {
+    return true;
   }
   return false;
 }
@@ -757,12 +754,9 @@ export function emitLuaScopeCaptures(
     const typeTag = luals.types[0];
 
     // Special case: `local ok, m = pcall(require, "mod")` or `ok, m = pcall(require, "mod")`
-    if (
-      lhsList.length >= 2 &&
-      lhsList[1].type === 'identifier' &&
-      rhsList[0]?.type === 'function_call'
-    ) {
-      const pcallReq = extractLuaStaticPcallRequire(rhsList[0]);
+    // Only applies when `pcall(require, ...)` is the sole RHS expression.
+    if (lhsList.length >= 2 && lhsList[1].type === 'identifier') {
+      const pcallReq = extractSoleRhsStaticPcallRequire(assignNode);
       if (pcallReq) {
         const targetId = lhsList[1];
         const impMatch: Record<string, Capture> = {

@@ -39,12 +39,10 @@ import {
   walkNamedNodes,
 } from '../rename-tree-sitter.js';
 import {
-  assignmentLists,
   decodeLuaStringLiteral,
-  expressionListValues,
   extractLuaMixedChain,
   extractLuaStaticDirectImport,
-  extractLuaStaticPcallRequire,
+  extractSoleRhsStaticPcallRequire,
   getLuaCallArguments,
   isLuaStaticImportCall,
   luaNodeRange,
@@ -153,10 +151,8 @@ function isGlobalImportAssignmentTarget(node: Parser.SyntaxNode): boolean {
   if (matched.rhs && extractLuaStaticDirectImport(matched.rhs)?.fnName === 'require') {
     return true;
   }
-  if (matched.lhsIndex === 1) {
-    const { exprList } = assignmentLists(matched.assignNode);
-    const rhs0 = expressionListValues(exprList)[0];
-    if (rhs0 && extractLuaStaticPcallRequire(rhs0) !== null) return true;
+  if (matched.lhsIndex === 1 && extractSoleRhsStaticPcallRequire(matched.assignNode) !== null) {
+    return true;
   }
   return false;
 }
