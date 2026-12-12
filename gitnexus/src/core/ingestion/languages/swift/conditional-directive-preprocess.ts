@@ -252,6 +252,27 @@ function visitInactiveBranches(
   }
 }
 
+// A literal true (or else) is certain only if every earlier condition was false.
+// An unknown outer branch still marks the entire nested region as uncertain.
+function visitUncertainBranches(
+  parts: readonly string[],
+  group: DirectiveGroup,
+  visit: (firstLine: number, lastLine: number) => void,
+): void {
+  let earlierPossible = false;
+  for (const [i, first] of group.directiveLines.entries()) {
+    const last = group.directiveLines[i + 1];
+    if (last === undefined) break;
+    const directive = parts[first] ?? '';
+    const literal = literalCondition(directive);
+    if (literal === 'false') continue;
+    const fallback = literal === 'true' || /^\s*#else\b/.test(directive);
+    if (!fallback || earlierPossible) visit(first / 2 + 2, last / 2);
+    if (fallback) break;
+    earlierPossible = true;
+  }
+}
+
 function scanSwiftConditionalGroups(
   sourceText: string,
   visitGroup?: (firstLine: number, lastLine: number) => void,
@@ -299,7 +320,7 @@ function scanSwiftConditionalGroups(
 
     openGroups.pop();
     if (visitInactive) visitInactiveBranches(parts, openGroup, visitInactive);
-    if (openGroups.length === 0) visitGroup?.(openGroup.directiveLines[0]! / 2 + 1, index / 2 + 1);
+    if (visitGroup) visitUncertainBranches(parts, openGroup, visitGroup);
     const parentGroup = openGroups[openGroups.length - 1];
     // Every branch survives preprocessing, so the enclosing branch sees the sum
     // — not one branch's delta.
@@ -339,8 +360,7 @@ function scanSwiftConditionalGroups(
   return blankedAny ? parts.join('') : sourceText;
 }
 
-/** Source lines in a conditional-compilation group. Every branch is possible
- *  until a build configuration has proved which branch supplies a declaration. */
+/** Source lines whose inclusion still depends on the build configuration. */
 export function swiftConditionalLines(source: string): ReadonlySet<number> {
   const lines = new Set<number>();
   scanSwiftConditionalGroups(source, (first, last) => {

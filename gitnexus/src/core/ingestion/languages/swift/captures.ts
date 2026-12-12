@@ -60,7 +60,11 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { swiftOptionalIndexAllowed, swiftRepeatedIndexBase } from './optional-index.js';
+import {
+  swiftOptionalIndexAllowed,
+  swiftRepeatedIndexBase,
+  swiftRepeatedElementSubscript,
+} from './optional-index.js';
 import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { collectSwiftWrapperFacts } from './wrapper-facts.js';
 import { recordSwiftNameFacts } from './name-facts.js';
@@ -200,6 +204,48 @@ const RECEIVER_NODE_TYPES = [
   'deinit_declaration',
 ] as const;
 
+function prepareSwiftCall(
+  grouped: Record<string, Capture>,
+  nodeMap: Record<string, SyntaxNode>,
+  sourceText: string,
+): boolean {
+  // The grammar gives an additive RHS call the whole binary-expression
+  // anchor. Start at its own callee so it cannot share the LHS call identity.
+  const additiveCall = grouped['@reference.additive-call'];
+  const additiveName = nodeMap['@reference.name'];
+  if (additiveCall !== undefined && additiveName !== undefined) {
+    const callNode = nodeMap['@reference.additive-call'];
+    grouped['@reference.call.free'] = {
+      ...additiveCall,
+      name: '@reference.call.free',
+      text: sourceText.slice(additiveName.startIndex, callNode.endIndex),
+      range: {
+        ...additiveCall.range,
+        startLine: additiveName.startPosition.row + 1,
+        startCol: additiveName.startPosition.column,
+      },
+    };
+    nodeMap['@reference.call.free'] = callNode;
+    delete grouped['@reference.additive-call'];
+  }
+  const call = nodeMap['@reference.repeated-element'];
+  if (!call) return true;
+  const receiver = swiftRepeatedElementSubscript(call);
+  if (!receiver || !swiftSubscriptSelectsElement(receiver)) return false;
+  const start = nodeToCapture('@reference.receiver', receiver);
+  const member = nodeToCapture('@reference.call.member', call);
+  grouped['@reference.receiver'] = start;
+  grouped['@reference.call.member'] = {
+    ...member,
+    text: sourceText.slice(receiver.startIndex, call.endIndex),
+    range: { ...member.range, startLine: start.range.startLine, startCol: start.range.startCol },
+  };
+  nodeMap['@reference.receiver'] = receiver;
+  nodeMap['@reference.call.member'] = call;
+  delete grouped['@reference.repeated-element'];
+  return true;
+}
+
 export function emitSwiftScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -244,25 +290,7 @@ export function emitSwiftScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
-    // The grammar gives an additive RHS call the whole binary-expression
-    // anchor. Start at its own callee so it cannot share the LHS call identity.
-    const additiveCall = grouped['@reference.additive-call'];
-    const additiveName = nodeMap['@reference.name'];
-    if (additiveCall !== undefined && additiveName !== undefined) {
-      const callNode = nodeMap['@reference.additive-call'];
-      grouped['@reference.call.free'] = {
-        ...additiveCall,
-        name: '@reference.call.free',
-        text: sourceText.slice(additiveName.startIndex, callNode.endIndex),
-        range: {
-          ...additiveCall.range,
-          startLine: additiveName.startPosition.row + 1,
-          startCol: additiveName.startPosition.column,
-        },
-      };
-      nodeMap['@reference.call.free'] = callNode;
-      delete grouped['@reference.additive-call'];
-    }
+    if (!prepareSwiftCall(grouped, nodeMap, sourceText)) continue;
 
     // ── Imports ──────────────────────────────────────────────────────
     if (grouped['@import.statement'] !== undefined) {

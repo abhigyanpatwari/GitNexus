@@ -1,16 +1,37 @@
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftWrittenBinding } from './binding-initializer.js';
-import { swiftIndexedArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+import { swiftIndexedArraySpelling } from './array-spelling.js';
 
-function unwrapsElement(subscript: SyntaxNode): boolean {
-  const next = subscript.nextSibling;
-  const parent = subscript.parent;
-  return (
-    next?.type === '?' ||
-    next?.type === '!' ||
-    (parent?.type === 'postfix_expression' && parent.lastChild?.text === '!')
-  );
+function repeatedPostfix(base: SyntaxNode): number {
+  const op = base.nextSibling;
+  if (!op || base.endIndex !== op.startIndex || op.endIndex !== op.nextSibling?.startIndex)
+    return 0;
+  return /^[?!]{2,}$/.test(op.text) ? op.text.length : 0;
+}
+
+function elementUnwrapCount(subscript: SyntaxNode): number {
+  let count = 0;
+  let value = subscript;
+  while (value.parent) {
+    const parent = value.parent;
+    if (parent.type === 'postfix_expression' && parent.lastChild?.text === '!') {
+      count++;
+    } else if (parent.type !== 'tuple_expression' || parent.childCount !== 3) {
+      break;
+    }
+    value = parent;
+  }
+  const next = value.nextSibling;
+  return count + (next?.type === '?' || next?.type === '!' ? 1 : repeatedPostfix(value));
+}
+
+function unwrapsElement(
+  subscript: SyntaxNode,
+  { required, depth }: NonNullable<ReturnType<typeof swiftIndexedArraySpelling>>['payload'],
+): boolean {
+  const count = elementUnwrapCount(subscript);
+  return count >= required && count <= depth;
 }
 
 function allowsBoundIndex(
@@ -20,11 +41,7 @@ function allowsBoundIndex(
 ): boolean {
   if (!array) return array !== null;
   if (unwraps < array.required || unwraps > array.depth) return false;
-  const element = swiftOptionalSpelling(array.element);
-  return (
-    !element?.optional ||
-    (!swiftOptionalSpelling(element.wrapped)?.optional && unwrapsElement(subscript))
-  );
+  return unwrapsElement(subscript, array.payload);
 }
 
 function parameterType(subscript: SyntaxNode, name: string): string | undefined {
@@ -105,6 +122,34 @@ function visibleArray(site: SyntaxNode, base: SyntaxNode) {
   return array;
 }
 
+// The parser groups a trailing nil fallback with the right operand. Walk
+// only across groups starting at the call, never across a preceding value.
+function repeatedLeftOperand(call: SyntaxNode): SyntaxNode | undefined {
+  let operand = call;
+  while (
+    operand.parent?.type === 'nil_coalescing_expression' &&
+    operand.parent.startIndex === call.startIndex
+  )
+    operand = operand.parent;
+  const base = operand.previousSibling?.previousSibling;
+  return base && repeatedPostfix(base) > 0 ? base : undefined;
+}
+
+/** The grammar reads xs[0]!!.f() as two operands of an infix operator.
+ * Recover only an adjacent dot call following a known array subscript. */
+export function swiftRepeatedElementSubscript(call: SyntaxNode): SyntaxNode | undefined {
+  if (call.firstNamedChild?.firstChild?.text !== '.') return;
+  const subscript = repeatedLeftOperand(call);
+  if (
+    subscript?.type !== 'call_expression' ||
+    subscript.lastNamedChild?.firstNamedChild?.firstChild?.text !== '['
+  )
+    return;
+  const { base } = subscriptBase(subscript);
+  if (base?.type !== 'simple_identifier' || !visibleArray(subscript, base)) return;
+  return subscript;
+}
+
 /** The Swift grammar parses xs!![0].f() as an infix expression with an
  * array literal on its right. Swift lexes each left-bound '?' as a single
  * postfix token before looking for binary operators. Thus xs??[0] chains
@@ -112,20 +157,10 @@ function visibleArray(site: SyntaxNode, base: SyntaxNode) {
 export function swiftRepeatedIndexBase(literal: SyntaxNode): string | undefined {
   const call = literal.parent?.parent;
   if (call?.type !== 'call_expression' || call.startIndex !== literal.startIndex) return;
-  // With a trailing fallback (`xs??[0].f() ?? value`), the grammar groups
-  // the literal-based call and its fallback as a single right operand.
-  let operand = call;
-  while (
-    operand.parent?.type === 'nil_coalescing_expression' &&
-    operand.parent.startIndex === literal.startIndex
-  )
-    operand = operand.parent;
-  const operator = operand.previousSibling;
-  const base = operator?.previousSibling;
-  if (!operator || base?.type !== 'simple_identifier' || !/^[?!]{2,}$/.test(operator.text)) return;
-  if (base.endIndex !== operator.startIndex || operator.endIndex !== literal.startIndex) return;
+  const base = repeatedLeftOperand(call);
+  if (base?.type !== 'simple_identifier') return;
   const array = visibleArray(literal, base);
-  return array && allowsBoundIndex(literal, array, operator.text.length) ? base.text : undefined;
+  return array && allowsBoundIndex(literal, array, repeatedPostfix(base)) ? base.text : undefined;
 }
 
 /** Optional chaining on the container does not unwrap its element. */

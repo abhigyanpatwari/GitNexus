@@ -14,6 +14,7 @@ import {
 } from '../../../../src/core/ingestion/languages/swift/interpret.js';
 import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
 import { swiftOptionalIndexAllowed } from '../../../../src/core/ingestion/languages/swift/optional-index.js';
+import { mentionsSwiftTypeParameter } from '../../../../src/core/ingestion/languages/swift/array-spelling.js';
 import { swiftInitializerType } from '../../../../src/core/ingestion/languages/swift/binding-initializer.js';
 
 function initializer(source: string, declaration: string): string | undefined {
@@ -24,6 +25,12 @@ function initializer(source: string, declaration: string): string | undefined {
   expect(variable).toBeDefined();
   return swiftInitializerType(variable!.childForFieldName('value'))?.text;
 }
+
+it('keeps a combining mark inside a generic parameter name', () => {
+  const name = 'e\u0301';
+  expect(mentionsSwiftTypeParameter(`[${name}.Element]`, new Set([name]))).toBe(true);
+  expect(mentionsSwiftTypeParameter(`[${name}]`, new Set(['e']))).toBe(false);
+});
 
 it('preserves the qualification of a function result inside an array', () => {
   const options = { preserveArraySugar: true };
@@ -97,6 +104,9 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ['[Item]???', 'xs!![0].marker()', false],
       ['[Item]?', 'xs!![0].marker()', false],
       ['[Item?]??', 'xs!![0].marker()', false],
+      ['[Item??]', 'xs[0]!!.marker()', true],
+      ['[Item??]', 'xs[0]??.marker() ?? "empty"', true],
+      ['[Item??]', 'xs[0]!?.marker()', true],
     ] as const)('recovers only a complete index on %s in %s', (type, access, valid) => {
       const source = `func f(label xs: ${type}) { ${access} }`;
       const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
@@ -220,6 +230,82 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         );
       },
     );
+
+    it.each(['!', '?'])('marks one unwrap %s of two required layers incomplete', (suffix) => {
+      const source = 'func f(_ xs: [Item??]) { xs[0]' + suffix + '.marker() }';
+      const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      const marker = file?.referenceSites.find((site) => site.name === 'marker');
+      expect(decodeReceiverChain(marker?.receiverChain)?.truncated).toBe(true);
+    });
+
+    it.each([
+      ['[Item??]', 'xs[0] ?? .marker()'],
+      ['[Item??]', 'xs[0] ??.marker()'],
+      ['[Item??]', 'xs[0]?? .marker()'],
+      ['[Item??]', 'xs[0]!!!.marker()'],
+      ['[Item?]', 'xs[0]!!.marker()'],
+      ['[Item??]', 'xs[0...1]!!.marker()'],
+      ['[Item??]', 'xs[key: 0]!!.marker()'],
+      ['[Item??]', 'xs(0)!!.marker()'],
+      ['[Item??]?', 'xs[0]!!.marker()'],
+      ['[Int: Item?]', 'xs[0]!!.marker()'],
+    ])('declines a spurious optional step for %s at %s', (type, access) => {
+      const source = `func f(_ xs: ${type}) { _ = ${access} }`;
+      const file = extractParsedFile(getProvider(SupportedLanguages.Swift), source, 'main.swift');
+      expect(
+        file?.referenceSites.filter((site) => site.name === 'marker' && site.receiverChain),
+      ).toEqual([]);
+    });
+
+    it.each([
+      ['#if true', 'Array'],
+      ['#if false\n#else', 'Array'],
+      ['#if false\n#elseif true', 'Array'],
+      ['#if false', 'Array<Item>'],
+      ['#if FEATURE\n#elseif true', '?'],
+      ['#if FEATURE\n#else', '?'],
+      ['#if true\n#if FEATURE', '?'],
+      ['#if FEATURE\n#if true', '?'],
+    ])('qualifies Array under %s', (directives, expected) => {
+      const file = 'Client/Use.swift';
+      const ends = directives.includes('\n#if ') ? '#endif\n#endif' : '#endif';
+      const source = `${directives}\nstruct Array<T> {}\n${ends}\nstruct Item {}\nfunc run(_ xs: Array<Item>) { _ = xs }`;
+      const provider = getProvider(SupportedLanguages.Swift);
+      const parsed = extractParsedFile(provider, source, file)!;
+      const files = [{ ...parsed, captureSideChannel: provider.collectCaptureSideChannel?.(file) }];
+      qualifySwiftArrayBindings(
+        files,
+        { targets: new Map([['Client', 'Client']]) },
+        new Map([[file, source]]),
+      );
+      const binding = files[0].scopes
+        .map((scope) => scope.typeBindings.get('xs'))
+        .find((ref) => ref !== undefined);
+      expect(binding?.declaredSpelling).toBe(expected);
+    });
+
+    it('follows a captured factory call to its declared result', () => {
+      const source = `struct Item {}
+struct Guest {}
+func makeGuest() -> Guest { Guest() }
+func factory(_ xs: [Item]) {
+  let pick = { [xs = makeGuest()] in xs }
+  _ = pick()
+}`;
+      const parsed = extractParsedFile(
+        getProvider(SupportedLanguages.Swift),
+        source,
+        'main.swift',
+      )!;
+      const bindings = parsed.scopes.flatMap((scope) => scope.typeBindings.get('xs') ?? []);
+      expect(bindings).toHaveLength(2);
+      expect(bindings).toContainEqual(
+        expect.objectContaining({ rawName: '[Item]', source: 'parameter-annotation' }),
+      );
+      expect(bindings).toContainEqual(
+        expect.objectContaining({ rawName: 'Guest', source: 'return-annotation' }),
+      );
+    });
 
     it('keeps both layers of a conditional cast to an optional array', () => {
       expect(initializer('func probe(_ value: Any) { let cast = value as? [Int]? }', 'cast')).toBe(

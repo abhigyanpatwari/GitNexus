@@ -123,7 +123,9 @@ function stripArraySugar(text: string): string {
  * (`repos[0..<2]`) never reaches here: the chain walker mints no index step for it.
  */
 export function swiftElementType(type: string, via: ElementAccessRoute): string | undefined {
-  return via.kind === 'index' ? swiftIndexedArraySpelling(type)?.element : undefined;
+  // A complete index step has already checked how many unwraps were written
+  // on both sides of the subscript. Member lookup uses the resulting value.
+  return via.kind === 'index' ? swiftIndexedArraySpelling(type)?.payload.text : undefined;
 }
 
 /**

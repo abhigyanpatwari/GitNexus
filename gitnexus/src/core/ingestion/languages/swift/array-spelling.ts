@@ -81,14 +81,11 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
   };
 }
 
-/** Indexing can explicitly unwrap several layers. Preserve the name used for
- * workspace lookup and decline a mix of qualified and bare wrapper names.
- * A dictionary (null) rules out an array even when its keys are integers. */
-export function swiftIndexedArraySpelling(type: string) {
+function optionalLayers(type: string, head?: SwiftArraySpelling['optionalHead']) {
   let text = type;
   let depth = 0;
   let required = 0;
-  let optionalHead: SwiftArraySpelling['optionalHead'];
+  let optionalHead = head;
   for (let layer = swiftOptionalSpelling(text); layer; layer = swiftOptionalSpelling(text)) {
     if (optionalHead && layer.optionalHead && optionalHead !== layer.optionalHead) return;
     optionalHead ??= layer.optionalHead;
@@ -96,14 +93,32 @@ export function swiftIndexedArraySpelling(type: string) {
     if (layer.optional) required++;
     text = layer.wrapped;
   }
-  const array = swiftArraySpelling(text);
-  if (array) return { ...array, optionalHead, optional: required > 0, depth, required };
-  if (isBracketArray(text.trim()) === false) return null;
+  return { text, depth, required, optionalHead };
+}
+
+/** Count the container and element layers independently. Both use the same
+ * workspace lookup, so decline a mix of qualified and bare wrapper names.
+ * A dictionary (null) rules out an array even when its keys are integers. */
+export function swiftIndexedArraySpelling(type: string) {
+  const outer = optionalLayers(type);
+  if (!outer) return;
+  const array = swiftArraySpelling(outer.text);
+  if (!array) return isBracketArray(outer.text.trim()) === false ? null : undefined;
+  const payload = optionalLayers(array.element, outer.optionalHead);
+  if (!payload) return;
+  return {
+    ...array,
+    optionalHead: payload.optionalHead,
+    optional: outer.required > 0,
+    depth: outer.depth,
+    required: outer.required,
+    payload,
+  };
 }
 
 export function mentionsSwiftTypeParameter(raw: string, names: ReadonlySet<string>): boolean {
   return (
     names.size > 0 &&
-    raw.split(/[^\p{L}\p{N}_.]+/u).some((part) => names.has(part.split('.')[0] ?? ''))
+    raw.split(/[^\p{L}\p{M}\p{N}_.]+/u).some((part) => names.has(part.split('.')[0] ?? ''))
   );
 }

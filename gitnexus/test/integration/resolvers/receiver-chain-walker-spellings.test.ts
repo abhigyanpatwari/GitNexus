@@ -1831,9 +1831,19 @@ func single(_ xs: Array<Item>) { xs[0].marker() }`,
   },
   swiftArrayFixture(
     'repeated-index.swift',
-    ['twice', 'chained', 'regrouped', 'wrapped', 'variadicElement'].map((name) =>
-      markerRow(name, ['Item']),
-    ),
+    [
+      'twice',
+      'chained',
+      'regrouped',
+      'wrapped',
+      'variadicElement',
+      'forceElement',
+      'chainElement',
+      'mixedElement',
+      'wrappedElement',
+      'groupedElement',
+      'maybeElement',
+    ].map((name) => markerRow(name, ['Item'])),
   ),
   swiftArrayFixture('custom-optional.swift', [markerRow('customOptional', [], ['main.swift:3'])]),
   swiftArrayFixture('invalid-optionals.swift', [
