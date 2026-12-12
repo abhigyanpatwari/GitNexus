@@ -55,14 +55,16 @@ describe('C# conversions of constructor expression arms', () => {
   });
 
   it.each(['BadConditionalArm', 'BadSwitchArm'])(
-    'refuses the invalid construction in %s',
+    'binds the enclosing call but refuses the invalid construction in %s',
     (method) => {
       const callerId = `Method:Review.cs:Cases.Case${method}#0`;
-      // The other arm still constructs a Widget with its implicit parameterless constructor.
-      expect(calls.targetsOf(callerId)).toEqual(['Class:Review.cs:Widget']);
+      // Both arms have static type Widget. Only the parameterless arm constructs one.
+      expect(calls.targetsOf(callerId).slice().sort()).toEqual([
+        'Class:Review.cs:Widget',
+        'Constructor:Review.cs:Only.Only#1',
+      ]);
       expect(calls.outcomes).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ callerId, name: 'Only', detail: 'unknown argument type' }),
           expect.objectContaining({
             callerId,
             name: 'Widget',

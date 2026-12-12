@@ -577,6 +577,9 @@ const branchTokens = new Set([
   'verbatim_string_literal',
   'raw_string_literal',
   'default_expression',
+  // An explicit construction has its written type even if its own overload fails.
+  // The inner call is resolved separately from the enclosing expression.
+  'object_creation_expression',
   'checked_expression',
 ]);
 
