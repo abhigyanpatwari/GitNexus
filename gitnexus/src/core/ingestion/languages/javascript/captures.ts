@@ -112,7 +112,7 @@ import {
  * Only an integral Number literal below the maximum array length proves an
  * index. A fraction, an overflowing literal or the length limit is a named property.
  */
-function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+export function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
   const key = subscript.childForFieldName('index');
   const value = key?.type === 'number' ? numericLiteralValue(key.text) : undefined;
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
