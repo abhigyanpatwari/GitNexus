@@ -162,6 +162,34 @@ function appendWithReceiver(out: CaptureMatch[], group: CaptureGroup, nodes: Cap
   out.push(group);
 }
 
+// The source list names the parameters. A separate clause supplies each
+// constraint. Keep only a single, simple nominal bound per parameter.
+function captureScopeBounds(group: CaptureGroup, owner: SyntaxNode | undefined): void {
+  if (!owner) return;
+  const list = owner.namedChildren.find((node) => node.type === 'type_parameter_list');
+  if (!list) return;
+  const bounds = new Map<string, string>();
+  for (const child of owner.namedChildren) {
+    if (child.type !== 'type_parameter_constraints_clause' || child.hasError) continue;
+    const parts = child.namedChildren.filter((node) => node.type !== 'comment');
+    const bound = parts[1]?.childForFieldName('type');
+    if (parts.length === 2 && parts[0].type === 'identifier' && bound?.type === 'identifier')
+      bounds.set(parts[0].text, bound.text);
+  }
+  if (!bounds.size) return;
+  const parameters = list.namedChildren.filter((node) => node.type === 'type_parameter');
+  const entries = parameters.map((node) => {
+    const name = node.childForFieldName('name')?.text ?? node.text;
+    const bound = bounds.get(name);
+    return bound ? `${name}: ${bound}` : name;
+  });
+  group['@scope.type-parameters'] = syntheticCapture(
+    '@scope.type-parameters',
+    list,
+    `<${entries.join(', ')}>`,
+  );
+}
+
 function appendCsharpMatch(
   out: CaptureMatch[],
   group: CaptureGroup,
@@ -179,6 +207,7 @@ function appendCsharpMatch(
     const member = nodeIfType(nodes['@reference.read.member'], 'member_access_expression');
     if (!member || !shouldEmitReadMember(member)) return;
   }
+  captureScopeBounds(group, nodes['@scope.function'] ?? nodes['@scope.class']);
   if (group['@scope.function']) {
     appendWithReceiver(out, group, nodes);
     const fn = nodeIfType(nodes['@scope.function'], ...FUNCTION_NODE_TYPES);

@@ -17,7 +17,7 @@ import {
   isCsharpNativeInteger,
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
-import { conversionType } from './conversion-type.js';
+import { argumentConversionType, conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 
@@ -186,7 +186,7 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
 }
 
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
-  const actual = conversionType(ctx.caller, arg.type, ctx.scopes);
+  const actual = argumentConversionType(ctx.caller, arg.type, ctx.scopes);
   // Any non-ref-like type converts to object, and a trailing `?` is an annotation
   // on a reference type or Nullable<T> boxing on a value type.
   if (type === 'object' || type === 'object?')

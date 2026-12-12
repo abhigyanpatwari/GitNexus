@@ -67,7 +67,10 @@ function declaringScope(owner: SymbolDefinition): ScopeId | undefined {
   );
 }
 
-function withinOwner(owner: SymbolDefinition, ctx: Lookup): boolean {
+type AccessContext = Pick<Lookup, 'site' | 'scopes'> &
+  (Pick<Lookup, 'hierarchy'> | { staticAccess: true });
+
+function withinOwner(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const parts = invocationTypeNames(ctx.scopes)?.parts(owner);
   if (!parts) return false;
   const lexical = new Set([
@@ -80,11 +83,16 @@ function withinOwner(owner: SymbolDefinition, ctx: Lookup): boolean {
   });
 }
 
-function protectedAccess(owner: SymbolDefinition, ctx: Lookup): boolean {
+function protectedAccess(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const caller = findEnclosingClassDef(ctx.site.inScope, ctx.scopes);
   if (!caller) return false;
   const derived = invocationHierarchy(caller, ctx.scopes);
-  return derived.owners.has(owner.nodeId) && ctx.hierarchy.owners.has(caller.nodeId);
+  // The receiver-type restriction on protected instance access does not
+  // apply to a protected static member qualified by its declaring type.
+  return (
+    derived.owners.has(owner.nodeId) &&
+    ('staticAccess' in ctx || ctx.hierarchy.owners.has(caller.nodeId))
+  );
 }
 
 function accessible(
@@ -101,7 +109,7 @@ function accessible(
 function visibleFrom(
   visibility: string | undefined,
   owner: SymbolDefinition,
-  ctx: Lookup,
+  ctx: AccessContext,
 ): boolean | undefined {
   if (!visibility || visibility === 'public') return true;
   if (withinOwner(owner, ctx)) return true;
@@ -414,7 +422,7 @@ function scalarSlot(
   scopes: ScopeResolutionIndexes,
 ) {
   const params = fixedParameters(method, scopes);
-  if (!params || params.length !== args.length || !method.ownerId) return;
+  if (params?.length !== args.length || !method.ownerId) return;
   const index = params.findIndex((p) => !isCsharpReservedTypeKeyword(p.type));
   if (index < 0 || !isCsharpReservedTypeKeyword(args[index].type)) return;
   const owner = scopes.defs.get(method.ownerId);
@@ -482,7 +490,7 @@ function namedWinner(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
-  if (methods.length < 2 || !args.some((arg) => arg.name)) return;
+  if (!methods.length || !args.some((arg) => arg.name)) return;
   const applicable: SymbolDefinition[] = [];
   const exact: SymbolDefinition[] = [];
   for (const method of methods) {
@@ -518,11 +526,15 @@ export function namedStaticMethod(
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   const args = path && extensionArguments(scopes, path, site);
   if (!args || !args.some((a) => a.name) || invocationTypeArguments(scopes, site)) return;
-  const own = findEnclosingClassDef(site.inScope, scopes)?.nodeId === owner.nodeId;
-  const methods = model.methods.lookupAllByOwner(owner.nodeId, site.name).filter((method) => {
+  const methods: SymbolDefinition[] = [];
+  for (const method of model.methods.lookupAllByOwner(owner.nodeId, site.name)) {
     const facts = invocationFacts(method, scopes);
-    return facts?.static && (own || facts.visibility === 'public');
-  });
+    if (!facts) return;
+    if (!facts.static) continue;
+    const allowed = visibleFrom(facts.visibility, owner, { site, scopes, staticAccess: true });
+    if (allowed === undefined) return;
+    if (allowed) methods.push(method);
+  }
   const definition = namedWinner(
     methods,
     actualArguments(args, site.inScope, scopes),

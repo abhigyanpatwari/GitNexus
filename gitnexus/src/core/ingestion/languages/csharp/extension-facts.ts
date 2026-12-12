@@ -14,6 +14,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 import { captureInvocationFacts, type InvocationFacts } from './binding-facts.js';
 import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
+import { canonicalName } from './identifiers.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
 export interface ExtensionArgument {
@@ -267,7 +268,7 @@ export function recordExtensionCall(
       const array = expr.childForFieldName('type');
       if (array?.childForFieldName('rank')?.text === '[]') value.type = array.text;
     }
-    if (label) value.name = label.text;
+    if (label) value.name = canonicalName(label.text);
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
     const variable = argumentVariable(expr);

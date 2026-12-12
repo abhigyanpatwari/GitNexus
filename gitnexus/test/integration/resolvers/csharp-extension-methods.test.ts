@@ -1133,6 +1133,70 @@ describeCsharp('C# ordinary overloads alongside extension lookup', () => {
   );
 });
 
+const ACCESS_AND_BOUNDS = `public class Host {
+ internal static string Pick(int value) => "internal-int";
+ internal static string Pick(string value) => "internal-string";
+ protected static string Format(int value) => "protected-int";
+ protected static string Format(string value) => "protected-string";
+ private static string Secret(string value) => "private-string";
+ private static string Secret(int value) => "private-int";
+ public class Nested {
+  public static string NestedPrivate() => Host.Secret(value: "s");
+ }
+}
+public class Derived : Host {
+ public static string ProtectedCall() => Host.Format(value: "s");
+}
+public class Calls {
+ public static string InternalCall() => Host.Pick(value: 1);
+ public static string ByMethod<T>(R r,T x) where T : Bound => r.Use(x);
+ public static string ByInterface<U>(R r,U x) where U : IRole => r.Require(x);
+}
+public class Box<T> where T : Bound {
+ public string ByClass(R r,T x) => r.Use(x);
+}
+public class T : Bound {}
+public class Bound {}
+public interface IRole {}
+public sealed class Item : Bound, IRole {}
+public class R {}
+public static class Extensions {
+ public static string Use(this R r, Bound other) => "bound";
+ public static string Require(this R r, IRole other) => "role";
+}
+public class Controls {
+ public string Unconstrained<T>(R r, T x) => r.Use(x);
+ public string Inaccessible() => Host.Secret(value: 1);
+ public string NotDerived() => Host.Format(value: "s");
+}
+public class Wrong<T> {
+ public string ByShadow(R r,T x) => r.Use(x);
+}`;
+
+describeCsharp('C# accessible static overloads and type parameter bounds', () => {
+  const result = useFixture('csharp-access-and-bounds', { 'Input.cs': ACCESS_AND_BOUNDS });
+  const targets = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller)
+      .map((edge) => edge.rel.targetId);
+
+  it.each([
+    ['InternalCall', 'Host.Pick#1~int'],
+    ['ProtectedCall', 'Host.Format#1~string'],
+    ['NestedPrivate', 'Host.Secret#1~string'],
+    ['ByMethod', 'Extensions.Use#2'],
+    ['ByClass', 'Extensions.Use#2'],
+    ['ByInterface', 'Extensions.Require#2'],
+  ])('binds %s to the applicable declaration', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:Input.cs:${target}`]);
+  });
+
+  it.each(['Unconstrained', 'ByShadow', 'Inaccessible', 'NotDerived'])(
+    'leaves %s unresolved',
+    (caller) => expect(targets(caller)).toEqual([]),
+  );
+});
+
 describeCsharp('C# extension lookup cost', () => {
   let lookups = 0;
   let copiedAncestors = 0;
