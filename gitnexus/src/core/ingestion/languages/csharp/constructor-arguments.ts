@@ -29,6 +29,19 @@ interface ExpressionType {
 
 const unknown: ExpressionType = { type: '' };
 
+/** Only predefined numeric conversions follow this unboxing, so checked
+ * arithmetic cannot select a user-defined operator. */
+function unboxedNumericCast(value: ExpressionType): boolean {
+  const conversion = value.conversion;
+  return (
+    conversion?.source === 'object' &&
+    conversion.steps.every(
+      ({ target, conditional }) =>
+        !conditional && isCsharpReservedTypeKeyword(target) && isCsharpNumericType(target),
+    )
+  );
+}
+
 function uncheckedConstantCast(node: SyntaxNode, value: ExpressionType): boolean {
   if (value.conversion) return value.conversion.sourceUnchecked === true;
   if (value.constantValue === undefined) return false;
@@ -1031,7 +1044,8 @@ export class CsharpConstructorArguments {
       if (!declaration || unreadableBranchVariable(declaration)) return unknown;
     } else if (node.type === 'cast_expression') {
       const source = node.childForFieldName('value');
-      if (!source || !this.branchValue(source, depth + 1).type) return unknown;
+      const value = source && this.branchValue(source, depth + 1);
+      if (!value || !(value.type || unboxedNumericCast(value))) return unknown;
     } else if (!branchTokens.has(node.type)) {
       return unknown;
     }
@@ -1052,6 +1066,7 @@ export class CsharpConstructorArguments {
       }
     }
     const value = this.branchValue(inner, depth + 1);
+    if (unboxedNumericCast(value)) return value;
     // Checked user-defined conversions can select a different operator.
     return value.type || value.invalidReason || value.conversion?.sourceUnchecked ? value : unknown;
   }

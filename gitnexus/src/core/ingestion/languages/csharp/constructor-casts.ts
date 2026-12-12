@@ -140,8 +140,20 @@ export function castArgument(
       };
   }
   let type = castOperand(source, context);
+  // An unboxed number is a run-time value even if the box held a literal.
+  // A later narrowing conversion can throw without changing the chosen overload.
+  const runtime = conversion.sourceVariable || type.category === 'reference';
   for (const [index, step] of conversion.steps.entries()) {
     const target = castOperand(step.target, context);
+    if (
+      runtime &&
+      !step.conditional &&
+      numericOrEnum(type) &&
+      numericOrEnum(target.underlying ?? target)
+    ) {
+      type = target;
+      continue;
+    }
     const match = castMatch(
       type,
       target,

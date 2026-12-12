@@ -91,6 +91,29 @@ namespace Matrix;
 public class Overflow {
     public object Invalid() => new Number((int)Large.Max);
 }`,
+    'Boxed.cs': `using static Boxed.Targets;
+namespace Boxed;
+public static class Targets {
+    public class Pick {
+        public Pick(object value) {}
+        public Pick(decimal value) {}
+        public Pick(float value) {}
+        public Pick(byte value) {}
+    }
+}
+public class Chain {
+    public object ToDecimal(object value) => new Pick((decimal)(float)(object)value);
+    public object ToFloat(object value) => new Pick((float)(decimal)value);
+    public object ToByte(object value) => new Pick((byte)(int)value);
+    public object Checked(object value) => new Pick(checked((byte)(int)value));
+}`,
+    'InvalidChain.cs': `using static Boxed.Targets;
+namespace Boxed;
+public class InvalidChain {
+    public object Invalid(object value) => new Pick((decimal)(bool)value);
+    public object OutOfRange() => new Pick((decimal)(float)1e32f);
+    public object BadInner(object value) => new Pick((decimal)(float)(string)value);
+}`,
   });
 
   it.each([
@@ -111,4 +134,22 @@ public class Overflow {
   it('does not assume an enum member fits in a narrower target', () => {
     expect(calls.targetsOf('Method:Overflow.cs:Overflow.Invalid#0')).toEqual([]);
   });
+
+  it.each([
+    ['ToDecimal', 'decimal'],
+    ['ToFloat', 'float'],
+    ['ToByte', 'byte'],
+    ['Checked', 'byte'],
+  ])('uses the numeric conversion after unboxing in %s', (method, parameter) => {
+    expect(calls.targetsOf(`Method:Boxed.cs:Chain.${method}#1`)).toEqual([
+      `Constructor:Boxed.cs:Pick.Pick#1~${parameter}`,
+    ]);
+  });
+
+  it.each(['Invalid#1', 'OutOfRange#0', 'BadInner#1'])(
+    'declines invalid numeric chains in %s',
+    (method) => {
+      expect(calls.targetsOf(`Method:InvalidChain.cs:InvalidChain.${method}`)).toEqual([]);
+    },
+  );
 });
