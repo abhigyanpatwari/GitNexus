@@ -17,8 +17,7 @@ evidence before relying on it.
 ### Codex (user-level install)
 
 ```
-mkdir -p ~/.agents/skills/gitnexus-work
-cp -R .claude/skills/gitnexus-work/. ~/.agents/skills/gitnexus-work/
+cp -r .claude/skills/gitnexus-work ~/.agents/skills/gitnexus-work
 ```
 
 Optionally, for an explicit slash command, create
@@ -32,12 +31,10 @@ argument-hint: <plan path, or blank for the newest plan>
 
 Use the gitnexus-work skill for: $ARGUMENTS
 
-Read the first skill file that exists, in order:
-`.agents/skills/gitnexus-work/SKILL.md` (repo),
-`.claude/skills/gitnexus-work/SKILL.md` (repo), then
-`~/.agents/skills/gitnexus-work/SKILL.md` (user install).
-Follow its phases in order. This skill edits code; honor its
-impact-before-edit and detect_changes-before-commit rules without exception.
+Read `~/.agents/skills/gitnexus-work/SKILL.md` (prefer the repo copy at
+`.claude/skills/gitnexus-work/SKILL.md` when present) and follow its phases in
+order. This skill edits code; honor its impact-before-edit and
+detect_changes-before-commit rules without exception.
 ```
 
 ## Contract with gitnexus-plan

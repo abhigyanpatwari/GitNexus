@@ -18,8 +18,7 @@ findings, then a final report. It never pushes or opens a PR on its own.
 ### Codex (user-level install)
 
 ```
-mkdir -p ~/.agents/skills/gitnexus-lfg
-cp -R .claude/skills/gitnexus-lfg/. ~/.agents/skills/gitnexus-lfg/
+cp -r .claude/skills/gitnexus-lfg ~/.agents/skills/gitnexus-lfg
 ```
 
 Optionally, for an explicit slash command, create
@@ -32,21 +31,19 @@ argument-hint: <task description or plan path>
 ---
 Use the gitnexus-lfg skill for: $ARGUMENTS
 
-Read the first skill file that exists, in order:
-`.agents/skills/gitnexus-lfg/SKILL.md` (repo),
-`.claude/skills/gitnexus-lfg/SKILL.md` (repo), then
-`~/.agents/skills/gitnexus-lfg/SKILL.md` (user install).
-Follow its lanes in order, invoking the real gitnexus-plan / gitnexus-work /
-gitnexus-review skills for each lane. Stop at the plan gate for the user's choice.
+Read `~/.agents/skills/gitnexus-lfg/SKILL.md` (prefer the repo copy at
+`.claude/skills/gitnexus-lfg/SKILL.md` when present) and follow its lanes in
+order, invoking the real gitnexus-plan / gitnexus-work / gitnexus-review
+skills for each lane. Stop at the plan gate for the user's choice.
 ```
 
 ## The three lanes
 
 | Lane | Skill | Gate |
 |------|-------|------|
-| Plan | `gitnexus-plan` (repo `.agents/` → repo `.claude/` → `~/.agents/`) | Depth asked up front; blocking gate: proceed / stop |
-| Work | `gitnexus-work` (repo `.agents/` → repo `.claude/` → `~/.agents/`) | Structural drift routes back to the plan gate |
-| Review | `gitnexus-review` (repo `.agents/` → repo `.claude/` → `~/.agents/`) | One fix cycle max, then report |
+| Plan | `gitnexus-plan` (`.claude/skills/gitnexus-plan/`) | Depth asked up front; blocking gate: proceed / stop |
+| Work | `gitnexus-work` (`.claude/skills/gitnexus-work/`) | Structural drift routes back to the plan gate |
+| Review | `gitnexus-review` (`.claude/skills/gitnexus-review/`) | One fix cycle max, then report |
 
 ## Threshold governance (maintainers)
 

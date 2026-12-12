@@ -27,7 +27,7 @@ For any task involving code understanding, debugging, impact analysis, or refact
 | Trace bugs / "Why is X failing?"             | `gitnexus-debugging`         |
 | Rename / extract / split / refactor          | `gitnexus-refactoring`       |
 | Tools, resources, schema reference           | `gitnexus-guide` (this file) |
-| Index, status, clean/remove, wiki, group CLI | `gitnexus-cli`               |
+| Index, status, clean, wiki CLI commands      | `gitnexus-cli`               |
 
 ## Tools Reference
 
@@ -50,20 +50,6 @@ For any task involving code understanding, debugging, impact analysis, or refact
 | `group_list`     | List configured multi-repo groups, or one group's config                 |
 | `group_sync`     | Rebuild a group's Contract Registry (cross-repo HTTP contract links); run after `group.yaml` changes or member re-index |
 | `list_repos`     | Discover indexed repos (paginated — `limit`/`offset`)                    |
-| `read_file`      | Read a source file from an indexed checkout (respects content retention) |
-| `grep`           | Search indexed source text (respects content retention)                  |
-| `refresh_index`  | Opt-in index-only refresh (`GITNEXUS_MCP_ENABLE_REFRESH=1` on local `gitnexus mcp`); absent from the default catalog and never exposed by `gitnexus serve` |
-
-### Side effects (mutating / publishing tools)
-
-Most tools above are read-only. Treat these as mutations or publication — confirm intent and repository identity first:
-
-| Tool / path | Side effect |
-| --- | --- |
-| `group_sync` | Usually **writes/replaces** the group's `contracts.json` (and related artifacts such as `bridge.lbug`) under `~/.gitnexus/groups/`. |
-| `rename` with `dry_run: false` | **Writes** source files using the reviewed preview `plan_token`; never apply without reviewing the preview. |
-| `refresh_index` | Opt-in only (`GITNEXUS_MCP_ENABLE_REFRESH=1` on local MCP). Default `dry_run` is **false** (writes index storage). Call `dry_run: true` first. Index-only — does not regenerate AGENTS/CLAUDE/skills. Not available via `gitnexus serve`. |
-| CLI `analyze` / `clean` / `remove` / `wiki` | See `gitnexus-cli` — analyze writes index + generated context; clean/remove delete storage and unregister; wiki writes under index storage and may publish a public gist (`--gist` or interactive default-Yes). |
 
 ### Choose a focused response
 
@@ -93,10 +79,9 @@ ranking, traversal, source retention or the bounded candidate/reference windows.
 Filters add `response_filter` with the selection and omitted fields/categories.
 Warnings, ambiguity, staleness and completeness metadata always remain. An empty
 filtered view is not proof of absence. Omit filters to expand, and never waive
-impact checks because a selected category is empty. `maxTokens` trims list items
-and reports them in `trimmedForBudget`; it is not pagination. Prefer these filters,
-small result counts, and source/chain expansion for a selected symbol rather than a
-large search result.
+impact checks because a selected category is empty. `maxTokens` is a byte cutoff,
+not pagination: it can cut JSON. Prefer these filters, small result counts, and
+source/chain expansion for a selected symbol rather than a large search result.
 Stop once enough evidence answers the question; do not run every tool by default.
 
 ### Paginating `list_repos`
@@ -205,29 +190,22 @@ A repo indexed without `--pdg` returns a "no PDG layer" note (or "status unknown
 - Disambiguate common names with `from_uid`/`to_uid` (zero-ambiguity) or `from_file`/`to_file`; an ambiguous name returns ranked candidates.
 - `maxDepth` (default 10, max 30) bounds the search; `includeTests` (default false) lets the traversal pass through test-file symbols.
 
-Returns ordered `hops` (each `{ name, filePath, startLine }`) and an aligned `edges[]` of `{ relType, confidence }`, so call hops and containment (`HAS_METHOD`) hops stay distinguishable. Every result carries a `status`: `ok` / `no_path` / `ambiguous` / `not_found` / `error`.
-
-For a single-repository `no_path` result, `furthest` is the last node discovered at the deepest level reached, or `null` if no node beyond the source was discovered. If `truncated: true`, a path may still exist. The `suggestion` distinguishes a depth limit with an unexplored frontier from a traversal cap. Without that flag, the search exhausted the reachable nodes under the selected trace settings.
+Returns ordered `hops` (each `{ name, filePath, startLine }`) and an aligned `edges[]` of `{ relType, confidence }`, so call hops and containment (`HAS_METHOD`) hops stay distinguishable. When no path exists it reports the **furthest** reachable node (where the chain breaks) and sets `truncated: true` if a traversal cap was hit first. Every result carries a `status`: `ok` / `no_path` / `ambiguous` / `not_found` / `error`.
 
 Cross-repo (experimental): pass `repo: "@groupName"` to trace across a group's member repos — the path may cross **one** `ContractLink` boundary (reported as a `CONTRACT_LINK` hop with the bridged contract in `crossings[]`). Omit `to` entirely to follow `from`'s outgoing HTTP call to whatever provider endpoint it lands on. Groups are configured via `group_list` / `group_sync`.
 
 ## Resources Reference
 
-Lightweight reads (~100-500 tokens) for navigation. This table matches the MCP
-resource definitions and templates exposed by the running server:
+Lightweight reads (~100-500 tokens) for navigation:
 
 | Resource                                       | Content                                   |
 | ---------------------------------------------- | ----------------------------------------- |
-| `gitnexus://repos`                             | All indexed repositories (discover first) |
-| `gitnexus://setup`                             | Setup / AGENTS guidance for indexed repos |
-| `gitnexus://repo/{name}/context`               | Stats, staleness check, available tools   |
+| `gitnexus://repo/{name}/context`               | Stats, staleness check                    |
 | `gitnexus://repo/{name}/clusters`              | All functional areas with cohesion scores |
 | `gitnexus://repo/{name}/cluster/{clusterName}` | Area members                              |
 | `gitnexus://repo/{name}/processes`             | All execution flows                       |
 | `gitnexus://repo/{name}/process/{processName}` | Step-by-step trace                        |
 | `gitnexus://repo/{name}/schema`                | Graph schema for Cypher                   |
-| `gitnexus://group/{name}/contracts`            | Group contract registry (optional query: type, repo, unmatchedOnly) |
-| `gitnexus://group/{name}/status`               | Per-member index / contract staleness     |
 
 ## Graph Schema
 

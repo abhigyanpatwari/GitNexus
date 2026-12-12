@@ -80,31 +80,6 @@ for (const group of ['dependencies', 'devDependencies', 'optionalDependencies'])
   });
 }
 
-test('Linux ARM64 prepares corrected grammar prebuilds before dependency hooks', (t) => {
-  const f = fixture(t);
-  fs.mkdirSync(path.join(f.root, 'scripts'));
-  fs.writeFileSync(path.join(f.root, 'scripts/prepare-tree-sitter-bundle.cjs'), '// fixture');
-  const runtime = {
-    version: 'v22.23.3',
-    versions: { modules: '127' },
-    platform: 'linux',
-    arch: 'arm64',
-  };
-  const commands = [];
-  const run = (_, args) => {
-    commands.push(args);
-    if (args[0] === 'ci') f.run();
-  };
-  assert.equal(ensureDependencies(f.root, { run, runtime }), true);
-  assert.equal(ensureDependencies(f.root, { run, runtime }), false);
-  assert.deepEqual(commands, [
-    ['ci', '--ignore-scripts'],
-    ['run', 'postinstall'],
-    ['rebuild'],
-    ['run', 'prepare'],
-  ]);
-});
-
 test('tracked native source and installer edits invalidate reuse', (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.root, 'scripts'));
@@ -221,27 +196,11 @@ test('changing optional-grammar policy invalidates the core install receipt', (t
 
 test('cached lifecycle restores real Husky and rebuilds changed sources', (t) => {
   const f = fixture(t);
-  const packages = [
-    ['workspace', f.root, { prepare: 'node lifecycle.cjs prepare' }],
-    ['gitnexus', path.join(f.root, 'gitnexus'), { build: 'node ../lifecycle.cjs build' }],
-    ['gitnexus-web', path.join(f.root, 'gitnexus-web'), {}],
-    [
-      'gitnexus-shared',
-      path.join(f.root, 'gitnexus-shared'),
-      { build: 'node ../lifecycle.cjs build' },
-    ],
-  ];
-  for (const [name, directory, scripts] of packages) {
-    fs.mkdirSync(directory, { recursive: true });
-    const identity = { name, version: '1.0.0' };
-    fs.writeFileSync(
-      path.join(directory, 'package.json'),
-      JSON.stringify({ ...identity, scripts }),
-    );
-    fs.writeFileSync(
-      path.join(directory, 'package-lock.json'),
-      JSON.stringify({ ...identity, lockfileVersion: 3, packages: { '': identity } }),
-    );
+  fs.writeFileSync(path.join(f.root, 'package.json'), '{}');
+  for (const name of ['gitnexus', 'gitnexus-web', 'gitnexus-shared']) {
+    fs.mkdirSync(path.join(f.root, name));
+    fs.writeFileSync(path.join(f.root, name, 'package.json'), '{}');
+    fs.writeFileSync(path.join(f.root, name, 'package-lock.json'), '{}');
   }
   fs.mkdirSync(path.join(f.root, '.husky'));
   fs.writeFileSync(path.join(f.root, '.husky/pre-commit'), 'exit 0\n');
@@ -256,21 +215,23 @@ test('cached lifecycle restores real Husky and rebuilds changed sources', (t) =>
     GIT_CONFIG_COUNT: '0',
     GITNEXUS_FORCE_DEPS: '0',
     GITNEXUS_DEV_UI: '0',
-    npm_config_audit: 'false',
   };
   for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'])
     delete env[key];
   execFileSync('git', ['init', '-q'], { cwd: f.root, env });
   const husky = path.resolve(__dirname, '../node_modules/husky/bin.js');
-  fs.writeFileSync(path.join(f.root, 'npm'), '#!/bin/sh\nexit 86\n', { mode: 0o755 });
   fs.writeFileSync(
-    path.join(f.root, 'lifecycle.cjs'),
-    `const fs = require('node:fs');
+    path.join(f.root, 'npm'),
+    `#!${process.execPath}
+const fs = require('node:fs');
 const path = require('node:path');
-const action = process.argv[2];
-fs.appendFileSync(path.join(__dirname, 'calls'), path.basename(process.cwd()) + ':' + action + '\\n');
-if (action === 'prepare') require('node:child_process').execFileSync(process.execPath, [${JSON.stringify(husky)}], { stdio: 'inherit' });
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('10.9.2'); process.exit(0); }
+fs.appendFileSync(${JSON.stringify(path.join(f.root, 'calls'))}, path.basename(process.cwd()) + ':' + args.join(' ') + '\\n');
+if (args[0] === 'ci') fs.mkdirSync('node_modules', { recursive: true });
+if (args.join(' ') === 'run prepare') require('node:child_process').execFileSync(process.execPath, [${JSON.stringify(husky)}], { stdio: 'inherit' });
 `,
+    { mode: 0o755 },
   );
   const invoke = () => {
     const result = spawnSync(process.execPath, [path.join(__dirname, 'dependencies.cjs'), f.root], {
@@ -280,14 +241,12 @@ if (action === 'prepare') require('node:child_process').execFileSync(process.exe
     assert.equal(result.status, 0, result.stderr);
   };
   invoke();
-  const cachedFile = path.join(f.root, 'gitnexus/node_modules/cached');
-  fs.writeFileSync(cachedFile, '');
   fs.rmSync(path.join(f.root, '.husky/_'), { recursive: true });
   fs.writeFileSync(path.join(f.root, 'calls'), '');
   invoke();
   const calls = fs.readFileSync(path.join(f.root, 'calls'), 'utf8');
-  assert.ok(fs.existsSync(cachedFile));
-  assert.match(calls, /:prepare/);
-  assert.match(calls, /gitnexus:build/);
+  assert.doesNotMatch(calls, /:ci/);
+  assert.match(calls, /:run prepare/);
+  assert.match(calls, /gitnexus:run build/);
   assert.ok(fs.existsSync(path.join(f.root, '.husky/_/pre-commit')));
 });

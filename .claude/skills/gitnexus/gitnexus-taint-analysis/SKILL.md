@@ -116,32 +116,14 @@ some FP from merging; the bigger FN sources are unmodeled features (below).
 The largest is **closures/callbacks** (`arr.forEach(() => sink(y))`) — taint
 into a callback is dropped without per-library models (true of CodeQL's JS libs
 too). Also deferred: field/property flows (`obj.x = taint; sink(obj.y)`),
-field-sensitive access paths, guard-style sanitizers beyond the barrier guards
-below, implicit/control-dependence flows, promise/async-await threading, and
-**destructured/rest params before a tainted simple param** (the summary port
-index is the binding ordinal, not the formal arg position — needs a
-formal-param index threaded from the worker
+field-sensitive access paths, guard-style sanitizers, implicit/control-dependence
+flows, promise/async-await threading, and **destructured/rest params before a
+tainted simple param** (the summary port index is the binding ordinal, not the
+formal arg position — needs a formal-param index threaded from the worker
 `BindingEntry`). The interprocedural join is also context-insensitive: when one
 caller invokes two distinct **same-named callees**, a flow into one
 over-attributes to both (sound — over-report, never a missed flow). Absence of a
 finding is NOT proof of safety.
-
-**Barrier guards:** a command- or SQL-injection finding is suppressed when the
-sink sits on the validated branch of a simple validator call
-(`if (!isValidHostName(x)) return; exec(x)`; no `||`/`&&`/`??`) whose first
-argument is the sink's value (`x`, or one property such as `req.body`), and that
-value is neither reassigned nor passed through another call before the sink.
-The callee must be named `isValid*`/`validate*`/`validX` and resolve to one repo
-function (same file, or a unique named, aliased or namespace import) whose whole
-body is `return /^[…]+(?![\s\S])/i.test(param0)` (`$` does not count), with a
-class inside the sink kind's safe set: `[A-Za-z0-9._-]` for commands, digits
-for SQL. Name-only, unresolved, external, async, method and member-receiver
-validators never suppress, nor do shadowed ones (a same-named param, local,
-catch or nested function in the caller or an enclosing function). If an
-expected finding is missing, find the guard before calling the code safe: each
-suppression leaves a `SANITIZES` edge (cypher) from the guard's block to the
-sink's. A guard covers only its sink kind, and no finding is still not proof of
-safety. Code: `taint/barrier-guards.ts`, `taint/barrier-alphabet.ts`.
 
 ## GitNexus-specific gotchas
 

@@ -318,17 +318,9 @@ claude plugin test .devcontainer/agent-assets/side-panels
 
 Claude Code, Codex, and Cursor install the latest available release at image build time using their official shell installers. Rebuild without the Docker cache to refresh those image layers. Bun's version is pinned by `BUN_VERSION` in `.devcontainer/devcontainer.json` `build.args`; the Node base image is pinned by digest in the Dockerfile.
 
-The Dockerfile checks the four installer scripts against pinned SHA-256 hashes before running them. If an upstream script changes, review the new script from the official HTTPS URL before updating its hash.
-
 Codex uses the [official standalone installer](https://developers.openai.com/codex/cli/) (`curl -fsSL https://chatgpt.com/codex/install.sh | sh`) rather than npm. The build runs it non-interactively and checks `codex --version`. Its native packages normally live under `~/.codex/packages/standalone`, inside the persistent config volume. The image keeps a package seed outside that mount; `post-create.sh` restores it when Codex cannot run, including when rebuilding with a config volume created by the previous npm-based image. A working standalone release already in the volume is kept. This avoids another download during setup and leaves credentials, configuration, and sessions intact.
 
 ## Troubleshooting
-
-If an installer fails with `curl: (60) SSL certificate problem`, make sure the
-host VS Code process has `NODE_EXTRA_CA_CERTS` set to the path of your trusted
-PEM CA bundle. Restart VS Code if you changed its environment, then run
-**Dev Containers: Rebuild Container**. BuildKit mounts the bundle only during
-the download steps, which keep TLS verification enabled.
 
 If a native addon fails with `GLIBCXX_3.4.31 not found`, run **Dev Containers:
 Rebuild Container** after updating this checkout. The image uses Debian 13

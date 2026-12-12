@@ -12,15 +12,11 @@
   "build": {
     "dockerfile": "Dockerfile",
     "context": ".",
-    // Forward the host Node CA file to BuildKit when configured. With no
-    // path, the environment-backed secret is empty and the image defaults apply.
-    "options": [
-      "--secret",
-      "id=NODE_EXTRA_CA_CERTS,src=${localEnv:NODE_EXTRA_CA_CERTS:,env=NODE_EXTRA_CA_CERTS}"
-    ],
     "args": {
-      // Bun: pinned by version. The verified bun.sh installer accepts
-      // the release tag as its first positional argument.
+      // Bun: pinned by version. Installed by the official bun.sh/install
+      // script, which accepts the release tag as its first positional arg
+      // (`bash -s bun-vX.Y.Z`). UNLIKE Cursor, the install path runs an
+      // unverified remote script — chosen at request time for simplicity.
       // To bump: pick a tag from github.com/oven-sh/bun/releases and update
       // this value.
       "BUN_VERSION": "1.3.14",
