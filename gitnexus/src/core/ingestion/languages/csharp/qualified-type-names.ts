@@ -512,7 +512,7 @@ class CsharpConstructorNames {
     start: NameScope,
     parameters?: ReadonlyMap<string, ScopedTypeParameter>,
   ): string | undefined {
-    const arg = /^.+<([^<>,]+)>$/u.exec(raw)?.[1];
+    const arg = /^.+<([^<>,]+)>$/u.exec(raw)?.[1].trim();
     if (!arg || this.unknownMembership) return undefined;
     const owners = this.ownersOf(start.file);
     if (!owners?.length) return undefined;
@@ -1114,6 +1114,10 @@ function listParametersAt(
   return scopes.get(id);
 }
 
+export function couldBeFrameworkList(type: string): boolean {
+  return /(?:^|[.:])@?List\s*</u.test(type);
+}
+
 export function frameworkListElement(
   raw: string,
   file: ParsedFile,
@@ -1121,7 +1125,7 @@ export function frameworkListElement(
   files: readonly ParsedFile[],
   config: unknown,
 ): string | undefined {
-  if (!/(?:^|[.:])@?List</u.test(raw)) return undefined;
+  if (!couldBeFrameworkList(raw)) return undefined;
   const scope = csharpNameScopes(file).get(id);
   return scope && namesFor(files, config).listElement(raw, scope, listParametersAt(file, id));
 }

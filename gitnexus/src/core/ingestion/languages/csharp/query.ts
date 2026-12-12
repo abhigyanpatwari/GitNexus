@@ -96,9 +96,8 @@ const CSHARP_SCOPE_QUERY = `
 ;; capture nothing on exactly the three most common declarations. The unnamed
 ;; form matches all four.
 ;;
-;; A \`where T : IRepo\` constraint is a SEPARATE sibling clause
-;; (\`type_parameter_constraints_clause\`) and is deliberately not read here — the
-;; bound stays absent for C#, which reads as "unknown", the safe direction.
+;; A \`where T : IRepo\` constraint is a sibling of the parameter list.
+;; captures.ts joins single nominal bounds to the scope that declares them.
 (class_declaration
   name: (identifier) @declaration.name
   (type_parameter_list)? @declaration.type-parameters) @declaration.class

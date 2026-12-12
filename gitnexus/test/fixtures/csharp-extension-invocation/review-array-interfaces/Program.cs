@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using Generic = System.Collections.Generic;
 
+public class Custom { }
 public static class Extensions {
+    public static string SelectArray(this Custom[] xs) => "custom";
     public static string Nested(this IEnumerable<string>[] xs) => "nested";
     public static string Sequence(this IEnumerable<object> xs) => "sequence";
     public static string Same(this Generic.IReadOnlyList<int> xs) => "read";
@@ -14,6 +16,7 @@ public static class Extensions {
     public static string CopyTo(this int[] xs, int[] array, int index) => "extension";
 }
 public static class Fallback {
+    public static string SelectArray(this object xs) => "fallback";
     public static string Nested(this object xs) => "fallback";
     public static string Sequence(this object xs) => "object";
 }
@@ -30,5 +33,10 @@ public static class Calls {
     public static object TwoIndices(int[,] xs) => xs.GetValue(index2: 0, index1: 0);
     public static string Label(int[] xs) => xs.GetValue(label: "first");
     public static void Assign(int[] xs) => xs.SetValue(index: 0, value: 42);
+    public static void EscapedAssign(int[] xs) => xs.SetValue(@index: 0, @value: 43);
+    public static object EscapedRead(int[,] xs) => xs.GetValue(@index2: 0, @index1: 0);
+    public static string PrimitiveArray(int[] xs) => xs.SelectArray();
+    public static string NullableArray(int?[] xs) => xs.SelectArray();
+    public static string CustomArray(Custom[] xs) => xs.SelectArray();
     public static void Copy(int[] xs, int[] other) => xs.CopyTo(other, 0);
 }

@@ -1088,6 +1088,138 @@ const DEEP_PROGRAM = [
   `public class DeepCall { public int Repeat(Depth${DEPTH - 1} x) => x.Mark() + x.Mark() + x.Mark() + x.Mark(); }`,
 ].join('\n');
 
+const ORDINARY_OVERLOADS = `public sealed class Rate {
+ public static implicit operator Rate(uint n) => new Rate();
+ public static implicit operator long(Rate n) => 0;
+}
+public class Host {
+ public string Pick(int a) => "int";
+ public string Pick(string a) => "string";
+ public string Label(int a,string b) => "a b";
+ public string Label(string b,int a) => "b a";
+ public string Pair(int a,string b) => "int-string";
+ public string Pair(string a,int b) => "string-int";
+ public static string From(int key) => "int";
+ public static string From(string key) => "string";
+ public string Rank(int @value) => "int";
+ public string Rank(long value) => "long";
+ public string Convert(Rate a,object b) => "rate";
+ public string Convert(uint a,bool b) => "bool";
+ public string Widen(Rate x) => "rate";
+ public string Widen(long x) => "long";
+}
+public class Cases {
+ public static string Named(Host h) => h.Pick(a: 42);
+ public static string NamedChar(Host h) => h.Pick(a: "a");
+ public static string Reordered(Host h) => h.Pair(b: "x", a: 1);
+ public static string Invalid(Host h) => h.Pick(b: 42);
+ public static string Ambiguous(Host h) => h.Label(a: 1, b: "x");
+ public static string ViaClass(Host h) => h.Convert(5U, 7);
+ public static string ChooseClass(Host h) => h.Widen(5U);
+ public static string Static() => Host.From(key: "text");
+ public static string Exact(Host h) => h.Rank(value: 1);
+ public static string Escaped(Host h) => h.Pick(@a: "text");
+ public static string Mixed(Host h) => h.Pair(1, b: "str");
+ public static string Duplicate(Host h) => h.Pair(a: 1, a: "str");
+ public static string BadOrder(Host h) => h.Pair(b: "str", 1);
+ public static string WrongStatic() => Local(a: "text");
+ public string Local(int a) => "int";
+ public string Local(string a) => "string";
+ public string Unqualified() => Local(a: "text");
+}`;
+
+describeCsharp('C# ordinary overloads alongside extension lookup', () => {
+  const result = useFixture('csharp-ordinary-named', { 'Input.cs': ORDINARY_OVERLOADS });
+  const targets = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller)
+      .map((edge) => edge.rel.targetId);
+
+  it.each([
+    ['Named', 'Host.Pick#1~int'],
+    ['NamedChar', 'Host.Pick#1~string'],
+    ['Escaped', 'Host.Pick#1~string'],
+    ['Reordered', 'Host.Pair#2~int,string'],
+    ['Mixed', 'Host.Pair#2~int,string'],
+    ['Unqualified', 'Cases.Local#1~string'],
+    ['Static', 'Host.From#1~string'],
+    ['Exact', 'Host.Rank#1~int'],
+    ['ViaClass', 'Host.Convert#2~Rate,object'],
+    ['ChooseClass', 'Host.Widen#1~Rate'],
+  ])('links %s to its chosen declaration', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:Input.cs:${target}`]);
+  });
+
+  it.each(['Invalid', 'Ambiguous', 'Duplicate', 'BadOrder', 'WrongStatic'])(
+    'withholds a target for %s',
+    (caller) => expect(targets(caller)).toEqual([]),
+  );
+});
+
+const ACCESS_AND_BOUNDS = `public class Host {
+ internal static string Pick(int value) => "internal-int";
+ internal static string Pick(string value) => "internal-string";
+ protected static string Format(int value) => "protected-int";
+ protected static string Format(string value) => "protected-string";
+ private static string Secret(string value) => "private-string";
+ private static string Secret(int value) => "private-int";
+ public class Nested {
+  public static string NestedPrivate() => Host.Secret(value: "s");
+ }
+}
+public class Derived : Host {
+ public static string ProtectedCall() => Host.Format(value: "s");
+}
+public class Calls {
+ public static string InternalCall() => Host.Pick(value: 1);
+ public static string ByMethod<T>(R r,T x) where T : Bound => r.Use(x);
+ public static string ByInterface<U>(R r,U x) where U : IRole => r.Require(x);
+}
+public class Box<T> where T : Bound {
+ public string ByClass(R r,T x) => r.Use(x);
+}
+public class T : Bound {}
+public class Bound {}
+public interface IRole {}
+public sealed class Item : Bound, IRole {}
+public class R {}
+public static class Extensions {
+ public static string Use(this R r, Bound other) => "bound";
+ public static string Require(this R r, IRole other) => "role";
+}
+public class Controls {
+ public string Unconstrained<T>(R r, T x) => r.Use(x);
+ public string Inaccessible() => Host.Secret(value: 1);
+ public string NotDerived() => Host.Format(value: "s");
+}
+public class Wrong<T> {
+ public string ByShadow(R r,T x) => r.Use(x);
+}`;
+
+describeCsharp('C# accessible static overloads and type parameter bounds', () => {
+  const result = useFixture('csharp-access-and-bounds', { 'Input.cs': ACCESS_AND_BOUNDS });
+  const targets = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller)
+      .map((edge) => edge.rel.targetId);
+
+  it.each([
+    ['InternalCall', 'Host.Pick#1~int'],
+    ['ProtectedCall', 'Host.Format#1~string'],
+    ['NestedPrivate', 'Host.Secret#1~string'],
+    ['ByMethod', 'Extensions.Use#2'],
+    ['ByClass', 'Extensions.Use#2'],
+    ['ByInterface', 'Extensions.Require#2'],
+  ])('binds %s to the applicable declaration', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:Input.cs:${target}`]);
+  });
+
+  it.each(['Unconstrained', 'ByShadow', 'Inaccessible', 'NotDerived'])(
+    'leaves %s unresolved',
+    (caller) => expect(targets(caller)).toEqual([]),
+  );
+});
+
 describeCsharp('C# extension lookup cost', () => {
   let lookups = 0;
   let copiedAncestors = 0;

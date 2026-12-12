@@ -21,6 +21,7 @@ import {
   type InvocationFacts,
 } from './binding-facts.js';
 import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
+import { canonicalName } from './identifiers.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
 import { expressionEvidence, type ExpressionEvidence } from './expression-evidence.js';
@@ -381,7 +382,7 @@ export function recordExtensionCall(
     if (!value.type && expr) value.evidence = expressionEvidence(expr);
     if (expr?.type === 'array_creation_expression' && value.evidence?.type)
       value.type = value.evidence.type;
-    if (label) value.name = label.text;
+    if (label) value.name = canonicalName(label.text);
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
     const variable = argumentVariable(expr);

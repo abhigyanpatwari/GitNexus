@@ -62,6 +62,7 @@ import {
   resolveCsharpExtensionMember,
   selectCsharpExtensionReceiver,
 } from './extension-methods.js';
+import { resolveCsharpNamedCall } from './invocation-members.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -181,7 +182,9 @@ const csharpScopeResolver: ScopeResolver = {
   resolveReceiverMember: (owner, name, site, scopes, model) =>
     rejectConstructedTypeConstraint(owner, site, scopes) ??
     resolveCsharpExtensionMember(owner, name, site, scopes, model),
-  resolveUnqualifiedCall: rejectCsharpUnqualifiedArguments,
+  resolveUnqualifiedCall: (site, scopes, model) =>
+    rejectCsharpUnqualifiedArguments(site, scopes, model) ??
+    resolveCsharpNamedCall(site, scopes, model),
   resolveDeclaredReceiverMember: resolveCsharpArrayMember,
   selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,

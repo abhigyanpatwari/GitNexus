@@ -27,7 +27,13 @@ import {
 } from './qualified-type-names.js';
 
 type Location = { file: ParsedFile; scope: ScopeId };
-type Value = { type: string; location: Location; staticReceiver?: true; integer?: string };
+type Value = {
+  type: string;
+  location: Location;
+  staticReceiver?: true;
+  integer?: string;
+  isConstant?: true;
+};
 type Declaration = { def: SymbolDefinition; location: Location; info?: MemberType };
 
 function canonicalSimpleName(qualifiedName: string): string {
@@ -231,7 +237,12 @@ class MemberResults {
         this.applicable(def, location, expr, at),
     );
     return visible && this.stableType(type, first.location)
-      ? { type, location: first.location, integer: first.info?.integer }
+      ? {
+          type,
+          location: first.location,
+          integer: first.info?.integer,
+          isConstant: first.info?.isConstant,
+        }
       : undefined;
   }
 
@@ -342,7 +353,8 @@ function enrichSite(
     const classification = fromMember(i) ? 'none' : 'unknown';
     return {
       base,
-      cv: integer ? 'const' : classification,
+      // The declared type can be certain even when the initializer cannot be folded.
+      cv: resolved[i]?.isConstant ? 'const' : classification,
       indirection: 'value',
       pointerDepth: 0,
       ...(integer && { integer }),

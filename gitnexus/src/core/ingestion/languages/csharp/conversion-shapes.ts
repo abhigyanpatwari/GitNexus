@@ -6,7 +6,11 @@ import type {
   SymbolDefinition,
 } from 'gitnexus-shared';
 import { recordedCallArguments, type collectExtensionFacts } from './extension-facts.js';
-import { frameworkListElement, OPEN_LIST_ELEMENT } from './qualified-type-names.js';
+import {
+  couldBeFrameworkList,
+  frameworkListElement,
+  OPEN_LIST_ELEMENT,
+} from './qualified-type-names.js';
 
 const FRAMEWORK_LIST = 'System.Collections.Generic.List`1';
 
@@ -23,7 +27,7 @@ export function frameworkListRank(
 ): number | null | undefined {
   if (source?.base !== FRAMEWORK_LIST) return formal?.base === FRAMEWORK_LIST ? null : undefined;
   if (target === 'object' || target === 'object?') return 14;
-  if (formal?.base !== FRAMEWORK_LIST) return /(?:^|[.:])@?List</u.test(target) ? null : undefined;
+  if (formal?.base !== FRAMEWORK_LIST) return couldBeFrameworkList(target) ? null : undefined;
   const element = formal.templateArguments?.[0];
   if (source.templateArguments?.[0] === element) return 0;
   // An open formal can depend on method inference or the receiver's type arguments.

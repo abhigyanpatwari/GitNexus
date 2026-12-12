@@ -46,7 +46,11 @@ import {
   type Fit,
 } from './extension-applicability.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { hasScalarOverload, lookupInvocationMember } from './invocation-members.js';
+import {
+  hasScalarOverload,
+  lookupInvocationMember,
+  namedStaticMethod,
+} from './invocation-members.js';
 import {
   canConvertNumeric,
   compareNumericTargets,
@@ -1134,8 +1138,8 @@ export const resolveCsharpArrayMember: NonNullable<
   });
 };
 
-// The shared ranker loses nullability, integer magnitude and user-defined
-// conversions. Keep those comparisons here even without an extension.
+// Keep parameter names, nullability, literal magnitude and user-defined
+// conversions available even when there is no extension with this name.
 function needsArgumentRanking(
   args: readonly ExtensionArgument[] | undefined,
   owner: SymbolDefinition,
@@ -1145,6 +1149,10 @@ function needsArgumentRanking(
 ): boolean {
   if (!args?.length) return false;
   const methods = model.methods.lookupAllByOwner(owner.nodeId, name);
+  // A single method on a constructed receiver needs its type arguments
+  // substituted by ordinaryArgumentRefusal, including for a named argument.
+  if (methods.length === 1 && owner.typeParameters?.length) return false;
+  if (args.some((arg) => arg.name)) return true;
   if (methods.length < 2) return false;
   if (args.length === 1 && (args[0].type === 'null' || args[0].integer !== undefined)) return true;
   return hasScalarOverload(methods, args, scopes);
@@ -1183,7 +1191,10 @@ export function resolveCsharpExtensionMember(
   if (missingInstance(receiver.name, site, scopes))
     return { kind: 'inapplicable', candidateIds: [], detail: 'csharp-instance-unavailable' };
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
-    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
+    return (
+      namedStaticMethod(ownerDef, site, scopes, model) ??
+      ordinaryMemberCall(ownerDef, memberName, site, scopes, model)
+    );
   const candidates = extensionTable(scopes).get(memberName);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   const args = path ? extensionArguments(scopes, path, site) : undefined;

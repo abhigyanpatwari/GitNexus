@@ -19,8 +19,12 @@ import {
 
 import { invocationHierarchy } from './invocation-hierarchy.js';
 import { integerConstantValue } from './argument-evidence.js';
-import { conversionType } from './conversion-type.js';
-import { isCsharpNativeInteger, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  canonicalName,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
+import { argumentConversionType, conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
@@ -214,7 +218,7 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
 }
 
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
-  const actual = conversionType(ctx.caller, arg.type, ctx.scopes);
+  const actual = argumentConversionType(ctx.caller, arg.type, ctx.scopes);
   // Any non-ref-like type converts to object, and a trailing `?` is an annotation
   // on a reference type or Nullable<T> boxing on a value type.
   if (type === 'object' || type === 'object?')
@@ -366,7 +370,10 @@ function parameterIndex(
   position: number,
   name?: string,
 ): number {
-  if (name) return params.findIndex((p) => p.name === name);
+  if (name) {
+    const label = canonicalName(name);
+    return params.findIndex((p) => canonicalName(p.name) === label);
+  }
   return params.at(-1)?.variadic ? Math.min(position, params.length - 1) : position;
 }
 

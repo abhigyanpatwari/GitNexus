@@ -45,6 +45,16 @@ function arrayElementIdentity(
   return definition && referenceElement(definition, scopes) ? name : type;
 }
 
+function predefinedElementFit(from: string, to: string, ctx?: TypeContext): Fit {
+  if (from === to || (from === 'string' && to === 'object')) return 'yes';
+  const target = to.replace(/\?$/u, '');
+  if (isCsharpReservedTypeKeyword(target)) return 'no';
+  // A named declaration rules out an alias of the primitive. An
+  // unresolved spelling might still be that same element type.
+  if (!ctx || from === 'string' || from === 'object') return 'unknown';
+  return conversionType(ctx.declaration, target, ctx.scopes, false) ? 'no' : 'unknown';
+}
+
 /** Array covariance uses reference conversion between elements. Boxing and
  * user-defined element conversions do not convert the enclosing array. */
 function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
@@ -52,10 +62,8 @@ function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
   // a distinct type and still cannot be boxed through array covariance.
   from = arrayElementIdentity(from, ctx?.caller, ctx?.scopes);
   to = arrayElementIdentity(to, ctx?.declaration, ctx?.scopes);
-  if (isCsharpReservedTypeKeyword(from.replace(/\?$/u, ''))) {
-    if (from === to || (from === 'string' && to === 'object')) return 'yes';
-    return isCsharpReservedTypeKeyword(to.replace(/\?$/u, '')) ? 'no' : 'unknown';
-  }
+  if (isCsharpReservedTypeKeyword(from.replace(/\?$/u, '')))
+    return predefinedElementFit(from, to, ctx);
   if (!ctx) return 'unknown';
   const actual = conversionType(ctx.caller, from, ctx.scopes, false);
   if (!actual) return 'unknown';

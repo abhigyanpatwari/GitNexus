@@ -225,6 +225,7 @@ public static class Callers
     // \`named:\` binds by name: only Pick(object, int named) applies, though
     // \`s\` matches the string overload's first slot exactly.
     public static int CallNamed(string s) => Named.Pick(s, named: 0);
+    public static int CallNamedOther(string s) => Named.Pick(s, other: 0);
     // bool? does not convert to bool, so C# picks Pick(bool?, float).
     public static int CallLifted(bool? b) => Lifted.Pick(b, 5);
     // A bool argument prefers bool over bool?, and 5 prefers long over float.
@@ -304,7 +305,12 @@ const ROWS: readonly Row[] = [
   { source: 'CallIntVariable', member: 'Take', targets: ['Method:Targets.cs:Narrow.Take#1~long'] },
   { source: 'CallMixedUnknown', member: 'Take', targets: [] },
   { source: 'CallUnknownConversion', member: 'Take', targets: [] },
-  { source: 'CallNamed', member: 'Pick', targets: [] },
+  { source: 'CallNamed', member: 'Pick', targets: ['Method:Targets.cs:Named.Pick#2~object,int'] },
+  {
+    source: 'CallNamedOther',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:Named.Pick#2~string,int'],
+  },
   { source: 'CallLifted', member: 'Pick', targets: [] },
   {
     source: 'CallLiftedPlain',

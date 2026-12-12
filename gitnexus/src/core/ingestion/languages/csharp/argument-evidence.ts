@@ -14,7 +14,13 @@ export type MemberExpression = {
   integers?: (string | null)[];
 };
 
-export type MemberType = { type: string; isStatic: boolean; isPublic: boolean; integer?: string };
+export type MemberType = {
+  type: string;
+  isStatic: boolean;
+  isPublic: boolean;
+  integer?: string;
+  isConstant?: true;
+};
 export type ArgumentFacts = {
   calls: Record<string, (MemberExpression | null)[]>;
   declarations: Record<string, MemberType>;
@@ -98,12 +104,12 @@ export function captureMemberType(facts: ArgumentFacts, name: Range, node: Synta
   let integer: string | undefined;
   if (constant && (type.text === 'int' || type.text === 'long')) {
     integer = constantInteger(node, name, type.text);
-    if (integer === undefined) return;
   }
   facts.declarations[positionKey(name)] = {
     type: type.text,
     isStatic: constant || modifiers.has('static'),
     isPublic: publicMember(node, modifiers),
+    ...(constant && { isConstant: true }),
     ...(integer !== undefined && { integer }),
   };
 }

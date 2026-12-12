@@ -10,9 +10,14 @@ import type {
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
+import {
+  bindsTypeParameter,
+  findEnclosingClassDef,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
+  extensionArguments,
   hasImplicitConstruction,
   invocationFacts,
   invocationTypeArguments,
@@ -28,7 +33,12 @@ import {
 } from './identifiers.js';
 import { csharpArityCompatibility } from './arity.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { literalRulesOut, matchExtensionArguments, type Fit } from './extension-applicability.js';
+import {
+  actualArguments,
+  literalRulesOut,
+  matchExtensionArguments,
+  type Fit,
+} from './extension-applicability.js';
 
 interface Lookup {
   site: ReferenceSite;
@@ -39,8 +49,6 @@ interface Lookup {
   args: readonly ExtensionArgument[];
   acceptsMethod: (def: SymbolDefinition) => boolean;
 }
-
-type AccessContext = Pick<Lookup, 'site' | 'scopes' | 'hierarchy'>;
 
 type Decision = ReceiverMemberResolution | 'method-group' | undefined;
 
@@ -64,6 +72,9 @@ export function declaringScope(owner: SymbolDefinition): ScopeId | undefined {
   );
 }
 
+type AccessContext = Pick<Lookup, 'site' | 'scopes'> &
+  (Pick<Lookup, 'hierarchy'> | { staticAccess: true });
+
 function withinOwner(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const parts = invocationTypeNames(ctx.scopes)?.parts(owner);
   if (!parts) return false;
@@ -81,7 +92,12 @@ function protectedAccess(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const caller = findEnclosingClassDef(ctx.site.inScope, ctx.scopes);
   if (!caller || (owner.type === 'Interface' && caller.type !== 'Interface')) return false;
   const derived = invocationHierarchy(caller, ctx.scopes);
-  return derived.owners.has(owner.nodeId) && ctx.hierarchy.owners.has(caller.nodeId);
+  // The receiver-type restriction on protected instance access does not
+  // apply to a protected static member qualified by its declaring type.
+  return (
+    derived.owners.has(owner.nodeId) &&
+    ('staticAccess' in ctx || ctx.hierarchy.owners.has(caller.nodeId))
+  );
 }
 
 function acceptsConstructorArity(
@@ -346,6 +362,22 @@ function multipleNativeFit(
   return resolved || fit === 'no' ? fit : 'unknown';
 }
 
+/** The same contextual spelling can denote a different type in the caller.
+ * Only compare native signedness and lifting after both lookups succeeded. */
+function nativeVariableFit(actual: string, target: string, ctx: Lookup): Fit {
+  const source = actual.replace(/\?$/u, '');
+  const input = target.replace(/\?$/u, '');
+  if (!isCsharpNativeInteger(source) || !isCsharpNativeInteger(input)) return 'unknown';
+  const { inScope } = ctx.site;
+  const owner = findEnclosingClassDef(inScope, ctx.scopes);
+  if (!owner || bindsTypeParameter(inScope, source, ctx.scopes)) return 'unknown';
+  const parts = contextualTypeParts(owner, source, ctx.scopes);
+  if (parts === null || parts?.length) return 'unknown';
+  if (invocationTypeNames(ctx.scopes)?.predefinedKeyword(owner, source) !== source)
+    return 'unknown';
+  return source === input && (actual === source || target.endsWith('?')) ? 'yes' : 'no';
+}
+
 function contextualNativeFit(
   method: SymbolDefinition,
   params: readonly ExtensionParameter[],
@@ -361,18 +393,19 @@ function contextualNativeFit(
   if (params.length > 1) return multipleNativeFit(method, params, part, ctx);
   const param = params[0];
   const arg = ctx.args[0];
-  if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))
-    return 'unknown';
+  if (params.length !== 1 || ctx.args.length !== 1) return 'unknown';
   const name = param.type.replace(/\?$/u, '');
   if (param.mode || arg.mode || param.variadic || !isCsharpNativeInteger(name)) return 'unknown';
   if (method.typeParameters?.some((p) => canonicalName(p.name) === name)) return 'unknown';
   if (arg.name && arg.name !== param.name) return 'no';
   const parts = contextualTypeParts(part, name, ctx.scopes);
   if (parts === null) return 'unknown';
-  if (parts?.length) return nativeInputFit(parts, arg.type, ctx.scopes);
+  const reserved = isCsharpReservedTypeKeyword(arg.type);
+  if (parts?.length) return reserved ? nativeInputFit(parts, arg.type, ctx.scopes) : 'unknown';
   const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(part, name);
   if (!keyword) return 'unknown';
   const type = keyword + param.type.slice(name.length);
+  if (!reserved) return nativeVariableFit(arg.type, type, ctx);
   return matchExtensionArguments(ctx.args, [{ ...param, type }], {
     caller: ctx.site.inScope,
     declaration: declaringScope(part) ?? ctx.site.inScope,
@@ -467,7 +500,7 @@ function scalarSlot(
   scopes: ScopeResolutionIndexes,
 ) {
   const params = fixedParameters(method, scopes);
-  if (!params || params.length !== args.length || !method.ownerId) return;
+  if (params?.length !== args.length || !method.ownerId) return;
   const index = params.findIndex((p) => !isCsharpReservedTypeKeyword(p.type));
   if (index < 0 || !isCsharpReservedTypeKeyword(args[index].type)) return;
   const owner = scopes.defs.get(method.ownerId);
@@ -514,7 +547,7 @@ function convertedMethod(possible: SymbolDefinition[], ctx: Lookup): SymbolDefin
         const targets = fixedParameters(other, ctx.scopes);
         if (targets?.length !== 1) return false;
         const type = targets[0].type;
-        // No exact match, and the struct converts to the competing type only one way.
+        // No exact match, and the declared type converts to the competitor only one way.
         return (
           type !== conversion.input &&
           conversion.outputs.includes(type) &&
@@ -526,6 +559,105 @@ function convertedMethod(possible: SymbolDefinition[], ctx: Lookup): SymbolDefin
   }
   return undefined;
 }
+
+/** A named argument may occupy a different slot in each overload. Only an
+ * exact match or a single applicable signature decides this comparison. */
+function namedWinner(
+  methods: readonly SymbolDefinition[],
+  args: readonly ExtensionArgument[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  if (!methods.length || !args.some((arg) => arg.name)) return;
+  const applicable: SymbolDefinition[] = [];
+  const exact: SymbolDefinition[] = [];
+  for (const method of methods) {
+    const params = invocationFacts(method, scopes)?.parameters;
+    const owner = method.ownerId && scopes.defs.get(method.ownerId);
+    if (!params || !owner || method.typeParameters?.length) return;
+    const match = matchExtensionArguments(args, params, {
+      caller: site.inScope,
+      declaration: declaringScope(owner) ?? site.inScope,
+      scopes,
+    });
+    if (match.fit === 'unknown') return;
+    if (match.fit === 'no') continue;
+    applicable.push(method);
+    if (match.types.every((type, i) => isCsharpReservedTypeKeyword(type) && type === args[i].type))
+      exact.push(method);
+  }
+  if (exact.length === 1) return exact[0];
+  return applicable.length === 1 ? applicable[0] : undefined;
+}
+
+export function namedStaticMethod(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  if (
+    site.callForm !== 'member' ||
+    site.explicitReceiver?.name !== owner.qualifiedName?.split('.').at(-1)
+  )
+    return;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const args = path && extensionArguments(scopes, path, site);
+  if (!args || !args.some((a) => a.name) || invocationTypeArguments(scopes, site)) return;
+  const methods: SymbolDefinition[] = [];
+  for (const method of model.methods.lookupAllByOwner(owner.nodeId, site.name)) {
+    const facts = invocationFacts(method, scopes);
+    if (!facts) return;
+    if (!facts.static) continue;
+    const allowed = visibleFrom(facts.visibility, owner, { site, scopes, staticAccess: true });
+    if (allowed === undefined) return;
+    if (allowed) methods.push(method);
+  }
+  const definition = namedWinner(
+    methods,
+    actualArguments(args, site.inScope, scopes),
+    site,
+    scopes,
+  );
+  if (definition) return { kind: 'resolved', definition };
+}
+
+export const resolveCsharpNamedCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
+  site,
+  scopes,
+  model,
+) => {
+  if (site.argumentTypes !== undefined) return;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const args = path && extensionArguments(scopes, path, site);
+  if (!args || !args.some((arg) => arg.name) || invocationTypeArguments(scopes, site)) return;
+  const owner = findEnclosingClassDef(site.inScope, scopes);
+  if (!owner) return;
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const claim = lookupNameClaim(site.inScope, site.name, scopes, lookup);
+  if (
+    claim.typeBinding ||
+    claim.bindings.some(({ def }) => def.type !== 'Method' || def.ownerId !== owner.nodeId)
+  )
+    return;
+  const caller = scopes.scopeTree
+    .getScope(site.callerScope ?? site.inScope)
+    ?.ownedDefs.find((d) => d.type === 'Method');
+  const methods = model.methods.lookupAllByOwner(owner.nodeId, site.name);
+  if (
+    !caller ||
+    (invocationFacts(caller, scopes)?.static &&
+      methods.some((m) => !invocationFacts(m, scopes)?.static))
+  )
+    return;
+  const definition = namedWinner(
+    methods,
+    actualArguments(args, site.inScope, scopes),
+    site,
+    scopes,
+  );
+  if (definition) return { kind: 'resolved', definition };
+};
 
 function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
   const method = possible[0];
@@ -539,7 +671,8 @@ function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup
       detail: 'csharp-instance-method-arguments',
     };
   if (possible.length > 1) {
-    const winner = betterNullTarget(possible, ctx);
+    const winner =
+      betterNullTarget(possible, ctx) ?? namedWinner(possible, ctx.args, ctx.site, ctx.scopes);
     return winner ? { kind: 'resolved', definition: winner } : 'method-group';
   }
   return { kind: 'resolved', definition: method };
