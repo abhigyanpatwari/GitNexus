@@ -8,6 +8,9 @@ const source = `public static class Utf8Calls {
     public static string Fixed(System.ReadOnlySpan<byte> xs) => "fixed byte";
     public static string Fixed<T>(T value, string other) => "generic";
     public static string GenericArity() => Fixed(("a"u8));
+    public static string Infer<T>(System.ReadOnlySpan<byte> bytes, \\u0054 other) => "generic";
+    public static string Infer(System.ReadOnlySpan<byte> bytes, object other) => "object";
+    public static string EscapedType() => Infer("x"u8, 1);
     public static string Mixed(System.ReadOnlySpan<byte> xs, int n) => "mixed byte";
     public static string Mixed(string text, int n) => "mixed string";
     public static string Multi() => Mixed("a"u8, 3);
@@ -50,6 +53,14 @@ describe('C# UTF-8 string literals in ordinary method calls', () => {
     expect(calls.targetsOf(`Method:Utf8.cs:Utf8Calls.${method}#0`)).toEqual([
       `Method:Utf8.cs:Utf8Calls.${target}`,
     ]);
+  });
+
+  it('keeps a generic candidate with an escaped parameter type in contention', () => {
+    const callerId = 'Method:Utf8.cs:Utf8Calls.EscapedType#0';
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, name: 'Infer', kind: 'suppressed' }),
+    );
   });
 
   it('rejects UTF-8 bytes when both candidates require an unavailable conversion', () => {

@@ -83,20 +83,16 @@ function explicitEnumCast(from: Operand, to: Operand, source?: Conversion): Matc
   if (source?.sourceVariable) return 'applicable';
   // A named enum constant need not carry its value when every value of
   // the underlying type fits. Narrowing can fail in a checked constant.
-  const underlying = sourceEnum && sourceType.parts?.[0]?.declaredType;
-  if (
-    underlying &&
-    !targetEnum &&
-    (underlying === targetType.name || hasImplicitNumericConversion(underlying, targetType.name))
-  )
+  const origin = sourceEnum ? sourceType.parts?.[0]?.declaredType : sourceType.name;
+  const target = targetEnum ? targetType.parts?.[0]?.declaredType : targetType.name;
+  if (!origin || !target) return 'unknown';
+  if (sourceEnum && (origin === target || hasImplicitNumericConversion(origin, target)))
     return 'applicable';
   const integer = source?.sourceInteger;
   if (integer === undefined) return 'unknown';
-  const target = targetEnum ? targetType.parts?.[0]?.declaredType : targetType.name;
-  if (!target) return 'unknown';
   const result = integralCast(
     target,
-    { type: sourceType.name, constantValue: integer },
+    { type: origin, constantValue: integer },
     source?.sourceUnchecked === true,
   );
   return result.type ? 'applicable' : 'unknown';

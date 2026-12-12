@@ -273,7 +273,9 @@ function bestApplicable(
 function mayInferMethodTypes(def: SymbolDefinition): boolean {
   const parameters = def.declaredParameterTypes ?? def.parameterTypes;
   if (!def.typeParameters?.length || !parameters) return true;
-  const names = new Set(parameters.flatMap((p) => p.match(/\p{ID_Continue}+/gu) ?? []));
+  const names = new Set(
+    parameters.flatMap((p) => canonicalName(p).match(/\p{ID_Continue}+/gu) ?? []),
+  );
   return def.typeParameters.every((param) => names.has(canonicalName(param.name)));
 }
 

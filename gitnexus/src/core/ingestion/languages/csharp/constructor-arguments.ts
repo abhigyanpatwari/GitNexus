@@ -35,10 +35,7 @@ function unboxedNumericCast(value: ExpressionType): boolean {
   const conversion = value.conversion;
   return (
     conversion?.source === 'object' &&
-    conversion.steps.every(
-      ({ target, conditional }) =>
-        !conditional && isCsharpReservedTypeKeyword(target) && isCsharpNumericType(target),
-    )
+    conversion.steps.every(({ target, conditional }) => !conditional && isCsharpNumericType(target))
   );
 }
 
@@ -218,15 +215,22 @@ function explicitCast(target: string, value: ExpressionType): ExpressionType {
   return integralCast(target, value);
 }
 
-/** Native integer spellings may name ordinary types in the lexical scope. */
-function checkedCast(target: string, value: ExpressionType): ExpressionType {
-  const result = explicitCast(target, value);
-  if (!result.type) return unknown;
-  const native = [target, value.type, value.requiredBuiltin].filter(
-    (name) => name === 'nint' || name === 'nuint',
-  );
+/** Native integer spellings may name ordinary types in the lexical scope.
+ * The binding pass can verify one distinct contextual keyword per argument. */
+function requireNativeBuiltin(
+  result: ExpressionType,
+  names: readonly (string | undefined)[],
+): ExpressionType {
+  const native = names.filter((name) => name === 'nint' || name === 'nuint');
   if (new Set(native).size > 1) return unknown;
   return native.length ? { ...result, requiredBuiltin: native[0] } : result;
+}
+
+function checkedCast(target: string, value: ExpressionType): ExpressionType {
+  const result = explicitCast(target, value);
+  return result.type
+    ? requireNativeBuiltin(result, [target, value.type, value.requiredBuiltin])
+    : unknown;
 }
 
 function positiveIntegerType(value: bigint, suffix: string): string {
@@ -701,7 +705,20 @@ function directStackArgument(node: SyntaxNode): boolean {
   return true;
 }
 
-function numericCastResult(target: string, value: ExpressionType): ExpressionType | undefined {
+function numericCastResult(
+  node: SyntaxNode,
+  target: string,
+  value: ExpressionType,
+): ExpressionType | undefined {
+  // Inspect the closest context at the cast, including an unchecked block
+  // or an unchecked expression with parentheses around the conversion.
+  if (
+    !value.requiredBuiltin &&
+    integralBits.has(target) &&
+    isCsharpReservedTypeKeyword(target) &&
+    uncheckedConstantCast(node, value)
+  )
+    return integralCast(target, value, true);
   const known = checkedCast(target, value);
   return known.type || (isCsharpNumericType(value.type) && isCsharpNumericType(target))
     ? known
@@ -1014,7 +1031,8 @@ export class CsharpConstructorArguments {
     const value = this.expression(operand, depth + 1);
     if (value.invalidReason) return value;
     if (!value.type && !value.lookup && !value.conversion) return unknown;
-    const known = conditional || value.conversion ? undefined : numericCastResult(target, value);
+    const known =
+      conditional || value.conversion ? undefined : numericCastResult(node, target, value);
     if (known) return known;
     const original = value.conversion;
     const sourceVariable = value.variable ? true : undefined;
@@ -1055,18 +1073,12 @@ export class CsharpConstructorArguments {
   private checked(node: SyntaxNode, depth: number): ExpressionType {
     const inner = lastExpression(node);
     if (!inner) return unknown;
-    if (node.firstChild?.type === 'unchecked' && inner.type === 'cast_expression') {
-      const target = spelling(inner.childForFieldName('type'));
-      const operand = inner.childForFieldName('value');
-      if (operand && integralBits.has(target) && isCsharpReservedTypeKeyword(target)) {
-        const source = this.branchValue(operand, depth + 1);
-        if (source.constantValue !== undefined && !source.requiredBuiltin) {
-          return integralCast(target, source, true);
-        }
-      }
-    }
     const value = this.branchValue(inner, depth + 1);
-    if (unboxedNumericCast(value)) return value;
+    if (value.conversion && unboxedNumericCast(value))
+      return requireNativeBuiltin(
+        value,
+        value.conversion.steps.map((step) => step.target),
+      );
     // Checked user-defined conversions can select a different operator.
     return value.type || value.invalidReason || value.conversion?.sourceUnchecked ? value : unknown;
   }

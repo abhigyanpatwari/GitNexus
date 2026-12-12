@@ -83,6 +83,8 @@ public class Conversions {
     public object FromLiteral() => new Number((float)1.25d);
     public object FromEnum() => new Number((int)Shade.Gray);
     public object FromByteEnum() => new Number((int)Palette.Red);
+    public object FromAnotherEnum() => new Color((Shade)Palette.Red);
+    public object FromEnumCast() => new Color((Shade)(Palette)1);
     public object RoundedZero() => new Color((float)1e-60d);
     public object SmallNonzero() => new Color((float)1e-40d);
 }`,
@@ -90,6 +92,7 @@ public class Conversions {
 namespace Matrix;
 public class Overflow {
     public object Invalid() => new Number((int)Large.Max);
+    public object InvalidEnum() => new Color((Shade)Large.Max);
 }`,
     'Boxed.cs': `using static Boxed.Targets;
 namespace Boxed;
@@ -106,6 +109,14 @@ public class Chain {
     public object ToFloat(object value) => new Pick((float)(decimal)value);
     public object ToByte(object value) => new Pick((byte)(int)value);
     public object Checked(object value) => new Pick(checked((byte)(int)value));
+    public object Native(object value) => new Pick(checked((byte)(nint)(int)value));
+    public object UnsignedNative(object value) => new Pick(checked((byte)(nuint)(int)value));
+}`,
+    'ShadowNative.cs': `using static Boxed.Targets;
+namespace ShadowNative;
+public struct @nint {}
+public class Shadow {
+    public object Invalid(object value) => new Pick(checked((byte)(nint)(int)value));
 }`,
     'InvalidChain.cs': `using static Boxed.Targets;
 namespace Boxed;
@@ -122,6 +133,8 @@ public class InvalidChain {
     ['FromLiteral#0', 'Number', 'float'],
     ['FromEnum#0', 'Number', 'int'],
     ['FromByteEnum#0', 'Number', 'int'],
+    ['FromAnotherEnum#0', 'Color', 'Shade'],
+    ['FromEnumCast#0', 'Color', 'Shade'],
     ['RoundedZero#0', 'Color', 'Shade'],
     ['SmallNonzero#0', 'Color', 'object'],
   ])('uses the cast result for %s', (method, owner, parameter) => {
@@ -133,6 +146,7 @@ public class InvalidChain {
 
   it('does not assume an enum member fits in a narrower target', () => {
     expect(calls.targetsOf('Method:Overflow.cs:Overflow.Invalid#0')).toEqual([]);
+    expect(calls.targetsOf('Method:Overflow.cs:Overflow.InvalidEnum#0')).toEqual([]);
   });
 
   it.each([
@@ -140,10 +154,16 @@ public class InvalidChain {
     ['ToFloat', 'float'],
     ['ToByte', 'byte'],
     ['Checked', 'byte'],
+    ['Native', 'byte'],
+    ['UnsignedNative', 'byte'],
   ])('uses the numeric conversion after unboxing in %s', (method, parameter) => {
     expect(calls.targetsOf(`Method:Boxed.cs:Chain.${method}#1`)).toEqual([
       `Constructor:Boxed.cs:Pick.Pick#1~${parameter}`,
     ]);
+  });
+
+  it('does not assume a shadowed nint is a numeric target', () => {
+    expect(calls.targetsOf('Method:ShadowNative.cs:Shadow.Invalid#1')).toEqual([]);
   });
 
   it.each(['Invalid#1', 'OutOfRange#0', 'BadInner#1'])(

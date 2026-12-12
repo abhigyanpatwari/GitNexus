@@ -65,6 +65,7 @@ import {
   findSplitBodyCallableAncestor,
   SPLIT_SIGNATURE_NODE_TYPES,
   getDefinitionNodeFromCaptures,
+  definitionCaptureMap,
   findEnclosingClassInfo,
   findObjectLiteralBindingInfo,
   isArrayContainedObjectLiteralMember,
@@ -1971,10 +1972,7 @@ const processFileGroupFiles = (
     };
 
     for (const match of matches) {
-      const captureMap: Record<string, SyntaxNode> = {};
-      for (const c of match.captures) {
-        captureMap[c.name] = c.node;
-      }
+      const captureMap = definitionCaptureMap(match, provider);
 
       if (isSuppressedConcreteTypedefDuplicate(captureMap, concreteTypedefRanges)) continue;
 
@@ -2761,6 +2759,10 @@ const processFileGroupFiles = (
         nodeLabel === 'Function' &&
         enclosingClassId === null &&
         provider.overloadsFreeFunctions === true;
+      const receiverQualifier =
+        nodeLabel === 'Method' && definitionNode
+          ? provider.receiverQualifier?.(definitionNode)
+          : undefined;
       // When same-arity collisions exist, append ~type1,type2 for further disambiguation.
       const needsAritySuffix =
         nodeLabel === 'Method' ||
@@ -2768,7 +2770,7 @@ const processFileGroupFiles = (
         (nodeLabel === 'Function' && enclosingClassId !== null) ||
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
-      if (freeFunctionOverloads) {
+      if (freeFunctionOverloads || receiverQualifier) {
         const parameterTypes = methodProps.parameterTypes as string[] | undefined;
         if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
       } else if (arityTag && defMethodMap && defMethodInfo) {
@@ -2784,11 +2786,16 @@ const processFileGroupFiles = (
         arityTag += constTagForId(defMethodMap, nodeName, arityForId, defMethodInfo, groups);
       }
       if (defMethodInfo?.graphIdSuffix !== undefined) arityTag = defMethodInfo.graphIdSuffix;
+      if (receiverQualifier) {
+        arityTag += `~receiver:${receiverQualifier}`;
+        methodProps.receiverQualifier = receiverQualifier;
+      }
       const parameterShapeTag =
         nodeLabel === 'Function' || nodeLabel === 'Method'
           ? parameterShapeIdTag(
               methodProps.parameterTypes as string[] | undefined,
               methodProps.parameterTypeClasses as ParameterTypeClass[] | undefined,
+              freeFunctionOverloads || arityTag.includes('~'),
             )
           : '';
       const classTemplateArguments =

@@ -40,6 +40,10 @@ public class ExtraCases {
     public static object CaseRefChecked() { int x = 1; return new Ref(ref checked(x)); }
     public static object CaseCheckedNarrowCast() => new Signed(checked((int)1L));
     public static object CaseUncheckedCast() => new Bytes(unchecked((byte)300));
+    public static object CaseUncheckedBlock() { unchecked { return new Bytes((byte)257); } }
+    public static object CaseUncheckedParens() => new Bytes(unchecked(((byte)256)));
+    public static object CaseCheckedInside() { unchecked { return new Bytes(checked((byte)256)); } }
+    public static object CaseOverflow() => new Bytes((byte)256);
 }`;
 
 describe('C# branch expression conversions and stack lifetimes', () => {
@@ -51,6 +55,8 @@ describe('C# branch expression conversions and stack lifetimes', () => {
     ['CaseReversedSwitch', { constantBranches: ['300', '12'] }],
     ['CaseRefChecked', { mode: 'ref' }],
     ['CaseUncheckedCast', { constantValue: '44' }],
+    ['CaseUncheckedBlock', { constantValue: '1' }],
+    ['CaseUncheckedParens', { constantValue: '0' }],
   ] as const)(
     'keeps the operand evidence needed to select the overload in %s',
     (method, detail) => {
@@ -67,22 +73,28 @@ describe('C# branch expression conversions and stack lifetimes', () => {
     ['RefChecked', 'Ref.Ref#1'],
     ['CheckedNarrowCast', 'Signed.Signed#1~int'],
     ['UncheckedCast', 'Bytes.Bytes#1~byte'],
+    ['UncheckedBlock', 'Bytes.Bytes#1~byte'],
+    ['UncheckedParens', 'Bytes.Bytes#1~byte'],
   ])('binds %s to its selected overload', (method, target) => {
     expect(calls.targetsOf(`Method:Branches.cs:ExtraCases.Case${method}#0`)).toEqual([
       `Constructor:Branches.cs:${target}`,
     ]);
   });
 
-  it.each(['UnknownConditional', 'InvalidGuard', 'BadLength', 'Escape'])(
-    'refuses a constructor with an invalid argument in %s',
-    (method) => {
-      const callerId = `Method:Branches.cs:ExtraCases.Case${method}#0`;
-      expect(calls.targetsOf(callerId)).toEqual([]);
-      expect(calls.outcomes).toContainEqual(
-        expect.objectContaining({ callerId, detail: expect.any(String) }),
-      );
-    },
-  );
+  it.each([
+    'UnknownConditional',
+    'InvalidGuard',
+    'BadLength',
+    'Escape',
+    'CheckedInside',
+    'Overflow',
+  ])('refuses a constructor with an invalid argument in %s', (method) => {
+    const callerId = `Method:Branches.cs:ExtraCases.Case${method}#0`;
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, detail: expect.any(String) }),
+    );
+  });
 });
 
 const overloads = `using static Matrix.Shelf;

@@ -1,7 +1,10 @@
+import { declaredCppMethodObject } from './cpp/captures.js';
+import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import {
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
+  conversionDeclaratorName,
 } from './cpp/detached-member-owner.js';
 import { cppRenameProvider } from './cpp/rename.js';
 import { cRenameProvider } from './c/rename.js';
@@ -399,6 +402,7 @@ export const cProvider = defineLanguage({
 
 export const cppProvider = defineLanguage({
   overloadsFreeFunctions: true,
+  receiverQualifier: (node) => cppReceiverQualifier(declaredCppMethodObject(node)),
   rename: cppRenameProvider,
   id: SupportedLanguages.CPlusPlus,
   // CUDA files route through tree-sitter-cpp as a conservative C++-subset parser:
@@ -443,6 +447,7 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: CPP_QUERIES,
+  declaratorName: conversionDeclaratorName,
   preprocessSource: stripUeMacros,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,
