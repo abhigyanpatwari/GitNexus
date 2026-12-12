@@ -135,6 +135,8 @@ describe.skipIf(luaGate.skip)('Lua CFG visitor & LuaHarvester (Workstream D)', (
       '  local m = require("m")',
       '  dofile("a.lua")',
       '  dofile(p)',
+      '  loadfile("b.lua")',
+      '  loadfile(p)',
       '  pcall(g, 1)',
       '  m:run()',
       'end',
@@ -144,9 +146,13 @@ describe.skipIf(luaGate.skip)('Lua CFG visitor & LuaHarvester (Workstream D)', (
     const staticReq = sites.find((s) => s.callee === 'require')!;
     const staticDofile = sites.find((s) => s.callee === 'dofile' && s.at === undefined);
     const dynDofile = sites.find((s) => s.callee === 'dofile' && s.at !== undefined);
+    const staticLoadfile = sites.find((s) => s.callee === 'loadfile' && s.at === undefined);
+    const dynLoadfile = sites.find((s) => s.callee === 'loadfile' && s.at !== undefined);
     expect(staticReq.at).toBeUndefined();
     expect(staticDofile).toBeDefined();
     expect(dynDofile?.at).toEqual([4, 2]);
+    expect(staticLoadfile).toBeDefined();
+    expect(dynLoadfile?.at).toEqual([6, 2]);
   });
 
   it('records variable uses for bracketed identifier keys {[key] = value} but not bare {key = value}', () => {
