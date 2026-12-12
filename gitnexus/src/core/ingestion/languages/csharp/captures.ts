@@ -546,11 +546,13 @@ function captureNumericLiteralShapes(
     return node?.type === 'integer_literal' && types[i] !== 'int';
   });
   if (!changed.includes(true)) return;
+  // Preserve constant evidence for the conversion hook. We don't capture
+  // corresponding parameter indirection here, so keep name matches available.
   const shapes = types.map((type, i) => ({
     base: type,
-    cv: 'none',
+    cv: changed[i] ? 'const' : 'none',
     pointerDepth: 0,
-    indirection: changed[i] ? 'value' : 'unknown',
+    indirection: 'unknown',
   }));
   grouped['@reference.parameter-type-classes'] = syntheticCapture(
     '@reference.parameter-type-classes',

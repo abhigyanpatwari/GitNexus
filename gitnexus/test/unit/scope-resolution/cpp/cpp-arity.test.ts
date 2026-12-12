@@ -93,6 +93,16 @@ describe('computeCppDeclarationArity', () => {
     expect(arity.parameterTypes).toContain('...');
   });
 
+  it.each(['Ts... args', 'Ts...'])('allows an empty constructor parameter pack: %s', (pack) => {
+    const tree = getCppParser().parse(`struct Box { template<class... Ts> Box(int, ${pack}) {} };`);
+    const [ctor] = tree.rootNode.descendantsOfType('function_definition');
+    expect(computeCppDeclarationArity(ctor)).toMatchObject({
+      requiredParameterCount: 1,
+      parameterCount: undefined,
+      parameterTypes: ['int', '...'],
+    });
+  });
+
   it('handles pointer return type', () => {
     const node = parseFuncDef('int* create(int size) {}');
     expect(node).not.toBeNull();

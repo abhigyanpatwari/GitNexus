@@ -48,32 +48,34 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
-  // Normalize so receiver-typed resolution treats these identically:
-  //   `User?` / `User!`           → User   (optional / IUO)
-  //   `[User]`                    → User   (array sugar)
-  //   `Array<User>` / `Optional<User>` → User (single-arg generic)
-  //   `Foundation.URL`            → URL    (qualifier)
-  // A property annotated with array sugar keeps the array (`[User]`): it is not
-  // its element, so `users.append(u)` is `Array.append`, not `User.append`. Only
-  // the index step reads the element, through `elementTypeOf` (SWIFT-05).
-  const written = stripOptional(typeCap.text.trim());
-  const rawType =
-    captures['@type-binding.annotation'] !== undefined && stripArraySugar(written) !== written
-      ? written
-      : normalizeSwiftTypeName(typeCap.text);
-
   let source: TypeRef['source'] = 'parameter-annotation';
   if (captures['@type-binding.self'] !== undefined) source = 'self';
   else if (captures['@type-binding.constructor'] !== undefined) source = 'constructor-inferred';
-  else if (captures['@type-binding.annotation'] !== undefined) source = 'annotation';
+  else if (
+    captures['@type-binding.annotation'] !== undefined ||
+    captures['@type-binding.pattern'] !== undefined
+  )
+    source = 'annotation';
   else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
+
+  // A collection stays a collection at its declaration. Pattern variables carry
+  // their own type in the lexical region where the pattern succeeded.
+  const preserveArraySugar = source === 'annotation' || source === 'parameter-annotation';
+  const rawType = normalizeSwiftTypeName(typeCap.text, { preserveArraySugar });
 
   return { boundName: nameCap.text, rawTypeName: rawType, source };
 }
 
-export function normalizeSwiftTypeName(text: string): string {
-  return stripQualifier(stripGeneric(stripArraySugar(stripOptional(text.trim()))));
+export function normalizeSwiftTypeName(
+  text: string,
+  options?: { preserveArraySugar?: boolean },
+): string {
+  const unwrappedOptional = stripOptional(text.trim());
+  const unwrappedArray = options?.preserveArraySugar
+    ? unwrappedOptional
+    : stripArraySugar(unwrappedOptional);
+  return stripQualifier(stripGeneric(unwrappedArray, options?.preserveArraySugar));
 }
 
 /**
@@ -123,17 +125,25 @@ export function swiftElementType(type: string, via: ElementAccessRoute): string 
  * `stripGeneric`. Multi-arg generics (`Dictionary<K, V>`,
  * `Result<T, E>`) are left alone.
  */
-function stripGeneric(text: string): string {
-  const single = text.match(
-    /^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:Array|Optional|Set|ContiguousArray|ArraySlice)<([^,<>]+)>$/,
-  );
+function stripGeneric(text: string, optionalOnly = false): string {
+  const pattern = optionalOnly
+    ? /^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?Optional<([^,<>]+)>$/
+    : /^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:Array|Optional|Set|ContiguousArray|ArraySlice)<([^,<>]+)>$/;
+  const single = pattern.exec(text);
   if (single !== null) return single[1].trim();
   return text;
 }
 
-/** `Foundation.URL` → `URL`. */
+/** `Foundation.URL` → `URL`. Splits only at depth 0 so `[Models.User]` stays intact. */
 function stripQualifier(text: string): string {
-  const lastDot = text.lastIndexOf('.');
+  let depth = 0;
+  let lastDot = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '[' || ch === '<' || ch === '(') depth++;
+    else if (ch === ']' || ch === '>' || ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === '.' && depth === 0) lastDot = i;
+  }
   if (lastDot === -1) return text;
   return text.slice(lastDot + 1);
 }

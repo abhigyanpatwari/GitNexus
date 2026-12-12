@@ -133,7 +133,9 @@ import { inferredMethodResultsForFile } from './inferred-method-results.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 import {
+  narrowOverloads,
   narrowOverloadCandidates,
+  narrowOverloadCandidatesOrUnknown,
   isOverloadAmbiguousAfterNormalization,
 } from './overload-narrowing.js';
 import type {
@@ -2544,7 +2546,7 @@ function emitReceiverBoundCallsInPass(
           for (const ownerId of chain) {
             const methodOverloads = model.methods.lookupAllByOwner(ownerId, memberName);
             if (methodOverloads.length > 0) {
-              const narrowed = narrowOverloadCandidates(
+              const narrowed = narrowOverloadCandidatesOrUnknown(
                 methodOverloads,
                 site.arity,
                 site.argumentTypes,
@@ -2555,7 +2557,10 @@ function emitReceiverBoundCallsInPass(
                   constraintCompatibility: provider.constraintCompatibility,
                 },
               );
-              if (isOverloadAmbiguousAfterNormalization(narrowed, site.arity)) {
+              if (
+                narrowed === undefined ||
+                isOverloadAmbiguousAfterNormalization(narrowed, site.arity)
+              ) {
                 ambiguous = true;
                 break;
               }
@@ -4138,27 +4143,22 @@ function pickOverload(
     // registry so owner-scoped attribute access resolves.
     return model.fields.lookupFieldByOwner(ownerId, memberName);
   }
-  if (overloads.length === 1) return overloads[0];
+  return pickReceiverOverload(overloads, site, provider);
+}
 
-  const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
+/** Only a single proven survivor can authorize the receiver edge. */
+function pickReceiverOverload(
+  overloads: readonly SymbolDefinition[],
+  site: ParsedFile['referenceSites'][number],
+  provider: ReceiverBoundProviderSubset,
+): SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | undefined {
+  const candidates = narrowOverloadCandidatesOrUnknown(overloads, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,
     conversionRankFn: provider.conversionRankFn,
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
     constraintCompatibility: provider.constraintCompatibility,
   });
-  // When narrowing leaves >1 candidate that share identical normalized
-  // parameter-types (e.g., C++ `f(int)` vs `f(long)` both collapsed to
-  // `['int']` by `normalizeCppParamType`), suppress the edge entirely.
-  // The graph schema has no ambiguous-target edge model, so emitting one
-  // would arbitrarily pick a candidate and lie about the call's target.
-  // PR #1520 review follow-up plan U2 / Claude review Finding 5.
-  if (isOverloadAmbiguousAfterNormalization(candidates, site.arity)) return OVERLOAD_AMBIGUOUS;
-  // When conversion-rank scoring leaves >1 tied candidate with distinct
-  // parameter types (e.g. h(int,double) vs h(double,int) both scoring 2),
-  // suppress rather than picking arbitrarily — C++ would call this
-  // ambiguous. Mirrors ADL merged-candidate suppression behavior.
-  if (candidates.length > 1) return OVERLOAD_AMBIGUOUS;
-  return candidates[0] ?? overloads[0];
+  return candidates?.length === 1 ? candidates[0] : OVERLOAD_AMBIGUOUS;
 }
 
 /**
@@ -4248,22 +4248,7 @@ function pickFirstNonStaticOnly(
     // ends with no legitimate match.
     return STATIC_ONLY_FILTERED;
   }
-  if (overloads.length === 1) return overloads[0];
-
-  const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: provider.conversionRankFn,
-    conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
-    constraintCompatibility: provider.constraintCompatibility,
-  });
-  // Same ambiguity handling as `pickOverload`: when normalization
-  // collapses the surviving overloads into a single bucket (e.g., C++
-  // `f(int)`/`f(long)` normalized to `['int']`), suppress rather than
-  // arbitrarily picking. When narrowing leaves >1 distinct candidate
-  // with no tie-breaker, suppress for the same reason.
-  if (isOverloadAmbiguousAfterNormalization(candidates, site.arity)) return OVERLOAD_AMBIGUOUS;
-  if (candidates.length > 1) return OVERLOAD_AMBIGUOUS;
-  return candidates[0] ?? overloads[0];
+  return pickReceiverOverload(overloads, site, provider);
 }
 
 type UnionArmMember =
@@ -4483,22 +4468,34 @@ function recordReceiverOverloadSuppression(
   const overloads = model.methods
     .lookupAllByOwner(ownerId, memberName)
     .filter((def) => excludeMember?.(def) !== true);
-  const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: provider.conversionRankFn,
-    conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
-    constraintCompatibility: provider.constraintCompatibility,
-  });
-  const reason: ResolutionSuppressionReason = isOverloadAmbiguousAfterNormalization(
-    candidates,
+  const { candidates: narrowed, unresolved } = narrowOverloads(
+    overloads,
     site.arity,
-  )
-    ? 'overload-ambiguous-normalization'
-    : hasConversionRankingSignal(site, provider)
+    site.argumentTypes,
+    {
+      argumentTypeClasses: site.argumentTypeClasses,
+      conversionRankFn: provider.conversionRankFn,
+      conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
+      constraintCompatibility: provider.constraintCompatibility,
+    },
+  );
+  const candidates = narrowed.length ? narrowed : overloads;
+  let reason: ResolutionSuppressionReason;
+  let status: 'unresolved' | 'blocked' | 'ambiguous' = 'ambiguous';
+  if (unresolved) {
+    reason = 'overload-unknown';
+    status = 'unresolved';
+  } else if (!narrowed.length) {
+    reason = 'overload-inapplicable';
+    status = 'blocked';
+  } else if (isOverloadAmbiguousAfterNormalization(candidates, site.arity))
+    reason = 'overload-ambiguous-normalization';
+  else
+    reason = hasConversionRankingSignal(site, provider)
       ? 'conversion-rank-tied'
       : 'overload-ambiguous';
   recordSourceBinding?.(site, {
-    status: 'ambiguous',
+    status,
     targetDefIds: candidates.map((candidate) => candidate.nodeId),
     basis: reason,
   });

@@ -51,7 +51,7 @@ export function csharpConversionRank(
   paramType: string,
   literal?: ParameterTypeClass,
 ): number {
-  if (literal?.indirection === 'value') {
+  if (literal?.cv === 'const') {
     return literal.base === 'float' && paramType === 'double' ? 1 : Infinity;
   }
   return argType === paramType ? 0 : Infinity;
@@ -639,7 +639,7 @@ function arrayIndexArgument(arg: ExtensionArgument): boolean {
 function arrayValueMember(args: readonly ExtensionArgument[], set: boolean): boolean {
   if (args.some((arg) => arg.mode) || (set && !args.length)) return false;
   const namedValue = args.findIndex((arg) => arg.name === 'value');
-  const value = namedValue < 0 ? 0 : namedValue;
+  const value = Math.max(0, namedValue);
   if (set && args[value].name && args[value].name !== 'value') return false;
   const indices = set ? args.filter((_, i) => i !== value) : args;
   if (indices.length === 1) {

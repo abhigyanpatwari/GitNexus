@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
+import Cpp from 'tree-sitter-cpp';
+import { cppProvider } from '../../src/core/ingestion/languages/c-cpp.js';
+import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -198,6 +201,22 @@ describe('tree-sitter queries', () => {
   });
 
   describe('C++ queries', () => {
+    it('captures the full definition of a deeply qualified conversion method', () => {
+      const declaration = 'A::B::C::D::E::Converter::operator double() const { return 1; }';
+      const source = `namespace A::B::C::D::E { struct Converter { operator double() const; }; }
+${declaration}`;
+      const language = Cpp as Parameters<Parser['setLanguage']>[0];
+      const parser = new Parser();
+      parser.setLanguage(language);
+      const query = new Parser.Query(language, CPP_QUERIES);
+      const method = query
+        .matches(parser.parse(source).rootNode)
+        .map((match) => definitionCaptureMap(match, cppProvider))
+        .find((captures) => captures['definition.method']?.text === declaration);
+      // The grammar's operator_cast node spans the type, its parameter list and the qualifier.
+      expect(method?.name?.text).toBe('operator double() const');
+    });
+
     it('captures class, struct, namespace', () => {
       expect(CPP_QUERIES).toContain('@definition.class');
       expect(CPP_QUERIES).toContain('@definition.struct');

@@ -8,7 +8,11 @@ import type {
   MethodVisibility,
 } from '../../method-types.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
-import { classifyCppParameterType } from '../../languages/cpp/arity-metadata.js';
+import {
+  classifyCppParameterDeclaration,
+  extractCppOperatorCastTargetType,
+  findCppOperatorCast,
+} from '../../languages/cpp/arity-metadata.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -52,11 +56,27 @@ function hasSpecialMethodClause(node: SyntaxNode, clauseType: string): boolean {
 }
 
 /**
+ * A member declared with a deleted initializer. tree-sitter-cpp puts `= delete`
+ * of a member template, or of a conversion function, under the declaration
+ * as a `delete_expression`, directly or as the value of an `init_declarator`.
+ */
+function hasDeletedInitializer(node: SyntaxNode): boolean {
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'delete_expression' ||
+      (child.type === 'init_declarator' &&
+        child.childForFieldName('value')?.type === 'delete_expression'),
+  );
+}
+
+/**
  * Extract method name from a function_declarator.
  * The name is the `declarator` field of the function_declarator — typically a
  * field_identifier, but can be a destructor_name (~ClassName) or operator name.
  */
 function extractCppMethodName(node: SyntaxNode): string | undefined {
+  const opCast = findCppOperatorCast(node);
+  if (opCast) return opCast.text;
   const funcDecl = findFunctionDeclarator(node);
   if (!funcDecl) return undefined;
 
@@ -75,6 +95,8 @@ function extractCppMethodName(node: SyntaxNode): string | undefined {
  * and function_definition nodes.
  */
 function extractCppReturnType(node: SyntaxNode): string | undefined {
+  const opCast = findCppOperatorCast(node);
+  if (opCast) return extractCppOperatorCastTargetType(opCast);
   const typeNode = node.childForFieldName('type');
   if (typeNode) {
     const typeText = typeNode.text?.trim();
@@ -128,65 +150,20 @@ function extractCppParameters(node: SyntaxNode): ParameterInfo[] {
     if (!param) continue;
 
     switch (param.type) {
-      case 'parameter_declaration': {
-        const typeNode = param.childForFieldName('type');
-        const declNode = param.childForFieldName('declarator');
-        // Extract name — may be wrapped in pointer_declarator or reference_declarator
-        const name = extractParamName(declNode);
-        params.push({
-          name: name ?? typeNode?.text?.trim() ?? '?',
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterType(
-            typeNode?.text?.trim() ?? 'unknown',
-            declNode?.text,
-            param.text,
-          ),
-          isOptional: false,
-          isVariadic: false,
-        });
-        break;
-      }
-      case 'optional_parameter_declaration': {
-        const typeNode = param.childForFieldName('type');
-        const declNode = param.childForFieldName('declarator');
-        const name = extractParamName(declNode);
-        params.push({
-          name: name ?? typeNode?.text?.trim() ?? '?',
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterType(
-            typeNode?.text?.trim() ?? 'unknown',
-            declNode?.text,
-            param.text,
-          ),
-          isOptional: true,
-          isVariadic: false,
-        });
-        break;
-      }
+      case 'parameter_declaration':
+      case 'optional_parameter_declaration':
       case 'variadic_parameter_declaration': {
-        // C-style `...` or typed variadic `T... args`
         const typeNode = param.childForFieldName('type');
-        const declNode = param.childForFieldName('declarator');
-        const name = extractParamName(declNode);
+        const rawType = typeNode?.text?.trim() ?? null;
+        const name = extractParamName(param.childForFieldName('declarator'));
+        const isVariadic = param.type === 'variadic_parameter_declaration';
         params.push({
-          name: name ?? '...',
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterType(
-            typeNode?.text?.trim() ?? 'unknown',
-            declNode?.text,
-            param.text,
-          ),
-          isOptional: false,
-          isVariadic: true,
+          name: name ?? (isVariadic ? '...' : (rawType ?? '?')),
+          type: typeNode ? (extractSimpleTypeName(typeNode) ?? rawType) : null,
+          rawType,
+          typeClass: classifyCppParameterDeclaration(param, rawType ?? 'unknown'),
+          isOptional: param.type === 'optional_parameter_declaration',
+          isVariadic,
         });
         break;
       }
@@ -368,17 +345,24 @@ export const cppMethodConfig: MethodExtractionConfig = {
     // after the parameter_list: e.g. `int size() const` → funcDecl has
     // type_qualifier child with text "const". Not to be confused with return-type
     // const (e.g. `const int& begin()`) which is at a different AST level.
-    const funcDecl = findFunctionDeclarator(node);
-    if (!funcDecl) return false;
-    for (let i = 0; i < funcDecl.namedChildCount; i++) {
-      const child = funcDecl.namedChild(i);
+    let qualContainer: SyntaxNode | null = findFunctionDeclarator(node);
+    if (!qualContainer) {
+      let decl = findCppOperatorCast(node)?.childForFieldName('declarator') ?? null;
+      while (decl && decl.type !== 'abstract_function_declarator') {
+        decl = decl.childForFieldName('declarator') ?? decl.firstNamedChild;
+      }
+      qualContainer = decl;
+    }
+    if (!qualContainer) return false;
+    for (let i = 0; i < qualContainer.namedChildCount; i++) {
+      const child = qualContainer.namedChild(i);
       if (child?.type === 'type_qualifier' && child.text === 'const') return true;
     }
     return false;
   },
 
   isDeleted(node) {
-    return hasSpecialMethodClause(node, 'delete_method_clause');
+    return hasSpecialMethodClause(node, 'delete_method_clause') || hasDeletedInitializer(node);
   },
 };
 
