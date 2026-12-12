@@ -67,14 +67,14 @@ function implicitNativeInputs(
     .filter((input) => input !== undefined);
 }
 
-/** A non-partial struct declares its complete set of conversion operators here.
+/** A non-partial class, record or struct declares its direct conversions here.
  * Keep only a single built-in input so reverse conversions can also be ruled out. */
 function scalarConversion(
   decl: SyntaxNode,
   parametersOf: ParametersOf,
 ): InvocationFacts['scalarConversion'] {
   if (
-    decl.type !== 'struct_declaration' ||
+    !['class_declaration', 'record_declaration', 'struct_declaration'].includes(decl.type) ||
     decl.namedChildren.some((n) => n.type === 'type_parameter_list')
   )
     return;

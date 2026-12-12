@@ -40,7 +40,11 @@ import {
   type Fit,
 } from './extension-applicability.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { hasScalarOverload, lookupInvocationMember } from './invocation-members.js';
+import {
+  hasScalarOverload,
+  lookupInvocationMember,
+  namedStaticMethod,
+} from './invocation-members.js';
 /** After exact overload matching, keep only conversions supported by the
  * previous exact-type evidence. A float literal used to be captured as double.
  * Other newly refined numeric literals cannot recover an applicable int or
@@ -749,19 +753,21 @@ export const resolveCsharpArrayMember: NonNullable<
   });
 };
 
-// The shared ranker sees the erased parameter types. Preserve nullability
-// for the single null-literal comparison even without an extension.
-function hasNullOverload(
+// Keep parameter names, nullability, literal magnitude and user-defined
+// conversions available even when there is no extension with this name.
+function needsArgumentRanking(
   args: readonly ExtensionArgument[] | undefined,
   owner: SymbolDefinition,
   name: string,
   model: SemanticModel,
+  scopes: ScopeResolutionIndexes,
 ): boolean {
-  return (
-    args?.length === 1 &&
-    args[0].type === 'null' &&
-    model.methods.lookupAllByOwner(owner.nodeId, name).length > 1
-  );
+  if (!args?.length) return false;
+  if (args.some((arg) => arg.name)) return true;
+  const methods = model.methods.lookupAllByOwner(owner.nodeId, name);
+  if (methods.length < 2) return false;
+  if (args.length === 1 && (args[0].type === 'null' || args[0].integer !== undefined)) return true;
+  return hasScalarOverload(methods, args, scopes);
 }
 
 function unrankedInvocation(
@@ -785,26 +791,19 @@ export function resolveCsharpExtensionMember(
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
   const receiver = site.explicitReceiver;
-  if (!receiver || !isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
+  if (!receiver) return undefined;
+  if (!isInstanceReceiverCall(ownerDef, site, scopes))
+    return namedStaticMethod(ownerDef, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
   if (!args) return undefined;
-  const nullOverload = hasNullOverload(args, ownerDef, memberName, model);
   const typeArguments = invocationTypeArguments(scopes, site);
-  // The shared ranker sees int without its magnitude. Check constant
-  // applicability here even if there are no extensions with this name.
-  const constantOverload =
-    args.length === 1 &&
-    args[0].integer !== undefined &&
-    model.methods.lookupAllByOwner(ownerDef.nodeId, memberName).length > 1;
   const onlyEvents =
     !candidates &&
-    !nullOverload &&
     !typeArguments &&
-    !constantOverload &&
-    !hasScalarOverload(model.methods.lookupAllByOwner(ownerDef.nodeId, memberName), args, scopes);
+    !needsArgumentRanking(args, ownerDef, memberName, model, scopes);
   if (onlyEvents && !hasInvocationEvent(scopes, memberName)) return undefined;
   const hierarchy = invocationHierarchy(ownerDef, scopes);
   const actual = actualArguments(args, site.inScope, scopes);

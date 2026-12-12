@@ -527,7 +527,12 @@ function captureCallArguments(
       JSON.stringify(types),
     );
   }
-  if (nodes['@reference.call.member'] && nodes['@reference.name']) {
+  // Only the candidate declaration identifies the parameter order of a named call.
+  // Keep labels with their types until then, including on unqualified invocations.
+  if (
+    (nodes['@reference.call.member'] || (!positional && nodes['@reference.call.free'])) &&
+    nodes['@reference.name']
+  ) {
     recordExtensionCall(facts, nodes['@reference.name'], args, types, values);
   }
   if (positional) captureNumericLiteralShapes(grouped, call, values, types);

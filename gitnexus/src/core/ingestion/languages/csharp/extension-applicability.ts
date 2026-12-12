@@ -12,7 +12,11 @@ import {
   type ExtensionSignature,
 } from './extension-facts.js';
 
-import { isCsharpNativeInteger, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  canonicalName,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 import { conversionType } from './conversion-type.js';
 import { arrayConversion } from './array-conversions.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
@@ -244,7 +248,10 @@ function parameterIndex(
   position: number,
   name?: string,
 ): number {
-  if (name) return params.findIndex((p) => p.name === name);
+  if (name) {
+    const label = canonicalName(name);
+    return params.findIndex((p) => canonicalName(p.name) === label);
+  }
   return params.at(-1)?.variadic ? Math.min(position, params.length - 1) : position;
 }
 

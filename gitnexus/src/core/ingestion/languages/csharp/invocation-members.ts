@@ -6,10 +6,14 @@ import {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
-import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
+import { findEnclosingClassDef, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import {
+  extensionArguments,
   invocationFacts,
   invocationTypeArguments,
   invocationTypeNames,
@@ -24,7 +28,12 @@ import {
 } from './identifiers.js';
 import { csharpArityCompatibility } from './arity.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
-import { literalRulesOut, matchExtensionArguments, type Fit } from './extension-applicability.js';
+import {
+  actualArguments,
+  literalRulesOut,
+  matchExtensionArguments,
+  type Fit,
+} from './extension-applicability.js';
 
 interface Lookup {
   site: ReferenceSite;
@@ -452,7 +461,7 @@ function convertedMethod(possible: SymbolDefinition[], ctx: Lookup): SymbolDefin
         const targets = fixedParameters(other, ctx.scopes);
         if (targets?.length !== 1) return false;
         const type = targets[0].type;
-        // No exact match, and the struct converts to the competing type only one way.
+        // No exact match, and the declared type converts to the competitor only one way.
         return (
           type !== conversion.input &&
           conversion.outputs.includes(type) &&
@@ -464,6 +473,101 @@ function convertedMethod(possible: SymbolDefinition[], ctx: Lookup): SymbolDefin
   }
   return undefined;
 }
+
+/** A named argument may occupy a different slot in each overload. Only an
+ * exact match or a single applicable signature decides this comparison. */
+function namedWinner(
+  methods: readonly SymbolDefinition[],
+  args: readonly ExtensionArgument[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  if (methods.length < 2 || !args.some((arg) => arg.name)) return;
+  const applicable: SymbolDefinition[] = [];
+  const exact: SymbolDefinition[] = [];
+  for (const method of methods) {
+    const params = invocationFacts(method, scopes)?.parameters;
+    const owner = method.ownerId && scopes.defs.get(method.ownerId);
+    if (!params || !owner || method.typeParameters?.length) return;
+    const match = matchExtensionArguments(args, params, {
+      caller: site.inScope,
+      declaration: declaringScope(owner) ?? site.inScope,
+      scopes,
+    });
+    if (match.fit === 'unknown') return;
+    if (match.fit === 'no') continue;
+    applicable.push(method);
+    if (match.types.every((type, i) => isCsharpReservedTypeKeyword(type) && type === args[i].type))
+      exact.push(method);
+  }
+  if (exact.length === 1) return exact[0];
+  return applicable.length === 1 ? applicable[0] : undefined;
+}
+
+export function namedStaticMethod(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  if (
+    site.callForm !== 'member' ||
+    site.explicitReceiver?.name !== owner.qualifiedName?.split('.').at(-1)
+  )
+    return;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const args = path && extensionArguments(scopes, path, site);
+  if (!args || !args.some((a) => a.name) || invocationTypeArguments(scopes, site)) return;
+  const own = findEnclosingClassDef(site.inScope, scopes)?.nodeId === owner.nodeId;
+  const methods = model.methods.lookupAllByOwner(owner.nodeId, site.name).filter((method) => {
+    const facts = invocationFacts(method, scopes);
+    return facts?.static && (own || facts.visibility === 'public');
+  });
+  const definition = namedWinner(
+    methods,
+    actualArguments(args, site.inScope, scopes),
+    site,
+    scopes,
+  );
+  if (definition) return { kind: 'resolved', definition };
+}
+
+export const resolveCsharpNamedCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
+  site,
+  scopes,
+  model,
+) => {
+  if (site.argumentTypes !== undefined) return;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const args = path && extensionArguments(scopes, path, site);
+  if (!args || !args.some((arg) => arg.name) || invocationTypeArguments(scopes, site)) return;
+  const owner = findEnclosingClassDef(site.inScope, scopes);
+  if (!owner) return;
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const claim = lookupNameClaim(site.inScope, site.name, scopes, lookup);
+  if (
+    claim.typeBinding ||
+    claim.bindings.some(({ def }) => def.type !== 'Method' || def.ownerId !== owner.nodeId)
+  )
+    return;
+  const caller = scopes.scopeTree
+    .getScope(site.callerScope ?? site.inScope)
+    ?.ownedDefs.find((d) => d.type === 'Method');
+  const methods = model.methods.lookupAllByOwner(owner.nodeId, site.name);
+  if (
+    !caller ||
+    (invocationFacts(caller, scopes)?.static &&
+      methods.some((m) => !invocationFacts(m, scopes)?.static))
+  )
+    return;
+  const definition = namedWinner(
+    methods,
+    actualArguments(args, site.inScope, scopes),
+    site,
+    scopes,
+  );
+  if (definition) return { kind: 'resolved', definition };
+};
 
 function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
   const method = possible[0];
@@ -477,7 +581,8 @@ function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup
       detail: 'csharp-instance-method-arguments',
     };
   if (possible.length > 1) {
-    const winner = betterNullTarget(possible, ctx);
+    const winner =
+      betterNullTarget(possible, ctx) ?? namedWinner(possible, ctx.args, ctx.site, ctx.scopes);
     return winner ? { kind: 'resolved', definition: winner } : 'method-group';
   }
   return { kind: 'resolved', definition: method };

@@ -55,6 +55,7 @@ import {
   resolveCsharpExtensionMember,
   selectCsharpExtensionReceiver,
 } from './extension-methods.js';
+import { resolveCsharpNamedCall } from './invocation-members.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -167,6 +168,7 @@ const csharpScopeResolver: ScopeResolver = {
   // `Order` declares no applicable member of that name. See
   // `extension-methods.ts` for the lookup rules.
   resolveReceiverMember: resolveCsharpExtensionMember,
+  resolveUnqualifiedCall: resolveCsharpNamedCall,
   resolveDeclaredReceiverMember: resolveCsharpArrayMember,
   selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
