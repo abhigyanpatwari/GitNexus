@@ -449,6 +449,7 @@ export function emitRustScopeCaptures(
       const callNode = nodeIfType(callAnchorNode, 'call_expression', 'struct_expression');
       if (callNode !== null) {
         const arity = computeRustCallArity(callNode);
+        captureScopedArgument(grouped, callNode, arity, nameClaims);
         grouped['@reference.arity'] = syntheticCapture('@reference.arity', callNode, String(arity));
       }
     }
@@ -694,6 +695,56 @@ function computeRustDeclarationArity(fnNode: SyntaxNode): {
   return { parameterCount: count, requiredParameterCount: count };
 }
 
+/** The first argument of Trait::method(value) can identify Self. Only
+ * publish a written type when the identifier still names that parameter.
+ * A closer let, match arm or closure binding takes precedence. */
+function scopedCallParameter(
+  call: SyntaxNode,
+  claims: ReturnType<typeof collectRustNameClaims>,
+): string | undefined {
+  const args = call.childForFieldName('arguments');
+  let arg = args?.namedChildren.find((child) => !child.isExtra);
+  if (arg?.type === 'reference_expression') arg = arg.childForFieldName('value') ?? undefined;
+  if (arg?.type !== 'identifier') return undefined;
+  const name = canonicalRustIdent(arg.text);
+  for (let node = call.parent; node !== null; node = node.parent) {
+    if (node.type === 'function_item') {
+      const parameters = node.childForFieldName('parameters');
+      const parameter = parameters?.namedChildren.find((item) => {
+        const pattern = item.childForFieldName('pattern');
+        return pattern?.type === 'identifier' && canonicalRustIdent(pattern.text) === name;
+      });
+      const type = parameter?.childForFieldName('type');
+      return type?.type === 'reference_type' ? type.childForFieldName('type')?.text : type?.text;
+    }
+    if (
+      claims
+        .get(node.id)
+        ?.some((claim) => claim.purpose !== 'type' && canonicalRustIdent(claim.name) === name)
+    )
+      return undefined;
+  }
+  return undefined;
+}
+
+function captureScopedArgument(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  arity: number,
+  claims: ReturnType<typeof collectRustNameClaims>,
+): void {
+  if (!grouped['@reference.qualified-name'] || arity === 0) return;
+  const first = scopedCallParameter(call, claims);
+  if (!first) return;
+  const types = new Array<string>(arity).fill('');
+  types[0] = first;
+  grouped['@reference.parameter-types'] = syntheticCapture(
+    '@reference.parameter-types',
+    call,
+    JSON.stringify(types),
+  );
+}
+
 function computeRustCallArity(callNode: SyntaxNode): number {
   if (callNode.type === 'struct_expression') {
     const body = callNode.childForFieldName('body');
@@ -712,7 +763,7 @@ function computeRustCallArity(callNode: SyntaxNode): number {
   let count = 0;
   for (let i = 0; i < args.namedChildCount; i++) {
     const child = args.namedChild(i);
-    if (child !== null) count++;
+    if (child !== null && !child.isExtra) count++;
   }
   return count;
 }

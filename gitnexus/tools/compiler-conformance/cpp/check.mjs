@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { clangReport } from '../native/clang.mjs';
 import { checkProjects, readProjects } from '../native/projects.mjs';
-import { compilerPath } from '../native/toolchain.mjs';
+import { compilerPath } from '../toolchain.mjs';
 
 const flags = ['-std=c++20'];
 

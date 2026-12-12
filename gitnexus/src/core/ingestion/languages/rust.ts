@@ -29,6 +29,7 @@ import { rustVariableConfig } from '../variable-extractors/configs/rust.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { rustCallConfig } from '../call-extractors/configs/rust.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
+import { extractAxumRoutes } from '../route-extractors/axum.js';
 import {
   emitRustScopeCaptures,
   collectRustCaptureSideChannel,
@@ -214,4 +215,14 @@ export const rustProvider = defineLanguage({
   importOwningScope: rustImportOwningScope,
   receiverBinding: rustReceiverBinding,
   arityCompatibility: rustArityCompatibility,
+  extractDecoratorRoutes: (tree, filePath, lineOffset) => {
+    return extractAxumRoutes(tree.rootNode).map((route) => ({
+      filePath,
+      routePath: route.routePath,
+      decoratorName: 'route',
+      httpMethod: undefined,
+      lineNumber: route.lineNumber + lineOffset,
+      source: 'rust-axum-route',
+    }));
+  },
 });

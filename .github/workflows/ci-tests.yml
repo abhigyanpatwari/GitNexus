@@ -30,6 +30,7 @@ jobs:
           - { provider: cpp, label: C++ }
           - { provider: csharp, label: C# }
           - { provider: swift, label: Swift }
+          - { provider: rust, label: Rust }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -53,7 +54,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Select the installed Go compiler
+        if: matrix.provider == 'go'
+        run: echo "GO=$(command -v go)" >> "$GITHUB_ENV"
+      - name: Select the installed Rust compiler
+        if: matrix.provider == 'rust'
+        run: echo "RUSTC_BIN=$(command -v rustc)" >> "$GITHUB_ENV"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: conformance-python
         if: matrix.provider == 'python'
         with:
           python-version: '3.13'
@@ -63,10 +71,10 @@ jobs:
       - name: Ensure FTS + VECTOR extensions installed
         working-directory: gitnexus
         run: node --import tsx scripts/ensure-fts.ts
-      - name: Verify shared compiler comparison controls
+      - name: Verify shared toolchain and compiler comparison controls
         if: matrix.provider == 'c'
         working-directory: gitnexus
-        run: node --test tools/compiler-conformance/native/controls.test.mjs
+        run: node --test tools/compiler-conformance/toolchain.test.mjs tools/compiler-conformance/native/controls.test.mjs
       - name: Compare fixture declarations with GitNexus
         working-directory: gitnexus
         env:
@@ -74,6 +82,7 @@ jobs:
           # Pin the system launchers so the runners do not search PATH for them.
           GITNEXUS_CONFORMANCE_DOTNET: /usr/bin/dotnet
           GITNEXUS_CONFORMANCE_SWIFTC: /usr/local/bin/swiftc
+          PYTHON_BIN: ${{ steps.conformance-python.outputs.python-path }}
           NODE_V8_COVERAGE: ${{ runner.temp }}/conformance-v8
           GITNEXUS_BENCH: '1'
           GITNEXUS_WORKER_READY_TIMEOUT_MS: '60000'
@@ -582,7 +591,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift
+      CONFORMANCE_PROVIDERS: go java typescript python c cpp csharp swift rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -710,6 +719,13 @@ jobs:
         with:
           name: swift-conformance-coverage
           path: ${{ runner.temp }}/swift-conformance-coverage
+      - name: Download Rust conformance coverage
+        id: rust-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: rust-conformance-coverage
+          path: ${{ runner.temp }}/rust-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
         if: >-
@@ -721,7 +737,8 @@ jobs:
               steps.c-lcov-download.outcome == 'success' &&
               steps.cpp-lcov-download.outcome == 'success' &&
               steps.csharp-lcov-download.outcome == 'success' &&
-              steps.swift-lcov-download.outcome == 'success' }}
+              steps.swift-lcov-download.outcome == 'success' &&
+              steps.rust-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info

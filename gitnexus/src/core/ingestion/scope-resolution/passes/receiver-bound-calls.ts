@@ -323,26 +323,33 @@ interface SiteReceiverInput {
   readonly returned?: TypeRef;
 }
 
-/** A validation hook may inspect intermediate types without supplying a new
- * dispatch target. Only a proven rejection can affect normal resolution. */
+/** The validation pass observes intermediate types without choosing a
+ * dispatch target. Only a proven rejection blocks normal member lookup. */
+function permitsIndexLookup(input: SiteReceiverInput): boolean {
+  const { site, chain, scopes, index, options, validate, returned } = input;
+  const check = options.indexOperandCheck;
+  if (check?.rejected) return false;
+  if (!check || !chain || !validate) return true;
+  if (returned) {
+    elementAfterTrailingIndexSteps(returned, input, true);
+  } else {
+    foldReceiverChainPosition(chain, site.inScope, scopes, index, {
+      ...options,
+      elementTypeOf: validate,
+      onNameFallback: undefined,
+      validatingIndexOperands: true,
+    });
+  }
+  if (check.blocksMemberLookup) return false;
+  check.finishValidation();
+  return true;
+}
+
 function resolveSiteReceiver(
   input: SiteReceiverInput,
 ): (TypedCompoundReceiver & { readonly addressable?: boolean }) | undefined {
-  const { site, chain, scopes, index, options, validate, producer, returned } = input;
-  const check = options.indexOperandCheck;
-  if (check?.rejected) return undefined;
-  if (check && chain && validate) {
-    if (returned) elementAfterTrailingIndexSteps(returned, input, true);
-    else
-      foldReceiverChainPosition(chain, site.inScope, scopes, index, {
-        ...options,
-        elementTypeOf: validate,
-        onNameFallback: undefined,
-        validatingIndexOperands: true,
-      });
-    if (check.blocksMemberLookup) return undefined;
-    check.finishValidation();
-  }
+  if (!permitsIndexLookup(input)) return undefined;
+  const { site, scopes, index, options, producer, returned } = input;
   if (!producer)
     return resolveCompoundReceiverTyped(
       site.explicitReceiver.name,
@@ -2723,7 +2730,10 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         compoundReceiverUnresolved = resolved === undefined;
-        if (resolved && emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)) {
+        if (
+          resolved &&
+          emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)
+        ) {
           continue;
         }
       }
@@ -3267,9 +3277,7 @@ function emitReceiverBoundCallsInPass(
                 typeRef.lookupPosition,
               )
             : undefined;
-        const targetFiles3 = walkChains
-          ? chainDef3 && [chainDef3.filePath]
-          : bindingNamespaceFiles;
+        const targetFiles3 = walkChains ? chainDef3 && [chainDef3.filePath] : bindingNamespaceFiles;
         if (targetFiles3 !== undefined && className.length > 0) {
           let found3 = false;
           for (const targetFile3 of targetFiles3) {

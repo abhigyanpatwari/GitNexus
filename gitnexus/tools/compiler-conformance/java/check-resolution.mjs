@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import { compareCodeUnits } from '../compare.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -32,12 +33,7 @@ const contracts = [
   'overload-contracts',
 ].filter((name) => !process.argv[2] || name.includes(process.argv[2]));
 assert.ok(dirs.length || contracts.length, 'No matching Java resolution projects');
-assert.ok(path.isAbsolute(process.env.JAVA_HOME ?? ''), 'Set JAVA_HOME to an absolute JDK 21 path');
-const java = path.join(
-  process.env.JAVA_HOME,
-  'bin',
-  process.platform === 'win32' ? 'java.exe' : 'java',
-);
+const java = compilerPath('java');
 const oracle = fileURLToPath(
   new URL('./org/gitnexus/conformance/RecoveryOracle.java', import.meta.url),
 );

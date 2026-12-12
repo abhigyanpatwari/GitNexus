@@ -703,4 +703,25 @@ describe('Rust module membership', () => {
     expect(replaced).toBe(true);
     expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'tests/helper.rs')).toBeUndefined();
   });
+
+  it('admits unshadowed raw standard-library globs and macro prefixes', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/main.rs': 'use r#std::*;\nfn f() { println!("hi"); r#std::println!("ok"); }\n',
+      'tests/helper.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    expect(rustFilesShareCargoTarget(config, 'src/main.rs', 'tests/helper.rs')).toBe(false);
+  });
+
+  it('keeps shadowed raw standard-library globs unproven', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/main.rs': 'use ext as r#std;\nuse r#std::*;\nfn f() { println!("hi"); }\n',
+      'tests/helper.rs': '',
+    });
+    expect(
+      rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/main.rs', 'tests/helper.rs'),
+    ).toBeUndefined();
+  });
 });

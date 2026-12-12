@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { clangReport } from '../native/clang.mjs';
 import { checkProjects, readProjects } from '../native/projects.mjs';
-import { compilerPath } from '../native/toolchain.mjs';
+import { compilerPath } from '../toolchain.mjs';
 
 console.log(
   execFileSync(compilerPath('clang'), ['--version'], { encoding: 'utf8' }).split('\n')[0],

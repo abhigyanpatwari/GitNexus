@@ -5,7 +5,7 @@
   },
   "rust-2730-crate-layout/crates/noob/src/agent/sched.rs": {
     "captureGroups": 25,
-    "digest": "84e04d00cb1eee7ce94deae4ae62af87bc72a04c7d908bcf83208ec6cdc40985"
+    "digest": "e08807f59cf65c5f933966ddc5e021b22361482245b15d7e06851ae1bbec42fa"
   },
   "rust-2730-crate-layout/crates/noob/src/lib.rs": {
     "captureGroups": 5,
@@ -41,11 +41,11 @@
   },
   "rust-2730-samename-wrapper/src/main.rs": {
     "captureGroups": 27,
-    "digest": "a063a4a27ab5f1c019f6ef6d6532760785b27e9bebc4dd7e957144751ec4b101"
+    "digest": "6082c7d43957bc7c12d73b380529335cbe46eb74cbf353d7679d8bfb10e46a7c"
   },
   "rust-2730-samename-wrapper/src/sched.rs": {
     "captureGroups": 47,
-    "digest": "bb3da692aee5b433ad7afdb0145c596150c739dc561c7921c9db2e12cb58e35c"
+    "digest": "8ff6c407e13c6bd97b4f83be51530586ff1ce08944c4e6cf61b5aa3cd9f9ee13"
   },
   "rust-2730-samename-wrapper/src/tools.rs": {
     "captureGroups": 26,
@@ -69,7 +69,7 @@
   },
   "rust-2730-workspace-crates/crates/alpha/src/sched.rs": {
     "captureGroups": 10,
-    "digest": "fb4f967fa212233c429dc3d19a7faacca33f25e4e5d97e4d298df5923f757bee"
+    "digest": "339418d9e2591a8562e2c8ae8a9e6d3a58e7dd9c15934314c82a09b74b551349"
   },
   "rust-2730-workspace-crates/crates/alpha/src/tools.rs": {
     "captureGroups": 9,
@@ -81,7 +81,7 @@
   },
   "rust-2730-workspace-crates/crates/beta/src/sched.rs": {
     "captureGroups": 10,
-    "digest": "184c6dd5fcf01797024f450da7b88ec2238ce6a7f9a4ec738ca149b422a6186c"
+    "digest": "5905815ceede223c39e6f3bc1d07d800b35a0b59e3b3e208130bcadaa593a65e"
   },
   "rust-2730-workspace-crates/crates/beta/src/tools.rs": {
     "captureGroups": 9,
@@ -174,6 +174,10 @@
   "rust-async-binding/src/user.rs": {
     "captureGroups": 11,
     "digest": "d543f4cf98de276389346162d9b1210f1152a07e98e4d3abfb0ffa5b176ff16e"
+  },
+  "rust-axum-routes/src/routes.rs": {
+    "captureGroups": 53,
+    "digest": "5f1ba9b7feda3b592dedf4cc7a34d05febeee891dd8ef137dec5123928c155e5"
   },
   "rust-call-result-binding/src/main.rs": {
     "captureGroups": 12,

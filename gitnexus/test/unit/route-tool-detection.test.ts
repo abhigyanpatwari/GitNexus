@@ -7,6 +7,8 @@ import {
   normalizeFetchURL,
   routeMatches,
 } from '../../src/core/ingestion/route-extractors/nextjs.js';
+import { getRustParser } from '../../src/core/ingestion/languages/rust/query.js';
+import { extractAxumRoutes } from '../../src/core/ingestion/route-extractors/axum.js';
 import { phpFileToRouteURL } from '../../src/core/ingestion/route-extractors/php.js';
 import {
   extractMiddlewareChain,
@@ -195,6 +197,21 @@ describe('routeMatches', () => {
     expect(routeMatches('/api/orgs/[param]/grants', '/api/orgs/[slug]/grants')).toBe(true);
   });
 
+  it('matches Axum colon dynamic segments against concrete and normalized fetches', () => {
+    expect(
+      routeMatches(
+        '/api/v1/provider/accounts/acct-1/licenses',
+        '/api/v1/provider/accounts/:id/licenses',
+      ),
+    ).toBe(true);
+    expect(
+      routeMatches(
+        '/api/v1/provider/accounts/[param]/licenses/quantity',
+        '/api/v1/provider/accounts/:id/licenses/quantity',
+      ),
+    ).toBe(true);
+  });
+
   it('matches catch-all routes against longer paths', () => {
     expect(routeMatches('/api/docs/a/b/c', '/api/[...slug]')).toBe(true);
     expect(routeMatches('/api/proxy/x', '/api/[...slug]')).toBe(true);
@@ -212,6 +229,62 @@ describe('routeMatches', () => {
   it('matches optional catch-all routes [[...slug]]', () => {
     expect(routeMatches('/api/docs/a/b', '/api/[[...slug]]')).toBe(true);
     expect(routeMatches('/api/proxy/x', '/api/[[...slug]]')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rust Axum route extractor
+// ---------------------------------------------------------------------------
+
+describe('extractAxumRoutes', () => {
+  const parseRoutes = (source: string) => extractAxumRoutes(getRustParser().parse(source).rootNode);
+
+  it('uses mounted paths and ignores route text in strings and nested comments', () => {
+    const routes = parseRoutes(
+      [
+        'fn routes() {',
+        '  let _ = r##".route("/fake", get(fake))"##;',
+        '  let _ = br#".route("/bytes", get(bytes))"#;',
+        '  /* .route("/outer", get(a)) /* nested */ .route("/inner", get(b)) */',
+        '  Router::new()',
+        '    .route(/* mounted */ r#"/real"#, get(a))',
+        '    .route("/next", get(b));',
+        '}',
+      ].join('\n'),
+    );
+    expect(routes).toEqual([
+      { routePath: '/real', lineNumber: 6 },
+      { routePath: '/next', lineNumber: 7 },
+    ]);
+  });
+
+  it('extracts chained single-line and multiline Router::route declarations', () => {
+    const routes = parseRoutes(`
+      pub fn routes() -> axum::Router<State> {
+        axum::Router::new()
+          .route("/api/v1/workspace/billing/usage", get(my_usage_handler))
+          .route(
+            "/api/v1/provider/accounts/:id/licenses/quantity",
+            put(update_account_license_quantity_handler),
+          )
+      }
+    `);
+
+    expect(routes.map((route) => route.routePath)).toEqual([
+      '/api/v1/workspace/billing/usage',
+      '/api/v1/provider/accounts/:id/licenses/quantity',
+    ]);
+  });
+
+  it('ignores non-absolute routes and deduplicates repeated paths', () => {
+    const routes = parseRoutes(`
+      Router::new()
+        .route("relative", get(relative))
+        .route("/api/v1/workspace/billing/usage", get(a))
+        .route("/api/v1/workspace/billing/usage", post(b))
+    `);
+
+    expect(routes.map((route) => route.routePath)).toEqual(['/api/v1/workspace/billing/usage']);
   });
 });
 

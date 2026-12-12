@@ -1382,7 +1382,7 @@ function signatureName(name: string, context: SignatureContext): string | undefi
       if (builtin) return builtin;
       break;
     }
-    if (!selected || selected.def.type !== 'TypeAlias') break;
+    if (selected?.def.type !== 'TypeAlias') break;
     const target = selected.def.declaredType?.trim();
     if (!target || !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(target)) break;
     scope = selected.scope;

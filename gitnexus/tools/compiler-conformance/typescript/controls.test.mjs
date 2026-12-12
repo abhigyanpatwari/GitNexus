@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -159,9 +160,7 @@ export function nonCallable() {
           }),
         );
         const { graph } = await runPipelineFromRepo(dir, () => {});
-        const cli = fileURLToPath(
-          new URL('bin/tsc', import.meta.resolve('typescript/package.json')),
-        );
+        const cli = compilerPath('tsc');
         execFileSync(process.execPath, [cli, '--project', dir], { stdio: 'inherit' });
         const calls = await import(pathToFileURL(path.join(out, 'use.js')).href);
         const observed = [];

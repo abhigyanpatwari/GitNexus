@@ -56,6 +56,23 @@ The GitNexus adapters read source bindings, resolution outcomes and published ca
 2. Translate the native source ranges, declarations, and outcomes into reports. A command-line producer can write JSON using its language's standard library.
 3. Run the comparison and verify that changing one selected target produces a mismatch at the correct source range.
 
+## Compiler selection
+
+All nine providers and their controls use [toolchain.mjs](toolchain.mjs). The `compilerPath` helper resolves only the requested driver, so each job can run with just its own SDK. Each provider owns the compiler flags, project layout and interpretation of its compiler's output.
+
+| Provider | What selects the compiler |
+| --- | --- |
+| Java | `JAVA_HOME` must point to a JDK 21 installation. The Java launcher runs the javac reporter. |
+| TypeScript | The CLI comes from the same installed `typescript` package as the compiler API. |
+| Python | `PYTHON_BIN` or `python3` |
+| Go | `GO` or `go` |
+| Rust | `RUSTC_BIN` or `rustc` |
+| C and C++ | `clang`, `clang++` and `g++` on `PATH` |
+| C# | `GITNEXUS_CONFORMANCE_DOTNET` or `dotnet` |
+| Swift | `GITNEXUS_CONFORMANCE_SWIFTC` or `swiftc` |
+
+Use an absolute path for a trusted installation outside the checkout. Go, Rust and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing all nine compilers.
+
 ## C, C++, C# and Swift fixtures
 
 Build the CLI with `npm run build` from `gitnexus/`. Run any provider independently. CI runs each in the compiler conformance matrix and includes its source coverage in the CLI report.
@@ -67,7 +84,7 @@ Build the CLI with `npm run build` from `gitnexus/`. Run any provider independen
 | `npm run test:conformance:csharp` | .NET SDK 8 or newer with C# 12 | Roslyn symbols for calls, reduced extension methods, explicit constructors and compiler diagnostics |
 | `npm run test:conformance:swift` | Swift 6.4.3 with JSON AST output | Declaration identities and calls after type checking, including subscripts, shadowed bindings and imports between source modules |
 
-Install the compilers in an absolute directory on `PATH` outside the checkout. Automatic lookup skips relative entries, `node_modules` and, on Unix, world-writable tool directories and executables. GitHub's Ubuntu runners install .NET and Swift under a world-writable `/usr/share`. CI pins the absolute paths of the system launchers with `GITNEXUS_CONFORMANCE_DOTNET` and `GITNEXUS_CONFORMANCE_SWIFTC`. Use these overrides only for trusted installations. They still exclude the checkout and `node_modules`, including symlink targets. The runners preserve the driver names for `clang++` and `swiftc`. Fixture programs are never run. Clang must support JSON AST dumps. The C# runner builds the reporter in a temporary directory, using Roslyn from the installed SDK with package sources disabled. Swift compiles any listed modules in order in a temporary directory. The Swift package manifest is input to GitNexus and is never run.
+These four runners compile fixture programs without running them. Clang must support JSON AST dumps. The C# runner builds the reporter in a temporary directory, using Roslyn from the installed SDK with package sources disabled. Swift compiles any listed modules in order in a temporary directory. The Swift package manifest is input to GitNexus and is never run.
 
 ### Add a case
 
@@ -159,6 +176,14 @@ After `npm run build`, run `npm run test:conformance:go` from `gitnexus/` with G
 The command also checks the built CLI's graph metadata, access edges, runtime dispatch, framework routes, workers and incremental analysis. Put those assertions in the [Go product checks](go/product). The [shared fixture ownership check](check-fixture-ownership.mjs) rejects Go compiler projects and Go file maps passed to resolver fixture helpers from Vitest. It also detects inline Go inputs in resolver integration suites. On Windows and macOS, the release workflow runs `node tools/compiler-conformance/go/check-products.mjs --platform` against the native worker and storage backends.
 
 For one fixture, pass its directory to `node tools/compiler-conformance/go/check.mjs`. The [Go conformance guide](go/README.md) describes the report fields, offline imports and diagnostic pins.
+
+## Rust fixtures
+
+Run `npm run test:conformance:rust` after building the CLI. The runner compiles each crate listed in [the Rust manifest](rust/fixtures.json) with debug information and optimization disabled. It reads LLVM IR to identify the source declarations and direct caller-to-callee pairs produced by `rustc`. It checks the source file and line of every observed declaration and compares those pairs with the published GitNexus graph. It does not execute the crate or compare individual expression ranges. A call that emits no direct LLVM call or invoke cannot provide a target for this comparison.
+
+Put a self-contained crate under `test/fixtures/compiler-conformance/rust-<case>/`. Give each callable its own source line. Use `#[inline(never)]` on callees when a test depends on their presence in the IR. Run `node tools/compiler-conformance/rust/check.mjs test/fixtures/compiler-conformance/rust-<case>` to compare just that project. Review the declarations and edges from `rust/rustc-report.mjs` before recording their counts in the manifest. The [trait fixture](../../test/fixtures/compiler-conformance/rust-ufcs-traits) distinguishes the imported type from a type with the same name in another module.
+
+Use [Rust product checks](rust/product) for invalid programs, missing edges, diagnostics from the analyzer and graph features outside LLVM's call evidence. The fixture ownership check keeps those Rust projects and inline resolver cases in this job. The full command also runs the IR parser controls and [provider checks](rust/test/provider).
 
 ## Coverage credit and adding a provider
 

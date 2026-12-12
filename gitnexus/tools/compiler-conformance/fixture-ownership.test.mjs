@@ -289,6 +289,18 @@ test('allows graph metadata, mocked paths, and file-backed projects in other lan
   );
 });
 
+test('recognizes a Rust fixture whose only declaration is a type alias', () => {
+  const uses = fixtureUses(
+    'rust',
+    "const files = { 'src/lib.rs': 'type Alias = u8;' };",
+    'test/integration/resolvers/rust-alias.test.ts',
+  );
+  assert.deepEqual(
+    uses.map(({ path }) => path),
+    ['src/lib.rs'],
+  );
+});
+
 test('detects Java declarations in virtual file maps and language fixture tables', () => {
   const uses = javaFixtureUses(`
     const contents = { 'Example.java': 'package demo; class Example {}' };

@@ -22,4 +22,5 @@ module.exports = [
   { id: 'cpp', label: 'C++' },
   { id: 'csharp', label: 'C#' },
   { id: 'swift', label: 'Swift' },
+  { id: 'rust', label: 'Rust' },
 ];

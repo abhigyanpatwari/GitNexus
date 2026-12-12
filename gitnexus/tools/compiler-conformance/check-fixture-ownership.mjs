@@ -1,4 +1,5 @@
 import { pythonFixtureRule } from './python/fixture-ownership.mjs';
+import { rustFixtureRule } from './rust/fixture-ownership.mjs';
 import { compareCodeUnits } from './compare.mjs';
 import { globSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -61,6 +62,7 @@ const rules = new Map([
     },
   ],
   ['python', pythonFixtureRule],
+  ['rust', rustFixtureRule],
 ]);
 const fixtureRoots = new Map([
   ['FIXTURES', 'fixtures/lang-resolution'],

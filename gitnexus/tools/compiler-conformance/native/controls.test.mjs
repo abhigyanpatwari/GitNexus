@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { checkProjects, checkReports, validateProject } from './projects.mjs';
 import { compilerDiagnostics, diagnosticForCall, sourcePositions } from './positions.mjs';
 import { compilerReport } from './report.mjs';
-import { compilerPath } from './toolchain.mjs';
 
 const project = { project: 'controls', names: new Set(['pick']), sites: 2, edges: 2 };
 const from = 'Input#4:0';
@@ -148,47 +144,6 @@ test('requires one compiler error inside each rejected call', () => {
   assert.throws(() => compilerDiagnostics(error, file, bytes, () => undefined));
   assert.throws(() => compilerDiagnostics(error, 'Other.swift', bytes, () => 'invalid_call'));
 });
-
-test(
-  'resolves external compiler drivers without losing their symlink names',
-  {
-    skip: process.platform === 'win32',
-  },
-  (t) => {
-    const root = mkdtempSync(join(tmpdir(), 'compiler-path-'));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const local = join(root, 'node_modules', '.bin');
-    const unsafe = join(root, 'shared');
-    const tools = join(root, 'install');
-    const driver = join(root, 'swift-driver');
-    writeFileSync(driver, '', { mode: 0o755 });
-    for (const dir of [local, unsafe, tools]) {
-      mkdirSync(dir, { recursive: true });
-      symlinkSync(driver, join(dir, 'swiftc'));
-    }
-    chmodSync(unsafe, 0o777);
-    const skipped = ['', '.', 'bin', local, unsafe].join(delimiter);
-    const search = skipped + delimiter + tools;
-    const executable = join(tools, 'swiftc');
-    assert.throws(() => compilerPath('swiftc', { search: skipped }), /No executable/);
-    assert.equal(compilerPath('swiftc', { search }), executable);
-    assert.throws(() => compilerPath('../swiftc', { search }), /Unsupported/);
-
-    // The hosted runner stores the actual driver under a writable /usr/share.
-    chmodSync(driver, 0o777);
-    assert.throws(() => compilerPath('swiftc', { search }), /No executable/);
-    assert.equal(compilerPath('swiftc', { executable }), executable);
-    for (const invalid of ['swiftc', driver, join(local, 'swiftc'), join(root, 'swiftc')]) {
-      assert.throws(() => compilerPath('swiftc', { executable: invalid }), /Invalid/);
-    }
-    const packageDriver = join(local, 'dotnet');
-    writeFileSync(packageDriver, '', { mode: 0o755 });
-    const link = join(tools, 'dotnet');
-    symlinkSync(packageDriver, link);
-    assert.throws(() => compilerPath('dotnet', { executable: link }), /Invalid/);
-    assert.throws(() => compilerPath('dotnet', { search }), /No executable/);
-  },
-);
 
 test('finishes each compiler project before the next and reports all failures', async () => {
   const events = [];

@@ -4,9 +4,9 @@ import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { checkProjects, readProjects } from '../native/projects.mjs';
-import { compilerPath } from '../native/toolchain.mjs';
+import { compilerPath } from '../toolchain.mjs';
 
-const dotnet = compilerPath('dotnet', { executable: process.env.GITNEXUS_CONFORMANCE_DOTNET });
+const dotnet = compilerPath('dotnet');
 
 // Use the compiler shipped with the SDK. Build in an isolated directory so a
 // project in the checkout cannot add targets, analyzers, or package sources.

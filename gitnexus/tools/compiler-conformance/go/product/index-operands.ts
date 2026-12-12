@@ -3,7 +3,7 @@ import { it } from 'node:test';
 import { getRelationships } from '../../../../test/helpers/resolution-graph.js';
 import { compareCodeUnits } from '../../compare.mjs';
 import { analyzeFixture } from '../fixture.js';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { rangesOverlap } from 'gitnexus-shared';
 import { goProvider } from '../../../../dist/core/ingestion/languages/go.js';
@@ -16,7 +16,6 @@ import {
   type ParseCache,
 } from '../../../../dist/storage/parse-cache.js';
 import { clearParsedFileStore } from '../../../../dist/storage/parsedfile-store.js';
-import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { bundledParseWorker, runtimeParseIdentity } from '../../bundled-worker.mjs';
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';

@@ -7,9 +7,9 @@ import { compareCodeUnits } from '../compare.mjs';
 import { compilerDiagnostics, diagnosticForCall, sourcePositions } from '../native/positions.mjs';
 import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
-import { compilerPath } from '../native/toolchain.mjs';
+import { compilerPath } from '../toolchain.mjs';
 
-const swiftc = compilerPath('swiftc', { executable: process.env.GITNEXUS_CONFORMANCE_SWIFTC });
+const swiftc = compilerPath('swiftc');
 
 function parseTree(root, files, file, flags) {
   // -primary-file typechecks against all the other sources and only reports

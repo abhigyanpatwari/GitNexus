@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { globSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,9 +18,6 @@ const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const fixturesRoot = path.join(packageRoot, 'test', 'fixtures');
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
-
-/** An empty or blank setting counts as absent. */
-export const pythonBin = () => process.env.PYTHON_BIN?.trim() || 'python3';
 
 export function entryOf(config) {
   if (text(config.entry)) return config.entry;
@@ -72,7 +70,7 @@ export function fixtureEntries(configs) {
 
 export function runCPythonReport(dir, entry) {
   const stdout = execFileSync(
-    pythonBin(),
+    compilerPath('python'),
     ['-E', '-S', '-B', script('./python-report.py'), dir, entry],
     {
       encoding: 'utf8',

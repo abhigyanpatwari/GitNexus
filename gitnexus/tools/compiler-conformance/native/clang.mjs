@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
 import { compilerDiagnostics, diagnosticForCall, sourcePositions } from './positions.mjs';
 import { compilerReport } from './report.mjs';
-import { compilerPath } from './toolchain.mjs';
+import { compilerPath } from '../toolchain.mjs';
 
 const functions = new Set(['FunctionDecl', 'CXXMethodDecl']);
 const invocations = new Set(['CallExpr', 'CXXMemberCallExpr']);
