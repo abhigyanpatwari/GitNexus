@@ -74,6 +74,24 @@ interface CallContext {
   argumentShapes?: ReferenceSite['argumentTypeClasses'];
 }
 
+function fieldArgument(
+  arg: ExtensionArgument,
+  field: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): ExtensionArgument | undefined {
+  if (!arg.mode) {
+    const integer = declaredInteger(field, scopes);
+    return integer ? { ...arg, ...integer } : undefined;
+  }
+  const member = scalarMemberOf(field, scopes);
+  if (!member) return undefined;
+  return {
+    ...arg,
+    type: member.type,
+    storage: member.storage ?? (member.writable ? 'writable' : undefined),
+  };
+}
+
 export function actualArguments(
   args: readonly ExtensionArgument[],
   caller: ScopeId,
@@ -86,19 +104,8 @@ export function actualArguments(
     if (arg.mode && arg.storage) return arg;
     const bindings = lookupNameClaim(caller, arg.variable, scopes).bindings;
     const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
-    if (!arg.mode && field) {
-      const integer = declaredInteger(field, scopes);
-      if (integer) return { ...arg, ...integer };
-    }
-    if (arg.mode) {
-      const storage = field && scalarMemberOf(field, scopes);
-      if (storage)
-        return {
-          ...arg,
-          type: storage.type,
-          storage: storage.storage ?? (storage.writable ? 'writable' : undefined),
-        };
-    }
+    const captured = field && fieldArgument(arg, field, scopes);
+    if (captured) return captured;
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
     return {
       ...arg,

@@ -32,3 +32,9 @@ public class ReviewNegative : ReviewCalls {
         return ReadStatic();
     }
 }
+
+public class InvalidBoundary { public string ValueConstraint(ReviewGeneric<int> value) => value.Label(); }
+
+public class ProtectedImplementer : IProtectedSource {
+    public static string IllegalProtected(IProtectedSource self) => self.ProtectedMember();
+}

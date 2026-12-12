@@ -46,3 +46,18 @@ public class ReviewPositive : ReviewCalls {
         return ReadInstance();
     }
 }
+
+public class BoundaryCalls {
+    public string MinimumInt() => ReviewArguments.TakeInt(ReviewArguments.MinimumInt);
+    public string MinimumLong() => ReviewArguments.TakeLong(ReviewArguments.MinimumLong);
+    public string Reordered(int value) => ReviewArguments.Named(b: value, a: 1u);
+    public string StaticConstructor() => Receiver.Reference((Initialised)new Initialised());
+    public string NullableClass(ReviewGeneric<string?> value) => value.Label();
+}
+
+public class MoreArgumentCalls {
+    public string InheritedProperty(ReviewChild x) => ReviewPicks.Pick(x.Number);
+    public string HiddenProperty(ReviewHides x) => ReviewPicks.Pick(x.Number);
+    public string EnumArgument() => ReviewPicks.Shade(Choice.First);
+    public string ValueHidesEnum(ReviewEnumValue Choice) => ReviewPicks.Shade(Choice.First);
+}

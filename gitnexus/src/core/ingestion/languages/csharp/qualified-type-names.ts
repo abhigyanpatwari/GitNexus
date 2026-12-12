@@ -1110,7 +1110,8 @@ export function unclaimedCsharpContextualType(
   config: unknown,
   contents: ReadonlyMap<string, string>,
 ): boolean {
-  const scope = id && csharpNameScopes(file).get(id);
+  if (!id || listParametersAt(file, id)?.has(canonicalName(name))) return false;
+  const scope = csharpNameScopes(file).get(id);
   return Boolean(scope && namesFor(files, config).contextualTypeUnclaimed(name, scope, contents));
 }
 

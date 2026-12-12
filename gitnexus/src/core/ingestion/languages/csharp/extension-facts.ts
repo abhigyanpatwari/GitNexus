@@ -8,7 +8,7 @@ import type {
   TypeRef,
 } from 'gitnexus-shared';
 import type { ExplicitInvocationFacts } from './explicit-invocations.js';
-import { publicMember, type ArgumentFacts } from './argument-evidence.js';
+import { constantIntegerValue, publicMember, type ArgumentFacts } from './argument-evidence.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
@@ -239,14 +239,8 @@ function recordDeclaredInteger(
     facts.integerDeclarations[nodePosition(name)] = { type, nonConstant: true };
     return;
   }
-  const initializer = name.parent?.lastNamedChild;
-  if (initializer?.type !== 'integer_literal') return;
-  const raw = initializer.text.replaceAll('_', '');
-  // Accept only an unsuffixed, nonnegative literal in range for the declared type.
-  if (!/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)$/u.test(raw)) return;
-  const n = BigInt(raw);
-  if (n <= (type === 'int' ? 2147483647n : 9223372036854775807n))
-    facts.integerDeclarations[nodePosition(name)] = { type, integer: n.toString() };
+  const integer = constantIntegerValue(type, name.parent?.lastNamedChild);
+  if (integer !== undefined) facts.integerDeclarations[nodePosition(name)] = { type, integer };
 }
 
 export function recordExtensionDeclaration(

@@ -38,6 +38,12 @@ function factsOf(file: ParsedFile): ArgumentFacts | undefined {
   return (file.captureSideChannel as ReturnType<typeof collectExtensionFacts>)?.members;
 }
 
+function typeFactsAt(def: SymbolDefinition, location: Location) {
+  const pos = def.nameRange;
+  const facts = location.file.captureSideChannel as ReturnType<typeof collectExtensionFacts>;
+  return pos && facts?.invocations?.[pos.startLine + ':' + pos.startCol];
+}
+
 function requiredVariadicArgumentsPresent(
   def: SymbolDefinition,
   file: ParsedFile,
@@ -56,6 +62,7 @@ class MemberResults {
   private readonly typeCounts = new Map<string, number>();
   private readonly aliases = new Set<string>();
   private readonly typesWithBases = new Set<string>();
+  private readonly declaredTypes = new Map<string, Location>();
 
   constructor(
     private readonly files: readonly ParsedFile[],
@@ -79,7 +86,11 @@ class MemberResults {
       this.typeCounts.set(name, (this.typeCounts.get(name) ?? 0) + 1);
     }
     for (const scope of file.scopes) {
-      for (const def of scope.ownedDefs) this.add(def, { file, scope: scope.id });
+      for (const def of scope.ownedDefs) {
+        this.add(def, { file, scope: scope.id });
+        if (scope.kind === 'Class' && CLASS_KINDS.includes(def.type))
+          this.declaredTypes.set(def.nodeId, { file, scope: scope.parent ?? scope.id });
+      }
     }
   }
 
@@ -115,6 +126,43 @@ class MemberResults {
     return this.typeParts.get(key);
   }
 
+  /** Follow one proven class base, looking up each spelling where that part was declared.
+   * A nearer declaration hides deeper members, including when its value is inaccessible. */
+  private baseParts(parts: readonly SymbolDefinition[]): readonly SymbolDefinition[] | undefined {
+    const parents = new Map<string, readonly SymbolDefinition[]>();
+    for (const part of parts) {
+      const location = this.declaredTypes.get(part.nodeId);
+      const facts = location && typeFactsAt(part, location);
+      if (!location || !facts || (parts.length > 1 && !facts.partial)) return undefined;
+      for (const base of facts.bases ?? []) {
+        if (base === 'object') continue;
+        const group = this.parts(base, location);
+        if (!group?.length) return undefined;
+        if (part.type !== 'Interface' && group[0].type === 'Interface') continue;
+        parents.set(group[0].nodeId, group);
+      }
+    }
+    if (parents.size > 1) return undefined;
+    return parents.values().next().value ?? [];
+  }
+
+  private declarations(
+    parts: readonly SymbolDefinition[],
+    name: string,
+  ): Declaration[] | undefined {
+    const seen = new Set<string>();
+    let level: readonly SymbolDefinition[] | undefined = parts;
+    while (level?.length) {
+      if (seen.has(level[0].nodeId) || level.some((p) => p.typeParameters?.length))
+        return undefined;
+      seen.add(level[0].nodeId);
+      const members = level.flatMap((part) => this.members.get(part.nodeId)?.get(name) ?? []);
+      if (members.length) return members;
+      level = this.baseParts(level);
+    }
+    return level && [];
+  }
+
   private resolve(expr: ArgumentValue, at: Location): Value | undefined {
     if (typeof expr === 'string') return { type: expr, location: at };
     const owner = enclosingCsharpTypePath(at.file, at.scope);
@@ -126,10 +174,22 @@ class MemberResults {
     if (!receiver) return undefined;
     const parts = this.parts(receiver.type, receiver.location);
     if (!parts?.length || parts.some((p) => p.typeParameters?.length)) return undefined;
-    const decls = parts.flatMap((part) => this.members.get(part.nodeId)?.get(expr.name) ?? []);
+    const enumeration =
+      receiver.staticReceiver &&
+      parts.length === 1 &&
+      parts[0].type === 'Enum' &&
+      !expr.args &&
+      parts[0];
+    if (enumeration && this.stableType(receiver.type, receiver.location)) {
+      const location = this.declaredTypes.get(enumeration.nodeId);
+      if (location && typeFactsAt(enumeration, location)?.enumMembers?.includes(expr.name))
+        return { type: receiver.type, location: receiver.location };
+    }
+    const decls = this.declarations(parts, expr.name);
+    if (!decls) return undefined;
     if (!decls.length && expr.typeReceiver && !this.typesWithBases.has(owner))
       return { type: expr.name, location: at, staticReceiver: true };
-    const sameOwner = this.parts(owner, at)?.some((p) => p.nodeId === parts[0].nodeId);
+    const sameOwner = this.parts(owner, at)?.some((part) => part.nodeId === decls[0]?.def.ownerId);
     return this.commonResult(expr, decls, receiver.staticReceiver, sameOwner, at);
   }
 

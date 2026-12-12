@@ -159,27 +159,55 @@ namespace App;
 public class Program {
     public static string GlobalCall(S s) => s.Reach();
     public static string GlobalStatic(S s) => s.Ping();
+    public static string OrdinaryGlobal() => Utility();
     public static void Main() => System.Console.WriteLine(GlobalCall(new S()) + " " + GlobalStatic(new S()));
 }
 `,
   'Models/Types.cs': `namespace Model { public class S { } }
 namespace Enabled { public static class Ext { public static string Reach(this Model.S s) => "global"; } }
-namespace StaticOnly { public static class Ext { public static string Ping(this Model.S s) => "static"; } }
+namespace StaticOnly { public static class Ext {
+    public static string Ping(this Model.S s) => "static";
+    public static string Utility() => "imported";
+} }
+namespace Separate { public static class OtherExt { public static string Utility() => "unimported"; } }
 `,
   'Other/Isolated.cs': `using Model;
 namespace Other;
 public class Isolated {
     public static string Leaked(S s) => s.Reach();
     public static string LeakedStatic(S s) => s.Ping();
+    public static string WithoutGlobal() => Utility();
 }
 `,
 };
+
+describeCsharp('implicit struct construction alongside declared constructors', () => {
+  const result = useFixture('csharp-implicit-struct-construction', {
+    'Values.cs': `public struct Value { public Value(int number) {} }
+public struct Explicit { public Explicit() {} public Explicit(int value) {} }
+public class Caller {
+  public Value Empty() => new Value();
+  public Value WithValue() => new Value(1);
+  public Explicit ExplicitEmpty() => new Explicit();
+}`,
+  });
+  it.each([
+    ['Empty', 'Struct:Values.cs:Value'],
+    ['WithValue', 'Constructor:Values.cs:Value.Value#1'],
+    ['ExplicitEmpty', 'Constructor:Values.cs:Explicit.Explicit#0'],
+  ])('%s reaches the selected construction target', (caller, expected) => {
+    const targets = getRelationships(result(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(targets.map((edge) => edge.rel.targetId)).toEqual([expected]);
+  });
+});
 
 describeCsharp('global extension imports in one compilation', () => {
   const result = useFixture('csharp-global-extension-imports', projects);
   it.each([
     ['GlobalCall', 'Reach', 'Enabled.Ext.Reach#1'],
     ['GlobalStatic', 'Ping', 'StaticOnly.Ext.Ping#1'],
+    ['OrdinaryGlobal', 'Utility', 'StaticOnly.Ext.Utility#0'],
+    ['WithoutGlobal', 'Utility', undefined],
     ['Leaked', 'Reach', undefined],
     ['LeakedStatic', 'Ping', undefined],
   ] as const)('%s follows its project imports', (caller, method, expected) => {

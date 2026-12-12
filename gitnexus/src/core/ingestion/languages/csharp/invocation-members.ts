@@ -74,7 +74,7 @@ function withinOwner(owner: SymbolDefinition, ctx: AccessContext): boolean {
 
 function protectedAccess(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const caller = findEnclosingClassDef(ctx.site.inScope, ctx.scopes);
-  if (!caller) return false;
+  if (!caller || (owner.type === 'Interface' && caller.type !== 'Interface')) return false;
   const derived = invocationHierarchy(caller, ctx.scopes);
   return derived.owners.has(owner.nodeId) && ctx.hierarchy.owners.has(caller.nodeId);
 }

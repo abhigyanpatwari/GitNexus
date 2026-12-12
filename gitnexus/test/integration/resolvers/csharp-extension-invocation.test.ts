@@ -362,13 +362,13 @@ checkInvocations(
   ['Candidates.cs', 'Calls.cs', 'Rejected.cs'],
   [
     ['StaticCall', 'Visible', 'Method:Candidates.cs:Yes.Visible#1'],
+    ['StaticOrdinary', 'Ordinary', 'Method:Candidates.cs:Yes.Ordinary#1'],
     ['LocalOrdinary', 'Visible', 'Method:Calls.cs:LocalCalls.Visible#1'],
     ['Alongside', 'Choice', 'Method:Candidates.cs:More.Choice#2'],
     ['StaticChoice', 'Choice', 'Method:Candidates.cs:Yes.Choice#2'],
   ],
   [
     ['BareExtension', 'Visible', 'overload-inapplicable', 'csharp-extension-requires-receiver'],
-    ['StaticOrdinary', 'Ordinary', 'overload-unknown', 'csharp-static-import-overload-unproven'],
     ['Sibling', 'Hidden', 'overload-inapplicable', 'csharp-extension-method-out-of-scope'],
     ['Ambiguous', 'Tie', 'member-lookup-ambiguous', 'csharp-extension-method-ambiguous'],
   ],
@@ -392,6 +392,7 @@ checkInvocations(
   'review-storage',
   ['Extensions.cs', 'Calls.cs', 'Rejected.cs'],
   [
+    ['SuffixedLong', 'Wide', 'Method:Extensions.cs:StoreExtensions.Wide#2'],
     ['Typed', 'Passing', refPassing, 'Passing(this Ticket x, ref int v)'],
     ['Inferred', 'Passing', refPassing],
     ['Copied', 'Passing', refPassing],

@@ -48,11 +48,12 @@
 import {
   extensionLookupTiers,
   installExtensionFacts,
+  signatureOf,
   type ExtensionImport,
 } from './extension-facts.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
-import { compilationGlobalUsings } from './qualified-type-names.js';
+import { compilationGlobalUsings, csharpNameScopes } from './qualified-type-names.js';
 import type { SyntaxNode } from 'tree-sitter';
 import type {
   BindingRef,
@@ -492,22 +493,32 @@ export function populateCsharpNamespaceSiblings(
     const moduleScope = parsed.scopes.find((scope) => scope.kind === 'Module');
     if (!moduleScope) continue;
     const structure = structures.get(parsed.filePath);
+    const globals = globalUsings?.(parsed.filePath);
     installNamespaceLookup(
       parsed,
       moduleScope,
       structure?.namespaces ?? [],
       inputs,
       indexes,
-      globalUsings?.(parsed.filePath),
+      globals,
     );
-    importStaticMethods(
-      moduleScope.id,
-      structure?.usingStaticPaths ?? [],
-      indexes,
-      buckets,
-      fileByPath,
-    );
+    const staticPaths = new Set(structure?.usingStaticPaths);
+    for (const directive of globals ?? []) {
+      if (directive.kind === 'namespace' && directive.importsMembers && directive.targetRaw) {
+        staticPaths.add(directive.targetRaw);
+      }
+    }
+    importStaticMethods(moduleScope.id, [...staticPaths], indexes, buckets, fileByPath);
   }
+}
+
+function namespaceBucket(name: string, buckets: Map<string, NamespaceBucket>): NamespaceBucket {
+  let bucket = buckets.get(name);
+  if (!bucket) {
+    bucket = { scopes: [], classDefs: [] };
+    buckets.set(name, bucket);
+  }
+  return bucket;
 }
 
 function collectNamespaceMembers(
@@ -515,24 +526,20 @@ function collectNamespaceMembers(
   name: string,
   buckets: Map<string, NamespaceBucket>,
 ): void {
-  let bucket = buckets.get(name);
-  if (!bucket) {
-    bucket = { scopes: [], classDefs: [] };
-    buckets.set(name, bucket);
-  }
-  // File-scoped namespaces cover only their declaration. Types below them
-  // have a Module parent. As in the scanner, the first declared namespace
-  // owns the file's top-level classes.
-  const parents = new Set(parsed.scopes.filter((s) => s.kind === 'Namespace').map((s) => s.id));
   const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
-  if (moduleScope) {
-    parents.add(moduleScope.id);
-    bucket.scopes.push(moduleScope);
-  }
+  if (moduleScope) namespaceBucket(name, buckets).scopes.push(moduleScope);
+  // Separate namespace blocks in one file may each declare a class with the
+  // same simple name. Resolve the owner of a static import by its full path.
+  const names = csharpNameScopes(parsed);
   for (const scope of parsed.scopes) {
-    if (scope.kind !== 'Class' || scope.parent === null || !parents.has(scope.parent)) continue;
+    if (scope.kind !== 'Class' || scope.parent === null) continue;
+    const parent = names.get(scope.parent);
+    if (!parent || parent.kind === 'Class') continue;
     const def = scope.ownedDefs.find(isTypeDef);
-    if (def) bucket.classDefs.push(def);
+    if (def)
+      namespaceBucket(parent.kind === 'Namespace' ? parent.path : name, buckets).classDefs.push(
+        def,
+      );
   }
 }
 
@@ -714,6 +721,9 @@ function importStaticMethods(
     for (const member of fileByPath.get(owner.filePath)?.localDefs ?? []) {
       if ((member as { ownerId?: string }).ownerId !== owner.nodeId) continue;
       if (member.type !== 'Method' && member.type !== 'Function') continue;
+      // A using static directive introduces extension methods for receiver
+      // lookup only. They cannot be invoked by their bare name.
+      if (signatureOf(member, indexes)) continue;
       const name = simpleTypeOrMemberName(member);
       if (!name) continue;
       const bindings = getAugmentationBucket(augmentations, scopeId, name);

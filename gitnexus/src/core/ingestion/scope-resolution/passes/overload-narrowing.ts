@@ -290,10 +290,11 @@ function selectRankedCandidates(
   if (typed.length) {
     if (typed.length === 1 || !rank?.ranksDeclaredParameterTypes) return typed;
     const ranked = rankByConversion(typed, argTypes, rank, hooks?.argumentTypeClasses);
-    return ranked.length ? ranked : typed;
+    return ranked?.length ? ranked : typed;
   }
   if (!rank) return candidates;
   const ranked = rankByConversion(candidates, argTypes, rank, hooks?.argumentTypeClasses);
+  if (ranked === undefined) return [];
   if (ranked.length) return ranked;
   if (hooks.incompatibleConversionsAreFinal && allConversionSlotsKnown(candidates, argTypes, rank))
     return [];
@@ -434,7 +435,7 @@ function rankByConversion(
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
   argTypeClasses?: readonly ParameterTypeClass[],
-): readonly SymbolDefinition[] {
+): readonly SymbolDefinition[] | undefined {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
   const viable: RankedOverload[] = [];
   for (const def of candidates) {
@@ -448,7 +449,7 @@ function rankByConversion(
     rankFn.unknownArgumentsAreOpaque &&
     viable[0].ranks.includes(undefined)
   )
-    return candidates;
+    return candidates.length === 1 ? undefined : candidates;
   if (viable.length <= 1) return viable.map((v) => v.def);
   if (rankFn.compareConversionTargets) {
     // A pairwise preference need not be transitive. A single undominated

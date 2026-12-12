@@ -145,12 +145,9 @@ const csharpScopeResolver: ScopeResolver = {
   heritageTypeOperands: csharpTupleTypeOperands,
   resolveQualifiedConstructor: resolveCsharpQualifiedConstructor,
   resolveConstructorCall: (owner, constructors, site, scopes) => {
-    if (
-      constructors.length ||
-      !site.arity ||
-      !invocationFacts(owner, scopes)?.implicitDefaultConstructor
-    )
-      return undefined;
+    if (!invocationFacts(owner, scopes)?.implicitDefaultConstructor) return undefined;
+    if (site.arity === 0) return { kind: 'resolved', definition: owner };
+    if (constructors.length || site.arity === undefined) return undefined;
     return {
       kind: 'inapplicable',
       detail: 'csharp-implicit-constructor-arity',

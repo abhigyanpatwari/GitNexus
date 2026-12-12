@@ -1,4 +1,6 @@
 public class StorageCalls {
+    const long Large = 4_294_967_296L;
+    public string SuffixedLong(Ticket x) => x.Wide(Large);
     static int mutable;
     static readonly int frozen = 1;
     public string Typed(Ticket x) { int value = 0; return x.Passing(ref value); }

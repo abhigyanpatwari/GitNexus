@@ -4,17 +4,17 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getCsharpParser } from './query.js';
 import { isCsharpNativeInteger } from './identifiers.js';
 
-function misparsedParameters(specifier: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
-  const generic = specifier.firstNamedChild;
-  const error = specifier.namedChildren.find((node) => node.type === 'ERROR');
-  // The grammar can consume a generic method's parameters and expression-body
-  // arrow as an erroneous explicit interface specifier, losing its invocation.
-  if (
-    generic?.type !== 'generic_name' ||
-    !error?.text.trimStart().startsWith('(') ||
-    !error.text.includes('=>')
-  )
-    return [];
+function misparsedParameters(generic: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  const parent = generic.parent;
+  // With a block body the grammar can absorb the whole signature into an
+  // error before the body. Expression bodies can look like interface specifiers.
+  if (parent?.type === 'ERROR') {
+    if (generic.nextSibling?.type !== '(') return [];
+  } else {
+    if (parent?.type !== 'explicit_interface_specifier') return [];
+    const error = parent.namedChildren.find((node) => node.type === 'ERROR');
+    if (!error?.text.trimStart().startsWith('(') || !error.text.includes('=>')) return [];
+  }
   const args = generic.namedChildren.find((node) => node.type === 'type_argument_list');
   return (
     args?.namedChildren.filter(
@@ -29,9 +29,7 @@ function misparsedParameters(specifier: Parser.SyntaxNode): readonly Parser.Synt
 export function recoverNativeTypeParameters(tree: Parser.Tree, source: string): Parser.Tree {
   if (!tree.rootNode.hasError || (!source.includes('nint') && !source.includes('nuint')))
     return tree;
-  const parameters = tree.rootNode
-    .descendantsOfType('explicit_interface_specifier')
-    .flatMap(misparsedParameters);
+  const parameters = tree.rootNode.descendantsOfType('generic_name').flatMap(misparsedParameters);
   if (!parameters.length) return tree;
   const chunks: string[] = [];
   let end = 0;

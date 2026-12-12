@@ -18,6 +18,52 @@ describe('C# ordinary method applicability', () => {
     'Lookups.cs': fixture('LookupInvalid'),
   });
 
+  it('resolves protected interface calls from a derived interface and refuses them through the base interface in an implementing class', () => {
+    const calls = (result: ReturnType<typeof valid>, caller: string) =>
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === caller && edge.target === 'ProtectedMember')
+        .map((edge) => edge.rel.targetId);
+    expect(calls(valid(), 'LegalProtected')).toEqual([
+      'Method:Targets.cs:IProtectedSource.ProtectedMember#0',
+    ]);
+    expect(calls(invalid(), 'IllegalProtected')).toEqual([]);
+  });
+
+  it.each([
+    ['InheritedProperty', 'Pick', 'int'],
+    ['HiddenProperty', 'Pick', 'string'],
+    ['EnumArgument', 'Shade', 'Choice'],
+    ['ValueHidesEnum', 'Shade', 'string'],
+  ])('%s selects the overload of the visible member type', (caller, method, parameter) => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === method,
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+      `Method:Targets.cs:ReviewPicks.${method}#1~${parameter}`,
+    ]);
+  });
+
+  it.each([
+    ['MinimumInt', 'TakeInt', 'ReviewArguments.TakeInt#1'],
+    ['MinimumLong', 'TakeLong', 'ReviewArguments.TakeLong#1'],
+    ['Reordered', 'Named', 'ReviewArguments.Named#2'],
+    ['StaticConstructor', 'Reference', 'Receiver.Reference#1'],
+    ['NullableClass', 'Label', 'ReviewGeneric.Label#0'],
+  ])('%s reaches the declared overload', (caller, name, method) => {
+    const edges = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === name,
+    );
+    expect(edges.map((edge) => edge.rel.targetId)).toEqual(['Method:Targets.cs:' + method]);
+  });
+
+  it('refuses a value argument for a nullable reference constraint', () => {
+    expect(
+      getRelationships(invalid(), 'CALLS').filter(
+        (edge) => edge.source === 'ValueConstraint' && edge.target === 'Label',
+      ),
+    ).toEqual([]);
+  });
+
   it.each([
     ['GoodBox', 'Any#1'],
     ['GoodName', 'Any#1'],

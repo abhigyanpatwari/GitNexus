@@ -65,21 +65,26 @@ function implicitNativeInputs(
     .filter((input) => input !== undefined);
 }
 
-/** A complete class or struct without an instance constructor accepts no arguments. */
+/** Parameterized instance constructors suppress the default constructor only on classes. */
 function hasImplicitDefaultConstructor(decl: SyntaxNode, partial: boolean): boolean {
-  const ordinaryType = decl.type === 'class_declaration' || decl.type === 'struct_declaration';
-  const recordStruct =
-    decl.type === 'record_declaration' && decl.children.some((c) => c.type === 'struct');
-  if ((!ordinaryType && !recordStruct) || partial || decl.hasError) return false;
+  const struct =
+    decl.type === 'struct_declaration' ||
+    (decl.type === 'record_declaration' && decl.children.some((c) => c.type === 'struct'));
+  if ((!struct && decl.type !== 'class_declaration') || partial || decl.hasError) return false;
   const modifiers = collectModifierTexts(decl);
   if (modifiers.has('abstract') || modifiers.has('static')) return false;
+  const suppressesDefault = (parameters: SyntaxNode | null | undefined) =>
+    !struct || !parameters?.namedChildren.some((node) => node.type !== 'comment');
+  const primary = decl.namedChildren.find((node) => node.type === 'parameter_list');
+  if (primary && suppressesDefault(primary)) return false;
   const body = decl.childForFieldName('body');
-  return (
-    !!body &&
-    !decl.namedChildren.some((node) => node.type === 'parameter_list') &&
-    !body.namedChildren.some(
-      (node) => node.type === 'constructor_declaration' || node.type.startsWith('preproc_'),
-    )
+  if (!body) return struct && decl.type === 'record_declaration';
+  return !body.namedChildren.some(
+    (node) =>
+      node.type.startsWith('preproc_') ||
+      (node.type === 'constructor_declaration' &&
+        !collectModifierTexts(node).has('static') &&
+        suppressesDefault(node.childForFieldName('parameters'))),
   );
 }
 

@@ -3,6 +3,7 @@ import type { ParsedFile } from 'gitnexus-shared';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { csharpProvider } from '../../../../src/core/ingestion/languages/csharp.js';
 import { populateClassOwnedMembers } from '../../../../src/core/ingestion/scope-resolution/scope/walkers.js';
+import { markNativeIntegerParameters } from '../../../../src/core/ingestion/languages/csharp/native-integers.js';
 import { populateCsharpNamespacePrefixes } from '../../../../src/core/ingestion/languages/csharp/qualified-type-names.js';
 
 function parse(src: string, filePath: string): ParsedFile {
@@ -12,6 +13,26 @@ function parse(src: string, filePath: string): ParsedFile {
   populateCsharpNamespacePrefixes(parsed);
   return parsed;
 }
+
+describe('native integers in local functions', () => {
+  it('distinguishes an enclosing method type parameter from the native type', () => {
+    const source = `class Example {
+      void Outer<nint>() { void Local(nint x) {} }
+      void Other() { void Native(nint x) {} }
+    }`;
+    const parsed = parse(source, 'Example.cs');
+    markNativeIntegerParameters([parsed], undefined, new Map([[parsed.filePath, source]]));
+    const parameter = (name: string) => {
+      const def = parsed.localDefs.find(
+        (candidate) => candidate.qualifiedName?.split('.').at(-1) === name,
+      );
+      expect(def?.declaredParameterTypes ?? def?.parameterTypes).toEqual(['nint']);
+      return def?.parameterTypeClasses?.[0]?.base;
+    };
+    expect(parameter('Local')).not.toBe('System.IntPtr');
+    expect(parameter('Native')).toBe('System.IntPtr');
+  });
+});
 
 describe('populateCsharpNamespacePrefixes', () => {
   it('stamps a file-scoped namespace on the sidecar without touching qualifiedName', () => {

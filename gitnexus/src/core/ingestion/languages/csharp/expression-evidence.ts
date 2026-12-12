@@ -109,10 +109,16 @@ function arrayEvidence(expr: SyntaxNode): ExpressionEvidence | undefined {
 export function expressionEvidence(expr: SyntaxNode): ExpressionEvidence | undefined {
   switch (expr.type) {
     case 'prefix_unary_expression': {
-      const value = intLiteral(expr.lastNamedChild);
-      return expr.firstChild?.type === '-' && value !== undefined
-        ? { type: 'int', integer: String(-value) }
-        : undefined;
+      if (expr.firstChild?.type !== '-') return undefined;
+      const operand = expr.lastNamedChild;
+      if (operand?.type !== 'integer_literal') return undefined;
+      // C# gives these decimal literals a special type only directly under unary minus.
+      const digits = operand.text.replaceAll('_', '');
+      if (digits === '2147483648') return { type: 'int', integer: '-2147483648' };
+      if (/^9223372036854775808[lL]?$/u.test(digits))
+        return { type: 'long', integer: '-9223372036854775808' };
+      const value = intLiteral(operand);
+      return value === undefined ? undefined : { type: 'int', integer: String(-value) };
     }
     case 'default_expression': {
       const type = expr.childForFieldName('type') ?? expr.firstNamedChild;

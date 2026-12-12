@@ -27,6 +27,7 @@ import {
   hasEnclosingInstance,
   methodAccessOf,
   hasInvocationEvent,
+  invocationFacts,
   invocationTypeNames,
   signatureOf,
   valueTypeOf,
@@ -467,6 +468,10 @@ function rejectIntegerCall(
 ): ReceiverMemberResolution | undefined {
   if (!site.argumentTypes?.length) return undefined;
   const direct = model.methods.lookupAllByOwner(owner.nodeId, name);
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  // The ordinary matcher maps named arguments to their formals. The fallback
+  // below compares positional slots, including expanded params arguments.
+  if (path && extensionArguments(scopes, path, site)?.some((arg) => arg.name)) return undefined;
   const variable = hasVariableInteger(site);
   const variadic =
     direct.length > 1 && direct.some((def) => def.parameterTypes?.at(-1) === 'params');
@@ -484,6 +489,42 @@ function rejectIntegerCall(
     candidateIds: methods.map((def) => def.nodeId),
     detail: 'incompatible-argument',
   };
+}
+
+/** Interface method lookup must check a protected declaration even when the file
+ * has no extension method of the same name to trigger extension lookup. */
+function protectedInterfaceInvocation(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  hierarchy: InvocationHierarchy,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  if (owner.type !== 'Interface' || !isInstanceReceiverCall(owner, site, scopes)) return undefined;
+  if (!methods.some((method) => invocationFacts(method, scopes)?.visibility?.includes('protected')))
+    return undefined;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const inputs = site.arity === 0 ? [] : path && extensionArguments(scopes, path, site);
+  if (!inputs) return undefined;
+  const args = actualArguments(inputs, site.inScope, scopes);
+  const decision = lookupInvocationMember({
+    site,
+    scopes,
+    model,
+    hierarchy,
+    args,
+    onlyEvents: false,
+    acceptsMethod: (method) => acceptsInstanceCall(method, site, args),
+  });
+  if (decision === 'method-group') return undefined;
+  return (
+    decision ?? {
+      kind: 'inapplicable',
+      detail: 'csharp-protected-interface-member',
+      candidateIds: methods.map((method) => method.nodeId),
+    }
+  );
 }
 
 function ordinaryMemberCall(
@@ -506,6 +547,7 @@ function ordinaryMemberCall(
   ]);
   return (
     ordinaryArgumentRefusal(owner, methods, site, scopes) ??
+    protectedInterfaceInvocation(owner, methods, hierarchy, site, scopes, model) ??
     rejectIntegerCall(owner, name, site, scopes, model)
   );
 }

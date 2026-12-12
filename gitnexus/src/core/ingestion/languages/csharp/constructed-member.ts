@@ -54,7 +54,11 @@ function parameterArgument(
   const clauses = invocationFacts(parameter.owner, scopes)?.constraints;
   if (clauses?.includes('where' + name + ':struct'))
     return valueArgument(parameter.identity, nullable);
-  if (clauses?.includes('where' + name + ':class'))
+  if (
+    clauses?.some(
+      (clause) => clause === 'where' + name + ':class' || clause === 'where' + name + ':class?',
+    )
+  )
     return { identity: parameter.identity, kind: 'reference' };
   return nullable ? undefined : { identity: parameter.identity, kind: 'parameter' };
 }
@@ -132,12 +136,14 @@ function constraintFit(
     part.typeParameters?.findIndex((p) => 'where' + p.name === clause.slice(0, colon)) ?? -1;
   const type = args[index];
   if (!type || type.kind === 'parameter') return 'unknown';
-  const fits = clause
-    .slice(colon + 1)
-    .split(',')
-    .map((requirement) => requiredTypeFit(requirement, type, part, scopes));
-  if (fits.includes('no')) return 'no';
-  return fits.includes('unknown') ? 'unknown' : 'yes';
+  const fits = new Set(
+    clause
+      .slice(colon + 1)
+      .split(',')
+      .map((requirement) => requiredTypeFit(requirement, type, part, scopes)),
+  );
+  if (fits.has('no')) return 'no';
+  return fits.has('unknown') ? 'unknown' : 'yes';
 }
 
 function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolutionIndexes): Fit {
