@@ -328,8 +328,8 @@
     "digest": "15798c3aa797e163c6859b5abbd0a5fcf0281d2ccd995b0258b522202d695a27"
   },
   "python-enumerate-loop/app.py": {
-    "captureGroups": 29,
-    "digest": "9e220a218bb41d9298d928a67c64dd774fa757d8d1a7822bff8af5456e9693cc"
+    "captureGroups": 28,
+    "digest": "bd36791dfc6de1908dca33da3a1c1bf96d79f554bf6403f16cb4b3bb36c53679"
   },
   "python-enumerate-loop/repo.py": {
     "captureGroups": 8,
@@ -547,6 +547,10 @@
     "captureGroups": 20,
     "digest": "80a9bd98589085986083404fb7ec100c6cebfb54f06d59f1a02fcf323adf8515"
   },
+  "python-method-chain-binding/explicit_chain.py": {
+    "captureGroups": 13,
+    "digest": "a062c352c66a65560826d301de733f7e8a6d970fd2ffe275771e32856bc07996"
+  },
   "python-method-chain-binding/models.py": {
     "captureGroups": 53,
     "digest": "226c5dd2805f273392a2ce2db5ec6d50edd0e25c1bddc82d8ce57f9e0857a6bf"
@@ -652,8 +656,8 @@
     "digest": "be1e4339d6f7d31c86c60fa950ca455a38b7ec18a223f5b2fef4dadbae0d3328"
   },
   "python-multi-segment-ancestor-import/backend/routers/cron.py": {
-    "captureGroups": 26,
-    "digest": "6cb57b1ffc8c99b41fa99d342697bc82b6eeedf744101a496744621a6a09974d"
+    "captureGroups": 30,
+    "digest": "3ed01591aa825463141ee9b5bf48b74c5c8b12d2c185181de769038040b2d92a"
   },
   "python-multi-segment-ancestor-import/backend/services/__init__.py": {
     "captureGroups": 1,
@@ -944,8 +948,8 @@
     "digest": "098fb35569049e23ad36d1cddbe286e9700b6620baf4bf82d7136b9233ea11bb"
   },
   "python-walrus-chain/app.py": {
-    "captureGroups": 41,
-    "digest": "22c1476c4fb725b707cfcb15cd645ae560d2ba4de207b88c9c096600d3546742"
+    "captureGroups": 43,
+    "digest": "8f82a7b794b650bcba5b0e8a982506b117fe591d1a3bb77923ae6443b0896754"
   },
   "python-walrus-chain/repo.py": {
     "captureGroups": 8,

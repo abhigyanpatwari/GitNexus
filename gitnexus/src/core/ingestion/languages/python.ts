@@ -48,6 +48,7 @@ import { assertCloneable } from '../workers/clone-safety.js';
 import { collectPythonCaptureSideChannel } from './python/module-accessors.js';
 import { pythonRenameProvider } from './python/rename.js';
 import { synthesizePythonInstanceFields } from './python/instance-fields.js';
+import { pythonPropertyAccessorId } from './python/arity-metadata.js';
 
 const BUILT_INS: ReadonlySet<string> = new Set([
   'print',
@@ -257,7 +258,10 @@ export const pythonProvider = defineLanguage({
   callExtractor: createCallExtractor(pythonCallConfig),
   fieldExtractor: createFieldExtractor(pythonFieldConfig),
   synthesizeStructureMembers: synthesizePythonInstanceFields,
-  methodExtractor: createMethodExtractor(pythonMethodConfig),
+  methodExtractor: createMethodExtractor({
+    ...pythonMethodConfig,
+    extractGraphIdSuffix: pythonPropertyAccessorId,
+  }),
   variableExtractor: createVariableExtractor(pythonVariableConfig),
   classExtractor: pythonClassExtractor,
   resolveContainerTypeOwner: pythonResolveContainerTypeOwner,
