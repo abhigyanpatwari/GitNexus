@@ -236,6 +236,19 @@ test('a file changed while it is streamed fails the import instead of publishing
   }, /live\.db changed during the import/);
 });
 
+test('a streamed file keeps its bytes, padding and the following entry in order', async (t) => {
+  const root = temporary(t);
+  const large = Buffer.alloc((1 << 20) + 3, 0x61);
+  fs.writeFileSync(path.join(root, 'large'), large);
+  fs.writeFileSync(path.join(root, 'next'), 'end');
+  const archive = await tarBuffer(root, ['large', 'next']);
+  const next = 512 + Math.ceil(large.length / 512) * 512;
+  assert.deepEqual(archive.subarray(512, 512 + large.length), large);
+  assert.ok(archive.subarray(512 + large.length, next).every((byte) => byte === 0));
+  assert.equal(archive.toString('ascii', next, next + 4), 'next');
+  assert.equal(archive.toString('ascii', next + 512, next + 515), 'end');
+});
+
 test('snapshot selection excludes transcripts and Cursor executable hooks', () => {
   assert.ok(HOST_PATHS.includes('.codex/auth.json'));
   assert.ok(HOST_PATHS.includes('.claude/plugins'));
@@ -299,7 +312,7 @@ const helper = {
       fs.writeFileSync(map('active'), 'running');
       for (const mount of args.filter((a) => a.startsWith('type=volume,')))
         fs.mkdirSync(map(mount.match(/target=([^,]+)/)[1]), { recursive: true });
-      fs.mkdirSync(map('/tmp'), { recursive: true });
+      fs.mkdirSync(map('/root'), { recursive: true });
       break;
     case 'start':
       break;

@@ -15,6 +15,8 @@ const {
 } = require('./seed-workspace.cjs');
 
 const SNAPSHOT_MARKER = '.devcontainer-snapshot-v1';
+// The disposable Linux helper runs as root. Keep executable scripts in its private home.
+const HELPER_DIR = '/root';
 // Tests replace the Docker CLI with a Node adapter (JSON argv). Windows spawn
 // resolves only .exe/.com files, so a script on PATH cannot stand in for docker.
 const [DOCKER, ...DOCKER_ARGS] = JSON.parse(process.env.GITNEXUS_IMPORT_DOCKER || '["docker"]');
@@ -88,9 +90,11 @@ function finishSnapshot(root, uid, gid, complete) {
   const owner = fs.statSync(root);
   if (complete || owner.uid !== uid || owner.gid !== gid) {
     // Never follow host symlinks, including links whose target exists in the helper.
-    execFileSync('find', [root, '-xdev', '-type', 'd', '-exec', 'chmod', '700', '{}', '+']);
-    execFileSync('find', [root, '-xdev', '-type', 'f', '-exec', 'chmod', 'u+rw,go-rwx', '{}', '+']);
-    execFileSync('find', [root, '-xdev', '-exec', 'chown', '-h', `${uid}:${gid}`, '{}', '+']);
+    const find = (...args) => execFileSync('/usr/bin/find', [root, '-xdev', ...args, '{}', '+']);
+    const chown = process.platform === 'darwin' ? '/usr/sbin/chown' : '/bin/chown';
+    find('-type', 'd', '-exec', '/bin/chmod', '700');
+    find('-type', 'f', '-exec', '/bin/chmod', 'u+rw,go-rwx');
+    find('-exec', chown, '-h', `${uid}:${gid}`);
   }
   if (complete) {
     fs.writeFileSync(
@@ -136,44 +140,53 @@ function paxRecord(key, value) {
   return `${length}${body}`;
 }
 
+function* entryHeaders(name, before) {
+  const directory = before.isDirectory();
+  // Windows reports 0666/0777 modes; normalizeGit restores tracked executable bits.
+  let mode = before.mode & 0o777;
+  if (process.platform === 'win32') mode = directory ? 0o755 : 0o644;
+  const mtime = Math.max(0, Math.floor(before.mtimeMs / 1000));
+  const size = directory ? 0 : before.size;
+  const entry = directory ? `${name}/` : name;
+  const records = [];
+  if (!/^[ -~]{1,100}$/.test(entry)) records.push(paxRecord('path', entry));
+  if (size > MAX_OCTAL_SIZE) records.push(paxRecord('size', String(size)));
+  if (records.length) {
+    const body = Buffer.from(records.join(''));
+    yield tarHeader('PaxHeader', 'x', body.length, 0o644, mtime);
+    yield body;
+    yield tarPadding(body.length);
+  }
+  yield tarHeader(entry, directory ? '5' : '0', size > MAX_OCTAL_SIZE ? 0 : size, mode, mtime);
+}
+
+async function* fileContents(file, before) {
+  const { size } = before;
+  let read = 0;
+  // Reading a small file whole is ~10x faster than opening a stream for it.
+  const chunks =
+    size <= 1 << 20
+      ? [fs.readFileSync(file)]
+      : fs.createReadStream(file, { highWaterMark: 1 << 20 });
+  for await (const chunk of chunks) {
+    read += chunk.length;
+    if (read > size) break;
+    yield chunk;
+  }
+  const after = fs.statSync(file, { throwIfNoEntry: false });
+  if (read !== size || after?.size !== size || after.mtimeMs !== before.mtimeMs)
+    throw new Error(`${file} changed during the import; stop host writers and retry`);
+  yield tarPadding(size);
+}
+
 async function* tarStream(source, names) {
   for (const name of names) {
     const file = path.join(source, name);
     const before = fs.statSync(file, { throwIfNoEntry: false });
-    const directory = before?.isDirectory();
-    if (!directory && !before?.isFile())
+    if (!before?.isDirectory() && !before?.isFile())
       throw new Error(`${file} changed during the import; stop host writers and retry`);
-    // Windows reports 0666/0777 modes; normalizeGit restores tracked executable bits.
-    const mode = process.platform === 'win32' ? (directory ? 0o755 : 0o644) : before.mode & 0o777;
-    const mtime = Math.max(0, Math.floor(before.mtimeMs / 1000));
-    const size = directory ? 0 : before.size;
-    const entry = directory ? `${name}/` : name;
-    const records = [];
-    if (!/^[ -~]{1,100}$/.test(entry)) records.push(paxRecord('path', entry));
-    if (size > MAX_OCTAL_SIZE) records.push(paxRecord('size', String(size)));
-    if (records.length) {
-      const body = Buffer.from(records.join(''));
-      yield tarHeader('PaxHeader', 'x', body.length, 0o644, mtime);
-      yield body;
-      yield tarPadding(body.length);
-    }
-    yield tarHeader(entry, directory ? '5' : '0', size > MAX_OCTAL_SIZE ? 0 : size, mode, mtime);
-    if (directory) continue;
-    let read = 0;
-    // Reading a small file whole is ~10x faster than opening a stream for it.
-    const chunks =
-      size <= 1 << 20
-        ? [fs.readFileSync(file)]
-        : fs.createReadStream(file, { highWaterMark: 1 << 20 });
-    for await (const chunk of chunks) {
-      read += chunk.length;
-      if (read > size) break;
-      yield chunk;
-    }
-    const after = fs.statSync(file, { throwIfNoEntry: false });
-    if (read !== size || after?.size !== size || after.mtimeMs !== before.mtimeMs)
-      throw new Error(`${file} changed during the import; stop host writers and retry`);
-    yield tarPadding(size);
+    yield* entryHeaders(name, before);
+    if (before.isFile()) yield* fileContents(file, before);
   }
   yield Buffer.alloc(1024);
 }
@@ -267,7 +280,7 @@ async function copyArchive(source, entries, destination, exclude = () => false) 
           '-i',
           destination.slice(0, separator),
           'node',
-          '/tmp/seed-workspace.cjs',
+          `${HELPER_DIR}/seed-workspace.cjs`,
           '--restore-links',
           destination.slice(separator + 1),
         ],
@@ -279,6 +292,32 @@ async function copyArchive(source, entries, destination, exclude = () => false) 
     copy.kill();
     finish('failed');
     throw error;
+  }
+}
+
+// Refresh the CA even for a reused snapshot. A missing or invalid bundle must
+// clear any previous copy, and a failed hand-off must not block startup.
+function refreshHostCa(docker, name, uid, gid) {
+  try {
+    const target = `/host/${HOST_CA_FILE}`;
+    docker('exec', name, 'rm', '-f', target);
+    const ca = readHostCa();
+    if (ca.warning)
+      console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${ca.warning}`);
+    if (!ca.pem) return;
+    const staged = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-ca-'));
+    try {
+      // Copy the checked bytes, never the symlink that may have named them.
+      fs.writeFileSync(path.join(staged, HOST_CA_FILE), ca.pem, { mode: 0o600 });
+      docker('cp', path.join(staged, HOST_CA_FILE), `${name}:${target}`);
+    } finally {
+      fs.rmSync(staged, { recursive: true, force: true });
+    }
+    docker('exec', name, 'chown', `${uid}:${gid}`, target);
+    docker('exec', name, 'chmod', '600', target);
+    console.log('[volumes] NODE_EXTRA_CA_CERTS passed to the container for the CLI installs');
+  } catch (error) {
+    console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${error.message}`);
   }
 }
 
@@ -298,8 +337,7 @@ async function initialize(
   const image = fs
     .readFileSync(path.join(__dirname, 'Dockerfile'), 'utf8')
     .match(/^FROM (\S+)$/m)?.[1];
-  if (!image || !image.includes('@sha256:'))
-    throw new Error('A digest-pinned importer image is required');
+  if (!image?.includes('@sha256:')) throw new Error('A digest-pinned importer image is required');
   const snapshots = [
     { volume: `gitnexus-host-snapshot-${id}`, target: '/host', source: home, entries: HOST_PATHS },
     ...Object.entries(IDENTITIES).map(([name, dir]) => ({
@@ -339,8 +377,9 @@ async function initialize(
     created = true;
     await runWithProgress('Starting import helper', ['start', name]);
     for (const file of ['initialize-volumes.cjs', 'seed-workspace.cjs'])
-      docker('cp', path.join(__dirname, file), `${name}:/tmp/${file}`);
-    const run = (script, ...args) => docker('exec', name, 'node', `/tmp/${script}`, ...args);
+      docker('cp', path.join(__dirname, file), `${name}:${HELPER_DIR}/${file}`);
+    const run = (script, ...args) =>
+      docker('exec', name, 'node', `${HELPER_DIR}/${script}`, ...args);
     const clear = (target) =>
       docker('exec', name, 'find', target, '-xdev', '-mindepth', '1', '-delete');
     // Stages and snapshot retakes are best-effort: initializeCommand also runs
@@ -380,7 +419,7 @@ async function initialize(
     const realign = process.platform === 'linux' && process.getuid() !== 0;
     const uid = String(realign ? process.getuid() : 1000);
     const gid = String(realign ? process.getgid() : 1000);
-    for (const snapshot of snapshots) {
+    const refreshSnapshot = async (snapshot) => {
       // Snapshots are read-only host copies, so replacing one is always safe.
       // Refresh partial ones, and all of them until the workspace is committed.
       const fresh =
@@ -406,44 +445,26 @@ async function initialize(
             (relative) => relative === SNAPSHOT_MARKER,
           );
         }));
-      if (fresh && !copied) continue; // Never mark a cleared snapshot complete.
+      if (fresh && !copied) return; // Never mark a cleared snapshot complete.
       await runWithProgress(`Finalizing ${snapshot.target}`, [
         'exec',
         name,
         'node',
-        '/tmp/initialize-volumes.cjs',
+        `${HELPER_DIR}/initialize-volumes.cjs`,
         '--snapshot-finish',
         snapshot.target,
         uid,
         gid,
         fresh ? 'fresh' : 'kept',
       ]);
-    }
-    // Retaken on every start, unlike the snapshots: the variable can change, and
-    // an unset or unusable bundle must not leave an earlier copy behind. This never
-    // fails initialization.
-    try {
-      const target = `/host/${HOST_CA_FILE}`;
-      docker('exec', name, 'rm', '-f', target);
-      const ca = readHostCa();
-      if (ca.warning)
-        console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${ca.warning}`);
-      if (ca.pem) {
-        const staged = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-ca-'));
-        try {
-          // A copy of the bytes just checked, so a symlinked bundle is not copied as a link.
-          fs.writeFileSync(path.join(staged, HOST_CA_FILE), ca.pem, { mode: 0o600 });
-          docker('cp', path.join(staged, HOST_CA_FILE), `${name}:${target}`);
-        } finally {
-          fs.rmSync(staged, { recursive: true, force: true });
-        }
-        docker('exec', name, 'chown', `${uid}:${gid}`, target);
-        docker('exec', name, 'chmod', '600', target);
-        console.log('[volumes] NODE_EXTRA_CA_CERTS passed to the container for the CLI installs');
-      }
-    } catch (error) {
-      console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${error.message}`);
-    }
+    };
+    // Stream one archive at a time. On failure no other copy may still be using
+    // the disposable helper when the finally block removes it.
+    await snapshots.reduce(
+      (ready, snapshot) => ready.then(() => refreshSnapshot(snapshot)),
+      Promise.resolve(),
+    );
+    refreshHostCa(docker, name, uid, gid);
     console.log('[volumes] Linux volumes ready. Host files are not synchronized.');
   } finally {
     // Only the disposable helper is removed, never any volume or host file.

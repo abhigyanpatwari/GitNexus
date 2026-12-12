@@ -39,7 +39,7 @@ function tomlString(raw) {
   const literal = /^'([^']*)'/.exec(value);
   if (literal) return literal[1];
   const basic = /^"((?:[^"\\]|\\.)*)"/.exec(value);
-  if (basic) return basic[1].replace(/\\\\/g, '\\').replace(/\\"/g, '"');
+  if (basic) return basic[1].replaceAll(String.raw`\\`, '\\').replaceAll(String.raw`\"`, '"');
   return undefined;
 }
 
@@ -50,7 +50,7 @@ const tomlKeys = (name) =>
   );
 
 // A table header, alone on its line or followed by a comment.
-const TABLE_HEADER = /^\[+([^\]]+)\]+\s*(?:#.*)?$/;
+const TABLE_HEADER = /^\[{1,2}([^\]]+)\]{1,2}\s*(?:#.*)?$/;
 
 const isWindowsValue = (raw) => WINDOWS_PATH.test(tomlString(raw) ?? '');
 
@@ -71,8 +71,26 @@ const tomlJoin = ({ preamble, tables }) =>
 
 const valueOf = (table, key) =>
   table.lines
-    .map((line) => new RegExp(`^${key}\\s*=\\s*(.*)$`).exec(line)?.[1])
+    .map((line) => new RegExp(String.raw`^${key}\s*=\s*(.*)$`).exec(line)?.[1])
     .find((value) => value !== undefined);
+
+// Only brackets outside strings and before a comment affect the array depth.
+function arrayDepthChange(line) {
+  let depth = 0;
+  let quote = '';
+  let escaped = false;
+  for (const char of line) {
+    if (escaped) escaped = false;
+    else if (quote) {
+      if (char === quote) quote = '';
+      else if (quote === '"' && char === '\\') escaped = true;
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === '#') break;
+    else if (char === '[') depth += 1;
+    else if (char === ']') depth -= 1;
+  }
+  return depth;
+}
 
 /**
  * The index of the line that ends the value assigned on `lines[at]`. An array
@@ -83,17 +101,7 @@ function valueEnd(lines, at) {
   let depth = 0;
   for (let end = at; end < lines.length; end += 1) {
     const line = lines[end];
-    let quote = '';
-    for (let i = end === at ? line.indexOf('=') + 1 : 0; i < line.length; i += 1) {
-      const char = line[i];
-      if (quote !== '') {
-        if (char === '\\' && quote === '"') i += 1;
-        else if (char === quote) quote = '';
-      } else if (char === '"' || char === "'") quote = char;
-      else if (char === '#') break;
-      else if (char === '[') depth += 1;
-      else if (char === ']') depth -= 1;
-    }
+    depth += arrayDepthChange(end === at ? line.slice(line.indexOf('=') + 1) : line);
     if (depth <= 0) return end;
   }
 
@@ -110,21 +118,21 @@ function cleanCodexConfig(text) {
   const removed = [];
 
   const preamble = [];
-  for (let at = 0; at < parts.preamble.length; at += 1) {
+  let at = 0;
+  while (at < parts.preamble.length) {
     const line = parts.preamble[at];
-    if (!/^notify\s*=/.test(line)) {
-      preamble.push(line);
-      continue;
+    if (/^notify\s*=/.test(line)) {
+      const next = valueEnd(parts.preamble, at) + 1;
+      const value = parts.preamble.slice(at, next).join('\n');
+      const program = /=\s*\[\s*("(?:[^"\\]|\\.)*"|'[^']*')/.exec(value)?.[1] ?? '';
+      if (isWindowsValue(program)) {
+        removed.push('notify');
+        at = next;
+        continue;
+      }
     }
-    const end = valueEnd(parts.preamble, at);
-    const value = parts.preamble.slice(at, end + 1).join('\n');
-    const program = /=\s*\[\s*("(?:[^"\\]|\\.)*"|'[^']*')/.exec(value)?.[1] ?? '';
-    if (isWindowsValue(program)) {
-      removed.push('notify');
-      at = end;
-    } else {
-      preamble.push(line);
-    }
+    preamble.push(line);
+    at += 1;
   }
 
   // A table belongs to an entry when its name starts with the entry's two keys:
@@ -160,7 +168,8 @@ const SANDBOX_NOTE = [
  */
 function withSandboxDefaults(text, canSandbox) {
   const parts = tomlParts(text);
-  const has = (key) => parts.preamble.some((line) => new RegExp(`^${key}\\s*=`).test(line));
+  const has = (key) =>
+    parts.preamble.some((line) => new RegExp(String.raw`^${key}\s*=`).test(line));
   if (canSandbox || has('sandbox_mode')) return text;
   const preamble = [...parts.preamble];
   while (preamble.length > 0 && preamble.at(-1).trim() === '') preamble.pop();
@@ -340,8 +349,9 @@ function setUpSidePanels(home) {
   const file = path.join(home, '.claude', 'settings.json');
   const before = readJson(file);
   const pointed = writeJsonIfChanged(file, before, withPluginDir(before, target));
+  const status = copied > 0 ? `${copied} file(s) installed` : 'already installed';
   log(
-    `side-panels mod: ${copied > 0 ? `${copied} file(s) installed` : 'already installed'}` +
+    `side-panels mod: ${status}` +
       `${pointed ? ', added to CLAUDE_CODE_PLUGIN_DIRS' : ''} (open it with /panels)`,
   );
 }
@@ -391,7 +401,7 @@ function setUpCodexPlugins(home) {
     return log('codex plugins: none of your Claude plugins has a Codex build');
 
   for (const one of wanted) {
-    if (new RegExp(`^${one.plugin}\\s+installed`, 'm').test(listed.output)) {
+    if (new RegExp(String.raw`^${one.plugin}\s+installed`, 'm').test(listed.output)) {
       log(`codex plugins: ${one.plugin} already installed`);
       continue;
     }

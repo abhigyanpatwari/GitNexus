@@ -8,7 +8,7 @@ const path = require('node:path');
 const { CLIS, installAgentClis, manualCommand } = require('./agent-clis.cjs');
 
 const HOME = '/home/fake';
-const launcherOf = (name) => `${HOME}/.local/bin/${name}`;
+const launcherOf = (name) => path.join(HOME, '.local', 'bin', name);
 
 /**
  * A fake `run`: `have` lists the launchers that already work, `fail` maps a CLI's
