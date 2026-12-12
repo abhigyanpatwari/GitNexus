@@ -5,7 +5,8 @@ import type { LexicalBindings } from '../../route-extractors/lexical-bindings.js
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { generateId } from '../../../../lib/utils.js';
 import { EnclosingCallableIndex } from '../../enclosing-callable.js';
-import { optionKey } from './request-options.js';
+import { decodeIdentifierEscapes } from '../../utils/ecmascript-literals.js';
+import { isGlobalName, optionKey } from './request-options.js';
 
 interface NamedSite {
   name: string;
@@ -18,19 +19,20 @@ export interface MiniProgramFacts {
 }
 
 function globalCall(call: SyntaxNode | undefined | null, name: string, bindings: LexicalBindings) {
-  const fn = call?.childForFieldName('function');
-  return fn?.type === 'identifier' && fn.text === name && bindings.isGlobal(fn, name);
+  return isGlobalName(call?.childForFieldName('function'), name, bindings);
+}
+
+function appCallback(field: SyntaxNode) {
+  if (field.type === 'method_definition') return field;
+  const value = field.childForFieldName('value');
+  if (value?.type === 'function_expression' || value?.type === 'arrow_function') return value;
 }
 
 /** A request inside an App method may be nested in a platform callback. */
 export function appMethodAt(call: SyntaxNode, bindings: LexicalBindings) {
   for (let node = call.parent; node; node = node.parent) {
-    if (
-      node.type === 'method_definition' &&
-      node.parent?.type === 'object' &&
-      globalCall(node.parent.parent?.parent, 'App', bindings)
-    )
-      return node;
+    if (node.parent?.type === 'object' && globalCall(node.parent.parent?.parent, 'App', bindings))
+      return appCallback(node);
   }
 }
 
@@ -45,16 +47,17 @@ export function miniProgramFacts(
   let registered = false;
   for (const call of calls) {
     const fn = call.childForFieldName('function');
-    if (fn?.text === 'App' && globalCall(call, 'App', bindings)) {
+    if (globalCall(call, 'App', bindings)) {
       registered = true;
       // Resolve overrides within one object before considering separate App registrations.
       const effective = new Map<string, NamedSite>();
       for (const field of call.childForFieldName('arguments')?.namedChild(0)?.namedChildren ?? []) {
         if (field.type === 'comment') continue;
         const name = optionKey(field);
+        const callback = appCallback(field);
         if (name === undefined) effective.clear();
-        else if (field.type === 'method_definition')
-          effective.set(name, { name, line: field.startPosition.row + lineOffset });
+        else if (callback)
+          effective.set(name, { name, line: callback.startPosition.row + lineOffset });
         else effective.delete(name);
       }
       for (const site of effective.values()) appMethods.push(site);
@@ -64,7 +67,10 @@ export function miniProgramFacts(
     if (!receiver || name?.type !== 'property_identifier') continue;
     const value = receiver.type === 'identifier' ? initializer(receiver) : receiver;
     if (globalCall(value, 'getApp', bindings))
-      references.push({ name: name.text, line: call.startPosition.row + lineOffset });
+      references.push({
+        name: decodeIdentifierEscapes(name.text),
+        line: call.startPosition.row + lineOffset,
+      });
   }
   return registered || references.length ? { appMethods, calls: references } : undefined;
 }

@@ -1129,6 +1129,7 @@ export const processNextjsFetchRoutes = (
     if (!routeKeys?.length) continue;
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
+    // ownerLine and callable spans use zero-based syntax rows. Only lineNumber is one-based.
     const owner =
       call.ownerLine === undefined ? undefined : callables.at(call.filePath, call.ownerLine);
 

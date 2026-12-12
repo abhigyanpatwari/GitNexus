@@ -1,6 +1,12 @@
 /** Binding-aware HTTP evidence collected from the provider's existing AST. */
 import type Parser from 'tree-sitter';
-import { isPlatformRequest, forwardedOptions, optionValue } from './request-options.js';
+import {
+  isPlatformRequest,
+  forwardedOptions,
+  optionValue,
+  requestLiteral,
+  resolveOption,
+} from './request-options.js';
 import { appMethodAt, miniProgramFacts, type MiniProgramFacts } from './mini-program.js';
 import { isBuiltin } from 'node:module';
 import { buildScopeTree, lookupLexicalName, type ParsedFile } from 'gitnexus-shared';
@@ -13,7 +19,6 @@ import type {
 } from '../../route-extractors/fetch-wrapper.js';
 import type { FetchMountEvidence } from '../../workers/parse-worker.js';
 import { stripLeadingTemplatePrefix } from '../../route-extractors/route-path.js';
-import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import { fetchWrapperMethodForFile } from '../fetch-wrapper-syntax.js';
 import {
   readFetchUrlExpression,
@@ -1398,7 +1403,11 @@ export function createFetchWrapperContext(
     seed: boolean;
   }
   const directSeeds = new Set<Region>();
-  const optionSinks = new Map<string, Region[]>();
+  const optionSinks = new Map<string, { region: Region; method?: string }[]>();
+  const literalInitializer = (identifier: Node) => {
+    const id = stableBinding(identifier);
+    return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
+  };
   // Propagate writes through direct aliases by lexical identity. Iterating the
   // growing set visits each binding once, including aliases of aliases.
   for (const id of mutatedOptions) {
@@ -1417,11 +1426,11 @@ export function createFetchWrapperContext(
     const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
     if (seed) directSeeds.add(owner);
     if (isPlatformRequest(callee, bindings)) {
-      const options = forwardedOptions(argument);
-      const binding = options && stableBinding(options);
+      const options = forwardedOptions(argument, literalInitializer);
+      const binding = options && stableBinding(options.receiver);
       if (binding && !invalid.has(binding) && !mutatedOptions.has(binding)) {
         const sinks = optionSinks.get(binding) ?? [];
-        sinks.push(owner);
+        sinks.push({ region: owner, method: options.method });
         optionSinks.set(binding, sinks);
       }
     }
@@ -1661,6 +1670,9 @@ export function createFetchWrapperContext(
     const readUrl = wrapperReadUrl(url);
     const urlArguments = wrapperUrlArguments(root, calls, reaches, readUrl);
     const urlReturn = readWrapperReturn(fn, root, url, rebound, readUrl);
+    const sinks =
+      url && !rebound ? optionSinks.get(url)?.filter((sink) => reaches(sink.region)) : undefined;
+    const optionsMethod = sinks?.[0]?.method;
     const result: FetchWrapperFacts = {
       definitionId: `${filePath}:${fn.startPosition.row + lineOffset + 1}:${fn.startPosition.column}:${fn.endPosition.row + lineOffset + 1}:${fn.endPosition.column}`,
       ...(id ? { bindingId: id } : {}),
@@ -1669,7 +1681,11 @@ export function createFetchWrapperContext(
         inline.length > 0 ||
         (!!name && id === bindingKey(parsedFile.moduleScope, name.text)),
       exportedNames: exportedFunctionNames(fn, id, inline, defaultExport),
-      ...(url && !rebound && optionSinks.get(url)?.some(reaches) && { forwardsOptions: true }),
+      ...(sinks?.length &&
+        sinks.every((sink) => sink.method === optionsMethod) && {
+          forwardsOptions: true,
+          ...(optionsMethod && { optionsMethod }),
+        }),
       seed: seed && !rebound,
       forwardsUrl: forwardsUrl && !rebound,
       forwardsTo: rebound ? [] : [...forwardsTo.values()],
@@ -2040,15 +2056,8 @@ export function createFetchWrapperContext(
     for (const name of opaqueExports) result.push({ filePath, exportedName: name });
     return result;
   };
-  const literalInitializer = (identifier: Node) => {
-    const id = stableBinding(identifier);
-    return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
-  };
   const requestOption = (options: Node, key: string) => {
-    const value = optionValue(options, key);
-    return value?.type === 'shorthand_property_identifier' || value?.type === 'identifier'
-      ? literalInitializer(value)
-      : value;
+    return resolveOption(optionValue(options, key), literalInitializer);
   };
   // Every value the binding can hold is fetch. A parameter default or a conditional with
   // another arm can call a different function with the same arguments.
@@ -2117,8 +2126,8 @@ export function createFetchWrapperContext(
         const argument = options ? requestOption(options, 'url') : first;
         if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
         const fetchURL =
-          options && argument.type === 'string'
-            ? decodeStringLiteral(argument.text)
+          options && !argument.namedChildren.some((part) => part.type === 'template_substitution')
+            ? requestLiteral(argument)
             : argument.text.slice(1, -1);
         if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
         const callee = call.childForFieldName('function');
@@ -2138,10 +2147,7 @@ export function createFetchWrapperContext(
           ...(owner && { ownerLine: owner.startPosition.row + lineOffset }),
           ...(options && {
             optionsCall: isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
-            httpMethod:
-              method?.type === 'string'
-                ? decodeStringLiteral(method.text)?.toUpperCase()
-                : undefined,
+            httpMethod: requestLiteral(method)?.toUpperCase(),
           }),
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,

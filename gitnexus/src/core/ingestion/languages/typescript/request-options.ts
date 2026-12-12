@@ -14,14 +14,36 @@ export function optionKey(field: SyntaxNode): string | undefined {
     : decodeIdentifierEscapes(key.text);
 }
 
-export function isPlatformRequest(callee: SyntaxNode | null, bindings: LexicalBindings) {
-  const owner = callee?.childForFieldName('object');
+export function isGlobalName(
+  node: SyntaxNode | null | undefined,
+  name: string,
+  bindings: LexicalBindings,
+) {
   return (
-    owner?.type === 'identifier' &&
-    owner.text === 'wx' &&
-    bindings.isGlobal(owner, 'wx') &&
-    callee?.childForFieldName('property')?.text === 'request'
+    node?.type === 'identifier' &&
+    decodeIdentifierEscapes(node.text) === name &&
+    bindings.isGlobal(node, name) &&
+    (node.text === name || bindings.isGlobal(node, node.text))
   );
+}
+
+export function isPlatformRequest(callee: SyntaxNode | null, bindings: LexicalBindings) {
+  const property = callee?.childForFieldName('property');
+  return (
+    !!property &&
+    decodeIdentifierEscapes(property.text) === 'request' &&
+    isGlobalName(callee?.childForFieldName('object'), 'wx', bindings)
+  );
+}
+
+export function requestLiteral(value: SyntaxNode | undefined): string | undefined {
+  if (
+    value?.type === 'string' ||
+    (value?.type === 'template_string' &&
+      !value.namedChildren.some((part) => part.type === 'template_substitution'))
+  )
+    return decodeStringLiteral(value.text) ?? undefined;
+  return undefined;
 }
 
 /** Read the effective literal property; a later spread/computed key may overwrite it. */
@@ -40,10 +62,8 @@ export function optionValue(options: SyntaxNode, name: string): SyntaxNode | und
   return undefined;
 }
 
-/** For an options wrapper, accept options.url or a host-prefixed interpolation ending in it. */
-export function forwardedOptions(options: SyntaxNode | undefined): SyntaxNode | undefined {
-  if (options?.type === 'identifier') return options;
-  if (options?.type !== 'object') return undefined;
+/** Accept options.url or a host-prefixed interpolation ending in it. */
+function urlReceiver(options: SyntaxNode): SyntaxNode | undefined {
   let path = optionValue(options, 'url');
   if (path?.type === 'template_string') {
     const parts = path.namedChildren;
@@ -57,17 +77,38 @@ export function forwardedOptions(options: SyntaxNode | undefined): SyntaxNode | 
   const receiver = path?.childForFieldName('object');
   if (receiver?.type !== 'identifier' || path?.childForFieldName('property')?.text !== 'url')
     return undefined;
-  // The verb is carried unchanged by an explicit assignment or spread.
+  return receiver;
+}
+
+/** Keep a proven verb override separate from a pass-through of the caller's verb. */
+export function forwardedOptions(
+  options: SyntaxNode | undefined,
+  initializer: (identifier: SyntaxNode) => SyntaxNode | undefined,
+): { receiver: SyntaxNode; method?: string } | undefined {
+  if (options?.type === 'identifier') return { receiver: options };
+  if (options?.type !== 'object') return undefined;
+  const receiver = urlReceiver(options);
+  if (!receiver) return undefined;
   for (const field of options.namedChildren.reverse()) {
     if (field.type === 'spread_element')
-      return field.namedChild(0)?.text === receiver.text ? receiver : undefined;
+      return field.namedChild(0)?.text === receiver.text ? { receiver } : undefined;
     if (field.type === 'comment') continue;
     const key = optionKey(field);
     if (key === undefined) return undefined;
-    if (key === 'method')
-      return field.childForFieldName('value')?.text === receiver.text + '.method'
-        ? receiver
-        : undefined;
+    if (key !== 'method') continue;
+    const value = optionValue(options, 'method');
+    if (value?.text === receiver.text + '.method') return { receiver };
+    const method = requestLiteral(resolveOption(value, initializer))?.toUpperCase();
+    return method ? { receiver, method } : undefined;
   }
   return undefined;
+}
+
+export function resolveOption(
+  value: SyntaxNode | undefined,
+  initializer: (identifier: SyntaxNode) => SyntaxNode | undefined,
+) {
+  return value?.type === 'shorthand_property_identifier' || value?.type === 'identifier'
+    ? initializer(value)
+    : value;
 }

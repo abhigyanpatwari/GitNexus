@@ -756,61 +756,27 @@ if (BENCH_ENABLED)
     });
   });
 
-/**
- * Gated split-phase benchmark: measures index-building and detection-loop
- * time separately to identify which phase is the bottleneck.
- *
- * Run: GITNEXUS_BENCH=1 npm run test:conformance:go
- */
+/** Vary each dimension separately so the totals also cover non-square inputs. */
 if (BENCH_ENABLED)
-  describe('Go structural interface detection split-phase benchmark', () => {
-    const scales = [50, 100, 200, 400];
-    const REPS = 3;
-
-    it('separates index-build and detection time', { timeout: 300_000 }, () => {
-      // Warm up
-      detectGoInterfaceImplementations(
-        generateSyntheticInterfaceData(5, 5),
-        emptyIndexes,
-        emptyModel,
-      );
-
-      console.log('\nGo Interface Detection — Split-Phase Timing');
-      console.log('┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐');
-      console.log('│ Size     │ Pairs    │ Total ms │ Detect   │ Defs     │ IMPL     │');
-      console.log('├──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤');
-
-      for (const n of scales) {
-        const parsed = generateSyntheticInterfaceData(n, n);
-        const totalDefs = parsed.reduce((sum, f) => sum + f.localDefs.length, 0);
-
-        let bestTotal = Infinity;
-        let bestImplEdges = 0;
-
-        for (let r = 0; r < REPS; r++) {
-          const start = Date.now();
-          const result = detectGoInterfaceImplementations(parsed, emptyIndexes, emptyModel);
-          const elapsed = Date.now() - start;
-
-          if (elapsed < bestTotal) {
-            bestTotal = elapsed;
-            bestImplEdges = 0;
-            for (const [, impls] of result.implementations) bestImplEdges += impls.length;
-          }
+  describe('Go structural interface detection for rectangular inputs', () => {
+    it('retains every implementation as either dimension grows', { timeout: 300_000 }, () => {
+      const totals = [];
+      for (const [interfaces, structs] of [
+        [50, 400],
+        [200, 400],
+        [400, 200],
+        [400, 50],
+      ]) {
+        const parsed = generateSyntheticInterfaceData(interfaces, structs);
+        const start = performance.now();
+        const result = detectGoInterfaceImplementations(parsed, emptyIndexes, emptyModel);
+        const totalMs = performance.now() - start;
+        assert.equal(result.implementations.size, interfaces);
+        for (const implementations of result.implementations.values()) {
+          assert.equal(implementations.length, structs);
         }
-
-        const dimensions = `${n}×${n}`.padStart(8);
-        console.log(
-          `│ ${dimensions} │ ${String(n * n).padStart(8)} │ ${String(bestTotal).padStart(8)} │ ${String('—').padStart(8)} │ ${String(totalDefs).padStart(8)} │ ${String(bestImplEdges).padStart(8)} │`,
-        );
+        totals.push({ interfaces, structs, pairs: interfaces * structs, totalMs });
       }
-      console.log('└──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘');
-
-      // Compute and print scaling ratios
-      console.log('\nScaling analysis (total time ratio / pair-count ratio):');
-      // We can't split phases without exporting internals, but we can report
-      // how total time scales relative to pair count.
-      // Each receiver declares Find and Save once, as real Go requires.
-      // Required signatures stay constant while interface/struct pairs grow.
+      console.table(totals);
     });
   });

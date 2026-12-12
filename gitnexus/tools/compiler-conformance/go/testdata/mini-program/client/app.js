@@ -7,4 +7,11 @@ App({
       },
     });
   },
+  retry: function () {
+    wx.login({
+      success() {
+        issue({ method: 'POST', url: '/v1/items' });
+      },
+    });
+  },
 });

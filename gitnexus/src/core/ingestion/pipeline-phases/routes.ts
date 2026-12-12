@@ -813,7 +813,10 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           () => sites++,
           based?.underBase ?? '',
         );
-        const httpMethod = call.httpMethod ?? wrappers.methodForCall(call);
+        const httpMethod =
+          call.optionsCall === 'wrapper'
+            ? (wrappers.methodForCall(call) ?? call.httpMethod)
+            : (call.httpMethod ?? wrappers.methodForCall(call));
         for (const { fetchURL, ...reading } of requests)
           allFetchCalls.push({ ...forwardedRequest(call, fetchURL, httpMethod), ...reading });
       }

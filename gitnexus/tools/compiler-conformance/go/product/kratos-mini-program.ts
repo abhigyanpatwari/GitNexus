@@ -22,21 +22,24 @@ it('joins a typed Kratos registration to an imported request wrapper and its app
   assert.deepEqual(fetches.map((e) => [e.sourceId, e.targetId]).sort(), [
     ['File:client/app.js', post],
     ['File:client/direct.js', get],
+    ['File:client/local.js', post],
   ]);
-  const via = fetches.find((e) => e.targetId === post)?.reason;
-  const caller = [...graph.iterRelationshipsByType('CALLS')].find(
-    (e) =>
-      e.reason === 'mini-program-app' && graph.getNode(e.sourceId)?.properties.name === 'onLoad',
+  const via = fetches.find((e) => e.sourceId === 'File:client/app.js')?.reason;
+  const calls = [...graph.iterRelationshipsByType('CALLS')].filter(
+    (e) => e.reason === 'mini-program-app',
   );
-  assert.ok(caller);
-  assert.equal(graph.getNode(caller.targetId)?.properties.name, 'refresh');
-  assert.ok(via?.includes('|via:' + caller.targetId));
+  for (const [page, method] of [
+    ['onLoad', 'refresh'],
+    ['onRetry', 'retry'],
+  ]) {
+    const caller = calls.find((e) => graph.getNode(e.sourceId)?.properties.name === page);
+    assert.ok(caller, page);
+    assert.equal(graph.getNode(caller.targetId)?.properties.name, method);
+    assert.ok(via?.split('|').includes('via:' + caller.targetId), method);
+  }
   const configured = await runPipelineFromRepo(project, () => {}, { fetchWrappers: ['request'] });
   const local = [...configured.graph.iterRelationshipsByType('FETCHES')].filter(
     (edge) => edge.sourceId === 'File:client/local.js',
   );
-  assert.deepEqual(
-    local.map((edge) => edge.targetId),
-    [get],
-  );
+  assert.deepEqual(local.map((edge) => edge.targetId).sort(), [get, post]);
 });

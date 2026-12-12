@@ -78,12 +78,12 @@ export function buildFetchWrapperIndex(
     if (group) {
       group.remainingCarriers++;
       group.hasWrapper ||= definition.seed;
-      group.allForwardOptions &&= definition.forwardsOptions === true;
+      group.allForwardOptions &&= definition.forwardsOptions === true && !definition.optionsMethod;
     } else {
       names.set(definition.functionName, {
         remainingCarriers: 1,
         hasWrapper: definition.seed,
-        allForwardOptions: definition.forwardsOptions === true,
+        allForwardOptions: definition.forwardsOptions === true && !definition.optionsMethod,
         dependents: [],
       });
     }
@@ -323,6 +323,7 @@ export function buildFetchWrapperIndex(
         return undefined;
       const index = targetDefinition(call.filePath, call.functionName, call.target);
       if (index == null) return undefined;
+      if (call.optionsCall === 'wrapper') return defs[index].optionsMethod;
       const flows = defs[identityRoot(index)].urlArguments;
       const method = flows?.[0]?.httpMethod;
       return method && flows?.every((flow) => flow.fetch && flow.httpMethod === method)

@@ -3,4 +3,7 @@ Page({
   onLoad() {
     app.refresh();
   },
+  onRetry() {
+    app.retry();
+  },
 });

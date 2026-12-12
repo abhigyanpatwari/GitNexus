@@ -33,6 +33,8 @@ export interface FetchWrapperFacts {
   seed: boolean;
   forwardsUrl: boolean;
   forwardsOptions?: boolean;
+  /** A fixed method applied by an options wrapper, overriding the caller's method. */
+  optionsMethod?: string;
   forwardsTo: ForwardedCallee[];
   /** Proven direct URL operations, retained through worker/cache serialization. */
   urlArguments?: FetchUrlArgument[];
