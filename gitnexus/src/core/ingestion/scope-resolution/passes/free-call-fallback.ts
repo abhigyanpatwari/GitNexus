@@ -593,13 +593,9 @@ export function emitFreeCallFallback(
         const key = selectedCallKey(parsed.filePath, site.atRange);
         options.selectedCalls?.set(key, null);
         options.onSelectedCall?.(key, null);
+        const status = resolution.kind === 'inapplicable' ? 'blocked' : 'unresolved';
         options.recordSourceBinding?.(site, {
-          status:
-            resolution.kind === 'ambiguous'
-              ? 'ambiguous'
-              : resolution.kind === 'inapplicable'
-                ? 'blocked'
-                : 'unresolved',
+          status: resolution.kind === 'ambiguous' ? 'ambiguous' : status,
           targetDefIds: resolution.candidateIds,
           basis:
             resolution.kind === 'ambiguous'

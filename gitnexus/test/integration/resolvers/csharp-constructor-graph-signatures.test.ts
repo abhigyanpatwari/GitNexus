@@ -44,7 +44,7 @@ describe('C# overloaded constructor endpoints', () => {
     ]);
   });
   it('retains the static constructor alongside its instance constructor', () => {
-    expect(calls.declarations).toContain('Constructor:Endpoint.cs:Both.Both#0~static');
+    expect(calls.declarations.has('Constructor:Endpoint.cs:Both.Both#0~static')).toBe(true);
   });
 });
 

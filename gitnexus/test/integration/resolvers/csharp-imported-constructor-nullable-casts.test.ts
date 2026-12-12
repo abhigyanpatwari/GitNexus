@@ -1,6 +1,52 @@
 import { describe, expect, it } from 'vitest';
 import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
+describe('C# explicit casts from nullable constructor arguments', () => {
+  const calls = usePersistedMethodCalls({
+    'Explicit.cs': `using static Matrix.Shelf;
+namespace Matrix;
+public static class Shelf {
+  public struct Number {}
+  public enum E { None }
+  public class Pick {
+    public Pick(object x) {}
+    public Pick(int x) {}
+    public Pick(long x) {}
+    public Pick(bool x) {}
+    public Pick(Number x) {}
+    public Pick(E x) {}
+  }
+}
+public class Call {
+  public static object Integer(int? x) => new Pick((int)x);
+  public static object Wider(int? x) => new Pick((long)x);
+  public static object Narrower(long? x) => new Pick((int)x);
+  public static object Boolean(bool? x) => new Pick((bool)x);
+  public static object Struct(Number? x) => new Pick((Number)x);
+  public static object Enum(E? x) => new Pick((E)x);
+  public static object Incompatible(int? x) => new Pick((bool)x);
+  public static object NonNullableAs(int? x) => new Pick(x as int);
+}`,
+  });
+
+  it.each([
+    ['Integer', 'int'],
+    ['Wider', 'long'],
+    ['Narrower', 'int'],
+    ['Boolean', 'bool'],
+    ['Struct', 'Number'],
+    ['Enum', 'E'],
+  ])('selects the cast target in %s', (name, target) => {
+    expect(calls.targetsOf(`Method:Explicit.cs:Call.${name}#1`)).toEqual([
+      `Constructor:Explicit.cs:Pick.Pick#1~${target}`,
+    ]);
+  });
+
+  it.each(['Incompatible', 'NonNullableAs'])('refuses the invalid cast in %s', (name) => {
+    expect(calls.targetsOf(`Method:Explicit.cs:Call.${name}#1`)).toEqual([]);
+  });
+});
+
 describe('C# nullable type tests at imported constructor calls', () => {
   const calls = usePersistedMethodCalls({
     'As.cs': `using static Matrix.Shelf;

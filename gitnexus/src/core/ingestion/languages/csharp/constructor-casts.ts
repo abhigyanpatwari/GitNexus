@@ -52,6 +52,18 @@ function conditionalValueCast(from: Operand, to: Operand): Match | undefined {
   return numericOrEnum(source) && numericOrEnum(target) ? 'applicable' : 'inapplicable';
 }
 
+/** An explicit cast may unwrap a nullable value and convert its underlying
+ * type. A null value can throw at runtime without changing overload selection. */
+function unwrapsNullableValue(from: Operand, to: Operand): boolean {
+  const source = from.underlying;
+  if (!source || to.category !== 'value') return false;
+  const target = to.underlying ?? to;
+  return (
+    (source.identity !== undefined && source.identity === target.identity) ||
+    (numericOrEnum(source) && numericOrEnum(target))
+  );
+}
+
 /** A cast from a reference type is a downcast or an unboxing when the implicit reference or boxing
  * conversion runs the other way, from the cast's target to its source. */
 const reversesImplicitConversion = (
@@ -91,6 +103,7 @@ function castMatch(
   if (conditionalMatch) return conditionalMatch;
   if (standardConversion(from, to, context) === 'applicable') return 'applicable';
   if (!conditional) {
+    if (unwrapsNullableValue(from, to)) return 'applicable';
     const enumeration = explicitEnumCast(from, to, source);
     if (enumeration) return enumeration;
   }

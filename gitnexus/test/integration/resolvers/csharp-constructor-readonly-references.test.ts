@@ -61,6 +61,9 @@ public static class Shelf {
         public Select(int x) { Witness.Last="value"; }
     }
     public class Read { public Read(ref readonly int x) { Witness.Last="readonly"; } }
+    public class Spaced { public Spaced(ref   readonly int x) { Witness.Last="spaced"; } }
+    public class Split { public Split(ref
+        readonly int x) { Witness.Last="split"; } }
     public class Write { public Write(ref int x) { Witness.Last="ref"; } }
     public class Primary(ref readonly int x) { public int Value=Witness.Mark(x); }
 }
@@ -69,6 +72,8 @@ public class MoreModes {
     public static object CaseIn() { int x=1; return new Select(in x); }
     public static object CaseRef() { int x=1; return new Select(ref x); }
     public static object CasePrimary() { int x=1; return new Primary(in x); }
+    public static object CaseSpaced() { int x=1; return new Spaced(in x); }
+    public static object CaseSplit() { int x=1; return new Split(in x); }
     public static object CaseReadonlyRef(ref readonly int x) => new Read(ref x);
     public static object CaseReadonlyLocal() { int x=1; ref readonly int loc=ref x; return new Read(in loc); }
     public static object CaseBadLocal() { int x=1; ref readonly int loc=ref x; return new Write(ref loc); }
@@ -83,6 +88,8 @@ public class MoreModes {
       ['CaseIn#0', 'Select.Select#1~ref int'],
       ['CaseRef#0', 'Select.Select#1~ref int'],
       ['CasePrimary#0', 'Primary.Primary#1'],
+      ['CaseSpaced#0', 'Spaced.Spaced#1'],
+      ['CaseSplit#0', 'Split.Split#1'],
       ['CaseReadonlyRef#1', null],
       ['CaseReadonlyLocal#0', 'Read.Read#1'],
       ['CaseBadLocal#0', null],

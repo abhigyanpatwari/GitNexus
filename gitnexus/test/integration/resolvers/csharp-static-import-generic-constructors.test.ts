@@ -221,6 +221,11 @@ namespace AliasNative {
   using static Native.Shelf;
   using nuint = System.String;
   public class AliasedNative { public object Alias() => new Number<nuint>(1); }
+}
+namespace AliasValue {
+  using static Native.Shelf;
+  using nuint = global::System.Int32;
+  public class AliasedValue { public object Valid(int n) => new Number<nuint>(n); }
 }`,
   });
 
@@ -307,10 +312,16 @@ namespace AliasNative {
     ]);
   });
 
+  it('checks the aliased framework type when applying the struct constraint', () => {
+    expect(calls.targetsOf('Method:InvalidNative.cs:AliasedValue.Valid#1')).toEqual([
+      'Constructor:Native.cs:Number.Number#1~T',
+    ]);
+  });
+
   it.each([
     ['InvalidNative.cs:InvalidNative.Source', 'type argument violates its constraint'],
     ['InvalidNative.cs:InvalidNative.Escaped', 'type argument is unresolved'],
-    ['InvalidNative.cs:AliasedNative.Alias', 'type argument is unresolved'],
+    ['InvalidNative.cs:AliasedNative.Alias', 'type argument violates its constraint'],
     ['InvalidAlias.cs:InvalidAlias.FailsReference', 'type argument violates its constraint'],
     ['Invalid.cs:Invalid.BadOwner', 'type argument violates its constraint'],
     ['Invalid.cs:Invalid.BadMember', 'type argument violates its constraint'],

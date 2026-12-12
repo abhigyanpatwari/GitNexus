@@ -618,6 +618,17 @@ interface ClosedConstructorType {
 
 const unresolvedTypeArgument = 'type argument is unresolved';
 
+function frameworkArgument(identity: string): TypeArgument | string {
+  if (identity === 'void') return unresolvedTypeArgument;
+  // A resolved framework alias must keep its identity even if a contextual
+  // keyword such as nint is shadowed at the construction site.
+  const value = identity !== 'object' && identity !== 'string';
+  if (identity === 'nint') return { identity, value, substitution: 'global::System.IntPtr' };
+  if (identity === 'nuint') return { identity, value, substitution: 'global::System.UIntPtr' };
+  const substitution = identity === frameworkGuid ? 'global::' + frameworkGuid : identity;
+  return { identity, value, substitution };
+}
+
 function tupleTypeArgument(
   spelling: string,
   resolve: (element: string) => TypeArgument | string,
@@ -1068,9 +1079,12 @@ class CsharpConstructorNames {
       return formal.bindings?.get(canonicalName(arg)) ?? unresolvedTypeArgument;
     if (!formal && !insideDirective && isTypeParameterCall(access.call, arg))
       return unresolvedTypeArgument;
-    const type = this.lookup(arg, start, owner, insideDirective, access);
-    if (type?.predefinedType)
-      return this.isValueTypeArgument(type.predefinedType, location, depth + 1);
+    const type = this.lookup(arg, start, owner, insideDirective, access, {
+      ...this.space(owner),
+      includeFrameworkCollections: true,
+      includeFrameworkKeywords: true,
+    });
+    if (type?.predefinedType) return frameworkArgument(type.predefinedType);
     if (type === undefined && (arg === 'nint' || arg === 'nuint'))
       return this.nativeArgument(arg, location);
     if (!type?.types || !typeAccessible(type, access)) return unresolvedTypeArgument;

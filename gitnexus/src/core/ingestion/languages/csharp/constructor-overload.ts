@@ -83,7 +83,7 @@ function formalAt(text: string, context: ConstructorTypeContext, def: SymbolDefi
   return {
     type: constructorOperand(spelling, context, def),
     // Callers can pass a readonly reference using in, ref or an omitted modifier.
-    mode: prefix.startsWith('ref readonly') ? 'in' : prefix.trim() || undefined,
+    mode: prefix.includes('readonly') ? 'in' : prefix.trim() || undefined,
     genericParameter: context.substitutions.has(csharpArraySuffix(spelling)?.element ?? spelling),
   };
 }
