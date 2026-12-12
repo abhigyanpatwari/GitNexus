@@ -158,7 +158,18 @@ describe('narrowOverloadCandidates — type narrowing', () => {
       });
     expect(rank([Number.NaN, Number.NaN])).toBeUndefined();
     expect(rank([2, Number.NaN])).toBeUndefined();
+    expect(rank([Infinity, Number.NaN])).toBeUndefined();
     expect(rank([2, 2])).toEqual(candidates);
+  });
+
+  it('retains an unresolved candidate without authorizing a selection', () => {
+    const hooks = {
+      conversionRankFn: (_: string, param: string) => (param === 'int' ? Infinity : Number.NaN),
+    };
+    for (const defs of [[byString], [byInt, byString], [byString, byInt]]) {
+      expect(narrowOverloadCandidates(defs, 1, ['input'], hooks)).toEqual([byString]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 1, ['input'], hooks)).toBeUndefined();
+    }
   });
 
   it('retains an unknown parameter slot alongside an exact typed match', () => {

@@ -8,7 +8,7 @@
  * (implicit `this` free-call inside a class-like body). Shared to keep
  * narrowing semantics in lockstep across the two sites.
  *
- * Semantics (first-wins; callers take `result[0]`):
+ * Narrowing stages (selection also requires a resolved conversion):
  *   1. If `argCount` is undefined, arity is a pass-through.
  *   2. Exact-required-match wins over variadic. Variadic is detected
  *      via a `parameterTypes` entry equal to `'params'` or starting
@@ -31,7 +31,8 @@
  *       via pairwise dominance comparison (ISO C++ [over.ics.rank]):
  *       F1 beats F2 only when F1 is not worse for every arg and better
  *       for at least one. Non-dominated candidates are returned;
- *       multiple survivors are genuinely ambiguous.
+ *       an unresolved conversion can keep a candidate possible without
+ *       proving that it matches or ties another candidate.
  *   4c. Final per-candidate constraint filter (SFINAE / `requires`).
  *       When `constraintCompatibility` is provided via `hookCtx`, drop
  *       candidates whose template constraints provably fail at the
@@ -115,19 +116,21 @@ export interface OverloadNarrowingHookCtx {
   ) => ArityVerdict;
 }
 
-interface NarrowingOptions extends OverloadNarrowingHookCtx {
-  /** Candidate-list callers retain competing possibilities when ranking cannot distinguish them. */
-  readonly retainUnresolvedSet?: boolean;
+interface RankedCandidates {
+  readonly candidates: readonly SymbolDefinition[];
+  /** Only surviving candidates matter after the constraint filter. */
+  readonly unresolved?: ReadonlySet<SymbolDefinition>;
 }
 
+/** All remaining possibilities. Callers selecting a target with conversion
+ * ranking must also check the outcome via narrowOverloadCandidatesOrUnknown. */
 export function narrowOverloadCandidates(
   overloads: readonly SymbolDefinition[],
   argCount: number | undefined,
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
 ): readonly SymbolDefinition[] {
-  const options = hookCtx?.conversionRankFn ? { ...hookCtx, retainUnresolvedSet: true } : hookCtx;
-  return narrowOverloads(overloads, argCount, argTypes, options) ?? [];
+  return narrowOverloads(overloads, argCount, argTypes, hookCtx).candidates;
 }
 
 /** An unresolved conversion cannot authorize a call or prove the candidates inapplicable. */
@@ -137,20 +140,22 @@ export function narrowOverloadCandidatesOrUnknown(
   argTypes: readonly string[] | undefined,
   hookCtx?: OverloadNarrowingHookCtx,
 ): readonly SymbolDefinition[] | undefined {
-  return narrowOverloads(overloads, argCount, argTypes, hookCtx);
+  const result = narrowOverloads(overloads, argCount, argTypes, hookCtx);
+  return result.unresolved ? undefined : result.candidates;
 }
 
-function narrowOverloads(
+/** Report the same surviving set for selection and suppressed-call diagnostics. */
+export function narrowOverloads(
   overloads: readonly SymbolDefinition[],
   argCount: number | undefined,
   argTypes: readonly string[] | undefined,
-  hookCtx?: NarrowingOptions,
-): readonly SymbolDefinition[] | undefined {
+  hookCtx?: OverloadNarrowingHookCtx,
+): { candidates: readonly SymbolDefinition[]; unresolved: boolean } {
   const candidates = candidatesByArity(overloads, argCount);
-  let result = argTypes?.length
+  const ranked: RankedCandidates = argTypes?.length
     ? candidatesByArgumentTypes(candidates, argTypes, hookCtx)
-    : candidates;
-  if (result === undefined) return undefined;
+    : { candidates };
+  let result = ranked.candidates;
 
   // Constraint filter (step 4c; Tier-A — SFINAE / `requires` clauses).
   // Runs after arity, exact-type, and conversion-rank filters so the
@@ -183,6 +188,10 @@ function narrowOverloads(
     });
   }
 
+  const unknown = ranked.unresolved;
+  if (unknown && result.some((def) => unknown.has(def))) {
+    return { candidates: result, unresolved: true };
+  }
   if (result.length > 1 && argTypes !== undefined && argTypes.length > 0) {
     const partiallyOrdered = rankByTemplatePartialOrdering(
       result,
@@ -192,7 +201,7 @@ function narrowOverloads(
     if (partiallyOrdered !== undefined) result = partiallyOrdered;
   }
 
-  return result;
+  return { candidates: result, unresolved: false };
 }
 
 export function candidatesByArity(
@@ -256,29 +265,28 @@ function allArgumentSlotsKnown(
 function candidatesByConversion(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
-  hookCtx?: NarrowingOptions,
-): readonly SymbolDefinition[] | undefined {
-  if (!hookCtx?.conversionRankFn) return candidates;
+  hookCtx?: OverloadNarrowingHookCtx,
+): RankedCandidates {
+  if (!hookCtx?.conversionRankFn) return { candidates };
   const ranked = rankByConversion(
     candidates,
     argTypes,
     hookCtx.conversionRankFn,
     hookCtx.argumentTypeClasses,
-    hookCtx.retainUnresolvedSet,
   );
-  if (ranked === undefined || ranked.length > 0) return ranked;
+  if (ranked.candidates.length > 0) return ranked;
   if (
     (hookCtx.incompatibleConversionsAreFinal ||
       singleCandidateHasTypeEvidence(candidates, argTypes, hookCtx)) &&
     allArgumentSlotsKnown(candidates, argTypes)
   )
-    return [];
+    return ranked;
   if (
     candidates.length > 1 &&
     hasConversionOnlyArgType(argTypes, hookCtx.conversionOnlyArgTypePrefixes)
   )
-    return [];
-  return candidates;
+    return ranked;
+  return { candidates };
 }
 
 /** Missing parameter slots cannot prove an exact match or exclude a candidate.
@@ -308,8 +316,8 @@ function partialParameterMatch(
 function candidatesByArgumentTypes(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
-  hookCtx?: NarrowingOptions,
-): readonly SymbolDefinition[] | undefined {
+  hookCtx?: OverloadNarrowingHookCtx,
+): RankedCandidates {
   const typed = candidates.filter((candidate) =>
     candidate.parameterTypes
       ?.slice(0, argTypes.length)
@@ -325,13 +333,18 @@ function candidatesByArgumentTypes(
       ),
   );
   const exact = typed.length > 0;
-  const matches = exact ? typed : candidatesByConversion(candidates, argTypes, hookCtx);
-  if (!matches?.length || matches === candidates) return matches;
-  const survivors = new Set(matches);
-  return candidates.filter(
-    (candidate) =>
-      survivors.has(candidate) || partialParameterMatch(candidate, argTypes, exact, hookCtx),
-  );
+  const matches = exact
+    ? { candidates: typed }
+    : candidatesByConversion(candidates, argTypes, hookCtx);
+  if (!matches.candidates.length || matches.candidates === candidates) return matches;
+  const survivors = new Set(matches.candidates);
+  return {
+    ...matches,
+    candidates: candidates.filter(
+      (candidate) =>
+        survivors.has(candidate) || partialParameterMatch(candidate, argTypes, exact, hookCtx),
+    ),
+  };
 }
 
 function hasConversionOnlyArgType(
@@ -404,8 +417,7 @@ function rankByConversion(
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
   argTypeClasses: readonly ParameterTypeClass[] | undefined,
-  retainUnresolvedSet = false,
-): readonly SymbolDefinition[] | undefined {
+): RankedCandidates {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
   const viable: Array<{ def: SymbolDefinition; ranks: number[] }> = [];
   for (const d of candidates) {
@@ -454,10 +466,12 @@ function rankByConversion(
   }
   const winners = viable.filter((_, index) => !dominated.has(index));
   // An unresolved rank on a surviving candidate cannot establish a definite tie.
-  const reportUnresolved = !retainUnresolvedSet || winners.length === 1;
-  if (reportUnresolved && winners.some((winner) => winner.ranks.some(Number.isNaN)))
-    return undefined;
-  return winners.map((winner) => winner.def);
+  return {
+    candidates: winners.map((winner) => winner.def),
+    unresolved: new Set(
+      winners.filter((winner) => winner.ranks.some(Number.isNaN)).map((winner) => winner.def),
+    ),
+  };
 }
 
 function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {

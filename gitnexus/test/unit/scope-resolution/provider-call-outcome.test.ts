@@ -230,11 +230,15 @@ it('records unresolved free-call conversion evidence without reporting a tie', (
     expect.objectContaining({
       status: 'unresolved',
       basis: 'overload-unknown',
-      targetDefIds: candidates.map((c) => c.nodeId),
+      targetDefIds: [f.second.nodeId],
     }),
   );
   expect(f.outcomes).toContainEqual(
-    expect.objectContaining({ kind: 'suppressed', reason: 'overload-unknown' }),
+    expect.objectContaining({
+      kind: 'suppressed',
+      reason: 'overload-unknown',
+      candidateIds: [f.second.nodeId],
+    }),
   );
 });
 
@@ -357,7 +361,11 @@ it.each([false, true])(
       argumentTypes: [arg],
       atRange: { ...f.site.atRange, startLine: line, endLine: line },
     });
-    const sites = [mkSite('undeduced', 3), mkSite('int', 4)];
+    const sites = [
+      mkSite('undeduced', 3),
+      mkSite('int', 4),
+      { ...mkSite('int', 5), arity: 2, argumentTypes: ['int', 'int'] },
+    ];
     const parsed = { ...f.parsed, scopes: [f.moduleScope, scope], referenceSites: sites };
     const scopes = {
       ...f.context.scopes,
@@ -394,8 +402,11 @@ it.each([false, true])(
       expect.objectContaining({
         kind: 'suppressed',
         reason: 'overload-unknown',
-        candidateIds: reverse ? [other.nodeId, f.member.nodeId] : [f.member.nodeId, other.nodeId],
+        candidateIds: [other.nodeId],
       }),
+    );
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({ kind: 'suppressed', reason: 'overload-inapplicable' }),
     );
   },
 );

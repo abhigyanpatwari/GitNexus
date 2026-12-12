@@ -33,8 +33,7 @@ import type { Callsite, ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'g
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
-  isOverloadAmbiguousAfterNormalization,
-  narrowOverloadCandidates,
+  narrowOverloadCandidatesOrUnknown,
   type OverloadNarrowingHookCtx,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
@@ -502,22 +501,16 @@ export function resolveCppQualifiedNamespaceMember(
   if (allHits.length === 0) return undefined;
   if (allHits.length === 1) return allHits[0];
 
-  // Multi-candidate: thread call-site arity/argument-types through the
-  // `resolveQualifiedReceiverMember` contract so `narrowOverloadCandidates`
-  // can disambiguate via exact-type match and, when available, conversion-rank
-  // scoring (`cppConversionRank`). Same-signature ambiguity is still detected
-  // by `isOverloadAmbiguousAfterNormalization` below.
-  const narrowed = narrowOverloadCandidates(
+  // A tie or an unresolved conversion must suppress the qualified fallback.
+  const narrowed = narrowOverloadCandidatesOrUnknown(
     allHits,
     callsite?.arity,
     callsite?.argumentTypes,
     callsite !== undefined ? CPP_NARROWING_HOOKS : undefined,
   );
+  if (narrowed === undefined) return 'ambiguous';
   if (narrowed.length === 1) return narrowed[0];
   if (narrowed.length === 0) return undefined;
-  if (isOverloadAmbiguousAfterNormalization(narrowed, undefined)) return 'ambiguous';
-  // Multiple surviving candidates (distinct signatures) — conservative
-  // suppress because we lack call-site info to disambiguate.
   return 'ambiguous';
 }
 

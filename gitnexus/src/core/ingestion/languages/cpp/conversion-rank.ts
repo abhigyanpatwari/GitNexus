@@ -144,12 +144,13 @@ function rankConversion(
   const from = qualifiedConversionName(argType, argTypeClass);
   const to = qualifiedConversionName(paramType, paramTypeClass);
   if (paramTypeClass?.forwardingReference && from !== to) {
-    // A concrete scalar lvalue or prvalue deduces T& or T respectively. Both bind exactly.
+    // An independently deduced T&& binds a known object directly, including a
+    // class lvalue. An unbound or ambiguous class name is still inconclusive.
     return paramTypeClass.singleArgumentDeduction &&
       argTypeClass?.singleArgumentDeduction &&
       argTypeClass.valueCategory &&
       argTypeClass.indirection === 'value' &&
-      isArithmeticType(from)
+      (isArithmeticType(from) || hasUniqueCppConversionClass(from))
       ? 0
       : Number.NaN;
   }

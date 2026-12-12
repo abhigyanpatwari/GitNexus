@@ -137,6 +137,17 @@ int forwardRank(double) { return 2; }
 template<class T> int forwardRank(T&&) { return 1; }
 int forwardLiteral() { return forwardRank(1); }
 int forwardNamed(int n) { return forwardRank(n); }
+struct Payload {};
+template<class T> int forwardObject(T&&) { return 1; }
+int forwardObject(...) { return 2; }
+int forwardNamedClass() { Payload p; return forwardObject(p); }
+int forwardConstClass() { const Payload p{}; return forwardObject(p); }
+// Distinct reference shapes keep int and long from sharing a graph key.
+int sizeRank(int&&) { return 1; }
+int sizeRank(const long&) { return 2; }
+int sizeRank(unsigned long) { return 3; }
+int signedSize() { return sizeRank(2z); }
+int unsignedSize() { return sizeRank(0b1'0Zu); }
 
 struct Upper {};
 struct Lower : Upper {};
@@ -269,6 +280,10 @@ const selected = [
   ['dependentConversion', 'fallback', 'template<class U> int fallback(U&&)'],
   ['forwardLiteral', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
   ['forwardNamed', 'forwardRank', 'template<class T> int forwardRank(T&&)'],
+  ['forwardNamedClass', 'forwardObject', 'template<class T> int forwardObject(T&&)'],
+  ['forwardConstClass', 'forwardObject', 'template<class T> int forwardObject(T&&)'],
+  ['signedSize', 'sizeRank', 'int sizeRank(const long&)'],
+  ['unsignedSize', 'sizeRank', 'int sizeRank(unsigned long)'],
   ['mutableProbe', 'mutableDest', 'int mutableDest(...)'],
   ['classProbe', 'classDest', 'int classDest(ClassPack)'],
   ['boolProbe', 'booleanDest', 'int booleanDest(BoolPack)'],

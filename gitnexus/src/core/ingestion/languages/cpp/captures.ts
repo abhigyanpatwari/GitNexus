@@ -1828,8 +1828,9 @@ const INTEGER_LITERAL_TYPES = [
   { type: 'long long', bits: 64, unsigned: false },
   { type: 'unsigned long long', bits: 64, unsigned: true },
 ];
-// Where the list starts for an `l` or `ll` suffix.
-const INTEGER_LITERAL_FIRST_TYPE: Record<string, number> = { '': 0, l: 2, ll: 4 };
+// On LP64 the signed counterpart of size_t is long. Its unsigned counterpart
+// follows it in the table, and no later entry has a wider range.
+const INTEGER_LITERAL_FIRST_TYPE: Record<string, number> = { '': 0, l: 2, ll: 4, z: 2 };
 
 function integerLiteralMagnitude(digits: string): bigint | undefined {
   // A literal of up to six characters always fits an int.

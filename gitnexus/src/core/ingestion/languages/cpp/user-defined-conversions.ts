@@ -361,7 +361,7 @@ function builtinConversionTypeId(target: string): string | undefined {
       modifiers.push(token);
     else base.push(token);
   }
-  base.sort();
+  base.sort((left, right) => left.localeCompare(right, 'en'));
   const scalar = typeSpelling(base.join(' '));
   return [scalar, ...modifiers].join(' ').replaceAll('volatile const', 'const volatile');
 }

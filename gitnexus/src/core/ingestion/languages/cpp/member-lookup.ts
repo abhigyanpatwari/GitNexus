@@ -14,6 +14,7 @@ import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js
 import {
   isOverloadAmbiguousAfterNormalization,
   narrowOverloadCandidates,
+  narrowOverloads,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -569,12 +570,14 @@ function chooseOverload(
       return { kind: 'unknown', candidateIds: possible.map((candidate) => candidate.nodeId) };
     }
   }
-  const explicit = narrowOverloadCandidates(
+  const { candidates: explicit, unresolved } = narrowOverloads(
     eligible,
     callsite.arity,
     callsite.argumentTypes,
     hooks,
   );
+  if (unresolved)
+    return { kind: 'unknown', candidateIds: explicit.map((candidate) => candidate.nodeId) };
   const narrowed = rankTiedMemberObjects(explicit, receiver, callsite);
   if (narrowed.length === 1) {
     const selected = narrowed[0]!;

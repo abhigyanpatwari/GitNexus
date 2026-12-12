@@ -133,7 +133,7 @@ import { inferredMethodResultsForFile } from './inferred-method-results.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 import {
-  candidatesByArity,
+  narrowOverloads,
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
   isOverloadAmbiguousAfterNormalization,
@@ -2545,7 +2545,7 @@ function emitReceiverBoundCallsInPass(
           for (const ownerId of chain) {
             const methodOverloads = model.methods.lookupAllByOwner(ownerId, memberName);
             if (methodOverloads.length > 0) {
-              const narrowed = narrowOverloadCandidates(
+              const narrowed = narrowOverloadCandidatesOrUnknown(
                 methodOverloads,
                 site.arity,
                 site.argumentTypes,
@@ -2556,7 +2556,10 @@ function emitReceiverBoundCallsInPass(
                   constraintCompatibility: provider.constraintCompatibility,
                 },
               );
-              if (isOverloadAmbiguousAfterNormalization(narrowed, site.arity)) {
+              if (
+                narrowed === undefined ||
+                isOverloadAmbiguousAfterNormalization(narrowed, site.arity)
+              ) {
                 ambiguous = true;
                 break;
               }
@@ -4132,7 +4135,7 @@ function pickOverload(
   return pickReceiverOverload(overloads, site, provider);
 }
 
-/** Keep legacy empty-set recovery separate from a genuinely unresolved conversion. */
+/** Only a single proven survivor can authorize the receiver edge. */
 function pickReceiverOverload(
   overloads: readonly SymbolDefinition[],
   site: ParsedFile['referenceSites'][number],
@@ -4144,8 +4147,7 @@ function pickReceiverOverload(
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
     constraintCompatibility: provider.constraintCompatibility,
   });
-  if (candidates === undefined || candidates.length > 1) return OVERLOAD_AMBIGUOUS;
-  return candidates[0] ?? overloads[0];
+  return candidates?.length === 1 ? candidates[0] : OVERLOAD_AMBIGUOUS;
 }
 
 /**
@@ -4455,23 +4457,34 @@ function recordReceiverOverloadSuppression(
   const overloads = model.methods
     .lookupAllByOwner(ownerId, memberName)
     .filter((def) => excludeMember?.(def) !== true);
-  const narrowed = narrowOverloadCandidatesOrUnknown(overloads, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-    conversionRankFn: provider.conversionRankFn,
-    conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
-    constraintCompatibility: provider.constraintCompatibility,
-  });
-  const candidates = narrowed ?? candidatesByArity(overloads, site.arity);
+  const { candidates: narrowed, unresolved } = narrowOverloads(
+    overloads,
+    site.arity,
+    site.argumentTypes,
+    {
+      argumentTypeClasses: site.argumentTypeClasses,
+      conversionRankFn: provider.conversionRankFn,
+      conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
+      constraintCompatibility: provider.constraintCompatibility,
+    },
+  );
+  const candidates = narrowed.length ? narrowed : overloads;
   let reason: ResolutionSuppressionReason;
-  if (narrowed === undefined) reason = 'overload-unknown';
-  else if (isOverloadAmbiguousAfterNormalization(candidates, site.arity))
+  let status: 'unresolved' | 'blocked' | 'ambiguous' = 'ambiguous';
+  if (unresolved) {
+    reason = 'overload-unknown';
+    status = 'unresolved';
+  } else if (!narrowed.length) {
+    reason = 'overload-inapplicable';
+    status = 'blocked';
+  } else if (isOverloadAmbiguousAfterNormalization(candidates, site.arity))
     reason = 'overload-ambiguous-normalization';
   else
     reason = hasConversionRankingSignal(site, provider)
       ? 'conversion-rank-tied'
       : 'overload-ambiguous';
   recordSourceBinding?.(site, {
-    status: narrowed === undefined ? 'unresolved' : 'ambiguous',
+    status,
     targetDefIds: candidates.map((candidate) => candidate.nodeId),
     basis: reason,
   });

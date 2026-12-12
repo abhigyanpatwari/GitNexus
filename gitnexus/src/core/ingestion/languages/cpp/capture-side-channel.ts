@@ -8,6 +8,9 @@
  *   - `inlineNamespaceRangesByFile`             (inline-namespaces.ts)
  *   - `fileLocalNames` / `anonymousNamespaceRangesByFile` (file-local-linkage.ts)
  *   - `dependentBasesByFile` / `dependentPackBaseClassesByFile` (two-phase-lookup.ts)
+ *   - `capturedByFile`                         (member-lookup.ts)
+ *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
+ *   - `declarationsByFile`                     (using-bindings.ts)
  *
  * On the worker path those maps are filled in the WORKER process and lost
  * across the worker→main MessageChannel (and the disk-backed parsedfile-store),

@@ -39,10 +39,30 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 // ── Scopes ──────────────────────────────────────────────────────────────────
 
 describe('C++ integer literal suffixes', () => {
-  it.each(['lL', 'Ll', 'uLl', 'lLU'])('rejects %s', (suffix) => {
-    expect(splitIntegerLiteral('1' + suffix)).toBeUndefined();
-  });
-  it.each(['ll', 'LL', 'ull', 'LLU', 'uL', 'Lu'])('preserves %s', (suffix) => {
+  it.each(['lL', 'Ll', 'uLl', 'lLU', 'zZ', 'lz', 'zl', 'zuu', 'zz', 'uLz'])(
+    'rejects %s',
+    (suffix) => {
+      expect(splitIntegerLiteral('1' + suffix)).toBeUndefined();
+    },
+  );
+  it.each([
+    'll',
+    'LL',
+    'ull',
+    'LLU',
+    'uL',
+    'Lu',
+    'z',
+    'Z',
+    'zu',
+    'Zu',
+    'UZ',
+    'uZ',
+    'Uz',
+    'zU',
+    'ZU',
+    'uz',
+  ])('preserves %s', (suffix) => {
     expect(splitIntegerLiteral('1' + suffix)).toEqual({ digits: '1', suffix });
   });
 });
@@ -1016,7 +1036,7 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
   });
 
   it('types an integer literal with the first type of [lex.icon] that holds its value', () => {
-    // Expected types are what g++ -std=c++20 on LP64 reports through decltype for each literal.
+    // Expected types are what g++ -std=c++23 on LP64 reports through decltype for each literal.
     const literals: Array<[string, string]> = [
       ['2147483647', 'int'],
       ['2147483648', 'long'],
@@ -1033,6 +1053,11 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
       ['3000000000LL', 'long long'],
       ['0x8000000000000000LL', 'unsigned long long'],
       ['18446744073709551615ull', 'unsigned long long'],
+      ['2z', 'long'],
+      ['0x2Z', 'long'],
+      ["0b1'0uZ", 'unsigned long'],
+      ['2ZU', 'unsigned long'],
+      ['18446744073709551615uz', 'unsigned long'],
       ["1'000'000'000'000", 'long'],
     ];
     const classes = argClasses(
@@ -1056,11 +1081,11 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
     const classes = argClasses(
       `
         void take(int);
-        void test() { take(18446744073709551616); }
+        void test() { take(18446744073709551616); take(9223372036854775808z); take(18446744073709551616uz); }
       `,
       'take',
     ).map((c) => c[0].cv);
-    expect(classes).toEqual(['unknown']);
+    expect(classes).toEqual(['unknown', 'unknown', 'unknown']);
   });
 
   it('leaves string literals, braced lists and GNU compound literals unclassified', () => {
