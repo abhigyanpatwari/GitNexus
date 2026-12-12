@@ -5,6 +5,7 @@ import {
   forwardedOptions,
   optionValue,
   requestLiteral,
+  requestUrl,
   resolveOption,
 } from './request-options.js';
 import { appMethodAt, miniProgramFacts, type MiniProgramFacts } from './mini-program.js';
@@ -2078,10 +2079,7 @@ export function createFetchWrapperContext(
     const options = first?.type === 'object' ? first : undefined;
     const argument = options ? requestOption(options, 'url') : first;
     if (argument?.type !== 'string' && argument?.type !== 'template_string') return undefined;
-    const fetchURL =
-      options && !argument.namedChildren.some((part) => part.type === 'template_substitution')
-        ? requestLiteral(argument)
-        : argument.text.slice(1, -1);
+    const fetchURL = options ? requestUrl(argument) : argument.text.slice(1, -1);
     if (!fetchURL || !stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) return undefined;
     return { options, argument, fetchURL };
   };

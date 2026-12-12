@@ -57,7 +57,7 @@
     "go-qualified-base": 0,
     "go-qualified-chain-values": 5,
     "go-qualified-declared-types": 15,
-    "go-range-bindings": 32,
+    "go-range-bindings": 37,
     "go-receiver-method-free-call": 1,
     "go-receiver-resolution": 2,
     "go-return-type-inference": 10,

@@ -84,10 +84,12 @@ function bracketSuffix(text: string, keyStart: number, allowEmptyKey: boolean): 
   if (text[end] !== ']' || (!allowEmptyKey && end === keyStart)) return undefined;
   const suffix = text.slice(end + 1);
   if (!suffix) return undefined;
-  const element = suffix.trimStart();
   // The direct map hook historically returns an empty element for a trailing
   // horizontal space. A bare closing bracket (or final line break) has no value.
-  if (!element) return goLineTerminators.some((mark) => suffix.endsWith(mark)) ? undefined : '';
+  if (!suffix.trimStart())
+    return goLineTerminators.some((mark) => suffix.endsWith(mark)) ? undefined : '';
+  const element = goElementSpelling(text, end + 1);
+  if (!element) return undefined;
   return hasGoSpellingLineBreak(element) ? undefined : element.trimEnd();
 }
 
@@ -118,6 +120,14 @@ function skipGoTypeTrivia(text: string, start: number): number | undefined {
   return i;
 }
 
+function goElementSpelling(text: string, start: number): string | undefined {
+  const element = skipGoTypeTrivia(text, start);
+  if (element === undefined || element >= text.length) return undefined;
+  if (text[element] !== '*') return text.slice(element);
+  const pointed = skipGoTypeTrivia(text, element + 1);
+  return pointed !== undefined && pointed < text.length ? '*' + text.slice(pointed) : undefined;
+}
+
 /** Go permits indexing a pointer to an array, but not a pointer to a slice. */
 function goPointerArrayElement(text: string): string | undefined {
   const start = skipGoTypeTrivia(text, 1);
@@ -126,11 +136,7 @@ function goPointerArrayElement(text: string): string | undefined {
   if (bound === undefined || text[bound] === ']') return undefined;
   const end = matchingGoDelimiter(text, start);
   if (text[end] !== ']') return undefined;
-  const element = skipGoTypeTrivia(text, end + 1);
-  if (element === undefined || element >= text.length) return undefined;
-  if (text[element] !== '*') return text.slice(element);
-  const pointed = skipGoTypeTrivia(text, element + 1);
-  return pointed !== undefined && pointed < text.length ? '*' + text.slice(pointed) : undefined;
+  return goElementSpelling(text, end + 1);
 }
 
 /** Keep the element's pointer and package spelling across an index step. */

@@ -77,6 +77,11 @@ for (const [name, grammar, provider] of grammars) {
       expect(app.calls().map(({ ownerLine }) => ownerLine)).toEqual([4, 5]);
     });
 
+    it('decodes the literal parts of interpolated URLs while preserving substitutions', () => {
+      const source = 'wx.request({url: `\\x2Fapi/${id}\\x2Fdetail`})';
+      expect(extract(source)).toMatchObject([{ fetchURL: '/api/${id}/detail' }]);
+    });
+
     it('uses the effective URL and verb when later option keys contain escapes', () => {
       const source = String.raw`wx.request({url:'/old', u\u0072l:'/new', method:'GET', 'meth\x6fd':'POST'})`;
       expect(extract(source)).toMatchObject([{ fetchURL: '/new', httpMethod: 'POST' }]);
@@ -86,6 +91,7 @@ for (const [name, grammar, provider] of grammars) {
       ["{...options, url: options.url, method: 'patch'}", 'PATCH'],
       ["{method: 'PATCH', ...options, url: options.url}", undefined],
       ['{url: options.url, method: options.method}', undefined],
+      [String.raw`{url: options.u\u0072l, method: options.m\u0065thod}`, undefined],
     ])('tracks the last proven verb in %s', (body, method) => {
       const { root, context: ctx } = context(`function send(options) { wx.request(${body}); }`);
       const facts = ctx.facts(root.namedChildren[0]);

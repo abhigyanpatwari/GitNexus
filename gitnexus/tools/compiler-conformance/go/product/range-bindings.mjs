@@ -82,6 +82,9 @@ test('indexing peels one bracketed type and preserves its element spelling', () 
     ['[count]  [4]*model.Item', '[4]*model.Item'],
     ['[count]\n\t*model.Item', '*model.Item'],
     ['map[Key] *model.Item', '*model.Item'],
+    ['map[Key] /* result */ Item', 'Item'],
+    ['[3] /* element */ * /* pointer */ model.Item', '*model.Item'],
+    ['[] /* unfinished', undefined],
     ['map[[2]int]*model.Item', '*model.Item'],
     ['map [struct{ Key int `json:"]"` }][]Item', '[]Item'],
     ["[']']*Item", '*Item'],
@@ -97,6 +100,7 @@ test('indexing peels one bracketed type and preserves its element spelling', () 
   assert.equal(goMapValueType('map[Key]'), undefined);
   assert.equal(goMapValueType('map[Key]\t'), '');
   assert.equal(goMapValueType('map[Key]\n'), undefined);
+  assert.equal(normalizeGoTypeName('map[Key] /* result */ Item'), 'Item');
 });
 
 test('function bindings keep the first result spelling across parameter whitespace', () => {

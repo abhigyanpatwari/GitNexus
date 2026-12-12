@@ -31,6 +31,8 @@ function constantReceiver(
   if (site.kind !== 'call' || !site.explicitReceiver) return undefined;
   const chain = decodeReceiverChain(site.receiverChain);
   if (chain?.steps.length !== 1 || chain.truncated) return undefined;
+  // In pkg.C() the receiver is just pkg. Only pkg.C.Method() selects a value first.
+  if (site.explicitReceiver.name === chain.baseReceiverName) return undefined;
   const step = chain.steps[0];
   if (step.kind !== 'field' || !isExportedGoName(step.name)) return undefined;
   const files = targets.get(chain.baseReceiverName);

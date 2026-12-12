@@ -1099,7 +1099,8 @@ func (w *workspace) indexTypeSpec(
 		kind = "Struct"
 	case *ast.InterfaceType:
 		kind = "Interface"
-	case *ast.Ident, *ast.SelectorExpr:
+	case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr,
+		*ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.ParenExpr:
 		kind = "Class"
 	default:
 		return

@@ -18,6 +18,7 @@ import { defineLanguage } from '../language-provider.js';
 import { typeConfig as goConfig } from '../type-extractors/go.js';
 import { goExportChecker } from '../export-detection.js';
 import { GO_QUERIES } from '../tree-sitter-queries.js';
+import { GO_RECEIVER_BASES } from './go/query.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
 import { goConfig as goFieldConfig } from '../field-extractors/configs/go.js';
@@ -144,7 +145,7 @@ export const goProvider = defineLanguage({
 ; Only a package type can own receiver methods.
 (source_file (type_declaration
   (type_spec name: (type_identifier) @name
-    type: [(type_identifier) (qualified_type)]) @definition.class))
+    type: ${GO_RECEIVER_BASES}) @definition.class))
 `,
   typeConfig: goConfig,
   exportChecker: goExportChecker,

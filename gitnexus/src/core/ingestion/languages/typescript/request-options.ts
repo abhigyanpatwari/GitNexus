@@ -46,6 +46,22 @@ export function requestLiteral(value: SyntaxNode | undefined): string | undefine
   return undefined;
 }
 
+/** Cook template text while keeping each substitution as a route placeholder. */
+export function requestUrl(value: SyntaxNode): string | undefined {
+  if (value.type !== 'template_string') return requestLiteral(value);
+  let url = '';
+  for (const part of value.namedChildren) {
+    if (part.type === 'template_substitution') {
+      url += part.text;
+      continue;
+    }
+    const decoded = decodeStringLiteral('`' + part.text + '`');
+    if (decoded === null) return undefined;
+    url += decoded;
+  }
+  return url;
+}
+
 /** Read the effective literal property; a later spread/computed key may overwrite it. */
 export function optionValue(options: SyntaxNode, name: string): SyntaxNode | undefined {
   for (let i = options.namedChildCount - 1; i >= 0; i--) {
@@ -70,12 +86,14 @@ function urlReceiver(options: SyntaxNode): SyntaxNode | undefined {
     if (parts.length !== 2 || parts.some((p) => p.type !== 'template_substitution'))
       return undefined;
     const prefix = parts[0].namedChild(0);
-    if (!['host', 'origin'].includes(prefix?.childForFieldName('property')?.text ?? ''))
+    const property = prefix?.childForFieldName('property');
+    if (!property || !['host', 'origin'].includes(decodeIdentifierEscapes(property.text)))
       return undefined;
     path = parts[1].namedChild(0) ?? undefined;
   }
   const receiver = path?.childForFieldName('object');
-  if (receiver?.type !== 'identifier' || path?.childForFieldName('property')?.text !== 'url')
+  const key = path?.childForFieldName('property');
+  if (receiver?.type !== 'identifier' || !key || decodeIdentifierEscapes(key.text) !== 'url')
     return undefined;
   return receiver;
 }

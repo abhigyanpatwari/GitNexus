@@ -321,13 +321,11 @@ test('follows a local writer and rename fixture factory while leaving virtual ma
 
 test('finds Go compiler projects through aliased resolver roots and path operations', () => {
   const source = `
-    import { readFile as read } from 'node:fs/promises';
     import { join } from 'node:path';
     import { FIXTURES as roots, CROSS_FILE_FIXTURES as cross } from './resolvers/helpers.js';
     import { runPipelineFromRepo as analyze } from '../pipeline.js';
     analyze(join(roots, 'go-qualified-base'));
     analyze(join(cross, 'go-cross-file'));
-    read('fixtures/compiler-conformance/go-promoted-methods/main.go');
   `;
   const calls = fixtureUses('go', source, 'integration/shared.test.ts');
   assert.deepEqual(
@@ -335,9 +333,21 @@ test('finds Go compiler projects through aliased resolver roots and path operati
     [
       ['runPipelineFromRepo', 'fixtures/lang-resolution/go-qualified-base'],
       ['runPipelineFromRepo', 'fixtures/cross-file-binding/go-cross-file'],
-      ['readFile', 'fixtures/compiler-conformance/go-promoted-methods/main.go'],
     ],
   );
+});
+
+test('checks Go source reads in resolver suites and project paths in every suite', () => {
+  const source = `
+    import { readFile as read } from 'node:fs/promises';
+    read('fixtures/compiler-conformance/go-promoted-methods/main.go');
+    read('scratch/main.go');
+  `;
+  const paths = (suite) => fixtureUses('go', source, suite).map(({ path }) => path);
+  const project = 'fixtures/compiler-conformance/go-promoted-methods/main.go';
+  assert.deepEqual(paths('integration/resolvers/client.test.ts'), [project, 'scratch/main.go']);
+  // ownsProject matches even when inline source detection is disabled.
+  assert.deepEqual(paths('integration/shared.test.ts'), [project]);
 });
 
 test('requires Go resolver source maps and local fixture writers to live in conformance', () => {

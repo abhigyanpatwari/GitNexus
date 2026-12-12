@@ -1,6 +1,10 @@
 import Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
 
+/** Non-struct, non-interface type definitions that may own receiver methods. */
+export const GO_RECEIVER_BASES = `[(type_identifier) (qualified_type) (generic_type)
+  (array_type) (slice_type) (map_type) (channel_type) (function_type) (parenthesized_type)]`;
+
 const GO_SCOPE_QUERY = `
 ;; Scopes
 (source_file) @scope.module
@@ -65,12 +69,12 @@ const GO_SCOPE_QUERY = `
   (type_spec name: (type_identifier) @declaration.name
     type: (interface_type)) @declaration.interface)
 
-;; A package type defined from a named type has its own method set. Its
+;; A package type defined from a named or composite type has its own method set. Its
 ;; type_spec declares the owner without opening a class-body scope.
 ;; The Go grammar gives aliases (type A = B) a separate type_alias node.
 (source_file (type_declaration
   (type_spec name: (type_identifier) @declaration.name
-    type: [(type_identifier) (qualified_type)] @declaration.field-type) @declaration.class))
+    type: ${GO_RECEIVER_BASES} @declaration.field-type) @declaration.class))
 
 ;; Declarations — function
 (function_declaration

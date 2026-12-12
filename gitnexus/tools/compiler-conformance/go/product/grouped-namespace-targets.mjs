@@ -28,6 +28,20 @@ const project = fileURLToPath(
   ),
 );
 
+test('direct constant calls have no receiver chain to project onto an imported value', () => {
+  const parsed = extractParsedFile(
+    goScopeResolver.languageProvider,
+    'package caller\nimport pkg "example.org/constants/model"\nfunc Check() { pkg.C(); pkg.C.M() }\n',
+    'caller.go',
+  );
+  const [direct, method] = parsed.referenceSites.filter((site) => site.kind === 'call');
+  assert.equal(direct.name, 'C');
+  assert.equal(direct.explicitReceiver.name, 'pkg');
+  assert.equal(direct.receiverChain, undefined);
+  assert.equal(method.explicitReceiver.name, 'pkg.C');
+  assert.ok(method.receiverChain);
+});
+
 test('grouped namespace imports preserve Go conversion and constant method targets', async (t) => {
   const oracle = runGoOracle(project);
   const declarations = new Map(oracle.declarations.map((def) => [def.id, def]));

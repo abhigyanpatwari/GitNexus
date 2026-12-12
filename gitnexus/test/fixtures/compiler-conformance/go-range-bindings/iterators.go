@@ -2,7 +2,7 @@ package rangebindings
 
 import walk "iter"
 
-func Library(one walk.Seq[*Item], two walk.Seq2[Key, *Item]) {
+func Library(one walk.Seq[*Item], two walk.Seq2[Key, /* value */ *Item]) {
 	for single := range one {
 		single.Mark()
 	}
