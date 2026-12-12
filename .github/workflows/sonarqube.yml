@@ -1,176 +1,100 @@
-name: SonarQube scan
-
-# One scan job for every caller:
-#   sonarqube-analysis.yml  branches of this repository and pushes to main
-#   sonarqube-fork.yml      fork pull requests, from workflow_run
-#
-# Authentication is secretless. sonarqube-auth-action exchanges this run's
-# OIDC token for an analysis token that Sonar issues for this project and
-# expires after 30 minutes. No Sonar token is stored in GitHub or in this
-# repository.
-#
-# The analysed revision can come from a fork, so this job treats it as data:
-#   - nothing from that checkout is installed, built, compiled or run;
-#   - a symbolic link that resolves outside the checkout fails the job, so
-#     the scanner cannot be made to read and upload a file of the runner;
-#   - the scanner settings come from the revision that owns this workflow
-#     (`github.sha`), are moved out of the workspace and passed with
-#     `project.settings`, so a settings file in the analysed tree is not read;
-#   - the project, the pull request and the revision are passed on the command
-#     line, which takes precedence over any settings file;
-#   - no cache is restored or saved;
-#   - the job token can read the repository and request an OIDC token only.
+name: SonarQube
 
 on:
   workflow_call:
-    inputs:
-      head-sha:
-        description: Commit to analyse.
-        type: string
-        required: true
-      pr-number:
-        description: Pull request number. Empty analyses head-sha as the main branch.
-        type: string
-        default: ''
-      head-ref:
-        description: Head branch name of the pull request.
-        type: string
-        default: ''
-      base-ref:
-        description: Target branch of the pull request.
-        type: string
-        default: ''
-
-permissions: {}
 
 jobs:
-  scan:
-    name: Analyze
+  build:
+    name: Analyze with coverage
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
-      # First, while the workspace is still empty: nothing a fork commits can
-      # sit at this path or redirect it.
-      - name: Check out the scanner settings of this workflow's revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: .sonar-settings
-          persist-credentials: false
-          sparse-checkout: sonar-project.properties
-          sparse-checkout-cone-mode: false
-
-      - name: Move the settings out of the workspace
-        shell: bash
-        run: |
-          install -m 0644 .sonar-settings/sonar-project.properties "$RUNNER_TEMP/sonar-project.properties"
-          rm -rf .sonar-settings
-          # Java sources are analysed without compiled classes, and the
-          # scanner's version check below starts from here, not from the tree.
-          mkdir -p "$RUNNER_TEMP/sonar-empty"
-
-      # A pull request is read through this repository's refs/pull/N/head, so
-      # origin/main is this repository's main, also for a fork.
-      #
-      # actions/checkout refuses fork pull request code in a workflow_run job
-      # unless the step opts in. This job is the reviewed exception: it never
-      # executes the checkout (see the header), so the opt-in is given for the
-      # workflow_run caller only and nowhere else.
-      - name: Check out the revision to analyse
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ inputs.pr-number != '' && format('refs/pull/{0}/head', inputs.pr-number) || inputs.head-sha }}
-          allow-unsafe-pr-checkout: ${{ github.event_name == 'workflow_run' }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      - name: Require the expected commit
-        shell: bash
-        env:
-          HEAD_SHA: ${{ inputs.head-sha }}
-        run: |
-          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::head-sha is not a full commit id." >&2
-            exit 1
-          fi
-          actual=$(git rev-parse HEAD)
-          if [[ "$actual" != "$HEAD_SHA" ]]; then
-            echo "::error::The checkout is at $actual, expected $HEAD_SHA. A newer push starts its own analysis." >&2
-            exit 1
-          fi
+      - name: Download CLI and web LCOV
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sonar-coverage
+          path: ${{ runner.temp }}/sonar-coverage
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
 
-      # The scanner uploads what it reads, and the project is public. A link
-      # to a file of the runner would publish that file.
-      - name: Refuse links that leave the checkout
+      - name: Prepare repository-relative LCOV
         shell: bash
         run: |
-          set -euo pipefail
-          root=$(pwd -P)
-          outside=0
-          while IFS= read -r -d '' link; do
-            target=$(realpath -m -- "$link")
-            if [[ "$target" != "$root" && "$target" != "$root"/* ]]; then
-              printf '::error::A symbolic link resolves outside the checkout: %q\n' "$link" >&2
-              outside=1
+          mkdir -p coverage
+          for package in gitnexus gitnexus-web; do
+            report="$RUNNER_TEMP/sonar-coverage/$package/coverage/lcov.info"
+            if ! grep -q '^SF:' "$report" || ! grep -Eq '^DA:[0-9]+,[0-9]+' "$report"; then
+              echo "::error::Missing source or line coverage for $package" >&2
+              exit 1
             fi
-          done < <(find . -path ./.git -prune -o -type l -print0)
-          exit "$outside"
+            while IFS= read -r source; do
+              if [[ "$source" != src/* || "/$source/" == *"/../"* || ! -f "$package/$source" ]]; then
+                echo "::error::Invalid LCOV source for $package in the scanned revision" >&2
+                exit 1
+              fi
+            done < <(sed -n 's/^SF://p' "$report")
+            sed "s|^SF:|SF:$package/|" "$report"
+          done > coverage/lcov.info
 
-      - name: Authenticate to SonarQube Cloud
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Compile Java conformance tools for analysis
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/sonar-java-classes"
+          shopt -s nullglob
+          sources=(gitnexus/tools/compiler-conformance/java/org/gitnexus/conformance/*.java)
+          if (( ${#sources[@]} )); then
+            "$JAVA_HOME/bin/javac" --release 21 -proc:none -encoding UTF-8 \
+              -d "$RUNNER_TEMP/sonar-java-classes" "${sources[@]}"
+          fi
+
+      - name: Cache SonarQube packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
+
+      - name: Authenticate to SonarQube
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
+        id: auth
 
       # The action verifies the CLI signature and adds sonar-scanner to PATH.
       - name: Install SonarScanner
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           args: --version
-          projectBaseDir: ${{ runner.temp }}/sonar-empty
 
-      - name: SonarQube scan
+      - name: SonarQube Scan
         shell: bash
         env:
-          HEAD_SHA: ${{ inputs.head-sha }}
-          PR_NUMBER: ${{ inputs.pr-number }}
-          HEAD_REF: ${{ inputs.head-ref }}
-          BASE_REF: ${{ inputs.base-ref }}
+          MAIN_REVISION: ${{ github.event.workflow_run.head_sha }}
         run: |
-          set -euo pipefail
-          args=("-Dproject.settings=$RUNNER_TEMP/sonar-project.properties"
-                -Dsonar.organization=abhigyanpatwari
-                -Dsonar.projectKey=abhigyanpatwari_GitNexus
-                -Dsonar.qualitygate.wait=true
-                -Dsonar.java.source=21
-                "-Dsonar.java.binaries=$RUNNER_TEMP/sonar-empty"
-                "-Dsonar.scm.revision=$HEAD_SHA")
-          if [[ -n "$PR_NUMBER" ]]; then
-            if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ || -z "$HEAD_REF" || -z "$BASE_REF" ]]; then
-              echo "::error::A pull request analysis needs a number, a head branch and a base branch." >&2
-              exit 1
-            fi
-            args+=("-Dsonar.pullrequest.key=$PR_NUMBER"
-                   "-Dsonar.pullrequest.branch=$HEAD_REF"
-                   "-Dsonar.pullrequest.base=$BASE_REF")
-          else
-            args+=(-Dsonar.branch.name=main)
+          args=(-Dsonar.qualitygate.wait=true -Dsonar.java.source=21
+                "-Dsonar.java.binaries=$RUNNER_TEMP/sonar-java-classes"
+                "-Dsonar.java.jdkHome=$JAVA_HOME")
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            args+=(-Dsonar.branch.name=main "-Dsonar.scm.revision=${MAIN_REVISION:?missing Publish revision}")
           fi
           # An analyzer can log ERROR and still upload a successful report.
           # bash pipefail also propagates scanner and quality gate failures.
-          # One message is expected on every run. Its likely cause: the
-          # JavaScript analyzer cannot hand over the syntax tree of a file
-          # whose string literals hold a lone UTF-16 surrogate, which GitNexus
-          # sources and tests need. The log names no file. The analysis still
-          # completes and reports its quality gate.
           sonar-scanner "${args[@]}" 2>&1 | awk '
             { print; fflush() }
-            /^[0-9:.]+[[:space:]]+ERROR([[:space:]]|$)/ {
-              if (/ERROR Failed to deserialize Protobuf message: Protocol message had invalid UTF-8\.$/) known++
-              else errors++
-            }
-            END {
-              if (known) print "::notice::SonarScanner logged " known " syntax tree handover error(s) for lone surrogates"
-              if (errors) { print "::error::SonarScanner logged " errors " error(s)"; exit 1 }
-            }
+            /^[0-9:.]+[[:space:]]+ERROR([[:space:]]|$)/ { errors++ }
+            END { if (errors) { print "::error::SonarScanner logged " errors " error(s)"; exit 1 } }
           '

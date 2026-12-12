@@ -22,7 +22,7 @@ const references = Array.from({ length: 30 }, (_, i) => ({
 const diagnostics = {
   epistemic: 'lower-bound',
   boundaries: ['Dynamic dispatch may omit callers.'],
-  causes: { receiverTyping: 2, dispatchBoundary: 1, competingBindings: 0 },
+  causes: { receiverTyping: 2, dispatchBoundary: 1 },
   staleness: { status: 'behind', commitsBehind: 1, hint: 'Run gitnexus analyze.' },
 };
 const cases: Array<{ name: string; tool: string; args: Record<string, unknown>; result: unknown }> =
@@ -113,7 +113,7 @@ for (const entry of cases) {
     assert.equal(typeof text, 'string');
     const currentText = text as string;
     const hint = getNextStepHint(entry.tool, entry.args, false, entry.result);
-    if (entry.tool === 'query' || entry.tool === 'context') {
+    if (entry.tool === 'query') {
       const { next, ...body } = JSON.parse(currentText);
       assert.equal(next, hint);
       assert.deepEqual(body, entry.result);

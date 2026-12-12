@@ -1,7 +1,6 @@
 // Resolve the open PR for a trusted workflow_run consumer.
 //
-// Shared by commit-fork-prebuilds.yml and pr-autofix-publish.yml. The lookup
-// helpers also serve resolve-workflow-run-pull-request.cjs (sonarqube-fork.yml).
+// Shared by commit-fork-prebuilds.yml and pr-autofix-publish.yml.
 // workflow_run.pull_requests[] is empty on fork PRs, and
 // GET /repos/{base}/commits/{sha}/pulls is also empty because the fork head
 // commit is not in the base repo's commit graph. The authoritative lookup is

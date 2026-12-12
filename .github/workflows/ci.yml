@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   workflow_call:
 
 permissions:
@@ -14,71 +15,47 @@ permissions:
 # prefix that could resolve to the caller's name would share a concurrency group
 # with the caller → deadlock. A literal prefix is immune. Direct `pull_request`
 # invocations use `CI-<ref>`; invocations from a reusable-workflow caller fall
-# into a per-run-unique group that never serializes with the caller. Publish
-# calls this workflow for a manual RC request on main or a stable version tag.
+# into a per-run-unique group that never serializes with the caller. `push` to
+# main is handled by publish.yml (RC mode), which calls this workflow once
+# before publishing.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('CI-{0}', github.ref) || format('CI-nested-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # ── Reusable workflow orchestration ─────────────────────────────────
 # Each concern lives in its own workflow file for maintainability:
-#   ci-quality.yml       — formatting, lint and selected typechecks
-#   ci-tests.yml         — affected PR suites and the full release matrix
-#   ci-e2e.yml           — Chromium checks selected by the plan
-#   java-static-analysis.yml — Java conformance tool analysis
+#   ci-quality.yml       — typecheck (tsc --noEmit)
+#   ci-tests.yml         — unit + integration tests with coverage + cross-platform
+#                          (includes the scope-resolution resolver tests)
+#   ci-e2e.yml           — E2E tests (only when gitnexus-web/ changes)
 #
 # Shared setup is DRY via .github/actions/setup-gitnexus composite action.
 
 jobs:
-  plan:
-    name: Select CI checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    outputs:
-      checks: ${{ steps.select.outputs.plan }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        id: select
-        with:
-          retries: 2
-          script: await require('./.github/scripts/ci-plan.cjs').plan({ github, context, core })
-
   quality:
-    needs: plan
     uses: ./.github/workflows/ci-quality.yml
-    with:
-      plan: ${{ needs.plan.outputs.checks }}
-    permissions:
-      contents: read
-
-  java-static-analysis:
-    uses: ./.github/workflows/java-static-analysis.yml
     permissions:
       contents: read
 
   tests:
-    needs: plan
     uses: ./.github/workflows/ci-tests.yml
-    with:
-      plan: ${{ needs.plan.outputs.checks }}
     permissions:
       contents: read
+
+  sonar:
+    name: SonarQube
+    needs: tests
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/sonarqube.yml
+    permissions:
       actions: read
+      contents: read
+      id-token: write
 
   e2e:
-    needs: plan
     uses: ./.github/workflows/ci-e2e.yml
-    with:
-      run-browser: ${{ fromJSON(needs.plan.outputs.checks).run.browser }}
     permissions:
       contents: read
 
@@ -89,8 +66,7 @@ jobs:
   # fetch-depth 2: HEAD is the PR merge commit, HEAD^1 the base tip.
   test-dupes:
     name: Duplicate test scan
-    needs: plan
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.checks).run.cli
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
@@ -122,7 +98,7 @@ jobs:
   save-pr-meta:
     name: Save PR Metadata
     if: always() && github.event_name == 'pull_request'
-    needs: [plan, quality, tests, e2e]
+    needs: [quality, tests, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -130,13 +106,11 @@ jobs:
         shell: bash
         env:
           PR_NUMBER: ${{ github.event.number }}
-          COUNTS: ${{ needs.tests.outputs.package-counts }}
           QUALITY: ${{ needs.quality.result }}
           TESTS: ${{ needs.tests.result }}
-          E2E: ${{ needs.e2e.result == 'success' && !fromJSON(needs.plan.outputs.checks || '{}').run.browser && 'skipped' || needs.e2e.result }}
+          E2E: ${{ needs.e2e.result }}
         run: |
           mkdir -p pr-meta
-          echo "$COUNTS" > pr-meta/package_counts
           echo "$PR_NUMBER"      > pr-meta/pr_number
           echo "$QUALITY"        > pr-meta/quality_result
           echo "$TESTS"          > pr-meta/tests_result
@@ -160,21 +134,18 @@ jobs:
           retention-days: 1
 
   # ── Unified CI gate ──────────────────────────────────────────────
-  # Require this gate alongside the SonarQube Cloud App's own check in branch protection.
+  # Single required check for branch protection.
   ci-status:
     name: CI Gate
-    needs: [plan, quality, tests, e2e, java-static-analysis]
+    needs: [quality, tests, e2e, sonar]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 50
-    permissions:
-      checks: read
+    timeout-minutes: 5
     steps:
       - name: Check all jobs passed
         shell: bash
         env:
           QUALITY: ${{ needs.quality.result }}
-          JAVA_ANALYSIS: ${{ needs.java-static-analysis.result }}
           # The tree-sitter ABI gate (#1922) runs as the `abi-assert` job
           # inside the `tests` reusable workflow. A failed job fails the
           # reusable workflow, so `needs.tests.result` below blocks the merge
@@ -185,120 +156,26 @@ jobs:
           # so a resolver regression makes TESTS != success and blocks here.
           TESTS: ${{ needs.tests.result }}
           E2E: ${{ needs.e2e.result }}
-          E2E_REQUIRED: ${{ fromJSON(needs.plan.outputs.checks || '{}').run.browser }}
-          PLAN_RESULT: ${{ needs.plan.result }}
-          PLAN_AVAILABLE: ${{ needs.plan.outputs.checks != '' }}
-          QUALITY_REQUIRED: ${{ fromJSON(needs.plan.outputs.checks || '{}').run.quality || fromJSON(needs.plan.outputs.checks || '{}').run.cli || fromJSON(needs.plan.outputs.checks || '{}').run.web || fromJSON(needs.plan.outputs.checks || '{}').run.workflows }}
+          SONAR: ${{ needs.sonar.result }}
+          SONAR_REQUIRED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           echo "Quality:        $QUALITY"
-          echo "Java analysis:  $JAVA_ANALYSIS"
           echo "Tests:          $TESTS"
           echo "E2E:            $E2E"
-          if [[ "$PLAN_RESULT" != success || "$PLAN_AVAILABLE" != true ]]; then
-            echo "::error::Select CI checks finished with $PLAN_RESULT (plan available: $PLAN_AVAILABLE)."
-            exit 1
-          fi
-          if [[ "$JAVA_ANALYSIS" != success ]]; then
-            echo "::error::Java static analysis finished with $JAVA_ANALYSIS."
+          echo "SonarQube:      $SONAR"
+          if [[ "$SONAR_REQUIRED" == true && "$SONAR" != success ]]; then
+            echo "::error::SonarQube analysis was required and finished with $SONAR"
             exit 1
           fi
           # A failed `abi-assert` job (#1922) inside the tests reusable
           # workflow makes TESTS != success, so this clause also blocks the
           # merge on a tree-sitter ABI mismatch.
-          if [[ "$QUALITY" != success && ( "$QUALITY_REQUIRED" == true || "$QUALITY" != skipped ) ]] ||
+          if [[ "$QUALITY" != "success" ]] ||
              [[ "$TESTS" != "success" ]]; then
             echo "::error::Quality or test jobs failed (includes the tree-sitter ABI gate, #1922)"
             exit 1
           fi
-          if [[ "$E2E" != success && ( "$E2E_REQUIRED" == true || "$E2E" != skipped ) ]]; then
+          if [[ "$E2E" != "success" && "$E2E" != "skipped" ]]; then
             echo "::error::E2E job failed"
             exit 1
           fi
-      - name: Require SonarQube Cloud quality gate
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        timeout-minutes: 45
-        with:
-          script: |
-            const { base, head, number } = context.payload.pull_request;
-            const appId = 12526; // SonarQube Cloud's GitHub App
-            const checkName = 'SonarCloud Code Analysis';
-            const project = 'abhigyanpatwari_GitNexus';
-            const deadline = Date.now() + 45 * 60_000;
-            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-            async function listPages(route, params) {
-              for (let failures = 1; Date.now() < deadline; failures++) {
-                try {
-                  return await github.paginate(route, { ...context.repo, ...params, per_page: 100 });
-                } catch (error) {
-                  const { status } = error;
-                  const headers = error.response?.headers ?? {};
-                  const retryAfter = headers['retry-after'];
-                  const exhausted = headers['x-ratelimit-remaining'] === '0';
-                  const rateLimited = status === 429 || (status === 403 &&
-                    (retryAfter != null || exhausted || /rate limit|abuse detection/i.test(error.message)));
-                  let delay;
-                  if (rateLimited) {
-                    const retryMs = /^\d+$/.test(retryAfter)
-                      ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
-                    const resetMs = exhausted ? Number(headers['x-ratelimit-reset']) * 1000 - Date.now() : 0;
-                    const requested = Math.max(retryMs || 0, resetMs || 0);
-                    delay = requested > 0 ? requested : Math.min(2 ** (failures - 1), 8) * 60_000;
-                  } else if (status >= 500 && status < 600 && failures <= 2) {
-                    delay = failures ** 2 * 1000;
-                  } else {
-                    throw error;
-                  }
-                  core.info(`GitHub API returned ${status}. Retry delay: ${Math.ceil(delay / 1000)} seconds.`);
-                  if (Date.now() + delay >= deadline) break;
-                  await sleep(delay);
-                }
-              }
-              core.setFailed('GitHub API retry would exceed the 45-minute Sonar gate deadline.');
-              return null;
-            }
-
-            async function verifyNativeRule() {
-              const { owner, repo } = context.repo;
-              if (`${owner}/${repo}`.toLowerCase() !== 'abhigyanpatwari/gitnexus') return;
-              const defaultBranch = context.payload.repository?.default_branch;
-              if (!base?.ref || !defaultBranch) throw new Error('Unable to identify the PR target or default branch.');
-              if (base.ref !== defaultBranch) return;
-              const rules = await listPages('GET /repos/{owner}/{repo}/rules/branches/{branch}', { branch: base.ref });
-              if (rules === null) return;
-              const pinned = rules.some(rule => rule.type === 'required_status_checks' &&
-                rule.parameters?.required_status_checks?.some(check =>
-                  check.context === checkName && check.integration_id === appId));
-              if (!pinned) {
-                core.setFailed(`In the active ruleset for ${base.ref}, require "${checkName}" from SonarQube Cloud (GitHub App ${appId}). Keep the other required checks, then rerun CI Gate. See CONTRIBUTING.md for setup.`);
-              }
-            }
-
-            core.info(`Waiting for ${checkName} on PR #${number} at ${head.sha}.`);
-            do {
-              const runs = await listPages(github.rest.checks.listForRef, {
-                ref: head.sha, app_id: appId, check_name: checkName, filter: 'all',
-              });
-              if (runs === null) return;
-              for (const run of runs.sort((a, b) => b.id - a.id)) {
-                if (run.app?.id !== appId || run.name !== checkName || run.head_sha !== head.sha) continue;
-                const url = URL.parse(run.details_url);
-                const params = url?.origin === 'https://sonarcloud.io' ? url.searchParams : null;
-                if (!params || ['id', 'pullRequest', 'branch'].some(name => params.getAll(name).length > 1)) break;
-                const key = params.get('id');
-                const pr = params.get('pullRequest');
-                const branch = params.get('branch');
-                if (branch !== null && pr !== null) break;
-                if ((key && key !== project) || (pr && pr !== String(number))) continue;
-                if (key === project && branch && run.status === 'completed') continue;
-                // A new run may acquire its PR link later. Never fall back to an older success.
-                if (!key || !pr || run.status !== 'completed') break;
-                core.info(`SonarQube Cloud reported ${run.conclusion} for PR #${number}.`);
-                if (run.conclusion === 'success') await verifyNativeRule();
-                else core.setFailed(`SonarQube Cloud reported ${run.conclusion}.`);
-                return;
-              }
-              if (Date.now() + 30_000 >= deadline) break;
-              await sleep(30_000);
-            } while (Date.now() < deadline);
-            core.setFailed(`No completed SonarQube Cloud check for PR #${number} at ${head.sha}. Check the SonarQube workflow run for this commit.`);

@@ -14,6 +14,11 @@ rules:
       # no checkout of fork code occurs. Header comment in the file documents.
       - ci-report.yml
 
+      # Only Publish pushes to main from this repo are eligible. The routing
+      # job has actions:read. The scanner pins checkout and artifact download
+      # to the triggering SHA and run ID and executes no project build steps.
+      - sonarqube-main.yml
+
       # workflow_run is the trusted half of the autofix pipeline. The
       # untrusted half (pr-autofix.yml) runs fork code with permissions:{}
       # and produces only a diff artifact (data, not executable code). The
@@ -37,22 +42,6 @@ rules:
       # files (never executes fork code) before pushing. Header comment in the
       # file documents the split.
       - commit-fork-prebuilds.yml
-
-      # workflow_run is REQUIRED to analyse fork PRs in SonarQube Cloud: a
-      # fork's pull_request run cannot request the OIDC token the secretless
-      # login needs. Mitigated by: the pull request is resolved from
-      # workflow_run.head_sha / head_repository / head_branch via
-      # pulls?head=owner:branch and no fork-written value is read; the scan
-      # job reads the fork's files as data and installs, builds, compiles and
-      # runs nothing from them; scanner settings come from the default-branch
-      # revision and the project, pull request and revision are passed on the
-      # command line; permissions are contents:read, pull-requests:read and
-      # id-token:write; no cache is used; the Sonar token expires after 30
-      # minutes and can only submit an analysis. The scan job's checkout of
-      # refs/pull/N/head sets `allow-unsafe-pr-checkout` for this caller only,
-      # because actions/checkout refuses fork code under workflow_run without
-      # it. Header comment documents.
-      - sonarqube-fork.yml
 
       # pull_request_target needed by claude-code-action to access secrets
       # and post review comments on fork PRs. Mitigated by: PR checkouts pin

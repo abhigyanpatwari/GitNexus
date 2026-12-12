@@ -13,13 +13,12 @@ Rules:
   3. The `concurrency.group` expression MUST reference either
      `${{ github.workflow }}` or one of the approved hardcoded literal prefixes
      for workflows that are simultaneously entry-points AND reusable (on: push/
-     workflow_call). The approved prefixes are:
+     workflow_call). Two such exceptions are currently approved:
        - `CI-` for ci.yml (the original canonical form)
        - `docker-build-push-` for docker.yml
-       - `java-static-analysis-` for java-static-analysis.yml
      This is checked by substring containment rather than prefix match because
-     the group value can be a conditional expression that resolves to the
-     literal at runtime.
+     the group value is a conditional expression that resolves to a `CI-…` or
+     `docker-build-push-…` literal at runtime.
      The two dedicated EC2 workflows instead share the exact resource lock
      `gitnexus-evolution-runner`, including their hosted cleanup jobs.
 
@@ -35,11 +34,7 @@ import re
 import sys
 
 
-WORKFLOW_PREFIXES = {
-    "ci.yml": "CI-",
-    "docker.yml": "docker-build-push-",
-    "java-static-analysis.yml": "java-static-analysis-",
-}
+REQUIRED_TOKENS = ("${{ github.workflow }}", "CI-", "docker-build-push-")
 EC2_WORKFLOWS = {"gitnexus-skill-evolution.yml", "release-evaluation.yml"}
 
 
@@ -121,25 +116,6 @@ def has_top_level_concurrency(lines: list[str]) -> bool:
     return any(CONCURRENCY_RE.match(raw) for raw in lines)
 
 
-def group_error(path: pathlib.Path, group: str | None) -> str | None:
-    if group is None:
-        return "concurrency block is missing a `group:` key."
-    if path.name in EC2_WORKFLOWS and group == "gitnexus-evolution-runner":
-        return None
-    allowed_tokens = ["${{ github.workflow }}"]
-    if path.name in WORKFLOW_PREFIXES:
-        allowed_tokens.append(WORKFLOW_PREFIXES[path.name])
-    if any(token in group for token in allowed_tokens):
-        return None
-    return (
-        f"concurrency.group `{group}` must "
-        f"reference one of {allowed_tokens} (use ${{{{ github.workflow }}}} "
-        "for normal entry-point workflows; use an approved literal prefix "
-        "only for workflows that are both entry-points AND reusable — "
-        "see CONTRIBUTING.md -> GitHub Actions — Concurrency Convention)."
-    )
-
-
 def check(workflows_dir: pathlib.Path) -> int:
     fail = 0
     files = sorted(
@@ -169,9 +145,24 @@ def check(workflows_dir: pathlib.Path) -> int:
             fail = 1
             continue
 
-        error = group_error(path, extract_group_key(lines))
-        if error:
-            print(f"::error file={path}::{error}")
+        group = extract_group_key(lines)
+        if group is None:
+            print(
+                f"::error file={path}::concurrency block is missing a "
+                "`group:` key."
+            )
+            fail = 1
+            continue
+
+        shared_ec2_lock = path.name in EC2_WORKFLOWS and group == "gitnexus-evolution-runner"
+        if not shared_ec2_lock and not any(token in group for token in REQUIRED_TOKENS):
+            print(
+                f"::error file={path}::concurrency.group `{group}` must "
+                f"reference one of {REQUIRED_TOKENS} (use ${{{{ github.workflow }}}} "
+                "for normal entry-point workflows; use an approved literal prefix "
+                "only for workflows that are both entry-points AND reusable — "
+                "see CONTRIBUTING.md -> GitHub Actions — Concurrency Convention)."
+            )
             fail = 1
 
     return fail

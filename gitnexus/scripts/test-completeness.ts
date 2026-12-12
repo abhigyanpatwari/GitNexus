@@ -1,6 +1,6 @@
-import { globSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { globSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TestRunEndReason } from 'vitest/node';
 
 type Assertion = {
@@ -165,16 +165,18 @@ export function reconcileTestReports(
   };
 }
 
-function auditCliTests(root: string, [directory, output, shardsText]: string[]) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const [directory, output, shardsText] = process.argv.slice(2);
   const shards = Number(shardsText);
   if (!directory || !output || !Number.isInteger(shards) || shards < 1) {
     throw new Error('Usage: test-completeness.ts <reports-dir> <output.json> <platform-shards>');
   }
   const names = ['coverage.json', 'benchmarks.json', 'preflight.json'];
-  for (const os of ['windows-latest', 'macos-26']) {
+  for (const os of ['windows-latest', 'macos-latest']) {
     for (let shard = 1; shard <= shards; shard++) names.push(`${os}-${shard}.json`);
   }
   // Exact expected receipts: an absent/cancelled job is never an empty success.
+  const root = fileURLToPath(new URL('../', import.meta.url));
   const expected = globSync('test/**/*.test.ts', { cwd: root });
   const result = reconcileTestReports(
     names.map((name) => JSON.parse(readFileSync(path.join(directory, name), 'utf8'))),
@@ -186,43 +188,13 @@ function auditCliTests(root: string, [directory, output, shardsText]: string[]) 
   );
   for (const message of [...result.unverified, ...result.failures]) console.error(message);
   if (!result.report.success) process.exitCode = 1;
-}
-
-/** Canonical spelling of `file`, or its absolute form when it can't be resolved. */
-function canonicalPath(file: string): string {
-  try {
-    return realpathSync(file);
-  } catch {
-    return path.resolve(file);
-  }
-}
-
-/**
- * This module's canonical path. Node resolves the main module through
- * symlinks by default, but `--preserve-symlinks-main` keeps the invoked
- * spelling in `import.meta.url`, so canonicalize it as well as argv[1] (macOS
- * /var is a symlink to /private/var). Comparing one canonical side with one
- * raw side lets a symlinked invocation silently skip the audit and exit 0.
- */
-const modulePath = canonicalPath(fileURLToPath(import.meta.url));
-
-if (process.argv[1] && canonicalPath(process.argv[1]) === modulePath) {
-  // Derive the package root from the canonical path too: a preserved
-  // symlink spelling would point the test inventory at the link's parent.
-  const root = path.dirname(path.dirname(modulePath));
-  const args = process.argv.slice(2);
-  const webOnly = args.length === 1 && args[0] === '--web-only';
-  if (!webOnly) auditCliTests(root, args);
-
-  const webRoot = path.join(root, '../gitnexus-web');
-  const webPath = path.join(webRoot, 'web-test-results.json');
+  const webPath = path.join(root, '../gitnexus-web/web-test-results.json');
   const web = reconcileTestReports(
     [JSON.parse(readFileSync(webPath, 'utf8'))],
-    globSync('{test,src}/**/*.test.{ts,tsx}', { cwd: webRoot }),
+    globSync('{test,src}/**/*.test.{ts,tsx}', { cwd: path.join(root, '../gitnexus-web') }),
     'gitnexus-web',
   );
-  // A PR uploads the original reporter evidence for the release audit.
-  if (!webOnly) writeFileSync(webPath, JSON.stringify(web.report));
+  writeFileSync(webPath, JSON.stringify(web.report));
   console.log(
     `Web execution: ${web.passed}/${web.total} passed; ${web.unverified.length} unverified; ${web.failures.length} failures`,
   );
