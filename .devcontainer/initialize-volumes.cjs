@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { X509Certificate } = require('node:crypto');
 const { execFileSync, spawn } = require('node:child_process');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
@@ -55,6 +56,25 @@ const IDENTITIES = {
 const HOST_CA_FILE = '.devcontainer-extra-ca.pem';
 const MAX_CA_BYTES = 4 * 1024 ** 2;
 
+// X509Certificate reads one certificate per call. Parse each block so a
+// valid first root cannot hide a malformed certificate later in the bundle.
+function isCertificateBundle(pem) {
+  if (pem.includes(0)) return false;
+  const blocks = pem.toString('latin1').split('-----BEGIN ');
+  if (blocks.length < 2) return false;
+  try {
+    return blocks
+      .slice(1)
+      .every(
+        (block) =>
+          block.startsWith('CERTIFICATE-----') &&
+          new X509Certificate(`-----BEGIN ${block}`).raw.length > 0,
+      );
+  } catch {
+    return false;
+  }
+}
+
 /** Reads the bundle NODE_EXTRA_CA_CERTS names: `{}` when unset, `{ warning }` when unusable. */
 function readHostCa(env = process.env) {
   const file = env.NODE_EXTRA_CA_CERTS;
@@ -65,13 +85,7 @@ function readHostCa(env = process.env) {
     if (stat.size > MAX_CA_BYTES)
       return { warning: `${file} is larger than ${MAX_CA_BYTES} bytes` };
     const pem = fs.readFileSync(file);
-    const text = pem.toString('latin1');
-    if (
-      pem.length > MAX_CA_BYTES ||
-      pem.includes(0) ||
-      !text.includes('-----BEGIN CERTIFICATE-----') ||
-      !text.includes('-----END CERTIFICATE-----')
-    )
+    if (pem.length > MAX_CA_BYTES || !isCertificateBundle(pem))
       return { warning: `${file} is not a PEM certificate bundle` };
     return { pem };
   } catch (error) {

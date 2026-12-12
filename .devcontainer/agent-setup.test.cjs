@@ -142,6 +142,19 @@ test('a line that opens with a bracket but is no table header stays where it is'
   assert.deepEqual(cleanCodexConfig(text), { text, removed: [] });
 });
 
+test('only exact TOML assignment keys count, including when a value contains equals signs', () => {
+  const keep = '[mcp_servers.keep]\ncommand_line = "C:/tools/x"\ncommand = "x=y"\n';
+  const drop = '[mcp_servers.drop]\ncommand\t= "C:/tools/x=y"\n';
+  assert.deepEqual(cleanCodexConfig(keep + drop), {
+    text: keep.trimEnd(),
+    removed: ['mcp_servers.drop'],
+  });
+  const config = 'sandbox_mode_hint = true\napproval_policy\t= "never"\n';
+  const result = withSandboxDefaults(config, false);
+  assert.match(result, /^sandbox_mode = /m);
+  assert.equal(result.match(/^approval_policy\s*=/gm)?.length, 1);
+});
+
 test('sandbox defaults are added only where the sandbox cannot start and none is chosen', () => {
   const config = 'model = "x"\n\n[projects."/workspace"]\ntrust_level = "trusted"\n';
 

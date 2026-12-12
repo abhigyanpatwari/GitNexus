@@ -69,10 +69,14 @@ function tomlParts(text) {
 const tomlJoin = ({ preamble, tables }) =>
   [...preamble, ...tables.flatMap((table) => table.lines)].join('\n');
 
+function assignmentValue(line, key) {
+  const equals = line.indexOf('=');
+  if (equals < 0 || line.slice(0, equals).trimEnd() !== key) return undefined;
+  return line.slice(equals + 1).trimStart();
+}
+
 const valueOf = (table, key) =>
-  table.lines
-    .map((line) => new RegExp(String.raw`^${key}\s*=\s*(.*)$`).exec(line)?.[1])
-    .find((value) => value !== undefined);
+  table.lines.map((line) => assignmentValue(line, key)).find((value) => value !== undefined);
 
 // Only brackets outside strings and before a comment affect the array depth.
 function arrayDepthChange(line) {
@@ -168,8 +172,7 @@ const SANDBOX_NOTE = [
  */
 function withSandboxDefaults(text, canSandbox) {
   const parts = tomlParts(text);
-  const has = (key) =>
-    parts.preamble.some((line) => new RegExp(String.raw`^${key}\s*=`).test(line));
+  const has = (key) => parts.preamble.some((line) => assignmentValue(line, key) !== undefined);
   if (canSandbox || has('sandbox_mode')) return text;
   const preamble = [...parts.preamble];
   while (preamble.length > 0 && preamble.at(-1).trim() === '') preamble.pop();

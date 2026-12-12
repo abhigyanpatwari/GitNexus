@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { rootCertificates } = require('node:tls');
 const { execFileSync, spawnSync } = require('node:child_process');
 const {
   tarStream,
@@ -620,7 +621,9 @@ test('seed markers stay unpublished until the host snapshot is complete', posixO
 
 // The host's NODE_EXTRA_CA_CERTS bundle travels to the container in the /host
 // snapshot, for the CLI installs at container start.
-const PEM = '-----BEGIN CERTIFICATE-----\nMIIBfixture\n-----END CERTIFICATE-----\n';
+// Use Node's bundled public certificates, independent of the host's trust store.
+const [PEM, OTHER_PEM] = rootCertificates;
+const MALFORMED_PEM = '-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n';
 
 function caFile(t, content = PEM, name = 'corp-ca.pem') {
   const file = path.join(temporary(t), name);
@@ -632,13 +635,17 @@ test('readHostCa accepts a PEM bundle and says why it rejects anything else', (t
   assert.deepEqual(readHostCa({}), {});
   assert.deepEqual(readHostCa({ NODE_EXTRA_CA_CERTS: '' }), {});
   assert.equal(readHostCa({ NODE_EXTRA_CA_CERTS: caFile(t) }).pem.toString(), PEM);
+  const bundle = `# Two roots\r\n${PEM}\r\n${OTHER_PEM}\r\n`;
+  assert.equal(readHostCa({ NODE_EXTRA_CA_CERTS: caFile(t, bundle) }).pem.toString(), bundle);
   const missing = path.join(temporary(t), 'missing.pem');
   const rejected = [
     [missing, /cannot be read/],
     [temporary(t), /not a regular file/],
     [caFile(t, 'just some text'), /not a PEM certificate bundle/],
-    [caFile(t, PEM.split('\n')[0]), /not a PEM certificate bundle/],
-    [caFile(t, PEM.split('\n').at(-2)), /not a PEM certificate bundle/],
+    [caFile(t, '-----BEGIN CERTIFICATE-----'), /not a PEM certificate bundle/],
+    [caFile(t, '-----END CERTIFICATE-----'), /not a PEM certificate bundle/],
+    [caFile(t, MALFORMED_PEM), /not a PEM certificate bundle/],
+    [caFile(t, `${PEM}\n${MALFORMED_PEM}`), /not a PEM certificate bundle/],
     [caFile(t, ''), /not a PEM certificate bundle/],
     [caFile(t, `${PEM}\0binary`), /not a PEM certificate bundle/],
     [caFile(t, PEM + 'x'.repeat(4 * 1024 ** 2)), /larger than/],
@@ -675,10 +682,10 @@ test(
     assert.equal(fs.existsSync(staged), false, 'the staged copy is removed');
     // A changed bundle replaces the old one on the next start.
     const next = run('source', {
-      NODE_EXTRA_CA_CERTS: caFile(t, PEM.replace('fixture', 'second')),
+      NODE_EXTRA_CA_CERTS: caFile(t, OTHER_PEM),
     });
     assert.equal(next.status, 0, next.stderr);
-    assert.match(fs.readFileSync(copied, 'utf8'), /second/);
+    assert.equal(fs.readFileSync(copied, 'utf8'), OTHER_PEM);
   },
 );
 
@@ -693,9 +700,9 @@ test(
     // Once the workspace is committed the snapshots are kept, not retaken, so only
     // the explicit removal can clear the old bundle.
     commitStaged(path.join(state, 'seed'), path.join(state, 'workspace'));
-    const kept = run('source', { NODE_EXTRA_CA_CERTS: caFile(t, PEM.replace('fixture', 'kept')) });
+    const kept = run('source', { NODE_EXTRA_CA_CERTS: caFile(t, OTHER_PEM) });
     assert.equal(kept.status, 0, kept.stderr);
-    assert.match(fs.readFileSync(copied, 'utf8'), /kept/);
+    assert.equal(fs.readFileSync(copied, 'utf8'), OTHER_PEM);
     const unset = run('source', { NODE_EXTRA_CA_CERTS: '' });
     assert.equal(unset.status, 0, unset.stderr);
     assert.equal(fs.existsSync(copied), false);
@@ -727,6 +734,7 @@ test(
       [missing, /cannot be read/],
       [temporary(t), /not a regular file/],
       [caFile(t, 'not a certificate'), /not a PEM certificate bundle/],
+      [caFile(t, MALFORMED_PEM), /not a PEM certificate bundle/],
       [caFile(t, PEM + 'x'.repeat(4 * 1024 ** 2)), /larger than/],
     ];
     for (const [file, reason] of unusable) {
