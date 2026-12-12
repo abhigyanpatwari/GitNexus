@@ -532,17 +532,80 @@ export class Cats {
   it.each([
     { label: 'the bare array form', argument: "['a', 'b']" },
     { label: 'an array inside the object form', argument: "{ path: ['a', 'b'] }" },
-  ])('declines a controller whose prefix is multi-path: $label', ({ argument }) => {
-    // Deliberate parity with spring.ts, which detects an array-form class
-    // @RequestMapping only to SUPPRESS that class, leaving the prefix x method
-    // cross-product to #2280. The method path here is perfectly readable, so
-    // the alternative is not "drop one route" but "publish it under one of the
-    // two prefixes, or none" — URLs the application does not serve.
+  ])('mounts every handler under each path of a multi-path controller: $label', ({ argument }) => {
+    // Checked on a running NestJS 12.5.0: the six URLs answer, each from the
+    // handler named here, and Nest registers them in this order — the whole
+    // class under the first path, then the whole class under the second.
+    const routes = extract(`
+      @Controller(${argument})
+      export class C {
+        @Get('x') x() {}
+        @Get(['y', 'z']) yz() {}
+      }
+    `);
+
+    expect(format(routes)).toEqual([
+      'GET /a/x',
+      'GET /a/y',
+      'GET /a/z',
+      'GET /b/x',
+      'GET /b/y',
+      'GET /b/z',
+    ]);
+    expect(routes.map((route) => route.handlerName)).toEqual(['x', 'yz', 'yz', 'x', 'yz', 'yz']);
+  });
+
+  it('mounts a multi-path controller of a .js file under each path', () => {
+    expect(
+      jsUrls(`
+        @Controller(['a', 'b'])
+        export class C {
+          @All('any')
+          any() {}
+        }
+      `),
+    ).toEqual(['* /a/any', '* /b/any']);
+  });
+
+  it('reads an empty entry of a multi-path controller as the root mount', () => {
+    // `@Controller(['', 'b'])` serves `/x` and `/b/x`: the empty entry is the
+    // prefix-less controller, not an entry to skip.
+    expect(
+      urls(`
+        @Controller(['', 'b'])
+        export class C {
+          @Get('x') x() {}
+        }
+      `),
+    ).toEqual(['GET /x', 'GET /b/x']);
+  });
+
+  it('mounts inherited handlers under each path, after the routes of the controller itself', () => {
+    // The redeclared `hidden` answers 404 under both paths, as it does under one.
+    expect(
+      urls(`
+        class Base {
+          @Get('inherited') inherited() {}
+          @Delete('hidden') hidden() {}
+        }
+
+        @Controller(['a', 'b'])
+        export class C extends Base {
+          @Get('own') own() {}
+          hidden() {}
+        }
+      `),
+    ).toEqual(['GET /a/own', 'GET /a/inherited', 'GET /b/own', 'GET /b/inherited']);
+  });
+
+  it('still drops a multi-path controller when one of its paths cannot be read', () => {
+    // Nest serves both mounts. Publishing the readable one alone would show a
+    // controller as fully mapped while half of its URLs are missing.
     expect(
       extract(`
-        @Controller(${argument})
+        @Controller(['a', ROUTES.ADMIN])
         export class C {
-          @Get('a') a() {}
+          @Get('x') x() {}
         }
       `),
     ).toEqual([]);

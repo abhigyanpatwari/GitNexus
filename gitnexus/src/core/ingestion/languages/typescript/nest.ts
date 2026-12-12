@@ -26,9 +26,10 @@
  * `ExtractedDecoratorRoute[]`, which is already how this layer spells N routes
  * — the same representation `spring.ts` reaches for `@GetMapping({"/a","/b"})`,
  * and the reason neither needs a special case downstream. The CLASS-level array
- * (`@Controller(['a', 'b'])`) is DECLINED rather than cross-multiplied over the
- * class's methods, again matching `spring.ts`: there an array-form class prefix
- * only ever suppresses the class, with the cross-product tracked in #2280.
+ * (`@Controller(['a', 'b'])`) is the same shape one level up: Nest registers
+ * the controller once per mount path, each time with all of its handlers, so
+ * the class's routes are emitted once per path (#4540). `spring.ts` still
+ * declines an array-form class prefix; the two no longer agree on that half.
  *
  * A controller also serves the handlers it INHERITS. Nest's `PathsExplorer`
  * reads method names off the whole prototype chain (`MetadataScanner
@@ -467,24 +468,21 @@ function classDecorators(classNode: Parser.SyntaxNode): Parser.SyntaxNode[] {
 }
 
 /**
- * The `@Controller(...)` prefix for a class, or undefined when it has none.
- * One string, not a list: a class-level array (`@Controller(['a', 'b'])`) is
- * DECLINED here, exactly as `spring.ts` declines an array-form
- * `@RequestMapping` — it detects the shape only to suppress the class, leaving
- * the prefix × method cross-product to #2280. Collapsing to `null` is that
- * suppression, and this parity is deliberate, not an oversight: the two
- * extractors solve the same shape and should not disagree about which half of
- * it is supported.
+ * The mount paths of a class's `@Controller(...)`, or undefined when it has
+ * none. A list, one entry per path: `@Controller(['a', 'b'])` serves every
+ * handler of the class under both, so the caller emits the class's routes once
+ * per entry. An empty list is a controller that knowably serves nothing, and
+ * `null` one whose mount could not be read.
  */
-function controllerPrefix(
+function controllerPrefixes(
   classNode: Parser.SyntaxNode,
   filePath: string,
-): string | null | undefined {
+): readonly string[] | null | undefined {
   const controller = readController(classNode);
   // The single funnel for EVERY whole-controller drop — an unreadable
-  // constant (`@Controller(ROUTES.VENUES)`), a multi-path array, an
-  // unreadable array element, and an options object whose `path` another
-  // member could override all read as null. Reporting at the refusal
+  // constant (`@Controller(ROUTES.VENUES)`), an unreadable array element,
+  // and an options object whose `path` another member could override all
+  // read as null. Reporting at the refusal
   // sites instead would make the rarest cause the loudest, and leave the
   // motivating one from this module's own header silent.
   //
@@ -493,9 +491,9 @@ function controllerPrefix(
   // dev run it exists for. Same shape the routes phase uses.
   if (!controller) return undefined;
   const { paths } = controller;
-  if (paths?.length === 1) return paths[0];
-  // An explicitly empty mount list serves no routes.
-  if (isDev && paths?.length !== 0) {
+  // An explicitly empty mount list serves no routes, and is not a drop.
+  if (paths) return paths;
+  if (isDev) {
     const shape = controller.decorator.text.replace(/\s+/g, ' ');
     logger.info(
       `🗺️ NestJS: dropped @Controller in ${filePath} — its prefix is not provable: ${
@@ -547,11 +545,13 @@ export function extractNestRoutes(
 
   const visit = (node: Parser.SyntaxNode): void => {
     if (isControllerClass(node)) {
-      const prefix = controllerPrefix(node, filePath);
+      const prefixes = controllerPrefixes(node, filePath);
       // `undefined` — not a controller at all. `null` — a controller whose
       // prefix could not be read, so its routes' URLs are unknowable.
-      if (prefix !== undefined) {
-        if (prefix !== null) controllers.push({ node, prefix });
+      if (prefixes !== undefined) {
+        // One entry per mount path: the loop below then emits the class's own
+        // and inherited routes under each, in the order Nest registers them.
+        for (const prefix of prefixes ?? []) controllers.push({ node, prefix });
         return; // a controller's methods are handled here; don't re-walk them
       }
     }
@@ -804,18 +804,18 @@ function declaredValueNames(declaration: Parser.SyntaxNode): Parser.SyntaxNode[]
 }
 
 /**
- * What ties a class to an application: the prefix of a controller, the lists
+ * What ties a class to an application: the prefixes of a controller, the lists
  * of a module. `scope` is given when the file may declare modules.
  */
 function mountFacts(
   node: Parser.SyntaxNode,
   scope: NestFileScope | undefined,
-): Pick<NestClassFacts, 'controllerPrefix' | 'module'> {
-  // One prefix, as for the routes: a controller with several mounts none.
+): Pick<NestClassFacts, 'controllerPrefixes' | 'module'> {
+  // One prefix per mount path, as for the routes: an empty list mounts none.
   const prefixes = isControllerClass(node) ? readController(node)?.paths : undefined;
   const module = scope && nestModuleFacts(classDecorators(node), scope);
   return {
-    ...(prefixes?.length === 1 ? { controllerPrefix: prefixes[0] } : {}),
+    ...(prefixes?.length ? { controllerPrefixes: prefixes } : {}),
     ...(module ? { module } : {}),
   };
 }
@@ -915,8 +915,9 @@ function openControllers(
     if (!isControllerClass(node)) continue;
     // Most controllers extend nothing; they are settled before any decorator is read.
     if (extendedClassIdentifier(node) === null) continue;
-    const paths = readController(node)?.paths;
-    if (paths?.length === 1) controllers.push({ node, prefix: paths[0] });
+    // One open controller per mount path: each is mounted on its own, with
+    // the routes its file already emits under that path as its claims.
+    for (const prefix of readController(node)?.paths ?? []) controllers.push({ node, prefix });
   }
   const inherited = inheritedRoutesInFile(controllers, () => byName, filePath, lineOffset, imports);
   for (const { node, prefix } of controllers) {

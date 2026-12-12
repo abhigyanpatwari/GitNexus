@@ -212,6 +212,26 @@ describe('NestJS global prefix', () => {
       ).toEqual(['GET /api', 'GET /api/ping']);
     });
 
+    it('mounts a controller under the prefix at each of its paths', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'crud.ts': `
+              import { Get } from '@nestjs/common';
+              export class Crud { @Get(':id') one() {} }
+            `,
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+              import { Crud } from './crud';
+
+              @Controller(['cats', 'kittens'])
+              export class CatsController extends Crud { @Get() list() {} }
+            `,
+          }),
+        ),
+      ).toEqual(['GET /api/cats', 'GET /api/cats/:id', 'GET /api/kittens', 'GET /api/kittens/:id']);
+    });
+
     it('reads a generic create() call, which the grammar nests under its await', () => {
       const main = bootstrap(
         `const app = await NestFactory.create<NestExpressApplication>(AppModule, new ExpressAdapter(), {
@@ -384,6 +404,24 @@ describe('NestJS global prefix', () => {
       expect(served(withExclude(`['health/live']`))).toEqual(
         under('GET /health/live', 'POST /health/live'),
       );
+    });
+
+    it('excludes a route at the one path of its controller an entry names', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api', { exclude: ['kittens'] });`), {
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+
+              @Controller(['cats', 'kittens'])
+              export class CatsController {
+                @Get() list() {}
+                @Get(':id') one() {}
+              }
+            `,
+          }),
+        ),
+      ).toEqual(['GET /api/cats', 'GET /api/cats/:id', 'GET /api/kittens/:id', 'GET /kittens']);
     });
 
     it('excludes only the method a { path, method } entry names', () => {
@@ -1078,35 +1116,43 @@ describe('NestJS global prefix', () => {
         `,
       );
       expect(
-        facts?.classes.map(({ name, controllerPrefix, module }) => ({
+        facts?.classes.map(({ name, controllerPrefixes, module }) => ({
           name,
-          controllerPrefix,
+          controllerPrefixes,
           module,
         })),
       ).toEqual([
-        { name: 'CatsController', controllerPrefix: 'cats', module: undefined },
+        { name: 'CatsController', controllerPrefixes: ['cats'], module: undefined },
         {
           name: 'CatsModule',
-          controllerPrefix: undefined,
+          controllerPrefixes: undefined,
           module: { controllers: [{ local: 'CatsController' }], imports: [], routed: true },
         },
       ]);
     });
 
-    it('record no prefix for a controller that declares several', () => {
-      // Its routes are not emitted, so no route may be tied to one of its paths.
+    it.each([
+      [
+        'every prefix of a controller that declares several',
+        `['cats', 'kittens']`,
+        ['cats', 'kittens'],
+      ],
+      ['no prefix for a controller with an empty list of paths', '[]', undefined],
+      ['no prefix for a controller with a path it cannot read', `['cats', PATH]`, undefined],
+    ])('record %s', (_label, paths, prefixes) => {
+      // One prefix per path its routes are emitted under, and none where they are not.
       const facts = factsOf(
         'cats.controller.ts',
         `
           import { Controller, Get } from '@nestjs/common';
           import { Crud } from './crud';
-          @Controller(['cats', 'kittens'])
+          @Controller(${paths})
           export class CatsController extends Crud { @Get() list() {} }
         `,
       );
-      expect(facts?.classes.map(({ name, controllerPrefix }) => [name, controllerPrefix])).toEqual([
-        ['CatsController', undefined],
-      ]);
+      expect(
+        facts?.classes.map(({ name, controllerPrefixes }) => [name, controllerPrefixes]),
+      ).toEqual([['CatsController', prefixes]]);
     });
 
     it('record an application without a prefix as an application all the same', () => {
@@ -1277,9 +1323,9 @@ describe('NestJS global prefix', () => {
         exportedAs: [`C${i}`],
         names: [],
         routes: [],
-        get controllerPrefix() {
+        get controllerPrefixes() {
           prefixReads++;
-          return `c${i}`;
+          return [`c${i}`];
         },
       }));
       const files: NestFile[] = [

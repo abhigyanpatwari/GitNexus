@@ -74,10 +74,11 @@ export interface NestClassFacts {
   readonly names: readonly string[] | null;
   readonly routes: readonly NestInheritableRoute[];
   /**
-   * The one prefix of a `@Controller()` class, as its routes carry it. With
-   * the file, it is what ties a route back to the class that mounts it.
+   * The prefixes of a `@Controller()` class, one per mount path, as its routes
+   * carry them. With the file, each ties a route back to the class that mounts
+   * it.
    */
-  readonly controllerPrefix?: string;
+  readonly controllerPrefixes?: readonly string[];
   /** What a `@Module()` class lists; see `nest-global-prefix.ts`. */
   readonly module?: NestModuleFacts;
 }

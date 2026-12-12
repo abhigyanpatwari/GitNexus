@@ -10,8 +10,8 @@
  *     the value it returns ({@link NestApplicationFacts});
  *   - a module: the controllers and modules a `@Module()` class lists
  *     ({@link NestModuleFacts});
- *   - a controller: the prefix its routes already carry
- *     (`NestClassFacts.controllerPrefix`).
+ *   - a controller: the prefixes its routes already carry, one per mount path
+ *     (`NestClassFacts.controllerPrefixes`).
  *
  * A controller takes an application's prefix only when the application's root
  * module REACHES it through those lists, the way Nest's scanner walks them.
@@ -173,19 +173,21 @@ function isExcluded(
 const controllerKey = (filePath: string, prefix: string) => filePath + '\0' + prefix;
 
 /**
- * Every controller of the project, keyed like its routes. Two controllers of
- * one file may share a prefix; the routes of both then carry the same key and
- * nothing tells them apart, so the key keeps every class that uses it.
+ * Every controller of the project, keyed like its routes: once per mount path.
+ * Two controllers of one file may share a prefix; the routes of both then
+ * carry the same key and nothing tells them apart, so the key keeps every
+ * class that uses it.
  */
 function indexControllers(files: readonly NestFile[]) {
   const controllers = new Map<string, NestClassFacts[]>();
   for (const { filePath, facts } of files) {
     for (const cls of facts.classes) {
-      if (cls.controllerPrefix === undefined) continue;
-      const key = controllerKey(filePath, cls.controllerPrefix);
-      const sharing = controllers.get(key);
-      if (sharing) sharing.push(cls);
-      else controllers.set(key, [cls]);
+      for (const prefix of cls.controllerPrefixes ?? []) {
+        const key = controllerKey(filePath, prefix);
+        const sharing = controllers.get(key);
+        if (sharing) sharing.push(cls);
+        else controllers.set(key, [cls]);
+      }
     }
   }
   return controllers;
@@ -238,7 +240,7 @@ function reach(root: ResolvedNestClass, lookup: NestClassResolver) {
     routed ||= module.routed === true;
     for (const ref of module.controllers) {
       const controller = follow(next.filePath, ref);
-      if (controller?.facts.controllerPrefix !== undefined) controllers.add(controller.facts);
+      if (controller?.facts.controllerPrefixes !== undefined) controllers.add(controller.facts);
     }
     for (const ref of module.imports) {
       const imported = follow(next.filePath, ref);
