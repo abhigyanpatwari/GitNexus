@@ -901,7 +901,7 @@ function isMacroArgumentCall(
   const qualifier = nodes['@reference.receiver'] ?? nodes['@reference.qualified-name'];
   const root = qualifier ? rustReceiverRoot(qualifier) : nodes['@reference.name']?.text;
   if (root === undefined) return false;
-  if (!rustBoundAt(call, claims, inherited).has(root)) return true;
+  if (!rustBoundAt(call, claims, inherited).has(canonicalRustIdent(root))) return true;
   // Local bindings in a token tree are invisible at the invocation site.
   // Link a direct receiver to its own factory, never to an outer homonym.
   if (!nodes['@reference.call.member'] || !qualifier) return false;
@@ -910,7 +910,7 @@ function isMacroArgumentCall(
   if (
     !value ||
     factory?.type !== 'identifier' ||
-    rustBoundAt(value, claims, inherited).has(factory.text)
+    rustBoundAt(value, claims, inherited).has(canonicalRustIdent(factory.text))
   )
     return false;
   grouped['@rust.receiver-producer'] = syntheticCapture(

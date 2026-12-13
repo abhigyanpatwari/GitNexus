@@ -255,7 +255,7 @@ const returnTypeOf = memoizeDeclarationFact(extractSwiftReturnType);
 const nameOf = memoizeDeclarationFact(extractSwiftName);
 
 // The worker uses the same suffix for a declaration and for its outgoing calls.
-// Add labels and then results only when they distinguish colliding IDs.
+// Refine colliding IDs by labels, results and finally the full parameter types.
 const fileSuffixes = new WeakMap<object, ReadonlyMap<number, string>>();
 
 function parameterSuffix(node: SyntaxNode): string {
@@ -265,23 +265,48 @@ function parameterSuffix(node: SyntaxNode): string {
   return `#${parameters.length}${typeTag}`;
 }
 
-function swiftLabelGroups(functions: readonly SyntaxNode[]): Map<string, SyntaxNode[]> {
+function groupSwiftOverloads(
+  functions: readonly SyntaxNode[],
+  keyOf: (fn: SyntaxNode) => string,
+): Map<string, SyntaxNode[]> {
   const groups = new Map<string, SyntaxNode[]>();
   for (const fn of functions) {
-    const labels = fn.namedChildren
-      .filter((child) => child.type === 'parameter')
-      .map(swiftExternalParameterLabel);
-    const tag =
-      labels.length === parametersOf(fn).length &&
-      !labels.includes(undefined) &&
-      labels.some(Boolean)
-        ? `~labels:${labels.join(',')}`
-        : '';
+    const tag = keyOf(fn);
     const group = groups.get(tag);
     if (group) group.push(fn);
     else groups.set(tag, [fn]);
   }
   return groups;
+}
+
+function swiftLabelGroups(functions: readonly SyntaxNode[]): Map<string, SyntaxNode[]> {
+  return groupSwiftOverloads(functions, (fn) => {
+    const labels = fn.namedChildren
+      .filter((child) => child.type === 'parameter')
+      .map(swiftExternalParameterLabel);
+    return labels.length === parametersOf(fn).length &&
+      !labels.includes(undefined) &&
+      labels.some(Boolean)
+      ? `~labels:${labels.join(',')}`
+      : '';
+  });
+}
+
+function recordSwiftTypeSuffixes(
+  group: readonly SyntaxNode[],
+  suffix: string,
+  suffixes: Map<number, string>,
+): void {
+  if (group.length < 2) return;
+  // The ordinary type tag erases generic arguments (Box<Int> and Box<String>
+  // both become Box). Keep existing IDs whenever they already identify a function.
+  const types = group.map((fn) =>
+    parametersOf(fn)
+      .map((param) => param.rawType ?? param.type ?? '')
+      .join(','),
+  );
+  if (new Set(types).size === 1) return;
+  group.forEach((fn, i) => suffixes.set(fn.id, `${suffix}~types:${types[i]}`));
 }
 
 function recordSwiftResultSuffixes(
@@ -290,11 +315,14 @@ function recordSwiftResultSuffixes(
   suffixes: Map<number, string>,
 ): void {
   if (group.length < 2) return;
-  const results = group.map((fn) => returnTypeOf(fn) ?? 'Void');
-  if (new Set(results).size === 1) return;
-  group.forEach((fn, i) => {
-    suffixes.set(fn.id, `${suffix}~returns:${results[i]}`);
-  });
+  const results = groupSwiftOverloads(group, (fn) => returnTypeOf(fn) ?? 'Void');
+  for (const [result, overloads] of results) {
+    const id = results.size > 1 ? `${suffix}~returns:${result}` : suffix;
+    if (results.size > 1) {
+      for (const fn of overloads) suffixes.set(fn.id, id);
+    }
+    recordSwiftTypeSuffixes(overloads, id, suffixes);
+  }
 }
 
 function recordSwiftLabelSuffixes(

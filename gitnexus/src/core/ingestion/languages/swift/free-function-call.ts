@@ -7,8 +7,13 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
-import { lookupBindingsAt } from '../../scope-resolution/scope/walkers.js';
-import { swiftArgumentLabels, swiftLabelsMatch } from './overload-labels.js';
+import { findReceiverTypeBinding, lookupBindingsAt } from '../../scope-resolution/scope/walkers.js';
+import {
+  swiftArgumentLabels,
+  swiftArgumentNames,
+  swiftLabelsMatch,
+  swiftSpecializedTypes,
+} from './overload-labels.js';
 import { swiftCallableAccess } from './callable-visibility.js';
 
 function swiftFreeFunctionCandidates(
@@ -50,6 +55,37 @@ function swiftFreeFunctionCandidates(
     });
 }
 
+// Only break a tie when every candidate and argument has a complete written
+// signature. Missing facts (including old parse caches) preserve ambiguity.
+function exactSpecialization(
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  caller: Scope,
+  indexes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const names = swiftArgumentNames(indexes, caller.filePath, site.atRange);
+  if (!names) return undefined;
+  const args = names.map((name) => {
+    const binding = findReceiverTypeBinding(site.inScope, name, indexes, {
+      purpose: 'value',
+      position: site.atRange,
+    });
+    if (binding?.source !== 'parameter-annotation' && binding?.source !== 'annotation')
+      return undefined;
+    return binding.declaredSpelling ?? binding.rawName;
+  });
+  if (!args.every(Boolean)) return undefined;
+  let match: SymbolDefinition | undefined;
+  for (const candidate of candidates) {
+    const types = swiftSpecializedTypes(indexes, candidate);
+    if (!types || types.length !== args.length) return undefined;
+    if (!types.every((type, i) => type === args[i])) continue;
+    if (match) return undefined;
+    match = candidate;
+  }
+  return match;
+}
+
 /** Narrow free functions at the selected lexical tier, before receiver-blind fallback. */
 export function resolveSwiftFreeFunctionCall(
   site: ReferenceSite,
@@ -81,7 +117,10 @@ export function resolveSwiftFreeFunctionCall(
   });
   if (narrowed.length === 0)
     return { kind: 'inapplicable', candidateIds: candidates.map((def) => def.nodeId) };
-  if (narrowed.length > 1)
+  if (narrowed.length > 1) {
+    const definition = exactSpecialization(narrowed, site, caller, indexes);
+    if (definition) return { kind: 'resolved', definition };
     return { kind: 'ambiguous', candidateIds: narrowed.map((def) => def.nodeId) };
+  }
   return { kind: 'resolved', definition: narrowed[0] };
 }

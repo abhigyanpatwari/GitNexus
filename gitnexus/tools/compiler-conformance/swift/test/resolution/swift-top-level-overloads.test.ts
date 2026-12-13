@@ -1,4 +1,12 @@
-import { describe, expect, it, useFixture } from '../../../support/fixtures.js';
+import path from 'node:path';
+import {
+  describe,
+  expect,
+  FIXTURES,
+  it,
+  useFixture,
+  useProject,
+} from '../../../support/fixtures.js';
 
 describe('Swift top-level function overloads (#4563)', () => {
   const result = useFixture('swift-overloads-4563', {
@@ -72,6 +80,31 @@ func useSwift() -> Int {
     expect(callsFrom('Function:s.swift:f#2~Int,Int')).toEqual([
       'Function:s.swift:swiftHelperTwo#0',
     ]);
+  });
+});
+
+describe('Swift overloads with the same erased parameter type', () => {
+  const result = useProject(path.join(FIXTURES, '../compiler-conformance/swift-overloads'));
+
+  it('separates specialized declarations and preserves the ID of an uncontested one', () => {
+    const { graph } = result();
+    const calls = [...graph.iterRelationships()].filter((edge) => edge.type === 'CALLS');
+    expect(graph.getNode('Function:Input.swift:lone#1~Box')).toBeDefined();
+    for (const [type, helper, caller] of [
+      ['Int', 'number', 'first'],
+      ['String', 'text', 'second'],
+    ]) {
+      const id = `Function:Input.swift:read#1~Box~types:Box<${type}>`;
+      expect(graph.getNode(id)).toBeDefined();
+      expect(calls.filter((edge) => edge.sourceId === id).map((edge) => edge.targetId)).toEqual([
+        `Function:Input.swift:${helper}#0`,
+      ]);
+      expect(
+        calls
+          .filter((edge) => edge.sourceId === `Function:Calls.swift:${caller}#1~Box`)
+          .map((edge) => edge.targetId),
+      ).toEqual([id]);
+    }
   });
 });
 

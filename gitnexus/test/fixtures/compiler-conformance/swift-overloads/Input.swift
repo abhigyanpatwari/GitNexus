@@ -12,3 +12,10 @@ func labelled(with x: Int) -> Int { x + 2 }
 func plain() -> Int { labelled(1) }
 func direct() -> Int { labelled(x: 1) }
 func external() -> Int { labelled(with: 1) }
+
+struct Box<T> { let value: T }
+func number() -> Int { 12 }
+func text() -> Int { 17 }
+func read(_ box: Box<Int>) -> Int { number() }
+func read(_ box: Box<String>) -> Int { text() }
+func lone(_ box: Box<Int>) -> Int { number() }

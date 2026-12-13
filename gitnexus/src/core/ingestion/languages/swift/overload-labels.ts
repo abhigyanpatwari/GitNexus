@@ -1,5 +1,6 @@
 import type { ParsedFile, Range, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
 import {
@@ -12,6 +13,8 @@ type ParameterKind = 'required' | 'default' | 'variadic';
 
 interface SwiftOverloadLabels {
   readonly argumentsByPosition: Record<string, readonly string[]>;
+  readonly argumentNamesByPosition?: Record<string, readonly string[]>;
+  readonly specializedTypesByPosition?: Record<string, readonly string[]>;
   readonly parametersByPosition: Record<string, readonly string[]>;
   readonly kindsByPosition: Record<string, readonly ParameterKind[]>;
   readonly memberAccessByPosition?: Record<string, SwiftMemberAccess>;
@@ -26,6 +29,8 @@ let currentCapture: { filePath: string; labels: SwiftOverloadLabels } | undefine
 export function beginSwiftOverloadLabelCapture(filePath: string): SwiftOverloadLabels {
   const labels = {
     argumentsByPosition: {},
+    argumentNamesByPosition: {},
+    specializedTypesByPosition: {},
     parametersByPosition: {},
     kindsByPosition: {},
     memberAccessByPosition: {},
@@ -53,6 +58,21 @@ function parameterKind(node: SyntaxNode): ParameterKind {
   return hasSwiftDefault(node) ? 'default' : 'required';
 }
 
+// Keep the full spelling for direct, fixed-arity generic overloads. The normal
+// signature contains the nominal type only, e.g. Box for both Box<Int> and Box<String>.
+function captureSpecializedTypes(
+  labels: SwiftOverloadLabels,
+  declaration: SyntaxNode,
+  range: Range,
+): void {
+  if (!labels.specializedTypesByPosition || declaration.parent?.type !== 'source_file') return;
+  if (declaration.namedChildren.some((child) => child.type === 'type_parameters')) return;
+  const params = swiftMethodConfig.extractParameters?.(declaration) ?? [];
+  const types = params.map((param) => param.rawType ?? '');
+  if (types.some((type) => type.includes('<')) && types.every(Boolean))
+    labels.specializedTypesByPosition[positionKey(range)] = types;
+}
+
 export function captureSwiftParameterLabels(
   labels: SwiftOverloadLabels,
   declaration: SyntaxNode,
@@ -72,6 +92,7 @@ export function captureSwiftParameterLabels(
     kinds.push(parameterKind(node));
   }
   if (kinds.some((kind) => kind !== 'required')) labels.kindsByPosition[positionKey(range)] = kinds;
+  else if (parameters.length) captureSpecializedTypes(labels, declaration, range);
   if (parameters.length > 0) labels.parametersByPosition[positionKey(range)] = parameters;
 }
 
@@ -121,10 +142,20 @@ export function captureSwiftArgumentLabels(
   const args = parts[0];
   // Trailing closures can omit a label and do not have a positional match.
   if (parts.length !== 1 || args?.type !== 'value_arguments') return;
-  const written = args.namedChildren
-    .filter((child) => child.type === 'value_argument')
-    .map((arg) => canonicalName(arg.childForFieldName('name')?.text ?? ''));
-  if (written.length > 0) labels.argumentsByPosition[positionKey(range)] = written;
+  const values = args.namedChildren.filter((child) => child.type === 'value_argument');
+  if (!values.length) return;
+  const key = positionKey(range);
+  labels.argumentsByPosition[key] = values.map((arg) =>
+    canonicalName(arg.childForFieldName('name')?.text ?? ''),
+  );
+  if (!labels.argumentNamesByPosition) return;
+  const names: string[] = [];
+  for (const arg of values) {
+    const value = arg.childForFieldName('value');
+    if (value?.type !== 'simple_identifier') return;
+    names.push(canonicalName(value.text));
+  }
+  labels.argumentNamesByPosition[key] = names;
 }
 
 // The capture-side channel is also present on worker and parse-cache replay.
@@ -150,6 +181,21 @@ export function swiftArgumentLabels(
   range: Range,
 ): readonly string[] | undefined {
   return labelsByIndex.get(indexes)?.get(filePath)?.argumentsByPosition[positionKey(range)];
+}
+
+export function swiftArgumentNames(
+  indexes: ScopeResolutionIndexes,
+  filePath: string,
+  range: Range,
+) {
+  return labelsByIndex.get(indexes)?.get(filePath)?.argumentNamesByPosition?.[positionKey(range)];
+}
+
+export function swiftSpecializedTypes(indexes: ScopeResolutionIndexes, def: SymbolDefinition) {
+  if (!def.declarationRange) return undefined;
+  return labelsByIndex.get(indexes)?.get(def.filePath)?.specializedTypesByPosition?.[
+    positionKey(def.declarationRange)
+  ];
 }
 
 export function swiftMemberAccessOf(

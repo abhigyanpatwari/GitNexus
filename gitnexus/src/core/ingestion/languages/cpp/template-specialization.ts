@@ -11,8 +11,7 @@
  *   3. Multiple matching partial specializations are ranked by `[temp.class.order]`:
  *      `A` is strictly more specialized than `B` iff `B`'s pattern unifies
  *      against skolemized `A` and `A`'s pattern does not unify against
- *      skolemized `B`. Incomparable or tied matches return `'ambiguous'` so
- *      the caller falls back to the primary template rather than guessing.
+ *      skolemized `B`. An incomparable or tied best match is ambiguous.
  */
 
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
@@ -879,6 +878,8 @@ export function matchCppTemplateSpecializations(
 function selectPartialSpecialization(
   matchingPartials: readonly ParsedPartialSpec[],
 ): readonly SymbolDefinition[] | 'ambiguous' {
+  // Only an empty match set permits primary-template fallback. A tie makes
+  // the instantiation ill-formed even if the primary supplies the member.
   if (matchingPartials.length === 0) return [];
   if (matchingPartials.length === 1) return [matchingPartials[0].def];
 

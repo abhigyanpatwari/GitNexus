@@ -119,8 +119,10 @@ function diagnosticName(line) {
 function collectSwiftCall(node, from, state) {
   const { file, bytes, names, position, diagnostics } = state;
   const fn = node.fn?._kind === 'dot_syntax_call_expr' ? node.fn.fn : node.fn;
-  const unresolved = fn?._kind === 'unresolved_dot_expr';
-  const name = unresolved ? fn.field : fn?.decl?.base_name;
+  const member = fn?._kind === 'unresolved_dot_expr';
+  const overloaded = fn?._kind === 'overloaded_decl_ref_expr';
+  const unresolved = member || overloaded;
+  const name = unresolved ? (fn.field ?? fn.name) : fn?.decl?.base_name;
   if (!names.has(name)) return;
   // Original initializer nodes can lack a binding. Only an error inside
   // the call supplies evidence of a negative compiler result.

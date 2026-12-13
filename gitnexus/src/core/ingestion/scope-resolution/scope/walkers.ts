@@ -1048,7 +1048,8 @@ export type ClassBindingLookup = IndexedNameLookupOptions & {
   /**
    * `ScopeResolver.matchTemplateSpecializations`. When supplied, parameterized
    * class lookups delegate specialization selection (and partial ordering) to
-   * the language hook before falling back to the primary declaration.
+   * the language hook. An empty selection allows a primary declaration
+   * fallback. An ambiguous selection ends lookup.
    */
   readonly matchTemplateSpecializations?: (
     candidates: readonly SymbolDefinition[],

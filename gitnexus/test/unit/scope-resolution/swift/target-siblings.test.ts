@@ -145,6 +145,27 @@ describe('Swift target sibling visibility', () => {
     },
   );
 
+  it('keeps a SwiftPM target in __default__ separate from files with unknown membership', () => {
+    const files = ['__default__/Run.swift', '__default__/Name.swift', 'Other.swift'].map((path) =>
+      parsedFile(path, [], new Map(), []),
+    );
+    const indexes = {
+      ...makeIndexes([], new Map()),
+      imports: createEagerImportVisibility(new Map()),
+    };
+    populateSwiftTargetSiblings(files, indexes, {
+      fileContents: new Map(),
+      resolutionConfig: {
+        moduleNamesComplete: false,
+        modules: [{ key: '__default__', name: 'Model', dir: '__default__', importable: true }],
+      },
+    });
+    const [caller, target, other] = files;
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, 'module')).toBe(true);
+    expect(swiftCanAccessFile(caller.filePath, other.filePath, indexes, 'module')).toBe(false);
+    expect(swiftCanAccessFile(other.filePath, target.filePath, indexes, 'module')).toBe(false);
+  });
+
   it('retains the single-module fallback when no target metadata exists', () => {
     const caller = parsedFile('Caller.swift', [], new Map(), []);
     const target = parsedFile('Target.swift', [], new Map(), []);

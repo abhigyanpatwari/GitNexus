@@ -57,6 +57,18 @@ function resolutionFixtureRule(label, extensions, projectPaths, source, independ
 }
 
 const cDirective = /#\s*(?:include|define)\b/;
+const cProject = /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/c-[^/]+/;
+const cppProject = /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/cpp-[^/]+/;
+
+// Both compilers accept .h. An explicit project or suite identifies its
+// owner. For a standalone header follow the shared language detector.
+function headerOwner(file, suite) {
+  const normalized = file.replaceAll('\\', '/');
+  if (cProject.test(normalized)) return 'c';
+  if (cppProject.test(normalized)) return 'cpp';
+  return /^c[.-]/.test(suite) ? 'c' : 'cpp';
+}
+
 const rules = new Map([
   [
     'typescript',
@@ -81,7 +93,7 @@ const rules = new Map([
     resolutionFixtureRule(
       'C',
       ['.c', '.h'],
-      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/c-[^/]+/],
+      [cProject],
       [cDirective, /\b(?:struct|union|typedef|int|void|static|extern|enum)\s+[\w*{]/],
     ),
   ],
@@ -90,10 +102,10 @@ const rules = new Map([
     resolutionFixtureRule(
       'C++',
       ['.cpp', '.cc', '.cxx', '.hpp', '.hh', '.hxx', '.h'],
-      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/cpp-[^/]+/],
+      [cppProject],
       [
         cDirective,
-        /\b(?:namespace|class|struct|typedef|using|auto|int|void|static|enum)\s+[\w*{]|\btemplate\s*</,
+        /\b(?:namespace|class|struct|union|typedef|using|auto|int|void|static|extern|enum)\s+[\w*{]|\btemplate\s*</,
       ],
     ),
   ],
@@ -532,7 +544,9 @@ export function fixtureUses(
     !rule.independentSuites?.has(basename);
   const extensions = rule.extensions ?? [rule.extension];
   const projectFile = (value) =>
-    typeof value === 'string' && extensions.some((suffix) => value.endsWith(suffix));
+    typeof value === 'string' &&
+    extensions.some((suffix) => value.endsWith(suffix)) &&
+    (!value.endsWith('.h') || headerOwner(value, basename) === provider);
   const sourceFile = (value) => inspectInline && projectFile(value);
   const sources = [rule.source].flat();
   const policy = {

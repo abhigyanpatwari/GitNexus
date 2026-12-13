@@ -58,6 +58,7 @@ function isUnder(filePath: string, dir: string): boolean {
 }
 
 interface SwiftModuleMatcher {
+  readonly specs: readonly SwiftModuleSpec[];
   readonly spmByDir: ReadonlyMap<string, string>;
   readonly xcodeByFile: ReadonlyMap<string, readonly string[]>;
   readonly xcodeByFolder: ReadonlyMap<
@@ -77,8 +78,11 @@ const MATCHERS = new WeakMap<object, SwiftModuleMatcher>();
  * a bare `{ targets }` map is read as SwiftPM targets keyed by name.
  */
 export function swiftModuleSpecs(resolutionConfig: unknown): readonly SwiftModuleSpec[] | null {
-  const config = resolutionConfig as Partial<SwiftPackageConfig> | null | undefined;
-  if (config == null) return null;
+  return matcherFor(resolutionConfig)?.specs ?? null;
+}
+
+function declaredModules(resolutionConfig: object): readonly SwiftModuleSpec[] | null {
+  const config = resolutionConfig as Partial<SwiftPackageConfig>;
   if (Array.isArray(config.modules)) return config.modules;
   const targets = coerceSwiftTargets(config);
   if (targets === null || targets.size === 0) return null;
@@ -88,6 +92,16 @@ export function swiftModuleSpecs(resolutionConfig: unknown): readonly SwiftModul
     dir: normalizeDir(dir),
     importable: true,
   }));
+}
+
+// A real SwiftPM directory (or a target name in a hand-built config) can
+// literally be __default__. Reserve the fallback key for unclaimed files.
+function reserveDefaultModule(specs: readonly SwiftModuleSpec[]): readonly SwiftModuleSpec[] {
+  if (!specs.some((spec) => spec.key === DEFAULT_SWIFT_MODULE)) return specs;
+  const keys = new Set(specs.map((spec) => spec.key));
+  let key = './' + DEFAULT_SWIFT_MODULE;
+  while (keys.has(key)) key = './' + key;
+  return specs.map((spec) => (spec.key === DEFAULT_SWIFT_MODULE ? { ...spec, key } : spec));
 }
 
 /** Module keys `filePath` belongs to, in declaration order; `[__default__]` when none. */
@@ -179,8 +193,9 @@ function matcherFor(resolutionConfig: unknown): SwiftModuleMatcher | null {
   if (typeof resolutionConfig !== 'object' || resolutionConfig === null) return null;
   const cached = MATCHERS.get(resolutionConfig);
   if (cached !== undefined) return cached;
-  const specs = swiftModuleSpecs(resolutionConfig);
-  if (specs === null) return null;
+  const declared = declaredModules(resolutionConfig);
+  if (declared === null) return null;
+  const specs = reserveDefaultModule(declared);
 
   const spmByDir = new Map<string, string>();
   const xcodeByFile = new Map<string, string[]>();
@@ -212,7 +227,15 @@ function matcherFor(resolutionConfig: unknown): SwiftModuleMatcher | null {
 
   const leftoversStandalone =
     (resolutionConfig as Partial<SwiftPackageConfig>).moduleNamesComplete === true;
-  const matcher = { spmByDir, xcodeByFile, xcodeByFolder, specByKey, order, leftoversStandalone };
+  const matcher = {
+    specs,
+    spmByDir,
+    xcodeByFile,
+    xcodeByFolder,
+    specByKey,
+    order,
+    leftoversStandalone,
+  };
   MATCHERS.set(resolutionConfig, matcher);
   return matcher;
 }

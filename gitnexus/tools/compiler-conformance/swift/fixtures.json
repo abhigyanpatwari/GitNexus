@@ -7,9 +7,9 @@
   },
   {
     "project": "swift-overloads",
-    "families": ["load", "labelled"],
-    "sites": 6,
-    "edges": 5
+    "families": ["load", "labelled", "read", "number", "text"],
+    "sites": 11,
+    "edges": 10
   },
   {
     "project": "swift-shadowed-array",
@@ -58,10 +58,10 @@
   },
   {
     "project": "swift-ambiguous-call",
-    "families": ["mark"],
-    "sites": 1,
+    "families": ["mark", "pick"],
+    "sites": 2,
     "edges": 0,
-    "diagnostics": ["ambiguous_decl_ref"]
+    "diagnostics": ["ambiguous_decl_ref", "ambiguous_decl_ref"]
   },
   {
     "project": "swift-invalid-key",

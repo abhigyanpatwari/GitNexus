@@ -396,7 +396,7 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['typescript', 'a.mts', 'export function f() {}'],
     ['typescript', 'a.tsx', 'const App = () => <div/>;'],
     ['c', 'a.c', 'int main(void) {}'],
-    ['c', 'value.h', '#define SIZE 4'],
+    ['cpp', 'value.h', '#define SIZE 4'],
     ['c', 'helpers.c', '#  define DOUBLE(x) ((x) * 2)'],
     ['cpp', 'value.hpp', '#define SIZE 4'],
     ['cpp', 'a.hpp', 'struct Box {};'],
@@ -419,6 +419,26 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
       );
       assert.equal(uses.length, 1, provider + ' ' + row);
       assert.ok(uses[0].path.endsWith(file.slice(file.indexOf('.'))));
+    }
+  }
+});
+
+test('reports a shared .h header under exactly one compiler owner', () => {
+  for (const [suite, file, owner] of [
+    ['mixed', 'value.h', 'cpp'],
+    ['cpp-overloads', 'value.h', 'cpp'],
+    ['c-coverage', 'value.h', 'c'],
+    ['mixed', 'lang-resolution/c-macro/value.h', 'c'],
+    ['c-coverage', 'lang-resolution/cpp-box/value.h', 'cpp'],
+  ]) {
+    const filename = 'integration/resolvers/' + suite + '.test.ts';
+    const code = '#include "dep.h"\nstruct Box {};';
+    for (const row of [{ file, source: code }, { path: file, content: code }, { [file]: code }]) {
+      const source = 'const inputs = [' + JSON.stringify(row) + '];';
+      const owners = ['c', 'cpp'].filter(
+        (candidate) => fixtureUses(candidate, source, filename).length,
+      );
+      assert.deepEqual(owners, [owner], filename + ' ' + file);
     }
   }
 });

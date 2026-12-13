@@ -192,6 +192,20 @@ function inScript(v: Shared<Cat>) { return v['tag'].save() }`,
   });
 });
 
+describe('TypeScript indices with the compiler defaults', () => {
+  const result = useFixture('ts-index-default-options', {
+    'main.ts': `class T { save() {} }
+function present(v: T[]) { v[0].save() }
+function missing(v: T[]) { v['missing'].save() }
+`,
+    'tsconfig.json': '{"compilerOptions":{}}',
+  });
+  it('rejects an implicit-any index when both options are omitted (TypeScript 7)', () => {
+    const saves = getRelationships(result(), 'CALLS').filter(({ target }) => target === 'save');
+    expect(saves.map(({ source }) => source)).toEqual(['present']);
+  });
+});
+
 describe('TypeScript indices with noImplicitAny disabled', () => {
   const result = useFixture('ts-loose-index-operands', {
     'main.ts': `class T { save() {} }

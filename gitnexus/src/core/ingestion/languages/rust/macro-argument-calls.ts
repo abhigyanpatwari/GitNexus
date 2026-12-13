@@ -4,7 +4,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getRustParser } from './query.js';
 
-import { rustVisibilityTokens } from './visibility.js';
+import { canonicalRustIdent, rustVisibilityTokens } from './visibility.js';
 
 export function parseMacroSource(text: string): SyntaxNode {
   return parseSourceSafe(getRustParser(), text, undefined, {
@@ -202,7 +202,7 @@ function patternBindings(pattern: string): ReadonlySet<string> | undefined {
     matched
       .descendantsOfType(BINDING_NODES)
       .filter(bindsValue)
-      .map((identifier) => identifier.text),
+      .map((identifier) => canonicalRustIdent(identifier.text)),
   );
 }
 
@@ -257,7 +257,7 @@ export function rustBoundAt(
 ): ReadonlySet<string> {
   if (!claims.size) return inherited;
   const names = new Set(inherited);
-  for (const claim of activeRustClaims(node, claims)) names.add(claim.name);
+  for (const claim of activeRustClaims(node, claims)) names.add(canonicalRustIdent(claim.name));
   return names;
 }
 
@@ -268,8 +268,9 @@ export function rustLocalInitializer(
   claims: ReadonlyMap<number, readonly NameClaim[]>,
 ): SyntaxNode | undefined {
   if (receiver.type !== 'identifier') return undefined;
+  const name = canonicalRustIdent(receiver.text);
   for (const claim of activeRustClaims(receiver, claims)) {
-    if (claim.name !== receiver.text) continue;
+    if (canonicalRustIdent(claim.name) !== name) continue;
     const { startLine, startCol, endLine, endCol } = claim.range;
     const declaration = receiver.tree.rootNode.namedDescendantForPosition(
       { row: startLine - 1, column: startCol },

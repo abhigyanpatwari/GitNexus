@@ -805,8 +805,8 @@ export interface ScopeResolver {
    * lookups (`resolveClassBindingForName`). Receives candidate definitions of
    * the base type along with the raw use-site type arguments (whitespace
    * preserved) and returns the matching specialization(s), or `'ambiguous'`
-   * when multiple partial specializations match incomparably (causing the
-   * caller to fall back to the primary declaration rather than guessing).
+   * when matching specializations cannot be ordered uniquely. Ambiguity
+   * stops lookup. An empty selection permits a primary declaration fallback.
    *
    * Absent by default, preserving exact token-for-token `templateArguments`
    * matching.

@@ -66,9 +66,13 @@ function recordMacroProducers(
     byRange.set(sourceRangeKey(member.range), { name: producer.text, range: producer.range });
   }
   if (!byRange) return;
+  const calls = new Map(sites.map((site) => [sourceRangeKey(site.atRange), site.name]));
   for (const site of sites) {
     const source = byRange.get(sourceRangeKey(site.atRange));
-    if (source) macroProducers.set(site, source);
+    if (source) {
+      const name = calls.get(sourceRangeKey(source.range)) ?? source.name;
+      macroProducers.set(site, { name, range: source.range });
+    }
   }
 }
 
@@ -650,6 +654,56 @@ function macroPreludeAvailability(
   return implicitPrelude ? 'available' : 'unknown';
 }
 
+// Rust's r#name and name denote the same identifier. The scope index retains
+// declaration spellings, so look up both before accepting the outer function.
+function visibleCallSpelling(
+  site: ReferenceSite,
+  alternative: string,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  const options = { position: site.atRange, purpose: 'value', callee: true } as const;
+  const other = lookupNameClaim(site.inScope, alternative, indexes, options);
+  if (!other.scope) return site.name;
+  const written = lookupNameClaim(site.inScope, site.name, indexes, options);
+  if (!written.scope) return alternative;
+  if (other.scope.id !== written.scope.id) {
+    return indexes.scopeTree.getAncestors(other.scope.id).includes(written.scope.id)
+      ? alternative
+      : site.name;
+  }
+  // Two lets can shadow one another in one block. A let only takes effect
+  // after its initializer and wins over an item hoisted to that block.
+  const a = other.claims.at(-1)?.availableFrom;
+  const b = written.claims.at(-1)?.availableFrom;
+  if (!a) return b ? site.name : undefined;
+  if (!b) return alternative;
+  return a.startLine > b.startLine || (a.startLine === b.startLine && a.startCol > b.startCol)
+    ? alternative
+    : site.name;
+}
+
+function rustCallSpellings(file: ParsedFile, indexes: ScopeResolutionIndexes) {
+  const raw = new Set<string>();
+  for (const scope of file.scopes) {
+    for (const claim of scope.nameClaims ?? []) {
+      if (claim.name.startsWith('r#')) raw.add(canonicalRustIdent(claim.name));
+    }
+  }
+  const spell = (site: ReferenceSite): ReferenceSite | undefined => {
+    if (site.kind !== 'call' || site.callForm !== 'free' || site.rawQualifiedName) return site;
+    const escaped = site.name.startsWith('r#');
+    if (!escaped && !raw.has(site.name)) return site;
+    const alternative = escaped ? canonicalRustIdent(site.name) : 'r#' + site.name;
+    const name = visibleCallSpelling(site, alternative, indexes);
+    if (!name) return undefined;
+    return name === site.name ? site : { ...site, name };
+  };
+  return (sites: readonly ReferenceSite[]) => {
+    if (!raw.size && !sites.some((site) => site.name.startsWith('r#'))) return sites;
+    return sites.map(spell).filter((site) => site !== undefined);
+  };
+}
+
 function resolveFileMacroArguments(
   file: ParsedFile,
   { implicitPrelude, standard }: { implicitPrelude: boolean; standard: CrateStandard },
@@ -685,7 +739,9 @@ function resolveFileMacroArguments(
   const qualified = (site: ReferenceSite) =>
     resolveRustQualifiedFreeCall(site, file, indexes, env.workspace, env.paths);
 
-  const ordinary = file.referenceSites.filter(
+  const spellings = rustCallSpellings(file, indexes);
+  const references = spellings(file.referenceSites);
+  const ordinary = references.filter(
     (site) =>
       !(
         site.kind === 'call' &&
@@ -721,12 +777,8 @@ function resolveFileMacroArguments(
     if (statement && statementWritesItems(statement.path, resolve)) filled.push(statement.block);
     if (!input) continue;
     const matches = synthesizeRustMacroArgumentCalls(input, resolve);
-    const sites = referenceSitesInScope(
-      matches,
-      file.filePath,
-      site.inScope,
-      rustProvider,
-      indexes.scopeTree,
+    const sites = spellings(
+      referenceSitesInScope(matches, file.filePath, site.inScope, rustProvider, indexes.scopeTree),
     );
     recordMacroProducers(matches, sites);
     additions.push(...sites);
@@ -734,7 +786,7 @@ function resolveFileMacroArguments(
   const proven = additions.filter(
     (site) => !withinAny(filled, site.atRange) && isProvenAddition(site, qualified, indexes),
   );
-  if (proven.length || ordinary.length !== file.referenceSites.length)
+  if (proven.length || references !== file.referenceSites || ordinary.length !== references.length)
     return ordinary.concat(proven);
 }
 
