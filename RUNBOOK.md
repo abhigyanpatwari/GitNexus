@@ -71,6 +71,56 @@ A busy reader keeps its old reference until it can reopen. During an observed
 graph/metadata publication gap, freshness is `unknown`; retry after analysis
 finishes rather than treating that response as current.
 
+### Check for missing function IDs or content
+
+On GitNexus 1.6.12, an incremental update can report success and keep the same
+row count even when functions lose their content or IDs ([#3818](https://github.com/abhigyanpatwari/GitNexus/issues/3818)).
+Run this read-only check from the affected repository root before another update.
+
+```bash
+gitnexus cypher "MATCH (n:Function)
+RETURN count(n) AS total, count(DISTINCT n.id) AS uniqueIds,
+  sum(CASE WHEN coalesce(size(n.id), 0) = 0 THEN 1 ELSE 0 END) AS blanks,
+  sum(CASE WHEN coalesce(size(n.content), 0) = 0 THEN 1 ELSE 0 END) AS emptyBodies" --repo .
+```
+
+For a nonempty table, expect `blanks` to be zero and `uniqueIds` to equal `total`.
+With full content retention, a sudden increase in `emptyBodies` can precede ID
+loss. Compare a known function with its source. Empty content is expected when
+`GITNEXUS_CONTENT_RETENTION=none`.
+
+If 1.6.12 stored embeddings in the graph, also check their keys. In a replay of
+#3818, these keys became unreadable one update before function IDs went blank.
+This query applies only to the legacy in-graph table. Newer builds can store
+vectors separately.
+
+```bash
+gitnexus cypher "MATCH (e:CodeEmbedding)
+RETURN count(e) AS total, count(DISTINCT e.id) AS uniqueIds,
+  sum(CASE WHEN coalesce(size(e.nodeId), 0) = 0 THEN 1 ELSE 0 END) AS blankNodeIds" --repo .
+```
+
+If either table has duplicate or blank IDs, or you confirm content loss, pause
+incremental updates and `embeddings sync`. A sync on a damaged 1.6.12 index
+can leave an invalid `:0` key. The problem can recur after a rebuild on 1.6.12.
+Use a complete GitNexus build with the identity fixes for recovery.
+
+- If sync already failed with a duplicate `:0` key or analysis reports an invalid
+  cached embedding ID, keep the old index. Even `--force` reads retained vectors.
+  In a shell dedicated to this repository, set `GITNEXUS_STORAGE_PATH` to the
+  absolute path of a new empty directory outside the repository. From the
+  repository root, run `gitnexus analyze --index-only`. Keep the variable set
+  for subsequent commands in this repository. A fresh index
+  needs new vectors, so check provider costs before running `embeddings sync`.
+- For a graph without embeddings, run `gitnexus analyze --index-only --force`.
+- For a graph with readable embeddings, check the provider, model and budget first.
+  Older indexes can lack the metadata needed to reuse vectors. A plain rebuild
+  followed by `embeddings sync` can submit every input twice. To refresh the
+  graph and vectors together, run `gitnexus analyze --index-only --force --embeddings`.
+
+Repeat the check after the rebuild and after the next incremental update.
+Verify the callers of a known function too.
+
 ---
 
 ## Embeddings

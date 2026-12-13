@@ -387,7 +387,14 @@ export function ingestCachedEmbeddingRow(
   const rec = row as Record<string, unknown> & unknown[];
   const nodeId = String(rec.nodeId ?? rec[0] ?? '');
   const chunkIndex = Number(rec.chunkIndex ?? rec[1] ?? 0);
-  assertValidEmbeddingKey(nodeId, chunkIndex, 'Cached embedding');
+  // Even a forced rebuild reads retained vectors. A malformed key would fail again (#3818).
+  assertValidEmbeddingKey(
+    nodeId,
+    chunkIndex,
+    'Cached embedding',
+    'Keep the old index. Set GITNEXUS_STORAGE_PATH to a new empty directory outside the repository ' +
+      'and run gitnexus analyze --index-only. Check provider costs before regenerating embeddings.',
+  );
   const embedding = rec.embedding ?? rec[4];
   const f32 = coerceEmbeddingToFloat32(embedding);
   if (!f32) return;
