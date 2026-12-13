@@ -65,6 +65,7 @@ import {
   lookupInvocationMember,
   namedStaticMethod,
   protectedReceiverAllowed,
+  shadowedNativeFit,
 } from './invocation-members.js';
 import {
   canConvertNumeric,
@@ -76,7 +77,11 @@ import {
 import { ordinaryArgumentRefusal } from './ordinary-arguments.js';
 import { csharpVariadicOverloads } from './variadic-overloads.js';
 import { frameworkListRank, integerToken } from './conversion-shapes.js';
-import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
+import {
+  hasBuiltinParameterIdentity,
+  isNativeInteger,
+  nativeArgumentShape,
+} from './native-integers.js';
 
 /** Cost of a declared conversion. An unknown user conversion or a constant
  * conversion that depends on a missing value cannot decide an overload. */
@@ -96,7 +101,12 @@ export function csharpConversionRank(
   const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;
   if (argType === target) return lift;
   if (!hasBuiltinParameterIdentity(target, formal)) return undefined;
-  if (argType.endsWith('?')) return nullableConversionRank(argType, paramType);
+  if (argType.endsWith('?'))
+    return nullableConversionRank(
+      argType,
+      paramType,
+      hasBuiltinParameterIdentity(argType.slice(0, -1), literal),
+    );
   if (!isClosedPredefined(argType) || isNativeInteger(argType)) return undefined;
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;
@@ -661,7 +671,31 @@ function argumentArrayPreference(
   );
 }
 
-function arrayArgumentWinner(
+function nativeArgumentWinner(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  type: string,
+  shape: ParameterTypeClass,
+): ReceiverMemberResolution | undefined {
+  if (!accessibleOverloads(owner, methods, site, scopes)) return;
+  const candidates: SymbolDefinition[] = [];
+  for (const method of methods) {
+    const shadowed = shadowedNativeFit(method, type, scopes);
+    if (shadowed === 'unknown')
+      return {
+        kind: 'unknown',
+        detail: 'csharp-native-parameter',
+        candidateIds: methods.map((m) => m.nodeId),
+      };
+    if (!shadowed) candidates.push(method);
+  }
+  const definition = variadicWinner(candidates, [type], { ...site, argumentTypeClasses: [shape] });
+  if (definition) return { kind: 'resolved', definition };
+}
+
+function singleArgumentWinner(
   owner: SymbolDefinition,
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
@@ -674,13 +708,26 @@ function arrayArgumentWinner(
   if (args?.length !== 1 || args[0].mode || args[0].name || invocationTypeArguments(scopes, site))
     return;
   const [argument] = actualArguments(args, site.inScope, scopes);
-  if (!isArrayType(argument.type)) return;
+  const shape = argument.evidence?.builtinNative && nativeArgumentShape(argument.type);
+  if (shape) return nativeArgumentWinner(owner, methods, site, scopes, argument.type, shape);
+  if (isArrayType(argument.type))
+    return arrayArgumentWinner(owner, methods, site, scopes, argument.type);
+}
+
+function arrayArgumentWinner(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  type: string,
+): ReceiverMemberResolution | undefined {
+  if (!owner.declarationRange) return;
   const declaration = makeScopeId({
     filePath: owner.filePath,
     range: owner.declarationRange,
     kind: 'Class',
   });
-  const matches = applicableArrayTargets(methods, argument.type, site.inScope, declaration, scopes);
+  const matches = applicableArrayTargets(methods, type, site.inScope, declaration, scopes);
   if (!matches?.length) return;
   if (
     callReceiverForm(owner, site, scopes) === 'static' &&
@@ -722,7 +769,7 @@ function ordinaryMemberCall(
   return (
     ordinaryArgumentRefusal(owner, methods, site, scopes) ??
     protectedInstanceInvocation(owner, methods, hierarchy, site, scopes, model) ??
-    arrayArgumentWinner(owner, methods, site, scopes) ??
+    singleArgumentWinner(owner, methods, site, scopes) ??
     rejectIntegerCall(owner, name, site, scopes, model)
   );
 }
@@ -1045,8 +1092,9 @@ function betterArgument(
     pointerDepth: 0,
     integer: arg.integer,
   } as const;
-  const left = csharpConversionRank(arg.type, a, shape);
-  const right = csharpConversionRank(arg.type, b, shape);
+  const source = arg.evidence?.builtinNative ? nativeArgumentShape(arg.type) : shape;
+  const left = csharpConversionRank(arg.type, a, source);
+  const right = csharpConversionRank(arg.type, b, source);
   if (left === undefined) return false;
   return right === undefined ? left === 0 : left < right;
 }

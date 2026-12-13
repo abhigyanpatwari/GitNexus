@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { buildScopeTree, type ParsedFile } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { conversionType } from '../../../../src/core/ingestion/languages/csharp/conversion-type.js';
+import { declaredValueMembers } from '../../../../src/core/ingestion/languages/csharp/constructor-value-names.js';
 import { installExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { csharpProvider } from '../../../../src/core/ingestion/languages/csharp.js';
@@ -17,6 +18,22 @@ function parse(src: string, filePath: string): ParsedFile {
   const captureSideChannel = csharpProvider.collectCaptureSideChannel?.(filePath);
   return captureSideChannel === undefined ? parsed : { ...parsed, captureSideChannel };
 }
+
+it('keeps class-qualified local functions out of the member value index', () => {
+  const parsed = parse('class C { void Run() { int Source() => 1; } }', 'C.cs');
+  const owner = parsed.localDefs.find((def) => def.type === 'Class');
+  const local = parsed.localDefs.find((def) => def.type === 'Function');
+  if (!owner || !local) throw new Error('Expected the class and its local function');
+  expect(local.qualifiedName).toMatch(/Source$/);
+  const file = {
+    ...parsed,
+    localDefs: parsed.localDefs.map((def) =>
+      def === local ? { ...def, ownerId: owner.nodeId, qualifiedName: 'C.Source' } : def,
+    ),
+  };
+  expect(declaredValueMembers(file, owner, 'Source')).toEqual([]);
+  expect(declaredValueMembers(file, owner, 'Run')).toMatchObject([{ type: 'Method' }]);
+});
 
 describe('native integers in local functions', () => {
   it('distinguishes an enclosing method type parameter from the native type', () => {

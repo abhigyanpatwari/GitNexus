@@ -56,10 +56,15 @@ export function isLiftedValueType(type: string): boolean {
 
 /** Nullable value arguments can widen via their underlying types only when
  * both sides are nullable. They never receive integer constant conversions. */
-export function nullableConversionRank(argument: string, parameter: string): number | undefined {
+export function nullableConversionRank(
+  argument: string,
+  parameter: string,
+  builtinNative = false,
+): number | undefined {
   if (!argument.endsWith('?')) return undefined;
   const source = argument.slice(0, -1);
-  if (!isCsharpReservedTypeKeyword(source) || !isLiftedValueType(source)) return undefined;
+  if (!isLiftedValueType(source) || (!builtinNative && !isCsharpReservedTypeKeyword(source)))
+    return undefined;
   const target = parameter.replace(/\?$/u, '');
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;

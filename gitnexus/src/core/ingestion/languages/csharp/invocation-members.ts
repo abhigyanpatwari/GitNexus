@@ -382,6 +382,26 @@ function nativeInputFit(
   return inputs.size ? 'unknown' : 'no';
 }
 
+/** A contextual keyword in the caller can name a source type in the callee.
+ * A source conversion operator could make the call legal even then. */
+export function shadowedNativeFit(
+  method: SymbolDefinition,
+  actual: string,
+  scopes: ScopeResolutionIndexes,
+): Fit | undefined {
+  const params = fixedParameters(method, scopes);
+  if (params?.length !== 1) return undefined;
+  const name = params[0].type.replace(/\?$/u, '');
+  if (!isCsharpNativeInteger(name)) return undefined;
+  const owner = method.ownerId && scopes.defs.get(method.ownerId);
+  if (!owner) return 'unknown';
+  const parts = contextualTypeParts(owner, name, scopes);
+  if (parts?.length) return nativeInputFit(parts, actual, scopes) === 'no' ? 'no' : 'unknown';
+  return parts === null || !invocationTypeNames(scopes)?.predefinedKeyword(owner, name)
+    ? 'unknown'
+    : undefined;
+}
+
 /** Resolve each native spelling at the declaration before ordinary argument-slot matching. */
 function builtinNativeParameters(
   method: SymbolDefinition,

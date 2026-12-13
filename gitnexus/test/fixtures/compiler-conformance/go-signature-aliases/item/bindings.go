@@ -19,5 +19,7 @@ type Queue = chan Count
 type chanCount int
 type Packet = struct {
 	Count data.Payload `json:"batch Count"`
+	Name  string       `json:"café"`
+	Code  int
 }
 type Receive = func(<-chan Count) map[string] /* payload */ Packet

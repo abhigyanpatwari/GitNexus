@@ -21,7 +21,11 @@ import {
   type InvocationFacts,
 } from './binding-facts.js';
 import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
-import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  canonicalName,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
 import { expressionEvidence, type ExpressionEvidence } from './expression-evidence.js';
@@ -335,6 +339,10 @@ function applyLocalArgument(
   const local = lookup(expr);
   if (value.mode) {
     Object.assign(value, local);
+    return;
+  }
+  if (local?.type.endsWith('?') && isCsharpNativeInteger(local.type.slice(0, -1))) {
+    value.evidence = { type: local.type };
     return;
   }
   if (!local?.type || (local.storage !== 'invalid' && local.storage !== 'readonly')) return;

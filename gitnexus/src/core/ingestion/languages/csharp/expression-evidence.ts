@@ -1,4 +1,4 @@
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { isCsharpNativeInteger, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 export interface ExpressionEvidence {
@@ -6,6 +6,7 @@ export interface ExpressionEvidence {
   integer?: string;
   enumMember?: string;
   builtinNative?: true;
+  nativeOperand?: string;
   defaultConstruction?: true;
   typeofOperand?: string;
 }
@@ -65,6 +66,8 @@ function castEvidence(expr: SyntaxNode): ExpressionEvidence | undefined {
   const type = expr.childForFieldName('type')?.text;
   const value = expr.childForFieldName('value');
   if (!type || !value) return undefined;
+  if (type.endsWith('?') && isCsharpNativeInteger(type.slice(0, -1)) && value.type === 'identifier')
+    return { type, nativeOperand: value.text };
   if (
     value.type === 'object_creation_expression' &&
     value.childForFieldName('type')?.text === type &&

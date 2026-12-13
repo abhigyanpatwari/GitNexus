@@ -113,6 +113,28 @@ function argumentType(type: string, caller: ScopeId, scopes: ScopeResolutionInde
   return def && nullFit(def, scopes) === 'yes' ? name : type;
 }
 
+function builtinNullableNative(
+  type: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (!type.endsWith('?')) return false;
+  const source = type.slice(0, -1);
+  return isNativeInteger(source) && frameworkArgumentType(source, scope, scopes) === source;
+}
+
+/** Accept a lift such as (nint?)value only if both spellings name the same
+ * builtin. A type parameter at the cast can shadow the operand's type. */
+function nativeCast(arg: ExtensionArgument, caller: ScopeId, scopes: ScopeResolutionIndexes) {
+  const evidence = arg.evidence;
+  if (!evidence?.nativeOperand || !builtinNullableNative(evidence.type, caller, scopes)) return arg;
+  const source = findReceiverTypeBinding(caller, evidence.nativeOperand, scopes);
+  const type = source?.declaredSpelling ?? source?.rawName;
+  if (!type || type + '?' !== evidence.type) return arg;
+  if (frameworkArgumentType(type, source?.declaredAtScope ?? caller, scopes) !== type) return arg;
+  return { ...arg, type: evidence.type, evidence: { ...evidence, builtinNative: true as const } };
+}
+
 export function actualArguments(
   args: readonly ExtensionArgument[],
   caller: ScopeId,
@@ -120,17 +142,30 @@ export function actualArguments(
 ): ExtensionArgument[] {
   const path = scopes.scopeTree.getScope(caller)?.filePath;
   return args.map((arg) => {
-    if (!arg.variable) return arg;
+    if (!arg.variable) return nativeCast(arg, caller, scopes);
     // The declaration seen from this argument takes precedence over outer fields.
     if (arg.mode && arg.storage) return arg;
+    if (arg.evidence && builtinNullableNative(arg.evidence.type, caller, scopes))
+      return {
+        ...arg,
+        type: arg.evidence.type,
+        evidence: { ...arg.evidence, builtinNative: true },
+      };
     const bindings = lookupNameClaim(caller, arg.variable, scopes).bindings;
     const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
     const captured = field && fieldArgument(arg, field, scopes);
     if (captured) return captured;
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
+    const type = argumentType(
+      binding?.declaredSpelling ?? binding?.rawName ?? arg.type,
+      caller,
+      scopes,
+    );
+    const native = builtinNullableNative(type, binding?.declaredAtScope ?? caller, scopes);
     return {
       ...arg,
-      type: argumentType(binding?.declaredSpelling ?? binding?.rawName ?? arg.type, caller, scopes),
+      type,
+      evidence: native ? { ...arg.evidence, type, builtinNative: true } : arg.evidence,
       storage: arg.mode && path ? bindingStorage(binding, arg.variable, path, scopes) : undefined,
       nonConstant: arg.nonConstant || binding?.source === 'parameter-annotation',
     };
@@ -173,7 +208,7 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (isCsharpReservedTypeKeyword(arg.type) && target.endsWith(']')) return 'no';
   if (target === 'object' && hasBuiltinObjectConversion(arg.type)) return 'yes';
   if (!PREDEFINED.has(target)) return undefined;
-  const nullable = nullableConversionRank(arg.type, type);
+  const nullable = nullableConversionRank(arg.type, type, arg.evidence?.builtinNative);
   if (nullable !== undefined) return nullable === Infinity ? 'no' : 'yes';
   return predefinedArgumentFit(arg, target);
 }

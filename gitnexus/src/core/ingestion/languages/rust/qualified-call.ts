@@ -378,7 +378,7 @@ function uniqueTraitImpl(
 }
 
 function resolveUfcsOrTraitImpl(
-  qualifier: string,
+  qualifier: string | SymbolDefinition,
   lookup: QualifiedLookup,
 ): SymbolDefinition | null | undefined {
   const { site, scopes } = lookup;
@@ -390,7 +390,7 @@ function resolveUfcsOrTraitImpl(
   const facts = prepared.implementations;
   const name = canonicalRustIdent(site.name);
 
-  const ufcs = ufcsQualifier(qualifier);
+  const ufcs = typeof qualifier === 'string' && ufcsQualifier(qualifier);
   if (ufcs) {
     const target = uniqueTraitImpl(
       facts,
@@ -405,7 +405,10 @@ function resolveUfcsOrTraitImpl(
     return target ?? null;
   }
 
-  const owner = lexicalTypeOwner(qualifier, site.inScope, scopes);
+  // A module path already selected its owner. Repeating a lexical lookup
+  // for the tail could substitute a different trait with the same name.
+  const owner =
+    typeof qualifier === 'string' ? lexicalTypeOwner(qualifier, site.inScope, scopes) : qualifier;
   if (!owner) return undefined;
   if (owner.type !== 'Trait' && owner.type !== 'Interface')
     return associatedMember(owner, site, scopes) ?? null;
@@ -479,8 +482,10 @@ export function resolveRustQualifiedFreeCall(
   const pass = passIndexFor(workspaceIndex, index, scopes);
   // A `use crate::modx as rp;` alias is a module name only in this file, so the
   // workspace-wide filter cannot know it; candidate 2 resolves it.
+  // In `crate::Trait::method` the trait itself need not be a module.
+  const modulePath = qualifier.length > 1 ? qualifier.slice(0, -1) : qualifier;
   if (
-    !couldNameAModule(qualifier, pass.knownModuleNames) &&
+    !couldNameAModule(modulePath, pass.knownModuleNames) &&
     importedModulesNamed(qualifier[0], scopes, workspaceIndex, index, site.inScope).next().done ===
       true
   ) {
@@ -574,8 +579,9 @@ function declaredModule(
 function qualifiedModuleMember(
   targetModule: DeclaredCandidate,
   hasTypeQualifier: boolean,
-  { site, callerParsed, scopes, workspaceIndex, index }: QualifiedLookup,
+  lookup: QualifiedLookup,
 ): SymbolDefinition | null | undefined {
+  const { site, callerParsed, scopes, workspaceIndex, index } = lookup;
   const location = declaredModule(targetModule, callerParsed.filePath, site.inScope, index, scopes);
   if (location === null) {
     claimType(scopes, site);
@@ -602,7 +608,7 @@ function qualifiedModuleMember(
     const fallbackParent = { ...targetModule, segments: targetModule.segments.slice(0, -1) };
     const parent = declaredParent ?? fallbackParent;
     const owner = findMemberInModule(parent, typeName, scopes, workspaceIndex, index, isClassLike);
-    if (owner !== undefined) return associatedMember(owner, site, scopes) ?? null;
+    if (owner !== undefined) return resolveUfcsOrTraitImpl(owner, lookup) ?? null;
   }
 
   const memberName = canonicalRustIdent(site.name);

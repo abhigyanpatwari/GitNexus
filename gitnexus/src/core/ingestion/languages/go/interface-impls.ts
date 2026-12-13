@@ -10,6 +10,7 @@ import { resolveInheritanceBaseInScope } from '../../scope-resolution/scope/walk
 import { goPackageDir } from './package-clause.js';
 import { goSignatureAlias } from './method-owners.js';
 import { writtenGoType } from './index-structure.js';
+import { tagBytes } from './index-struct-fields.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { selectGoName } from './index-scalar.js';
 import {
@@ -1357,9 +1358,12 @@ function signatureSyntax(node: SyntaxNode, depth: number): string | undefined {
   // Make the token boundary survive compaction. A channel of T is distinct
   // from the named type chanT. Field names are labels, never alias uses.
   if (node.type === 'chan' || node.type === 'field_identifier') return node.text + ':';
-  // Keep struct tags opaque to whitespace removal and type substitution.
-  if (node.type === 'raw_string_literal' || node.type === 'interpreted_string_literal')
-    return '"' + Array.from(node.text, (c) => c.codePointAt(0)).join(',') + '"';
+  // Tags compare by byte value. Decimal bytes keep both whitespace and
+  // identifiers out of alias substitution. An empty tag equals no tag.
+  if (node.type === 'raw_string_literal' || node.type === 'interpreted_string_literal') {
+    const bytes = tagBytes(node.text);
+    return bytes && '"' + Buffer.from(bytes, 'hex').join(',') + '"';
+  }
   if (!node.childCount) return node.text;
   let spelling = '';
   for (const child of node.children) {

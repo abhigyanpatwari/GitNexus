@@ -54,11 +54,17 @@ type Receiver struct{}
 type DifferentTag struct{}
 
 func (Receiver) Read(func(<-chan int) map[string]struct {
-	Count []uint8 `json:"batch Count"`
-}) {}
+	Count []uint8 "json:\"batch Count\""
+	Name  string  "json:\"caf\u00e9\""
+	Code  int     ""
+}) {
+}
 func (DifferentTag) Read(func(<-chan int) map[string]struct {
 	Count []uint8 `json:"batchCount"`
-}) {}
+	Name  string  `json:"café"`
+	Code  int
+}) {
+}
 
 var _ Stream = Pipe{}
 var _ Channel = Receiver{}

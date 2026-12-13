@@ -17,6 +17,12 @@ export function isNativeInteger(type: string): boolean {
   return RUNTIME_TYPES.has(type);
 }
 
+/** Preserve a proven contextual keyword when ranking ordinary overloads. */
+export function nativeArgumentShape(type: string): ParameterTypeClass | undefined {
+  const base = RUNTIME_TYPES.get(type.replace(/\?$/u, ''));
+  return base ? { base, cv: 'none', indirection: 'value', pointerDepth: 0 } : undefined;
+}
+
 export function hasBuiltinParameterIdentity(type: string, shape?: ParameterTypeClass): boolean {
   const native = RUNTIME_TYPES.get(type);
   return native === undefined || shape?.base === native;

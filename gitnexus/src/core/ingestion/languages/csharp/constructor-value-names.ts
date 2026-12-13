@@ -32,8 +32,9 @@ export function declaredValueMembers(
   if (!members) {
     members = new Map<string, SymbolDefinition[]>();
     for (const def of file.localDefs) {
-      // A local variable can carry its containing type's owner ID. The lexical lookup handles it.
-      if (!def.ownerId || !def.qualifiedName || def.type === 'Variable') continue;
+      // Locals can carry the enclosing type's owner ID but only claim names lexically.
+      if (def.type === 'Variable' || def.type === 'Function') continue;
+      if (!def.ownerId || !def.qualifiedName) continue;
       const local = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
       const key = def.ownerId + '\0' + canonicalName(local);
       const existing = members.get(key);

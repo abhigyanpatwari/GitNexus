@@ -51,7 +51,7 @@
   },
   "rust-ufcs-traits": {
     "path": "compiler-conformance/rust-ufcs-traits",
-    "edges": 5,
-    "declarations": 11
+    "edges": 9,
+    "declarations": 15
   }
 }

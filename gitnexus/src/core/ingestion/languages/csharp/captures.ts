@@ -1304,8 +1304,8 @@ function nullableValueSpelling(type: SyntaxNode): string | undefined {
   return undefined;
 }
 
-/** Local and parameter types used as values. Only simple declarations have
- * an unambiguous spelling here. Numeric variables carry nonconstant evidence. */
+/** Local and parameter types used as values. Preserve the qualifier for
+ * member lookup. Numeric variables carry nonconstant evidence. */
 function variableTypeSpelling(
   typeNode: SyntaxNode | null,
   value: SyntaxNode | null = null,
@@ -1318,6 +1318,7 @@ function variableTypeSpelling(
   } else if (
     typeNode.type === 'array_type' ||
     (typeNode.type === 'nullable_type' && typeNode.firstNamedChild?.type === 'array_type') ||
+    (typeNode.type === 'qualified_name' && !typeNode.text.includes('<')) ||
     (SPELLED_TYPE_NAMES.has(typeNode.type) &&
       /\b(?:List|ReadOnlySpan|Span)\s*</u.test(typeNode.text))
   ) {

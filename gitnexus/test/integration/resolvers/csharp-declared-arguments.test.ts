@@ -41,6 +41,35 @@ describe('C# member arguments in instance and extension lookup', () => {
   });
 });
 
+describe('C# declaration scopes in nested calls', () => {
+  const result = useFixture('csharp-null-argument-scopes', {
+    'Api.cs': `namespace Api {
+      public record struct Key;
+      public record Item;
+      public class Factory {
+        public int Read(Key key) => 1;
+        public int Load(Item item) => 2;
+      }
+    }`,
+    'Client.cs': `namespace Client {
+      public class Key {}
+      public struct Item {}
+      public class Caller {
+        public void Pick(int n) {}
+        public void Pick(string s) {}
+        public void Value(Api.Factory f) => Pick(f.Read(null));
+        public void Reference(Api.Factory f) => Pick(f.Load(null));
+      }
+    }`,
+  });
+  it('uses record kind in the member declaration, even across files', () => {
+    const picks = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'Pick');
+    expect(picks.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+      ['Reference', 'Method:Client.cs:Caller.Pick#1~int'],
+    ]);
+  });
+});
+
 // Running the fixture as a console project prints the compiler-selected overload for each caller.
 const rows = [
   ['cU1', 'U1', 'S.U1#2~string,int'],
@@ -114,6 +143,7 @@ public class Receiver {
 }
 public static class Extensions {
     public static string Native(this Receiver r, object value) => "extension";
+    public static string Longer(this Receiver r, long? value) => "extension";
     public static string Large(this Receiver r, object value) => "extension";
     public static string NativeU(this Receiver r, object value) => "extension";
     public static string Widen(this Receiver r, object value) => "extension";
@@ -143,6 +173,9 @@ public class Program {
     public static string Unsigned(Receiver r, nuint value) => r.NativeU(value);
     public static string Lifted(Receiver r, nint value) => r.Widen(value);
     public static string AlreadyLifted(Receiver r, nint? value) => r.Widen(value);
+    public static string Wider(Receiver r, nint? value) => r.Longer(value);
+    public static string Generic<nint>(Receiver r, nint? value) where nint : struct => r.Longer(value);
+    public static string UserType(Receiver r, Separate.nint? value) => r.Longer(value);
     public static string Shadow<nint>(Receiver r, nint value) => r.Native(value);
     public static string Mismatch(Receiver r, nuint value) => r.Native(value);
     public static string NativeLocal(Receiver r) { nint n = 1; return r.Native(n); }
@@ -181,6 +214,7 @@ describe('C# argument evidence in overload and extension lookup', () => {
     ['Unsigned', 'NativeU', 'Receiver.NativeU#1'],
     ['Lifted', 'Widen', 'Receiver.Widen#1'],
     ['AlreadyLifted', 'Widen', 'Receiver.Widen#1'],
+    ['Wider', 'Longer', 'Extensions.Longer#2'],
     ['Mismatch', 'Native', 'Extensions.Native#2'],
     ['NativeLocal', 'Native', 'Receiver.Native#1'],
     ['Lambda', 'Refuse', 'Receiver.Refuse#1'],
@@ -198,6 +232,11 @@ describe('C# argument evidence in overload and extension lookup', () => {
     expect(matches.map((edge) => edge.rel.targetId)).not.toContain(
       'Method:Input.cs:Receiver.Native#1',
     );
+  });
+
+  it.each(['Generic', 'UserType'])('withholds a lifted conversion for %s', (caller) => {
+    const calls = getRelationships(result(), 'CALLS');
+    expect(calls.filter((edge) => edge.source === caller && edge.target === 'Longer')).toEqual([]);
   });
 
   it('does not infer that an unfolded constant must box', () => {

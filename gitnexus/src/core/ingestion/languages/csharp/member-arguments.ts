@@ -20,7 +20,9 @@ import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js'
 import { csharpConversionRank } from './extension-methods.js';
 import type { collectExtensionFacts } from './extension-facts.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import type { CsharpResolutionConfig } from './resolution-config.js';
 import {
+  createCsharpInvocationTypeNames,
   enclosingCsharpTypePath,
   frameworkSpanType,
   csharpTypeDeclarations,
@@ -69,6 +71,7 @@ class MemberResults {
   private readonly aliases = new Set<string>();
   private readonly typesWithBases = new Set<string>();
   private readonly declaredTypes = new Map<string, Location>();
+  private invocationNames?: ReturnType<typeof createCsharpInvocationTypeNames>;
 
   constructor(
     private readonly files: readonly ParsedFile[],
@@ -274,7 +277,9 @@ class MemberResults {
       const param = params?.[index];
       if (!param || !arg) return false;
       const fits = (to: string) =>
-        this.argumentFits(arg, to, at, expr.integers?.[i], def.parameterTypeClasses?.[index]);
+        arg === 'null'
+          ? this.acceptsNull(to, location)
+          : this.argumentFits(arg, to, at, expr.integers?.[i], def.parameterTypeClasses?.[index]);
       if (element && i >= tail) {
         const normal =
           args.length === tail + 1 &&
@@ -289,6 +294,27 @@ class MemberResults {
     return frameworkSpanType(type, at.file, at.scope, this.files, this.config);
   }
 
+  /** Resolve the formal's spelling where the member was declared. The caller
+   * can import a different type with the same name. */
+  private acceptsNull(to: string, { file, scope }: Location): boolean {
+    if (to === 'object' || to === 'string' || csharpArraySuffix(to)) return true;
+    const type = to.replace(/\?$/u, '');
+    if (isCsharpReservedTypeKeyword(type)) return type !== to;
+    const names = (this.invocationNames ??= createCsharpInvocationTypeNames(
+      this.files,
+      this.config as CsharpResolutionConfig | undefined,
+    ));
+    if (names.typeParameterAt(file.filePath, scope, type)) return false;
+    const parts = names.sourcePartsAt(file.filePath, scope, type);
+    if (!parts?.length) return false;
+    return parts.every((part) => {
+      if (part.type !== 'Record')
+        return part.type === 'Class' || part.type === 'Interface' || part.type === 'Delegate';
+      const location = this.declaredTypes.get(part.nodeId);
+      return !!location && typeFactsAt(part, location)?.recordKind === 'class';
+    });
+  }
+
   private argumentFits(
     arg: string,
     to: string,
@@ -296,14 +322,6 @@ class MemberResults {
     integer?: string | null,
     formal?: ParameterTypeClass,
   ): boolean {
-    if (arg === 'null') {
-      return (
-        to === 'object' ||
-        to === 'string' ||
-        !!csharpArraySuffix(to) ||
-        (to.endsWith('?') && isCsharpReservedTypeKeyword(to.slice(0, -1)))
-      );
-    }
     const array = arrayConversion(arg, to);
     if (array !== undefined) return array === 'yes';
     if (!this.stableType(arg, location)) return false;

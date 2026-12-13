@@ -51,7 +51,7 @@ function nextTagToken(content: string, pos: number): string | undefined {
   }
 }
 
-function tagBytes(tag: string | undefined): string | undefined {
+export function tagBytes(tag: string | undefined): string | undefined {
   if (!tag) return '';
   const content = tag.slice(1, -1);
   if (tag.startsWith('`')) return Buffer.from(content.replaceAll('\r', '')).toString('hex');

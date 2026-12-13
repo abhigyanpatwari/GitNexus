@@ -42,3 +42,27 @@ public static class Lifted {
   public static int CallLifted(bool? b) => Pick(b, 5);
   public static int CallLiftedPlain(bool b) => Pick(b, 5);
 }
+
+namespace Api {
+  public class Payload {}
+  public interface IRow {}
+  public delegate void Handler();
+  public class Builder {
+    public int FromClass(Payload value) => 1;
+    public int FromInterface(IRow value) => 2;
+    public int FromRecord(TextRow value) => 3;
+    public int FromDelegate(Handler value) => 4;
+  }
+}
+
+namespace Client {
+  public struct Payload {}
+  public class Calls {
+    public void Route(int value) {}
+    public void Route(string value) {}
+    public void ByClass(Api.Builder b) => Route(b.FromClass(null));
+    public void ByInterface(Api.Builder b) => Route(b.FromInterface(null));
+    public void ByRecord(Api.Builder b) => Route(b.FromRecord(null));
+    public void ByDelegate(Api.Builder b) => Route(b.FromDelegate(null));
+  }
+}

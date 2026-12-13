@@ -27,6 +27,7 @@ import {
 } from './extension-facts.js';
 import { isNativeInteger } from './native-integers.js';
 import { invocationHierarchy } from './invocation-hierarchy.js';
+import { shadowedNativeFit } from './invocation-members.js';
 
 type Context = { caller: ScopeId; declaration: ScopeId; scopes: ScopeResolutionIndexes };
 
@@ -36,7 +37,7 @@ type ArgumentKind = 'value' | 'nullable-value' | 'reference' | 'ref-like';
 
 function argumentEvidence(arg: ExtensionArgument, ctx: Caller): ExtensionArgument {
   const evidence = arg.evidence;
-  if (!evidence || arg.type) return arg;
+  if (!evidence || arg.type || evidence.nativeOperand) return arg;
   const path = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
   const names = invocationTypeNames(ctx.scopes);
   if (path && names?.typeParameterAt(path, ctx.caller, evidence.type)) return arg;
@@ -133,6 +134,10 @@ function checkedArgumentFit(
     kind: 'Class',
   });
   const ctx = { ...caller, declaration };
+  if (args.length === 1 && args[0].evidence?.builtinNative) {
+    const shadowed = shadowedNativeFit(def, args[0].type, caller.scopes);
+    if (shadowed) return shadowed;
+  }
   if (def.typeParameters?.length) {
     return facts.constraints
       ? inferredFit(def, args, facts.parameters, facts.constraints, ctx)

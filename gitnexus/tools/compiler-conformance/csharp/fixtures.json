@@ -207,10 +207,21 @@
   },
   {
     "project": "csharp-nullable-targets",
-    "families": ["Pick", "Widen", "Box", "Reject", "Narrow"],
-    "sites": 8,
-    "edges": 5,
-    "diagnostics": ["CS0121", "CS1503", "CS1503"]
+    "families": [
+      "Pick",
+      "Widen",
+      "Box",
+      "Reject",
+      "Narrow",
+      "Signed",
+      "Unsigned",
+      "Unwrap",
+      "Read",
+      "Only"
+    ],
+    "sites": 19,
+    "edges": 14,
+    "diagnostics": ["CS0121", "CS1503", "CS1503", "CS1503", "CS1503"]
   },
   {
     "project": "csharp-protected-receivers",
@@ -228,9 +239,18 @@
   },
   {
     "project": "csharp-argument-sources",
-    "families": ["Pick", "TakeList", "TakeCollection", "TakeRows", "Inspect", "Read", "View"],
-    "sites": 14,
-    "edges": 11,
+    "families": [
+      "Pick",
+      "TakeList",
+      "TakeCollection",
+      "TakeRows",
+      "Inspect",
+      "Read",
+      "View",
+      "Route"
+    ],
+    "sites": 18,
+    "edges": 15,
     "diagnostics": ["CS1503", "CS1503", "CS1503"]
   },
   {
