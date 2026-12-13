@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringTypes } from '../../../../dist/core/ingestion/route-extractors/spring.js';
+import { extractSpringTypes } from '../../../../dist/core/ingestion/languages/java/spring-routes.js';
 import { resolveInheritedSpringRoutes } from '../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 
