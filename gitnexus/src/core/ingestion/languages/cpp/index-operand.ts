@@ -438,12 +438,17 @@ const STANDARD_STRING_ELEMENT: Readonly<Record<string, string>> = {
   u32string: 'char32_t',
 };
 
-function incompatiblePointerKey(key: string, value: string, via: CppIndexRoute): boolean {
+function incompatiblePointerKey(
+  key: string,
+  value: string,
+  source: KeyFact,
+  via: CppIndexRoute,
+): boolean {
   if (value.endsWith('*')) return incompatiblePointers(key, value, via);
   return (
     fundamentalIdentity(value) !== undefined ||
     NON_ARITHMETIC_EXPRESSIONS.has(value) ||
-    incompatibleClassPointerSource(cppIndexDeclaration(value, via))
+    incompatibleClassPointerSource(source)
   );
 }
 
@@ -504,10 +509,11 @@ function incompatibleMapOperand(
   value: string,
   nullPointer: boolean,
   via: CppIndexRoute,
-): boolean {
-  if (key.endsWith('*')) return incompatiblePointerKey(key, value, via);
+): boolean | undefined {
   if (key === value) return false;
   const sourceFact = cppIndexDeclaration(value, via);
+  if (sourceFact?.conditionalExplicit) return undefined;
+  if (key.endsWith('*')) return incompatiblePointerKey(key, value, sourceFact, via);
   if (
     nonConvertingClassOrEnum(cppIndexDeclaration(key, via)) &&
     (incompatibleClassPointerSource(sourceFact) ||
@@ -561,7 +567,7 @@ function cppRejectsTypedOperand(
   standard: string | undefined,
   type: string,
   via: CppIndexRoute,
-): boolean {
+): boolean | undefined {
   const nullPointer = type === 'nullptr' || (type === 'std::nullptr_t' && !hasCppStdShadow(via));
   const pointer = type.endsWith('*') || nullPointer;
   if (standard?.endsWith('map')) {
@@ -570,6 +576,7 @@ function cppRejectsTypedOperand(
   }
   if (written.endsWith('*') || standard) {
     const fact = cppIndexDeclaration(type, via);
+    if (fact?.conditionalExplicit) return undefined;
     return (
       pointer ||
       NON_ARITHMETIC_EXPRESSIONS.has(type) ||
@@ -622,6 +629,12 @@ export function incompatibleCppKey(
   const type = cppOperandType(stripCppReferences(raw.trim()), route);
   if (!type) return false;
   const incompatible = cppRejectsTypedOperand(written, standard, type, route);
+  if (incompatible === undefined) {
+    // A dependent conversion cannot justify a member edge. Leave the
+    // receiver unresolved without recording a proven invalid operand.
+    via.markMemberlessElement?.();
+    return false;
+  }
   if (incompatible && binding) route.rejectOperand?.();
   return incompatible;
 }

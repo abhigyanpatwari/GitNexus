@@ -14,6 +14,7 @@ import { createMethodExtractor } from '../../../../src/core/ingestion/method-ext
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
 import { splitIntegerLiteral } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
+import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
@@ -744,6 +745,36 @@ describe('written operator positions', () => {
 });
 
 describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
+  it('distinguishes unknown explicit specifiers from explicit-only conversions', () => {
+    const file = 'conditional-index.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Uncertain { explicit(sizeof(long) == 8) operator int() const; };
+      struct Explicit { explicit(true) operator int() const; };
+      struct Either { explicit(sizeof(long) == 8) operator int() const; operator short() const; };
+      struct Mixed { explicit(sizeof(long) == 8) operator int() const; explicit operator short() const; };
+      struct Partial { explicit(false && (1 / 0 == 1)) operator int() const; };
+      struct Invalid { explicit(1 / 0 == 1) operator int() const; };
+      struct Masked { explicit(((1 | 2) ^ 3) != 0) operator int() const; };
+      struct Width { explicit(200u * 200u != 40000u) operator int() const; };
+      struct Overflow { explicit(4294967295u * 2u < 1u) operator int() const; };
+    `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    for (const name of ['Uncertain', 'Mixed', 'Invalid', 'Overflow']) {
+      const fact = facts.get(name);
+      expect(fact?.explicitConversionsOnly).toBeUndefined();
+      expect(fact?.conditionalExplicit).toBe(true);
+    }
+    expect(facts.get('Explicit')?.explicitConversionsOnly).toBe(true);
+    expect(facts.get('Explicit')?.conditionalExplicit).toBeUndefined();
+    for (const name of ['Either', 'Partial', 'Masked', 'Width']) {
+      expect(facts.get(name)?.arithmeticConversion).toBe(true);
+      expect(facts.get(name)?.conditionalExplicit).toBeUndefined();
+    }
+  });
+
   it('captures inline, prototype, out-of-line, explicit, and deleted conversion operators', () => {
     const matches = emitCppScopeCaptures(
       `

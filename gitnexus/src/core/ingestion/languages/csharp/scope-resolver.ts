@@ -221,11 +221,16 @@ const csharpScopeResolver: ScopeResolver = {
   resolveReceiverMember: (owner, name, site, scopes, model, exclude) => {
     const literal = resolveUtf8MemberCall(owner, name, site, scopes, model, exclude);
     if (literal && literal.kind !== 'inapplicable') return literal;
+    const constraint = rejectConstructedTypeConstraint(owner, site, scopes);
+    if (constraint) return constraint;
+    const indexed = () => resolveCsharpIndexedInvocation(owner, name, site, scopes, model);
+    // Extension lookup can return its input rejection unchanged. Supply the
+    // indexed member's evidence there too, while still allowing an extension.
+    const rejection = literal && (indexed() ?? literal);
     return (
-      rejectConstructedTypeConstraint(owner, site, scopes) ??
-      resolveCsharpExtensionMember(owner, name, site, scopes, model, literal) ??
-      literal ??
-      resolveCsharpIndexedInvocation(owner, name, site, scopes, model)
+      resolveCsharpExtensionMember(owner, name, site, scopes, model, rejection) ??
+      rejection ??
+      indexed()
     );
   },
   resolveUnqualifiedCall: (site, scopes, model) =>

@@ -37,6 +37,17 @@ namespace Client {
         private int Number => 9;
         public Func<Func<Pick>> Captured(int n) => () => () => new Pick(n);
         public Func<Pick> CapturedLocal(int n) { Func<Pick> Get() => () => new Pick(n); return Get(); }
+        public Pick Recursive(object v) => v is string { Length: > 0 } s ? new Pick(s) : null;
+        public Any ListCapture(int[] v) => v is [_, ..] field ? new Any(field) : null;
+        public Pick NonNull(int? v) => v is { } n ? new Pick(n) : null;
+        public Any NullableCapture(int? v) => v is var n ? new Any(n) : null;
+        public Pick Nested(string v) => v is { Length: var field } ? new Pick(field) : null;
+        public Pick Switched(int v) => v switch { var x => new Pick(x) };
+        public Pick Section(string v) { switch (v) { case var x: return new Pick(x); } }
+        public Pick Scoped(object v) { while (v is int field) { v = null; } return new Pick(field); }
+        public Pick LiteralPattern() => 1 is var i ? new Pick(i) : null;
+        public Func<object, Pick> InLambda() => v => v is int field ? new Pick(field) : null;
+        public Move ByRef(object v) => v is int n ? new Move(ref n) : null;
         public Func<int, Pick> TypedShadow() => (int field) => new Pick(field);
         public Func<int, Pick> ImplicitShadow() => field => new Pick(field);
         public Pick SiblingLocal() { { string n = field; _ = n; } { int n = 9; return new Pick(n); } }
@@ -102,6 +113,16 @@ describe('C# constructor call argument evidence', () => {
   it.each([
     ['Captured', 'int'],
     ['CapturedLocal', 'int'],
+    ['Recursive', 'string'],
+    ['ListCapture', 'int[]'],
+    ['NonNull', 'int'],
+    ['NullableCapture', 'int?'],
+    ['Nested', ''],
+    ['Switched', 'int'],
+    ['Section', 'string'],
+    ['Scoped', 'string'],
+    ['InLambda', 'int'],
+    ['ByRef', 'int'],
     ['TypedShadow', 'int'],
     // The delegate supplies this untyped lambda parameter. It shadows the field.
     ['ImplicitShadow', ''],
@@ -165,6 +186,11 @@ describe('C# constructor call argument evidence', () => {
         argumentDetails: [{ lookup: { name: 'nameof', kind: 'call', fallbackType: 'string' } }],
       });
     }
+  });
+
+  it('does not transfer a literal constant to a mutable pattern variable', () => {
+    expect(construction('LiteralPattern').argumentTypes).toEqual(['int']);
+    expect(construction('LiteralPattern').argumentDetails?.[0]?.constantValue).toBeUndefined();
   });
 
   it('distinguishes a constant initializer from a variable with the same initial value', () => {

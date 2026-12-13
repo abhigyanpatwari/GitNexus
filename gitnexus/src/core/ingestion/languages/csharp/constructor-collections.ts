@@ -27,6 +27,13 @@ const genericInterfaces = new Set([
   readList,
 ]);
 const nongenericInterfaces = [enumerable, collection, list];
+/** Every array rank inherits these interfaces from System.Array. */
+export const arrayCollections: ReadonlySet<string> = new Set([
+  ...nongenericInterfaces,
+  'System.ICloneable',
+  legacy + 'IStructuralComparable',
+  legacy + 'IStructuralEquatable',
+]);
 const comparable = 'System.IComparable';
 const convertible = 'System.IConvertible';
 const comparableOf = 'System.IComparable`1';
@@ -48,13 +55,13 @@ const collectionTypes = new Set([
   readSpan,
   concreteList,
   ...genericInterfaces,
-  ...nongenericInterfaces,
+  ...arrayCollections,
   ...stringInterfaces.keys(),
 ]);
 const namespaces = new Set(['System', 'System.Collections', 'System.Collections.Generic']);
 const covariant = new Set([sequence, readCollection, readList]);
 const implemented: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  [array, new Set([...nongenericInterfaces, 'System.ICloneable'])],
+  [array, arrayCollections],
   [concreteList, new Set([...genericInterfaces, ...nongenericInterfaces])],
   [list, new Set([collection, enumerable])],
   [collection, new Set([enumerable])],
@@ -64,6 +71,10 @@ const implemented: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [readCollection, new Set([sequence, enumerable])],
   [readList, new Set([readCollection, sequence, enumerable])],
 ]);
+
+export function implementsCollection(from: string, to: string): boolean {
+  return implemented.get(from)?.has(to) === true;
+}
 
 /** Use these public metadata names only after ordinary lexical lookup reaches their namespace. */
 export function frameworkCollectionMember(path: string): 'type' | 'namespace' | undefined {
@@ -121,13 +132,13 @@ function arrayInterface(
   target: CollectionType,
   convert: Convert,
 ): Match {
-  if (target.path === array || implemented.get(array)?.has(target.path)) return 'applicable';
+  if (target.path === array || arrayCollections.has(target.path)) return 'applicable';
   if (from.rank !== '[]' || !genericInterfaces.has(target.path)) return 'inapplicable';
   return target.item ? elementConversion(item, target.item, true, convert) : 'unknown';
 }
 
 function declaredCollection(from: CollectionType, to: CollectionType, convert: Convert): Match {
-  if (from.path !== to.path && !implemented.get(from.path)?.has(to.path)) return 'inapplicable';
+  if (from.path !== to.path && !implementsCollection(from.path, to.path)) return 'inapplicable';
   if (!to.item) return 'applicable';
   if (!from.item) return 'unknown';
   return elementConversion(from.item, to.item, covariant.has(to.path), convert);

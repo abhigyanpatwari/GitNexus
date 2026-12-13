@@ -384,8 +384,12 @@ const typeScopes = new Set([
 ]);
 const statementScopes = new Set([
   'block',
+  'arrow_expression_clause',
   'switch_section',
+  'switch_expression_arm',
   'for_statement',
+  'while_statement',
+  'do_statement',
   'foreach_statement',
   'using_statement',
   'catch_clause',
@@ -455,8 +459,27 @@ function addStatementNames(names: LexicalNames, node: SyntaxNode): void {
     case 'declaration_expression':
     case 'declaration_pattern':
     case 'var_pattern':
+    case 'recursive_pattern':
+    case 'list_pattern':
       addName(names, node);
       break;
+  }
+}
+
+/** Only a direct pattern captures the governing expression. A nested
+ * property or positional pattern receives a different input. */
+function patternInput(pattern: SyntaxNode): SyntaxNode | null {
+  let owner = pattern.parent;
+  while (owner?.type === 'parenthesized_pattern') owner = owner.parent;
+  switch (owner?.type) {
+    case 'is_pattern_expression':
+      return owner.childForFieldName('expression');
+    case 'switch_section':
+      return owner.parent?.parent?.childForFieldName('value') ?? null;
+    case 'switch_expression_arm':
+      return owner.parent?.namedChildren.find((child) => child.type !== 'comment') ?? null;
+    default:
+      return null;
   }
 }
 
@@ -849,7 +872,8 @@ export class CsharpConstructorArguments {
 
   private readNames(owner: SyntaxNode): LexicalNames | undefined {
     if (this.callableTypes.has(owner.type)) {
-      const names: LexicalNames = new Map();
+      const names: LexicalNames =
+        owner.type === 'lambda_expression' ? statementNames(owner, this.callableTypes) : new Map();
       addParameters(names, owner.childForFieldName('parameters'));
       return names;
     }
@@ -910,6 +934,11 @@ export class CsharpConstructorArguments {
         };
       case 'tuple_pattern':
         return binding.staticContext ? unknown : this.tupleBinding(node, use, key, depth);
+      case 'declaration_pattern':
+      case 'var_pattern':
+      case 'recursive_pattern':
+      case 'list_pattern':
+        return this.patternBinding(node, use, binding, depth);
       case 'from_clause':
         return binding.staticContext ? unknown : this.rangeVariable(node, depth);
       case 'variable_declarator':
@@ -917,6 +946,31 @@ export class CsharpConstructorArguments {
       default:
         return unknown;
     }
+  }
+
+  private patternBinding(
+    node: SyntaxNode,
+    use: SyntaxNode,
+    binding: Lookup,
+    depth: number,
+  ): ExpressionType {
+    if (binding.staticContext || node.endIndex > use.startIndex) return unknown;
+    const annotation = node.childForFieldName('type');
+    const type = spelling(annotation);
+    if (type) return { type, variable: 'writable' };
+    const input = patternInput(node);
+    if (!input) return unknown;
+    const inferred = this.expression(input, depth + 1);
+    // A pattern introduces a variable even when the input is a literal.
+    if (!inferred.type || inferred.type === 'null' || inferred.type === 'default') return unknown;
+    // Recursive and list patterns require a non-null input. A var pattern
+    // captures the original type, including a nullable value wrapper.
+    const narrowed = node.type === 'recursive_pattern' || node.type === 'list_pattern';
+    return {
+      type: narrowed ? inferred.type.replace(/\?$/u, '') : inferred.type,
+      requiredBuiltin: inferred.requiredBuiltin,
+      variable: 'writable',
+    };
   }
 
   private tupleBinding(

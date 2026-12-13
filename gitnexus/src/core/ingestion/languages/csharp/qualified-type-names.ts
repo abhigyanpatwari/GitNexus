@@ -1,5 +1,9 @@
 import type { NullableConstraints } from './nullable-heritage.js';
-import { frameworkCollectionMember, stringInterfaces } from './constructor-collections.js';
+import {
+  arrayCollections,
+  frameworkCollectionMember,
+  stringInterfaces,
+} from './constructor-collections.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ConstructorTypeContext } from './constructor-conversions.js';
 import { selectImportedConstructor, selectLiteralMethod } from './constructor-overload.js';
@@ -252,11 +256,6 @@ const arrayInterfaces = new Set(
     (name) => 'System.Collections.Generic.' + name + '`1',
   ),
 );
-const arrayCollections = new Set([
-  'System.Collections.IEnumerable',
-  'System.Collections.ICollection',
-  'System.Collections.IList',
-]);
 const frameworkPrimitives: Compilation = {
   owner: undefined,
   types: new Map(

@@ -26,6 +26,7 @@ import {
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { csharpArityCompatibility } from './arity.js';
+import { implementsCollection } from './constructor-collections.js';
 import {
   arrayBaseRank,
   arrayCollectionType,
@@ -1092,9 +1093,9 @@ function arrayCollectionPreference(
   if (!to) return 'incomparable';
   const from = arrayCollectionType(left.spelling, left.scope, scopes);
   if (from === to) return 'equal';
+  if (from) return implementsCollection(from, to) ? 'better' : 'incomparable';
+  // The remaining rank-one targets are System.Array and generic vector interfaces.
   if (to === 'System.Collections.IEnumerable') return 'better';
-  if (from === 'System.Collections.IList' && to === 'System.Collections.ICollection')
-    return 'better';
   return arrayBaseRank(left.spelling, left.scope, scopes) === 1 ? 'better' : 'incomparable';
 }
 

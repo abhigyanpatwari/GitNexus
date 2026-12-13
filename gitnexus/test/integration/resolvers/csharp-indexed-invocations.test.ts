@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { getRelationships, useFixture } from './helpers.js';
+import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
 
 const source = `using System;
 class User {
@@ -13,6 +13,8 @@ class User {
 class App {
     static int WrongArity(User[] v) => v[0].Save("x");
     static int WrongFieldArity(User[] v) => v[0].Handler("x");
+    static int Utf8Method(User[] v) => v[0].Save("x"u8);
+    static int Utf8Field(User[] v) => v[0].Handler("x"u8);
     static int WrongNoncallable(User[] v) => v[0].Marker();
     static int ValidInvoke(User[] v) => v[0].Handler();
     static int ValidSave(User[] v) => v[0].Save();
@@ -42,6 +44,8 @@ class Queries {
     static int DynamicArgument(User[] xs, dynamic x) => xs[0].Touch(x);
     static int DynamicDelegate(User[] xs, dynamic x) => xs[0].Handler(x);
     static int Inherited(User[] xs) => xs[0].Touch("abc");
+    static int NamedBase(User[] xs) => xs[0].Touch(x: "abc");
+    static int Utf8Base(User[] xs) => xs[0].Touch("abc"u8);
     static int Extra(User[] xs) => xs[0].Missing("abc");
 }
 static class Extras { public static int Missing(this User user, string x) => x.Length; }
@@ -53,6 +57,7 @@ static class PlainMethods {
 class More {
     static int ExtendedField(Plain[] xs) => xs[0].Marker("abc");
     static int ExtendedMethod(Plain[] xs) => xs[0].Touch("abc");
+    static int NamedExtension(Plain[] xs) => xs[0].Touch(text: "abc");
     static int DynamicWithoutBase(Plain[] xs,dynamic x) => xs[0].Touch(x);
 }
 `,
@@ -92,13 +97,34 @@ it('checks the selected member when the C# array index is valid', () => {
   ).toBe(true);
 });
 
+it('keeps the indexed member as evidence when a UTF-8 literal cannot bind', () => {
+  for (const [result, caller, target, reason] of [
+    [fixture(), 'App.Utf8Method', 'Method:App.cs:User.Save#0', 'overload-inapplicable'],
+    [fixture(), 'App.Utf8Field', 'Property:App.cs:User.Handler', 'overload-inapplicable'],
+    [inheritedFixture(), 'Queries.Utf8Base', 'Method:App.cs:User.Touch#0', 'overload-unknown'],
+  ] as const) {
+    const callerId = 'Method:App.cs:' + caller + '#1';
+    const outcomes = getResolutionOutcomes(result);
+    expect.soft(outcomes, caller).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        callerId,
+        reason,
+        candidateGraphIds: [target],
+      }),
+    );
+  }
+});
+
 it('excludes the inapplicable instance member when C# considers a base or extension method', () => {
   const calls = getRelationships(inheritedFixture(), 'CALLS');
   for (const [caller, compilerTarget] of [
     ['Inherited', 'Method:App.cs:Parent.Touch#1'],
+    ['NamedBase', 'Method:App.cs:Parent.Touch#1'],
     ['Extra', 'Method:App.cs:Extras.Missing#2'],
     ['ExtendedField', 'Method:App.cs:PlainMethods.Marker#2'],
     ['ExtendedMethod', 'Method:App.cs:PlainMethods.Touch#2'],
+    ['NamedExtension', 'Method:App.cs:PlainMethods.Touch#2'],
   ]) {
     const targets = calls.filter((edge) => edge.source === caller).map((edge) => edge.rel.targetId);
     expect.soft(targets, caller).toEqual([compilerTarget]);

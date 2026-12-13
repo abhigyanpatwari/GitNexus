@@ -62,6 +62,13 @@ struct LargeImplicit { explicit(40000 == 0) operator int() const; };
 struct LargeExplicit { explicit(40000 > 32767) operator int() const; };
 struct Sum { explicit(40000 + 0 == 40000) operator int() const; };
 struct LargerSum { explicit(40000 + 30000 != 70000) operator int() const; };
+constexpr bool enabled = true;
+struct Product { explicit(2 * 3 == 0) operator int() const; };
+struct Quotient { explicit(9 / 3 != 3) operator int() const; };
+struct Remainder { explicit(7 % 3 == 0) operator int() const; };
+struct Selected { explicit(enabled ? false : true) operator int() const; };
+struct Restricted { explicit(enabled && (6 & 2) != 0) operator int() const; };
+struct Dependent { explicit(sizeof(long) == 8) operator int() const; };
 struct Wrapping { explicit(4294967295u + 1u == 0) operator int() const; };
 struct Precise { explicit(9007199254740992 == 9007199254740993) operator int() const; };
 struct Full { explicit(18446744073709551615ULL == 0) operator int() const; };
@@ -142,6 +149,14 @@ int wrongLargeExplicit(std::vector<User> xs, LargeExplicit key) { return xs[key]
 int wrongSum(std::vector<User> xs, Sum key) { return xs[key].save(); }
 int rightLargerSum(std::vector<User> xs, LargerSum key) { return xs[key].save(); }
 int wrongWrapping(std::vector<User> xs, Wrapping key) { return xs[key].save(); }
+int rightProduct(std::vector<User> xs, Product key) { return xs[key].save(); }
+int rightQuotient(std::map<int,User> xs, Quotient key) { return xs[key].save(); }
+int rightRemainder(std::vector<User> xs, Remainder key) { return xs[key].save(); }
+int rightSelected(std::vector<User> xs, Selected key) { return xs[key].save(); }
+int wrongRestricted(std::vector<User> xs, Restricted key) { return xs[key].save(); }
+int unknownWidth(std::vector<User> xs, Dependent key) { return xs[key].save(); }
+int unknownMap(std::map<int,User> xs, Dependent key) { return xs[key].save(); }
+int rightIdentity(std::map<Dependent,User> xs, Dependent key) { return xs[key].save(); }
 int rightPrecise(std::vector<User> xs, Precise key) { return xs[key].save(); }
 int rightFull(std::vector<User> xs, Full key) { return xs[key].save(); }
 int rightHex(std::vector<User> xs, Hex key) { return xs[key].save(); }
@@ -188,6 +203,7 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightFunction',
     'rightGeneric',
     'rightHex',
+    'rightIdentity',
     'rightImplicit',
     'rightKeyConversion',
     'rightLargeImplicit',
@@ -204,9 +220,13 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightPointerMap',
     'rightPrecise',
     'rightPrivateMember',
+    'rightProduct',
     'rightPublicCast',
     'rightQualifiedKey',
+    'rightQuotient',
     'rightReadOnly',
+    'rightRemainder',
+    'rightSelected',
     'rightSignedByte',
     'rightSignedKey',
     'rightSignedMap',

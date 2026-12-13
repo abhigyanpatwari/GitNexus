@@ -14,10 +14,14 @@
       "GetLongLength",
       "GetValue",
       "GetLowerBound",
-      "GetUpperBound"
+      "GetUpperBound",
+      "Duplicate",
+      "PreferArray",
+      "CompareItems",
+      "EqualItems"
     ],
-    "sites": 19,
-    "edges": 19
+    "sites": 25,
+    "edges": 25
   },
   {
     "project": "csharp-initializers",
@@ -28,15 +32,15 @@
   {
     "project": "csharp-constructors",
     "families": ["Ticket", "Stamp"],
-    "sites": 5,
-    "edges": 5
+    "sites": 12,
+    "edges": 12
   },
   {
     "project": "csharp-rejections",
-    "families": ["Stamp", "Read"],
-    "sites": 3,
+    "families": ["Stamp", "Read", "Inspect"],
+    "sites": 4,
     "edges": 0,
-    "diagnostics": ["CS1503", "CS1739", "CS0121"]
+    "diagnostics": ["CS1503", "CS1739", "CS0121", "CS0121"]
   },
   {
     "project": "csharp-index-members",

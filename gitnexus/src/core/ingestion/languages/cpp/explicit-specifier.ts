@@ -11,52 +11,98 @@ function literalLimit(digits: string, suffix: string): bigint {
   return /u/i.test(suffix) || digits.startsWith('0') ? maximumUnsigned : maximumInteger;
 }
 
-/** Non-negative literals are exact even when their C++ type varies by
- * target. Keep arithmetic independent of integer width and signedness. */
-function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
-  if (!node || depth >= 24) return undefined;
-  if (node.type === 'true') return 1n;
-  if (node.type === 'false') return 0n;
-  if (node.type === 'number_literal') {
-    const literal = splitIntegerLiteral(node.text.replaceAll("'", ''));
-    if (!literal) return undefined;
-    const value = integerLiteralValue(literal.digits);
-    return value !== undefined && value <= literalLimit(literal.digits, literal.suffix)
-      ? value
-      : undefined;
-  }
-  if (node.type === 'parenthesized_expression') {
-    const inner = node.namedChildren.find((child) => !child.isExtra);
-    return literalValue(inner ?? null, depth + 1);
-  }
-  if (node.type === 'binary_expression') return binaryValue(node, depth + 1);
-  if (node.type !== 'unary_expression' || node.childForFieldName('operator')?.text !== '!') return;
-  const operand = literalValue(node.childForFieldName('argument'), depth + 1);
-  return operand === undefined ? undefined : BigInt(!operand);
+function numberValue(node: SyntaxNode): bigint | undefined {
+  const literal = splitIntegerLiteral(node.text.replaceAll("'", ''));
+  if (!literal) return undefined;
+  const value = integerLiteralValue(literal.digits);
+  return value !== undefined && value <= literalLimit(literal.digits, literal.suffix)
+    ? value
+    : undefined;
 }
 
-/** Signed overflow is forbidden in a constant expression. Unsigned addition
- * can wrap, so keep a potentially unsigned sum only when no width can wrap it. */
-function integerSum(node: SyntaxNode, left: bigint, right: bigint): bigint | undefined {
-  const sum = left + right;
-  if (left === 0n || right === 0n || sum <= 0xffffn) return sum;
-  if (sum > maximumInteger) return undefined;
+/** Evaluate non-negative integral expressions without assuming a target width.
+ * A referenced constant may itself have a literal initializer, never a recursive lookup. */
+function literalValue(
+  node: SyntaxNode | null,
+  depth: number,
+  allowNames: boolean,
+): bigint | undefined {
+  if (!node || depth >= 24 || node.hasError) return undefined;
+  const read = (child: SyntaxNode | null) => literalValue(child, depth + 1, allowNames);
+  switch (node.type) {
+    case 'true':
+      return 1n;
+    case 'false':
+      return 0n;
+    case 'number_literal':
+      return numberValue(node);
+    case 'identifier': {
+      const value = allowNames ? declaredConstantBoolean(node) : undefined;
+      return value === undefined ? undefined : BigInt(value);
+    }
+    case 'parenthesized_expression':
+      return read(node.namedChildren.find((child) => !child.isExtra) ?? null);
+    case 'conditional_expression': {
+      const condition = read(node.childForFieldName('condition'));
+      if (condition === undefined) return;
+      return read(node.childForFieldName(condition ? 'consequence' : 'alternative'));
+    }
+    case 'binary_expression':
+      return binaryValue(node, read);
+    case 'unary_expression': {
+      if (node.childForFieldName('operator')?.text !== '!') return;
+      const operand = read(node.childForFieldName('argument'));
+      return operand === undefined ? undefined : BigInt(!operand);
+    }
+  }
+}
+
+/** The narrowest unsigned int has 16 bits. Above that range a potentially
+ * unsigned operation may wrap, so require signed operands and a bounded result. */
+function boundedArithmetic(node: SyntaxNode, result: bigint): bigint | undefined {
+  if (result <= 0xffffn) return result;
+  if (result > maximumInteger) return undefined;
   // Unsuffixed hexadecimal, octal and binary literals can also be unsigned.
   const signed = node
     .descendantsOfType('number_literal')
     .every((literal) => /^(?:0|[1-9][0-9']*)[lL]{0,2}$/u.test(literal.text));
-  return signed ? sum : undefined;
+  return signed ? result : undefined;
 }
 
-function binaryValue(node: SyntaxNode, depth: number): bigint | undefined {
-  const left = literalValue(node.childForFieldName('left'), depth);
-  const right = literalValue(node.childForFieldName('right'), depth);
-  if (left === undefined || right === undefined) return undefined;
-  switch (node.childForFieldName('operator')?.text) {
+function integerSum(node: SyntaxNode, left: bigint, right: bigint): bigint | undefined {
+  if (left === 0n || right === 0n) return left + right;
+  return boundedArithmetic(node, left + right);
+}
+
+function binaryValue(
+  node: SyntaxNode,
+  read: (child: SyntaxNode | null) => bigint | undefined,
+): bigint | undefined {
+  const op = node.childForFieldName('operator')?.text;
+  const left = read(node.childForFieldName('left'));
+  if (left === undefined) return undefined;
+  if (op === '&&' && !left) return 0n;
+  if (op === '||' && left) return 1n;
+  const right = read(node.childForFieldName('right'));
+  if (right === undefined) return undefined;
+  switch (op) {
     case '+':
       return integerSum(node, left, right);
     case '-':
       return left >= right ? left - right : undefined;
+    case '*':
+      if (left === 1n || right === 1n) return left * right;
+      return boundedArithmetic(node, left * right);
+    case '/':
+      return right === 0n ? undefined : left / right;
+    case '%':
+      return right === 0n ? undefined : left % right;
+    case '&':
+      return left & right;
+    case '|':
+      return left | right;
+    case '^':
+      return left ^ right;
     case '==':
       return BigInt(left === right);
     case '!=':
@@ -70,16 +116,15 @@ function binaryValue(node: SyntaxNode, depth: number): bigint | undefined {
     case '>=':
       return BigInt(left >= right);
     case '&&':
-      return BigInt(Boolean(left && right));
     case '||':
-      return BigInt(Boolean(left || right));
+      return BigInt(Boolean(right));
     default:
       return undefined;
   }
 }
 
-function literalBoolean(condition: SyntaxNode): boolean | undefined {
-  const value = literalValue(condition);
+function literalBoolean(condition: SyntaxNode, allowNames = false): boolean | undefined {
+  const value = literalValue(condition, 0, allowNames);
   // A converted constant expression cannot narrow to bool.
   if (value === 0n) return false;
   if (value === 1n) return true;
@@ -146,5 +191,5 @@ export function hasExplicitSpecifier(node: SyntaxNode): boolean | undefined {
   const condition = specifier.namedChildren.find((child) => !child.isExtra);
   if (!condition) return true;
   // A general constant expression needs the declaration's compilation context.
-  return literalBoolean(condition) ?? declaredConstantBoolean(condition);
+  return literalBoolean(condition, true);
 }
