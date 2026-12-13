@@ -84,15 +84,27 @@ export function directMethods(typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] 
   return out;
 }
 
-/**
- * A named annotation argument contributes a route only when its member key is `path` or `value`; a
- * positional argument (no key node) always qualifies. Drops Spring's non-route string attributes
- * (`produces`, `consumes`, `headers`, `name`, `params`) that would otherwise be mis-read as routes.
- */
-export function isRouteMemberKey(keyNode: Parser.SyntaxNode | undefined): boolean {
+function isPathArgument(keyNode: Parser.SyntaxNode | undefined): boolean {
   if (!keyNode) return true;
   const key = memberKeyName(keyNode);
   return key === 'path' || key === 'value';
+}
+
+// A query matches each element of a method path array. Select a single
+// agreeing alias once per argument list, including for the inherited view.
+const methodPathKeys = new WeakMap<Parser.SyntaxNode, number | null>();
+
+export function isRouteMemberKey(keyNode: Parser.SyntaxNode | undefined): boolean {
+  if (!keyNode) return true;
+  if (!isPathArgument(keyNode)) return false;
+  const args = keyNode.parent?.parent;
+  if (!args || args.namedChildCount < 2) return true;
+  let selected = methodPathKeys.get(args);
+  if (selected === undefined) {
+    selected = readMappingMembers(args, false)?.keyId ?? null;
+    methodPathKeys.set(args, selected);
+  }
+  return selected === keyNode.id;
 }
 
 export function annotationName(node: Parser.SyntaxNode): string {
@@ -154,19 +166,29 @@ function readPrefixArms(value: Parser.SyntaxNode): PrefixArms | undefined {
 
 function readMemberPrefixes(annotation: Parser.SyntaxNode, feign: boolean): PrefixArms | undefined {
   const args = annotation.childForFieldName('arguments');
+  return args ? readMappingMembers(args, feign)?.prefix : undefined;
+}
+
+function readMappingMembers(args: Parser.SyntaxNode, feign: boolean) {
   let result: PrefixArms | undefined;
+  let keyId: number | undefined;
   let onlyArrays = true;
-  for (const child of args?.namedChildren ?? []) {
+  for (const child of args.namedChildren) {
     if (child.isExtra) continue;
     const key = child.childForFieldName('key') ?? undefined;
-    if (feign ? !key || memberKeyName(key) !== 'path' : !isRouteMemberKey(key)) continue;
+    if (feign ? !key || memberKeyName(key) !== 'path' : !isPathArgument(key)) continue;
     const arms = readPrefixArms(child.childForFieldName('value') ?? child);
     if (!arms) continue;
-    if (result && !sameAliasValue(result, arms)) return unread;
+    if (result && !sameAliasValue(result, arms)) return { prefix: unread, keyId: null };
+    keyId ??= key?.id;
     onlyArrays &&= arms.fromArray;
     result = arms;
   }
-  return result && { ...result, fromArray: onlyArrays, paths: [...new Set(result.paths)] };
+  if (!result) return undefined;
+  return {
+    keyId,
+    prefix: { ...result, fromArray: onlyArrays, paths: [...new Set(result.paths)] },
+  };
 }
 
 function sameAliasValue(left: PrefixArms, right: PrefixArms): boolean {
@@ -185,7 +207,8 @@ export function annotationHasRouteMember(annotation: Parser.SyntaxNode): boolean
     args?.namedChildren.some((child) => {
       if (child.isExtra) return false;
       const key = child.childForFieldName('key') ?? undefined;
-      if (!isRouteMemberKey(key)) return false;
+      // Conflicting aliases still claim the path. Suppress the root fallback.
+      if (!isPathArgument(key)) return false;
       const value = child.childForFieldName('value') ?? child;
       return (
         value.type !== 'element_value_array_initializer' ||

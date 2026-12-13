@@ -939,8 +939,8 @@ class AnnotationScope {
   /**
    * The types of the file that the simple name `name`, written in a supertype clause of `from`,
    * denotes (JLS 6.4.1, 6.5.5): a member type of an enclosing type, declared or inherited, nearest
-   * first; then a single-type import (a single static import too); then a top-level type of the
-   * file; then the member types that an import on demand of a type of the file brings in. A name
+   * first, then a single-type import, a top-level type of the file, a statically imported
+   * member type, or a member type brought in by an import on demand. A name
    * that leads to a type the file does not declare has no types here.
    */
   private typesInScope(
@@ -956,15 +956,17 @@ class AnnotationScope {
     }
     this.imports ??= readImports(this.root);
     const imports = this.imports;
-    const imported = [
-      imports.single.get(name) ?? [],
-      ...(imports.staticNames.get(name) ?? []),
-    ].flat();
-    if (imported.length > 0) {
-      return imported.flatMap((target) => this.typesOfOwnPackage(target.split('.'), seen) ?? []);
-    }
+    const single = imports.single.get(name);
+    if (single) return this.typesOfOwnPackage(single.split('.'), seen) ?? [];
+    // A static import of a member type with the same name as a top-level
+    // declaration is a compile error (JLS 7.5.3). A valid import here can
+    // only add values or methods, even when its owner is in another file.
     const topLevel = (this.declaredTypes().get(name) ?? []).filter((t) => t.parent === this.root);
     if (topLevel.length > 0) return topLevel;
+    const statics = imports.staticNames.get(name);
+    if (statics?.length) {
+      return statics.flatMap((target) => this.typesOfOwnPackage(target.split('.'), seen) ?? []);
+    }
     return [...imports.onDemand, ...imports.staticOnDemand].flatMap((target) =>
       (this.typesOfOwnPackage(target.split('.'), seen) ?? []).flatMap((type) =>
         this.memberTypesNamed(type, name, seen),

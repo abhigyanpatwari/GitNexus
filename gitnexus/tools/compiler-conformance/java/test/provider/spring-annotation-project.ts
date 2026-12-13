@@ -27,6 +27,16 @@ const web = 'org.springframework.web.bind.annotation';
 const java = 'app/src/main/java/';
 const kt = 'app/src/main/kotlin/';
 const files: Record<string, string> = {
+  [java + 'fields/Values.java']: `package fields;
+public class Values { public static final String Base = "unused"; }`,
+  [java + 'holders/Child.java']: `package holders;
+import static fields.Values.Base;
+import ${web}.*;
+class Base { @interface GetMapping { String value(); } }
+@RestController class Child extends Base {
+  @GetMapping("/foreign-inherited") void hidden() {}
+  @${web}.GetMapping("/field-control") void keep() {}
+}`,
   [java + 'regex/Paths.java']: String.raw`package regex;
 import ${web}.*;
 @RestController @RequestMapping("/user/{id:\\d+}") class Paths {
@@ -346,6 +356,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/currency-control',
     '/explicit',
     '/field',
+    '/field-control',
     '/import-control',
     '/import-line',
     '/independent',
@@ -419,6 +430,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/wild-independent', java + 'wild/Foreign.java'],
       ['/explicit', java + 'sibling/Explicit.java'],
       ['/field', java + 'app/JavaApi.java'],
+      ['/field-control', java + 'holders/Child.java'],
       ['/isolated', java + 'isolated/Api.java'],
       ['/independent', java + 'escaped/ForeignPrefix.java'],
       ['/inherited', java + 'app/Implementor.java'],

@@ -643,13 +643,7 @@ interface OrderClient {
     ).toEqual(['GET /api/v1/orders']);
   });
 
-  it('drops a @FeignClient consumer whose interface prefix is a CONSTANT', async () => {
-    // In tree-sitter-kotlin an `interface` is a `class_declaration`, so the
-    // suppression rule reaches a Feign interface too — and it must, for the same
-    // reason it reaches a controller: the prefix is not knowable here, so the
-    // alternative is publishing the remote call at `/orders` when the service is
-    // really called at `/api/v1/orders`. A dropped consumer edge is a missing
-    // fact; a wrong URL is a false edge.
+  it('rejects a type-level MVC prefix on a Feign client whether constant or literal', async () => {
     const files = {
       [CONSTS]: CONSTS_SRC,
       [CLIENT]: `package com.example.app.client
@@ -665,13 +659,10 @@ interface OrderClient {
 `,
     };
     expect(await consumers(files)).toEqual([]);
-    // Control: the identical interface with a LITERAL client prefix is still detected, so the
-    // empty result above is the suppression rule and not a blind spot in Feign detection itself.
-    // The method mapping of the interface is the literal `"/orders"` (not `ApiPaths.ORDERS`, which
-    // already carries the prefix), so the client requests the client path joined to it, once.
     const clientPath = '/api/v1';
-    const methodPath = /@GetMapping\("([^"]*)"\)/.exec(files[CLIENT])?.[1];
-    expect(methodPath).toBe('/orders');
+    const literal = files[CLIENT].replace('ApiPaths.BASE', `"${clientPath}"`);
+    expect(await consumers({ ...files, [CLIENT]: literal })).toEqual([]);
+    // Moving the prefix to the Feign client itself gives a valid client mapping.
     expect(
       await consumers({
         ...files,
@@ -680,7 +671,7 @@ interface OrderClient {
           `@FeignClient(name = "orders", path = "${clientPath}")`,
         ),
       }),
-    ).toEqual([`GET ${clientPath}${methodPath}`]);
+    ).toEqual([`GET ${clientPath}/orders`]);
   });
 
   it('drops a @FeignClient consumer whose `path` argument is a CONSTANT', async () => {

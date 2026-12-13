@@ -205,6 +205,49 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
     ],
     ['a call is no path', '@GetMapping(foo()) String m() { return ""; }', [], []],
     [
+      'conflicting method aliases do not fall back to the controller root',
+      '@GetMapping(path = "/a", value = "/b") String m() { return ""; }',
+      [],
+      [],
+    ],
+    [
+      'alias arrays must agree in order',
+      '@RequestMapping(value = {"/a", "/b"}, path = {"/b", "/a"}) String m() { return ""; }',
+      [],
+      [],
+    ],
+    [
+      'equal scalar and singleton aliases map once',
+      '@GetMapping(value = {"/a"}, produces = "text/plain", path = "/a") String m() { return ""; }',
+      ['GET /a'],
+      ['GET /a'],
+    ],
+    [
+      'an explicit empty array leaves the other alias in effect',
+      '@GetMapping(path = {}, value = "/a") String m() { return ""; }',
+      ['GET /a'],
+      ['GET /a'],
+    ],
+    [
+      'a blank path is an explicit arm and conflicts with a different value',
+      '@GetMapping(value = "/a", path = "") String m() { return ""; }',
+      [],
+      [],
+    ],
+    [
+      'equal constant arms retain one deferred reference',
+      '@GetMapping(path = {P.B}, value = P.B) String m() { return ""; }',
+      ['GET '],
+      [],
+      'P.B',
+    ],
+    [
+      'a constant and literal do not prove agreement',
+      '@GetMapping(path = P.B, value = "/b") String m() { return ""; }',
+      [],
+      [],
+    ],
+    [
       'an array keeps its literals and defers its constants',
       '@GetMapping({"/a", P.B, "/c"}) String m() { return ""; }',
       ['GET ', 'GET /a', 'GET /c'],
@@ -380,6 +423,21 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     'package com.example;\npublic class P { public static final String X = "/x"; public static final String E = ""; }';
   const CTL = (mapping: string, method: string) =>
     `package com.example;\nimport com.example.P;\n${HEAD}@RestController ${mapping} class A { ${method} }`;
+
+  it('checks aliases before publishing any method path in a group scan', async () => {
+    const source = CTL(
+      '@RequestMapping("/api")',
+      `@GetMapping(value = "/a", path = "/b") void bad() {}
+       @GetMapping(path = "", value = "/wrong") void blank() {}
+       @GetMapping(value = {}, path = "/ok") void keep() {}
+       @GetMapping(value = {"/one", "/two"}, path = {"/one", "/two"}) void equal() {}`,
+    );
+    assert.deepEqual(await scan({ [SRC_A]: source }), [
+      'provider spring GET /api/ok',
+      'provider spring GET /api/one',
+      'provider spring GET /api/two',
+    ]);
+  });
 
   // The control for `kotlin-route-prefix-unreadable.test.ts`: a class-level path that needs the
   // application's own resolution gives no route, and an array publishes its readable arms only.
