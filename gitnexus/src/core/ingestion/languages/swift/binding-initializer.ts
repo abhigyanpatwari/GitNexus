@@ -76,12 +76,9 @@ function localPropertyBinding(
 ): Binding {
   // Each comma-separated pattern owns its own annotation and initializer.
   const next = adjacentToken(pattern, 'nextSibling');
-  const type =
-    next?.type === 'type_annotation'
-      ? written(next.childForFieldName('name'))
-      : next?.type === '='
-        ? swiftInitializerType(adjacentToken(next, 'nextSibling'))
-        : undefined;
+  let type: WrittenType | undefined;
+  if (next?.type === 'type_annotation') type = written(next.childForFieldName('name'));
+  else if (next?.type === '=') type = swiftInitializerType(adjacentToken(next, 'nextSibling'));
   return { type: tupleLocalType(pattern, identifier, type), scope };
 }
 
@@ -100,7 +97,10 @@ const blockDeclarations = new WeakMap<
 
 function declarationsIn(scope: SyntaxNode): Map<string, LocalDeclaration[]> {
   let blocks = blockDeclarations.get(scope.tree);
-  if (!blocks) blockDeclarations.set(scope.tree, (blocks = new Map()));
+  if (!blocks) {
+    blocks = new Map();
+    blockDeclarations.set(scope.tree, blocks);
+  }
   const cached = blocks.get(scope.id);
   if (cached) return cached;
   const declarations = new Map<string, LocalDeclaration[]>();
@@ -109,19 +109,22 @@ function declarationsIn(scope: SyntaxNode): Map<string, LocalDeclaration[]> {
     entries.push({ end, read });
     declarations.set(id.text, entries);
   };
+  const addProperty = (statement: SyntaxNode) => {
+    const patterns = statement.childrenForFieldName('name');
+    for (const [i, pattern] of patterns.entries()) {
+      const end = patterns[i + 1]?.startIndex ?? statement.endIndex;
+      for (const id of pattern.descendantsOfType('simple_identifier')) {
+        if (declaredName(id)) add(id, end, () => localPropertyBinding(pattern, id, scope));
+      }
+    }
+  };
   for (const statement of scope.namedChildren) {
     if (statement.type === 'guard_statement') {
       for (const bound of statement.childrenForFieldName('bound_identifier')) {
         add(bound, statement.endIndex, () => ({ type: conditionBindingType(bound), scope }));
       }
     } else if (statement.type === 'property_declaration') {
-      const patterns = statement.childrenForFieldName('name');
-      for (const [i, pattern] of patterns.entries()) {
-        const end = patterns[i + 1]?.startIndex ?? statement.endIndex;
-        for (const id of pattern.descendantsOfType('simple_identifier')) {
-          if (declaredName(id)) add(id, end, () => localPropertyBinding(pattern, id, scope));
-        }
-      }
+      addProperty(statement);
     }
   }
   blocks.set(scope.id, declarations);
@@ -136,7 +139,9 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
   if (!entries) return undefined;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    if (entry.end <= node.startIndex) return (entry.binding ??= entry.read());
+    if (entry.end > node.startIndex) continue;
+    entry.binding ??= entry.read();
+    return entry.binding;
   }
   return undefined;
 }

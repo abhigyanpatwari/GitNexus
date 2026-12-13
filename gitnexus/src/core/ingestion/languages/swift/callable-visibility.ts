@@ -14,13 +14,13 @@ export function swiftCallableAccess(
   const access = swiftMemberAccessOf(indexes, candidate);
   if (access === undefined) return undefined;
   if (access === 'private' || access === 'fileprivate') return false;
-  const visibility =
-    access === 'package'
-      ? 'package'
-      : access === 'public' || access === 'open'
-        ? 'imported'
-        : 'module';
-  return swiftCanAccessFile(callerFile, candidate.filePath, indexes, visibility);
+  const visibility = access === 'public' || access === 'open' ? 'imported' : 'module';
+  return swiftCanAccessFile(
+    callerFile,
+    candidate.filePath,
+    indexes,
+    access === 'package' ? 'package' : visibility,
+  );
 }
 
 export function swiftIsCallableVisibleFromCaller(ctx: {

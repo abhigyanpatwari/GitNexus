@@ -69,12 +69,12 @@ export async function loadSwiftWorkspaceConfig(
       const sources = filter?.sources?.map((rel) => rebase(dir, rel));
       const excluded = filter?.exclude?.map((rel) => rebase(dir, rel));
       modules.push({
-        key: dir === '' ? '.' : dir,
+        key: dir || '.',
         name: swiftC99ModuleName(name),
         dir,
         importable,
         ...(config.origin === 'package.swift' && declared.has(name)
-          ? { packageRoot: packageDir === '' ? '.' : packageDir }
+          ? { packageRoot: packageDir || '.' }
           : {}),
         ...(sources !== undefined ? { sources: sources.filter(isPath) } : {}),
         ...(excluded !== undefined ? { excluded: excluded.filter(isPath) } : {}),

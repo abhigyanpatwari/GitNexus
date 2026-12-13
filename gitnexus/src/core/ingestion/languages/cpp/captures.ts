@@ -43,7 +43,11 @@ import {
   type CppImplicitObjectFacts,
   type CppMethodObject,
 } from './implicit-object.js';
-import { captureCppCtadFacts, inferLocalCppCtadTemplateArguments } from './ctad.js';
+import {
+  captureCppCtadFacts,
+  formatMemberOrParamSpelling,
+  inferLocalCppCtadTemplateArguments,
+} from './ctad.js';
 import { CPP_BRACED_INIT_TYPE_PREFIX } from './conversion-rank.js';
 import {
   attachCppUsingClaims,
@@ -2243,79 +2247,50 @@ function formatDeclarationNodeTypeSpelling(
 ): string {
   const typeNode = declOrParam.childForFieldName('type');
   if (typeNode === null || typeNode.type === 'placeholder_type_specifier') return '';
-  const quals: string[] = [];
-  for (let i = 0; i < declOrParam.childCount; i++) {
-    const c = declOrParam.child(i);
-    if (c !== null && c.type === 'type_qualifier') {
-      const q = c.text.trim();
-      if (q === 'const' || q === 'volatile') quals.push(q);
-    }
-  }
   const nameOrWrapper =
     declarator.type === 'init_declarator' ? declarator.childForFieldName('declarator') : declarator;
-  let suffix = '';
-  let cur = nameOrWrapper;
-  let hops = 8;
-  while (cur !== null && hops-- > 0) {
-    if (cur.type === 'identifier') break;
-    if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
-      let ptr = '*';
-      for (let i = 0; i < cur.childCount; i++) {
-        const c = cur.child(i);
-        if (c !== null && c.type === 'type_qualifier') ptr += ` ${c.text.trim()}`;
-      }
-      suffix = `${ptr}${suffix}`;
-      cur = cur.childForFieldName('declarator') ?? cur.namedChild(cur.namedChildCount - 1);
-      continue;
-    }
-    if (cur.type === 'reference_declarator' || cur.type === 'abstract_reference_declarator') {
-      const refTok = cur.text.trim().startsWith('&&') ? '&&' : '&';
-      suffix = `${refTok}${suffix}`;
-      cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
-      continue;
-    }
-    break;
-  }
-  const prefix = quals.length > 0 ? `${quals.join(' ')} ` : '';
-  return `${prefix}${typeNode.text.trim()}${suffix}`.trim();
+  // A local reference keeps pointer and reference wrappers but omits array bounds.
+  return formatMemberOrParamSpelling(declOrParam, typeNode, nameOrWrapper, false);
+}
+
+const TEMPLATE_CLASS_CONTAINERS = new Set([
+  'translation_unit',
+  'namespace_definition',
+  'declaration_list',
+  'template_declaration',
+  'class_specifier',
+  'struct_specifier',
+  'field_declaration_list',
+]);
+
+function templateClassName(node: SyntaxNode): string {
+  if (node.type !== 'template_declaration') return '';
+  const cls = findChildOfType(node, ['class_specifier', 'struct_specifier']);
+  if (cls === null) return '';
+  const name = getTypeIdentifierName(cls);
+  const lt = name.indexOf('<');
+  return (lt >= 0 ? name.slice(0, lt) : name).trim();
 }
 
 function knownTemplateClassNames(node: SyntaxNode): ReadonlySet<string> {
-  if (fileLookupIndex.templateClassNames === null) {
-    let root: SyntaxNode = node;
-    while (root.parent !== null) root = root.parent;
-    const names = new Set<string>();
-    const stack: SyntaxNode[] = [root];
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      if (cur === undefined) continue;
-      if (cur.type === 'template_declaration') {
-        const cls = findChildOfType(cur, ['class_specifier', 'struct_specifier']);
-        if (cls !== null) {
-          const n = getTypeIdentifierName(cls);
-          const lt = n.indexOf('<');
-          const simple = (lt >= 0 ? n.slice(0, lt) : n).trim();
-          if (simple.length > 0) names.add(simple);
-        }
-      }
-      if (
-        cur.type === 'translation_unit' ||
-        cur.type === 'namespace_definition' ||
-        cur.type === 'declaration_list' ||
-        cur.type === 'template_declaration' ||
-        cur.type === 'class_specifier' ||
-        cur.type === 'struct_specifier' ||
-        cur.type === 'field_declaration_list'
-      ) {
-        for (let i = 0; i < cur.namedChildCount; i++) {
-          const c = cur.namedChild(i);
-          if (c !== null) stack.push(c);
-        }
-      }
+  if (fileLookupIndex.templateClassNames !== null) return fileLookupIndex.templateClassNames;
+  let root: SyntaxNode = node;
+  while (root.parent !== null) root = root.parent;
+  const names = new Set<string>();
+  const stack: SyntaxNode[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined) continue;
+    const name = templateClassName(cur);
+    if (name) names.add(name);
+    if (!TEMPLATE_CLASS_CONTAINERS.has(cur.type)) continue;
+    for (let i = 0; i < cur.namedChildCount; i++) {
+      const c = cur.namedChild(i);
+      if (c !== null) stack.push(c);
     }
-    fileLookupIndex.templateClassNames = names;
   }
-  return fileLookupIndex.templateClassNames;
+  fileLookupIndex.templateClassNames = names;
+  return names;
 }
 
 function functionDeclaratorOf(fnNode: SyntaxNode): SyntaxNode | null {

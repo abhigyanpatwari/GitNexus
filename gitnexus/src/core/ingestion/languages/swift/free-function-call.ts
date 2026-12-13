@@ -1,4 +1,9 @@
-import { makeScopeId, type ReferenceSite, type SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ReferenceSite,
+  type Scope,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
@@ -6,40 +11,30 @@ import { lookupBindingsAt } from '../../scope-resolution/scope/walkers.js';
 import { swiftArgumentLabels, swiftLabelsMatch } from './overload-labels.js';
 import { swiftCallableAccess } from './callable-visibility.js';
 
-/** Narrow free functions at the selected lexical tier, before receiver-blind fallback. */
-export function resolveSwiftFreeFunctionCall(
-  site: ReferenceSite,
+function swiftFreeFunctionCandidates(
+  caller: Scope,
+  name: string,
   indexes: ScopeResolutionIndexes,
-): ReceiverMemberResolution | undefined {
-  const caller = indexes.scopeTree.getScope(site.inScope);
-  if (caller === undefined) return undefined;
-  const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
-  if (labels === undefined) return undefined;
+): readonly SymbolDefinition[] | undefined {
   let scope = caller;
-  let candidates: readonly SymbolDefinition[] | undefined;
   while (scope.kind !== 'Module') {
     // Preserve implicit-self lookup and lexical value/parameter shadowing.
     if (scope.kind === 'Class') return undefined;
-    const local = scope.bindings.get(site.name);
-    if (local !== undefined) {
-      candidates = local.map(({ def }) => def);
-      break;
-    }
-    if (scope.lexicalNames?.has(site.name) || scope.typeBindings.has(site.name)) return undefined;
+    const local = scope.bindings.get(name);
+    if (local !== undefined) return local.map(({ def }) => def);
+    if (scope.lexicalNames?.has(name) || scope.typeBindings.has(name)) return undefined;
     const parent = scope.parent === null ? undefined : indexes.scopeTree.getScope(scope.parent);
     if (parent === undefined) return undefined;
     scope = parent;
   }
   if (
-    scope.kind === 'Module' &&
-    scope.bindings
-      .get(site.name)
-      ?.some(({ def }) => def.type !== 'Function' && def.type !== 'Method')
-  )
+    scope.bindings.get(name)?.some(({ def }) => def.type !== 'Function' && def.type !== 'Method')
+  ) {
     return undefined;
+  }
   // The finalized file bucket also contains nested locals. Only declarations
   // whose function scope is directly under Module belong in the module tier.
-  candidates ??= lookupBindingsAt(scope.id, site.name, indexes)
+  return lookupBindingsAt(scope.id, name, indexes)
     .map(({ def }) => def)
     .filter((def) => {
       const range = def.declarationRange;
@@ -53,7 +48,20 @@ export function resolveSwiftFreeFunctionCall(
         indexes.scopeTree.getScope(declaration.parent)?.kind === 'Module'
       );
     });
+}
+
+/** Narrow free functions at the selected lexical tier, before receiver-blind fallback. */
+export function resolveSwiftFreeFunctionCall(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  const caller = indexes.scopeTree.getScope(site.inScope);
+  if (caller === undefined) return undefined;
+  const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
+  if (labels === undefined) return undefined;
+  const candidates = swiftFreeFunctionCandidates(caller, site.name, indexes);
   if (
+    candidates === undefined ||
     candidates.length === 0 ||
     candidates.some(
       (def) =>

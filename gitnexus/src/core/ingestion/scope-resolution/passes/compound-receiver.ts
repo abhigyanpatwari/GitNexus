@@ -752,30 +752,27 @@ function classOfReturnType(
     lookup,
     options.namespaceMemberVisible,
   );
-  const def =
-    qualified === undefined
-      ? options.matchTemplateSpecializations !== undefined && retType.rawName.includes('<')
-        ? resolveClassBindingForName(
-            retType.declaredAtScope,
-            retType.rawName,
-            scopes,
-            undefined,
-            lookup,
-          )
-        : (findClassBindingInScope(retType.declaredAtScope, retType.rawName, scopes, undefined, {
-            position: retType.lookupPosition,
-            purpose: retType.lookupPurpose ?? 'type',
-            onNameFallback: options.onNameFallback,
-          }) ??
-          (options.qualifiedTypeSpellings === true
-            ? resolveQualifiedClassSpelling(
-                retType.declaredAtScope,
-                retType.rawName,
-                scopes,
-                lookup,
-              )
-            : undefined))
-      : (qualified ?? undefined);
+  let def: SymbolDefinition | undefined;
+  if (qualified !== undefined) {
+    def = qualified ?? undefined;
+  } else if (options.matchTemplateSpecializations !== undefined && retType.rawName.includes('<')) {
+    def = resolveClassBindingForName(
+      retType.declaredAtScope,
+      retType.rawName,
+      scopes,
+      undefined,
+      lookup,
+    );
+  } else {
+    def = findClassBindingInScope(retType.declaredAtScope, retType.rawName, scopes, undefined, {
+      position: retType.lookupPosition,
+      purpose: retType.lookupPurpose ?? 'type',
+      onNameFallback: options.onNameFallback,
+    });
+    if (def === undefined && options.qualifiedTypeSpellings === true) {
+      def = resolveQualifiedClassSpelling(retType.declaredAtScope, retType.rawName, scopes, lookup);
+    }
+  }
   const record = options.recordReceiverType;
   if (def === undefined || record === undefined) return def;
   return noteReceiverType(record, erasedTypeApplication(retType) ?? retType.rawName, def);

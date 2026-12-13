@@ -3346,7 +3346,7 @@ impl Row {
     pub fn render(&self) -> String { String::new() }
 }
 `,
-    'src/main.rs': `macro_rules! g_printerr { ($($tokens:tt)*) => { std::eprintln!($($tokens)*) } }
+    'src/main.rs': String.raw`macro_rules! g_printerr { ($($tokens:tt)*) => { std::eprintln!($($tokens)*) } }
 macro_rules! items { ($($tokens:tt)*) => {{}} }
 macro_rules! custom { ($($tokens:tt)*) => {{}} }
 mod utils;
@@ -3363,7 +3363,7 @@ fn in_println() { println!("{}", gettext_f("a")); }
 fn in_vec() -> Vec<String> { vec![gettext_f("a")] }
 fn in_assert() { assert!(probe()); }
 fn in_matches() -> bool { matches!(probe(), true) }
-fn in_third_party() { g_printerr!("{}\\n", gettext_f("a")); }
+fn in_third_party() { g_printerr!("{}\n", gettext_f("a")); }
 fn in_nested() { eprintln!("{}", format!("{}", gettext_f("a"))); }
 fn in_scoped() { std::println!("{}", utils::gettext_f("a")); }
 
@@ -3382,18 +3382,17 @@ fn main() {}
     const gettext = 'Function:src/utils.rs:gettext_f';
     const probe = 'Function:src/utils.rs:probe';
     const render = 'Function:src/utils.rs:Row.render#0';
-    expect(calls.sort()).toEqual(
-      [
-        `in_assert → ${probe}`,
-        `in_matches → ${probe}`,
-        `in_nested → ${gettext}`,
-        `in_println → ${gettext}`,
-        `in_scoped → ${gettext}`,
-        `in_third_party → ${gettext}`,
-        `in_vec → ${gettext}`,
-        `via_field → ${render}`,
-        `via_param → ${render}`,
-      ].sort(),
-    );
+    calls.sort(compareCodeUnits);
+    expect(calls).toEqual([
+      `in_assert → ${probe}`,
+      `in_matches → ${probe}`,
+      `in_nested → ${gettext}`,
+      `in_println → ${gettext}`,
+      `in_scoped → ${gettext}`,
+      `in_third_party → ${gettext}`,
+      `in_vec → ${gettext}`,
+      `via_field → ${render}`,
+      `via_param → ${render}`,
+    ]);
   });
 });

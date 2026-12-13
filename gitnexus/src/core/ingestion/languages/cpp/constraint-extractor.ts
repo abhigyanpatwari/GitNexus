@@ -411,6 +411,12 @@ function parseAtomicTemplate(t: SyntaxNode): ConstraintExpr {
   return { kind: 'atomic', name, args };
 }
 
+const DEDUCTION_PARAMETER_TYPES = new Set([
+  'parameter_declaration',
+  'optional_parameter_declaration',
+  'variadic_parameter_declaration',
+]);
+
 /**
  * Scan the function's parameter list to record unique one-level deduction
  * paths (`[temp.deduct.call]`, issue #1896):
@@ -433,11 +439,8 @@ function buildParamDeductions(
 } {
   const paramArgIndex: { [paramName: string]: number } = {};
   const paramUnwraps: { [paramName: string]: CppTemplateParamUnwrap } = {};
-  if (funcDeclarator === null || templateParams.length === 0) {
-    return { paramArgIndex, paramUnwraps };
-  }
-  const paramList = funcDeclarator.childForFieldName('parameters');
-  if (paramList === null) return { paramArgIndex, paramUnwraps };
+  const paramList = funcDeclarator?.childForFieldName('parameters');
+  if (!paramList || templateParams.length === 0) return { paramArgIndex, paramUnwraps };
 
   const templateSet = new Set(templateParams);
   const occurrences = new Map<string, number>();
@@ -446,22 +449,15 @@ function buildParamDeductions(
   let argIdx = 0;
   for (let i = 0; i < paramList.childCount; i++) {
     const p = paramList.child(i);
-    if (p === null) continue;
-    if (
-      p.type !== 'parameter_declaration' &&
-      p.type !== 'optional_parameter_declaration' &&
-      p.type !== 'variadic_parameter_declaration'
-    ) {
-      continue;
-    }
-    const typeNode = p.childForFieldName('type');
-    if (typeNode !== null) {
-      countTemplateParamOccurrences(typeNode, templateSet, occurrences);
-      if (p.type !== 'variadic_parameter_declaration') {
-        extractOneLevelDeductionsFromParameter(p, typeNode, argIdx, templateSet, candidates);
-      }
-    }
+    if (!p || !DEDUCTION_PARAMETER_TYPES.has(p.type)) continue;
+    const index = argIdx;
     argIdx++;
+    const typeNode = p.childForFieldName('type');
+    if (typeNode === null) continue;
+    countTemplateParamOccurrences(typeNode, templateSet, occurrences);
+    if (p.type !== 'variadic_parameter_declaration') {
+      extractOneLevelDeductionsFromParameter(p, typeNode, index, templateSet, candidates);
+    }
   }
 
   for (const tname of templateParams) {
@@ -493,6 +489,39 @@ function countTemplateParamOccurrences(
   }
 }
 
+function deducibleCoreType(
+  typeNode: SyntaxNode,
+  templateSet: ReadonlySet<string>,
+): SyntaxNode | null {
+  // Unwrap namespace-qualified type (`std::vector<T>`) only when the qualifier
+  // scope itself contains no template parameter; `typename T::value_type` and
+  // `Box<T>::iterator` are ISO `[temp.deduct.type]/5` non-deduced contexts.
+  let coreType = typeNode;
+  while (coreType.type === 'qualified_identifier') {
+    const scope = coreType.childForFieldName('scope');
+    if (scope !== null && subtreeContainsTemplateParam(scope, templateSet)) return null;
+    const name = coreType.childForFieldName('name');
+    if (name === null) return null;
+    coreType = name;
+  }
+  return coreType;
+}
+
+function bareTemplateArgument(
+  node: SyntaxNode,
+  templateSet: ReadonlySet<string>,
+): string | undefined {
+  if (
+    node.type !== 'type_descriptor' ||
+    childOfType(node, 'type_qualifier') !== null ||
+    node.childForFieldName('declarator') !== null
+  )
+    return undefined;
+  const type = node.childForFieldName('type');
+  if (type?.type !== 'type_identifier' || !templateSet.has(type.text)) return undefined;
+  return type.text;
+}
+
 function extractOneLevelDeductionsFromParameter(
   paramNode: SyntaxNode,
   typeNode: SyntaxNode,
@@ -503,17 +532,8 @@ function extractOneLevelDeductionsFromParameter(
   const declShape = inspectParameterDeclarator(paramNode);
   if (declShape === null) return;
 
-  // Unwrap namespace-qualified type (`std::vector<T>`) only when the qualifier
-  // scope itself contains no template parameter; `typename T::value_type` and
-  // `Box<T>::iterator` are ISO `[temp.deduct.type]/5` non-deduced contexts.
-  let coreType = typeNode;
-  while (coreType.type === 'qualified_identifier') {
-    const scope = coreType.childForFieldName('scope');
-    if (scope !== null && subtreeContainsTemplateParam(scope, templateSet)) return;
-    const name = coreType.childForFieldName('name');
-    if (name === null) return;
-    coreType = name;
-  }
+  const coreType = deducibleCoreType(typeNode, templateSet);
+  if (coreType === null) return;
 
   if (coreType.type === 'type_identifier' && templateSet.has(coreType.text)) {
     const tname = coreType.text;
@@ -537,42 +557,36 @@ function extractOneLevelDeductionsFromParameter(
     return;
   }
 
-  if (coreType.type === 'template_type') {
-    const nameNode = coreType.childForFieldName('name');
-    const argList =
-      coreType.childForFieldName('arguments') ?? childOfType(coreType, 'template_argument_list');
-    if (nameNode === null || argList === null) return;
-    const containerBase = stripQualifiedPrefix(nameNode.text.trim());
-    if (containerBase === '') return;
+  if (coreType.type !== 'template_type') return;
+  recordContainerDeductions(coreType, declShape.pointerDepth, argIdx, templateSet, out);
+}
 
-    let slotIdx = 0;
-    for (let i = 0; i < argList.namedChildCount; i++) {
-      const argDesc = argList.namedChild(i);
-      if (argDesc === null) continue;
-      if (argDesc.type === 'type_descriptor') {
-        const hasQual = childOfType(argDesc, 'type_qualifier') !== null;
-        const hasDeclarator = argDesc.childForFieldName('declarator') !== null;
-        const innerType = argDesc.childForFieldName('type');
-        if (
-          !hasQual &&
-          !hasDeclarator &&
-          innerType !== null &&
-          innerType.type === 'type_identifier' &&
-          templateSet.has(innerType.text)
-        ) {
-          out.set(innerType.text, {
-            argIdx,
-            unwrap: {
-              kind: 'template-arg',
-              containerBase,
-              argIndex: slotIdx,
-              pointerDepth: declShape.pointerDepth,
-            },
-          });
-        }
-      }
-      slotIdx++;
+function recordContainerDeductions(
+  coreType: SyntaxNode,
+  pointerDepth: number,
+  argIdx: number,
+  templateSet: ReadonlySet<string>,
+  out: Map<string, { argIdx: number; unwrap?: CppTemplateParamUnwrap }>,
+): void {
+  const nameNode = coreType.childForFieldName('name');
+  const argList =
+    coreType.childForFieldName('arguments') ?? childOfType(coreType, 'template_argument_list');
+  if (nameNode === null || argList === null) return;
+  const containerBase = stripQualifiedPrefix(nameNode.text.trim());
+  if (containerBase === '') return;
+
+  let slotIdx = 0;
+  for (let i = 0; i < argList.namedChildCount; i++) {
+    const argDesc = argList.namedChild(i);
+    if (argDesc === null) continue;
+    const name = bareTemplateArgument(argDesc, templateSet);
+    if (name !== undefined) {
+      out.set(name, {
+        argIdx,
+        unwrap: { kind: 'template-arg', containerBase, argIndex: slotIdx, pointerDepth },
+      });
     }
+    slotIdx++;
   }
 }
 
@@ -581,14 +595,10 @@ function inspectParameterDeclarator(paramNode: SyntaxNode): {
   refKind: 'none' | 'lvalue-ref' | 'rvalue-ref';
   hasCvQualifier: boolean;
 } | null {
-  let hasCvQualifier = false;
-  for (let i = 0; i < paramNode.childCount; i++) {
-    const c = paramNode.child(i);
-    if (c !== null && c.type === 'type_qualifier') {
-      const t = c.text.trim();
-      if (t === 'const' || t === 'volatile') hasCvQualifier = true;
-    }
-  }
+  const hasCvQualifier = paramNode.children.some(
+    (child) =>
+      child?.type === 'type_qualifier' && ['const', 'volatile'].includes(child.text.trim()),
+  );
 
   let pointerDepth = 0;
   let refKind: 'none' | 'lvalue-ref' | 'rvalue-ref' = 'none';

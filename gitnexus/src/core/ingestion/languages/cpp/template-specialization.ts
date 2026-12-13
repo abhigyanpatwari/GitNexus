@@ -139,21 +139,7 @@ function parseDeclaratorTerm(
   }
 
   // Array declarator suffix (`T[N]` or `T[]`) outside angle brackets.
-  if (s.endsWith(']')) {
-    const openIdx = findMatchingOpenBracket(s, s.length - 1);
-    if (openIdx <= 0) return null;
-    const boundRaw = s.slice(openIdx + 1, -1).trim();
-    const element = parseDeclaratorTerm(s.slice(0, openIdx), knownParamNames);
-    if (element === null) return null;
-    if (
-      boundRaw.length > 0 &&
-      !VALID_SIMPLE_NAME_RE.test(boundRaw) &&
-      !VALID_NONTYPE_LITERAL_RE.test(boundRaw)
-    ) {
-      return null;
-    }
-    return { kind: 'array', element, bound: boundRaw.length > 0 ? boundRaw : null };
-  }
+  if (s.endsWith(']')) return parseArrayTerm(s, knownParamNames);
 
   // Pointer layer: peel trailing cv-qualifiers belonging to a top-level `*`
   // (`int * const` -> pointer(cv={const}) to `int`; `const int *` -> pointer(cv={}) to `const int`).
@@ -164,6 +150,22 @@ function parseDeclaratorTerm(
   }
 
   return parseBaseTerm(s, knownParamNames);
+}
+
+function parseArrayTerm(s: string, knownParamNames?: ReadonlySet<string>): CppTypeTerm | null {
+  const openIdx = findMatchingOpenBracket(s, s.length - 1);
+  if (openIdx <= 0) return null;
+  const boundRaw = s.slice(openIdx + 1, -1).trim();
+  const element = parseDeclaratorTerm(s.slice(0, openIdx), knownParamNames);
+  if (element === null) return null;
+  if (
+    boundRaw.length > 0 &&
+    !VALID_SIMPLE_NAME_RE.test(boundRaw) &&
+    !VALID_NONTYPE_LITERAL_RE.test(boundRaw)
+  ) {
+    return null;
+  }
+  return { kind: 'array', element, bound: boundRaw.length > 0 ? boundRaw : null };
 }
 
 function peelTrailingPointer(text: string): { rest: string; cv: ReadonlySet<CvFlag> } | null {
@@ -196,21 +198,7 @@ function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): Cpp
 
   const { qualifier, tail } = splitTopLevelQualifier(withoutLeadingScope);
   const ltIdx = findTopLevelChar(tail, '<');
-  if (ltIdx >= 0) {
-    if (!tail.endsWith('>')) return null;
-    const name = tail.slice(0, ltIdx).trim();
-    if (!VALID_SIMPLE_NAME_RE.test(name)) return null;
-    const argsRaw = splitTopLevelComma(tail.slice(ltIdx + 1, -1));
-    if (argsRaw === null) return null;
-    const args: CppTypeTerm[] = [];
-    for (const argText of argsRaw) {
-      if (argText.length === 0) continue;
-      const parsed = parseCppTypeTerm(argText, knownParamNames);
-      if (parsed === null) return null;
-      args.push(parsed);
-    }
-    return { kind: 'app', name, qualifier, args, cv };
-  }
+  if (ltIdx >= 0) return parseTemplateApplication(tail, ltIdx, qualifier, cv, knownParamNames);
 
   if (qualifier === '' && VALID_NONTYPE_LITERAL_RE.test(tail)) {
     return { kind: 'named', name: tail, qualifier: '', cv };
@@ -230,6 +218,28 @@ function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): Cpp
     return { kind: 'named', name: canonical, qualifier: '', cv };
   }
   return null;
+}
+
+function parseTemplateApplication(
+  tail: string,
+  ltIdx: number,
+  qualifier: string,
+  cv: ReadonlySet<CvFlag>,
+  knownParamNames?: ReadonlySet<string>,
+): CppTypeTerm | null {
+  if (!tail.endsWith('>')) return null;
+  const name = tail.slice(0, ltIdx).trim();
+  if (!VALID_SIMPLE_NAME_RE.test(name)) return null;
+  const argsRaw = splitTopLevelComma(tail.slice(ltIdx + 1, -1));
+  if (argsRaw === null) return null;
+  const args: CppTypeTerm[] = [];
+  for (const argText of argsRaw) {
+    if (argText.length === 0) continue;
+    const parsed = parseCppTypeTerm(argText, knownParamNames);
+    if (parsed === null) return null;
+    args.push(parsed);
+  }
+  return { kind: 'app', name, qualifier, args, cv };
 }
 
 function extractTopLevelSpecifiers(
@@ -285,6 +295,23 @@ function extractTopLevelSpecifiers(
   };
 }
 
+function squeezedTypeCore(
+  token: string,
+  keyword: CvFlag,
+  knownParamNames?: ReadonlySet<string>,
+): string | undefined {
+  if (token.length <= keyword.length) return undefined;
+  if (token.startsWith(keyword)) {
+    const rest = token.slice(keyword.length);
+    if (isPlausibleSqueezedTypeCore(rest, knownParamNames)) return rest;
+  }
+  if (token.endsWith(keyword)) {
+    const rest = token.slice(0, -keyword.length);
+    if (isPlausibleSqueezedTypeCore(rest, knownParamNames)) return rest;
+  }
+  return undefined;
+}
+
 function peelSqueezedCv(
   token: string,
   cv: Set<CvFlag>,
@@ -294,24 +321,12 @@ function peelSqueezedCv(
   for (;;) {
     let changed = false;
     for (const kw of ['const', 'volatile'] as const) {
-      if (work.startsWith(kw) && work.length > kw.length) {
-        const rest = work.slice(kw.length);
-        if (isPlausibleSqueezedTypeCore(rest, knownParamNames)) {
-          cv.add(kw);
-          work = rest;
-          changed = true;
-          break;
-        }
-      }
-      if (work.endsWith(kw) && work.length > kw.length && !work.endsWith('>')) {
-        const rest = work.slice(0, -kw.length);
-        if (isPlausibleSqueezedTypeCore(rest, knownParamNames)) {
-          cv.add(kw);
-          work = rest;
-          changed = true;
-          break;
-        }
-      }
+      const rest = squeezedTypeCore(work, kw, knownParamNames);
+      if (rest === undefined) continue;
+      cv.add(kw);
+      work = rest;
+      changed = true;
+      break;
     }
     if (!changed) break;
   }
@@ -398,8 +413,7 @@ function findMatchingOpenBracket(text: string, closeIdx: number): number {
 
 function endsOutsideAngles(text: string): boolean {
   let depth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  for (const ch of text) {
     if (ch === '<') depth++;
     else if (ch === '>' && depth > 0) depth--;
   }
@@ -408,8 +422,7 @@ function endsOutsideAngles(text: string): boolean {
 
 function hasTopLevelParens(text: string): boolean {
   let angleDepth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  for (const ch of text) {
     if (ch === '<') angleDepth++;
     else if (ch === '>' && angleDepth > 0) angleDepth--;
     else if (angleDepth === 0 && (ch === '(' || ch === ')')) return true;
@@ -534,7 +547,7 @@ export function unifyCppTypePattern(
   const pattern = parseCppTypeTerm(patternRaw, paramNames);
   const arg = parseCppTypeTerm(argRaw);
   if (pattern === null || arg === null) return false;
-  return unifyTerms(pattern, arg, paramNames, bindings, options?.adjustCallParam === true, true);
+  return unifyTerms(pattern, arg, paramNames, bindings, options?.adjustCallParam === true);
 }
 
 function unifyTerms(
@@ -543,12 +556,11 @@ function unifyTerms(
   paramNames: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
   adjustCallParam: boolean,
-  isTopLevel: boolean,
 ): boolean {
   let p = pattern;
   let a = arg;
 
-  if (adjustCallParam && isTopLevel) {
+  if (adjustCallParam) {
     // `[temp.deduct.call]/3`: unwrap argument reference before deduction.
     if (a.kind === 'lvalue-ref' || a.kind === 'rvalue-ref') a = a.target;
 
@@ -571,6 +583,29 @@ function unifyTerms(
     }
   }
 
+  return unifyTypeStructure(p, a, paramNames, bindings);
+}
+
+function unifyArrayBounds(
+  pattern: string | null,
+  arg: string | null,
+  paramNames: ReadonlySet<string>,
+  bindings: Map<string, CppTypeTerm>,
+): boolean {
+  if (pattern === null || arg === null || !paramNames.has(pattern)) return pattern === arg;
+  return bindTemplateParam(
+    pattern,
+    { kind: 'named', name: arg, qualifier: '', cv: EMPTY_CV },
+    bindings,
+  );
+}
+
+function unifyTypeStructure(
+  p: CppTypeTerm,
+  a: CppTypeTerm,
+  paramNames: ReadonlySet<string>,
+  bindings: Map<string, CppTypeTerm>,
+): boolean {
   // Template parameter leaf (`T`, `const T`, `volatile T`).
   if (p.kind === 'named' && p.qualifier === '' && paramNames.has(p.name)) {
     const argCv = termTopLevelCv(a);
@@ -593,40 +628,22 @@ function unifyTerms(
       return (
         a.kind === 'pointer' &&
         cvEqual(p.cv, a.cv) &&
-        unifyTerms(p.pointee, a.pointee, paramNames, bindings, false, false)
+        unifyTypeStructure(p.pointee, a.pointee, paramNames, bindings)
       );
     case 'lvalue-ref':
       return (
-        a.kind === 'lvalue-ref' &&
-        unifyTerms(p.target, a.target, paramNames, bindings, false, false)
+        a.kind === 'lvalue-ref' && unifyTypeStructure(p.target, a.target, paramNames, bindings)
       );
     case 'rvalue-ref':
       return (
-        a.kind === 'rvalue-ref' &&
-        unifyTerms(p.target, a.target, paramNames, bindings, false, false)
+        a.kind === 'rvalue-ref' && unifyTypeStructure(p.target, a.target, paramNames, bindings)
       );
-    case 'array': {
-      if (a.kind !== 'array') return false;
-      if (p.bound === null) {
-        if (a.bound !== null) return false;
-      } else {
-        if (a.bound === null) return false;
-        if (paramNames.has(p.bound)) {
-          if (
-            !bindTemplateParam(
-              p.bound,
-              { kind: 'named', name: a.bound, qualifier: '', cv: EMPTY_CV },
-              bindings,
-            )
-          ) {
-            return false;
-          }
-        } else if (p.bound !== a.bound) {
-          return false;
-        }
-      }
-      return unifyTerms(p.element, a.element, paramNames, bindings, false, false);
-    }
+    case 'array':
+      return (
+        a.kind === 'array' &&
+        unifyArrayBounds(p.bound, a.bound, paramNames, bindings) &&
+        unifyTypeStructure(p.element, a.element, paramNames, bindings)
+      );
     case 'app':
       return (
         a.kind === 'app' &&
@@ -634,7 +651,7 @@ function unifyTerms(
         p.qualifier === a.qualifier &&
         cvEqual(p.cv, a.cv) &&
         p.args.length === a.args.length &&
-        p.args.every((sub, idx) => unifyTerms(sub, a.args[idx], paramNames, bindings, false, false))
+        p.args.every((sub, idx) => unifyTypeStructure(sub, a.args[idx], paramNames, bindings))
       );
   }
 }
@@ -706,7 +723,7 @@ function canUnifyTermSequence(
   if (patterns.length !== args.length) return false;
   const bindings = new Map<string, CppTypeTerm>();
   for (let i = 0; i < patterns.length; i++) {
-    if (!unifyTerms(patterns[i], args[i], paramNames, bindings, adjustCallParam, true)) {
+    if (!unifyTerms(patterns[i], args[i], paramNames, bindings, adjustCallParam)) {
       return false;
     }
   }
@@ -774,6 +791,47 @@ interface ParsedPartialSpec {
   readonly paramNames: ReadonlySet<string>;
 }
 
+function specializationPatterns(
+  rawPatterns: readonly string[],
+  paramNames: ReadonlySet<string>,
+): CppTypeTerm[] | undefined {
+  const patterns: CppTypeTerm[] = [];
+  for (const raw of rawPatterns) {
+    const term = parseCppTypeTerm(raw, paramNames);
+    if (term === null) return undefined;
+    patterns.push(term);
+  }
+  return patterns;
+}
+
+function collectSpecializations(
+  candidates: readonly SymbolDefinition[],
+  parsedWanted: readonly CppTypeTerm[],
+) {
+  // Redeclarations with the same node id represent one specialization.
+  const explicit = new Map<string, SymbolDefinition>();
+  const partialCandidates: ParsedPartialSpec[] = [];
+  for (const def of candidates) {
+    const defArgs = def.templateArguments;
+    if (defArgs === undefined || defArgs.length !== parsedWanted.length) continue;
+
+    const typeParams = def.typeParameters;
+    if (typeParams === undefined || typeParams.length === 0) {
+      const matches = defArgs.every((raw, index) => {
+        const term = parseCppTypeTerm(raw);
+        return term !== null && termsEqual(term, parsedWanted[index]);
+      });
+      if (matches) explicit.set(def.nodeId, def);
+      continue;
+    }
+
+    const paramNames = new Set(typeParams.map((p) => p.name));
+    const patterns = specializationPatterns(defArgs, paramNames);
+    if (patterns) partialCandidates.push({ def, patterns, rawPatterns: defArgs, paramNames });
+  }
+  return { uniqueExplicit: [...explicit.values()], partialCandidates };
+}
+
 /**
  * `ScopeResolver.matchTemplateSpecializations` implementation for C++.
  */
@@ -797,49 +855,7 @@ export function matchCppTemplateSpecializations(
   }
 
   // 1. Explicit full specializations (`template<> struct S<int*>`) take precedence.
-  const explicitMatches: SymbolDefinition[] = [];
-  const partialCandidates: ParsedPartialSpec[] = [];
-
-  for (const def of candidates) {
-    const defArgs = def.templateArguments;
-    if (defArgs === undefined || defArgs.length !== parsedWanted.length) continue;
-
-    const typeParams = def.typeParameters;
-    if (typeParams === undefined || typeParams.length === 0) {
-      let ok = true;
-      for (let i = 0; i < defArgs.length; i++) {
-        const dt = parseCppTypeTerm(defArgs[i]);
-        if (dt === null || !termsEqual(dt, parsedWanted[i])) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) explicitMatches.push(def);
-      continue;
-    }
-
-    const paramSet = new Set(typeParams.map((p) => p.name));
-    const patterns: CppTypeTerm[] = [];
-    let allParsed = true;
-    for (const rawPat of defArgs) {
-      const pt = parseCppTypeTerm(rawPat, paramSet);
-      if (pt === null) {
-        allParsed = false;
-        break;
-      }
-      patterns.push(pt);
-    }
-    if (!allParsed) continue;
-    partialCandidates.push({
-      def,
-      patterns,
-      rawPatterns: defArgs,
-      paramNames: paramSet,
-    });
-  }
-
-  // Deduplicate same-specialization redeclarations by nodeId.
-  const uniqueExplicit = [...new Map(explicitMatches.map((d) => [d.nodeId, d])).values()];
+  const { uniqueExplicit, partialCandidates } = collectSpecializations(candidates, parsedWanted);
   if (uniqueExplicit.length === 1) return uniqueExplicit;
   if (uniqueExplicit.length > 1) return 'ambiguous';
 
@@ -854,6 +870,12 @@ export function matchCppTemplateSpecializations(
     }
   }
 
+  return selectPartialSpecialization(matchingPartials);
+}
+
+function selectPartialSpecialization(
+  matchingPartials: readonly ParsedPartialSpec[],
+): readonly SymbolDefinition[] | 'ambiguous' {
   if (matchingPartials.length === 0) return [];
   if (matchingPartials.length === 1) return [matchingPartials[0].def];
 

@@ -140,6 +140,30 @@ function nativeCast(arg: ExtensionArgument, caller: ScopeId, scopes: ScopeResolu
   return { ...arg, type: evidence.type, evidence: { ...evidence, builtinNative: true as const } };
 }
 
+function uniqueLocalDefinition(
+  scope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const bindings = lookupNameClaim(scope, name, scopes).bindings;
+  if (bindings.length !== 1 || bindings[0]?.origin !== 'local') return undefined;
+  return bindings[0].def;
+}
+
+function enclosingFieldArgument(
+  arg: ExtensionArgument,
+  name: string,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): ExtensionArgument | undefined {
+  const owner = scopes.scopeTree
+    .getAncestors(caller)
+    .find((id) => scopes.scopeTree.getScope(id)?.kind === 'Class');
+  if (!owner) return undefined;
+  const field = uniqueLocalDefinition(owner, name, scopes);
+  return field && fieldArgument(arg, field, scopes);
+}
+
 export function actualArguments(
   args: readonly ExtensionArgument[],
   caller: ScopeId,
@@ -156,28 +180,16 @@ export function actualArguments(
         type: arg.evidence.type,
         evidence: { ...arg.evidence, builtinNative: true },
       };
-    const bindings = lookupNameClaim(caller, arg.variable, scopes).bindings;
-    const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
+    const field = uniqueLocalDefinition(caller, arg.variable, scopes);
     const captured = field && fieldArgument(arg, field, scopes);
     if (captured) return captured;
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
-    if (
-      arg.mode &&
-      field &&
-      field.type === 'Variable' &&
-      binding?.source !== 'parameter-annotation'
-    ) {
+    if (arg.mode && field?.type === 'Variable' && binding?.source !== 'parameter-annotation') {
       // The capture walk already checked all visible locals. A variable
       // from a completed sibling block can still occupy the method's name
       // table. Only a field on the current type can prove storage here.
-      const owner = scopes.scopeTree
-        .getAncestors(caller)
-        .find((id) => scopes.scopeTree.getScope(id)?.kind === 'Class');
-      const members = owner && lookupNameClaim(owner, arg.variable, scopes).bindings;
-      if (members && members.length === 1 && members[0].origin === 'local') {
-        const candidate = fieldArgument(arg, members[0].def, scopes);
-        if (candidate) return candidate;
-      }
+      const candidate = enclosingFieldArgument(arg, arg.variable, caller, scopes);
+      if (candidate) return candidate;
     }
     const type = argumentType(
       binding?.declaredSpelling ?? binding?.rawName ?? arg.type,

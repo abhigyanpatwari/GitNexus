@@ -44,6 +44,11 @@ export function collectSwiftOverloadLabels(filePath: string): SwiftOverloadLabel
   return undefined;
 }
 
+function parameterKind(node: SyntaxNode): ParameterKind {
+  if (isVariadicParameter(node)) return 'variadic';
+  return hasSwiftDefault(node) ? 'default' : 'required';
+}
+
 export function captureSwiftParameterLabels(
   labels: SwiftOverloadLabels,
   declaration: SyntaxNode,
@@ -61,9 +66,7 @@ export function captureSwiftParameterLabels(
     if (name?.type !== 'simple_identifier' || name.isMissing) return;
     const label = canonicalName(name.text);
     parameters.push(label === '_' ? '' : label);
-    kinds.push(
-      isVariadicParameter(node) ? 'variadic' : hasSwiftDefault(node) ? 'default' : 'required',
-    );
+    kinds.push(parameterKind(node));
   }
   if (kinds.some((kind) => kind !== 'required')) labels.kindsByPosition[positionKey(range)] = kinds;
   if (parameters.length > 0) labels.parametersByPosition[positionKey(range)] = parameters;
@@ -156,6 +159,24 @@ export function swiftMemberAccessOf(
   ];
 }
 
+function nextLabelPositions(
+  positions: ReadonlySet<number>,
+  parameter: string,
+  kind: ParameterKind,
+  labels: readonly string[],
+): Set<number> {
+  const next = new Set<number>();
+  for (const pos of positions) {
+    if (kind !== 'required') next.add(pos);
+    if (labels[pos] !== parameter) continue;
+    next.add(pos + 1);
+    if (kind === 'variadic') {
+      for (let i = pos + 1; labels[i] === ''; i++) next.add(i + 1);
+    }
+  }
+  return next;
+}
+
 export function swiftLabelsMatch(
   indexes: ScopeResolutionIndexes,
   candidate: SymbolDefinition,
@@ -180,16 +201,7 @@ export function swiftLabelsMatch(
   // arguments carry no label even when the first argument is labelled.
   let positions = new Set([0]);
   for (const [index, parameter] of parameters.entries()) {
-    const kind = kinds[index];
-    const next = new Set<number>();
-    for (const pos of positions) {
-      if (kind !== 'required') next.add(pos);
-      if (labels[pos] !== parameter) continue;
-      next.add(pos + 1);
-      if (kind === 'variadic') {
-        for (let i = pos + 1; labels[i] === ''; i++) next.add(i + 1);
-      }
-    }
+    const next = nextLabelPositions(positions, parameter, kinds[index], labels);
     if (!next.size) return false;
     positions = next;
   }

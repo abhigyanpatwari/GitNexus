@@ -300,7 +300,7 @@ function unwrapConstraintArg(
       return classifyConstraintArg(argToken, peeledShape);
     }
     case 'lvalue-ref': {
-      if (argShape === undefined) return classifyConstraintArg(argToken, undefined);
+      if (argShape === undefined) return classifyConstraintArg(argToken);
       if (argShape.indirection === 'unknown') return { typeClass: 'unknown' };
       const peeledShape: ParameterTypeClass = {
         base: argShape.base,
@@ -310,34 +310,40 @@ function unwrapConstraintArg(
       };
       return classifyConstraintArg(argToken, peeledShape);
     }
-    case 'template-arg': {
-      if (argShape === undefined || argShape.indirection === 'unknown') {
-        return { typeClass: 'unknown' };
-      }
-      if (unwrap.pointerDepth > 0) {
-        if (argShape.indirection !== 'pointer' || argShape.pointerDepth !== unwrap.pointerDepth) {
-          return { typeClass: 'unknown' };
-        }
-      } else if (argShape.indirection === 'pointer') {
-        return { typeClass: 'unknown' };
-      }
-      if (stripQualifiedPrefix(argShape.base) !== unwrap.containerBase) {
-        return { typeClass: 'unknown' };
-      }
-      const rawElem = argShape.templateArguments?.[unwrap.argIndex];
-      if (rawElem === undefined || rawElem === '' || rawElem === 'unknown') {
-        return { typeClass: 'unknown' };
-      }
-      if (rawElem.startsWith('enum:')) {
-        return {
-          typeClass: 'enum',
-          shape: { base: rawElem, cv: 'none', indirection: 'value', pointerDepth: 0 },
-        };
-      }
-      const elemShape = classifyCppParameterType(rawElem, undefined, rawElem);
-      return { ...classifyConstraintArg(elemShape.base, elemShape), templateArgument: rawElem };
-    }
+    case 'template-arg':
+      return unwrapContainerArgument(unwrap, argShape);
   }
+}
+
+function unwrapContainerArgument(
+  unwrap: Extract<CppTemplateParamUnwrap, { kind: 'template-arg' }>,
+  argShape: ParameterTypeClass | undefined,
+): ConstraintArgClass {
+  if (argShape === undefined || argShape.indirection === 'unknown') {
+    return { typeClass: 'unknown' };
+  }
+  if (unwrap.pointerDepth > 0) {
+    if (argShape.indirection !== 'pointer' || argShape.pointerDepth !== unwrap.pointerDepth) {
+      return { typeClass: 'unknown' };
+    }
+  } else if (argShape.indirection === 'pointer') {
+    return { typeClass: 'unknown' };
+  }
+  if (stripQualifiedPrefix(argShape.base) !== unwrap.containerBase) {
+    return { typeClass: 'unknown' };
+  }
+  const rawElem = argShape.templateArguments?.[unwrap.argIndex];
+  if (rawElem === undefined || rawElem === '' || rawElem === 'unknown') {
+    return { typeClass: 'unknown' };
+  }
+  if (rawElem.startsWith('enum:')) {
+    return {
+      typeClass: 'enum',
+      shape: { base: rawElem, cv: 'none', indirection: 'value', pointerDepth: 0 },
+    };
+  }
+  const elemShape = classifyCppParameterType(rawElem, undefined, rawElem);
+  return { ...classifyConstraintArg(elemShape.base, elemShape), templateArgument: rawElem };
 }
 
 function stripQualifiedPrefix(text: string): string {

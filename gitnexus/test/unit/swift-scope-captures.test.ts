@@ -853,6 +853,8 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
 });
 
 describe('optional named array access within its binding region', () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it.each([
     ['try? await load()', ['load']],
     ['try await load()', ['load']],
@@ -1046,8 +1048,6 @@ func fnElementCallback(_ callbacks: [(Int) -> Item?]) -> Item? {
       [22, 'marker', '3|xs|i|~'],
     ]);
   });
-
-  afterEach(() => vi.restoreAllMocks());
 
   it('caches per-scope bindings instead of rescanning statements quadratically across N calls', () => {
     const measure = (count: number) => {

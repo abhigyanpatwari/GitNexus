@@ -1211,6 +1211,11 @@ const SPELLED_TYPE_NAMES: ReadonlySet<string> = new Set([
   'generic_name',
 ]);
 
+function explicitTypeSpelling(type: SyntaxNode | null): ArgumentValue {
+  if (type && SPELLED_TYPE_NAMES.has(type.type)) return renderCsharpHeritageType(type.text) ?? '';
+  return variableTypeSpelling(type);
+}
+
 function inferExpressionType(expr: SyntaxNode, depth = 0, asReceiver = false): ArgumentValue {
   if (depth > 12) return '';
   switch (expr.type) {
@@ -1241,24 +1246,18 @@ function inferExpressionType(expr: SyntaxNode, depth = 0, asReceiver = false): A
     case 'null_literal':
       return 'null';
     case 'as_expression':
+      return explicitTypeSpelling(expr.childForFieldName('right') ?? expr.lastNamedChild);
     case 'cast_expression':
-    case 'default_expression': {
       // Leave native conversions and constant ranges to the argument binder.
       // A cast cannot establish that the operand's constructor was applicable.
       if (
-        expr.type === 'cast_expression' &&
-        (expr.childForFieldName('value')?.type === 'object_creation_expression' ||
-          expressionEvidence(expr))
+        expr.childForFieldName('value')?.type === 'object_creation_expression' ||
+        expressionEvidence(expr)
       )
         return '';
-      const type =
-        expr.type === 'as_expression'
-          ? (expr.childForFieldName('right') ?? expr.lastNamedChild)
-          : (expr.childForFieldName('type') ?? expr.firstNamedChild);
-      if (type && SPELLED_TYPE_NAMES.has(type.type))
-        return renderCsharpHeritageType(type.text) ?? '';
-      return variableTypeSpelling(type);
-    }
+      return explicitTypeSpelling(expr.childForFieldName('type') ?? expr.firstNamedChild);
+    case 'default_expression':
+      return explicitTypeSpelling(expr.childForFieldName('type') ?? expr.firstNamedChild);
     case 'object_creation_expression': {
       const typeNode = expr.childForFieldName('type');
       if (typeNode === null) return '';
@@ -1378,6 +1377,12 @@ function isValueAccessor(node: SyntaxNode): boolean {
   return accessor === 'set' || accessor === 'init' || accessor === 'add' || accessor === 'remove';
 }
 
+function hasPrimaryConstructorParameter(identifier: SyntaxNode, name: string): boolean {
+  const owner = findEnclosingTypeDeclaration(identifier);
+  const primary = owner && findNamedChild(owner, 'parameter_list');
+  return !!primary && parameterTypeOf(primary, name) !== undefined;
+}
+
 /** An empty spelling is a claimed but opaque value. Only a genuine lexical
  * miss may fall back to a member on the enclosing type. */
 function declaredIdentifierType(identifier: SyntaxNode, depth: number): ArgumentValue | undefined {
@@ -1392,16 +1397,14 @@ function declaredIdentifierType(identifier: SyntaxNode, depth: number): Argument
     if (name === 'value' && isValueAccessor(node))
       return variableTypeSpelling(node.parent?.parent?.childForFieldName('type') ?? null);
     if (node.type === 'indexer_declaration' || node.type === 'property_declaration') {
-      const param = parameterTypeOf(node.childForFieldName('parameters'), name);
-      if (param !== undefined) return param;
-      return expressionVariableType(node, identifier, variableTypeSpelling);
+      return (
+        parameterTypeOf(node.childForFieldName('parameters'), name) ??
+        expressionVariableType(node, identifier, variableTypeSpelling)
+      );
     }
     if (callable && !CAPTURING_SCOPE_TYPES.has(node.type)) break;
   }
-  const owner = findEnclosingTypeDeclaration(identifier);
-  const primary = owner && findNamedChild(owner, 'parameter_list');
-  if (primary && parameterTypeOf(primary, name) !== undefined) return '';
-  return undefined;
+  return hasPrimaryConstructorParameter(identifier, name) ? '' : undefined;
 }
 
 function callableVariableType(
@@ -1552,18 +1555,21 @@ function inferredLocalArray(expr: SyntaxNode): string {
     ranks.push('[' + ','.repeat(commas) + ']');
     type = type.childForFieldName('type');
   }
-  return type && ranks.length ? type.text + ranks.reverse().join('') : '';
+  if (!type || ranks.length === 0) return '';
+  ranks.reverse();
+  return type.text + ranks.join('');
 }
 
 function localStorageEvidence(local: ScopeLocal, position: number): LocalReference {
   if (!local.type || local.end > position) return UNKNOWN_LOCAL;
   const type = local.type.type === 'ref_type' ? local.type.childForFieldName('type') : local.type;
-  const spelling =
-    type?.type === 'implicit_type' && local.value
-      ? local.value.type === 'array_creation_expression'
+  let spelling: ArgumentValue | undefined = type?.text;
+  if (type?.type === 'implicit_type' && local.value) {
+    spelling =
+      local.value.type === 'array_creation_expression'
         ? inferredLocalArray(local.value)
-        : inferExpressionType(local.value)
-      : type?.text;
+        : inferExpressionType(local.value);
+  }
   const declared = typeof spelling === 'string' ? spelling : '';
   const assigned = local.value || (local.assignedAt !== undefined && local.assignedAt <= position);
   const storage = assigned ? localStorage(local.type) : 'out-only';
@@ -1616,6 +1622,30 @@ function scopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
   return locals;
 }
 
+function recordExpressionWrites(expr: SyntaxNode | null, writes: Set<string>): void {
+  if (expr?.type === 'assignment_expression' && expr.children.some((c) => c.type === '=')) {
+    const left = expr.childForFieldName('left');
+    if (left?.type === 'identifier') writes.add(canonicalName(left.text));
+  } else if (
+    expr?.type === 'invocation_expression' ||
+    expr?.type === 'object_creation_expression'
+  ) {
+    for (const arg of expr.childForFieldName('arguments')?.namedChildren ?? []) {
+      if (arg?.type !== 'argument' || !arg.children.some((c) => c.type === 'out')) continue;
+      const target = arg.lastNamedChild;
+      if (target?.type === 'identifier') writes.add(canonicalName(target.text));
+    }
+  }
+}
+
+function recordBlockWrites(block: SyntaxNode, depth: number, writes: Set<string>): void {
+  for (const inner of block.namedChildren) {
+    if (!inner) continue;
+    if (inner.type === 'goto_statement' || inner.type === 'labeled_statement') break;
+    for (const name of statementWrites(inner, depth + 1)) writes.add(name);
+  }
+}
+
 /** A direct assignment or out argument proves a write once the statement
  * completes. Conditional branches must agree before we use that evidence. */
 function statementWrites(statement: SyntaxNode, depth = 0): Set<string> {
@@ -1629,28 +1659,23 @@ function statementWrites(statement: SyntaxNode, depth = 0): Set<string> {
       for (const name of statementWrites(then, depth + 1)) if (other.has(name)) writes.add(name);
     }
   } else if (statement.type === 'block') {
-    for (const inner of statement.namedChildren) {
-      if (!inner) continue;
-      if (inner.type === 'goto_statement' || inner.type === 'labeled_statement') break;
-      for (const name of statementWrites(inner, depth + 1)) writes.add(name);
-    }
+    recordBlockWrites(statement, depth, writes);
   } else if (statement.type === 'expression_statement') {
-    const expr = statement.firstNamedChild;
-    if (expr?.type === 'assignment_expression' && expr.children.some((c) => c.type === '=')) {
-      const left = expr.childForFieldName('left');
-      if (left?.type === 'identifier') writes.add(canonicalName(left.text));
-    } else if (
-      expr?.type === 'invocation_expression' ||
-      expr?.type === 'object_creation_expression'
-    ) {
-      for (const arg of expr.childForFieldName('arguments')?.namedChildren ?? []) {
-        if (arg?.type !== 'argument' || !arg.children.some((c) => c.type === 'out')) continue;
-        const target = arg.lastNamedChild;
-        if (target?.type === 'identifier') writes.add(canonicalName(target.text));
-      }
-    }
+    recordExpressionWrites(statement.firstNamedChild, writes);
   }
   return writes;
+}
+
+function recordFirstAssignments(statement: SyntaxNode, locals: Map<string, ScopeLocal>): number {
+  let assigned = 0;
+  for (const name of statementWrites(statement)) {
+    const local = locals.get(name);
+    if (local && !local.value && local.assignedAt === undefined) {
+      locals.set(name, { ...local, assignedAt: statement.endIndex });
+      assigned++;
+    }
+  }
+  return assigned;
 }
 
 function collectScopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
@@ -1662,13 +1687,7 @@ function collectScopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> 
       const declaration = findNamedChild(statement, 'variable_declaration');
       if (declaration !== null) unassigned += addDeclaredLocals(declaration, locals);
     } else if (unassigned) {
-      for (const name of statementWrites(statement)) {
-        const local = locals.get(name);
-        if (local && !local.value && local.assignedAt === undefined) {
-          locals.set(name, { ...local, assignedAt: statement.endIndex });
-          unassigned--;
-        }
-      }
+      unassigned -= recordFirstAssignments(statement, locals);
     }
   }
   return locals;

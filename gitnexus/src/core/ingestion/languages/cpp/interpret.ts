@@ -267,7 +267,7 @@ export function normalizeCppTypeName(text: string): string {
     // Strip reference markers
     while (t.endsWith('&')) t = t.slice(0, -1).trim();
     // Strip array brackets
-    t = t.replace(/\[.*?\]/g, '').trim();
+    t = stripArrayBounds(t).trim();
     // Strip struct/union/enum/class prefixes
     t = t.replace(/^(struct|union|enum|class)\s+/, '');
     // Strip leading :: (global namespace qualifier)
@@ -275,6 +275,17 @@ export function normalizeCppTypeName(text: string): string {
     return t;
   }
 
+  const cleaned = cleanTemplateSpelling(text);
+  if (cleaned === undefined) return stripCppSpecifiers(text);
+  let t = cleaned;
+  while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
+  while (t.startsWith('*')) t = t.slice(1).trim();
+  t = t.replace(/^(struct|union|enum|class)\s+/, '');
+  t = t.replace(/^::/, '').trim();
+  return t;
+}
+
+function cleanTemplateSpelling(text: string): string | undefined {
   // Template-bearing spelling (`const S<const int*>&`, `Arr<int[4]>[2]`,
   // `const Outer<const int*>::Inner*`): strip specifiers and array bounds ONLY
   // outside `<...>` blocks so inner cv/array tokens survive for specialization
@@ -290,27 +301,41 @@ export function normalizeCppTypeName(text: string): string {
         segStart = i;
       }
       depth++;
-    } else if (ch === '>') {
-      if (depth > 0) {
-        depth--;
-        if (depth === 0) {
-          rebuilt.push(text.slice(segStart, i + 1).trim());
-          segStart = i + 1;
-        }
+    } else if (ch === '>' && depth > 0) {
+      depth--;
+      if (depth === 0) {
+        rebuilt.push(text.slice(segStart, i + 1).trim());
+        segStart = i + 1;
       }
     }
   }
-  if (depth !== 0) return stripCppSpecifiers(text);
+  if (depth !== 0) return undefined;
   rebuilt.push(cleanOuterTypeSegment(text.slice(segStart)));
-
-  let t = rebuilt.join('').trim();
-  while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
-  while (t.startsWith('*')) t = t.slice(1).trim();
-  t = t.replace(/^(struct|union|enum|class)\s+/, '');
-  t = t.replace(/^::/, '').trim();
-  return t;
+  return rebuilt.join('').trim();
 }
 
 function cleanOuterTypeSegment(segment: string): string {
-  return segment.replace(CPP_SPECIFIER_RE, '').replace(/\[.*?\]/g, '');
+  return stripArrayBounds(segment.replace(CPP_SPECIFIER_RE, ''));
+}
+
+// Scan once even if malformed type text contains many unmatched opening brackets.
+// A bound ends at the first closing bracket on the same line.
+function stripArrayBounds(text: string): string {
+  if (!text.includes('[')) return text;
+  const parts: string[] = [];
+  let start = 0;
+  let open = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '[' && open < 0) open = i;
+    else if (ch === ']' && open >= 0) {
+      parts.push(text.slice(start, open));
+      start = i + 1;
+      open = -1;
+    } else if (ch === '\r' || ch === '\n' || ch === '\u2028' || ch === '\u2029') {
+      open = -1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.join('');
 }

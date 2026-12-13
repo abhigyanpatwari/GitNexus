@@ -234,24 +234,38 @@ export function inferLocalCppCtadTemplateArguments(
   );
   if (args.some((a) => !a.known)) return undefined;
 
+  return localTemplateArguments(
+    writtenType,
+    args,
+    parsedInit.isBracedInit,
+    getInFileTemplateClassNames,
+  );
+}
+
+function localTemplateArguments(
+  writtenType: string,
+  args: readonly CppCtadArgFact[],
+  isBracedInit: boolean,
+  getInFileTemplateClassNames: () => ReadonlySet<string>,
+): string[] | undefined {
   const { qualifier, tail } = splitQualifier(writtenType);
-  if ((qualifier === 'std' || qualifier === '') && STL_HOMOGENEOUS_CONTAINERS.has(tail)) {
+  const standard = qualifier === 'std' || qualifier === '';
+  if (standard && STL_HOMOGENEOUS_CONTAINERS.has(tail)) {
     const first = args[0].typeSpelling;
     return args.every((a) => a.typeSpelling === first) ? [first] : undefined;
   }
-  if ((qualifier === 'std' || qualifier === '') && tail === 'optional' && args.length === 1) {
-    return [args[0].typeSpelling];
-  }
-  if ((qualifier === 'std' || qualifier === '') && tail === 'pair' && args.length === 2) {
-    return [args[0].typeSpelling, args[1].typeSpelling];
-  }
-  if ((qualifier === 'std' || qualifier === '') && tail === 'tuple' && args.length >= 1) {
+  if (
+    standard &&
+    ((tail === 'optional' && args.length === 1) ||
+      (tail === 'pair' && args.length === 2) ||
+      tail === 'tuple')
+  ) {
     return args.map((a) => a.typeSpelling);
   }
   if (getInFileTemplateClassNames().has(tail)) {
     // Same-file template class: attach single-arg or homogeneous braced-init / positional args.
     if (args.length === 1) return [args[0].typeSpelling];
-    if (parsedInit.isBracedInit && args.every((a) => a.typeSpelling === args[0].typeSpelling)) {
+    if (isBracedInit && args.every((a) => a.typeSpelling === args[0].typeSpelling)) {
       return [args[0].typeSpelling];
     }
     return args.map((a) => a.typeSpelling);
@@ -287,6 +301,60 @@ const CTAD_WALK_CONTAINERS: ReadonlySet<string> = new Set([
   'lambda_expression',
 ]);
 
+interface CtadFrame {
+  node: SyntaxNode;
+  ns: string;
+}
+
+function pushCtadChildren(stack: CtadFrame[], node: SyntaxNode, ns: string): void {
+  if (!CTAD_WALK_CONTAINERS.has(node.type)) return;
+  const namespace = node.type === 'namespace_definition';
+  if (namespace) {
+    const segment = node.childForFieldName('name')?.text.replaceAll('::', '.').trim();
+    if (segment) ns = ns ? `${ns}.${segment}` : segment;
+  }
+  for (let i = node.namedChildCount - 1; i >= 0; i--) {
+    const child = node.namedChild(i);
+    if (child === null) continue;
+    const declaration = !namespace && (child.type === 'declaration' || child.type === 'ERROR');
+    if (declaration || CTAD_WALK_CONTAINERS.has(child.type)) stack.push({ node: child, ns });
+  }
+}
+
+function captureCtadTemplate(
+  node: SyntaxNode,
+  ns: string,
+  classShapes: CppClassCtadShapeFact[],
+): CppDeductionGuideFact | null {
+  const paramList = firstDirectChild(node, 'template_parameter_list');
+  const { params, defaults } = extractTemplateParamsAndDefaults(paramList);
+  const classSpec =
+    firstDirectChild(node, 'class_specifier') ?? firstDirectChild(node, 'struct_specifier');
+  const nameNode = classSpec?.childForFieldName('name');
+  if (classSpec && nameNode?.type === 'type_identifier' && params.length > 0) {
+    classShapes.push(extractClassCtadShape(classSpec, nameNode.text, ns, params, defaults));
+  }
+
+  // Templated deduction guide, e.g. `template<class T> Box(T) -> Box<T>;`.
+  const declaration = firstDirectChild(node, 'declaration');
+  if (declaration?.childForFieldName('type') !== null) return null;
+  return extractDeductionGuideFromNode(declaration, ns, params);
+}
+
+function captureCtadGuide(
+  node: SyntaxNode,
+  ns: string,
+  classShapes: CppClassCtadShapeFact[],
+): CppDeductionGuideFact | null {
+  if (node.type === 'template_declaration') return captureCtadTemplate(node, ns, classShapes);
+  // Non-template guides can be parsed as a declaration with no type or an
+  // ERROR recovery around `ClassName(params) -> ClassName<Args>;`.
+  const untyped = node.type === 'declaration' && node.childForFieldName('type') === null;
+  if (!untyped && node.type !== 'ERROR') return null;
+  if (node.parent?.type === 'template_declaration') return null;
+  return extractDeductionGuideFromNode(node, ns, []);
+}
+
 /**
  * Walk `root` once during `emitCppScopeCaptures` to record CTAD sites,
  * primary class template constructor/aggregate shapes, and deduction guides.
@@ -303,79 +371,22 @@ export function captureCppCtadFacts(
 
   // Pre-order walk over statement/scope containers only (skipping expression
   // subtrees, enums, and anonymous punctuation tokens for O(declarations) cost).
-  const stack: Array<{ node: SyntaxNode; ns: string }> = [{ node: root, ns: '' }];
+  const stack: CtadFrame[] = [{ node: root, ns: '' }];
   while (stack.length > 0) {
     const frame = stack.pop();
     if (frame === undefined) continue;
     const { node, ns } = frame;
 
-    if (node.type === 'namespace_definition') {
-      const nameNode = node.childForFieldName('name');
-      const seg = nameNode !== null ? nameNode.text.replace(/::/g, '.').trim() : '';
-      const nextNs = seg.length === 0 ? ns : ns.length === 0 ? seg : `${ns}.${seg}`;
-      for (let i = node.namedChildCount - 1; i >= 0; i--) {
-        const c = node.namedChild(i);
-        if (c !== null && CTAD_WALK_CONTAINERS.has(c.type)) stack.push({ node: c, ns: nextNs });
-      }
+    const guide = captureCtadGuide(node, ns, classShapes);
+    if (guide !== null) {
+      deductionGuides.push(guide);
       continue;
     }
-
-    if (node.type === 'template_declaration') {
-      const paramList = firstDirectChild(node, 'template_parameter_list');
-      const { params, defaults } = extractTemplateParamsAndDefaults(paramList);
-
-      // 1. Primary class/struct template shape.
-      const classSpec =
-        firstDirectChild(node, 'class_specifier') ?? firstDirectChild(node, 'struct_specifier');
-      if (classSpec !== null) {
-        const nameNode = classSpec.childForFieldName('name');
-        if (nameNode !== null && nameNode.type === 'type_identifier' && params.length > 0) {
-          classShapes.push(extractClassCtadShape(classSpec, nameNode.text, ns, params, defaults));
-        }
-      }
-
-      // 2. Templated deduction guide (`template<class T> Box(T) -> Box<T>;`).
-      const declChild = firstDirectChild(node, 'declaration');
-      if (declChild !== null && declChild.childForFieldName('type') === null) {
-        const guide = extractDeductionGuideFromNode(declChild, ns, params);
-        if (guide !== null) {
-          deductionGuides.push(guide);
-          continue;
-        }
-      }
-    }
-
-    // 3. Non-templated deduction guide: either `declaration` with no `type` or
-    // tree-sitter-cpp's `ERROR` recovery around `ClassName(params) -> ClassName<Args>;`.
-    if (
-      (node.type === 'declaration' && node.childForFieldName('type') === null) ||
-      node.type === 'ERROR'
-    ) {
-      if (node.parent?.type !== 'template_declaration') {
-        const guide = extractDeductionGuideFromNode(node, ns, []);
-        if (guide !== null) {
-          deductionGuides.push(guide);
-          continue;
-        }
-      }
-    }
-
-    // 4. Variable declaration CTAD candidate (`Box b{1}`, `auto b = Box{1}`, `std::vector v{1,2}`).
     if (node.type === 'declaration') {
       collectDeclarationCtadSites(node, lookupIdentifierSpelling, numberLiteralClass, sites);
       continue;
     }
-
-    if (!CTAD_WALK_CONTAINERS.has(node.type)) continue;
-    for (let i = node.namedChildCount - 1; i >= 0; i--) {
-      const c = node.namedChild(i);
-      if (
-        c !== null &&
-        (CTAD_WALK_CONTAINERS.has(c.type) || c.type === 'declaration' || c.type === 'ERROR')
-      ) {
-        stack.push({ node: c, ns });
-      }
-    }
+    pushCtadChildren(stack, node, ns);
   }
 
   applyCppCtadSideChannel(filePath, { sites, classShapes, deductionGuides });
@@ -413,15 +424,45 @@ function collectDeclarationCtadSites(
   }
 }
 
-function extractCtadCandidate(
-  typeNode: SyntaxNode,
-  initDeclarator: SyntaxNode,
-): {
+interface CtadCandidate {
   varName: string;
   writtenType: string;
   argNodes: SyntaxNode[];
   isBracedInit: boolean;
-} | null {
+}
+
+function extractAutoCtadCandidate(varName: string, value: SyntaxNode): CtadCandidate | null {
+  if (value.type === 'call_expression') {
+    const fn = value.childForFieldName('function');
+    const args = value.childForFieldName('arguments');
+    if (fn === null || args === null) return null;
+    if (fn.type !== 'identifier' && fn.type !== 'qualified_identifier') return null;
+    const writtenType = fn.text.trim();
+    if (writtenType.includes('<') || PRIMITIVE_AND_PLACEHOLDER_TYPES.has(writtenType)) return null;
+    return { varName, writtenType, argNodes: listArgumentNodes(args), isBracedInit: false };
+  }
+
+  const compound = value.type === 'compound_literal_expression';
+  if (!compound && value.type !== 'new_expression') return null;
+  const type = value.childForFieldName('type');
+  const args = compound
+    ? value.childForFieldName('value')
+    : (value.childForFieldName('arguments') ?? firstDirectChild(value, 'initializer_list'));
+  if (type === null || args === null) return null;
+  const writtenType = type.text.trim();
+  if (!isBareOrQualifiedClassType(type, writtenType)) return null;
+  return {
+    varName,
+    writtenType,
+    argNodes: listArgumentNodes(args),
+    isBracedInit: compound || args.type === 'initializer_list',
+  };
+}
+
+function extractCtadCandidate(
+  typeNode: SyntaxNode,
+  initDeclarator: SyntaxNode,
+): CtadCandidate | null {
   const declField = initDeclarator.childForFieldName('declarator');
   if (declField === null) return null;
 
@@ -430,55 +471,7 @@ function extractCtadCandidate(
     const varName = unwrapPlainOrPointerDeclaratorName(declField);
     if (varName === null) return null;
     const valueNode = initDeclarator.childForFieldName('value');
-    if (valueNode === null) return null;
-
-    if (valueNode.type === 'compound_literal_expression') {
-      const rhsType = valueNode.childForFieldName('type');
-      const initList = valueNode.childForFieldName('value');
-      if (rhsType === null || initList === null) return null;
-      const writtenType = rhsType.text.trim();
-      if (!isBareOrQualifiedClassType(rhsType, writtenType)) return null;
-      return {
-        varName,
-        writtenType,
-        argNodes: listArgumentNodes(initList),
-        isBracedInit: true,
-      };
-    }
-
-    if (valueNode.type === 'call_expression') {
-      const fnNode = valueNode.childForFieldName('function');
-      const argList = valueNode.childForFieldName('arguments');
-      if (fnNode === null || argList === null) return null;
-      if (fnNode.type !== 'identifier' && fnNode.type !== 'qualified_identifier') return null;
-      const writtenType = fnNode.text.trim();
-      if (writtenType.includes('<') || PRIMITIVE_AND_PLACEHOLDER_TYPES.has(writtenType)) {
-        return null;
-      }
-      return {
-        varName,
-        writtenType,
-        argNodes: listArgumentNodes(argList),
-        isBracedInit: false,
-      };
-    }
-
-    if (valueNode.type === 'new_expression') {
-      const newType = valueNode.childForFieldName('type');
-      const argList =
-        valueNode.childForFieldName('arguments') ?? firstDirectChild(valueNode, 'initializer_list');
-      if (newType === null || argList === null) return null;
-      const writtenType = newType.text.trim();
-      if (!isBareOrQualifiedClassType(newType, writtenType)) return null;
-      return {
-        varName,
-        writtenType,
-        argNodes: listArgumentNodes(argList),
-        isBracedInit: argList.type === 'initializer_list',
-      };
-    }
-
-    return null;
+    return valueNode === null ? null : extractAutoCtadCandidate(varName, valueNode);
   }
 
   // `Box b{1}` / `Box b(1)` / `Box b = {1}` / `std::vector v{1, 2, 3}` / `ns::Box b{1}`
@@ -567,6 +560,45 @@ function listArgumentNodes(listNode: SyntaxNode): SyntaxNode[] {
   return out;
 }
 
+// Reference expressions denote lvalues of the referenced type (`int& r` -> `int`).
+function stripReferenceSuffix(spelling: string): string {
+  const trimmed = spelling.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed[end - 1] === '&') end--;
+  return trimmed.slice(0, end).trimEnd();
+}
+
+function classifyCtadIdentifier(node: SyntaxNode, spelling: string): CppCtadArgFact {
+  if (spelling === '' || spelling === 'auto' || spelling === 'unknown') {
+    return { known: false, typeSpelling: '', identName: node.text };
+  }
+  const typeSpelling = stripReferenceSuffix(spelling);
+  return { known: typeSpelling.length > 0, typeSpelling, identName: node.text };
+}
+
+function classifyUnaryCtadArgument(
+  cur: SyntaxNode,
+  lookupIdentifierSpelling: (identNode: SyntaxNode) => string,
+  numberLiteralClass: NumberLiteralClassifier,
+): CppCtadArgFact {
+  const op = cur.childForFieldName('operator') ?? cur.child(0);
+  const operand = cur.childForFieldName('argument') ?? cur.namedChild(cur.namedChildCount - 1);
+  if (op?.text === '&' && operand?.type === 'identifier') {
+    const base = stripReferenceSuffix(lookupIdentifierSpelling(operand));
+    if (base !== '' && base !== 'auto' && base !== 'unknown') {
+      return { known: true, typeSpelling: `${base}*` };
+    }
+  }
+  if (
+    (op?.text === '-' || op?.text === '+') &&
+    operand !== null &&
+    operand.type === 'number_literal'
+  ) {
+    return classifyCtadArgNode(operand, lookupIdentifierSpelling, numberLiteralClass);
+  }
+  return { known: false, typeSpelling: '' };
+}
+
 function classifyCtadArgNode(
   node: SyntaxNode,
   lookupIdentifierSpelling: (identNode: SyntaxNode) => string,
@@ -599,52 +631,49 @@ function classifyCtadArgNode(
     case 'null':
     case 'nullptr':
       return { known: true, typeSpelling: 'nullptr_t' };
-    case 'identifier': {
-      const spelling = lookupIdentifierSpelling(cur);
-      if (spelling === '' || spelling === 'auto' || spelling === 'unknown') {
-        return { known: false, typeSpelling: '', identName: cur.text };
-      }
-      // Reference expressions denote lvalues of the referenced type (`int& r` -> `int`).
-      const strippedRef = spelling.replace(/&+\s*$/, '').trim();
-      return strippedRef.length > 0
-        ? { known: true, typeSpelling: strippedRef, identName: cur.text }
-        : { known: false, typeSpelling: '', identName: cur.text };
-    }
-    case 'unary_expression': {
-      const op = cur.childForFieldName('operator') ?? cur.child(0);
-      const operand = cur.childForFieldName('argument') ?? cur.namedChild(cur.namedChildCount - 1);
-      if (op?.text === '&' && operand?.type === 'identifier') {
-        const base = lookupIdentifierSpelling(operand)
-          .replace(/&+\s*$/, '')
-          .trim();
-        if (base !== '' && base !== 'auto' && base !== 'unknown') {
-          return { known: true, typeSpelling: `${base}*` };
-        }
-      }
-      if (
-        (op?.text === '-' || op?.text === '+') &&
-        operand !== null &&
-        operand.type === 'number_literal'
-      ) {
-        return classifyCtadArgNode(operand, lookupIdentifierSpelling, numberLiteralClass);
-      }
-      return { known: false, typeSpelling: '' };
-    }
+    case 'identifier':
+      return classifyCtadIdentifier(cur, lookupIdentifierSpelling(cur));
+    case 'unary_expression':
+      return classifyUnaryCtadArgument(cur, lookupIdentifierSpelling, numberLiteralClass);
     case 'compound_literal_expression': {
-      const tNode = cur.childForFieldName('type');
-      if (tNode !== null && tNode.text.trim().length > 0) {
-        const tText = tNode.text.trim();
-        // Nested un-instantiated CTAD temporary (`Outer{Inner{1}}`) has no concrete `<...>`;
-        // concrete `Widget{}` or `Box<int>{1}` is only safe when `tNode` has `<...>` or we
-        // verify at workspace pass, so accept when it parses as a concrete type term.
-        if (parseCppTypeTerm(tText) !== null) {
-          return { known: true, typeSpelling: tText };
-        }
-      }
+      const tText = cur.childForFieldName('type')?.text.trim();
+      // Only accept a temporary with a concrete type term.
+      if (tText && parseCppTypeTerm(tText) !== null) return { known: true, typeSpelling: tText };
       return { known: false, typeSpelling: '' };
     }
     default:
       return { known: false, typeSpelling: '' };
+  }
+}
+
+function ctadParameter(node: SyntaxNode): { name: string; defaultValue?: string } | undefined {
+  switch (node.type) {
+    case 'type_parameter_declaration':
+    case 'optional_type_parameter_declaration':
+    case 'variadic_type_parameter_declaration': {
+      const id = firstDescendant(node, 'type_identifier');
+      if (id === null) return undefined;
+      if (node.type === 'optional_type_parameter_declaration') {
+        return { name: id.text, defaultValue: node.childForFieldName('default_type')?.text.trim() };
+      }
+      return { name: id.text };
+    }
+    case 'parameter_declaration':
+    case 'optional_parameter_declaration': {
+      const declarator = node.childForFieldName('declarator');
+      if (declarator === null) return undefined;
+      const id = firstDescendant(declarator, 'identifier');
+      if (id === null) return undefined;
+      if (node.type === 'optional_parameter_declaration') {
+        return {
+          name: id.text,
+          defaultValue: node.childForFieldName('default_value')?.text.trim(),
+        };
+      }
+      return { name: id.text };
+    }
+    default:
+      return undefined;
   }
 }
 
@@ -659,36 +688,39 @@ function extractTemplateParamsAndDefaults(paramList: SyntaxNode | null): {
   for (let i = 0; i < paramList.namedChildCount; i++) {
     const p = paramList.namedChild(i);
     if (p === null) continue;
-    if (
-      p.type === 'type_parameter_declaration' ||
-      p.type === 'optional_type_parameter_declaration' ||
-      p.type === 'variadic_type_parameter_declaration'
-    ) {
-      const id = firstDescendant(p, 'type_identifier');
-      if (id !== null) {
-        params.push(id.text);
-        if (p.type === 'optional_type_parameter_declaration') {
-          const defVal = p.childForFieldName('default_type');
-          if (defVal !== null && defVal.text.trim().length > 0) {
-            defaults[id.text] = defVal.text.trim();
-          }
-        }
-      }
-    } else if (p.type === 'parameter_declaration' || p.type === 'optional_parameter_declaration') {
-      const decl = p.childForFieldName('declarator');
-      const id = decl !== null ? firstDescendant(decl, 'identifier') : null;
-      if (id !== null) {
-        params.push(id.text);
-        if (p.type === 'optional_parameter_declaration') {
-          const defVal = p.childForFieldName('default_value');
-          if (defVal !== null && defVal.text.trim().length > 0) {
-            defaults[id.text] = defVal.text.trim();
-          }
-        }
-      }
-    }
+    const param = ctadParameter(p);
+    if (!param) continue;
+    params.push(param.name);
+    if (param.defaultValue) defaults[param.name] = param.defaultValue;
   }
   return { params, defaults };
+}
+
+function captureCtadConstructor(
+  member: SyntaxNode,
+  fnDecl: SyntaxNode,
+  className: string,
+  constructors: CppCtorPatternFact[],
+): void {
+  if (fnDecl.childForFieldName('declarator')?.text.trim() !== className) return;
+  if (firstDirectChild(member, 'delete_method_clause') !== null) return;
+  const ctor = extractParamPatternsFromFunctionDeclarator(fnDecl);
+  if (ctor !== null && !isCopyOrMoveConstructor(className, ctor.paramPatterns)) {
+    constructors.push(ctor);
+  }
+}
+
+function captureAggregateFields(member: SyntaxNode, aggregateFieldTypes: string[]): void {
+  if (member.type !== 'field_declaration' || hasStaticSpecifier(member)) return;
+  const fieldType = member.childForFieldName('type');
+  if (fieldType === null) return;
+  for (let j = 0; j < member.namedChildCount; j++) {
+    const sub = member.namedChild(j);
+    if (sub === null || sub === fieldType || sub.type === 'type_qualifier') continue;
+    if (sub.type === 'field_identifier' || sub.type.endsWith('_declarator')) {
+      aggregateFieldTypes.push(formatMemberOrParamSpelling(member, fieldType, sub));
+    }
+  }
 }
 
 function extractClassCtadShape(
@@ -706,40 +738,15 @@ function extractClassCtadShape(
   if (body !== null) {
     for (let i = 0; i < body.namedChildCount; i++) {
       const member = body.namedChild(i);
-      if (member === null) continue;
-
       if (
-        member.type === 'function_definition' ||
-        member.type === 'declaration' ||
-        member.type === 'field_declaration'
-      ) {
-        const fnDecl = firstDirectChild(member, 'function_declarator');
-        if (fnDecl !== null) {
-          const declLeaf = fnDecl.childForFieldName('declarator');
-          if (declLeaf !== null && declLeaf.text.trim() === className) {
-            // Skip deleted constructors (`Box(int) = delete;`).
-            if (firstDirectChild(member, 'delete_method_clause') !== null) continue;
-            const ctor = extractParamPatternsFromFunctionDeclarator(fnDecl);
-            if (ctor !== null && !isCopyOrMoveConstructor(className, ctor.paramPatterns)) {
-              constructors.push(ctor);
-            }
-          }
-          continue;
-        }
-      }
-
-      if (member.type === 'field_declaration') {
-        if (hasStaticSpecifier(member)) continue;
-        const fieldType = member.childForFieldName('type');
-        if (fieldType === null) continue;
-        for (let j = 0; j < member.namedChildCount; j++) {
-          const sub = member.namedChild(j);
-          if (sub === null || sub === fieldType || sub.type === 'type_qualifier') continue;
-          if (sub.type === 'field_identifier' || sub.type.endsWith('_declarator')) {
-            aggregateFieldTypes.push(formatMemberOrParamSpelling(member, fieldType, sub));
-          }
-        }
-      }
+        member?.type !== 'function_definition' &&
+        member?.type !== 'declaration' &&
+        member?.type !== 'field_declaration'
+      )
+        continue;
+      const fnDecl = firstDirectChild(member, 'function_declarator');
+      if (fnDecl !== null) captureCtadConstructor(member, fnDecl, className, constructors);
+      else captureAggregateFields(member, aggregateFieldTypes);
     }
   }
 
@@ -779,7 +786,7 @@ function extractDeductionGuideFromNode(
   const returnTypeDesc = trailing.firstNamedChild;
   if (returnTypeDesc === null) return null;
   const returnTerm = parseCppTypeTerm(returnTypeDesc.text.trim());
-  if (returnTerm === null || returnTerm.kind !== 'app' || returnTerm.name !== guideName) {
+  if (returnTerm?.kind !== 'app' || returnTerm.name !== guideName) {
     return null;
   }
 
@@ -805,9 +812,8 @@ function extractParamPatternsFromFunctionDeclarator(fnDecl: SyntaxNode): CppCtor
 
   for (let i = 0; i < paramList.namedChildCount; i++) {
     const p = paramList.namedChild(i);
-    if (p === null) continue;
-    if (p.type === 'variadic_parameter_declaration') return null;
-    if (p.type !== 'parameter_declaration' && p.type !== 'optional_parameter_declaration') {
+    if (p?.type === 'variadic_parameter_declaration') return null;
+    if (p?.type !== 'parameter_declaration' && p?.type !== 'optional_parameter_declaration') {
       continue;
     }
     const typeNode = p.childForFieldName('type');
@@ -828,10 +834,11 @@ function extractParamPatternsFromFunctionDeclarator(fnDecl: SyntaxNode): CppCtor
   return { paramPatterns, requiredParamCount };
 }
 
-function formatMemberOrParamSpelling(
+export function formatMemberOrParamSpelling(
   containerNode: SyntaxNode,
   typeNode: SyntaxNode,
   declaratorNode: SyntaxNode | null,
+  includeArrayBounds = true,
 ): string {
   const quals: string[] = [];
   for (let i = 0; i < containerNode.childCount; i++) {
@@ -842,31 +849,29 @@ function formatMemberOrParamSpelling(
     }
   }
   const prefix = quals.length > 0 ? `${quals.join(' ')} ` : '';
-  const suffix = declaratorNode !== null ? extractDeclaratorTypeSuffix(declaratorNode) : '';
+  const suffix =
+    declaratorNode !== null ? extractDeclaratorTypeSuffix(declaratorNode, includeArrayBounds) : '';
   return `${prefix}${typeNode.text.trim()}${suffix}`.trim();
 }
 
-function extractDeclaratorTypeSuffix(decl: SyntaxNode): string {
+function pointerSpelling(node: SyntaxNode): string {
+  let ptr = '*';
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'type_qualifier') ptr += ` ${child.text.trim()}`;
+  }
+  return ptr;
+}
+
+function extractDeclaratorTypeSuffix(decl: SyntaxNode, includeArrayBounds: boolean): string {
   // Strip any leaf identifier name from `pointer_declarator` / `reference_declarator` / `array_declarator`
   // while keeping `*`, `const`, `&`, `&&`, and `[N]`.
   let cur: SyntaxNode | null = decl;
   const wrappers: string[] = [];
   let safety = 8;
   while (cur !== null && safety-- > 0) {
-    if (
-      cur.type === 'identifier' ||
-      cur.type === 'field_identifier' ||
-      cur.type === 'type_identifier'
-    ) {
-      break;
-    }
     if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
-      let ptr = '*';
-      for (let i = 0; i < cur.childCount; i++) {
-        const c = cur.child(i);
-        if (c !== null && c.type === 'type_qualifier') ptr += ` ${c.text.trim()}`;
-      }
-      wrappers.unshift(ptr);
+      wrappers.unshift(pointerSpelling(cur));
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(cur.namedChildCount - 1);
       continue;
     }
@@ -876,7 +881,10 @@ function extractDeclaratorTypeSuffix(decl: SyntaxNode): string {
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
       continue;
     }
-    if (cur.type === 'array_declarator' || cur.type === 'abstract_array_declarator') {
+    if (
+      includeArrayBounds &&
+      (cur.type === 'array_declarator' || cur.type === 'abstract_array_declarator')
+    ) {
       const size = cur.childForFieldName('size')?.text.trim() ?? '';
       wrappers.push(`[${size}]`);
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
@@ -928,7 +936,7 @@ function splitQualifier(text: string): { qualifier: string; tail: string } {
   const idx = clean.lastIndexOf('::');
   if (idx < 0) return { qualifier: '', tail: clean };
   return {
-    qualifier: clean.slice(0, idx).replace(/\s+/g, '').replace(/::/g, '.'),
+    qualifier: clean.slice(0, idx).replace(/\s+/g, '').replaceAll('::', '.'),
     tail: clean.slice(idx + 2).trim(),
   };
 }
@@ -980,51 +988,61 @@ export function populateCppCtadBindings(
     const facts = capturedCtadByFile.get(parsed.filePath);
     if (facts === undefined || facts.sites.length === 0) continue;
 
-    // Resolve sites in declaration order so a subsequent local CTAD variable
-    // (`Box b1{42}; Box b2{b1};`) can read `b1`'s synthesized type from scope.
-    const scopeById = new Map<ScopeId, Scope>(parsed.scopes.map((s) => [s.id, s]));
-    for (const site of facts.sites) {
-      const hostScope = findTargetBindingScope(
-        parsed.scopes,
-        scopeById,
-        site.declRange,
-        site.varName,
-      );
-      if (hostScope === undefined) continue;
+    bindCtadSites(parsed, facts.sites, indexes, allShapesByName, allGuidesByName);
+  }
+}
 
-      const resolvedArgs = site.args.map((arg) => resolveArgFromScopeIfNeeded(arg, hostScope));
-      if (resolvedArgs.some((arg) => !arg.known)) {
-        // Negative control (#1896 DoD): any unknown argument suppresses CTAD
-        // synthesis so the variable stays bound to the primary template.
-        continue;
-      }
+function bindCtadSites(
+  parsed: ParsedFile,
+  sites: readonly CppCtadSiteFact[],
+  indexes: ScopeResolutionIndexes,
+  allShapesByName: ReadonlyMap<string, readonly CppClassCtadShapeFact[]>,
+  allGuidesByName: ReadonlyMap<string, readonly CppDeductionGuideFact[]>,
+): void {
+  // Resolve sites in declaration order so a subsequent local CTAD variable
+  // (`Box b1{42}; Box b2{b1};`) can read `b1`'s synthesized type from scope.
+  const scopeById = new Map<ScopeId, Scope>(parsed.scopes.map((s) => [s.id, s]));
+  for (const site of sites) {
+    const hostScope = findTargetBindingScope(
+      parsed.scopes,
+      scopeById,
+      site.declRange,
+      site.varName,
+    );
+    if (hostScope === undefined) continue;
 
-      const deducedArgs = deduceClassTemplateArguments(
-        site,
-        resolvedArgs,
-        hostScope,
-        indexes,
-        allShapesByName,
-        allGuidesByName,
-      );
-      if (deducedArgs === undefined || deducedArgs.length === 0) continue;
-
-      const fullSpelling = `${site.writtenType}<${deducedArgs.join(', ')}>`;
-      const normalized = normalizeCppTypeName(fullSpelling);
-      const bindings = hostScope.typeBindings as Map<string, TypeRef>;
-      const existing = bindings.get(site.varName);
-      bindings.set(site.varName, {
-        rawName: normalized,
-        declaredAtScope: existing?.declaredAtScope ?? hostScope.id,
-        lookupPosition: existing?.lookupPosition ?? {
-          startLine: site.declRange.startLine,
-          startCol: site.declRange.startCol,
-        },
-        lookupPurpose: existing?.lookupPurpose ?? 'value',
-        ...(existing?.bindingRange !== undefined ? { bindingRange: existing.bindingRange } : {}),
-        source: existing?.source ?? 'constructor-inferred',
-      });
+    const resolvedArgs = site.args.map((arg) => resolveArgFromScopeIfNeeded(arg, hostScope));
+    if (resolvedArgs.some((arg) => !arg.known)) {
+      // Negative control (#1896 DoD): any unknown argument suppresses CTAD
+      // synthesis so the variable stays bound to the primary template.
+      continue;
     }
+
+    const deducedArgs = deduceClassTemplateArguments(
+      site,
+      resolvedArgs,
+      hostScope,
+      indexes,
+      allShapesByName,
+      allGuidesByName,
+    );
+    if (deducedArgs === undefined || deducedArgs.length === 0) continue;
+
+    const fullSpelling = `${site.writtenType}<${deducedArgs.join(', ')}>`;
+    const normalized = normalizeCppTypeName(fullSpelling);
+    const bindings = hostScope.typeBindings as Map<string, TypeRef>;
+    const existing = bindings.get(site.varName);
+    bindings.set(site.varName, {
+      rawName: normalized,
+      declaredAtScope: existing?.declaredAtScope ?? hostScope.id,
+      lookupPosition: existing?.lookupPosition ?? {
+        startLine: site.declRange.startLine,
+        startCol: site.declRange.startCol,
+      },
+      lookupPurpose: existing?.lookupPurpose ?? 'value',
+      ...(existing?.bindingRange !== undefined ? { bindingRange: existing.bindingRange } : {}),
+      source: existing?.source ?? 'constructor-inferred',
+    });
   }
 }
 
@@ -1102,7 +1120,7 @@ function deduceClassTemplateArguments(
   // 1. Copy-deduction candidate (`Box<int> b1; Box b2{b1};` -> `Box<int>`).
   if (args.length === 1) {
     const argTerm = parseCppTypeTerm(args[0].typeSpelling);
-    if (argTerm !== null && argTerm.kind === 'app' && argTerm.name === className) {
+    if (argTerm?.kind === 'app' && argTerm.name === className) {
       return argTerm.args.map(canonicalCppTypeTerm);
     }
   }
@@ -1114,73 +1132,8 @@ function deduceClassTemplateArguments(
     if (fromGuides !== undefined) return fromGuides;
   }
 
-  if (args.length === 0) {
-    // Zero-arg construction with defaults on all template parameters (`Box b{};`).
-    const primaryShape = shapes[0];
-    if (primaryShape !== undefined && primaryShape.templateParams.length > 0) {
-      const filled = fillTemplateArgs(
-        primaryShape.templateParams,
-        new Map(),
-        primaryShape.templateParamDefaults,
-      );
-      return filled;
-    }
-    return undefined;
-  }
-
-  // 3. Primary template constructors & aggregate fields.
-  const primaryShape = shapes.length === 1 ? shapes[0] : undefined;
-  if (primaryShape !== undefined) {
-    if (primaryShape.constructors.length > 0) {
-      const fromCtors = deduceFromConstructors(
-        primaryShape.templateParams,
-        primaryShape.templateParamDefaults,
-        primaryShape.constructors,
-        args,
-      );
-      if (fromCtors === 'ambiguous') return undefined;
-      if (fromCtors !== undefined) return fromCtors;
-    }
-
-    if (
-      primaryShape.constructors.length === 0 &&
-      primaryShape.aggregateFieldTypes.length >= args.length
-    ) {
-      const bindings = new Map<string, CppTypeTerm>();
-      const paramSet = new Set(primaryShape.templateParams);
-      let ok = true;
-      for (let i = 0; i < args.length; i++) {
-        if (
-          !unifyCppTypePattern(
-            primaryShape.aggregateFieldTypes[i],
-            args[i].typeSpelling,
-            paramSet,
-            bindings,
-            { adjustCallParam: true },
-          )
-        ) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        const filled = fillTemplateArgs(
-          primaryShape.templateParams,
-          bindings,
-          primaryShape.templateParamDefaults,
-        );
-        if (filled !== undefined) return filled;
-      }
-    }
-
-    // Minimal template struct stub (no explicit ctors and no fields declared in body):
-    // synthesize positional args when arity matches `templateParams.length`, or homogeneous
-    // element type for single-param braced-init (`Vec v{1, 2, 3}`).
-    if (primaryShape.constructors.length === 0 && primaryShape.aggregateFieldTypes.length === 0) {
-      return deducePositionalFallback(primaryShape.templateParams.length, site.isBracedInit, args);
-    }
-    return undefined;
-  }
+  if (args.length === 0) return defaultTemplateArguments(shapes[0]);
+  if (shapes.length === 1) return deduceFromPrimaryShape(shapes[0], args, site.isBracedInit);
 
   // Primary def from `indexes` when `shapes` had none (e.g. forward-declared primary + specializations).
   const primaryDef = matchingDefs.find(
@@ -1193,6 +1146,46 @@ function deduceClassTemplateArguments(
     return deducePositionalFallback(primaryDef.typeParameters.length, site.isBracedInit, args);
   }
   return undefined;
+}
+
+function defaultTemplateArguments(
+  shape: CppClassCtadShapeFact | undefined,
+): readonly string[] | undefined {
+  if (shape === undefined || shape.templateParams.length === 0) return undefined;
+  return fillTemplateArgs(shape.templateParams, new Map(), shape.templateParamDefaults);
+}
+
+function deduceFromPrimaryShape(
+  shape: CppClassCtadShapeFact,
+  args: readonly CppCtadArgFact[],
+  isBracedInit: boolean,
+): readonly string[] | undefined {
+  const { constructors, templateParams, templateParamDefaults, aggregateFieldTypes } = shape;
+  if (constructors.length > 0) {
+    const result = deduceFromConstructors(
+      templateParams,
+      templateParamDefaults,
+      constructors,
+      args,
+    );
+    return result === 'ambiguous' ? undefined : result;
+  }
+  // A stub with no constructors or fields supplies only its template arity.
+  if (aggregateFieldTypes.length === 0) {
+    return deducePositionalFallback(templateParams.length, isBracedInit, args);
+  }
+  if (aggregateFieldTypes.length < args.length) return undefined;
+  const bindings = new Map<string, CppTypeTerm>();
+  const paramSet = new Set(templateParams);
+  for (const [i, arg] of args.entries()) {
+    if (
+      !unifyCppTypePattern(aggregateFieldTypes[i], arg.typeSpelling, paramSet, bindings, {
+        adjustCallParam: true,
+      })
+    )
+      return undefined;
+  }
+  return fillTemplateArgs(templateParams, bindings, templateParamDefaults);
 }
 
 function deducePositionalFallback(
@@ -1243,10 +1236,40 @@ function deduceExternalStlCtad(
   return undefined;
 }
 
+type CtadDeductionResult = readonly string[] | 'ambiguous' | undefined;
+
+function matchCtadParameters(
+  patterns: readonly string[],
+  args: readonly CppCtadArgFact[],
+  paramSet: ReadonlySet<string>,
+): Map<string, CppTypeTerm> | undefined {
+  const bindings = new Map<string, CppTypeTerm>();
+  for (const [i, arg] of args.entries()) {
+    if (!matchParamAgainstCtadArg(patterns[i], arg, paramSet, bindings)) return undefined;
+  }
+  return bindings;
+}
+
+function deduceGuideTarget(
+  guide: CppDeductionGuideFact,
+  args: readonly CppCtadArgFact[],
+): readonly string[] | undefined {
+  const paramSet = new Set(guide.templateParams);
+  const bindings = matchCtadParameters(guide.paramPatterns, args, paramSet);
+  if (!bindings) return undefined;
+  const substituted: string[] = [];
+  for (const targetArg of guide.targetTemplateArgs) {
+    const sub = substituteBindingsInRawType(targetArg, paramSet, bindings);
+    if (sub === null) return undefined;
+    substituted.push(sub);
+  }
+  return substituted;
+}
+
 function deduceFromGuides(
   guides: readonly CppDeductionGuideFact[],
   args: readonly CppCtadArgFact[],
-): readonly string[] | 'ambiguous' | undefined {
+): CtadDeductionResult {
   const nonTemplateResults: Array<readonly string[]> = [];
   const templateResults: Array<{
     guide: CppDeductionGuideFact;
@@ -1265,35 +1288,22 @@ function deduceFromGuides(
       continue;
     }
 
-    const paramSet = new Set(guide.templateParams);
-    const bindings = new Map<string, CppTypeTerm>();
-    let ok = true;
-    for (let i = 0; i < args.length; i++) {
-      if (!matchParamAgainstCtadArg(guide.paramPatterns[i], args[i], paramSet, bindings)) {
-        ok = false;
-        break;
-      }
-    }
-    if (!ok) continue;
-
-    const substituted: string[] = [];
-    for (const targetArg of guide.targetTemplateArgs) {
-      const sub = substituteBindingsInRawType(targetArg, paramSet, bindings);
-      if (sub === null) {
-        ok = false;
-        break;
-      }
-      substituted.push(sub);
-    }
-    if (ok) templateResults.push({ guide, targetArgs: substituted });
+    const targetArgs = deduceGuideTarget(guide, args);
+    if (targetArgs) templateResults.push({ guide, targetArgs });
   }
 
   // Non-template deduction guides outrank template deduction guides (`[over.match.best]/2`).
-  if (nonTemplateResults.length === 1) return nonTemplateResults[0];
-  if (nonTemplateResults.length > 1) {
+  if (nonTemplateResults.length > 0) {
     return allTargetVectorsEqual(nonTemplateResults) ? nonTemplateResults[0] : 'ambiguous';
   }
 
+  return selectTemplateGuide(templateResults, args.length);
+}
+
+function selectTemplateGuide(
+  templateResults: readonly { guide: CppDeductionGuideFact; targetArgs: readonly string[] }[],
+  arity: number,
+): CtadDeductionResult {
   if (templateResults.length === 0) return undefined;
   if (templateResults.length === 1) return templateResults[0].targetArgs;
 
@@ -1303,9 +1313,9 @@ function deduceFromGuides(
         (other) =>
           other !== cand &&
           isCppPatternMoreSpecialized(
-            other.guide.paramPatterns.slice(0, args.length),
+            other.guide.paramPatterns.slice(0, arity),
             new Set(other.guide.templateParams),
-            cand.guide.paramPatterns.slice(0, args.length),
+            cand.guide.paramPatterns.slice(0, arity),
             new Set(cand.guide.templateParams),
             { adjustCallParam: true },
           ),
@@ -1322,7 +1332,7 @@ function deduceFromConstructors(
   defaults: { readonly [paramName: string]: string },
   constructors: readonly CppCtorPatternFact[],
   args: readonly CppCtadArgFact[],
-): readonly string[] | 'ambiguous' | undefined {
+): CtadDeductionResult {
   const paramSet = new Set(templateParams);
   const viable: Array<{ ctor: CppCtorPatternFact; deduced: readonly string[] }> = [];
 
@@ -1330,15 +1340,8 @@ function deduceFromConstructors(
     if (args.length < ctor.requiredParamCount || args.length > ctor.paramPatterns.length) {
       continue;
     }
-    const bindings = new Map<string, CppTypeTerm>();
-    let ok = true;
-    for (let i = 0; i < args.length; i++) {
-      if (!matchParamAgainstCtadArg(ctor.paramPatterns[i], args[i], paramSet, bindings)) {
-        ok = false;
-        break;
-      }
-    }
-    if (!ok) continue;
+    const bindings = matchCtadParameters(ctor.paramPatterns, args, paramSet);
+    if (!bindings) continue;
     const filled = fillTemplateArgs(templateParams, bindings, defaults);
     if (filled !== undefined) viable.push({ ctor, deduced: filled });
   }
@@ -1435,49 +1438,58 @@ function substituteBindingsInRawType(
   return sub === null ? null : canonicalCppTypeTerm(sub);
 }
 
+function substituteNamedTerm(
+  term: Extract<CppTypeTerm, { kind: 'named' }>,
+  paramSet: ReadonlySet<string>,
+  bindings: ReadonlyMap<string, CppTypeTerm>,
+): CppTypeTerm | null {
+  if (term.qualifier !== '' || !paramSet.has(term.name)) return term;
+  const bound = bindings.get(term.name);
+  if (bound === undefined) return null;
+  if (term.cv.size === 0) return bound;
+  if (bound.kind === 'named' || bound.kind === 'app' || bound.kind === 'pointer') {
+    const merged = new Set(bound.cv);
+    for (const flag of term.cv) merged.add(flag);
+    return { ...bound, cv: merged };
+  }
+  return bound;
+}
+
+function substituteArrayTerm(
+  term: Extract<CppTypeTerm, { kind: 'array' }>,
+  paramSet: ReadonlySet<string>,
+  bindings: ReadonlyMap<string, CppTypeTerm>,
+): CppTypeTerm | null {
+  const element = substituteTermBindings(term.element, paramSet, bindings);
+  if (element === null) return null;
+  let bound = term.bound;
+  if (bound !== null && paramSet.has(bound)) {
+    const bTerm = bindings.get(bound);
+    if (bTerm?.kind !== 'named') return null;
+    bound = bTerm.name;
+  }
+  return { kind: 'array', element, bound };
+}
+
 function substituteTermBindings(
   term: CppTypeTerm,
   paramSet: ReadonlySet<string>,
   bindings: ReadonlyMap<string, CppTypeTerm>,
 ): CppTypeTerm | null {
   switch (term.kind) {
-    case 'named': {
-      if (term.qualifier === '' && paramSet.has(term.name)) {
-        const bound = bindings.get(term.name);
-        if (bound === undefined) return null;
-        if (term.cv.size === 0) return bound;
-        if (bound.kind === 'named' || bound.kind === 'app' || bound.kind === 'pointer') {
-          const merged = new Set(bound.cv);
-          for (const f of term.cv) merged.add(f);
-          return { ...bound, cv: merged };
-        }
-        return bound;
-      }
-      return term;
-    }
+    case 'named':
+      return substituteNamedTerm(term, paramSet, bindings);
     case 'pointer': {
       const pointee = substituteTermBindings(term.pointee, paramSet, bindings);
       return pointee === null ? null : { kind: 'pointer', pointee, cv: term.cv };
     }
-    case 'lvalue-ref': {
-      const target = substituteTermBindings(term.target, paramSet, bindings);
-      return target === null ? null : { kind: 'lvalue-ref', target };
-    }
+    case 'lvalue-ref':
     case 'rvalue-ref': {
       const target = substituteTermBindings(term.target, paramSet, bindings);
-      return target === null ? null : { kind: 'rvalue-ref', target };
+      return target === null ? null : { ...term, target };
     }
-    case 'array': {
-      const element = substituteTermBindings(term.element, paramSet, bindings);
-      if (element === null) return null;
-      let bound = term.bound;
-      if (bound !== null && paramSet.has(bound)) {
-        const bTerm = bindings.get(bound);
-        if (bTerm === undefined || bTerm.kind !== 'named') return null;
-        bound = bTerm.name;
-      }
-      return { kind: 'array', element, bound };
-    }
+    case 'array':
+      return substituteArrayTerm(term, paramSet, bindings);
     case 'app': {
       const args: CppTypeTerm[] = [];
       for (const a of term.args) {
@@ -1544,14 +1556,8 @@ function findCandidateClassDefs(
   enclosingNs: string,
   indexes: ScopeResolutionIndexes,
 ): SymbolDefinition[] {
-  const keys =
-    writtenQualifier.length > 0
-      ? enclosingNs.length > 0
-        ? [`${enclosingNs}.${writtenQualifier}.${className}`, `${writtenQualifier}.${className}`]
-        : [`${writtenQualifier}.${className}`]
-      : enclosingNs.length > 0
-        ? [`${enclosingNs}.${className}`, className]
-        : [className];
+  const written = writtenQualifier ? `${writtenQualifier}.${className}` : className;
+  const keys = enclosingNs ? [`${enclosingNs}.${written}`, written] : [written];
 
   const out: SymbolDefinition[] = [];
   const seen = new Set<string>();

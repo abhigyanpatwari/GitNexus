@@ -397,12 +397,8 @@ function stampSwiftExtensionOwnersInTarget(
       owners ??= visibleOwners?.(parsed) ?? new Map();
       const extension =
         scope.kind === 'Function' && scope.parent !== null ? byId.get(scope.parent) : scope;
-      const accepts = writtenOwnerFilter(
-        writtenOwner,
-        parsed,
-        extension,
-        visibleOwners ? owners : undefined,
-      );
+      const visibleTypes = visibleOwners && owners;
+      const accepts = writtenOwnerFilter(writtenOwner, parsed, extension, visibleTypes);
       const visibleOwner = (candidate: SymbolDefinition) =>
         options.visibleNominalAccess?.(candidate, parsed) !== false &&
         accepts?.(candidate) !== false;
@@ -636,12 +632,10 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
 };
 
-function resolveSwiftExtensionCall(
+function enclosingSwiftExtensionMethod(
   site: ReferenceSite,
-  indexes: ScopeResolutionIndexes,
-  model: SemanticModel,
-): ReceiverMemberResolution | undefined {
-  const { scopeTree } = indexes;
+  { scopeTree }: ScopeResolutionIndexes,
+): Scope | undefined {
   let scope = scopeTree.getScope(site.inScope);
   while (scope !== undefined && scope.kind !== 'Class') {
     // A local function or value can shadow the implicit receiver's member.
@@ -655,76 +649,97 @@ function resolveSwiftExtensionCall(
     if (scope.kind === 'Function' && parent?.kind === 'Class') {
       // Type declarations already have an implicit owner in the shared
       // resolver. An extension supplies it through its enclosing method.
-      if (!isExtensionClassScope(parent)) return undefined;
-      const member = scope.ownedDefs.find(
-        (def) => def.type === 'Method' || def.type === 'Constructor',
-      );
-      if (member?.ownerId === undefined) return undefined;
-
-      // A type method and an instance method can share a base name and arity.
-      // The Swift capture pass binds `self` only in instance method bodies.
-      const instanceCaller = scope.typeBindings.get('self')?.source === 'self';
-      const labels = swiftArgumentLabels(indexes, scope.filePath, site.atRange);
-      const matchingReceiver: SymbolDefinition[] = [];
-      const rejectedLabels: string[] = [];
-      const rejectedVisibility: string[] = [];
-      for (const candidate of model.methods.lookupAllByOwner(member.ownerId, site.name)) {
-        if (!swiftCallableAccess(scope.filePath, candidate, indexes)) {
-          rejectedVisibility.push(candidate.nodeId);
-          continue;
-        }
-        const range = candidate.declarationRange;
-        if (range === undefined) return undefined;
-        const targetScope = scopeTree.getScope(
-          makeScopeId({ filePath: candidate.filePath, range, kind: 'Function' }),
-        );
-        if (targetScope === undefined) return undefined;
-        const instanceTarget = targetScope.typeBindings.get('self')?.source === 'self';
-        if (instanceCaller !== instanceTarget) continue;
-        if (labels !== undefined && !swiftLabelsMatch(indexes, candidate, labels)) {
-          rejectedLabels.push(candidate.nodeId);
-          continue;
-        }
-        matchingReceiver.push(candidate);
-      }
-      const rejected = [...rejectedLabels, ...rejectedVisibility];
-      if (matchingReceiver.length === 0 && rejected.length > 0) {
-        // The ordinary namespace lookup can see these same members. Only
-        // defer to it when a file-level function could answer the call.
-        const moduleScope = indexes.moduleScopes.byFilePath.get(scope.filePath);
-        if (
-          moduleScope === undefined ||
-          !lookupBindingsAt(moduleScope, site.name, indexes).some(
-            ({ def }) =>
-              (def.type === 'Function' || def.type === 'Method') &&
-              def.ownerId === undefined &&
-              (def.qualifiedName === undefined || def.qualifiedName === site.name),
-          )
-        ) {
-          return rejectedVisibility.length > 0
-            ? {
-                kind: 'unknown',
-                candidateIds: rejected,
-                detail: 'Swift member visibility is inaccessible or could not be established',
-              }
-            : { kind: 'inapplicable', candidateIds: rejected };
-        }
-      }
-      const candidates = narrowOverloadCandidates(
-        matchingReceiver,
-        site.arity,
-        site.argumentTypes,
-        { argumentTypeClasses: site.argumentTypeClasses },
-      );
-      if (candidates.length > 1) {
-        return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
-      }
-      const definition = candidates[0];
-      return definition === undefined ? undefined : { kind: 'resolved', definition };
+      return isExtensionClassScope(parent) ? scope : undefined;
     }
     scope = parent;
   }
   return undefined;
+}
+
+function swiftExtensionCandidates(
+  site: ReferenceSite,
+  scope: Scope,
+  indexes: ScopeResolutionIndexes,
+  methods: readonly SymbolDefinition[],
+) {
+  // A type method and an instance method can share a base name and arity.
+  // The Swift capture pass binds `self` only in instance method bodies.
+  const instanceCaller = scope.typeBindings.get('self')?.source === 'self';
+  const labels = swiftArgumentLabels(indexes, scope.filePath, site.atRange);
+  const matchingReceiver: SymbolDefinition[] = [];
+  const rejectedLabels: string[] = [];
+  const rejectedVisibility: string[] = [];
+  for (const candidate of methods) {
+    if (!swiftCallableAccess(scope.filePath, candidate, indexes)) {
+      rejectedVisibility.push(candidate.nodeId);
+      continue;
+    }
+    const range = candidate.declarationRange;
+    if (range === undefined) return undefined;
+    const targetScope = indexes.scopeTree.getScope(
+      makeScopeId({ filePath: candidate.filePath, range, kind: 'Function' }),
+    );
+    if (targetScope === undefined) return undefined;
+    const instanceTarget = targetScope.typeBindings.get('self')?.source === 'self';
+    if (instanceCaller !== instanceTarget) continue;
+    if (labels !== undefined && !swiftLabelsMatch(indexes, candidate, labels)) {
+      rejectedLabels.push(candidate.nodeId);
+      continue;
+    }
+    matchingReceiver.push(candidate);
+  }
+  return { matchingReceiver, rejectedLabels, rejectedVisibility };
+}
+
+function hasSwiftModuleFunction(
+  filePath: string,
+  name: string,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  const moduleScope = indexes.moduleScopes.byFilePath.get(filePath);
+  if (moduleScope === undefined) return false;
+  return lookupBindingsAt(moduleScope, name, indexes).some(
+    ({ def }) =>
+      (def.type === 'Function' || def.type === 'Method') &&
+      def.ownerId === undefined &&
+      (def.qualifiedName === undefined || def.qualifiedName === name),
+  );
+}
+
+function resolveSwiftExtensionCall(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const scope = enclosingSwiftExtensionMethod(site, indexes);
+  if (scope === undefined) return undefined;
+  const member = scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Constructor');
+  if (member?.ownerId === undefined) return undefined;
+  const methods = model.methods.lookupAllByOwner(member.ownerId, site.name);
+  const matches = swiftExtensionCandidates(site, scope, indexes, methods);
+  if (matches === undefined) return undefined;
+  const { matchingReceiver, rejectedLabels, rejectedVisibility } = matches;
+  const rejected = [...rejectedLabels, ...rejectedVisibility];
+  if (matchingReceiver.length === 0 && rejected.length > 0) {
+    // Defer to ordinary namespace lookup only when a file-level function
+    // could answer the call.
+    if (hasSwiftModuleFunction(scope.filePath, site.name, indexes)) return undefined;
+    return rejectedVisibility.length > 0
+      ? {
+          kind: 'unknown',
+          candidateIds: rejected,
+          detail: 'Swift member visibility is inaccessible or could not be established',
+        }
+      : { kind: 'inapplicable', candidateIds: rejected };
+  }
+  const candidates = narrowOverloadCandidates(matchingReceiver, site.arity, site.argumentTypes, {
+    argumentTypeClasses: site.argumentTypeClasses,
+  });
+  if (candidates.length > 1) {
+    return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+  }
+  const definition = candidates[0];
+  return definition === undefined ? undefined : { kind: 'resolved', definition };
 }
 
 function uniqueOwnerForExtensionPrefix(

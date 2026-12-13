@@ -1327,28 +1327,22 @@ function classDefsByQualifiedName(
 function extractRawTemplateArguments(rawClassName: string): readonly string[] | undefined {
   const open = rawClassName.indexOf('<');
   if (open < 0) return undefined;
-  let depth = 0;
+  let depth = 1;
   let start = open + 1;
   const args: string[] = [];
-  for (let i = open; i < rawClassName.length; i++) {
+  for (let i = start; i < rawClassName.length; i++) {
     const ch = rawClassName[i];
-    if (ch === '<') {
-      depth++;
-    } else if (ch === '>') {
-      depth--;
-      if (depth === 0) {
-        const tail = rawClassName.slice(start, i).trim();
-        if (tail.length > 0) args.push(tail);
-        return args.length > 0 ? args : undefined;
-      }
-      if (depth < 0) return undefined;
-    } else if (ch === ',' && depth === 1) {
-      const seg = rawClassName.slice(start, i).trim();
-      if (seg.length > 0) args.push(seg);
-      start = i + 1;
-    }
+    if (ch === '<') depth++;
+    else if (ch === '>') depth--;
+
+    const separator = ch === ',' && depth === 1;
+    if (depth !== 0 && !separator) continue;
+    const argument = rawClassName.slice(start, i).trim();
+    if (argument.length > 0) args.push(argument);
+    if (depth === 0) break;
+    start = i + 1;
   }
-  return undefined;
+  return depth === 0 && args.length > 0 ? args : undefined;
 }
 
 function selectMatchingTemplateSpecializations(
@@ -1619,29 +1613,25 @@ export function resolveClassBindingForName(
     // matches, a decline, and a fall through to whatever base-name declaration
     // the walk reached first. Candidates the scope chain actually offers are
     // ranked ahead of it, exactly as every other lookup in this file does.
-    const lexicalMatches = selectMatchingTemplateSpecializations(
+    let matches = selectMatchingTemplateSpecializations(
       classBindingsVisibleFrom(lexical, baseName, scopes),
       rawWantedArgs,
       scopeId,
       scopes,
       lookup,
     );
-    if (lexicalMatches !== 'ambiguous') {
-      if (lexicalMatches.length === 1) return lexicalMatches[0];
-      if (lexicalMatches.length === 0) {
-        // Workspace-wide fallback — consulted ONLY when the scope chain offered no
-        // match, which is how a declaration specialized in a different file than
-        // the one instantiating it still binds.
-        const indexMatches = selectMatchingTemplateSpecializations(
-          classDefsByQualifiedName(baseName, scopes),
-          rawWantedArgs,
-          scopeId,
-          scopes,
-          lookup,
-        );
-        if (indexMatches !== 'ambiguous' && indexMatches.length === 1) return indexMatches[0];
-      }
+    // Consult the workspace only if no specialization was visible in the
+    // scope chain. A lexical tie must stay ambiguous.
+    if (matches !== 'ambiguous' && matches.length === 0) {
+      matches = selectMatchingTemplateSpecializations(
+        classDefsByQualifiedName(baseName, scopes),
+        rawWantedArgs,
+        scopeId,
+        scopes,
+        lookup,
+      );
     }
+    if (matches !== 'ambiguous' && matches.length === 1) return matches[0];
   }
 
   // ── Base-name route ────────────────────────────────────────────────────────
@@ -1727,6 +1717,24 @@ export function resolveQualifiedClassSpelling(
   return theInstantiationAgnosticDeclaration(candidates);
 }
 
+// Prefer a relative name inside its enclosing class. A different namespace
+// must keep the raw key first so same-tail local bindings do not win.
+function qualifiedClassKeys(
+  normalized: string,
+  normParts: readonly string[],
+  enclosing: readonly string[],
+): string[] {
+  const isRelativeToEnclosing =
+    enclosing.length > 0 && normParts.length > 0 && normParts[0] === enclosing.at(-1);
+  const keys: string[] = [];
+  if (!isRelativeToEnclosing) keys.push(normalized);
+  for (let i = enclosing.length; i >= 1; i--) {
+    keys.push([...enclosing.slice(0, i), normalized].join('.'));
+  }
+  if (!keys.includes(normalized)) keys.push(normalized);
+  return keys;
+}
+
 function qualifiedClassCandidatesInNamespace(
   startScope: ScopeId,
   rawQualifiedName: string,
@@ -1739,38 +1747,24 @@ function qualifiedClassCandidatesInNamespace(
     ? []
     : enclosingScopeSegments(startScope, scopes, enclosingClassDef);
   const normParts = splitQualifiedName(normalized);
-  const isRelativeToEnclosing =
-    enclosing.length > 0 &&
-    normParts.length > 0 &&
-    normParts[0] === enclosing[enclosing.length - 1];
-  const keys: string[] = [];
-  if (!isRelativeToEnclosing) keys.push(normalized);
-  for (let i = enclosing.length; i >= 1; i--) {
-    keys.push([...enclosing.slice(0, i), normalized].join('.'));
-  }
-  if (!keys.includes(normalized)) keys.push(normalized);
-
-  for (const key of keys) {
-    const ids = scopes.qualifiedNames.get(key);
-    if (ids.length === 0) continue;
-    const defs = ids
-      .map((id) => scopes.defs.get(id))
-      .filter((def): def is SymbolDefinition => def !== undefined && isClassLike(def.type));
+  for (const key of qualifiedClassKeys(normalized, normParts, enclosing)) {
+    const defs = classDefsByQualifiedName(key, scopes);
     if (defs.length > 0) return defs;
   }
 
-  const tail = normParts[normParts.length - 1];
+  return classesWithNamespacePrefix(normParts, scopes);
+}
+
+function classesWithNamespacePrefix(
+  normParts: readonly string[],
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  const tail = normParts.at(-1);
   const qualifier = normParts.slice(0, -1).join('.');
   if (tail === undefined || qualifier.length === 0) return [];
-  const out: SymbolDefinition[] = [];
-  for (const id of scopes.qualifiedNames.get(tail)) {
-    const def = scopes.defs.get(id);
-    if (def === undefined || !isClassLike(def.type)) continue;
-    const np = def.namespacePrefix;
-    if (np === undefined || np.length === 0) continue;
-    if (np === qualifier || np.endsWith(`.${qualifier}`)) out.push(def);
-  }
-  return out;
+  return classDefsByQualifiedName(tail, scopes).filter(
+    (def) => def.namespacePrefix === qualifier || def.namespacePrefix?.endsWith(`.${qualifier}`),
+  );
 }
 
 /**
@@ -1933,55 +1927,17 @@ export function resolveQualifiedInheritanceBase(
   // inside `namespace A` → `B.Foo`, not `A.Foo`), try the raw normalized key
   // FIRST so same-tail local bindings don't win (#2046 / #1991).
   const normParts = splitQualifiedName(normalized);
-  const isRelativeToEnclosing =
-    enclosing.length > 0 &&
-    normParts.length > 0 &&
-    normParts[0] === enclosing[enclosing.length - 1];
-  const keys: string[] = [];
-  if (!isRelativeToEnclosing) {
-    keys.push(normalized);
-  }
-  for (let i = enclosing.length; i >= 1; i--) {
-    keys.push([...enclosing.slice(0, i), normalized].join('.'));
-  }
-  if (!keys.includes(normalized)) {
-    keys.push(normalized);
-  }
+  for (const key of qualifiedClassKeys(normalized, normParts, enclosing)) {
+    const candidates = classDefsByQualifiedName(key, scopes);
+    if (candidates.length === 0) continue;
+    if (candidates.length === 1) return candidates[0];
 
-  for (const key of keys) {
-    const ids = scopes.qualifiedNames.get(key);
-    if (ids.length === 0) continue;
-    let unique: SymbolDefinition | undefined;
-    let count = 0;
-    for (const id of ids) {
-      const def = scopes.defs.get(id);
-      if (def !== undefined && isClassLike(def.type)) {
-        unique = def;
-        count++;
-      }
-    }
-    if (count === 1) return unique;
-    if (count > 1) {
-      // #1993: same-tail bases collide at this namespace-omitted key (`NS1::A::Inner`
-      // and `NS2::A::Inner` both key `A.Inner`). Break the tie with the bridge's
-      // `namespacePrefix` sidecar — prefer the candidate in the SAME enclosing
-      // namespace as the deriving class. Bridge-held: `def.qualifiedName` and the
-      // index keys are untouched; still refuse when the sidecar can't pick a unique.
-      const childPrefix = enclosingClassDef?.namespacePrefix;
-      if (childPrefix !== undefined && childPrefix.length > 0) {
-        let nsUnique: SymbolDefinition | undefined;
-        let nsCount = 0;
-        for (const id of ids) {
-          const def = scopes.defs.get(id);
-          if (def !== undefined && isClassLike(def.type) && def.namespacePrefix === childPrefix) {
-            nsUnique = def;
-            nsCount++;
-          }
-        }
-        if (nsCount === 1) return nsUnique;
-      }
-      return undefined; // genuine tie → refuse, don't guess
-    }
+    // #1993: break ties only when a single candidate shares the deriving
+    // class's namespace. A genuine tie must stop the search at this key.
+    const childPrefix = enclosingClassDef?.namespacePrefix;
+    if (!childPrefix) return undefined;
+    const local = candidates.filter((candidate) => candidate.namespacePrefix === childPrefix);
+    return local.length === 1 ? local[0] : undefined;
   }
 
   // Qualifier-vs-sidecar fallback (#2046). Languages whose class `qualifiedName`
@@ -1990,25 +1946,8 @@ export function resolveQualifiedInheritanceBase(
   // same-tail collision by matching the explicit qualifier (`B`) against each
   // candidate's `namespacePrefix` sidecar. Commit only on a unique match — a
   // still-ambiguous qualifier refuses (never guesses a wrong EXTENDS/CALLS edge).
-  const tail = normParts[normParts.length - 1];
-  const qualifier = normParts.slice(0, -1).join('.');
-  if (tail !== undefined && qualifier.length > 0) {
-    const tailIds = scopes.qualifiedNames.get(tail);
-    let qUnique: SymbolDefinition | undefined;
-    let qCount = 0;
-    for (const id of tailIds) {
-      const def = scopes.defs.get(id);
-      if (def === undefined || !isClassLike(def.type)) continue;
-      const np = def.namespacePrefix;
-      if (np === undefined || np.length === 0) continue;
-      if (np === qualifier || np.endsWith(`.${qualifier}`)) {
-        qUnique = def;
-        qCount++;
-      }
-    }
-    if (qCount === 1) return qUnique;
-  }
-  return undefined;
+  const matches = classesWithNamespacePrefix(normParts, scopes);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
