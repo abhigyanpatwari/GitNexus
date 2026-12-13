@@ -1038,11 +1038,13 @@ function expressionMacroCalls(
   return out;
 }
 
+const EMPTY_MACRO_BINDINGS: RustMacroBindings = { type: new Set(), value: new Set() };
+
 /** Resolve each nested invocation independently. Source ranges compose one token tree at a time. */
 export function synthesizeRustMacroArgumentCalls(
   input: RustMacroInput,
   resolve: (path: string) => MacroEvaluation | undefined,
-  inherited: RustMacroBindings = { type: new Set(), value: new Set() },
+  inherited: RustMacroBindings = EMPTY_MACRO_BINDINGS,
   depth = 0,
 ): CaptureMatch[] {
   if (depth >= MAX_MACRO_NESTING) return [];
