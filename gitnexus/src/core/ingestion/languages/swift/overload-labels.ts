@@ -2,7 +2,11 @@ import type { ParsedFile, Range, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
-import { hasSwiftDefault, isVariadicParameter } from './parameter-shape.js';
+import {
+  hasSwiftDefault,
+  isVariadicParameter,
+  swiftExternalParameterLabel,
+} from './parameter-shape.js';
 
 type ParameterKind = 'required' | 'default' | 'variadic';
 
@@ -62,10 +66,9 @@ export function captureSwiftParameterLabels(
   const kinds: ParameterKind[] = [];
   for (const node of declaration.namedChildren) {
     if (node.type !== 'parameter') continue;
-    const name = node.childForFieldName('external_name') ?? node.childForFieldName('name');
-    if (name?.type !== 'simple_identifier' || name.isMissing) return;
-    const label = canonicalName(name.text);
-    parameters.push(label === '_' ? '' : label);
+    const label = swiftExternalParameterLabel(node);
+    if (label === undefined) return;
+    parameters.push(label);
     kinds.push(parameterKind(node));
   }
   if (kinds.some((kind) => kind !== 'required')) labels.kindsByPosition[positionKey(range)] = kinds;

@@ -358,24 +358,34 @@ function populateSwiftExtensionOwners(
   for (const files of filesByTarget.values()) {
     stampSwiftExtensionOwnersInTarget(files, { writtenOwner, visibleNominalAccess });
   }
-  stampSwiftExtensionSubscriptsFromImports(
-    parsedFiles,
-    ctx?.resolutionConfig,
-    writtenOwner,
-    visibleNominalAccess,
+  // A module-qualified owner can be distinguished from a nested type only
+  // after imports are known. Retry still-ownerless members against the
+  // types visible from the extension's file, including imported subscripts
+  // that overload the type's own subscript (#4461).
+  const typeDefs = parsedFiles.flatMap((parsed) =>
+    parsed.localDefs.filter((def) => isClassLike(def.type) && def.qualifiedName !== undefined),
   );
+  if (typeDefs.length === 0) return;
+  const canSee = swiftTypeVisibility(parsedFiles, ctx?.resolutionConfig, { exactImports: true });
+  stampSwiftExtensionOwnersInTarget(parsedFiles, {
+    visibleOwners: (parsed) =>
+      groupByQualifiedName(
+        typeDefs.filter(
+          (def) => canSee(parsed, def) && visibleNominalAccess(def, parsed) !== false,
+        ),
+      ),
+    writtenOwner,
+  });
 }
 
 type OwnersByName = ReadonlyMap<string, readonly SymbolDefinition[]>;
 
 interface StampOptions {
-  /** Only extension subscripts, not extension methods. */
-  readonly subscriptsOnly?: boolean;
   /** The owner table for one file; default one table for all `parsedFiles`. */
   readonly visibleOwners?: (parsed: ParsedFile) => OwnersByName;
   /** A sibling's private type must not preempt a visible imported owner. */
   readonly visibleNominalAccess?: ReturnType<typeof swiftNominalAccess>['visibleNominalAccess'];
-  /** Narrows a subscript's owner by the extension's written name. */
+  /** Narrows a member's owner by the extension's written name. */
   readonly writtenOwner?: SwiftWrittenOwner;
 }
 
@@ -390,9 +400,7 @@ function stampSwiftExtensionOwnersInTarget(
     const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
     let owners: OwnersByName | null = ownersByName;
     for (const scope of parsed.scopes) {
-      const members = extensionMembersOf(scope, byId, options.subscriptsOnly === true).filter(
-        (def) => def.ownerId === undefined,
-      );
+      const members = extensionMembersOf(scope, byId).filter((def) => def.ownerId === undefined);
       if (members.length === 0) continue;
       owners ??= visibleOwners?.(parsed) ?? new Map();
       const extension =
@@ -477,39 +485,6 @@ function placementFrom(
   return placement;
 }
 
-/**
- * An extension subscript overloads its type's own wherever the extension is
- * written, including a target that only imports the type's target (#4461).
- * Left ownerless it would let the type's body subscript answer an index the
- * extension's subscript selects. Its owner is the unique type of that name
- * the extension's file can see (`swiftTypeVisibility`): its own module, which
- * the per-target pass already tried, and the modules it imports. A type in a
- * module the file does not import is no candidate, so it neither takes the
- * extension nor makes the owner ambiguous. Two visible types decline.
- */
-function stampSwiftExtensionSubscriptsFromImports(
-  parsedFiles: readonly ParsedFile[],
-  resolutionConfig: unknown,
-  writtenOwner: SwiftWrittenOwner,
-  visibleNominalAccess: ReturnType<typeof swiftNominalAccess>['visibleNominalAccess'],
-): void {
-  const typeDefs = parsedFiles.flatMap((parsed) =>
-    parsed.localDefs.filter((def) => isClassLike(def.type) && def.qualifiedName !== undefined),
-  );
-  if (typeDefs.length === 0) return;
-  const canSee = swiftTypeVisibility(parsedFiles, resolutionConfig, { exactImports: true });
-  stampSwiftExtensionOwnersInTarget(parsedFiles, {
-    subscriptsOnly: true,
-    visibleOwners: (parsed) =>
-      groupByQualifiedName(
-        typeDefs.filter(
-          (def) => canSee(parsed, def) && visibleNominalAccess(def, parsed) !== false,
-        ),
-      ),
-    writtenOwner,
-  });
-}
-
 function classLikeDefsByQualifiedName(
   parsedFiles: readonly ParsedFile[],
 ): Map<string, SymbolDefinition[]> {
@@ -564,7 +539,6 @@ function stampExtensionOwner(
 function extensionMembersOf(
   scope: Scope,
   byId: ReadonlyMap<ScopeId, Scope>,
-  subscriptsOnly: boolean,
 ): readonly SymbolDefinition[] {
   if (scope.kind === 'Class') {
     if (!isExtensionClassScope(scope)) return [];
@@ -573,7 +547,7 @@ function extensionMembersOf(
         def.type === 'Method' && def.qualifiedName?.endsWith(`.${SWIFT_SUBSCRIPT_MEMBER}`) === true,
     );
   }
-  if (subscriptsOnly || scope.kind !== 'Function') return [];
+  if (scope.kind !== 'Function') return [];
   const parent = scope.parent === null ? undefined : byId.get(scope.parent);
   return parent?.kind === 'Class' && isExtensionClassScope(parent) ? scope.ownedDefs : [];
 }

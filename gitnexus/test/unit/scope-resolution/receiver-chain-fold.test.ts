@@ -308,6 +308,12 @@ it('preserves the selected member only on the final repeated subscript in a comp
 });
 
 describe('foldReceiverChain — index step', () => {
+  it.each(['3|repos|ix', '3|nested|ix|ix'])('vetoes rejected-only operands in %s', (encoded) => {
+    const check = IndexOperandCheck.forChain(decodeReceiverChain(encoded));
+    expect(check?.rejected).toBe(true);
+    expect(check?.blocksMemberLookup).toBe(true);
+  });
+
   it('declines a subscript on a non-container class whose member name collides with the element type', () => {
     // `Grid` declares `[i: number]: Item` AND its own `run`. Identity kept the
     // fold on `Grid`, so `grid[0].run()` emitted `Grid.run`; the element's owner

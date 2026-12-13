@@ -6,6 +6,12 @@
     "edges": 4
   },
   {
+    "project": "cpp-qualified-specialization",
+    "families": ["mark"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
     "project": "cpp-explicit-enumerator",
     "families": ["numeric"],
     "sites": 4,

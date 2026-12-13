@@ -187,6 +187,27 @@ extension Mixed {
       expect(ownerOf([coll, declareArray('Coll2'), reexport, extendArray('')])).toBe(arrayIn(coll));
     });
 
+    it.each([
+      ['import Coll\nimport Coll2', 'Coll.Array', true],
+      ['import Coll2', 'Coll.Array', false],
+      ['import Coll\nimport Coll2', 'Array', false],
+    ])('selects the visible owner of a method in %s extension %s', (imports, owner, visible) => {
+      const coll = withSource('public class Array<T> {}', 'Sources/Coll/Array.swift');
+      const ext = withSource(
+        `${imports}\nextension ${owner} { func added() {} }`,
+        'Sources/App/Ext.swift',
+      );
+      stampWithSource([
+        coll,
+        withSource('public class Array<T> {}', 'Sources/Coll2/Array.swift'),
+        ext,
+      ]);
+      const method = ext.parsed.localDefs.find((d) => d.qualifiedName?.endsWith('.added'));
+      expect(method).toBeDefined();
+      expect(arrayIn(coll.parsed)).toBeDefined();
+      expect(method?.ownerId).toBe(visible ? arrayIn(coll.parsed) : undefined);
+    });
+
     it('preserves the declaration scope of a re-exported Array when a binding is rehydrated', () => {
       const sources = new Map([
         ['Sources/Coll/Array.swift', 'public class Array<T> {}'],

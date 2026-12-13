@@ -137,3 +137,10 @@ struct PlainRecord {
 };
 
 int opaqueSource();
+
+namespace ns {
+template<class T> class Bare;
+template<> struct Bare<bool> {
+  void booleanOnly() {}
+};
+} // namespace ns

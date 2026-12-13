@@ -74,6 +74,16 @@ void positiveQualifiedPartialSpec() {
   h.nsPtrSpecHit();
 }
 
+void positiveQualifiedExplicit() {
+  ns::Bare<bool> item;
+  item.booleanOnly();
+}
+
+void negativeQualifiedExplicit() {
+  ns::Bare<int> item;
+  item.booleanOnly();
+}
+
 void positiveCtadLiteralInt() {
   Box b{42};
   b.boxIntSpecHit();

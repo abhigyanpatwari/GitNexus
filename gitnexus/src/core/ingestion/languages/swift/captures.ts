@@ -86,6 +86,20 @@ const SWIFT_INTEGER_LITERALS = new Set([
   'bin_literal',
 ]);
 
+const SWIFT_RANGE_EXPRESSIONS = new Set([
+  'range_expression',
+  'open_start_range_expression',
+  'open_end_range_expression',
+]);
+
+/** A single unlabeled index may select an element. A written range selects a slice. */
+function swiftElementIndexOperand(subscript: SyntaxNode): SyntaxNode | undefined {
+  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
+  if (operands.length !== 1 || operands[0].childForFieldName('name') !== null) return;
+  const value = operands[0].childForFieldName('value') ?? operands[0];
+  return SWIFT_RANGE_EXPRESSIONS.has(value.type) ? undefined : value;
+}
+
 /**
  * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
  * one element only with a single unlabeled integer-literal operand. A range, a
@@ -97,12 +111,10 @@ function swiftSubscriptSelectsElement(
   subscript: SyntaxNode,
   record?: (site: SwiftNamedOptionalIndex) => void,
 ): boolean {
-  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
-  if (operands.length !== 1) return false;
-  const [operand] = operands;
-  if (operand.childForFieldName('name') !== null) return false;
+  const operand = swiftElementIndexOperand(subscript);
   return (
-    SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type) &&
+    operand !== undefined &&
+    SWIFT_INTEGER_LITERALS.has(operand.type) &&
     swiftOptionalIndexAllowed(subscript, record)
   );
 }
@@ -588,7 +600,10 @@ function prepareSwiftCall(
   const call = nodeMap['@reference.repeated-element'];
   if (!call) return true;
   const receiver = swiftRepeatedElementSubscript(call);
-  if (!receiver || !swiftSubscriptSelectsElement(receiver)) return false;
+  // Recovery requires a plausible element index and the right unwrap depth.
+  // A dynamic operand still produces a call, with a truncated receiver chain.
+  if (!receiver || !swiftElementIndexOperand(receiver) || !swiftOptionalIndexAllowed(receiver))
+    return false;
   const start = nodeToCapture('@reference.receiver', receiver);
   const member = nodeToCapture('@reference.call.member', call);
   grouped['@reference.receiver'] = start;

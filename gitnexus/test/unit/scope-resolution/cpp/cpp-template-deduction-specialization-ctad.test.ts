@@ -184,6 +184,38 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     expect(verdict('Alias, Alias')).toBe('compatible');
   });
 
+  it.each([
+    ['T* p, U q', 'const int*', 'int', 'incompatible'],
+    ['T* p, U q', 'int*', 'const int', 'compatible'],
+    ['T* p, U q', 'unsigned int*', 'int', 'incompatible'],
+    ['const T* p, U q', 'const int*', 'int', 'compatible'],
+    ['const T* p, U q', 'const volatile int*', 'int', 'incompatible'],
+    ['T* p, U* q', 'int const*', 'const int*', 'compatible'],
+    ['T* p, U* q', 'int*', 'const int*', 'incompatible'],
+    ['T* p, U* q', 'int* const*', 'const int**', 'incompatible'],
+    ['T* p, U* q', 'int* const*', 'int* const*', 'compatible'],
+    ['T* p, U* q', 'Alias*', 'int*', 'unknown'],
+  ])('deduces is_same_v for (%s) with %s and %s', (params, left, right, expected) => {
+    const [payload] = extractConstraintPayloads(`
+      #include <type_traits>
+      template<class T, class U> requires std::is_same_v<T, U>
+      void same(${params});
+    `);
+    const def: SymbolDefinition = {
+      nodeId: 'fn:same',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    const argumentTypes = [left, right];
+    expect(
+      cppConstraintCompatibility({ arity: 2 }, def, {
+        argumentTypes,
+        argumentTypeClasses: argumentTypes.map((type) => classifyCppParameterType(type)),
+      }),
+    ).toBe(expected);
+  });
+
   it('marks multi-occurrence, nested-container, non-deduced, and forwarding-ref shapes unknown', () => {
     const payloads = extractConstraintPayloads(`
       #include <type_traits>

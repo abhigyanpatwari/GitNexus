@@ -27,7 +27,7 @@ import type {
   ParameterTypeClass,
   SymbolDefinition,
 } from 'gitnexus-shared';
-import { classifyCppParameterType } from './arity-metadata.js';
+import { classifyCppParameterType, normalizeCppTemplateArgType } from './arity-metadata.js';
 import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
 import type {
@@ -134,9 +134,9 @@ const REGISTRY = new Map<string, AtomicEvaluator>([
       if (args.length < 2 || args[0].typeClass === 'unknown' || args[1].typeClass === 'unknown') {
         return 'unknown';
       }
-      if (args[0].templateArgument !== undefined && args[1].templateArgument !== undefined) {
-        return templateArgumentEquality(args[0].templateArgument, args[1].templateArgument);
-      }
+      const [left, right] = args.map((arg) => arg.templateArgument);
+      if (left !== undefined && right !== undefined) return templateArgumentEquality(left, right);
+      if (left !== undefined || right !== undefined) return 'unknown';
       return args[0].typeClass === args[1].typeClass ? 'compatible' : 'incompatible';
     },
   ],
@@ -275,12 +275,51 @@ function resolveTemplateParamConstraintArg(
 
   const unwrap = payload.paramUnwraps?.[paramName];
   if (unwrap === undefined) {
-    return classifyConstraintArg(
-      tokenForArg(ctx, argIdx),
-      shapeForTemplateParam(ctx, paramName, argIdx, def),
-    );
+    const shape = shapeForTemplateParam(ctx, paramName, argIdx, def);
+    const token = tokenForArg(ctx, argIdx);
+    const arg = classifyConstraintArg(token, shape);
+    // Deducing a by-value parameter discards top-level cv, not pointee cv.
+    if (!shape) return arg;
+    return { ...arg, templateArgument: templateParamIdentity(shape, shape.pointerDepth, 'none') };
   }
   return unwrapConstraintArg(unwrap, ctx, argIdx);
+}
+
+/** Keep every surviving pointer level. The aggregate cv field alone cannot
+ * distinguish int* const from const int*. */
+function templateParamIdentity(
+  shape: ParameterTypeClass,
+  depth: number,
+  outer: ParameterTypeClass['cv'],
+): string | undefined {
+  if (outer === 'unknown' || shape.indirection === 'unknown' || shape.pointeeKind) return undefined;
+  const args = shape.templateArguments ? `<${shape.templateArguments.join(', ')}>` : '';
+  let spelling = shape.typeIdentity ?? shape.base + args;
+  for (let level = 0; level <= depth; level++) {
+    const cv = level === depth ? outer : pointeeCv(shape, level);
+    if (cv === 'unknown') return undefined;
+    if (level === 0) {
+      if (cv !== 'none') spelling = `${cv} ${spelling}`;
+    } else {
+      spelling += cv === 'none' ? '*' : `* ${cv}`;
+    }
+  }
+  return normalizeCppTemplateArgType(spelling);
+}
+
+function pointeeCv(shape: ParameterTypeClass, level: number): ParameterTypeClass['cv'] {
+  return shape.cvLevels?.[level] ?? (shape.pointerDepth === 1 ? shape.cv : 'unknown');
+}
+
+function qualifierAfterDeduction(
+  cv: ParameterTypeClass['cv'],
+  provided: Extract<CppTemplateParamUnwrap, { kind: 'pointer' }>['qualifiers'],
+): ParameterTypeClass['cv'] {
+  if (!provided || cv === 'unknown') return cv;
+  const keepConst = cv.includes('const') && !provided.includes('const');
+  const keepVolatile = cv.includes('volatile') && !provided.includes('volatile');
+  if (keepConst) return keepVolatile ? 'const volatile' : 'const';
+  return keepVolatile ? 'volatile' : 'none';
 }
 
 function unwrapConstraintArg(
@@ -301,14 +340,18 @@ function unwrapConstraintArg(
         return { typeClass: 'unknown' };
       }
       const remDepth = argShape.pointerDepth - unwrap.depth;
+      const cv = qualifierAfterDeduction(pointeeCv(argShape, remDepth), unwrap.qualifiers);
       const peeledShape: ParameterTypeClass = {
         base: argShape.base,
-        cv: 'unknown',
+        cv,
         indirection: remDepth > 0 ? 'pointer' : 'value',
         pointerDepth: remDepth,
       };
       // The original token can still include the pointer removed by deduction.
-      return classifyConstraintArg(argShape.base, peeledShape);
+      return {
+        ...classifyConstraintArg(argShape.base, peeledShape),
+        templateArgument: templateParamIdentity(argShape, remDepth, cv),
+      };
     }
     case 'lvalue-ref': {
       if (argShape === undefined) return classifyConstraintArg(argToken);

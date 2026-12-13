@@ -1,4 +1,13 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { canonicalName } from './identifiers.js';
+
+/** The call-site label used for overload selection and declaration identity. */
+export function swiftExternalParameterLabel(parameter: SyntaxNode): string | undefined {
+  const name = parameter.childForFieldName('external_name') ?? parameter.childForFieldName('name');
+  if (name?.type !== 'simple_identifier' || name.isMissing) return undefined;
+  const label = canonicalName(name.text);
+  return label === '_' ? '' : label;
+}
 
 // The default is a sibling of the parameter in tree-sitter-swift.
 export function hasSwiftDefault(parameter: SyntaxNode): boolean {

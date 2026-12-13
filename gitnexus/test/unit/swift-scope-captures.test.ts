@@ -956,6 +956,17 @@ func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
     ]);
   });
 
+  it('keeps repeated unwrap calls with a dynamic subscript as unresolved captures', () => {
+    const source = `func literal(_ repos: [Repo??]) { repos[0]!!.marker() }
+func dynamic(_ repos: [Repo??], _ i: Int) { repos[i]!!.marker() }
+func offset(_ repos: [Repo??], _ i: Int) { repos[i + 1]!!.marker() }`;
+    expect(markerChains(source)).toEqual([
+      [1, '3|repos|i'],
+      [2, '3|repos|i|~'],
+      [3, '3|repos|i|~'],
+    ]);
+  });
+
   it('rejects unwrapped sugar optional elements and keeps chained/force-unwrapped forms (#4527)', () => {
     const source = `struct Item {
     var prop: Item? { nil }

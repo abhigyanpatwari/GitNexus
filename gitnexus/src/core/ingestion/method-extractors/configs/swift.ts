@@ -10,8 +10,12 @@ import type {
 import { findVisibility, hasKeyword, hasModifier } from '../../field-extractors/configs/helpers.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { memoizeDeclarationFact } from '../declaration-facts.js';
-import { hasSwiftDefault, isVariadicParameter } from '../../languages/swift/parameter-shape.js';
+import { declarationParameterTypes, memoizeDeclarationFact } from '../declaration-facts.js';
+import {
+  hasSwiftDefault,
+  isVariadicParameter,
+  swiftExternalParameterLabel,
+} from '../../languages/swift/parameter-shape.js';
 
 // ---------------------------------------------------------------------------
 // Swift helpers
@@ -246,6 +250,22 @@ function extractSwiftAnnotations(node: SyntaxNode): string[] {
 // Swift config
 // ---------------------------------------------------------------------------
 
+const parametersOf = memoizeDeclarationFact(extractSwiftParameters);
+
+// The worker uses this suffix for both the declaration and the enclosing
+// caller. Keep the ordinary tag for functions whose parameters are all "_".
+function swiftFreeFunctionIdSuffix(node: SyntaxNode, arity: number): string | undefined {
+  if (arity === 0 || node.parent?.type !== 'source_file') return undefined;
+  const labels = node.namedChildren
+    .filter((child) => child.type === 'parameter')
+    .map(swiftExternalParameterLabel);
+  if (labels.length !== arity || labels.includes(undefined) || !labels.some(Boolean))
+    return undefined;
+  const types = declarationParameterTypes(parametersOf(node));
+  const typeTag = types.length ? `~${types.join(',')}` : '';
+  return `#${arity}${typeTag}~labels:${labels.join(',')}`;
+}
+
 export const swiftMethodConfig: MethodExtractionConfig = {
   language: SupportedLanguages.Swift,
 
@@ -269,7 +289,8 @@ export const swiftMethodConfig: MethodExtractionConfig = {
 
   extractName: memoizeDeclarationFact(extractSwiftName),
   extractReturnType: memoizeDeclarationFact(extractSwiftReturnType),
-  extractParameters: memoizeDeclarationFact(extractSwiftParameters),
+  extractParameters: parametersOf,
+  extractGraphIdSuffix: swiftFreeFunctionIdSuffix,
 
   extractVisibility(node) {
     return findVisibility(node, SWIFT_VIS, 'internal', 'modifiers');

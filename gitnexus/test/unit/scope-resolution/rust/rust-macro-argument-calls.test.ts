@@ -574,6 +574,7 @@ describe('Rust calls in macro arguments', () => {
 
   it.each([
     ['extern crate other as std;', true, true],
+    ['extern crate other as r#std;', true, true],
     ['extern crate other as renamed;', false, false],
     ['extern crate std;', false, false],
     ['#![no_implicit_prelude]', false, true],
@@ -614,6 +615,8 @@ describe('Rust calls in macro arguments', () => {
 
   it.each([
     ['extern crate other as core;', { externCrates: [{ name: 'other', alias: 'core' }] }],
+    ['extern crate r#other as r#core;', { externCrates: [{ name: 'other', alias: 'core' }] }],
+    ['extern crate r#std;', { externCrates: [{ name: 'std' }] }],
     [
       'extern crate std;\nextern crate alloc;',
       { externCrates: [{ name: 'std' }, { name: 'alloc' }] },

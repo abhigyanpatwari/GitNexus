@@ -33,7 +33,12 @@ export type ConstraintExpr =
   | { readonly kind: 'unknown' };
 
 export type CppTemplateParamUnwrap =
-  | { readonly kind: 'pointer'; readonly depth: number }
+  | {
+      readonly kind: 'pointer';
+      readonly depth: number;
+      /** Qualifiers supplied by the pattern (const T*), not deduced into T. */
+      readonly qualifiers?: readonly ('const' | 'volatile')[];
+    }
   | { readonly kind: 'lvalue-ref' }
   | {
       readonly kind: 'template-arg';
@@ -540,7 +545,11 @@ function extractOneLevelDeductionsFromParameter(
     if (declShape.pointerDepth > 0) {
       out.set(tname, {
         argIdx,
-        unwrap: { kind: 'pointer', depth: declShape.pointerDepth },
+        unwrap: {
+          kind: 'pointer',
+          depth: declShape.pointerDepth,
+          ...(declShape.qualifiers.length && { qualifiers: declShape.qualifiers }),
+        },
       });
       return;
     }
@@ -550,7 +559,7 @@ function extractOneLevelDeductionsFromParameter(
     }
     // Forwarding reference (`T&&` without cv-qualifier) deduces `U&` on lvalues
     // and `U` on rvalues; leave unknown without expression value-category facts.
-    if (declShape.refKind === 'rvalue-ref' && !declShape.hasCvQualifier) {
+    if (declShape.refKind === 'rvalue-ref' && declShape.qualifiers.length === 0) {
       return;
     }
     out.set(tname, { argIdx, unwrap: { kind: 'lvalue-ref' } });
@@ -597,12 +606,12 @@ function recordContainerDeductions(
 function inspectParameterDeclarator(paramNode: SyntaxNode): {
   pointerDepth: number;
   refKind: 'none' | 'lvalue-ref' | 'rvalue-ref';
-  hasCvQualifier: boolean;
+  qualifiers: readonly ('const' | 'volatile')[];
 } | null {
-  const hasCvQualifier = paramNode.children.some(
-    (child) =>
-      child?.type === 'type_qualifier' && ['const', 'volatile'].includes(child.text.trim()),
-  );
+  const qualifiers = paramNode.children
+    .filter((child) => child.type === 'type_qualifier')
+    .map((child) => child.text.trim())
+    .filter((word) => word === 'const' || word === 'volatile');
 
   let pointerDepth = 0;
   let refKind: 'none' | 'lvalue-ref' | 'rvalue-ref' = 'none';
@@ -622,7 +631,7 @@ function inspectParameterDeclarator(paramNode: SyntaxNode): {
     }
     break;
   }
-  return { pointerDepth, refKind, hasCvQualifier };
+  return { pointerDepth, refKind, qualifiers };
 }
 
 function subtreeContainsTemplateParam(node: SyntaxNode, templateSet: ReadonlySet<string>): boolean {

@@ -667,7 +667,7 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  // rustc: `extern crate other as core;` at the root renames `core` for the whole crate and leaves
+  // rustc: `extern crate other as r#core;` at the root renames `core` for the whole crate and leaves
   // `std` and `alloc` alone; an `extern crate` inside a module binds its name in that module only.
   it.each([
     'via_std_absolute',

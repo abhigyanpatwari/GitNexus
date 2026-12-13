@@ -7,9 +7,9 @@
   },
   {
     "project": "swift-overloads",
-    "families": ["load"],
-    "sites": 3,
-    "edges": 2
+    "families": ["load", "labelled"],
+    "sites": 6,
+    "edges": 5
   },
   {
     "project": "swift-shadowed-array",
@@ -38,8 +38,8 @@
   {
     "project": "swift-imported-nested",
     "families": ["save"],
-    "sites": 2,
-    "edges": 2,
+    "sites": 3,
+    "edges": 3,
     "modules": ["Library", "Use"]
   },
   {

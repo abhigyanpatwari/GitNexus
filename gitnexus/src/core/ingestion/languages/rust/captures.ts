@@ -383,15 +383,21 @@ function canIntroduceMacroItems(node: SyntaxNode): boolean {
 }
 
 const STANDARD_CRATES = new Set(['std', 'core', 'alloc']);
+// Raw identifiers bind under the same name in both the module and the extern prelude.
+function canonicalCrateField(node: SyntaxNode, field: 'name' | 'alias'): string | undefined {
+  const token = node.childForFieldName(field);
+  return token === null ? undefined : canonicalRustIdent(token.text);
+}
+
 const rebindsStandardCrate = (node: SyntaxNode): boolean =>
   node.type === 'extern_crate_declaration' &&
-  STANDARD_CRATES.has(node.childForFieldName('alias')?.text ?? '');
+  STANDARD_CRATES.has(canonicalCrateField(node, 'alias') ?? '');
 
 /** The `extern crate` items of the file that name or rename a standard crate. */
 function standardExternCrates(root: SyntaxNode): RustExternCrate[] {
   return root.descendantsOfType('extern_crate_declaration').flatMap((node) => {
-    const name = node.childForFieldName('name')?.text;
-    const alias = node.childForFieldName('alias')?.text;
+    const name = canonicalCrateField(node, 'name');
+    const alias = canonicalCrateField(node, 'alias');
     if (name === undefined || !(STANDARD_CRATES.has(name) || STANDARD_CRATES.has(alias ?? '')))
       return [];
     const owner = node.parent;

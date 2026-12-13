@@ -87,6 +87,11 @@ describe('C++ template deduction, specialization selection & CTAD (#1896)', () =
     ]);
   });
 
+  it('checks the arguments even when the only qualified definition is a specialization', () => {
+    expect(callsFrom('positiveQualifiedExplicit').map((c) => c.target)).toEqual(['booleanOnly']);
+    expect(callsFrom('negativeQualifiedExplicit')).toEqual([]);
+  });
+
   // ── B6: CTAD & user-defined deduction guides ──────────────────────────────
 
   it('attaches deduced template arguments from CTAD literals, pointer args, and user deduction guides', () => {

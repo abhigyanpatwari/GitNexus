@@ -790,6 +790,22 @@ for (const variant of [
   });
 }
 
+describe.skipIf(!swiftAvailable)('Swift module-qualified extension methods', () => {
+  const result = useFixture('swift-module-extension', {
+    'Kit/Model.swift': 'public struct Item { public func shared() -> Int { 1 } }',
+    'App/Decoy.swift': 'struct Decoy { func shared() -> Int { 2 } }',
+    'App/Extra.swift': 'import Kit\nextension Kit.Item { func wrapped() -> Int { shared() } }',
+  });
+
+  it('resolves implicit self on the extended type despite a local method with the same name', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === 'wrapped')
+        .map((edge) => [edge.target, edge.targetFilePath]),
+    ).toEqual([['shared', 'Kit/Model.swift']]);
+  });
+});
+
 describe.skipIf(!swiftAvailable)('Swift import X: common local and member names', () => {
   const result = useFixture('swift-fanout-locals', localsFixture());
 

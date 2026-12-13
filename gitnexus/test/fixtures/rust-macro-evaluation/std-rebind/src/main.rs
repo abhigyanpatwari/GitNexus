@@ -1,9 +1,9 @@
 #![allow(dead_code, unused_imports)]
-// `extern crate other as core;` at the crate root puts `other` in the extern prelude under the name
+// `extern crate other as r#core;` at the crate root puts `other` in the extern prelude under the name
 // `core`, for the whole crate: `::core` and a bare `core` name it, `::std` and `::alloc` stay the
 // standard crates. An `extern crate` inside a module binds the name in that module only. `other`'s
 // macros drop their arguments; main asserts how often rustc runs the call.
-extern crate other as core;
+extern crate other as r#core;
 extern crate alloc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

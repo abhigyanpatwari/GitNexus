@@ -1684,7 +1684,10 @@ export function resolveQualifiedClassSpelling(
   if (bindsTypeParameter(scopeId, normalized.slice(0, dot), scopes)) return undefined;
   const enclosingClass = findEnclosingClassDef(scopeId, scopes);
   const unique = resolveQualifiedInheritanceBase(scopeId, rawClassName, scopes, enclosingClass);
-  if (unique !== undefined || !rawClassName.includes('<')) return unique;
+  // Inheritance lookup strips arguments. A sole specialization still needs
+  // to match the instantiation at this site.
+  if (!rawClassName.includes('<') || (unique && !carriesOwnTemplateArguments(unique)))
+    return unique;
 
   const rawWantedArgs =
     lookup?.matchTemplateSpecializations !== undefined
@@ -1692,13 +1695,15 @@ export function resolveQualifiedClassSpelling(
       : extractTemplateArguments(rawClassName);
   if (rawWantedArgs === undefined || rawWantedArgs.length === 0) return undefined;
 
-  const candidates = qualifiedClassCandidatesInNamespace(
-    scopeId,
-    rawClassName,
-    normalized,
-    scopes,
-    enclosingClass,
-  );
+  const candidates = unique
+    ? [unique]
+    : qualifiedClassCandidatesInNamespace(
+        scopeId,
+        rawClassName,
+        normalized,
+        scopes,
+        enclosingClass,
+      );
   if (candidates.length === 0) return undefined;
 
   const specMatches = selectMatchingTemplateSpecializations(
