@@ -161,17 +161,17 @@ export function trackAnnotationReads(
   const reads: AnnotationRead[] = [];
   return {
     reads,
-    record(annotation: Parser.SyntaxNode) {
+    record(annotation: Parser.SyntaxNode, location = annotation) {
       names.clear();
       bind(annotation);
       if (!names.size) return;
       let declaration: Parser.SyntaxNode | undefined;
-      let node: Parser.SyntaxNode | null = annotation;
+      let node: Parser.SyntaxNode | null = location;
       while (node && !classes.has(node.type)) {
         if (node.type === methodKind) declaration ??= node;
         node = node.parent;
       }
-      declaration ??= node ?? annotation.tree.rootNode;
+      declaration ??= node ?? location.tree.rootNode;
       reads.push({
         names: [...names],
         start: declaration.startPosition.row + lineOffset,

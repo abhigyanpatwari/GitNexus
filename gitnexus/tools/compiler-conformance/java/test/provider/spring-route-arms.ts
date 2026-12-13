@@ -458,19 +458,27 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     }
   });
 
-  // The grammar loses a class annotation whose qualifier holds an escape: javac binds
-  // `@fo\\u0072eign.RequestMapping` to the package `foreign` and
-  // `@org.springframework...R\\u0065questMapping` to the framework's type, but the file can no longer
-  // be read for its annotations, so it gives no route on either side (a route dropped, never a
-  // route published without its prefix).
-  for (const [label, qualified] of [
-    ['a package segment', '@fo\\u0072eign.RequestMapping("/api")'],
-    ['the last segment', '@org.springframework.web.bind.annotation.R\\u0065questMapping("/api")'],
-  ]) {
-    it(`gives no route from a file whose class annotation holds an escape in ${label} of its qualifier`, async () => {
+  // javac translates the escapes before binding the wildcard imports. A
+  // composed annotation with no recoverable mapping could still add a prefix.
+  for (const [label, qualified, paths] of [
+    ['a foreign qualifier', '@fo\\u0072eign.RequestMapping("/api")', ['/x']],
+    [
+      'the Spring name',
+      '@org.springframework.web.bind.annotation.R\\u0065questMapping("/api")',
+      ['/api/x'],
+    ],
+    ['an unknown composed mapping', '@route.C\\u006fmposed("/api")', []],
+  ] as const) {
+    it(`checks the class prefix after recovering an escape in ${label}`, async () => {
       const source = `${HEAD}@RestController ${qualified} class A { @GetMapping("/x") String m() { return ""; } }`;
-      assert.deepEqual(ingestion(source), []);
-      assert.deepEqual(await scan({ [SRC_A]: source }), []);
+      assert.deepEqual(
+        ingestion(source),
+        paths.map((path) => `GET ${path}`),
+      );
+      assert.deepEqual(
+        await scan({ [SRC_A]: source }),
+        paths.map((path) => `provider spring GET ${path}`),
+      );
     });
   }
 

@@ -389,12 +389,17 @@ class KotlinAnnotationScope {
     const written = qualifier.join('.');
     if (springAnnotationHomes(name)?.includes(written)) {
       // Kotlin falls back to the package only when the lexical classifier chain is incomplete.
-      return this.memberChain(this.typesInScope(annotation, qualifier[0]), [
-        ...qualifier.slice(1),
-        name,
-      ]).length
-        ? 'foreign'
-        : 'spring';
+      const [first, ...rest] = qualifier;
+      const local = this.typesInScope(annotation, first);
+      if (local.length)
+        return this.memberChain(local, [...rest, name]).length ? 'foreign' : 'spring';
+      // A classifier imported under the leading package name can supply
+      // the entire path in another file. An incomplete chain still falls
+      // through to the package.
+      const imported = this.imports?.single.get(first);
+      if (imported)
+        return this.projectBinding([imported, ...rest, name].join('.'), name) ?? 'spring';
+      return 'spring';
     }
     // The file's own package names the classes the file declares at its top level, and through
     // them their member classes: `@row.Outer.GetMapping` in package `row` names a member of `Outer`.

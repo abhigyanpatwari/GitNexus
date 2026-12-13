@@ -451,6 +451,14 @@ export function javaAnnotationFacts(
   for (const owner of root.namedChildren) {
     if (!namedTypes.has(owner.type)) continue;
     collectAnnotationMembers(owner, packageName, packageName, definitions, scope);
+    if (tracker && root.hasError && owner.type === 'class_declaration') {
+      // A repaired annotation belongs to a synthetic tree. Record its
+      // dependency against the original class for rescan and retention.
+      const modifiers = owner.namedChildren.find((node) => node.type === 'modifiers');
+      const recovered =
+        attachedSpringAnnotations(owner, modifiers) ?? detachedSpringAnnotations(owner);
+      for (const annotation of recovered) tracker.record(annotation, owner);
+    }
   }
   const imports = readImports(root);
   const requests = new Set(
@@ -571,13 +579,17 @@ function detachedSpringMappings(
   const annotations =
     owner.namedChildren.find((node) => node.type === 'modifiers')?.namedChildren ?? [];
   const home = springAnnotationHomes('RequestMapping')?.[0];
-  const singleImports = readImports(original).single;
+  if (!home) return undefined;
+  const imports = readImports(original);
   const standard: Parser.SyntaxNode[] = [];
   let hasMapping = false;
   for (const annotation of annotations) {
     const written = annotation.childForFieldName('name')?.text;
     if (!written) return undefined;
-    const name = written.includes('.') ? written : singleImports.get(written);
+    // A wildcard supplies a candidate only. The binder checks lexical,
+    // explicit and same-package names in the original compilation unit.
+    const wildcard = imports.onDemand.has(home) ? home + '.' + written : undefined;
+    const name = written.includes('.') ? written : (imports.single.get(written) ?? wildcard);
     if (name === home + '.RestController') standard.push(annotation);
     else if (name?.endsWith('.RequestMapping')) {
       hasMapping = true;
@@ -677,7 +689,6 @@ class AnnotationScope {
   }
 
   bind(annotation: Parser.SyntaxNode): AnnotationBinding {
-    if (recoveredSpringAnnotations.has(annotation)) return 'spring';
     let binding = this.bound.get(annotation.id);
     if (binding === undefined) {
       const written = annotationWrittenName(annotation);
@@ -690,7 +701,11 @@ class AnnotationScope {
       )
         return 'unproven';
       // A broken declaration, import, or qualifier can change the binding of later names.
-      if (this.hasUnreadableEscape(annotation, written, name)) return 'foreign';
+      if (
+        !recoveredSpringAnnotations.has(annotation) &&
+        this.hasUnreadableEscape(annotation, written, name)
+      )
+        return 'foreign';
       binding =
         dot < 0
           ? this.bindSimple(annotation, name)
@@ -721,13 +736,18 @@ class AnnotationScope {
     if (
       web &&
       springAnnotationHomes(name)?.includes(web) &&
-      written === web + '.' + name &&
+      (written === web + '.' + name || written === name) &&
       annotation.parent?.parent?.type === 'method_declaration'
     ) {
       this.readableRequestPrefixes ??= this.unreadable.every(
         (error) => detachedHeader(error) !== undefined,
       );
-      return !this.readableRequestPrefixes;
+      // An escaped class header can coexist with a simple method
+      // annotation. Require its binding to be known before admitting it.
+      return (
+        !this.readableRequestPrefixes ||
+        (written === name && this.bindSimple(annotation, name) !== 'spring')
+      );
     }
     const service = springAnnotationHomes('HttpExchange')?.[0];
     if (

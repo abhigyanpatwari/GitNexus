@@ -138,6 +138,24 @@ class \u203FOwner { @interface GetMapping { String value(); } }
 @${web}.RestController @org.springframework.web.bind.annotat\u0069on.RequestMapping("/real") public class SpringPrefix {
   @${web}.GetMapping("/requires-prefix") public void handle() {}
 }`,
+  [java + 'escaped/WildPrefix.java']: String.raw`package escaped;
+import ${web}.*;
+@RestController @RequestM\u0061pping("/wild-prefix") public class WildPrefix {
+  @${web}.GetMapping("/item") public void handle() {}
+  @GetMapping("/plain") public void plain() {}
+}`,
+  [java + 'escaped/Attached.java']: String.raw`package escaped;
+import ${web}.*;
+@RestC\u006fntroller @RequestMapping("/attached") public class Attached {
+  @${web}.GetMapping("/item") public void handle() {}
+}`,
+  [java + 'hidden/RequestMapping.java']:
+    'package hidden; public @interface RequestMapping { String value(); }',
+  [java + 'hidden/HiddenPrefix.java']: String.raw`package hidden;
+import ${web}.*;
+@RestController @RequestM\u0061pping("/bad-prefix") public class HiddenPrefix {
+  @${web}.GetMapping("/shadow-item") public void handle() {}
+}`,
   [java + 'isolated/Api.java']: `package isolated; import ${web}.*;
 @RestController class Api { @GetMapping("/isolated") void run() {} }`,
   'elsewhere/src/main/java/isolated/GetMapping.java':
@@ -230,6 +248,31 @@ import ${web}.*
   @GetMapping("/comment-shadow") fun ignored() {}
   @${web}.GetMapping("/comment-real") fun real() {}
 }`,
+  [kt + 'other/Org.kt']: `package other
+class Org {
+  class springframework {
+    class web {
+      class bind {
+        class annotation {
+          annotation class GetMapping(val value: String)
+        }
+      }
+    }
+  }
+}
+class Empty`,
+  [kt + 'consumers/Masked.kt']: `package consumers
+import ${web}.RestController
+import other.Org as org
+@RestController class Masked {
+  @${web}.GetMapping("/masked-package") fun fake() {}
+}`,
+  [kt + 'consumers/Fallback.kt']: `package consumers
+import ${web}.RestController
+import other.Empty as org
+@RestController class Fallback {
+  @${web}.GetMapping("/fallback-package") fun real() {}
+}`,
   [kt + 'app/Wildcard.kt']: `package app
 import ${web}.*
 @RestController class Wildcard {
@@ -265,6 +308,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/array-b',
     '/array-c',
     '/array-d',
+    '/attached/item',
     '/base',
     '/base/fixed',
     '/base/literal',
@@ -278,10 +322,13 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/inherited',
     '/isolated',
     '/real/requires-prefix',
+    '/shadow-item',
     String.raw`/user/{id:\\d+}/child`,
     '/wild-explicit',
     '/wild-field',
     '/wild-independent',
+    '/wild-prefix/item',
+    '/wild-prefix/plain',
   ]);
 });
 
@@ -291,6 +338,7 @@ if (KOTLIN_HTTP_PLUGIN)
       '/alias',
       '/comment-real',
       '/default-alias',
+      '/fallback-package',
       '/nested-real',
       '/qualified-alias',
       '/vendor',
@@ -319,6 +367,10 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/base/literal', java + 'inherit/Controller.java'],
       ['/comment', java + 'comment/ChildC.java'],
       ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
+      ['/wild-prefix/item', java + 'escaped/WildPrefix.java'],
+      ['/wild-prefix/plain', java + 'escaped/WildPrefix.java'],
+      ['/attached/item', java + 'escaped/Attached.java'],
+      ['/shadow-item', java + 'hidden/HiddenPrefix.java'],
       ['/currency-control', java + 'escaped/Currency.java'],
       ['/import-control', java + 'escaped/ImportComment.java'],
       ['/import-line', java + 'escaped/ImportLine.java'],
@@ -334,6 +386,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
     if (KOTLIN_HTTP_PLUGIN)
       expected.push(
         ['/comment-real', kt + 'commented/Consumer.kt'],
+        ['/fallback-package', kt + 'consumers/Fallback.kt'],
         ['/default-alias', kt + 'DefaultAlias.kt'],
         ['/vendor', kt + 'uses/Vendor.kt'],
         ['/nested-real', kt + 'app/MemberApi.kt'],
