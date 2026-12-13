@@ -9,6 +9,7 @@ import {
   FIXTURES,
   getRelationships,
   runPipelineFromRepo,
+  useFixture,
   type PipelineResult,
 } from '../../../support/fixtures.js';
 
@@ -118,5 +119,42 @@ describe('C++ template deduction, specialization selection & CTAD (#1896)', () =
     expect(callsFrom('negativeNonTemplateClassUntouched').map((c) => c.target)).toEqual([
       'plainHit',
     ]);
+  });
+});
+
+describe('C++ deduction guides across a header boundary', () => {
+  const app = useFixture(
+    'cpp-overlapping-guides',
+    {
+      'Guides.h': `#pragma once
+template<class T> struct Box { Box(T); };
+template<> struct Box<int> { Box(int); void boxHit(); };
+Box(int) -> Box<int>;
+Box(const int&) -> Box<int>;
+
+template<class T> struct Pair { Pair(T); };
+template<> struct Pair<int> { Pair(int); void pairHit(); };
+template<class U> Pair(U) -> Pair<U>;
+template<class V> Pair(const V&) -> Pair<V>;
+
+template<class T> struct Exact { Exact(T); };
+template<> struct Exact<int> { Exact(int); void exactHit(); };
+Exact(int) -> Exact<int>;
+Exact(char) -> Exact<char>;
+`,
+      'main.cpp': `#include "Guides.h"
+void nonTemplate() { Box a{1}; a.boxHit(); }
+void withTemplate() { Pair b{1}; b.pairHit(); }
+void uniqueGuide() { Exact d{1}; d.exactHit(); }
+`,
+    },
+    { workerPoolSize: 2, skipGraphPhases: true },
+  );
+
+  it('links the specialization only when its guide wins uniquely', () => {
+    const hits = getRelationships(app(), 'CALLS')
+      .filter((edge) => edge.target.endsWith('Hit'))
+      .map((edge) => [edge.source, edge.rel.targetId]);
+    expect(hits).toEqual([['uniqueGuide', 'Method:Guides.h:Exact<int>.exactHit#0']]);
   });
 });

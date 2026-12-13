@@ -1436,9 +1436,10 @@ function deduceFromGuides(
     if (targetArgs) templateResults.push({ guide, targetArgs });
   }
 
-  // Non-template deduction guides outrank template deduction guides (`[over.match.best]/2`).
+  // Equal targets do not break an overload tie. Require a single best guide
+  // before using its result, just as for an implicit guide from a constructor.
   if (nonTemplateResults.length > 0) {
-    return allTargetVectorsEqual(nonTemplateResults) ? nonTemplateResults[0] : 'ambiguous';
+    return nonTemplateResults.length === 1 ? nonTemplateResults[0] : 'ambiguous';
   }
 
   return selectTemplateGuide(templateResults, args.length);
@@ -1465,10 +1466,7 @@ function selectTemplateGuide(
           ),
       ),
   );
-  if (undominated.length === 1) return undominated[0].targetArgs;
-  return allTargetVectorsEqual(undominated.map((u) => u.targetArgs))
-    ? undominated[0].targetArgs
-    : 'ambiguous';
+  return undominated.length === 1 ? undominated[0].targetArgs : 'ambiguous';
 }
 
 function deduceFromConstructors(
@@ -1507,10 +1505,7 @@ function deduceFromConstructors(
           ),
       ),
   );
-  if (undominated.length === 1) return undominated[0].deduced;
-  return allTargetVectorsEqual(undominated.map((u) => u.deduced))
-    ? undominated[0].deduced
-    : 'ambiguous';
+  return undominated.length === 1 ? undominated[0].deduced : 'ambiguous';
 }
 
 function matchParamAgainstCtadArg(
@@ -1655,14 +1650,6 @@ function substituteTermBindings(
       return { kind: 'app', name: term.name, qualifier: term.qualifier, cv: term.cv, args };
     }
   }
-}
-
-function allTargetVectorsEqual(vectors: ReadonlyArray<readonly string[]>): boolean {
-  if (vectors.length <= 1) return true;
-  const first = vectors[0];
-  return vectors.every(
-    (v) => v.length === first.length && v.every((item, idx) => item === first[idx]),
-  );
 }
 
 function enclosingNamespacePath(scopeId: ScopeId, indexes: ScopeResolutionIndexes): string {

@@ -766,6 +766,46 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
     expect(binding('root')).toBe('k::Y<short>');
   });
 
+  it('requires a unique deduction even when competing candidates yield the same type', () => {
+    const src = `
+      template<class T> void accept(T&);
+      template<class T> struct Box { Box(T); };
+      Box(int) -> Box<int>;
+      Box(const int&) -> Box<int>;
+      template<class T> struct Pair { Pair(T); };
+      template<class U> Pair(U) -> Pair<U>;
+      template<class V> Pair(const V&) -> Pair<V>;
+      template<class T> struct Ctx { Ctx(T); Ctx(const T&); };
+      template<class T> struct Exact { Exact(T); };
+      Exact(int) -> Exact<int>;
+      Exact(char) -> Exact<char>;
+      template<class T> struct Ranked { Ranked(T); };
+      template<class U> Ranked(U) -> Ranked<U>;
+      template<class U> Ranked(U*) -> Ranked<U*>;
+      void check() {
+        Box a{1};
+        Pair b{1};
+        Ctx c{1};
+        Exact d{1};
+        int* ptr = nullptr;
+        Ranked e{ptr};
+        accept(a);
+        accept(b);
+        accept(c);
+        accept(d);
+        accept(e);
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'ambiguous.cpp');
+    // GCC rejects Box and Clang accepts it. Both reject Pair and Ctx.
+    expect(calls).toEqual([undefined, undefined, undefined, ['int'], ['int*']]);
+    expect(binding('a')).toBe('Box');
+    expect(binding('b')).toBe('Pair');
+    expect(binding('c')).toBe('Ctx');
+    expect(binding('d')).toBe('Exact<int>');
+    expect(binding('e')).toBe('Ranked<int*>');
+  });
+
   it('forwards an lvalue only through a guide with its own deduced parameter', () => {
     const src = `
       template<class T> void accept(T&);
