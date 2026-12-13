@@ -12,7 +12,11 @@ import {
 import { getRustParser, getRustScopeQuery } from './query.js';
 import { recordRustCacheHit, recordRustCacheMiss } from './cache-stats.js';
 import { splitRustUseDeclaration } from './import-decomposer.js';
-import { synthesizeRustReceiverBinding } from './receiver-binding.js';
+import {
+  isRustSelfParameter,
+  rustSelfParameter,
+  synthesizeRustReceiverBinding,
+} from './receiver-binding.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
@@ -170,6 +174,7 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
 export interface RustMacroFacts {
   readonly indexDeclarations?: RustIndexDeclarations;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
+  readonly traitReceivers?: Readonly<Record<string, RustTraitReceiver>>;
   readonly macros: readonly {
     readonly name: string;
     readonly line: number;
@@ -183,7 +188,32 @@ export interface RustMacroFacts {
   }[];
 }
 
+/** An impl for &T does not make T implement the trait. Keep the written
+ * receiver and each method's self mode separate from nominal heritage. */
+interface RustTraitReceiver {
+  readonly type: string;
+  readonly trait: string;
+  readonly methods: Readonly<Record<string, string>>;
+}
+
 const macroFactsByFile = new Map<string, RustMacroFacts>();
+
+function storeRustFacts(
+  filePath: string,
+  facts: RustMacroFacts,
+  traitReceivers: Record<string, RustTraitReceiver>,
+): void {
+  if (Object.keys(traitReceivers).length) {
+    macroFactsByFile.set(filePath, { ...facts, traitReceivers });
+  } else if (
+    facts.indexDeclarations ||
+    facts.macros.length > 0 ||
+    facts.mods.length > 0 ||
+    (facts.moduleDeclarations?.length ?? 0) > 0
+  ) {
+    macroFactsByFile.set(filePath, facts);
+  }
+}
 
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: { name: string; line: number; exported: boolean }[] = [];
@@ -261,13 +291,6 @@ export function emitRustScopeCaptures(
   // drained; never let a fact-free source inherit them.
   macroFactsByFile.delete(filePath);
   const facts = rustMacroFacts(tree.rootNode);
-  if (
-    facts.indexDeclarations ||
-    facts.macros.length > 0 ||
-    facts.mods.length > 0 ||
-    (facts.moduleDeclarations?.length ?? 0) > 0
-  )
-    macroFactsByFile.set(filePath, facts);
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);
@@ -468,8 +491,10 @@ export function emitRustScopeCaptures(
     out.push(grouped);
   }
 
-  out.push(...synthesizeRustInheritanceReferences(tree.rootNode));
+  const traitReceivers: Record<string, RustTraitReceiver> = {};
+  out.push(...synthesizeRustInheritanceReferences(tree.rootNode, traitReceivers));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, RUST_CALLABLE_CAPTURE_OPTIONS));
+  storeRustFacts(filePath, facts, traitReceivers);
 
   return out;
 }
@@ -596,13 +621,22 @@ function rustTypeListCapture(tag: string, node: SyntaxNode): Capture {
  * `generic_type`'s `type:` field (which may itself be either). Inherent impls
  * (`impl S {}`, no `trait:` field) still emit nothing.
  */
-function synthesizeRustInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
+function synthesizeRustInheritanceReferences(
+  root: SyntaxNode,
+  receivers: Record<string, RustTraitReceiver>,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   walkNamedTree(root, (node) => {
     if (node.type !== 'impl_item') return;
     const traitField = node.childForFieldName('trait');
     const typeField = node.childForFieldName('type');
     if (traitField === null || typeField === null) return;
+    const { row, column } = node.startPosition;
+    receivers[row + 1 + ':' + column] = {
+      trait: traitField.text,
+      type: typeField.text,
+      methods: collectTraitMethods(node),
+    };
     const traitName = bareTypeIdentifier(traitField);
     const structName = bareTypeIdentifier(typeField);
     if (traitName === null || structName === null) return;
@@ -664,6 +698,38 @@ function bareTypeIdentifier(node: SyntaxNode): SyntaxNode | null {
   return null;
 }
 
+function referencePrefix(node: SyntaxNode): string {
+  if (!node.children.some((child) => child.type === '&')) return '';
+  return node.namedChildren.some((child) => child.type === 'mutable_specifier') ? '&mut ' : '&';
+}
+
+/** A typed receiver may use nested references to Self. Do not infer the
+ * implementing type from an arbitrary wrapper such as Box<Self>. */
+function traitMethodReceiver(method: SyntaxNode): string | undefined {
+  const parameter = rustSelfParameter(method);
+  if (!parameter) return;
+  if (parameter.type === 'self_parameter') return referencePrefix(parameter);
+  let type = parameter.childForFieldName('type');
+  let prefix = '';
+  while (type?.type === 'reference_type') {
+    prefix += referencePrefix(type);
+    type = type.childForFieldName('type');
+  }
+  return type?.text === 'Self' ? prefix : undefined;
+}
+
+function collectTraitMethods(impl: SyntaxNode): Record<string, string> {
+  const methods: Record<string, string> = {};
+  for (const method of impl.childForFieldName('body')?.namedChildren ?? []) {
+    if (method.type !== 'function_item') continue;
+    const receiver = traitMethodReceiver(method);
+    if (receiver === undefined) continue;
+    const { row, column } = method.startPosition;
+    methods[row + 1 + ':' + column] = receiver;
+  }
+  return methods;
+}
+
 function findEnclosingImpl(node: SyntaxNode): SyntaxNode | null {
   let current: SyntaxNode | null = node.parent;
   while (current !== null) {
@@ -695,7 +761,7 @@ function computeRustDeclarationArity(fnNode: SyntaxNode): {
   for (let i = 0; i < params.namedChildCount; i++) {
     const child = params.namedChild(i);
     if (child === null) continue;
-    if (child.type === 'self_parameter') continue;
+    if (isRustSelfParameter(child)) continue;
     if (child.type === 'parameter') count++;
   }
   // Rust has no default parameters or overloading
@@ -711,7 +777,12 @@ function scopedCallParameter(
 ): string | undefined {
   const args = call.childForFieldName('arguments');
   let arg = args?.namedChildren.find((child) => !child.isExtra);
-  if (arg?.type === 'reference_expression') arg = arg.childForFieldName('value') ?? undefined;
+  let borrow = '';
+  while (arg?.type === 'reference_expression') {
+    if (arg.children.some((child) => child.type === 'raw')) return;
+    borrow += referencePrefix(arg);
+    arg = arg.childForFieldName('value') ?? undefined;
+  }
   if (arg?.type !== 'identifier') return undefined;
   const name = canonicalRustIdent(arg.text);
   const start = call.startPosition;
@@ -723,7 +794,7 @@ function scopedCallParameter(
         return pattern?.type === 'identifier' && canonicalRustIdent(pattern.text) === name;
       });
       const type = parameter?.childForFieldName('type');
-      return type?.type === 'reference_type' ? type.childForFieldName('type')?.text : type?.text;
+      return type && borrow + type.text;
     }
     if (
       claims.get(node.id)?.some((claim) => {

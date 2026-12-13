@@ -174,6 +174,12 @@ export const rustProvider = defineLanguage({
   mroStrategy: 'qualified-syntax',
   callExtractor: createCallExtractor(rustCallConfig),
   fieldExtractor: createFieldExtractor(rustFieldConfig),
+  // A reference impl has no published struct. The fallback would pick
+  // the trait name, folding this method into its signature.
+  resolveContainerTypeOwner: (node) =>
+    node.type === 'impl_item' && node.childForFieldName('type')?.type === 'reference_type'
+      ? false
+      : null,
   methodExtractor: createMethodExtractor({
     ...rustMethodConfig,
     extractFunctionName: rustExtractFunctionName,

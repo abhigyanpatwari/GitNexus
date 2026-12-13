@@ -3,6 +3,7 @@ import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 const maximumInteger = 2n ** 63n - 1n;
 const maximumUnsigned = 2n ** 64n - 1n;
+const maximumInt = 2n ** 31n - 1n;
 
 function literalLimit(digits: string, suffix: string): bigint {
   // A well-formed size-suffixed literal has its written value. Its width
@@ -57,8 +58,15 @@ function literalValue(
   }
 }
 
-/** The narrowest unsigned int has 16 bits. Above that range a potentially
- * unsigned operation may wrap, so require signed operands and a bounded result. */
+/** Only the actual operand can widen an operation. A long long inside a
+ * comparison, for example, still produces a bool that promotes to int. */
+function wideSignedOperand(operand: SyntaxNode | null): boolean {
+  if (operand?.type !== 'number_literal') return false;
+  return /(?:ll|LL)$/u.test(operand.text) || (numberValue(operand) ?? 0n) > maximumInt;
+}
+
+/** Keep the portable unsigned bound. For signed decimal arithmetic the
+ * provider models a 32-bit int and cannot assume long is wider. */
 function boundedArithmetic(node: SyntaxNode, result: bigint): bigint | undefined {
   if (result <= 0xffffn) return result;
   if (result > maximumInteger) return undefined;
@@ -66,7 +74,12 @@ function boundedArithmetic(node: SyntaxNode, result: bigint): bigint | undefined
   const signed = node
     .descendantsOfType('number_literal')
     .every((literal) => /^(?:0|[1-9][0-9']*)[lL]{0,2}$/u.test(literal.text));
-  return signed ? result : undefined;
+  if (!signed) return undefined;
+  if (result <= maximumInt) return result;
+  return wideSignedOperand(node.childForFieldName('left')) ||
+    wideSignedOperand(node.childForFieldName('right'))
+    ? result
+    : undefined;
 }
 
 function integerSum(node: SyntaxNode, left: bigint, right: bigint): bigint | undefined {

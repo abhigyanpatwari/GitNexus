@@ -4036,6 +4036,17 @@ describe('Rust MethodExtractor', () => {
       expect(result!.methods[0].visibility).toBe('private');
     });
 
+    it('keeps the reference impl distinct and excludes typed self from ordinary parameters', () => {
+      const tree = parseRust('impl Inspect for &Item { fn inspect(self: &Self, x: u8) {} }');
+      const result = extractor.extract(tree.rootNode.namedChildren[0], rustCtx);
+      expect(result?.ownerName).toBe('&Item');
+      expect(result?.methods[0]).toMatchObject({
+        isStatic: false,
+        receiverType: '&Self',
+        parameters: [{ name: 'x', rawType: 'u8' }],
+      });
+    });
+
     it('extracts &mut self receiver', () => {
       const code = ['impl Counter {', '  pub fn increment(&mut self) {}', '}'].join('\n');
       const tree = parseRust(code);

@@ -317,7 +317,9 @@ export function prepareSwiftSubscriptChecks(
       .map((id) => indexes.scopeTree.getScope(id))
       .filter((scope) => scope?.kind === 'Class');
     if (!classes.length) return 'hidden';
-    return classes.some((scope) => scope?.ownedDefs.some((d) => d.nodeId === declaration.ownerId))
+    // A same-file extension shares private access with its resolved owner.
+    return declaration.ownerId &&
+      classes.some((scope) => scope && localOwner(scope.id) === declaration.ownerId)
       ? 'visible'
       : 'unknown';
   }

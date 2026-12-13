@@ -106,6 +106,8 @@ const swiftErrors = new Set([
   'optional_base_not_unwrapped',
   'cannot_convert_argument_value',
   'ambiguous_decl_ref',
+  'candidate_inaccessible',
+  'could_not_find_value_subscript',
 ]);
 
 function diagnosticName(line) {

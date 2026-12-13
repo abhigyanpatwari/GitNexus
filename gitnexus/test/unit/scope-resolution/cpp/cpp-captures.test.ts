@@ -818,6 +818,26 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     }
   });
 
+  it('requires a wide operand before folding sums or products above INT_MAX', () => {
+    const file = 'operand-width.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Product { explicit(2000000000 * 2 > 0) operator int() const; };
+      struct Sum { explicit(2147483647 + 1 > 0) operator int() const; };
+      struct Boolean { explicit(2147483647 + (3LL > 0) > 0) operator int() const; };
+      struct WideProduct { explicit(2000000000LL * 2 > 0) operator int() const; };
+      struct WideSum { explicit(2147483647 + 1ll > 0) operator int() const; };
+      struct WideValue { explicit(2147483648 + 1 > 0) operator int() const; };
+      `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    for (const name of ['Product', 'Sum', 'Boolean'])
+      expect(facts.get(name)?.conditionalExplicit, name).toBe(true);
+    for (const name of ['WideProduct', 'WideSum', 'WideValue'])
+      expect(facts.get(name)?.explicitConversionsOnly, name).toBe(true);
+  });
+
   it('keeps C++23 size literals exact and width-dependent arithmetic unresolved', () => {
     const file = 'size-conditions.cpp';
     emitCppScopeCaptures(

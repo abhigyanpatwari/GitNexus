@@ -20,6 +20,7 @@ interface NestedOrigin {
   root: string;
   file: string;
   fileLocal: boolean;
+  privateMember: boolean;
   exported: boolean;
   packageDirectory?: string;
   modules: ReadonlySet<string>;
@@ -32,6 +33,7 @@ const configurations = new WeakMap<
     config: unknown;
     packages: ReadonlySet<string>;
     files: ReadonlyMap<string, ParsedFile>;
+    extensions: ReadonlyMap<ScopeId, string>;
     visibleKeysOf: ReturnType<typeof swiftVisibleModuleKeys>;
   }
 >();
@@ -63,9 +65,10 @@ function collectNestedOrigins(
     config: unknown;
     packages: ReadonlySet<string>;
     access: ReadonlyMap<string, string>;
+    extensions: Map<ScopeId, string>;
   },
 ): void {
-  const { config, packages, access } = visibility;
+  const { config, packages, access, extensions } = visibility;
   const extensionOwner = swiftExtensionOwnerReader(source);
   const scopeAccess = (scope: Scope) =>
     access.get(`${file.filePath}:${scope.range.startLine}:${scope.range.startCol}`);
@@ -89,26 +92,27 @@ function collectNestedOrigins(
         allows(access.get(`${root.filePath}:${range.startLine}:${range.startCol}`))
       );
     });
-  for (const scope of file.scopes) {
-    if (scope.kind !== 'Class' || !scope.parent || conditional.has(scope.range.startLine)) continue;
-    const def = openingType(scope);
-    if (!def) continue;
+  function recordNestedType(scope: Scope, def: SymbolDefinition, parent: ScopeId): void {
     const full = swiftFullTypeName(def, placement(def));
-    if (!full?.includes('.')) continue;
+    if (!full?.includes('.')) return;
     const visibility = scopeAccess(scope);
-    if (!visibility || visibility === 'private') continue;
-    const root = findClassBindingInScope(scope.parent, full.split('.')[0], indexes, undefined, {
+    if (!visibility) return;
+    const parts = full.split('.');
+    // Only a direct child shares access with extensions of the outer type.
+    if (visibility === 'private' && parts.length !== 2) return;
+    const root = findClassBindingInScope(parent, parts[0], indexes, undefined, {
       purpose: 'type',
       uniqueQualifiedNameFallback: false,
     });
-    if (!root) continue;
+    if (!root) return;
     const list = table.get(full) ?? [];
     list.push({
       name: full.slice(full.lastIndexOf('.') + 1),
-      scope: scope.parent,
+      scope: parent,
       root: root.nodeId,
       file: file.filePath,
       fileLocal: visibility === 'fileprivate',
+      privateMember: visibility === 'private',
       exported: publiclyVisible(visibility) && ancestorsAllow(scope, root, publiclyVisible),
       ...(packageVisible(visibility) &&
       packageDirectory &&
@@ -118,6 +122,15 @@ function collectNestedOrigins(
       modules,
     });
     table.set(full, list);
+  }
+  for (const scope of file.scopes) {
+    if (scope.kind !== 'Class' || !scope.parent || conditional.has(scope.range.startLine)) continue;
+    const def = openingType(scope);
+    if (def) recordNestedType(scope, def, scope.parent);
+    else if (scope.parent === file.moduleScope) {
+      const owner = extensionOwner(scope);
+      if (owner && !owner.includes('.')) extensions.set(scope.id, owner);
+    }
   }
 }
 
@@ -129,6 +142,7 @@ export function prepareSwiftNestedTypeOrigins(
   config: unknown,
 ): void {
   const table = new Map<string, NestedOrigin[]>();
+  const extensions = new Map<ScopeId, string>();
   const packages = swiftPackageRoots(contents.keys());
   const access = new Map<string, string>();
   for (const file of files) {
@@ -141,16 +155,31 @@ export function prepareSwiftNestedTypeOrigins(
       config,
       packages,
       access,
+      extensions,
     });
   if (table.size) {
     origins.set(indexes, table);
     configurations.set(indexes, {
       config,
       packages,
+      extensions,
       files: new Map(files.map((file) => [file.filePath, file])),
       visibleKeysOf: swiftVisibleModuleKeys(files, config),
     });
   }
+}
+
+function nestedNameClaim(
+  caller: ParsedFile,
+  name: string,
+  position: TypeRef['lookupPosition'],
+): boolean {
+  const facts = caller.captureSideChannel as SwiftCaptureSideChannel | undefined;
+  return !!(
+    facts?.indexTypeParameters?.some(
+      ([range, names]) => names.includes(name) && (!position || contains(range, position)),
+    ) || facts?.indexAliases?.some((alias) => alias.name === name)
+  );
 }
 
 export function swiftQualifiedTypeOrigin(
@@ -159,16 +188,22 @@ export function swiftQualifiedTypeOrigin(
 ): ReturnType<typeof swiftQualifiedArrayOrigin> {
   const array = swiftQualifiedArrayOrigin(ref, indexes);
   if (array || !indexes) return array;
-  const name = ref.declaredSpelling?.split('.').map(canonicalName).join('.');
-  if (!name?.includes('.')) return undefined;
-  const candidates = origins.get(indexes)?.get(name);
-  if (!candidates) return undefined;
+  const written = ref.declaredSpelling?.split('.').map(canonicalName).join('.');
+  if (!written) return undefined;
   const scope = ref.declaredAtScope;
   const declarationScope = indexes.scopeTree.getScope(scope);
   const from = declarationScope?.filePath;
   if (!from) return undefined;
   const context = configurations.get(indexes);
   if (!context) return undefined;
+  const caller = context.files.get(from);
+  const extension = declarationScope.parent && context.extensions.get(declarationScope.parent);
+  const position = ref.lookupPosition ?? declarationScope.range;
+  const simple = !written.includes('.');
+  if (simple && (!extension || !caller || nestedNameClaim(caller, written, position))) return;
+  const name = simple ? extension + '.' + written : written;
+  const candidates = origins.get(indexes)?.get(name);
+  if (!candidates) return;
   const modules = swiftModuleKeysOf(from, context.config);
   const packageDirectory = swiftPackageDirectory(from, context.packages, context.config);
   const rootName = name.split('.')[0];
@@ -177,28 +212,20 @@ export function swiftQualifiedTypeOrigin(
     ...options,
     uniqueQualifiedNameFallback: false,
   });
-  const caller = context.files.get(from);
   const visibleKeys = caller && context.visibleKeysOf?.(caller, modules, rootName);
   const importedRoot = (key: string) => !modules.includes(key) && visibleKeys?.has(key) === true;
-  const accessible = candidates.filter(
-    (c) =>
-      c.file === from ||
-      (!c.fileLocal && modules.some((key) => c.modules.has(key))) ||
-      (caller &&
-        (c.exported ||
-          (packageDirectory !== undefined && c.packageDirectory === packageDirectory)) &&
-        [...c.modules].some(importedRoot)),
+  const accessible = candidates.filter((c) =>
+    c.privateMember
+      ? c.file === from && extension === rootName
+      : c.file === from ||
+        (!c.fileLocal && modules.some((key) => c.modules.has(key))) ||
+        (caller &&
+          (c.exported ||
+            (packageDirectory !== undefined && c.packageDirectory === packageDirectory)) &&
+          [...c.modules].some(importedRoot)),
   );
   if (!root && caller && accessible.length) {
-    const facts = caller.captureSideChannel as SwiftCaptureSideChannel | undefined;
-    const position = ref.lookupPosition ?? declarationScope?.range;
-    if (
-      facts?.indexTypeParameters?.some(
-        ([range, names]) => names.includes(rootName) && (!position || contains(range, position)),
-      ) ||
-      facts?.indexAliases?.some((alias) => alias.name === rootName)
-    )
-      return undefined;
+    if (nestedNameClaim(caller, rootName, position)) return undefined;
     // An import can expose a top-level owner without adding a lexical binding.
     // Require a unique root exposed by a direct import or re-export.
     root = findClassBindingInScope(scope, rootName, indexes, undefined, {

@@ -87,5 +87,12 @@
     "families": ["save"],
     "sites": 3,
     "edges": 3
+  },
+  {
+    "project": "swift-extension-access",
+    "families": ["save"],
+    "sites": 7,
+    "edges": 5,
+    "diagnostics": ["candidate_inaccessible", "could_not_find_value_subscript"]
   }
 ]

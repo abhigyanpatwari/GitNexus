@@ -2,6 +2,18 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture } from '../../utils/ast-helpers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+/** Tree-sitter represents an explicit `self: Type` as a regular parameter. */
+export function isRustSelfParameter(node: SyntaxNode): boolean {
+  return (
+    node.type === 'self_parameter' ||
+    (node.type === 'parameter' && node.childForFieldName('pattern')?.type === 'self')
+  );
+}
+
+export function rustSelfParameter(fnNode: SyntaxNode): SyntaxNode | undefined {
+  return fnNode.childForFieldName('parameters')?.namedChildren.find(isRustSelfParameter);
+}
+
 /**
  * Given a function_item node that is inside an impl_item, synthesize a
  * self-type-binding capture if the function has a `self_parameter`, or is an
@@ -20,17 +32,7 @@ export function synthesizeRustReceiverBinding(
   const params = fnNode.childForFieldName('parameters');
   if (params === null) return null;
 
-  let hasSelf = false;
-  for (let i = 0; i < params.namedChildCount; i++) {
-    const parameter = params.namedChild(i);
-    if (
-      parameter?.type === 'self_parameter' ||
-      parameter?.childForFieldName('pattern')?.type === 'self'
-    ) {
-      hasSelf = true;
-      break;
-    }
-  }
+  const hasSelf = params.namedChildren.some(isRustSelfParameter);
   // Direct associated functions still belong to the impl type. Only a method
   // with a receiver introduces the value named `self`.
   if (!hasSelf && fnNode.parent?.parent?.id !== implNode.id) return null;

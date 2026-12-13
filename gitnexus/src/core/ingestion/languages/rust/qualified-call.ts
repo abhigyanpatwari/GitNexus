@@ -30,9 +30,9 @@
 
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
-import { rustReceiverBinding, rustWildcardCollisionNamespaces } from './simple-hooks.js';
+import { rustWildcardCollisionNamespaces } from './simple-hooks.js';
 import { rustModuleLocations } from './module-tree.js';
-import { rustInlineScopePath } from './import-target.js';
+import { rustInlineScopePath, rustMacroFactsOf } from './import-target.js';
 import { canonicalRustIdent } from './visibility.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { perFileSet } from '../../utils/per-file-set.js';
@@ -84,7 +84,7 @@ interface QualifiedFacts {
 interface TraitImplMaps {
   readonly ufcsImpls: Map<string, SymbolDefinition[]>;
   readonly traitImpls: Set<string>;
-  readonly receiverMethods: Set<SymbolDefinition>;
+  readonly receiverMethods: Map<string, SymbolDefinition[]>;
 }
 
 const qualifiedFacts = new WeakMap<ScopeResolutionIndexes['defs'], QualifiedFacts>();
@@ -100,7 +100,8 @@ function addImplEntry(
 }
 
 interface TraitImplementation {
-  readonly structDef: SymbolDefinition;
+  readonly receiver: string;
+  readonly methods: Readonly<Record<string, string>>;
   readonly traitDef: SymbolDefinition;
   readonly argumentKey?: string;
 }
@@ -129,38 +130,45 @@ function traitArgumentKey(
   return identities.join('\0');
 }
 
-/** The heritage anchor retains only the final identifier. The method's
- * self binding also carries the receiver path written on the impl. */
-function qualifiedImplReceivers(parsed: ParsedFile): Map<ScopeId, string> {
-  const paths = new Map<ScopeId, string>();
-  for (const scope of parsed.scopes) {
-    if (scope.kind !== 'Function' || scope.parent === null) continue;
-    const spelling = rustReceiverBinding(scope)?.declaredSpelling;
-    if (spelling?.includes('::')) paths.set(scope.parent, spelling);
+/** Resolve the nominal path in its own module, retaining all borrows.
+ * Lifetimes do not distinguish impls, but &T and &mut T can implement
+ * the same trait independently of T. */
+function qualifiedReceiver(type: string, lookup: QualifiedLookup): string | undefined {
+  let prefix = '';
+  let path = type.trim();
+  while (path.startsWith('&')) {
+    path = path
+      .slice(1)
+      .trimStart()
+      .replace(/^'[_\p{XID_Start}][_\p{XID_Continue}]*/u, '')
+      .trimStart();
+    const mutable = /^mut[\s&]/u.test(path);
+    if (mutable) path = path.slice(3).trimStart();
+    prefix += mutable ? '&mut ' : '&';
   }
-  return paths;
+  const owner = resolveUfcsTypeOwner(path, lookup);
+  return owner && prefix + owner.nodeId;
 }
 
 function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
-  const { scopes } = lookup;
   const implementations = new Map<ScopeId, TraitImplementation>();
-  let receiverPaths: Map<ScopeId, string> | undefined;
-  for (const site of parsed.referenceSites) {
-    if (site.kind !== 'inherits' || !site.explicitReceiver?.name || !site.name) continue;
-    receiverPaths ??= qualifiedImplReceivers(parsed);
-    const path = receiverPaths.get(site.inScope);
+  const receivers = rustMacroFactsOf(parsed).traitReceivers;
+  if (!receivers) return implementations;
+  for (const scope of parsed.scopes) {
+    if (scope.kind !== 'Class') continue;
+    const { startLine, startCol } = scope.range;
+    const impl = receivers[startLine + ':' + startCol];
+    if (!impl) continue;
+    const site = { inScope: scope.id, name: impl.trait };
     const declaration = { ...lookup, callerParsed: parsed, site };
-    const structDef = path
-      ? resolveUfcsTypeOwner(path, declaration)
-      : findClassBindingInScope(site.inScope, site.explicitReceiver.name, scopes);
-    const traitDef = site.rawQualifiedName
-      ? resolveUfcsTypeOwner(site.rawQualifiedName, declaration)
-      : findClassBindingInScope(site.inScope, site.name, scopes);
-    if (structDef && traitDef)
-      implementations.set(site.inScope, {
-        structDef,
+    const receiver = qualifiedReceiver(impl.type, declaration);
+    const traitDef = resolveUfcsTypeOwner(impl.trait, declaration);
+    if (receiver && traitDef)
+      implementations.set(scope.id, {
+        receiver,
+        methods: impl.methods,
         traitDef,
-        argumentKey: traitArgumentKey(site.typeArguments, declaration),
+        argumentKey: traitArgumentKey(typeApplicationArguments(impl.trait), declaration),
       });
   }
   return implementations;
@@ -168,22 +176,26 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
 
 function indexImplMethods(
   scope: Scope,
-  { structDef, traitDef, argumentKey }: TraitImplementation,
+  { receiver, methods, traitDef, argumentKey }: TraitImplementation,
   facts: TraitImplMaps,
 ): void {
-  // Both kinds of impl item bind the owner type. Only a receiver method
-  // binds the value named self, as distinct from the type named Self.
-  const receiver = scope.typeBindings.get('self')?.source === 'self';
+  const { startLine, startCol } = scope.range;
+  const mode = methods[startLine + ':' + startCol];
   for (const method of scope.ownedDefs) {
     if (!method.qualifiedName || !isOverloadableCallable(method.type)) continue;
     const name = canonicalRustIdent(tailSegment(method.qualifiedName));
     if (!name) continue;
     const traitMethod = traitDef.nodeId + '\0' + name;
-    const key = structDef.nodeId + '\0' + traitMethod;
-    addImplEntry(facts.ufcsImpls, key, method);
-    if (argumentKey) addImplEntry(facts.ufcsImpls, key + '\0' + argumentKey, method);
     facts.traitImpls.add(traitMethod);
-    if (receiver) facts.receiverMethods.add(method);
+    const base = receiver + '\0' + traitMethod;
+    for (const key of argumentKey ? [base, base + '\0' + argumentKey] : [base]) {
+      // <T as Trait>::method names Self. Trait::method(expr) supplies the
+      // entire first parameter, including the borrow in fn method(&self).
+      addImplEntry(facts.ufcsImpls, key, method);
+      if (mode === undefined) continue;
+      addImplEntry(facts.receiverMethods, mode + key, method);
+      if (mode === '&') addImplEntry(facts.receiverMethods, '&mut ' + key, method);
+    }
   }
 }
 
@@ -194,7 +206,7 @@ function populateTraitImplMaps(
   const facts: TraitImplMaps = {
     ufcsImpls: new Map(),
     traitImpls: new Set(),
-    receiverMethods: new Set(),
+    receiverMethods: new Map(),
   };
   for (const parsed of parsedFiles) {
     const implementations = traitImplementations(parsed, lookup);
@@ -400,22 +412,22 @@ function resolveUfcsTypeOwner(
 }
 
 function uniqueTraitImpl(
-  facts: TraitImplMaps,
-  receiver: SymbolDefinition | undefined,
+  implementations: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  receiver: string | undefined,
   trait: SymbolDefinition | undefined,
   lookup: QualifiedLookup,
   writtenTrait: string,
 ): SymbolDefinition | undefined {
   if (!receiver || !trait) return undefined;
   const name = canonicalRustIdent(lookup.site.name);
-  let key = `${receiver.nodeId}\0${trait.nodeId}\0${name}`;
+  let key = `${receiver}\0${trait.nodeId}\0${name}`;
   if (writtenTrait.includes('<')) {
     // Never fall back to a unique implementation of a different instantiation.
     const args = traitArgumentKey(typeApplicationArguments(writtenTrait), lookup);
     if (!args) return;
     key += '\0' + args;
   }
-  const matches = facts.ufcsImpls.get(key);
+  const matches = implementations.get(key);
   return matches?.length === 1 ? matches[0] : undefined;
 }
 
@@ -435,8 +447,8 @@ function resolveUfcsOrTraitImpl(
   const ufcs = typeof qualifier === 'string' && ufcsQualifier(qualifier);
   if (ufcs) {
     const target = uniqueTraitImpl(
-      facts,
-      resolveUfcsTypeOwner(ufcs.receiver, lookup),
+      facts.ufcsImpls,
+      qualifiedReceiver(ufcs.receiver, lookup),
       resolveUfcsTypeOwner(ufcs.trait, lookup),
       lookup,
       ufcs.trait,
@@ -463,14 +475,13 @@ function resolveUfcsOrTraitImpl(
   const type = site.argumentTypes?.[0];
   if (type && site.arity !== undefined) {
     const target = uniqueTraitImpl(
-      facts,
-      resolveUfcsTypeOwner(type, lookup),
+      facts.receiverMethods,
+      qualifiedReceiver(type, lookup),
       owner,
       lookup,
       lookup.writtenOwner,
     );
-    if (target && facts.receiverMethods.has(target) && target.parameterCount === site.arity - 1)
-      return target;
+    if (target?.parameterCount === site.arity - 1) return target;
   }
   // An impl count alone cannot determine Self for Trait::make() (E0790).
   claimType(scopes, site);

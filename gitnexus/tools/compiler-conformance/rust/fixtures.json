@@ -49,6 +49,11 @@
     "edges": 1,
     "declarations": 2
   },
+  "rust-trait-references": {
+    "path": "compiler-conformance/rust-trait-references",
+    "edges": 22,
+    "declarations": 29
+  },
   "rust-ufcs-trait-impl": {
     "path": "compiler-conformance/rust-ufcs-trait-impl",
     "edges": 2,
