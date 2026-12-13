@@ -18,4 +18,9 @@ module.exports = [
   { id: 'java', label: 'Java' },
   { id: 'typescript', label: 'TypeScript' },
   { id: 'python', label: 'Python' },
+  { id: 'c', label: 'C' },
+  { id: 'cpp', label: 'C++' },
+  { id: 'csharp', label: 'C#' },
+  { id: 'swift', label: 'Swift' },
+  { id: 'rust', label: 'Rust' },
 ];

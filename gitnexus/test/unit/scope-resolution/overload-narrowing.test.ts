@@ -14,6 +14,8 @@ import type { SymbolDefinition } from 'gitnexus-shared';
 import {
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
+  narrowOverloads,
+  suppressionReasonForOverload,
 } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): SymbolDefinition => ({
@@ -30,6 +32,34 @@ describe('narrowOverloadCandidates — empty input', () => {
   });
 });
 
+describe('pairwise conversion target preferences', () => {
+  const candidates = ['A', 'B', 'C'].map((name) =>
+    mkDef({ nodeId: name, parameterCount: 1, parameterTypes: [name] }),
+  );
+  const narrow = (order: string[], definitions = candidates) => {
+    const conversionRankFn = Object.assign(() => 1, {
+      compareConversionTargets(left: string, right: string) {
+        if (order.includes(left + right)) return -1;
+        return order.includes(right + left) ? 1 : 0;
+      },
+    });
+    return narrowOverloadCandidates(definitions, 1, ['Input'], { conversionRankFn }).map(
+      (d) => d.nodeId,
+    );
+  };
+
+  it('drops a dominated alternative from an otherwise ambiguous set', () => {
+    expect(narrow(['AB'])).toEqual(['A', 'C']);
+    expect(narrow(['AB'], [...candidates].reverse())).toEqual(['C', 'A']);
+    expect(narrow(['AB', 'AC'])).toEqual(['A']);
+  });
+
+  it('requires a sole survivor to beat every rival, even with non-transitive preferences', () => {
+    expect(narrow(['AB', 'BC'])).toHaveLength(3);
+    expect(narrow(['AB', 'BC', 'CA'])).toHaveLength(3);
+  });
+});
+
 describe('narrowOverloadCandidates — definitive block declaration conversions', () => {
   const prototype = mkDef({
     nodeId: 'record:int',
@@ -40,6 +70,181 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
   });
   const conversionRankFn = (argument: string, parameter: string) =>
     argument === parameter ? 0 : Number.POSITIVE_INFINITY;
+
+  it('does not resolve a single arity match with an unproven conversion', () => {
+    const unresolved = { ...prototype, parameterTypes: ['Opaque'] };
+    const rank = Object.assign(() => undefined, { unknownArgumentsAreOpaque: true });
+    const extra = { ...prototype, parameterCount: 2, requiredParameterCount: 2 };
+    for (const overloads of [[unresolved], [extra, unresolved]]) {
+      const hooks = { conversionRankFn: rank };
+      const result = narrowOverloads(overloads, 1, ['Input'], hooks);
+      expect(result).toEqual({ candidates: [unresolved], unresolved: true });
+      expect(narrowOverloadCandidatesOrUnknown(overloads, 1, ['Input'], hooks)).toBeUndefined();
+      expect(suppressionReasonForOverload(result.candidates, 1, result)).toBe('overload-unknown');
+    }
+  });
+
+  it.each(['int', 'short'])('keeps a missing argument unresolved after matching %s', (known) => {
+    const rank = Object.assign((arg: string, param: string) => (arg === param ? 0 : 1), {
+      unknownArgumentsAreOpaque: true,
+      ranksDeclaredParameterTypes: true,
+    });
+    const candidate = {
+      ...prototype,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', 'Text'],
+    };
+    const hooks = { conversionRankFn: rank };
+    const args = [known, ''];
+    expect(narrowOverloads([candidate], 2, args, hooks)).toEqual({
+      candidates: [candidate],
+      unresolved: true,
+    });
+    expect(narrowOverloadCandidatesOrUnknown([candidate], 2, args, hooks)).toBeUndefined();
+    expect(narrowOverloadCandidatesOrUnknown([candidate], 2, [known, 'Text'], hooks)).toEqual([
+      candidate,
+    ]);
+    expect(narrowOverloadCandidatesOrUnknown([candidate], 2, args)).toEqual([candidate]);
+  });
+
+  it('drops every incompatible overload even when another argument is opaque', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const defs = ['A', 'B'].map((type) => ({
+      ...prototype,
+      nodeId: type,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', type],
+    }));
+    expect(narrowOverloadCandidates(defs, 2, ['Event', ''], { conversionRankFn: rank })).toEqual(
+      [],
+    );
+    expect(narrowOverloadCandidates(defs, 2, ['int', ''], { conversionRankFn: rank })).toEqual(
+      defs,
+    );
+  });
+
+  it('does not select a sole survivor with a divergent opaque argument', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const possible = {
+      ...prototype,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', 'A'],
+    };
+    const rejected = { ...possible, nodeId: 'other', parameterTypes: ['Event', 'B'] };
+    const hooks = { conversionRankFn: rank };
+    for (const defs of [
+      [possible, rejected],
+      [rejected, possible],
+    ]) {
+      expect(narrowOverloadCandidates(defs, 2, ['int', ''], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['int', ''], hooks)).toBeUndefined();
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['int', 'A'], hooks)).toEqual([possible]);
+    }
+  });
+
+  it('keeps only the unresolved survivor when a known argument rules out the other conversion', () => {
+    const possible = { ...prototype, nodeId: 'opaque', parameterTypes: ['Opaque'] };
+    const rank = Object.assign(
+      (_arg: string, param: string) => (param === 'int' ? Infinity : undefined),
+      { unknownArgumentsAreOpaque: true },
+    );
+    for (const defs of [
+      [possible, prototype],
+      [prototype, possible],
+    ]) {
+      const hooks = { conversionRankFn: rank };
+      expect(narrowOverloadCandidates(defs, 1, ['Input'], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 1, ['Input'], hooks)).toBeUndefined();
+    }
+  });
+
+  it('reports opaque competing slots as unknown and keeps proved ties distinct', () => {
+    const rank = Object.assign(() => undefined, { unknownArgumentsAreOpaque: true });
+    const other = { ...prototype, nodeId: 'record:long', parameterTypes: ['long'] };
+    const ctx = { conversionRankFn: rank, argumentTypes: [''] };
+    expect(suppressionReasonForOverload([prototype, other], 1, ctx)).toBe('overload-unknown');
+    expect(suppressionReasonForOverload([{ ...prototype, parameterTypes: [] }], 1, ctx)).toBe(
+      'overload-unknown',
+    );
+    expect(
+      suppressionReasonForOverload([prototype, { ...other, parameterTypes: ['int'] }], 1, ctx),
+    ).toBe('overload-ambiguous-normalization');
+    expect(
+      suppressionReasonForOverload([prototype, other], 1, { ...ctx, argumentTypes: ['short'] }),
+    ).toBe('conversion-rank-tied');
+  });
+
+  it.each([Number.NaN, undefined])(
+    'keeps an unresolved conversion (%s) without selecting it',
+    (unknown) => {
+      const rank = Object.assign(
+        (_arg: string, param: string) => (param === 'T' ? unknown : Number.POSITIVE_INFINITY),
+        { unknownArgumentsAreOpaque: true },
+      );
+      const possible = {
+        ...prototype,
+        parameterCount: 2,
+        requiredParameterCount: 2,
+        parameterTypes: ['T', 'A'],
+      };
+      const rejected = { ...possible, nodeId: 'other', parameterTypes: ['int', 'B'] };
+      const defs = [possible, rejected];
+      const hooks = { conversionRankFn: rank };
+      expect(narrowOverloadCandidates(defs, 2, ['Input', ''], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['Input', ''], hooks)).toBeUndefined();
+    },
+  );
+
+  it('keeps a missing formal unresolved after eliminating incompatible overloads', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const rejected = {
+      ...prototype,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', 'B'],
+    };
+    for (const parameterTypes of [undefined, ['Input'], ['Input', ''], ['', 'A']]) {
+      const possible = { ...rejected, nodeId: 'possible', parameterTypes };
+      const defs = [possible, rejected];
+      const hooks = { conversionRankFn: rank };
+      expect(narrowOverloadCandidates(defs, 2, ['Input', ''], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['Input', ''], hooks)).toBeUndefined();
+    }
+  });
+
+  it('keeps a truncated formal list unresolved even for a sole arity match', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const partial = {
+      ...prototype,
+      nodeId: 'partial',
+      parameterCount: 2,
+      requiredParameterCount: 2,
+    };
+    const hooks = { conversionRankFn: rank };
+    const args = ['int', 'Text'];
+    for (const defs of [[partial], [prototype, partial]]) {
+      expect(narrowOverloads(defs, 2, args, hooks)).toEqual({
+        candidates: [partial],
+        unresolved: true,
+      });
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, args, hooks)).toBeUndefined();
+    }
+    const complete = { ...partial, parameterTypes: args };
+    expect(narrowOverloadCandidatesOrUnknown([prototype, complete], 2, args, hooks)).toEqual([
+      complete,
+    ]);
+  });
 
   it('rejects a known incompatible local prototype only when requested', () => {
     expect(narrowOverloadCandidates([prototype], 1, ['Event'], { conversionRankFn })).toEqual([
@@ -184,6 +389,33 @@ describe('narrowOverloadCandidates — type narrowing', () => {
     expect(narrowOverloadCandidates([partial], 1, ['int'], hooks)).toEqual([partial]);
     expect(narrowOverloadCandidatesOrUnknown([partial], 1, ['int'], hooks)).toBeUndefined();
     expect(narrowOverloadCandidatesOrUnknown([byInt], 1, ['int'], hooks)).toEqual([byInt]);
+  });
+
+  it('tracks opaque conversions per survivor through constraint filtering', () => {
+    const ranked = { ...byInt, templateConstraints: { enabled: false } };
+    const opaque = { ...ranked, nodeId: 'm:opaque', parameterTypes: ['T'] };
+    const conversionRankFn = Object.assign(
+      (_: string, parameter: string) => (parameter === 'T' ? undefined : 1),
+      { unknownArgumentsAreOpaque: true },
+    );
+    for (const defs of [
+      [ranked, opaque],
+      [opaque, ranked],
+    ]) {
+      const hooks = {
+        conversionRankFn,
+        constraintCompatibility: (_: unknown, def: SymbolDefinition) =>
+          def === ranked ? ('incompatible' as const) : ('compatible' as const),
+      };
+      expect(narrowOverloadCandidates(defs, 1, ['input'], hooks)).toEqual([opaque]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 1, ['input'], hooks)).toBeUndefined();
+      expect(
+        narrowOverloadCandidatesOrUnknown(defs, 1, ['input'], {
+          conversionRankFn,
+          constraintCompatibility: (_, def) => (def === opaque ? 'incompatible' : 'compatible'),
+        }),
+      ).toEqual([ranked]);
+    }
   });
 
   it('keeps an unresolved known slot when constraints leave only the partial candidate', () => {

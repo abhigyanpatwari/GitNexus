@@ -1,3 +1,4 @@
+import { memberCalls, declinesAt } from '../../helpers/resolution-graph.js';
 /**
  * DART-11 — the receiver type walk stops at the NEAREST scope that binds the
  * receiver name, typed or not.
@@ -22,14 +23,13 @@
  * characterize today's edges, including known wrong ones, until it opts in.
  */
 import { describe, expect, it } from 'vitest';
-import type { PipelineResult } from '../../../src/types/pipeline.js';
 import {
   isLanguageAvailable,
   loadLanguage,
   loadParser,
 } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
-import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
+import { getRelationships, useFixture } from './helpers.js';
 
 // The Dart grammar is optional; its suites skip where it cannot load.
 let dartAvailable = isLanguageAvailable(SupportedLanguages.Dart);
@@ -40,56 +40,6 @@ if (dartAvailable) {
   } catch {
     dartAvailable = false;
   }
-}
-
-/**
- * Every CALLS edge whose target is named `member`, as
- * `source -> target @line:col` — the call site comes from the relationship id
- * suffix, so two sites with the same endpoints stay distinct. `@-` marks an edge
- * whose id carries no site (a collapsed or fallback edge).
- */
-function memberCalls(result: PipelineResult, member: string): string[] {
-  return getRelationships(result, 'CALLS')
-    .filter((edge) => edge.target === member)
-    .map((edge) => {
-      const suffix = edge.rel.id.slice(
-        edge.rel.id.lastIndexOf(edge.rel.targetId) + edge.rel.targetId.length,
-      );
-      const site = /^:(\d+):(\d+)/.exec(suffix);
-      return `${edge.rel.sourceId} -> ${edge.rel.targetId} @${site === null ? '-' : `${site[1]}:${site[2]}`}`;
-    })
-    .sort();
-}
-
-/**
- * Every suppression recorded for the `siteKind` reference `name` at
- * `file:line:col`, with its decline detail and binder. A call and a read can
- * share a name and a start position, so the kind is part of the site.
- */
-function declinesAt(
-  result: PipelineResult,
-  file: string,
-  line: number,
-  col: number,
-  name: string,
-  siteKind: 'call' | 'read' | 'write' = 'call',
-): string[] {
-  return getResolutionOutcomes(result)
-    .flatMap((outcome) =>
-      outcome.kind === 'suppressed' &&
-      outcome.filePath === file &&
-      outcome.range.startLine === line &&
-      outcome.range.startCol === col &&
-      outcome.name === name &&
-      outcome.siteKind === siteKind
-        ? [
-            [outcome.reason, outcome.declineDetail, outcome.binderScopeId]
-              .filter((part) => part !== undefined)
-              .join(' '),
-          ]
-        : [],
-    )
-    .sort();
 }
 
 const UNTYPED = 'receiver-type-unresolved untyped-binder';
@@ -452,54 +402,6 @@ class Box4 {
   it('field variants keep the shadowed-field mask outcome, which runs first', () => {
     expect(declinesAt(run(), 'app.dart', 15, 7, 'save')).toEqual(['receiver-owned-but-unbound']);
     expect(declinesAt(run(), 'app.dart', 22, 7, 'save')).toEqual(['receiver-owned-but-unbound']);
-  });
-});
-
-// ── TypeScript and Python: already stopped by name claims; pinned ──────────
-describe('TypeScript — untyped parameters and arrow parameters (already stopped by name claims)', () => {
-  const run = useFixture('dart11-ts', {
-    'models.ts': `export class Address {
-  saveTs() {}
-}
-
-export class Other {
-  saveTs() {}
-}
-`,
-    'app.ts': `import { Address } from './models';
-
-export const cs: Address = new Address();
-
-export function gTs(cs) {
-  cs.saveTs();
-}
-
-export function fTs(cs: Address) {
-  const inner = (cs) => {
-    cs.saveTs();
-  };
-  cs.saveTs();
-}
-
-export function fPlain(cs: Address, items) {
-  {
-    const cs = items[0];
-    cs.saveTs();
-  }
-}
-`,
-  });
-
-  it('only the typed outer parameter site resolves', () => {
-    expect(memberCalls(run(), 'saveTs')).toEqual([
-      'Function:app.ts:fTs -> Method:models.ts:Address.saveTs#0 @13:2',
-    ]);
-  });
-
-  it('records no lexical-binder decline: TypeScript stops through name claims, not lexical names', () => {
-    expect(declinesAt(run(), 'app.ts', 6, 2, 'saveTs')).toEqual([]);
-    expect(declinesAt(run(), 'app.ts', 11, 4, 'saveTs')).toEqual([]);
-    expect(declinesAt(run(), 'app.ts', 19, 4, 'saveTs')).toEqual([]);
   });
 });
 

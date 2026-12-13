@@ -1,3 +1,9 @@
+import {
+  recordKotlinIndexDeclaration,
+  setKotlinIndexDeclarations,
+  type KotlinIndexDeclarations,
+} from './index-operators.js';
+import { kotlinIndexValues } from './index-values.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -21,6 +27,7 @@ import { getKotlinParser, getKotlinScopeQuery } from './query.js';
 import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
+  setKotlinOrdinaryGetters,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -39,6 +46,11 @@ import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lo
 import { captureKotlinSpringDynamicLookupFact } from './spring-dynamic-lookup.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
 import { captureKotlinSpringMessageProducerFact } from './spring-message-producers.js';
+import {
+  kotlinIndexOperand,
+  recordKotlinIndexFact,
+  type KotlinIndexFacts,
+} from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureKotlinSpringAopFacts, type KotlinSpringAopFact } from './spring-aop.js';
 import {
@@ -172,9 +184,24 @@ export function emitKotlinScopeCaptures(
 
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
+  const indexDeclarations: KotlinIndexDeclarations = {
+    operators: {},
+    parameters: {},
+    enums: {},
+    returnedKeys: {},
+  };
+  const indexValues = kotlinIndexValues(tree.rootNode, indexDeclarations);
+  const indexFacts: KotlinIndexFacts = {
+    evidence: (node) => kotlinIndexOperand(node, indexValues),
+    ordinaryGetters: [],
+  };
   for (const match of matches) {
     for (const capture of match.captures) {
-      if (capture.name.startsWith('scope.')) scopeNodes.add(capture.node.id);
+      if (capture.name.startsWith('scope.')) {
+        scopeNodes.add(capture.node.id);
+        recordKotlinIndexDeclaration(indexDeclarations, capture.node);
+      }
+      recordKotlinIndexFact(indexFacts, capture.name, capture.node);
     }
   }
   const nameClaims = collectKotlinNameClaims(tree.rootNode, scopeNodes, typedLoopVariables);
@@ -442,7 +469,12 @@ export function emitKotlinScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        groupedNodes['@reference.receiver'],
+        undefined,
+        indexFacts.evidence,
+      );
       out.push(grouped);
       const fnNode = nodeIfType(groupedNodes['@scope.function'], 'function_declaration');
       if (fnNode !== null) {
@@ -512,13 +544,20 @@ export function emitKotlinScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      undefined,
+      indexFacts.evidence,
+    );
     out.push(grouped);
 
     const extensionFallback = extensionFreeCallFallback(grouped, groupedNodes);
     if (extensionFallback !== null) out.push(extensionFallback);
   }
 
+  setKotlinIndexDeclarations(filePath, indexDeclarations);
+  setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);

@@ -34,9 +34,34 @@
  */
 
 import Parser from 'tree-sitter';
+import type { LanguageProvider } from '../../language-provider.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 
+/** An event initializer supplies the initial handler. The event remains the
+ * invocation target even when subscriptions change its invocation list. */
+export const skipEventHandlerDefinition: NonNullable<
+  LanguageProvider['shouldSkipDefinitionCapture']
+> = (captures, label) =>
+  label === 'Function' &&
+  captures['definition.function']?.parent?.parent?.type === 'event_field_declaration';
+
+export const CSHARP_INVOCABLE_FIELD_QUERIES = `
+(field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.property
+(event_field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.property
+(event_declaration name: (identifier) @name) @definition.property
+`;
+// Retain the array shape, including a qualified element such as System.String.
+// Exclude generic owners and elements that would be reduced to a different type.
+const ARRAY_ELEMENT_TYPES = `
+  (identifier)
+  (predefined_type)
+  (qualified_name qualifier: [(identifier) (alias_qualified_name)] name: (identifier))`;
+const ARRAY_BINDING_TYPE = `(array_type type: [
+  (array_type)
+  ${ARRAY_ELEMENT_TYPES}
+  (nullable_type type: [${ARRAY_ELEMENT_TYPES}])
+])`;
 const CSHARP_SCOPE_QUERY = `
 ;; Scopes
 (compilation_unit) @scope.module
@@ -55,6 +80,7 @@ const CSHARP_SCOPE_QUERY = `
 (struct_declaration) @scope.class
 (record_declaration) @scope.class
 (enum_declaration) @scope.class
+(delegate_declaration) @scope.class
 
 (method_declaration) @scope.function
 (constructor_declaration) @scope.function
@@ -73,9 +99,8 @@ const CSHARP_SCOPE_QUERY = `
 ;; capture nothing on exactly the three most common declarations. The unnamed
 ;; form matches all four.
 ;;
-;; A \`where T : IRepo\` constraint is a SEPARATE sibling clause
-;; (\`type_parameter_constraints_clause\`) and is deliberately not read here — the
-;; bound stays absent for C#, which reads as "unknown", the safe direction.
+;; A \`where T : IRepo\` constraint is a sibling of the parameter list.
+;; captures.ts joins single nominal bounds to the scope that declares them.
 (class_declaration
   name: (identifier) @declaration.name
   (type_parameter_list)? @declaration.type-parameters) @declaration.class
@@ -94,6 +119,10 @@ const CSHARP_SCOPE_QUERY = `
 
 (enum_declaration
   name: (identifier) @declaration.name) @declaration.enum
+
+(delegate_declaration
+  name: (identifier) @declaration.name
+  (type_parameter_list)? @declaration.type-parameters) @declaration.delegate
 
 ;; Declarations — methods / constructors / properties
 ;;
@@ -133,6 +162,11 @@ const CSHARP_SCOPE_QUERY = `
   name: (identifier) @declaration.name) @declaration.property
 
 (indexer_declaration) @declaration.property
+
+(event_field_declaration
+  (variable_declaration
+    (variable_declarator name: (identifier) @declaration.name))) @declaration.property
+(event_declaration name: (identifier) @declaration.name) @declaration.property
 
 ;; Fields — \`int x;\` at class scope. variable_declarator inside
 ;; field_declaration carries the name. Fields are addressable members, like
@@ -174,49 +208,72 @@ const CSHARP_SCOPE_QUERY = `
   name: (identifier) @type-binding.name) @type-binding.parameter
 
 ;; Array parameters — \`void F(User[] repos)\`. The binding keeps the \`[]\`
-;; spelling and only serves index steps: \`elementTypeOf\` peels \`User[]\` to
+;; spelling for extension calls and index steps: \`elementTypeOf\` peels \`User[]\` to
 ;; \`User\` so \`repos[0].Save()\` resolves (#4098), and a direct call on the
 ;; array (\`repos.Save()\`) finds no \`User[]\` type. Two restrictions:
 ;;
-;; - the element is an identifier or a predefined type. A generic element
+;; - the element must have a supported non-generic spelling. A generic element
 ;;   (\`Box<User>[]\`, \`Cell<User>[,]\`) is not bound, because later spelling
 ;;   reductions read the type argument or the generic owner as the receiver;
 ;; - the owner is one of the scoped declarations above. Delegate, indexer,
 ;;   anonymous-method and lambda parameters have no scope, so their binding
 ;;   would land in the enclosing namespace and leak to same-named receivers.
 ;;
-;; Not covered: \`params\` (a different node shape), qualified and nullable
-;; elements, primary-constructor parameters. Jagged and rank arrays bind but
-;; the peel does not recognize them, so they stay unresolved.
+;; Pointer annotations use the same scoped owners. They distinguish raw pointers
+;; from boxed object keys and from integral array indices.
+;;
+;; Deeply qualified elements and primary-constructor parameters are not
+;; covered. Jagged and rectangular arrays retain their
+;; full spelling for array member and extension lookup.
 [
   (method_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [${ARRAY_BINDING_TYPE} (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (constructor_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [${ARRAY_BINDING_TYPE} (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (local_function_statement
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [${ARRAY_BINDING_TYPE} (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (operator_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [${ARRAY_BINDING_TYPE} (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
   (conversion_operator_declaration
     parameters: (parameter_list
       (parameter
-        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        type: [${ARRAY_BINDING_TYPE} (pointer_type)] @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
 ]
 
+;; A params array has its type and name directly on the parameter_list.
+;; Restrict it to declarations with callable scopes, as for ordinary arrays.
+[
+  (method_declaration parameters: (parameter_list "params"
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
+    name: (identifier) @type-binding.name @type-binding.parameter))
+  (constructor_declaration parameters: (parameter_list "params"
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
+    name: (identifier) @type-binding.name @type-binding.parameter))
+  (local_function_statement parameters: (parameter_list "params"
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
+    name: (identifier) @type-binding.name @type-binding.parameter))
+]
+
 ;; Type bindings — local variable annotations: \`User u = new User();\`
+(local_declaration_statement
+  (variable_declaration
+    type: ${ARRAY_BINDING_TYPE} @type-binding.type
+    (variable_declarator
+      name: (identifier) @type-binding.name))) @type-binding.annotation
+
 ;; Typed local with identifier type + \`new X()\` initializer — shape
 ;; matters so \`u\` binds to \`X\` (the constructor call's type), not the
 ;; declared type alias (which is usually the same, but \`new DerivedUser()\`
@@ -316,11 +373,10 @@ const CSHARP_SCOPE_QUERY = `
           function: (member_access_expression
             name: (identifier) @type-binding.type)))))) @type-binding.alias
 
-;; Type bindings — identifier-to-identifier assignment rebind:
-;; \`alias = u;\` — aliases the rhs identifier's current type.
-(assignment_expression
-  left: (identifier) @type-binding.name
-  right: (identifier) @type-binding.type) @type-binding.alias
+;; No type binding for an assignment (\`p = new Derived();\`, \`p = Make();\`,
+;; \`p = d;\`): C# never declares by assignment, and a parameter, local or
+;; field keeps the type it was declared with (a \`var\` local: its
+;; initializer's), so the assigned value never types the variable (#4483).
 
 ;; Type bindings — method return type: \`public User GetUser() { ... }\`.
 ;; Anchor on the method_declaration so bindingScopeFor can hoist the
@@ -389,24 +445,6 @@ const CSHARP_SCOPE_QUERY = `
 (property_declaration
   type: (nullable_type) @type-binding.type
   name: (identifier) @type-binding.name) @type-binding.annotation
-
-;; Type bindings — assignment rebind: \`alias = Factory();\` where
-;; \`alias\` was previously declared. Same alias shape as \`var x = F();\`.
-(assignment_expression
-  left: (identifier) @type-binding.name
-  right: (invocation_expression
-    function: (identifier) @type-binding.type)) @type-binding.alias
-
-;; Type bindings — assignment with constructor: \`alias = new User();\`.
-(assignment_expression
-  left: (identifier) @type-binding.name
-  right: (object_creation_expression
-    type: (identifier) @type-binding.type)) @type-binding.constructor
-
-(assignment_expression
-  left: (identifier) @type-binding.name
-  right: (object_creation_expression
-    type: (generic_name) @type-binding.type)) @type-binding.constructor
 
 ;; Type bindings — \`is\` pattern: \`if (obj is User u) { u.Save(); }\`.
 ;; The declaration_pattern carries both the matched type and the
@@ -520,9 +558,10 @@ const CSHARP_SCOPE_QUERY = `
 ;; bindings, revisit with a positional pattern or a post-hoc lookup via
 ;; csharpMethodConfig.extractReturnType / csharpFieldConfig.extractType.
 
-;; References — free calls: \`Foo()\`
+;; References — free calls: \`Foo()\` and \`Foo<T>()\`
 (invocation_expression
-  function: (identifier) @reference.name) @reference.call.free
+  function: [(identifier) @reference.name
+             (generic_name (identifier) @reference.name)]) @reference.call.free
 
 ;; References — member calls: \`obj.Method()\`
 ;; \`(_)\` matches only named nodes in tree-sitter queries. \`this\` and
@@ -531,18 +570,9 @@ const CSHARP_SCOPE_QUERY = `
 ;; patterns to emit a receiver capture.
 (invocation_expression
   function: (member_access_expression
-    expression: (_) @reference.receiver
-    name: (identifier) @reference.name)) @reference.call.member
-
-(invocation_expression
-  function: (member_access_expression
-    expression: "this" @reference.receiver
-    name: (identifier) @reference.name)) @reference.call.member
-
-(invocation_expression
-  function: (member_access_expression
-    expression: "base" @reference.receiver
-    name: (identifier) @reference.name)) @reference.call.member
+    expression: [(_) "this" "base"] @reference.receiver
+    name: [(identifier) @reference.name
+           (generic_name (identifier) @reference.name)])) @reference.call.member
 
 ;; References — null-conditional member calls: \`obj?.Method()\`
 ;; conditional_access_expression wraps a receiver followed by a
@@ -555,7 +585,8 @@ const CSHARP_SCOPE_QUERY = `
   function: (conditional_access_expression
     (_) @reference.receiver
     (member_binding_expression
-      (identifier) @reference.name))) @reference.call.member
+      [(identifier) @reference.name
+       (generic_name (identifier) @reference.name)]))) @reference.call.member
 
 ;; References — constructor calls: \`new User(...)\`
 (object_creation_expression
@@ -563,7 +594,7 @@ const CSHARP_SCOPE_QUERY = `
 
 (object_creation_expression
   type: (generic_name
-    (identifier) @reference.name)) @reference.call.constructor
+    (identifier) @reference.name) @reference.qualified-name) @reference.call.constructor
 
 (object_creation_expression
   type: (qualified_name) @reference.call.constructor.qualified) @reference.call.constructor

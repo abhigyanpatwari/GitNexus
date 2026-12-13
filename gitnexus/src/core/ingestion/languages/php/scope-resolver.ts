@@ -34,6 +34,7 @@ import {
   type ReferenceSite,
   type SymbolDefinition,
 } from 'gitnexus-shared';
+import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   findReceiverTypeBinding,
@@ -237,6 +238,12 @@ function buildPhpMro(
   return mro;
 }
 
+function isPhpFallbackCall(site: ReferenceSite): boolean {
+  if (site.kind !== 'call' || site.explicitReceiver === undefined) return false;
+  const chain = decodeReceiverChain(site.receiverChain);
+  return chain === undefined || (!chain.truncated && !hasRejectedIndexOperand(chain));
+}
+
 /**
  * Emit CALLS edges for PHP member-call sites whose receiver has no type
  * binding (e.g. `mixed`-typed parameters, untyped variables).
@@ -266,8 +273,7 @@ function phpEmitUnresolvedReceiverEdges(
 
   for (const parsed of parsedFiles) {
     for (const site of parsed.referenceSites) {
-      if (site.kind !== 'call') continue;
-      if (site.explicitReceiver === undefined) continue;
+      if (!isPhpFallbackCall(site)) continue;
 
       const siteKey = `${parsed.filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
       if (handledSites.has(siteKey)) continue;

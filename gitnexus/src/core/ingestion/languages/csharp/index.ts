@@ -22,6 +22,8 @@
  *                                visibility (file/namespace attribution, no
  *                                regex; reuses orchestrator's treeCache)
  *   - `import-target.ts`       — `(ParsedImport, WorkspaceIndex) → file path` adapter
+ *   - `extension-methods.ts`   — `order.WithTax(rate)` → static
+ *                                `WithTax(this Order, …)` receiver dispatch
  *   - `scope-resolver.ts`      — `ScopeResolver` registered in `SCOPE_RESOLVERS`
  *   - `cache-stats.ts`         — PROF_SCOPE_RESOLUTION cache hit/miss counters
  *
@@ -68,9 +70,8 @@
  *      `using static X = Y.Z;`, attributes, and preprocessor-gated
  *      declarations are all recognized correctly.
  *
- * The `test/integration/resolvers/csharp.test.ts` resolver suite is the
- * authoritative signal for which of these matter in practice; it runs in
- * the standard CI test workflow, so a regression blocks the merge.
+ * The C# conformance job runs the resolver regressions in
+ * `tools/compiler-conformance/csharp/test/resolution/csharp.test.ts`.
  */
 
 export { emitCsharpScopeCaptures } from './captures.js';

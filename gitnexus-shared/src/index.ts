@@ -107,6 +107,7 @@ export type {
   ReferenceSite,
   ReferenceKind,
   CallForm,
+  IndexOperand,
   MixedChainStep,
 } from './scope-resolution/reference-site.js';
 export type {

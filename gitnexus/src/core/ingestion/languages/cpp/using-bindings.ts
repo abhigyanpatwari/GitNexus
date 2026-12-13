@@ -405,6 +405,11 @@ const namespaceAliases = new WeakMap<
 >();
 const classScopeIds = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, ScopeId>>();
 
+/** Look up a member's result where its class was declared. */
+export function cppClassScopeId(indexes: ScopeResolutionIndexes, classId: string) {
+  return classScopeIds.get(indexes)?.get(classId);
+}
+
 function visibleNamespaceAlias(
   name: string,
   inScope: ScopeId,

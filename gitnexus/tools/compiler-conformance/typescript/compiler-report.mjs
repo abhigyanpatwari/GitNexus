@@ -1,3 +1,4 @@
+import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
@@ -6,7 +7,7 @@ import { withWorkspacePackages } from './workspace.mjs';
 import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { API, SymbolFlags } from 'typescript/unstable/sync';
 import { NodeFlags, SyntaxKind } from 'typescript/unstable/ast';
 import { skipTrivia } from 'typescript/unstable/ast/scanner';
@@ -293,7 +294,7 @@ function reportProject(
     // resolved references so a solution opens each member exactly once.
     let references = [];
     if (!scratch) {
-      const cli = fileURLToPath(new URL('bin/tsc', import.meta.resolve('typescript/package.json')));
+      const cli = compilerPath('tsc');
       const shown = JSON.parse(
         execFileSync(process.execPath, [cli, '--project', config, '--showConfig'], {
           encoding: 'utf8',

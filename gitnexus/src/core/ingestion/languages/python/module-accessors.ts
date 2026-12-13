@@ -1,3 +1,4 @@
+import { pythonKeyDefinitions } from './index-declarations.js';
 import { invocationFacts, setInvocationFacts, type PythonInvocationFacts } from './invocation.js';
 import type { CaptureMatch, ParsedFile } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
@@ -36,6 +37,7 @@ export interface PythonCallResultAssignmentFact {
 /** One plain-data snapshot preserves both Python capture consumers. */
 export interface PythonCaptureSideChannel {
   readonly kind: 'python-capture';
+  readonly indexKeys?: ReturnType<typeof pythonKeyDefinitions>;
   readonly invocation?: PythonInvocationFacts;
   readonly subtypeDispatch?: PythonSubtypeDispatchSideChannel;
   readonly moduleAccessors: readonly PythonModuleAccessorFact[];
@@ -287,16 +289,19 @@ export function collectPythonCaptureSideChannel(
   const moduleAccessors = [...(accessorsByFile.get(filePath)?.values() ?? [])];
   const callResultAssignments = [...(assignmentsByFile.get(filePath)?.values() ?? [])];
   const literalAll = literalAllByFile.get(filePath);
+  const indexKeys = pythonKeyDefinitions(filePath);
   if (
     invocation === undefined &&
     subtypeDispatch === undefined &&
     moduleAccessors.length === 0 &&
     callResultAssignments.length === 0 &&
-    literalAll === undefined
+    literalAll === undefined &&
+    indexKeys === undefined
   )
     return undefined;
   return {
     kind: 'python-capture',
+    ...(indexKeys && { indexKeys }),
     ...(invocation && { invocation }),
     ...(subtypeDispatch === undefined ? {} : { subtypeDispatch }),
     moduleAccessors,

@@ -75,7 +75,7 @@ function selectDeclaration(declarations: readonly SymbolDefinition[]): Declarati
   const unique = uniqueDeclaration(declarations);
   if (unique || declarations.length === 0) return unique;
   // Even an invalid redeclaration cannot turn two type names into a callable.
-  if (declarations.every((def) => def.type === 'Class')) {
+  if (declarations.every((def) => receiverType(def))) {
     return { candidateIds: declarations.map((def) => def.nodeId) };
   }
   return null;
@@ -127,10 +127,6 @@ export function findGoPackageDeclaration(
   return areRedeclaredTypes(selected) ? undefined : (selected ?? undefined);
 }
 
-function nominal(def: SymbolDefinition | undefined): SymbolDefinition | undefined {
-  return def?.type === 'Class' ? def : undefined;
-}
-
 function conversionOwner(
   site: ReferenceSite,
   file: string,
@@ -149,7 +145,7 @@ function conversionOwner(
   // exports cannot establish which package the source meant.
   if (!ctx.packages.onePackage(files)) return null;
   const member = packageSelection(site.name, files, ctx.modules);
-  return member === null || areRedeclaredTypes(member) ? member : nominal(member);
+  return member === null || areRedeclaredTypes(member) ? member : receiverType(member);
 }
 
 function predeclared(name: string, scope: ScopeId, ctx: ConversionContext): boolean {
@@ -247,7 +243,6 @@ function bareConversionOwner(
   site: ReferenceSite,
   file: string,
   ctx: ConversionContext,
-  accept = nominal,
 ): Declaration {
   const start = site.lookupScope ?? site.inScope;
   const claim = lookupNameClaim(start, site.name, ctx.indexes, {
@@ -258,14 +253,14 @@ function bareConversionOwner(
   if (claim.status === 'blocked') return undefined;
   const visible = selectDeclaration(claim.bindings.map(({ def }) => def));
   if (areRedeclaredTypes(visible)) return visible;
-  const lexical = accept(visible ?? undefined);
+  const lexical = receiverType(visible ?? undefined);
   if (claim.status === 'resolved' && (!lexical || claim.scope?.kind !== 'Module')) return lexical;
   const files = ctx.packages.filesFor(file);
   const selected = files && packageSelection(site.name, files, ctx.modules);
   if (areRedeclaredTypes(selected)) return selected;
   if (selected === null || (lexical && selected && lexical.nodeId !== selected.nodeId))
     return undefined;
-  return accept(selected ?? lexical);
+  return receiverType(selected ?? lexical);
 }
 
 /** The call capture starts at its selector operand. Join its complete receiver
@@ -362,7 +357,6 @@ function typedSelectorReceiver(
       { ...site, name, inScope: scope, lookupScope: scope },
       file,
       ctx,
-      receiverType,
     );
     return owner && !areRedeclaredTypes(owner) ? owner : undefined;
   };

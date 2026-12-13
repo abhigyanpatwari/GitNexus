@@ -58,6 +58,7 @@ export interface TsconfigScope {
   readonly exclude?: readonly string[];
   readonly noResolve?: boolean;
   readonly strict?: boolean;
+  readonly noImplicitAny?: boolean;
   readonly strictNullChecks?: boolean;
   readonly exactOptionalPropertyTypes?: boolean;
 }
@@ -227,6 +228,7 @@ function configRank(fileName: string): number {
 /** Resolved compiler options, rebased to repo-relative paths. */
 interface ResolvedOptions {
   strict?: boolean;
+  noImplicitAny?: boolean;
   strictNullChecks?: boolean;
   exactOptionalPropertyTypes?: boolean;
   noResolve?: boolean;
@@ -289,6 +291,7 @@ async function readCompilerOptions(
     for (const key of [
       'noResolve',
       'strict',
+      'noImplicitAny',
       'strictNullChecks',
       'exactOptionalPropertyTypes',
     ] as const) {

@@ -17,6 +17,8 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { goIndexOperand } from './index-operand.js';
+import { captureGoIndexChain } from './index-call-result.js';
 
 /** Range for a capture that marks no source span. */
 const ZERO_RANGE = Object.freeze({ startLine: 0, startCol: 0, endLine: 0, endCol: 0 });
@@ -233,7 +235,9 @@ export function emitGoScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      const receiver = nodeMap['@reference.receiver'];
+      captureGoIndexChain(grouped, receiver);
+      synthesizeReceiverChainCapture(grouped, receiver, undefined, goIndexOperand);
       out.push(grouped);
       continue;
     }
@@ -246,13 +250,11 @@ export function emitGoScopeCaptures(
       nodeMap['@reference.call.member'] ??
       nodeMap['@reference.call.constructor'];
     if (callNode !== undefined && grouped['@reference.arity'] === undefined) {
-      if (callNode.type === 'call_expression' || callNode.type === 'composite_literal') {
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
-          callNode,
-          String(computeGoCallArity(callNode)),
-        );
-      }
+      grouped['@reference.arity'] = syntheticCapture(
+        '@reference.arity',
+        callNode,
+        String(computeGoCallArity(callNode)),
+      );
     }
 
     // Mark — do NOT drop — the read site on a member call's callee.
@@ -288,7 +290,9 @@ export function emitGoScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    const receiver = nodeMap['@reference.receiver'];
+    captureGoIndexChain(grouped, receiver);
+    synthesizeReceiverChainCapture(grouped, receiver, undefined, goIndexOperand);
     out.push(grouped);
   }
 

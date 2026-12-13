@@ -8,6 +8,8 @@ import { boundNames } from './local-loaders.js';
 import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
 import type { CallEvidence } from './argument-evidence.js';
 import type { EnumValues } from './enum-arguments.js';
+import type { IndexedInvocations } from './indexed-invocations.js';
+import type { IndexSignatures } from './index-signatures.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
@@ -26,6 +28,8 @@ type DeclarationScope = {
   paramDefaultSteps?: Record<string, number[]>;
   callArguments?: CallEvidence;
   enumValues?: EnumValues;
+  indexSignatures?: IndexSignatures;
+  indexedInvocations?: IndexedInvocations;
   possibleCommonJsDefaults?: string[];
   conditionalEsmExports?: ConditionalEsmExports;
 };
@@ -267,15 +271,24 @@ export function recordCommonJsModuleKind(
   captures?: CaptureMatch[],
   callArguments?: CallEvidence,
   enumValues?: EnumValues,
+  indexSignatures?: IndexSignatures,
 ): void {
   pending = { filePath, value: isCommonJsModule(root, filePath) };
-  if (callArguments || enumValues) {
+  if (callArguments || enumValues || indexSignatures) {
     const scope = ensureDeclarationScope(pending);
     if (callArguments) scope.callArguments = callArguments;
     if (enumValues) scope.enumValues = enumValues;
+    if (indexSignatures) scope.indexSignatures = indexSignatures;
   }
   const metadata = collectModuleDeclarations(root, filePath, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
+}
+
+export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInvocations): void {
+  if (/\.[cm]?jsx?$/iu.test(filePath)) return;
+  if (!Object.keys(facts.calls).length && !Object.keys(facts.members).length) return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) scope.indexedInvocations = facts;
 }
 
 export function collectCommonJsModuleKind(

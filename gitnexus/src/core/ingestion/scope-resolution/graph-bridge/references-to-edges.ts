@@ -18,6 +18,7 @@
  * `referenceIndex` output and its own `nodeLookup`.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import { makeScopeId, type Reference, type ScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -140,7 +141,7 @@ export function emitReferencesViaLookup(
     for (const ref of refs) {
       if (skipSites !== undefined && fromFilePath !== undefined) {
         const siteKey = `${fromFilePath}:${ref.atRange.startLine}:${ref.atRange.startCol}`;
-        if (skipSites.has(siteKey)) {
+        if (skipsReferenceSite(skipSites, siteKey, ref)) {
           skipped++;
           continue;
         }

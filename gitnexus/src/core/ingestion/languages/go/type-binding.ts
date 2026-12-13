@@ -129,29 +129,20 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
           }
         }
         if (fn?.type === 'identifier' && fn.text === 'make' && args !== null) {
-          const sliceOrMap = args.namedChildren.find((c) =>
-            // V1: channel_type not handled — make(chan T) produces no typeBinding.
-            ['slice_type', 'map_type'].includes(c.type),
+          const collection = args.namedChildren.find(
+            (child) => child.type === 'slice_type' || child.type === 'map_type',
           );
-          if (sliceOrMap !== undefined) {
-            const nameNode = lhsIds[0];
-            if (nameNode !== undefined) {
-              out.push({
-                '@type-binding.make': syntheticCapture('@type-binding.make', node, 'make'),
-                '@type-binding.name': syntheticCapture(
-                  '@type-binding.name',
-                  nameNode,
-                  nameNode.text,
-                ),
-                // Preserve the full declaredSpelling for indexing. interpretGoTypeBinding
-                // extracts the element's rawTypeName via normalizeGoTypeName.
-                '@type-binding.type': syntheticCapture(
-                  '@type-binding.type',
-                  sliceOrMap,
-                  sliceOrMap.text,
-                ),
-              });
-            }
+          const name = lhsIds[0];
+          if (collection && name) {
+            out.push({
+              '@type-binding.make': syntheticCapture('@type-binding.make', node, 'make'),
+              '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+              '@type-binding.type': syntheticCapture(
+                '@type-binding.type',
+                collection,
+                collection.text,
+              ),
+            });
           }
         }
       }

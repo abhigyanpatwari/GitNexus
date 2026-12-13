@@ -56,6 +56,70 @@ The GitNexus adapters read source bindings, resolution outcomes and published ca
 2. Translate the native source ranges, declarations, and outcomes into reports. A command-line producer can write JSON using its language's standard library.
 3. Run the comparison and verify that changing one selected target produces a mismatch at the correct source range.
 
+## Compiler selection
+
+All nine providers and their controls use [toolchain.mjs](toolchain.mjs). The `compilerPath` helper resolves only the requested driver, so each job can run with just its own SDK. Each provider owns the compiler flags, project layout and interpretation of its compiler's output.
+
+| Provider | What selects the compiler |
+| --- | --- |
+| Java | `JAVA_HOME` must point to a JDK 21 installation. The Java launcher runs the javac reporter. |
+| TypeScript | The CLI comes from the same installed `typescript` package as the compiler API. |
+| Python | `PYTHON_BIN` or `python3` |
+| Go | `GO` or `go` |
+| Rust | `RUSTC_BIN` or `rustc`, and `CARGO` or `cargo` |
+| C and C++ | `clang`, `clang++` and `g++` on `PATH` |
+| C# | `GITNEXUS_CONFORMANCE_DOTNET` or `dotnet` |
+| Swift | `GITNEXUS_CONFORMANCE_SWIFTC` or `swiftc` |
+
+Use an absolute path for a trusted installation outside the checkout. Go, Rust and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing all nine compilers.
+
+## Resolution suites
+
+Build the CLI with `npm run build` from `gitnexus/`, then run `npm run test:conformance:<provider>`. Each command owns its compiler comparisons and its GitNexus resolution regressions. Compiler comparisons establish which declaration the compiler selects. The accompanying graph tests check evidence such as emitted edges, refusal reasons, worker parity and incremental results.
+
+- Add a compiler-comparable project to the provider's fixture manifest. Keep diagnostics and ambiguous or invalid calls explicit.
+- For C, C++, C#, Swift, Rust, Go and TypeScript, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
+- For a cross-language matrix, share the assertions under `test/helpers/` and register each provider's rows once in its own job. Keep rows for languages without a compiler job in Vitest. Independent API, storage and framework integration tests can still use application files.
+
+To run one graph suite during development and then check fixture ownership, use these commands from `gitnexus/`.
+
+```sh
+node --import tsx --experimental-test-module-mocks --test tools/compiler-conformance/cpp/test/resolution/cpp-declared-index-shapes.test.ts
+node tools/compiler-conformance/check-fixture-ownership.mjs --all
+```
+
+The ownership scan also runs in CI when a Vitest change skips compiler jobs. On release builds, Windows and macOS exercise selected Swift and TypeScript worker and persistence regressions via `node tools/compiler-conformance/check-resolution.mjs --platform`.
+
+## C, C++, C# and Swift fixtures
+
+Build the CLI with `npm run build` from `gitnexus/`. Run any provider independently. CI runs each in the compiler conformance matrix and includes its source coverage in the CLI report.
+
+| Command | Compiler and language version | What the compiler supplies |
+| --- | --- | --- |
+| `npm run test:conformance:c` | Clang with C17 | Declaration IDs, file-local or external linkage, calls through prototypes and argument-count diagnostics |
+| `npm run test:conformance:cpp` | Clang++ and G++ with C++20 | Overload and member selections, ambiguity, and a cross-compiler check for braced zero |
+| `npm run test:conformance:csharp` | .NET SDK 8 or newer with C# 12 | Roslyn symbols for calls, reduced extension methods, explicit constructors and compiler diagnostics |
+| `npm run test:conformance:swift` | Swift 6.4.3 with JSON AST output | Declaration identities and calls after type checking, including subscripts, shadowed bindings and imports between source modules |
+
+These four runners compile fixture programs without running them. Clang must support JSON AST dumps. The C# runner builds the reporter in a temporary directory, using Roslyn from the installed SDK with package sources disabled. Swift compiles any listed modules in order in a temporary directory. The Swift package manifest is input to GitNexus and is never run.
+
+### Add a case
+
+1. Create a self-contained source directory under `test/fixtures/compiler-conformance/` named `<provider>-<case>`. Use `c`, `cpp`, `csharp` or `swift` for the provider.
+2. Register it in the provider's `fixtures.json`. Pick callable families by source name. Include every declaration and call of a selected name in the project. Give each call an enclosing named function or method. For example, [the C++ overload fixture](../../test/fixtures/compiler-conformance/cpp-overloads) has four calls and three distinct caller-to-callee pairs.
+3. Run the provider command. Compare the compiler's selected declarations with the expected language behavior before changing counts. Counts guard against silently losing cases. Each target comes from the compiler on every run.
+4. Run `node --test tools/compiler-conformance/native/controls.test.mjs` when changing the comparison. These tests deliberately swap overloads, remove calls and change a rejection to an ambiguity.
+
+```json
+{ "project": "cpp-overloads", "families": ["pick"], "sites": 4, "edges": 3 }
+```
+
+Both tools enumerate the selected families independently. The comparison checks declaration locations, full call ranges, outcomes, target declarations and the published `CALLS` pairs. Two calls on the same line can have different targets. Two calls with the same caller and target have distinct ranges and share one edge. Columns count UTF-16 code units. A missing tool, missing project, unexpected diagnostic or disagreement fails the run.
+
+For negative cases, `diagnostics` lists the expected diagnostics including repetitions. C and C++ use Clang's recovery expressions for too few arguments, too many arguments and ambiguous calls. C# uses Roslyn diagnostic codes. Swift uses the compiler’s diagnostic identifiers. Each negative Swift call must contain exactly one recognized error in its source range. The runner distinguishes ambiguous references from rejected calls, including argument mismatches, unwrapped optionals, inaccessible subscripts and missing subscripts. The [Swift extension fixture](../../test/fixtures/compiler-conformance/swift-extension-access) checks private access in same-file extensions and shadowed nested types. Projects without `diagnostics` must typecheck without errors. For a Swift package, list each module name in `modules` in dependency order and place its files in `Sources/<name>/`. The Swift collector currently selects parenthesized calls to source functions and methods. The C and C++ collectors use direct calls and source declarations, with function bodies in translation units and prototypes allowed in headers.
+
+In [the C++ disagreement fixture](../../test/fixtures/compiler-conformance/cpp-compiler-disagreement), GCC and Clang choose different overloads for `address(int{})`. Each compiler evaluates a separate `static_assert`. GitNexus must leave the call unresolved and publish no edge. A change in either compiler's answer requires revisiting that case.
+
 ## Java fixtures
 
 To add a call-resolution case, put a self-contained Java project under `gitnexus/test/fixtures/compiler-conformance/java-<case>/`. Write the Java source exactly as it should be analyzed. The runner discovers the directory and sends the same source to JDK 21 and the production GitNexus ingestion pipeline. Each project gets an isolated javac task in one JVM. A single project can exercise several distinct calls on the same line.
@@ -107,11 +171,11 @@ The oracle uses the TypeScript compiler installed by the package lock. It reads 
 
 For generic classes, the runner compares each type parameter's name, constraint, and default in declaration order. It joins the parameters from GitNexus scope resolution to the published class by source location.
 
-Each call comparison checks the source range and the selected declaration, including overloads. The runner separately compares published calls by caller, stored range and target. A class method's published identity encodes its owner, staticness and complete property name as a JSON tuple. Runtime interface-dispatch edges have their own product assertions in `test/integration/resolvers/typescript.test.ts`. The runner also compares graph edges for imports, named types, inheritance, overrides, and interface implementations. The declaration inventory compares named functions, classes, interfaces, and their methods in the projects listed for that check. Negative controls deliberately swap same-named targets and verify that the comparison fails.
+Each call comparison checks the source range and the selected declaration, including overloads. The runner separately compares published calls by caller, stored range and target. A class method's published identity encodes its owner, staticness and complete property name as a JSON tuple. The [TypeScript resolution suite](typescript/test/resolution/typescript.test.ts) checks runtime interface-dispatch edges. The runner also compares graph edges for imports, named types, inheritance, overrides, and interface implementations. The declaration inventory compares named functions, classes, interfaces, and their methods in the projects listed for that check. Negative controls deliberately swap same-named targets and verify that the comparison fails.
 
 Fixtures that exercise compiler recovery declare their expected diagnostics in `typescript/diagnostics.json`. For example, TypeScript 7 reports two configuration errors in the legacy baseUrl fixture. Unlisted or missing diagnostics fail the job. For a type-only import used as a constructor, the runner checks that GitNexus leaves the call unbound. Annotated receivers still have compiler-selected methods.
 
-Three projects listed under `diagnosticsOnly` also pin compiler diagnostics. Their runtime graphs have separate Vitest suites in `test/integration/resolvers/`. `typescript-callable-alternatives` follows possible runtime callees, `typescript-hof-callbacks` attributes callbacks passed to higher-order functions, and `typescript-hoc-wrapped` publishes wrapper-bound functions. The default command labels these projects separately. Passing one of their directories explicitly runs the full graph comparison and reports the differences.
+Three projects listed under `diagnosticsOnly` also pin compiler diagnostics. Their runtime graphs have separate [resolution suites](typescript/test/resolution). `typescript-callable-alternatives` follows possible runtime callees, `typescript-hof-callbacks` attributes callbacks passed to higher-order functions, and `typescript-hoc-wrapped` publishes wrapper-bound functions. The default command labels these projects separately. Passing one of their directories explicitly runs the full graph comparison and reports the differences.
 
 For a call through an identifier with an inline function-type annotation, the compiler report records the parameter declaration and its annotated signature. Calls on an unchecked receiver can have no compiler-selected declaration. The comparison records those locations separately.
 
@@ -129,6 +193,16 @@ After `npm run build`, run `npm run test:conformance:go` from `gitnexus/` with G
 The command also checks the built CLI's graph metadata, access edges, runtime dispatch, framework routes, workers and incremental analysis. Put those assertions in the [Go product checks](go/product). The [shared fixture ownership check](check-fixture-ownership.mjs) rejects Go compiler projects and Go file maps passed to resolver fixture helpers from Vitest. It also detects inline Go inputs in resolver integration suites. On Windows and macOS, the release workflow runs `node tools/compiler-conformance/go/check-products.mjs --platform` against the native worker and storage backends.
 
 For one fixture, pass its directory to `node tools/compiler-conformance/go/check.mjs`. The [Go conformance guide](go/README.md) describes the report fields, offline imports and diagnostic pins.
+
+## Rust fixtures
+
+Run `npm run test:conformance:rust` after building the CLI. The runner compiles each crate listed in [the Rust manifest](rust/fixtures.json) with debug information and optimization disabled. It reads LLVM IR to identify the source declarations and direct caller-to-callee pairs produced by `rustc`. It checks the source file and line of every observed declaration and compares those pairs with the published GitNexus graph. It does not execute the crate or compare individual expression ranges. A call that emits no direct LLVM call or invoke cannot provide a target for this comparison.
+
+The macro resolution suite also runs the `std-macros`, `module-imports` and `std-rebind` fixtures offline through Cargo. Their debug and release assertions count how often Rust evaluates each macro argument. Cargo uses the same compiler as the Rust comparison.
+
+Put a self-contained crate under `test/fixtures/compiler-conformance/rust-<case>/`. Give each callable its own source line. Use `#[inline(never)]` on callees when a test depends on their presence in the IR. Run `node tools/compiler-conformance/rust/check.mjs test/fixtures/compiler-conformance/rust-<case>` to compare just that project. Review the declarations and edges from `rust/rustc-report.mjs` before recording their counts in the manifest. The [trait fixture](../../test/fixtures/compiler-conformance/rust-ufcs-traits) distinguishes the imported type from a type with the same name in another module. The [reference fixture](../../test/fixtures/compiler-conformance/rust-trait-references) compares implementations for `T`, `&T` and `&mut T`. Each selected method retains its own source location, including methods with an explicit `self: &Self` parameter. The [specialized receiver fixture](../../test/fixtures/compiler-conformance/rust-specialized-receivers) checks how `Slot<u8>`, `Slot<u16>` and two applications with named type arguments select different implementations of the same trait.
+
+Use [Rust product checks](rust/product) for invalid programs, missing edges, diagnostics from the analyzer and graph features outside LLVM's call evidence. The fixture ownership check keeps those Rust projects and inline resolver cases in this job. The full command also runs the IR parser controls and [provider checks](rust/test/provider).
 
 ## Coverage credit and adding a provider
 

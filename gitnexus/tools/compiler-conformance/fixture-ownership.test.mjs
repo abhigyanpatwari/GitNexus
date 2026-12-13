@@ -289,6 +289,18 @@ test('allows graph metadata, mocked paths, and file-backed projects in other lan
   );
 });
 
+test('recognizes a Rust fixture whose only declaration is a type alias', () => {
+  const uses = fixtureUses(
+    'rust',
+    "const files = { 'src/lib.rs': 'type Alias = u8;' };",
+    'test/integration/resolvers/rust-alias.test.ts',
+  );
+  assert.deepEqual(
+    uses.map(({ path }) => path),
+    ['src/lib.rs'],
+  );
+});
+
 test('detects Java declarations in virtual file maps and language fixture tables', () => {
   const uses = javaFixtureUses(`
     const contents = { 'Example.java': 'package demo; class Example {}' };
@@ -372,4 +384,106 @@ test('requires Go resolver source maps and local fixture writers to live in conf
     outsideResolver.map(({ method, path }) => [method, path]),
     [['writeFixtureRepo', 'api/api.go']],
   );
+});
+
+test('owns resolution fixtures embedded as matrix rows, file maps and worker inputs', () => {
+  for (const [provider, file, code] of [
+    ['java', 'A.java', 'class A {}'],
+    ['go', 'a.go', 'package main'],
+    ['typescript', 'a.cts', 'const obj = { key() {} };'],
+    ['typescript', 'effects.ts', "import './polyfill';"],
+    ['typescript', 'compact.mts', 'import"./polyfill";'],
+    ['typescript', 'a.mts', 'export function f() {}'],
+    ['typescript', 'a.tsx', 'const App = () => <div/>;'],
+    ['c', 'a.c', 'int main(void) {}'],
+    ['cpp', 'value.h', '#define SIZE 4'],
+    ['c', 'helpers.c', '#  define DOUBLE(x) ((x) * 2)'],
+    ['cpp', 'value.hpp', '#define SIZE 4'],
+    ['cpp', 'a.hpp', 'struct Box {};'],
+    ['cpp', 'a.cpp', '#include "a.hpp"'],
+    ['csharp', 'A.cs', 'namespace App; class A {}'],
+    ['swift', 'A.swift', 'struct Box {}'],
+    ['rust', 'a.rs', 'fn main() {}'],
+  ]) {
+    const snippet = `const src = ${JSON.stringify(code)}; const name = '${file}';`;
+    for (const row of [
+      '{ file: name, source: src }',
+      '{ path: name, content: src }',
+      '{ [name]: src }',
+      `{ extension: '${file.split('.')[1]}', source: src }`,
+    ]) {
+      const uses = fixtureUses(
+        provider,
+        snippet + 'const cases = [' + row + '];',
+        'integration/resolvers/mixed.test.ts',
+      );
+      assert.equal(uses.length, 1, provider + ' ' + row);
+      assert.ok(uses[0].path.endsWith(file.slice(file.indexOf('.'))));
+    }
+  }
+});
+
+test('reports a shared .h header under exactly one compiler owner', () => {
+  for (const [suite, file, owner] of [
+    ['mixed', 'value.h', 'cpp'],
+    ['cpp-overloads', 'value.h', 'cpp'],
+    ['c-coverage', 'value.h', 'c'],
+    ['mixed', 'lang-resolution/c-macro/value.h', 'c'],
+    ['c-coverage', 'lang-resolution/cpp-box/value.h', 'cpp'],
+  ]) {
+    const filename = 'integration/resolvers/' + suite + '.test.ts';
+    const code = '#include "dep.h"\nstruct Box {};';
+    for (const row of [{ file, source: code }, { path: file, content: code }, { [file]: code }]) {
+      const source = 'const inputs = [' + JSON.stringify(row) + '];';
+      const owners = ['c', 'cpp'].filter(
+        (candidate) => fixtureUses(candidate, source, filename).length,
+      );
+      assert.deepEqual(owners, [owner], filename + ' ' + file);
+    }
+  }
+});
+
+test('guards shared resolution suites without claiming unrelated products or metadata', () => {
+  const row = "const cases = [{ path: 'example.ts', content: 'export class Example {}' }];";
+  for (const filename of [
+    'integration/closure-binding-labels.test.ts',
+    'test\\integration\\resolvers\\receiver.test.ts',
+  ]) {
+    assert.equal(fixtureUses('typescript', row, filename).length, 1);
+  }
+  for (const filename of [
+    'unit/fts.test.ts',
+    'integration/resolvers/express-routes.test.ts',
+    'integration/embedding.test.ts',
+  ]) {
+    assert.deepEqual(fixtureUses('typescript', row, filename), []);
+  }
+  const metadata = "const edges = [{ file: 'src/main.go', source: 'Function:src/main.go:call' }];";
+  assert.deepEqual(fixtureUses('go', metadata, 'integration/resolvers/matrix.test.ts'), []);
+  assert.deepEqual(
+    fixtureUses(
+      'python',
+      "const cases = [{ file: 'a.py', source: 'class Example: pass' }];",
+      'integration/resolvers/matrix.test.ts',
+    ),
+    [],
+  );
+});
+
+test('reserves provider project paths even when a suite is outside the resolver directory', () => {
+  for (const [owner, folder] of [
+    ['typescript', 'ts-references'],
+    ['typescript', 'nuxt-auto-imports'],
+    ['c', 'c-simple'],
+    ['cpp', 'cpp-overloads'],
+    ['csharp', 'csharp-global-using'],
+    ['swift', 'swift-extension-access'],
+  ]) {
+    const source = `import path from 'node:path'; runPipelineFromRepo(path.join(FIXTURES, '${folder}'));`;
+    const uses = fixtureUses(owner, source, 'integration/shared.test.ts');
+    assert.ok(
+      uses.some((issue) => issue.path.endsWith(folder)),
+      owner,
+    );
+  }
 });

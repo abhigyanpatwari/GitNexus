@@ -156,7 +156,7 @@ type pkgUnit struct {
 	info         *types.Info
 	checking     bool
 	checked      bool
-	typeErrors   []token.Pos
+	typeErrors   []types.Error
 	importErrors map[string]string
 }
 
@@ -559,7 +559,7 @@ func (w *workspace) recordTypeError(u *pkgUnit, err error) {
 		w.addDiagnostic(u.dirRel, 1, 0, "typecheck", err.Error(), "error")
 		return
 	}
-	u.typeErrors = append(u.typeErrors, te.Pos)
+	u.typeErrors = append(u.typeErrors, te)
 	if w.recordImportError(u, te) {
 		return
 	}
@@ -606,7 +606,7 @@ func (w *workspace) checkUnit(u *pkgUnit) (*types.Package, error) {
 		Error:     func(err error) { w.recordTypeError(u, err) },
 	}
 	pkg, _ := conf.Check(pkgPath, w.fset, parsed, u.info)
-	slices.Sort(u.typeErrors)
+	sort.Slice(u.typeErrors, func(i, j int) bool { return u.typeErrors[i].Pos < u.typeErrors[j].Pos })
 	u.pkg = pkg
 	u.checked = true
 	return pkg, nil
@@ -1664,11 +1664,29 @@ func (aw *unitASTWalker) walkIncDecStmt(n *ast.IncDecStmt) {
 	aw.writtenStack = aw.writtenStack[:len(aw.writtenStack)-1]
 }
 
+// go/types anchors a bad subscript at its operand. In xs[flag()].Use(),
+// flag() still resolves even when its result cannot index xs. The diagnostic
+// remains inside the enclosing Use() call, which must be rejected.
+func (aw *unitASTWalker) rejectedExpression(n ast.Node) bool {
+	errors := aw.u.typeErrors
+	first := sort.Search(len(errors), func(i int) bool { return errors[i].Pos >= n.Pos() })
+	for _, issue := range errors[first:] {
+		if issue.Pos >= n.End() {
+			break
+		}
+		if issue.Pos == n.Pos() && (strings.HasPrefix(issue.Msg, "invalid argument: index ") ||
+			(strings.HasPrefix(issue.Msg, "cannot use ") && strings.Contains(issue.Msg, " value in map index"))) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (aw *unitASTWalker) recordSiteAndEdge(n ast.Node, targetDecl *Declaration, kind string) {
 	// go/types retains recovery objects for invalid selectors, including an
 	// apparently valid outer call on a receiver the compiler rejected.
-	i, _ := slices.BinarySearch(aw.u.typeErrors, n.Pos())
-	if i < len(aw.u.typeErrors) && aw.u.typeErrors[i] < n.End() {
+	if aw.rejectedExpression(n) {
 		return
 	}
 	caller := aw.currentCaller()

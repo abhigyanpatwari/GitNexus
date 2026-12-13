@@ -1,7 +1,7 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { moduleScopeIdOf } from '../../scope-resolution/scope/walkers.js';
-import { matchingGoDelimiter } from './generic-type-parameters.js';
+import { goWithoutComments, matchingGoDelimiter } from './generic-type-parameters.js';
 
 export function interpretGoImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -79,20 +79,32 @@ function hasGoSpellingLineBreak(text: string): boolean {
   return goLineTerminators.some((lineBreak) => text.includes(lineBreak));
 }
 
-function bracketSuffix(text: string, keyStart: number, allowEmptyKey: boolean): string | undefined {
+function bracketSuffix(
+  text: string,
+  keyStart: number,
+  allowEmptyKey: boolean,
+  acceptsKey?: (key: string) => boolean,
+  rejectOperand?: () => undefined,
+): string | undefined {
   const end = matchingGoDelimiter(text, keyStart - 1);
   if (text[end] !== ']' || (!allowEmptyKey && end === keyStart)) return undefined;
   const element = goElementSpelling(text, end + 1);
-  if (!element) return undefined;
-  return hasGoSpellingLineBreak(element) ? undefined : element.trimEnd();
+  if (!element || hasGoSpellingLineBreak(element)) return undefined;
+  if (acceptsKey && !acceptsKey(goWithoutComments(text.slice(keyStart, end)).trim()))
+    return rejectOperand?.();
+  return element.trimEnd();
 }
 
 /** `map[K]V` → `V`, trimmed. `undefined` when `text` is not a map spelling. */
-export function goMapValueType(text: string): string | undefined {
+export function goMapValueType(
+  text: string,
+  acceptsKey?: (key: string) => boolean,
+  rejectOperand?: () => undefined,
+): string | undefined {
   if (!text.startsWith('map')) return undefined;
   const open = skipGoTypeTrivia(text, 3);
   return open !== undefined && text[open] === '['
-    ? bracketSuffix(text, open + 1, false)
+    ? bracketSuffix(text, open + 1, false, acceptsKey, rejectOperand)
     : undefined;
 }
 
@@ -117,7 +129,7 @@ export function skipGoTypeTrivia(text: string, start: number): number | undefine
   return i;
 }
 
-function goElementSpelling(text: string, start: number): string | undefined {
+export function goElementSpelling(text: string, start: number): string | undefined {
   const element = skipGoTypeTrivia(text, start);
   if (element === undefined || element >= text.length) return undefined;
   if (text[element] !== '*') return text.slice(element);
@@ -157,16 +169,25 @@ export function goPointerBaseType(spelling: string): string | undefined {
 }
 
 export function normalizeGoTypeName(text: string): string {
-  let t = text.trim();
-  t = stripGoOuterTypePrefixes(t);
+  return goTypeHead(text.trim(), false);
+}
+
+function goTypeHead(text: string, keepQualifier: boolean): string {
+  let t = stripGoOuterTypePrefixes(text);
   const mapValue = goMapValueType(t);
   if (mapValue !== undefined) t = mapValue;
   t = stripGoOuterTypePrefixes(t.replace(/^(?:<-)?chan(?:<-)?\s+/, ''));
   t = goFunctionResult(t);
+  // The field types and tags of an anonymous struct may contain dots and brackets.
+  // Its complete spelling is the operand type, and has no terminal class name.
+  if (t.startsWith('struct')) {
+    const open = skipGoTypeTrivia(t, 'struct'.length);
+    if (open !== undefined && t[open] === '{') return t;
+  }
   const dot = t.lastIndexOf('.');
-  if (dot !== -1) t = t.slice(dot + 1);
+  if (!keepQualifier && dot !== -1) t = t.slice(dot + 1);
   const bracket = t.indexOf('[');
-  if (bracket !== -1) t = t.slice(0, bracket);
+  if (bracket !== -1) t = t.slice(0, bracket).trimEnd();
   return t;
 }
 
@@ -184,15 +205,7 @@ export function normalizeGoReturnType(text: string): string {
     const closeIdx = t.indexOf(',');
     t = t.slice(1, closeIdx).trim();
   }
-  t = stripGoOuterTypePrefixes(t);
-  const mapValue = goMapValueType(t);
-  if (mapValue !== undefined) t = mapValue;
-  t = stripGoOuterTypePrefixes(t.replace(/^(?:<-)?chan(?:<-)?\s+/, ''));
-  t = goFunctionResult(t);
-  // Preserve dotted qualified names for cross-package resolution.
-  const bracket = t.indexOf('[');
-  if (bracket !== -1) t = t.slice(0, bracket);
-  return t;
+  return goTypeHead(t, true);
 }
 
 /** `pkg.Type` and nothing else: one qualifier, both halves Go identifiers

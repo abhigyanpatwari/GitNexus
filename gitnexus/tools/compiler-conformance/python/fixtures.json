@@ -991,6 +991,40 @@
       }
     ]
   },
+  "inline/concrete-slice-members": {
+    "driver": "inline-concrete-slice-members.py",
+    "sites": 11,
+    "edges": 11,
+    "negativeSites": [
+      {
+        "file": "Views.py",
+        "start": "14:11",
+        "end": "14:28",
+        "status": "external"
+      },
+      {
+        "file": "Views.py",
+        "start": "23:11",
+        "end": "23:34",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "Views.py",
+        "start": "26:11",
+        "end": "26:32",
+        "status": "raises",
+        "exception": "ValueError"
+      },
+      {
+        "file": "Views.py",
+        "start": "29:11",
+        "end": "29:29",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ]
+  },
   "inline/ctor-field": {
     "driver": "inline-ctor-field.py",
     "sites": 22,
@@ -1470,6 +1504,120 @@
         "target": "negatives.py#6:4",
         "reason": "Maybe.step returns self only on one branch; a different input yields None.",
         "product": "product/implicit-self-return.ts#leaves the result untyped when the method may return something else"
+      }
+    ]
+  },
+  "inline/index-declared-values": {
+    "driver": "inline-index-declared-values.py",
+    "sites": 20,
+    "edges": 20,
+    "negativeSites": [
+      {
+        "file": "views.py",
+        "start": "9:11",
+        "end": "9:25",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "12:11",
+        "end": "12:32",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "15:11",
+        "end": "15:37",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "18:11",
+        "end": "18:35",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "28:11",
+        "end": "28:25",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "views.py",
+        "start": "41:8",
+        "end": "41:17",
+        "target": "keys.py#13:0",
+        "reason": "Assigning Mutable.__index__ in the function obscures the imported class binding for Mutable(). The subsequent indexed User.save call still resolves.",
+        "product": "product/indexed-receivers.ts#checks the imported operand declaration at the concrete list subscript"
+      }
+    ]
+  },
+  "inline/index-initialized-fields": {
+    "driver": "inline-index-initialized-fields.py",
+    "sites": 17,
+    "edges": 17,
+    "negativeSites": [
+      {
+        "file": "views.py",
+        "start": "19:8",
+        "end": "19:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "22:8",
+        "end": "22:32",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "views.py",
+        "start": "25:8",
+        "end": "25:26",
+        "status": "raises",
+        "exception": "TypeError"
+      }
+    ],
+    "declines": [
+      {
+        "file": "views.py",
+        "start": "31:8",
+        "end": "31:28",
+        "target": "views.py#2:1",
+        "reason": "Custom.__getitem__ has no return annotation. Its string index is admissible but the resulting receiver type is unknown.",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
+      },
+      {
+        "file": "views.py",
+        "start": "33:3",
+        "end": "33:11",
+        "target": "views.py#14:0",
+        "reason": "Holder names an overridable parameter whose default happens to be Alternate. Its constructor cannot be selected statically.",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
+      },
+      {
+        "file": "views.py",
+        "start": "34:8",
+        "end": "34:15",
+        "target": "views.py#16:1",
+        "reason": "The result of calling the Holder parameter has no proven type for get().",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
+      },
+      {
+        "file": "views.py",
+        "start": "34:8",
+        "end": "34:27",
+        "target": "views.py#2:1",
+        "reason": "The index on the unknown get() result does not prove that the element is a User.",
+        "product": "product/indexed-receivers.ts#refuses keys on the concrete display initialized by the local constructor"
       }
     ]
   },

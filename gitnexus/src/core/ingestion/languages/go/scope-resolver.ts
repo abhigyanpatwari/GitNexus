@@ -17,16 +17,18 @@ import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
 import { goReceiverCallSite } from './receiver-call.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
-import {
-  goIndexedElementType,
-  goPointerBaseType,
-  goQualifiedTypeLookupSpelling,
-} from './interpret.js';
+import { bindGoIndexedCalls } from './index-call-result.js';
+import { suppressMissingGoStructMember } from './index-structure.js';
+import { goContainerElement } from './index-container.js';
+import { registerGoIndexSources } from './index-constant.js';
+import { goPointerBaseType, goQualifiedTypeLookupSpelling } from './interpret.js';
 import { goIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { goIsNamespaceMemberVisible } from './namespace-member-visibility.js';
 import { resolveGoImportBinding } from './import-binding.js';
 import { captureGoWorkspaceConfig, loadGoWorkspaceConfig } from './workspace-config.js';
 import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/ownership.js';
+
+export { matchGoSliceElement } from './index-container.js';
 
 export const goScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Go,
@@ -80,8 +82,9 @@ export const goScopeResolver: ScopeResolver = {
   // ambiguity that made an unanswered index step fold onto the container. The
   // element is returned STILL DECORATED (`*User`) — the index step looks it up
   // through `stripTypePreservingDecoration` above, so the pointer resolves.
-  elementTypeOf: (containerType, via) =>
-    via.kind === 'index' ? goIndexedElementType(containerType) : undefined,
+  suppressReceiverLookup: suppressMissingGoStructMember,
+  elementTypeOf: goContainerElement,
+  indexValidationElementType: goContainerElement,
 
   buildMro: buildGoMro,
   resolveReceiverMember: resolveGoMember,
@@ -106,7 +109,11 @@ export const goScopeResolver: ScopeResolver = {
   isGlobalNameFallbackPlausible: goIsGlobalNameFallbackPlausible,
   isNamespaceMemberVisible: goIsNamespaceMemberVisible,
 
-  populateNamespaceSiblings: populateGoPackageSiblings,
+  populateNamespaceSiblings: (files, indexes, ctx) => {
+    registerGoIndexSources(indexes, ctx, files);
+    populateGoPackageSiblings(files, indexes, ctx);
+    bindGoIndexedCalls(files, indexes);
+  },
   mirrorNamespaceTypeBindings: mirrorGoNamespaceTypeBindings,
   // Go has structural interfaces: implementations are inferred by signature,
   // then fed into generic MRO/interface-dispatch.

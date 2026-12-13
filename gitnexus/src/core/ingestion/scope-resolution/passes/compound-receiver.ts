@@ -22,8 +22,20 @@
 
 import { declaringTypeOf, type MethodResultLookup } from './inferred-method-results.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
-import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
-import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
+import type {
+  IndexOperand,
+  Range,
+  ReferenceSite,
+  Scope,
+  ScopeId,
+  SymbolDefinition,
+  TypeRef,
+} from 'gitnexus-shared';
+import type {
+  ElementAccessRoute,
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import {
@@ -31,8 +43,12 @@ import {
   matchingOpenParen,
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
-import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
+import {
+  decodeReceiverChain,
+  hasRejectedIndexOperand,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
 import {
   namespaceCallReturnType,
   producerTypeRef,
@@ -112,6 +128,12 @@ interface ResolveCompoundReceiverOptions {
   readonly receiverBindingIsInstance?: (binding: TypeRef) => boolean;
   readonly onNameFallback?: () => void;
   readonly lookupPosition?: TypeRef['lookupPosition'];
+  /** Position of the subscript at its use. The receiver's type can be looked up
+   * at a different declaration. */
+  readonly indexOperandPosition?: TypeRef['lookupPosition'];
+  readonly indexOperandCheck?: IndexOperandCheck;
+  /** Inspect authored subscripts without using the resulting type for dispatch. */
+  readonly validatingIndexOperands?: boolean;
   readonly namespaceTargetsAt?: (
     scope: ScopeId,
     position?: TypeRef['lookupPosition'],
@@ -138,6 +160,23 @@ interface ResolveCompoundReceiverOptions {
    *  means "not a container" — a step that gets it DECLINES, so a language must
    *  answer that route to get index folding at all. */
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
+  /** `ScopeResolver.indexedTypeName`: an index step first checks whether the
+   *  program declares the type a container spelling names (#4461). */
+  readonly indexedTypeName?: ScopeResolver['indexedTypeName'];
+  /** `ScopeResolver.subscriptMemberName`: where a program-declared type's
+   *  subscripts are recorded. */
+  readonly subscriptMemberName?: string;
+  readonly resolveIndexedMember?: (
+    owner: SymbolDefinition,
+    name: string,
+    site: ReferenceSite,
+  ) => ReceiverMemberResolution | undefined;
+  readonly subscriptSite?: ReferenceSite;
+  /** Whether a type the workspace-wide unique-name lookup found for an index
+   *  step's container name is one the code at `fromScope` can see, by the
+   *  language's own visibility rule (`ScopeResolver.isGlobalNameFallbackPlausible`).
+   *  Absent ⇒ that lookup is not used, and only a scope binding counts. */
+  readonly indexedTypeVisible?: (fromScope: ScopeId, candidate: SymbolDefinition) => boolean;
   /** Walk up from the class scope to ancestor (Module) scopes when
    *  looking up a method's return-type typeBinding. Only enable for
    *  languages that hoist return-type bindings to Module scope (C#);
@@ -248,6 +287,7 @@ interface ResolveCompoundReceiverOptions {
    *  declared and returned receiver types (member, head and fold lookups).
    *  Absent ⇒ `rawName` alone, exactly as before. */
   readonly qualifiedTypeLookupSpelling?: ScopeResolver['qualifiedTypeLookupSpelling'];
+  readonly matchTemplateSpecializations?: ScopeResolver['matchTemplateSpecializations'];
 }
 
 /** The options the two declared-type lookups below read. */
@@ -258,6 +298,7 @@ type TypeLookupOptions = Pick<
   | 'qualifiedTypeSpellings'
   | 'qualifiedTypeLookupSpelling'
   | 'namespaceMemberVisible'
+  | 'matchTemplateSpecializations'
 >;
 
 /** Is this hop the language's construction selector applied to the class
@@ -584,6 +625,7 @@ function classOfDeclaredType(
     purpose: typeRef.lookupPurpose ?? 'type',
     onNameFallback: options.onNameFallback,
     qualifiedTypeSpellings: options.qualifiedTypeSpellings,
+    matchTemplateSpecializations: options.matchTemplateSpecializations,
   };
   const qualified = classOfQualifiedTypeSpelling(
     typeRef,
@@ -696,29 +738,41 @@ function classOfReturnType(
   scopes: ScopeResolutionIndexes,
   options: TypeLookupOptions,
 ): SymbolDefinition | undefined {
+  const lookup: ClassBindingLookup = {
+    position: retType.lookupPosition,
+    purpose: retType.lookupPurpose ?? 'type',
+    onNameFallback: options.onNameFallback,
+    qualifiedTypeSpellings: options.qualifiedTypeSpellings,
+    matchTemplateSpecializations: options.matchTemplateSpecializations,
+  };
   const qualified = classOfQualifiedTypeSpelling(
     retType,
     scopes,
     options.qualifiedTypeLookupSpelling,
-    {
+    lookup,
+    options.namespaceMemberVisible,
+  );
+  let def: SymbolDefinition | undefined;
+  if (qualified !== undefined) {
+    def = qualified ?? undefined;
+  } else if (options.matchTemplateSpecializations !== undefined && retType.rawName.includes('<')) {
+    def = resolveClassBindingForName(
+      retType.declaredAtScope,
+      retType.rawName,
+      scopes,
+      undefined,
+      lookup,
+    );
+  } else {
+    def = findClassBindingInScope(retType.declaredAtScope, retType.rawName, scopes, undefined, {
       position: retType.lookupPosition,
       purpose: retType.lookupPurpose ?? 'type',
       onNameFallback: options.onNameFallback,
-      qualifiedTypeSpellings: options.qualifiedTypeSpellings,
-    },
-    options.namespaceMemberVisible,
-  );
-  const def =
-    qualified === undefined
-      ? (findClassBindingInScope(retType.declaredAtScope, retType.rawName, scopes, undefined, {
-          position: retType.lookupPosition,
-          purpose: retType.lookupPurpose ?? 'type',
-          onNameFallback: options.onNameFallback,
-        }) ??
-        (options.qualifiedTypeSpellings === true
-          ? resolveQualifiedClassSpelling(retType.declaredAtScope, retType.rawName, scopes)
-          : undefined))
-      : (qualified ?? undefined);
+    });
+    if (def === undefined && options.qualifiedTypeSpellings === true) {
+      def = resolveQualifiedClassSpelling(retType.declaredAtScope, retType.rawName, scopes, lookup);
+    }
+  }
   const record = options.recordReceiverType;
   if (def === undefined || record === undefined) return def;
   return noteReceiverType(record, erasedTypeApplication(retType) ?? retType.rawName, def);
@@ -960,6 +1014,302 @@ function typeOfMemberOnClass(
   return def && { def, declaredType: undefined, declaredAtScope: undefined };
 }
 
+/** What one index step yields: the element type as written, and the scope it
+ *  is looked up from. `fromSubscript` marks an element read off a declared
+ *  subscript, whose scope may be in another file, so the lookup position of
+ *  the indexed position no longer applies to it. */
+export interface IndexedElement {
+  readonly spelling: string;
+  readonly scope: ScopeId;
+  readonly fromSubscript?: true;
+  /** Concrete result resolved in the selected member's declaration scope. */
+  readonly definition?: SymbolDefinition;
+}
+
+type IndexStepOptions = Pick<
+  ResolveCompoundReceiverOptions,
+  | 'elementTypeOf'
+  | 'indexedTypeName'
+  | 'subscriptMemberName'
+  | 'resolveIndexedMember'
+  | 'subscriptSite'
+  | 'lookupOwnedMethods'
+  | 'indexedTypeVisible'
+  | 'qualifiedTypeLookupSpelling'
+  | 'namespaceMemberVisible'
+> & {
+  readonly indexOrdinal?: number;
+  readonly indexRoute?: Extract<ElementAccessRoute, { kind: 'index' }>;
+};
+
+/** The named type decides nothing: the written spelling answers as before. */
+const STANDARD_READING = 'standard-reading';
+
+function elementFromSpelling(
+  declared: string,
+  declaredAtScope: ScopeId,
+  options: Pick<IndexStepOptions, 'elementTypeOf' | 'indexRoute'>,
+): IndexedElement | undefined {
+  const element = options.elementTypeOf?.(declared, options.indexRoute ?? { kind: 'index' });
+  return element === undefined ? undefined : { spelling: element, scope: declaredAtScope };
+}
+
+/** The types declared under exactly this name (a nested `Outer.Array` is not an
+ *  `Array`) that the language lets this file see. */
+function visibleDeclaredTypeElement(
+  typeName: string,
+  declaredAtScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: IndexStepOptions,
+): IndexedElement | undefined | typeof STANDARD_READING {
+  const visible = options.indexedTypeVisible;
+  const declaredTypes = [...scopes.qualifiedNames.get(typeName)]
+    .map((id) => scopes.defs.get(id))
+    .filter(
+      (candidate): candidate is SymbolDefinition =>
+        candidate !== undefined &&
+        isClassLike(candidate.type) &&
+        reachesNestedType(candidate, declaredAtScope, scopes, index) &&
+        (visible === undefined || visible(declaredAtScope, candidate)),
+    );
+  const [only] = declaredTypes;
+  if (only === undefined) return STANDARD_READING;
+  return declaredTypes.length === 1 && visible !== undefined
+    ? subscriptElement(only, declaredAtScope, scopes, index, options)
+    : undefined;
+}
+
+function namedTypeElement(
+  typeName: string,
+  declared: string,
+  declaredAtScope: ScopeId,
+  position: TypeRef['lookupPosition'],
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: IndexStepOptions,
+): IndexedElement | undefined | typeof STANDARD_READING {
+  const ref: TypeRef = {
+    rawName: typeName,
+    declaredSpelling: declared,
+    declaredAtScope,
+    lookupPosition: position,
+    source: 'annotation',
+  };
+  const origin = options.qualifiedTypeLookupSpelling?.(ref, scopes);
+  const originName = typeof origin === 'string' ? origin : origin?.spelling;
+  // Qualification can establish a standard head which no program declaration
+  // can replace. Read its argument from the original annotation.
+  if (originName !== undefined && options.indexedTypeName?.(originName) === undefined) {
+    return STANDARD_READING;
+  }
+  const qualified =
+    origin === undefined
+      ? undefined
+      : classOfQualifiedTypeSpelling(
+          ref,
+          scopes,
+          () => origin,
+          { purpose: 'type', position },
+          options.namespaceMemberVisible,
+        );
+  if (qualified !== undefined) {
+    return qualified === null
+      ? undefined
+      : subscriptElement(qualified, declaredAtScope, scopes, index, options);
+  }
+  const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
+    purpose: 'type',
+    position,
+    uniqueQualifiedNameFallback: false,
+  });
+  if (bound !== undefined) {
+    return reachesNestedType(bound, declaredAtScope, scopes, index)
+      ? subscriptElement(bound, declaredAtScope, scopes, index, options)
+      : undefined;
+  }
+  if (typeName.includes('.')) return undefined;
+  return visibleDeclaredTypeElement(typeName, declaredAtScope, scopes, index, options);
+}
+
+/**
+ * The element an index step reads off a position whose declared type is
+ * `declared` (#4461).
+ *
+ * The spelling alone is not evidence. `Array<User>` names `Array`, and a program
+ * may declare its own `Array` whose subscript returns something else entirely;
+ * reading `User` off the type argument then types the element as a class the
+ * program never produces, and the next member lands on the wrong owner. So when
+ * the language names the type a spelling applies (`indexedTypeName`), that name
+ * is looked up where the position was declared first:
+ *
+ * - it binds a type the program declares: the element is that type's subscript
+ *   return type, or nothing at all. The spelling is never consulted;
+ * - it binds nothing: the type is not the program's, and the spelling answers
+ *   as before, unless the name is qualified, which may name a module this
+ *   lookup could not follow, or the program does declare a type of that name
+ *   the file may see but the lookup could not pick one (two modules both
+ *   declare it). Either way the step declines.
+ *
+ * A type the file binds in scope counts as the program's. Otherwise the types
+ * declared under exactly that name are filtered by the language's visibility
+ * rule (`indexedTypeVisible`). A module import can make another module's
+ * declarations visible without binding their individual names. One visible type is
+ * the program's, several decline, and none leaves the standard reading. A type
+ * in a module the file does not import does not shadow the standard one, and a
+ * nested `Outer.Array` is not an `Array`. Without that rule, any declaration of
+ * the name makes the step decline.
+ */
+export function elementOfIndexStep(
+  declared: string,
+  declaredAtScope: ScopeId,
+  position: TypeRef['lookupPosition'],
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: IndexStepOptions,
+): IndexedElement | undefined {
+  const typeName = options.indexedTypeName?.(declared);
+  if (typeName !== undefined) {
+    const named = namedTypeElement(
+      typeName,
+      declared,
+      declaredAtScope,
+      position,
+      scopes,
+      index,
+      options,
+    );
+    if (named !== STANDARD_READING) return named;
+  }
+  return elementFromSpelling(declared, declaredAtScope, options);
+}
+
+/**
+ * Whether a bare type name used at `fromScope` can mean `type`. A type nested
+ * in another (`Outer.Array`) is named `Array` only inside `Outer`; elsewhere a
+ * bare `Array` is some other type, even when a lookup that over-approximates
+ * visibility binds it.
+ */
+function reachesNestedType(
+  type: SymbolDefinition,
+  fromScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+): boolean {
+  const ownerId = (type as { ownerId?: string }).ownerId;
+  if (ownerId === undefined) return true;
+  const ownerScope = index.classScopeByDefId.get(ownerId)?.id;
+  for (
+    let cur: ScopeId | null = fromScope;
+    cur !== null;
+    cur = scopes.scopeTree.getScope(cur)?.parent ?? null
+  ) {
+    if (cur === ownerScope) return true;
+  }
+  return false;
+}
+
+/** Resolve every viable return where it was declared. Identical spellings
+ *  can denote different nested classes in two members of an overload set. */
+function subscriptElement(
+  owner: SymbolDefinition,
+  declaredAt: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: Pick<
+    IndexStepOptions,
+    | 'subscriptMemberName'
+    | 'lookupOwnedMethods'
+    | 'resolveIndexedMember'
+    | 'subscriptSite'
+    | 'indexOrdinal'
+    | 'indexedTypeVisible'
+  >,
+): IndexedElement | undefined {
+  const name = options.subscriptMemberName;
+  const lookup = options.lookupOwnedMethods;
+  if (name === undefined || lookup === undefined) return undefined;
+  const members = [
+    ...new Set([owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]),
+  ].flatMap((ownerId) => lookup(ownerId, name));
+  // The lookup anchor names the container type as declared. The operator's
+  // access is evaluated at the caller's own scope. This projection stays
+  // inside the receiver fold and is never emitted as a reference.
+  const source = options.subscriptSite;
+  const selected =
+    source === undefined
+      ? undefined
+      : options.resolveIndexedMember?.(owner, name, {
+          name,
+          kind: 'call',
+          callForm: 'index',
+          arity: 1,
+          inScope: source.inScope,
+          lookupScope: declaredAt,
+          atRange: source.atRange,
+          explicitReceiver: source.explicitReceiver,
+          receiverChain: source.receiverChain,
+          indexOrdinal: options.indexOrdinal,
+        });
+  if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
+  if (selected?.kind === 'resolved' && selected.resultType) {
+    const { spelling, scope } = selected.resultType;
+    return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+  }
+  const results = members.map((declaration) => {
+    const resultSpelling = declaration.returnType;
+    const scope =
+      declaration.ownerId === undefined
+        ? undefined
+        : index.classScopeByDefId.get(declaration.ownerId)?.id;
+    return resultSpelling === undefined || scope === undefined
+      ? undefined
+      : resolveIndexedResult(resultSpelling, scope, scopes, index, options.indexedTypeVisible);
+  });
+  const first = results[0];
+  if (
+    first !== undefined &&
+    results.every((r) => r?.definition?.nodeId === first.definition?.nodeId)
+  )
+    return first;
+  if (selected?.kind !== 'resolved') return undefined;
+  const winner = members.findIndex((member) => member.nodeId === selected.definition.nodeId);
+  return results[winner];
+}
+
+function resolveIndexedResult(
+  spelling: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  visible: ResolveCompoundReceiverOptions['indexedTypeVisible'],
+): IndexedElement | undefined {
+  const claim = lookupNameClaim(scope, spelling, scopes, { purpose: 'type' });
+  const claimed = new Set(
+    claim.bindings.filter(({ def }) => isClassLike(def.type)).map(({ def }) => def.nodeId),
+  );
+  if (claimed.size > 1) return undefined;
+  let definition = findClassBindingInScope(scope, spelling, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+  if (definition === undefined && visible !== undefined && !spelling.includes('.')) {
+    const candidates = [...scopes.qualifiedNames.get(spelling)]
+      .map((id) => scopes.defs.get(id))
+      .filter(
+        (d): d is SymbolDefinition => d !== undefined && isClassLike(d.type) && visible(scope, d),
+      );
+    if (candidates.length === 1) definition = candidates[0];
+  }
+  if (
+    definition === undefined ||
+    visible?.(scope, definition) === false ||
+    (!spelling.includes('.') && !reachesNestedType(definition, scope, scopes, index))
+  )
+    return undefined;
+  return { spelling, scope, definition, fromSubscript: true };
+}
+
 /**
  * Type a receiver from its decoded structure instead of from its source text.
  *
@@ -1047,6 +1397,83 @@ export function foldReceiverChainPosition(
   };
 }
 
+/** Resolve one subscript against the container as declared. Its element can
+ * itself be a container with no class until the next index step. */
+function foldIndexedReceiver(
+  current: FoldState,
+  operand: IndexOperand | undefined,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+  indexOrdinal: number,
+): FoldState | undefined {
+  if (current.declaredType === undefined) return undefined;
+  const route = indexAccessRoute(
+    operand,
+    { inScope, atRange: options.indexOperandPosition ?? options.lookupPosition },
+    scopes,
+    current,
+    options.indexOperandCheck,
+    options.validatingIndexOperands,
+  );
+  const indexed = elementOfIndexStep(
+    current.declaredType,
+    current.declaredAtScope ?? inScope,
+    current.lookupPosition,
+    scopes,
+    index,
+    { ...options, indexOrdinal, indexRoute: route },
+  );
+  if (indexed === undefined) return undefined;
+  const { spelling: element, scope: declaredAtScope } = indexed;
+  // A declared subscript writes the result type at its own declaration.
+  const lookupPosition = indexed.fromSubscript ? undefined : current.lookupPosition;
+  const lookup = {
+    purpose: 'type' as const,
+    position: lookupPosition,
+    onNameFallback: options.onNameFallback,
+  };
+  // A qualified element uses the container declaration's imports. A qualified
+  // miss (null) precludes the bare-name fallback.
+  const qualified =
+    !indexed.definition && element.includes('.')
+      ? classOfQualifiedTypeSpelling(
+          {
+            rawName: element,
+            declaredSpelling: element,
+            declaredAtScope,
+            lookupPosition,
+            lookupPurpose: 'type',
+            source: 'annotation',
+          },
+          scopes,
+          options.qualifiedTypeLookupSpelling,
+          { ...lookup, qualifiedTypeSpellings: options.qualifiedTypeSpellings },
+          options.namespaceMemberVisible,
+        )
+      : undefined;
+  const def =
+    indexed.definition ??
+    (qualified === undefined
+      ? findClassBindingInScope(
+          declaredAtScope,
+          element,
+          scopes,
+          options.stripTypePreservingDecoration,
+          lookup,
+        )
+      : (qualified ?? undefined));
+  if (
+    def === undefined &&
+    !options.validatingIndexOperands &&
+    options.elementTypeOf?.(element, { kind: 'index' }) === undefined
+  ) {
+    return undefined;
+  }
+  return { def, declaredType: element, declaredAtScope, lookupPosition };
+}
+
 /** The fold behind {@link foldReceiverChain} and {@link foldReceiverChainPosition}. */
 function foldReceiverChainState(
   chain: DecodedReceiverChain,
@@ -1058,7 +1485,8 @@ function foldReceiverChainState(
   // A truncated chain is missing the head that decides the final type. The
   // producer refuses to mint one, so this is defence in depth against a
   // future producer that does.
-  if (chain.truncated) return undefined;
+  if (chain.truncated || (options.indexOperandCheck?.rejected ?? hasRejectedIndexOperand(chain)))
+    return undefined;
   if (chain.steps.length === 0) return undefined;
 
   // `receiverChain` is dropped before resolving the base: it describes the
@@ -1102,6 +1530,7 @@ function foldReceiverChainState(
   };
   const callsOnValue = inferredResultForCallChain(chain, options.inferBoundMethodResults);
 
+  let indexOrdinal = 0;
   for (const step of chain.steps) {
     // A position whose declared type named no class can only be advanced by an
     // unwrapping step. Folding an ordinary member off it would look the member
@@ -1148,79 +1577,18 @@ function foldReceiverChainState(
       continue;
     }
     if (step.kind === 'index') {
-      // An index step is NOT identity, and that asymmetry with `await` above is
-      // the whole point. `await` on a non-promise is a no-op; a subscript on a
-      // non-container is not — it yields the element of an indexer whose type
-      // is a different class entirely.
-      //
-      // The NORMALIZED type name cannot tell the two regimes apart: capture
-      // reduces `repos: User[]` to `User`, so a reduced container and a class
-      // the source merely subscripted (`grid: Grid` where `Grid` declares an
-      // index signature) both arrive as a bare, resolvable class name. Falling
-      // back to identity there kept `current` on the CONTAINER and looked the
-      // next member up on it — `grid[0].run()` → `Grid.run`, `t[0].Render()` →
-      // `Table.Render`. A confidently wrong owner, which is strictly worse than
-      // no edge and invisible to a bench that scores edge PRESENCE.
-      //
-      // So the step demands positive evidence instead: `declaredType`, the
-      // AS-WRITTEN spelling (`TypeRef.declaredSpelling`, preserved precisely
-      // because `rawName` threw it away), handed to the language's
-      // `elementTypeOf`. A provider that does not recognize the spelling as a
-      // container is answering "not a container", and the only sound move is to
-      // decline — a language must therefore answer the `index` route to get
-      // index folding at all.
-      const declared = current.declaredType;
-      const element =
-        declared === undefined ? undefined : options.elementTypeOf?.(declared, { kind: 'index' });
-      if (element === undefined) return undefined;
-      const scopeForLookup = current.declaredAtScope ?? inScope;
-      // A dotted element (`Outer.Inner[]` → `Outer.Inner`) is a qualified
-      // spelling written where the container was declared, so it takes the
-      // provider's qualified route exactly as a declared type of that spelling
-      // would, and that route's refusal (`null`) is final. Without the hook, or
-      // when it supplies no qualified spelling, the lookup is unchanged.
-      const qualifiedElement = element.includes('.')
-        ? classOfQualifiedTypeSpelling(
-            {
-              rawName: element,
-              declaredSpelling: element,
-              declaredAtScope: scopeForLookup,
-              lookupPosition: current.lookupPosition,
-              lookupPurpose: 'type',
-              source: 'annotation',
-            },
-            scopes,
-            options.qualifiedTypeLookupSpelling,
-            {
-              position: current.lookupPosition,
-              purpose: 'type',
-              onNameFallback: options.onNameFallback,
-              qualifiedTypeSpellings: options.qualifiedTypeSpellings,
-            },
-            options.namespaceMemberVisible,
-          )
-        : undefined;
-      const elementClass =
-        qualifiedElement === undefined
-          ? findClassBindingInScope(
-              scopeForLookup,
-              element,
-              scopes,
-              options.stripTypePreservingDecoration,
-              {
-                onNameFallback: options.onNameFallback,
-                position: current.lookupPosition,
-                purpose: 'type',
-              },
-            )
-          : (qualifiedElement ?? undefined);
-      if (elementClass === undefined) return undefined;
-      current = {
-        def: elementClass,
-        declaredType: element,
-        declaredAtScope: scopeForLookup,
-        lookupPosition: current.lookupPosition,
-      };
+      const next = foldIndexedReceiver(
+        current,
+        step.operand,
+        inScope,
+        scopes,
+        index,
+        options,
+        indexOrdinal,
+      );
+      if (next === undefined) return undefined;
+      indexOrdinal++;
+      current = next;
       continue;
     }
     // Construction is NOT an ordinary member lookup. `Factory.new` on a class
@@ -1307,6 +1675,26 @@ export function resolveCompoundReceiverTyped(
   return { def, declaredSpelling: spellingDefId === def.nodeId ? spelling : undefined };
 }
 
+/** A proven invalid subscript returns null. A missing type leaves the other
+ * compound receiver lookups available to the caller. */
+function foldCapturedReceiver(
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+): SymbolDefinition | null | undefined {
+  // memberAfter identifies the last operand by reference. Preserve the
+  // validation walk's objects, including for repeated identical subscripts.
+  const decoded = options.indexOperandCheck?.chain ?? decodeReceiverChain(options.receiverChain);
+  if (!decoded) return undefined;
+  const indexOperandCheck = options.indexOperandCheck ?? IndexOperandCheck.forChain(decoded);
+  const folded = foldReceiverChain(decoded, inScope, scopes, index, {
+    ...options,
+    indexOperandCheck,
+  });
+  return indexOperandCheck?.rejected ? null : folded;
+}
+
 export function resolveCompoundReceiverClass(
   receiverText: string,
   inScope: ScopeId,
@@ -1336,15 +1724,12 @@ export function resolveCompoundReceiverClass(
   // Only at depth 0 — the chain describes THIS site's receiver, not the inner
   // expressions the cascade recurses into.
   //
-  // A failed fold falls through rather than returning: structure is an
-  // additional route to an answer, never a veto on the existing one, so a site
-  // the cascade could already resolve keeps resolving.
+  // An incomplete fold leaves the text cascade available. A provider that
+  // proved a subscript invalid rules out every member of that receiver.
   if (depth === 0 && options.receiverChain !== undefined) {
-    const decoded = decodeReceiverChain(options.receiverChain);
-    if (decoded !== undefined) {
-      const folded = foldReceiverChain(decoded, inScope, scopes, index, options);
-      if (folded !== undefined) return folded;
-    }
+    const folded = foldCapturedReceiver(inScope, scopes, index, options);
+    if (folded === null) return undefined;
+    if (folded !== undefined) return folded;
   }
 
   // ── Pre-processing: strip C-style cast expressions (opt-in) ──────

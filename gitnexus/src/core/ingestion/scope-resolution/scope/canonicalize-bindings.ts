@@ -74,8 +74,10 @@ export function canonicalizeBindings(
     if (!decoded) return value;
     return encodeReceiverChain(
       canonicalName(decoded.baseReceiverName),
-      // Steps join raw member declarations; only the base is a lexical key.
-      decoded.steps,
+      decoded.steps.map((step) => {
+        if (step.kind !== 'index' || step.operand?.kind !== 'binding') return step;
+        return { ...step, operand: { ...step.operand, value: canonicalName(step.operand.value) } };
+      }),
       { truncated: decoded.truncated },
     );
   };

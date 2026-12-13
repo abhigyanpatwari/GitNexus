@@ -26,9 +26,7 @@ const RESUMABLE_ANALYSIS_NATIVE_TESTS = [
 const LBUG_DB_TESTS = [
   ...RESUMABLE_ANALYSIS_NATIVE_TESTS,
   'test/integration/analyze-dirty-snapshot.test.ts',
-  'test/integration/rust-glob-persistence.test.ts',
   'test/integration/dangling-owner-edges.test.ts',
-  'test/integration/resolvers/csharp-qualified-constructor-*.test.ts',
   'test/integration/class-expression-owners.test.ts',
   'test/integration/rename-provider-*.test.ts',
   'test/integration/pdg-explicit-owner.test.ts',
@@ -40,7 +38,6 @@ const LBUG_DB_TESTS = [
   'test/integration/impact-context-integrity.test.ts',
   'test/integration/incremental-worktree-context.test.ts',
   'test/integration/incremental-method-integrity.test.ts',
-  'test/integration/swift-incremental-on-demand.test.ts',
   incrementalFetchRoutesTest,
   'test/integration/fetch-url-base-incremental.test.ts',
   'test/integration/r-namespace-edit-incremental.test.ts',

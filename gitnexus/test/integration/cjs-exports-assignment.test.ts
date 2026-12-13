@@ -1,3 +1,4 @@
+import { createWorkerFixtures } from '../helpers/resolution-worker.js';
 /**
  * #2723 — `exports.foo = function () {}` must emit a callable `Function` node.
  *
@@ -17,15 +18,9 @@ import {
   parseFilesWithWorkers,
 } from '../helpers/worker-parse.js';
 
-vi.setConfig({ testTimeout: 90_000 });
+const { labelsFor } = createWorkerFixtures(runPipelineFromRepo, DIST_WORKER_URL);
 
-const labelsFor = async (path: string, content: string, name: string): Promise<string[]> => {
-  const { graph } = await parseFilesWithWorkers([{ path, content }]);
-  return graph.nodes
-    .filter((node) => node.properties.name === name)
-    .map((node) => node.label)
-    .sort();
-};
+vi.setConfig({ testTimeout: 90_000 });
 
 describe('#2723 CommonJS export assignment emits a Function node', () => {
   it('exports.foo = function () {}', async () => {
@@ -73,16 +68,6 @@ describe('#2723 CommonJS export assignment emits a Function node', () => {
   it('exports.foo = function* () {}', async () => {
     expect(
       await labelsFor('src/g.js', 'exports.walk = function* () { yield 1; };\n', 'walk'),
-    ).toEqual(['Function']);
-  });
-
-  it('TS parity: exports.foo = function () {}', async () => {
-    expect(
-      await labelsFor(
-        'src/f.ts',
-        'exports.tsExport = function (x: number) { return x; };\n',
-        'tsExport',
-      ),
     ).toEqual(['Function']);
   });
 });

@@ -92,7 +92,8 @@ describe('receiver-chain codec', () => {
     ['undefined', undefined],
     ['empty', ''],
     ['no version', 'svc|cgetUser'],
-    ['unknown future version', '3|svc|cgetUser'],
+    ['unknown future version', '4|svc|cgetUser'],
+    ['index version without an index', '3|svc|cgetUser'],
     ['superseded v1 payload', '1|svc|cgetUser'],
     ['no steps', '2|svc'],
     ['unknown kind sigil', '2|svc|xgetUser'],
@@ -176,7 +177,7 @@ describe('codec v2 — name-free step kinds', () => {
 
   it('round-trips an index step', () => {
     const encoded = encodeReceiverChain('repos', [{ kind: 'index' }]);
-    expect(encoded).toBe('2|repos|i');
+    expect(encoded).toBe('3|repos|i');
     expect(decodeReceiverChain(encoded)).toMatchObject({
       baseReceiverName: 'repos',
       steps: [{ kind: 'index' }],
@@ -219,4 +220,84 @@ describe('codec v2 — name-free step kinds', () => {
   it('emits the v2 prefix for an ordinary named chain', () => {
     expect(encodeReceiverChain('svc', [{ kind: 'call', name: 'getUser' }])).toBe('2|svc|cgetUser');
   });
+});
+
+describe('indexed receiver chain operand evidence', () => {
+  it('round-trips each operand in evaluation order and keeps unknown steps', () => {
+    const steps = [
+      { kind: 'index', operand: { kind: 'literal', value: 'bool' } },
+      { kind: 'index', operand: { kind: 'binding', value: 'column' } },
+      { kind: 'index' },
+    ] as const;
+    const encoded = encodeReceiverChain('rows', steps);
+    expect(encoded).toBe('3|rows|ilbool|ibcolumn|i');
+    expect(decodeReceiverChain(encoded)?.steps).toEqual(steps);
+  });
+
+  it('distinguishes a proven rejection from an untyped index across serialization', () => {
+    const steps = [{ kind: 'index' }, { kind: 'index', operand: { kind: 'rejected' } }] as const;
+    const encoded = encodeReceiverChain('rows', steps);
+    expect(encoded).toBe('3|rows|i|ix');
+    expect(decodeReceiverChain(encoded)?.steps).toEqual(steps);
+    expect(decodeReceiverChain('2|rows|ix')).toBeUndefined();
+  });
+
+  it('preserves an index with an unencodable binding and the next literal', () => {
+    expect(
+      encodeReceiverChain('rows', [
+        { kind: 'index', operand: { kind: 'binding', value: 'word with spaces' } },
+        { kind: 'index', operand: { kind: 'literal', value: 'bool' } },
+      ]),
+    ).toMatch(/^3\|rows\|ih[0-9a-f]{64}\|ilbool$/u);
+  });
+
+  it('round-trips the bounded lookup key for a long binding', () => {
+    const encoded = encodeReceiverChain('rows', [
+      { kind: 'index', operand: { kind: 'binding', value: 'x'.repeat(MAX_RECEIVER_CHAIN_BYTES) } },
+    ]);
+    expect(encoded).toMatch(/^3\|rows\|ih[0-9a-f]{64}$/u);
+    const decoded = decodeReceiverChain(encoded);
+    expect(decoded.steps).toEqual([
+      { kind: 'index', operand: { kind: 'binding-digest', value: encoded.slice(9) } },
+    ]);
+    expect(encodeReceiverChain(decoded.baseReceiverName, decoded.steps)).toBe(encoded);
+  });
+
+  it('preserves the full receiver and its operand at the existing chain length limit', () => {
+    const base = 'x'.repeat(MAX_RECEIVER_CHAIN_BYTES - '3||i'.length);
+    const steps = [{ kind: 'index', operand: { kind: 'literal', value: 'bool' } }] as const;
+    const encoded = encodeReceiverChain(base, steps);
+    expect(decodeReceiverChain(encoded)).toEqual({
+      baseReceiverName: base,
+      steps,
+      truncated: false,
+    });
+    expect(encodeReceiverChain(base + 'x', steps)).toBeUndefined();
+    expect(decodeReceiverChain(`3|${base}x|ilbool`)).toBeUndefined();
+    expect(decodeReceiverChain(`3|v|il${'x'.repeat(MAX_RECEIVER_CHAIN_BYTES)}`)).toBeUndefined();
+  });
+
+  it('applies both wire limits to UTF-8 bytes', () => {
+    const base = 'é'.repeat((MAX_RECEIVER_CHAIN_BYTES - '3||i'.length) / 2);
+    const value = '界'.repeat(170);
+    const steps = [{ kind: 'index', operand: { kind: 'literal', value } }] as const;
+    expect(decodeReceiverChain(encodeReceiverChain(base, steps))?.steps).toEqual(steps);
+    expect(encodeReceiverChain(base + 'é', steps)).toBeUndefined();
+    expect(decodeReceiverChain(`3|${base}é|il${value}`)).toBeUndefined();
+    const over = value + '界';
+    expect(
+      encodeReceiverChain('xs', [{ kind: 'index', operand: { kind: 'literal', value: over } }]),
+    ).toBeUndefined();
+    expect(decodeReceiverChain(`3|xs|il${over}`)).toBeUndefined();
+    expect(
+      decodeReceiverChain(
+        encodeReceiverChain('xs', [{ kind: 'index', operand: { kind: 'binding', value: over } }]),
+      )?.steps[0],
+    ).toMatchObject({ operand: { kind: 'binding-digest' } });
+  });
+
+  it.each(['2|rows|i', '2|rows|ibindex', '3|rows|il', '3|rows|ib', '3|rows|ixkey', '3|rows|ihbad'])(
+    'rejects stale or malformed index evidence %s',
+    (chain) => expect(isValidReceiverChain(chain)).toBe(false),
+  );
 });

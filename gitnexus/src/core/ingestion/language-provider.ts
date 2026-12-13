@@ -428,6 +428,10 @@ interface LanguageProviderConfig {
    */
   readonly preprocessSource?: (sourceText: string, filePath: string) => string;
 
+  /** Recover a grammar ambiguity from a degraded tree. A replacement must
+   * preserve the original source text and offsets for every reported node. */
+  readonly recoverParseTree?: (tree: Parser.Tree, sourceText: string) => Parser.Tree;
+
   /** Buffer whose coordinates appear in reference-edge identities, when they
    * are not original-file coordinates. The ingestion guard checks bounds in
    * this buffer but reports original source provenance as unverified.
@@ -673,6 +677,9 @@ interface LanguageProviderConfig {
   readonly mroStrategy?: MroStrategy;
   /** Static and instance methods have separate override and implementation contracts. */
   readonly separateStaticAndInstanceMethods?: boolean;
+  /** The structural resolver publishes all method-to-contract edges. An
+   * embedded owner's interfaces need not hold for the embedding type. */
+  readonly providesStructuralMethodImplementations?: boolean;
   /** Compare language-specific override annotations after ordinary type substitution.
    * A nearer CLR/ABI-identical slot can prohibit fallback to a deeper ancestor. */
   readonly overrideSignature?: {

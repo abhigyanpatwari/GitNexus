@@ -90,7 +90,7 @@ import {
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
 import { storedDefinitionRange } from './definition-range.js';
-import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
+import { isOverloadableCallable, isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
 import type { ConstructorBinding } from '../type-env.js';
@@ -1085,6 +1085,15 @@ const findEnclosingFunctionId = (
   );
 };
 
+/** Declarations and the enclosing caller must identify the same overload. */
+function freeFunctionOverloadIdTag(
+  arity: number | undefined,
+  parameterTypes: readonly string[] | undefined,
+): string {
+  const tag = arity === undefined ? '' : `#${arity}`;
+  return parameterTypes?.length ? `${tag}~${parameterTypes.join(',')}` : tag;
+}
+
 /** The caller id `current` itself names, or undefined when the climb goes on past it. */
 const enclosingFunctionIdAt = (
   current: SyntaxNode,
@@ -1161,6 +1170,7 @@ const enclosingFunctionIdAt = (
       let arity: number | undefined;
       let encTypeTag = '';
       let graphIdSuffix = standaloneMethodInfo?.graphIdSuffix;
+      let encParameterShapeTag = '';
       if (finalLabel === 'Method' || finalLabel === 'Constructor') {
         if (standaloneMethodInfo) {
           arity = standaloneMethodInfo.parameters.some((p) => p.isVariadic)
@@ -1201,9 +1211,36 @@ const enclosingFunctionIdAt = (
             }
           }
         }
+      } else if (
+        finalLabel === 'Function' &&
+        classInfo === null &&
+        detachedOwnerName === undefined &&
+        objectOwnerName === undefined &&
+        provider.overloadsFreeFunctions === true &&
+        encLang &&
+        provider.methodExtractor?.extractFromNode
+      ) {
+        const info = provider.methodExtractor.extractFromNode(current, {
+          filePath,
+          language: encLang,
+        });
+        if (info) {
+          const props = buildMethodProps(info);
+          const parameters = props.parameterTypes as string[] | undefined;
+          graphIdSuffix =
+            info.graphIdSuffix ?? freeFunctionOverloadIdTag(arityForIdFromInfo(info), parameters);
+          encParameterShapeTag = parameterShapeIdTag(
+            parameters,
+            props.parameterTypeClasses as ParameterTypeClass[] | undefined,
+            true,
+          );
+        }
       }
       const arityTag = graphIdSuffix ?? (arity !== undefined ? `#${arity}${encTypeTag}` : '');
-      const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag}`);
+      const result = generateId(
+        finalLabel,
+        `${filePath}:${qualifiedName}${arityTag}${encParameterShapeTag}`,
+      );
       return result;
     }
   }
@@ -1674,14 +1711,12 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
+    const provider = getProvider(language);
     const originalContent = parseContent;
-    parseContent =
-      getProvider(language).preprocessSource?.(parseContent, file.path) ?? parseContent;
+    parseContent = provider.preprocessSource?.(parseContent, file.path) ?? parseContent;
 
     const embeddedGrammar =
-      scriptLanguage !== undefined
-        ? getProvider(language).selectEmbeddedGrammar?.(scriptLanguage)
-        : undefined;
+      scriptLanguage !== undefined ? provider.selectEmbeddedGrammar?.(scriptLanguage) : undefined;
     if (embeddedGrammar && parser.getLanguage() !== embeddedGrammar) {
       parser.setLanguage(embeddedGrammar);
       let queries = compiledQueries.get(embeddedGrammar);
@@ -1707,6 +1742,7 @@ const processFileGroupFiles = (
         },
         file.path,
       );
+      tree = provider.recoverParseTree?.(tree, parseContent) ?? tree;
     } catch (err) {
       reportWarning(
         `Failed to parse file ${file.path}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1727,7 +1763,6 @@ const processFileGroupFiles = (
       );
       continue;
     }
-    const provider = getProvider(language);
 
     // Owner map for provider.synthesizeStructureMembers: type-declaration AST
     // node id → graph node id for classes THIS file's capture loop materialized.
@@ -2781,8 +2816,10 @@ const processFileGroupFiles = (
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
       if (freeFunctionOverloads || receiverQualifier) {
-        const parameterTypes = methodProps.parameterTypes as string[] | undefined;
-        if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
+        arityTag = freeFunctionOverloadIdTag(
+          arityForId,
+          methodProps.parameterTypes as string[] | undefined,
+        );
       } else if (arityTag && defMethodMap && defMethodInfo) {
         const groups = getMethodCollisionGroups(defMethodMap);
         arityTag += typeTagForId(
@@ -3037,9 +3074,7 @@ const processFileGroupFiles = (
           name: nodeName,
           filePath: file.path,
           startLine,
-          ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
-            ? { startColumn }
-            : {}),
+          ...(isOverloadableCallable(nodeLabel) || nodeLabel === 'Property' ? { startColumn } : {}),
           ...storedDefinitionRange(provider, definitionNode, nodeLabel, startLine, mapRow),
           language: language,
           isExported,

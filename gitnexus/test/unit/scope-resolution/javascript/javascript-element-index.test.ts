@@ -10,6 +10,7 @@
 import { describe, it, expect } from 'vitest';
 import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
 import { interpretJsTypeBinding } from '../../../../src/core/ingestion/languages/javascript/interpret.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { SCOPE_RESOLVERS } from '../../../../src/core/ingestion/scope-resolution/pipeline/registry.js';
 import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
 
@@ -42,23 +43,27 @@ describe('JavaScript subscript receiver chains', () => {
       (capture) => capture['@reference.name']?.text === 'save',
     )?.['@reference.receiver-chain']?.text;
 
-  it.each([
-    ['repos[0].save();', '2|repos|i'],
-    ['repos[0x1].save();', '2|repos|i'],
-    ['repos[1.0].save();', '2|repos|i'],
-    ['repos[1e0].save();', '2|repos|i'],
-    ['repos[4_294_967_294].save();', '2|repos|i'],
-    ['repos[1.5].save();', '2|repos|i|~'],
-    ['repos[-1].save();', '2|repos|i|~'],
-    ['repos[4294967295].save();', '2|repos|i|~'],
-    ['repos[4294967296].save();', '2|repos|i|~'],
-    ['repos[1e309].save();', '2|repos|i|~'],
-    ['repos[0n].save();', '2|repos|i|~'],
-    ["repos['extra'].save();", '2|repos|i|~'],
-    ['repos[k].save();', '2|repos|i|~'],
-    ['repos[k + 1].save();', '2|repos|i|~'],
-  ])('%s mints %s', (statement, chain) => {
-    expect(chainOf(statement)).toBe(chain);
+  it.each<[string, boolean]>([
+    ['repos[0].save();', false],
+    ['repos[0x1].save();', false],
+    ['repos[1.0].save();', false],
+    ['repos[1e0].save();', false],
+    ['repos[4_294_967_294].save();', false],
+    ['repos[1.5].save();', true],
+    ['repos[-1].save();', true],
+    ['repos[4294967295].save();', true],
+    ['repos[4294967296].save();', true],
+    ['repos[1e309].save();', true],
+    ['repos[0n].save();', true],
+    ["repos['extra'].save();", true],
+    ['repos[k].save();', true],
+    ['repos[k + 1].save();', true],
+  ])('%s captures one index step with truncated=%s', (statement, truncated) => {
+    expect(decodeReceiverChain(chainOf(statement))).toEqual({
+      baseReceiverName: 'repos',
+      steps: [{ kind: 'index' }],
+      truncated,
+    });
   });
 });
 

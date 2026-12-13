@@ -6,6 +6,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
 import { recordGoReceiverCalls } from './receiver-call.js';
+import { bindGoIndexCopies } from './index-call-result.js';
 import { indexGoDeclarationPackages } from './declaration-packages.js';
 import { GoRangeSource } from './range-source.js';
 
@@ -81,6 +82,7 @@ export function populateGoRangeBindings(
       new Set(imports.filter((edge) => edge.kind === 'namespace').map((edge) => edge.localName)),
     );
     const clauses = doc.root.descendantsOfType('range_clause');
+    bindGoIndexCopies(file, doc.root, indexes);
     if (!clauses.length) continue;
     const scopes = new Map(file.scopes.map((s) => [`${s.range.startLine}:${s.range.startCol}`, s]));
     for (const clause of clauses) {

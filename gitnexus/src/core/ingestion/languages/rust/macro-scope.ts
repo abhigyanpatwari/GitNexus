@@ -15,6 +15,9 @@ import {
   rustMacroDefs,
   rustMacroFactsOf,
   rustMacroPathImports,
+  rustMacroPathIsCrateRoot,
+  rustMacroPathModules,
+  rustRootMacros,
 } from './import-target.js';
 
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
@@ -62,10 +65,11 @@ function qualifiedMacros(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
   context: ImportResolutionWorkspace,
+  modules = rustMacroPathModules(file.filePath, read, context),
 ): readonly SymbolDefinition[] {
   const name = canonicalRustIdent(read.importedName);
   const defs = new Map<string, SymbolDefinition>();
-  for (const { scope, source } of rustMacroPathImports(file.filePath, read, context)) {
+  for (const { scope, source } of rustMacroPathImports(file.filePath, read, context, modules)) {
     for (const def of importedMacros(source, scope, name, indexes)) defs.set(def.nodeId, def);
   }
   return defs.size === 1 ? [...defs.values()] : [];
@@ -115,13 +119,44 @@ function crateMacroRead(
   site: ReferenceSite,
   name: string,
 ): ParsedImport & { importedName: string } {
+  return macroPathRead(site, site.name, name);
+}
+
+function macroPathRead(
+  site: ReferenceSite,
+  path: string,
+  name: string,
+): ParsedImport & { importedName: string } {
   return {
     kind: 'named',
-    targetRaw: site.name,
+    targetRaw: path,
     importedName: name,
     localName: name,
     declaredAtScope: site.inScope,
   };
+}
+
+/**
+ * The macro a module path other than `crate::...` names (`self::m!`, `super::m!`,
+ * `a::m!`): an item of the named module, which is a `use` of the macro in that
+ * module, or a `#[macro_export]` macro when the path ends at the crate root.
+ * A textual `macro_rules!` is no module item, so `self::m!` on one is E0433.
+ */
+function pathMacros(
+  site: ReferenceSite,
+  path: string,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  context: ImportResolutionWorkspace,
+): readonly SymbolDefinition[] {
+  const name = canonicalRustIdent(path.split('::').at(-1) ?? path);
+  const read = macroPathRead(site, path, name);
+  const modules = rustMacroPathModules(file.filePath, read, context);
+  const imported = qualifiedMacros(read, file, indexes, context, modules);
+  const exported = rustMacroPathIsCrateRoot(file.filePath, modules, context)
+    ? rustCrateMacros(file.filePath, name, context)
+    : rustRootMacros(modules, name, context);
+  return imported.length > 0 && exported.length > 0 ? [] : [...imported, ...exported];
 }
 
 /**
@@ -239,7 +274,10 @@ export function populateRustMacroScopes(
     for (const site of file.referenceSites) {
       if (site.kind !== 'macro') continue;
       invoked.add(site.name);
-      if (!site.name.startsWith('crate::')) continue;
+      if (!site.name.startsWith('crate::')) {
+        bindWrittenPathMacros(site, file, indexes, context, bind);
+        continue;
+      }
       const tail = site.name.slice('crate::'.length);
       const name = canonicalRustIdent(tail.split('::').at(-1) ?? tail);
       const defs = tail.includes('::')
@@ -254,6 +292,35 @@ export function populateRustMacroScopes(
     bindTextualMacros(file);
     bindPathMacros(file);
   }
+}
+
+/**
+ * The reference name of a scoped invocation other than `crate::...` is its tail.
+ * Bind the written path under its own name so that macro-argument evaluation,
+ * which looks a macro up by the path as written, finds the macro that path names.
+ */
+function bindWrittenPathMacros(
+  site: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  context: ImportResolutionWorkspace,
+  bind: (scopeId: string, name: string, def: SymbolDefinition) => void,
+): void {
+  const at = site.atRange;
+  const path = rustMacroFactsOf(file).invocations?.[`${at.startLine}:${at.startCol}`]?.path;
+  if (path === undefined || !isModuleMacroPath(path)) return;
+  for (const def of pathMacros(site, path, file, indexes, context)) bind(site.inScope, path, def);
+}
+
+/**
+ * A written macro path that names an item of a module or a crate root. `::name::m!` names the
+ * crate `name` of the extern prelude, as `name::m!` does where no module of that name is in
+ * scope; the crate root owns its `#[macro_export]` macros (`rustRootMacros`). `std::m!` names a
+ * module only where the crate declares or imports one called `std` (which shadows the standard
+ * crate in scope); `pathMacros` finds none otherwise, and none for the standard crate.
+ */
+function isModuleMacroPath(path: string): boolean {
+  return path.includes('::');
 }
 
 /** The module name a file module answers to (`a.rs`, `a/mod.rs` → `a`). */

@@ -58,6 +58,10 @@ import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
+import { indexEmbeddedProjectOptions } from '../typescript/global-declarations.js';
+import { validateTsIndexElement } from '../typescript/index-operand.js';
+import { indexTsCallArguments } from '../typescript/call-arguments.js';
+import { indexTsSignatures } from '../typescript/index-signatures.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
@@ -93,6 +97,17 @@ async function loadResolutionConfig(repoPath: string, fresh = false) {
 
 const vueScopeResolver: ScopeResolver = {
   populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
+  populateNamespaceSiblings(files, indexes, context) {
+    const config = context?.resolutionConfig as Awaited<ReturnType<typeof loadResolutionConfig>>;
+    indexEmbeddedProjectOptions(files, indexes, config);
+    indexTsCallArguments(files, indexes);
+    indexTsSignatures(files, indexes);
+  },
+  indexValidationElementType: validateTsIndexElement,
+  resolveReceiverMember: typescriptScopeResolver.resolveReceiverMember,
+  receiverCallSite: typescriptScopeResolver.receiverCallSite,
+  callResultAssignmentApplies: typescriptScopeResolver.callResultAssignmentApplies,
+  receiverMemberLookupCoversAllCalls: true,
   // T[] has a built-in number index. A generic name (even Array) can instead
   // declare an index signature whose result is unrelated to its type argument.
   elementTypeOf: (type, via) => (type.endsWith('[]') ? indexOnlyElementType(type, via) : undefined),

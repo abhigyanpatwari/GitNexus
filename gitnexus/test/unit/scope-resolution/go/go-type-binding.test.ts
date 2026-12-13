@@ -8,9 +8,44 @@ import {
   normalizeGoTypeName,
 } from '../../../../src/core/ingestion/languages/go/index.js';
 import { getGoParser } from '../../../../src/core/ingestion/languages/go/query.js';
-import { goQualifiedTypeLookupSpelling } from '../../../../src/core/ingestion/languages/go/interpret.js';
+import {
+  goMapValueType,
+  goQualifiedTypeLookupSpelling,
+} from '../../../../src/core/ingestion/languages/go/interpret.js';
+
+it.each(['/* ] */ string', 'string /* [ */', '// key\nstring'])(
+  'checks the key under map comments in %s',
+  (key) => {
+    const map = 'map[' + key + ']Item';
+    expect(goMapValueType(map, (type) => type === 'string')).toBe('Item');
+    expect(goMapValueType(map, (type) => type !== 'string')).toBeUndefined();
+  },
+);
 
 describe('Go receiver binding', () => {
+  it.each(['struct { A [2]other.T }', 'struct /* note */ { A [2]other.T }'])(
+    'preserves the complete anonymous type %s',
+    (type) => {
+      const field = emitGoScopeCaptures(
+        'package p\ntype S struct { Info ' + type + ' }',
+        'fields.go',
+      ).find((m) => m['@type-binding.field'] && m['@type-binding.name']?.text === 'Info');
+      expect(field && interpretGoTypeBinding(field)?.rawTypeName).toBe(type);
+    },
+  );
+
+  it('captures the non-blank declaration in either position of a range clause', () => {
+    const source = `package p
+func f(xs []int) {
+    for _, v := range xs { _ = v }
+    for i, _ := range xs { _ = i }
+}`;
+    const names = emitGoScopeCaptures(source, 'range.go')
+      .filter((m) => m['@declaration.variable'])
+      .map((m) => m['@declaration.name']?.text);
+    expect(names).toEqual(['v', 'i']);
+  });
+
   it('keeps the declared field type and its package as an explicit annotation', () => {
     const field = emitGoScopeCaptures(
       'package p\ntype S struct { Item other.T }',
@@ -68,7 +103,7 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('sl');
     expect(makeMatch?.['@type-binding.type']?.text).toBe('[]User');
-    expect(makeMatch && interpretGoTypeBinding(makeMatch)?.rawTypeName).toBe('User');
+    expect(interpretGoTypeBinding(makeMatch ?? {})?.rawTypeName).toBe('User');
   });
 
   it('synthesizes make(map[K]V) type binding', () => {
@@ -78,7 +113,7 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('m');
     expect(makeMatch?.['@type-binding.type']?.text).toBe('map[string]User');
-    expect(makeMatch && interpretGoTypeBinding(makeMatch)?.rawTypeName).toBe('User');
+    expect(interpretGoTypeBinding(makeMatch ?? {})?.rawTypeName).toBe('User');
   });
 
   it('supplements qualified type constructor: pkg.Foo{}', () => {

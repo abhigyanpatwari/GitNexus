@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -417,7 +418,11 @@ export function compareGoSnapshot(oracle, actual) {
   );
 
   // 4. Heritage (EXTENDS & IMPLEMENTS)
-  const expectedHeritage = oracle.heritage.map((h) => `${h.kind}: ${h.from} -> ${h.to}`);
+  // A recursive *T field is valid Go and remains in the raw embed report.
+  // Inheritance projects distinct owners only. A published self-edge still fails.
+  const expectedHeritage = oracle.heritage
+    .filter((h) => h.kind !== 'EXTENDS' || h.reason !== 'embedded' || h.from !== h.to)
+    .map((h) => `${h.kind}: ${h.from} -> ${h.to}`);
   const actualHeritage = actual.heritage.map((h) => h.key);
   checkStep(() => compareSets('Heritage', expectedHeritage, actualHeritage));
 
@@ -543,13 +548,10 @@ async function main() {
   if (summary.failures.length > 0) {
     process.exitCode = 1;
   } else if (positional.length === 0 && !auditMode) {
-    for (const args of [
-      ['--test', '../fixture-ownership.test.mjs'],
-      ['../check-fixture-ownership.mjs', 'go'],
-      ['check-products.mjs'],
-    ]) {
+    for (const args of [['--test', '../fixture-ownership.test.mjs'], ['check-products.mjs']]) {
       execFileSync(process.execPath, args, { cwd: GO_DIR, stdio: 'inherit' });
     }
+    runResolutionChecks(import.meta.url);
   }
 }
 
