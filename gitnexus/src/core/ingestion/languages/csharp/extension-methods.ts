@@ -32,6 +32,7 @@ import {
   arrayBaseRank,
   arrayCollectionType,
   arrayConversion,
+  arrayTypeName,
   frameworkArgumentType,
   elementFit as referenceConversionFit,
 } from './array-conversions.js';
@@ -753,6 +754,37 @@ function refuseInapplicableListCall(
     };
 }
 
+/** A null literal has no source type to rank. The declared reference targets
+ * still have an order when the compiler's framework identities are known. */
+function nullReferenceDecision(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  declaration: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  const names = invocationTypeNames(scopes);
+  if (!names) return;
+  const file = owner.filePath;
+  const exceptionConversion = (from: string, to: string) =>
+    names.frameworkExceptionConversion(from, file, declaration, to, file, declaration);
+  const targets: string[] = [];
+  for (const method of methods) {
+    const params = fixedParameters(method, scopes);
+    if (params?.length !== 1) return;
+    const type = arrayTypeName(params[0].type, declaration, scopes).replace(/\?$/u, '');
+    if (type !== 'string' && type !== 'object' && !exceptionConversion(type, type)) return;
+    targets.push(type);
+  }
+  const converts = (from: string, to: string) =>
+    from === to || to === 'object' || exceptionConversion(from, to);
+  const winner = targets.findIndex((from, i) =>
+    targets.every((to, j) => i === j || (converts(from, to) && !converts(to, from))),
+  );
+  return winner < 0
+    ? { kind: 'ambiguous', candidateIds: methods.map((method) => method.nodeId) }
+    : { kind: 'resolved', definition: methods[winner] };
+}
+
 /** Some unqualified calls only carry their argument's type in its lexical
  * binding. Compare a reference overload against object in declaration scope. */
 function ordinaryReferenceWinner(
@@ -765,17 +797,17 @@ function ordinaryReferenceWinner(
   if (!argument.type) return;
   const declaration = declaringScope(owner);
   if (!declaration) return;
+  if (argument.type === 'null') return nullReferenceDecision(owner, methods, declaration, scopes);
   const context = { caller: site.inScope, declaration, scopes };
   if (referenceConversionFit(argument.type, 'object', context) !== 'yes') return;
-  let fallback: SymbolDefinition | undefined;
+  const fallbacks: SymbolDefinition[] = [];
   let specific: SymbolDefinition | undefined;
   for (const method of methods) {
     const params = fixedParameters(method, scopes);
     if (params?.length !== 1) return;
     const target = params[0].type;
     if (target === 'object' || target === 'object?') {
-      if (fallback) return;
-      fallback = method;
+      fallbacks.push(method);
       continue;
     }
     const { fit } = matchExtensionArguments([argument], params, context);
@@ -789,7 +821,7 @@ function ordinaryReferenceWinner(
       return;
     specific = method;
   }
-  if (fallback) return { kind: 'resolved', definition: specific ?? fallback };
+  if (fallbacks.length === 1) return { kind: 'resolved', definition: specific ?? fallbacks[0] };
 }
 
 function singleArgumentWinner(
@@ -853,6 +885,9 @@ function arrayArgumentWinner(
     ),
   );
   if (winner) return { kind: 'resolved', definition: winner.definition };
+  // Every remaining parameter was proved applicable in its declaration
+  // scope. An unranked conversion in the shared fallback would lose this tie.
+  return { kind: 'ambiguous', candidateIds: matches.map(({ definition }) => definition.nodeId) };
 }
 
 /** A passing mode controls applicability and storage. Rank the applicable
@@ -1548,6 +1583,14 @@ function normalIndexArray(type: string, caller: ScopeId, scopes: ScopeResolution
   return element === 'int' || element === 'long';
 }
 
+function arrayValueArgument(
+  arg: ExtensionArgument,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  return (!arg.name || arg.name === 'value') && !isUnboxableArgument(arg, caller, scopes);
+}
+
 /** GetValue and SetValue take one to three scalar indices or a params
  * array of indices. Named calls may put the value after the indices. */
 function arrayValueMember(
@@ -1559,8 +1602,7 @@ function arrayValueMember(
   if (args.some((arg) => arg.mode) || (set && !args.length)) return false;
   const namedValue = args.findIndex((arg) => arg.name === 'value');
   const value = Math.max(0, namedValue);
-  if (set && args[value].name && args[value].name !== 'value') return false;
-  if (set && isUnboxableArgument(args[value], caller, scopes)) return false;
+  if (set && !arrayValueArgument(args[value], caller, scopes)) return false;
   const indices = set ? args.filter((_, i) => i !== value) : args;
   // Both params int[] and params long[] accept zero indices. Roslyn reports
   // CS0121 before extension lookup, so neither extension is a valid target.

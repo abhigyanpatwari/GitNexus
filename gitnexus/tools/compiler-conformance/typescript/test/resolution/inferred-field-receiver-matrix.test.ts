@@ -223,4 +223,5 @@ const CASES: readonly LanguageCase[] = [
   },
 ];
 
-registerInferredFields(matrixApi, CASES);
+const { it } = matrixApi;
+registerInferredFields({ ...matrixApi, register: ({ title, run }) => it(title, run) }, CASES);

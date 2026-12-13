@@ -66,7 +66,7 @@ const rules = new Map([
         /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:typescript|ts|tsx)-[^/]+/,
         /(?:^|\/)lang-resolution\/nuxt-auto-imports(?:\/|$)/,
       ],
-      /\b(?:class|type|interface|enum|import|export|let|const|var|function|namespace)\s+[\p{L}_$*{]/u,
+      /\b(?:import\s*["']|(?:class|type|interface|enum|import|export|let|const|var|function|namespace)\s+[\p{L}_$*{])/u,
       // The application code supplies HTTP endpoints for these product tests.
       new Set([
         'express-routes.test.ts',
@@ -509,7 +509,12 @@ function parseSuite(source, filename) {
 }
 
 /** Check compiler-owned project paths throughout Vitest and source maps in the migrated suites. */
-export function fixtureUses(provider, source, filename = 'suite.test.ts', readTree) {
+export function fixtureUses(
+  provider,
+  source,
+  filename = 'suite.test.ts',
+  readTree = () => parseSuite(source, filename),
+) {
   const rule = rules.get(provider);
   if (!rule) throw new Error('Unknown fixture owner: ' + provider);
   const suite = filename.replaceAll('\\', '/');
@@ -534,7 +539,7 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts', readTr
     projectFile: rule.limitProjectMapsToInlineSuites ? sourceFile : projectFile,
     sourceFile,
   };
-  const tree = readTree ? readTree() : parseSuite(source, filename);
+  const tree = readTree();
   const findings = [];
   const inlineSources = [];
   const mocked = new Set();

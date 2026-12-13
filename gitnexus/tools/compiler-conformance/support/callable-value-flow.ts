@@ -1,6 +1,5 @@
-import { it, expect } from './fixtures.js';
+import { it, expect, runPipelineFromRepo } from './fixtures.js';
 import { createCallableFixtures, callsFrom } from '../../../test/helpers/callable-value-flow.js';
-import { runPipelineFromRepo } from './fixtures.js';
 
 const { runSource } = createCallableFixtures(runPipelineFromRepo);
 

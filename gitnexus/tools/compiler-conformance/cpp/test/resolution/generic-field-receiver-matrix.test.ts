@@ -575,22 +575,27 @@ struct Svc {
   },
 ];
 
-registerGenericFields(matrixApi, CASES, (callTargets) => {
-  const { it, expect } = matrixApi;
-  // Which target a C++ instantiation lands on must be a function of the
-  // arguments written, never of which declaration the file happens to write
-  // first. Asserted as an EQUALITY between two independently-built fixtures
-  // rather than against literals, so it states the property; the literals are
-  // pinned by the four rows those fixtures already own.
-  it('C++ specialization selection does not depend on declaration order', () => {
-    expect({
-      explicitBool: callTargets('cpp-spec-order-primary-first', 'runBool'),
-      explicitInt: callTargets('cpp-spec-order-primary-first', 'runInt'),
-      partial: callTargets('cpp-partial-spec-primary-first', 'runPtrArg'),
-    }).toEqual({
-      explicitBool: callTargets('cpp-spec-order-specialization-first', 'runBool'),
-      explicitInt: callTargets('cpp-spec-order-specialization-first', 'runInt'),
-      partial: callTargets('cpp-partial-spec-partial-first', 'runPtrArg'),
+const { it } = matrixApi;
+registerGenericFields(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  CASES,
+  (callTargets) => {
+    const { expect } = matrixApi;
+    // Which target a C++ instantiation lands on must be a function of the
+    // arguments written, never of which declaration the file happens to write
+    // first. Asserted as an EQUALITY between two independently-built fixtures
+    // rather than against literals, so it states the property; the literals are
+    // pinned by the four rows those fixtures already own.
+    it('C++ specialization selection does not depend on declaration order', () => {
+      expect({
+        explicitBool: callTargets('cpp-spec-order-primary-first', 'runBool'),
+        explicitInt: callTargets('cpp-spec-order-primary-first', 'runInt'),
+        partial: callTargets('cpp-partial-spec-primary-first', 'runPtrArg'),
+      }).toEqual({
+        explicitBool: callTargets('cpp-spec-order-specialization-first', 'runBool'),
+        explicitInt: callTargets('cpp-spec-order-specialization-first', 'runInt'),
+        partial: callTargets('cpp-partial-spec-partial-first', 'runPtrArg'),
+      });
     });
-  });
-});
+  },
+);

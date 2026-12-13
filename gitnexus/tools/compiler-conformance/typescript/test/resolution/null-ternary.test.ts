@@ -64,11 +64,15 @@ export function shadowedUndefined(c: boolean, undefined: Other) {
 export function twoValueArms(c: boolean) { const s = c ? new Svc() : new Other(); s.ping(); }
 `;
 
-registerNullTernaryCases({ describe, it, useFixture }, 'TypeScript', {
-  'svc.ts': TS_CLASSES,
-  'overloads.ts': TS_OVERLOADS,
-  'use.ts': TS_USE,
-});
+registerNullTernaryCases(
+  { describe, useFixture, register: ({ title, run }) => it(title, run) },
+  'TypeScript',
+  {
+    'svc.ts': TS_CLASSES,
+    'overloads.ts': TS_OVERLOADS,
+    'use.ts': TS_USE,
+  },
+);
 
 describe('TypeScript null ternary call arms keep the selected overload', () => {
   const result = useFixture('null-ternary-overloads', {

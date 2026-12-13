@@ -32,26 +32,29 @@ interface NestedTypeCase {
 }
 
 export function registerNestedTypes(
-  { it, expect }: Pick<ResolutionTests, 'it' | 'expect'>,
+  { register, expect }: Pick<ResolutionTests, 'register' | 'expect'>,
   parseFilesWithWorkers: typeof import('./worker-parse.js').parseFilesWithWorkers,
   CASES: readonly NestedTypeCase[],
 ) {
   for (const testCase of CASES) {
-    const test = it.skipIf(testCase.skip ?? false);
-    test(`${testCase.language}: two nested ${testCase.inner} types and their ${testCase.member} members stay distinct`, async () => {
-      const { graph } = await parseFilesWithWorkers([
-        { path: testCase.path, content: testCase.content },
-      ]);
+    register({
+      skip: testCase.skip,
+      title: `${testCase.language}: two nested ${testCase.inner} types and their ${testCase.member} members stay distinct`,
+      async run() {
+        const { graph } = await parseFilesWithWorkers([
+          { path: testCase.path, content: testCase.content },
+        ]);
 
-      const innerIds = nodesNamed(graph, testCase.path, testCase.inner, true);
-      expect(innerIds, `nested ${testCase.inner} nodes`).toHaveLength(2);
+        const innerIds = nodesNamed(graph, testCase.path, testCase.inner, true);
+        expect(innerIds, `nested ${testCase.inner} nodes`).toHaveLength(2);
 
-      const memberIds = nodesNamed(graph, testCase.path, testCase.member, false);
-      expect(memberIds, `${testCase.member} member nodes`).toHaveLength(2);
+        const memberIds = nodesNamed(graph, testCase.path, testCase.member, false);
+        expect(memberIds, `${testCase.member} member nodes`).toHaveLength(2);
 
-      const owners = memberOwners(graph, memberIds);
-      expect(owners).toEqual(innerIds);
-      for (const owner of owners) expect(graph.getNode(owner)).toBeDefined();
+        const owners = memberOwners(graph, memberIds);
+        expect(owners).toEqual(innerIds);
+        for (const owner of owners) expect(graph.getNode(owner)).toBeDefined();
+      },
     });
   }
 }

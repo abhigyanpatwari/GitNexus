@@ -14,5 +14,15 @@ const CASES = [
 ] as const;
 
 describe('same-tail nested types keep distinct node ids (#4188)', () => {
-  registerNestedTypes({ it, expect }, parseFilesWithWorkers, CASES);
+  registerNestedTypes(
+    {
+      expect,
+      register({ title, run, skip }) {
+        if (skip) it.skipIf(true)(title, run);
+        else it(title, run);
+      },
+    },
+    parseFilesWithWorkers,
+    CASES,
+  );
 });

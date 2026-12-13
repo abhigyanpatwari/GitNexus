@@ -45,6 +45,10 @@ pub fn pick_shared(a: &ItemA) -> i32 {
     Shared::shared(a)
 }
 
+pub fn pick_borrowed(value: ItemB) -> i32 {
+    Shared::shared(&value)
+}
+
 pub fn before_shadow(a: &ItemA) -> i32 {
     let a = Shared::shared(a);
     a
@@ -240,6 +244,7 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
 
   it('selects the receiver implementation when multiple types implement the trait', () => {
     expect(callTargetsFrom('pick_shared')).toEqual(['Function:src/items.rs:ItemA.shared#0']);
+    expect(callTargetsFrom('pick_borrowed')).toEqual(['Function:src/items.rs:ItemB.shared#0']);
   });
 
   it('suppresses Trait::method when the receiver type is ambiguous', () => {

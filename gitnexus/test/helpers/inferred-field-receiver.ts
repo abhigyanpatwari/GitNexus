@@ -122,6 +122,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { ResolutionTests } from './resolution-matrix.js';
+import { compareCodeUnits } from '../../tools/compiler-conformance/compare.mjs';
 import { getRelationships, writeFixtureRepo } from './resolution-graph.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
 import { cleanupTempDirSync } from './test-db.js';
@@ -144,7 +145,7 @@ export interface LanguageCase {
 }
 
 export function registerInferredFields(
-  { describe, it, expect, beforeAll, runPipelineFromRepo }: ResolutionTests,
+  { describe, register, expect, beforeAll, runPipelineFromRepo }: ResolutionTests,
   CASES: readonly LanguageCase[],
 ) {
   describe('inference-typed field receivers across languages (#2807)', () => {
@@ -204,26 +205,37 @@ export function registerInferredFields(
         // anything: an id-scheme change or fixture drift would otherwise turn
         // every row into a silently vacuous empty-vs-empty comparison — which is
         // exactly how a "known gap" row rots into a passing lie.
-        it('every row has a live caller node', () => {
-          const found = Object.fromEntries(
-            testCase.rows.map((row) => [row.name, callerExists(testCase.language, row.callerId)]),
-          );
-          expect(found).toEqual(Object.fromEntries(testCase.rows.map((row) => [row.name, true])));
+        register({
+          title: 'every row has a live caller node',
+          run() {
+            const found = Object.fromEntries(
+              testCase.rows.map((row) => [row.name, callerExists(testCase.language, row.callerId)]),
+            );
+            expect(found).toEqual(Object.fromEntries(testCase.rows.map((row) => [row.name, true])));
+          },
         });
 
         for (const row of testCase.rows.filter((r) => r.status === 'resolves')) {
-          it(`${row.name}: resolves`, () => {
-            expect(callTargets(testCase.language, row.callerId)).toEqual([...row.targets].sort());
+          register({
+            title: `${row.name}: resolves`,
+            run() {
+              expect(callTargets(testCase.language, row.callerId)).toEqual(
+                [...row.targets].sort(compareCodeUnits),
+              );
+            },
           });
         }
 
         const gaps = testCase.rows.filter((r) => r.status === 'known-gap');
         if (gaps.length > 0) {
-          it(`KNOWN GAP: inference-typed field receivers emit no CALLS edges`, () => {
-            const observed = Object.fromEntries(
-              gaps.map((row) => [row.name, callTargets(testCase.language, row.callerId)]),
-            );
-            expect(observed).toEqual(Object.fromEntries(gaps.map((row) => [row.name, []])));
+          register({
+            title: `KNOWN GAP: inference-typed field receivers emit no CALLS edges`,
+            run() {
+              const observed = Object.fromEntries(
+                gaps.map((row) => [row.name, callTargets(testCase.language, row.callerId)]),
+              );
+              expect(observed).toEqual(Object.fromEntries(gaps.map((row) => [row.name, []])));
+            },
           });
         }
       });
@@ -233,14 +245,19 @@ export function registerInferredFields(
     // a language were quietly deleted from CASES, or if a row lost its control.
     // Every language must keep at least one control row that resolves — that is
     // what makes its gap rows mean "broken" rather than "fixture never worked".
-    it('every language keeps a resolving control row', () => {
-      const controls = Object.fromEntries(
-        CASES.map((testCase) => [
-          testCase.language,
-          testCase.rows.some((row) => row.name.startsWith('control') && row.status === 'resolves'),
-        ]),
-      );
-      expect(controls).toEqual(Object.fromEntries(CASES.map((c) => [c.language, true])));
+    register({
+      title: 'every language keeps a resolving control row',
+      run() {
+        const controls = Object.fromEntries(
+          CASES.map((testCase) => [
+            testCase.language,
+            testCase.rows.some(
+              (row) => row.name.startsWith('control') && row.status === 'resolves',
+            ),
+          ]),
+        );
+        expect(controls).toEqual(Object.fromEntries(CASES.map((c) => [c.language, true])));
+      },
     });
   });
 }

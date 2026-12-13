@@ -12,6 +12,7 @@ import { isCsharpNumericType } from './conversion-rank.js';
 import {
   declaredValueMembers,
   declaredValueType,
+  zeroArgumentOverload,
   frameworkFieldType,
   frameworkGuid,
   type ConstructorArgumentValue,
@@ -1159,7 +1160,9 @@ class CsharpConstructorNames {
   ): boolean {
     if (
       hasRealArgument(call) ||
-      call?.site.argumentDetails?.some((item) => item.mode || item.conversion)
+      call?.site.argumentDetails?.some(
+        (item) => item.mode || item.conversion || item.lookup?.kind === 'call',
+      )
     )
       return true;
     return (
@@ -2070,7 +2073,18 @@ class CsharpConstructorNames {
           def.valueNamespaceRestrictions?.includes('const')) &&
         accessibleDeclaration([def], parts, domain),
     );
-    if (visible.length > 1) return null;
+    if (visible.length > 1) {
+      if (
+        lookup.kind !== 'call' ||
+        lookup.fallbackType ||
+        visible.some((def) => def.type !== 'Method')
+      )
+        return null;
+      const declaration = zeroArgumentOverload(
+        visible.filter((def) => !def.typeParameters?.length),
+      );
+      return declaration ? { target, declaration } : null;
+    }
     return visible.length ? { target, declaration: visible[0] } : undefined;
   }
 

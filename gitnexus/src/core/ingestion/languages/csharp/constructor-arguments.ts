@@ -9,7 +9,8 @@ import {
 import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-rank.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 import { utf8StringLiteral } from './constructor-collections.js';
-import { frameworkFieldType } from './constructor-value-names.js';
+import { computeCsharpArityMetadata } from './arity-metadata.js';
+import { frameworkFieldType, zeroArgumentOverload } from './constructor-value-names.js';
 import { integerLiteralType } from './integer-literal.js';
 
 interface ExpressionType {
@@ -515,6 +516,7 @@ function addParameters(names: LexicalNames, list: SyntaxNode | null): void {
 }
 
 interface Lookup {
+  owner: SyntaxNode;
   declaration: SyntaxNode | null;
   staticContext: boolean;
   nestedCallable: boolean;
@@ -783,6 +785,27 @@ function numericCastResult(
     : undefined;
 }
 
+function emptyCallMember(binding: Lookup, name: string): SyntaxNode | undefined {
+  // A null entry in a type's lexical map denotes a name with multiple declarations.
+  if (!binding.declaration && !typeScopes.has(binding.owner.type)) return;
+  const members = binding.declaration
+    ? [binding.declaration]
+    : (binding.owner
+        .childForFieldName('body')
+        ?.namedChildren.filter(
+          (node) => canonicalName(node.childForFieldName('name')?.text ?? '') === name,
+        ) ?? []);
+  const candidates = members.filter(
+    (method) =>
+      (method.type === 'method_declaration' || method.type === 'local_function_statement') &&
+      (!binding.staticContext || modifier(method, 'static')) &&
+      !method.childForFieldName('type_parameters'),
+  );
+  return zeroArgumentOverload(
+    candidates.map((method) => ({ method, ...computeCsharpArityMetadata(method) })),
+  )?.method;
+}
+
 /** Source-local evidence for a constructor argument. Unnameable expressions and
  * bindings that shadow an outer declaration keep their unknown type. */
 export class CsharpConstructorArguments {
@@ -859,7 +882,7 @@ export class CsharpConstructorArguments {
       if (!memberOnly || withinType) {
         const declaration = this.scopeNames(owner)?.get(key);
         if (declaration !== undefined && visibleAt(declaration, use))
-          return { declaration, staticContext, nestedCallable };
+          return { owner, declaration, staticContext, nestedCallable };
       }
       if (withinType) {
         if (memberOnly) break;
@@ -1277,18 +1300,14 @@ export class CsharpConstructorArguments {
     }
     if (node.childForFieldName('arguments')?.namedChildren.some((arg) => arg.type === 'argument'))
       return unknown;
-    if (!binding) return { type: '', lookup: { name, kind: 'call' } };
-    const method = binding.declaration;
-    if (
-      !method ||
-      !['method_declaration', 'local_function_statement'].includes(method.type) ||
-      (binding.staticContext && !modifier(method, 'static')) ||
-      method.childForFieldName('type_parameters') ||
-      method.childForFieldName('parameters')?.namedChildren.some((p) => p.type !== 'comment')
-    )
-      return unknown;
+    const lookup = { name, kind: 'call' } as const;
+    if (!binding) return { type: '', lookup };
+    const method = emptyCallMember(binding, name);
+    if (!method) return typeScopes.has(binding.owner.type) ? { type: '', lookup } : unknown;
+    // Retain the call shape so ordinary constructors also rank this result type.
     return {
       type: spelling(method.childForFieldName('returns') ?? method.childForFieldName('type')),
+      lookup,
     };
   }
 

@@ -21,7 +21,7 @@
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > resolves u.save() in process() to User#save via cross-file return type",
+      "a": "tools/compiler-conformance/rust/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > resolves u.save() in process() to User#save via cross-file return type",
       "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > resolves u.save() in process() to User#save via cross-file return type propagation",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
@@ -57,8 +57,8 @@
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C++ > detects User class with save and get_name methods",
-      "b": "test/integration/resolvers/cpp.test.ts#C++ cross-file binding propagation > detects User class with save and get_name methods",
+      "a": "tools/compiler-conformance/cpp/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C++ > detects User class with save and get_name methods",
+      "b": "tools/compiler-conformance/cpp/test/resolution/cpp.test.ts#C++ cross-file binding propagation > detects User class with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -105,7 +105,7 @@
       "basis": "Same production function, literal inputs and expected values; source callbacks are identical. No enclosing hooks change the input."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects get_user function and process function",
+      "a": "tools/compiler-conformance/rust/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects get_user function and process function",
       "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > detects get_user and process functions",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
@@ -147,7 +147,7 @@
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects User struct with save and get_name methods",
+      "a": "tools/compiler-conformance/rust/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: Rust > detects User struct with save and get_name methods",
       "b": "tools/compiler-conformance/rust/product/rust.ts#Rust cross-file binding propagation > detects User struct with save and get_name methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
@@ -159,8 +159,8 @@
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
     {
-      "a": "test/integration/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C# > detects User class with Save and GetName methods",
-      "b": "test/integration/resolvers/csharp.test.ts#C# cross-file binding propagation > detects User class with Save and GetName methods",
+      "a": "tools/compiler-conformance/csharp/test/resolution/cross-file-binding.test.ts#Phase 9 \u2014 Cross-File Call-Result Binding: C# > detects User class with Save and GetName methods",
+      "b": "tools/compiler-conformance/csharp/test/resolution/csharp.test.ts#C# cross-file binding propagation > detects User class with Save and GetName methods",
       "category": "integration-same-fixture",
       "basis": "Same fixture directory or shared PipelineResult, identical runPipelineFromRepo setup and matching assertions. CROSS_FILE_FIXTURES resolves to the same directory through both definitions."
     },
@@ -449,8 +449,8 @@
   ],
   "negatives": [
     {
-      "a": "test/integration/resolvers/swift.test.ts#Swift return type inference > resolves user.save() to User#save via return type of getUser() -> User",
-      "b": "test/integration/resolvers/swift.test.ts#Swift return-type inference via function return type > resolves user.save() to User#save via return type of getUser()",
+      "a": "tools/compiler-conformance/swift/test/resolution/swift.test.ts#Swift return type inference > resolves user.save() to User#save via return type of getUser() -> User",
+      "b": "tools/compiler-conformance/swift/test/resolution/swift.test.ts#Swift return-type inference via function return type > resolves user.save() to User#save via return type of getUser()",
       "audit": "distinct",
       "reason": "Different fixtures: swift-return-type versus swift-return-type-inference; latter tests competing methods."
     },

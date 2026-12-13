@@ -3,7 +3,7 @@ import { getRelationships } from './resolution-graph.js';
 import type { ResolutionTests } from './resolution-matrix.js';
 
 export function registerNullTernaryCases(
-  { describe, it, useFixture }: Pick<ResolutionTests, 'describe' | 'it' | 'useFixture'>,
+  { describe, register, useFixture }: Pick<ResolutionTests, 'describe' | 'register' | 'useFixture'>,
   lang: 'TypeScript' | 'JavaScript',
   files: Record<string, string>,
 ) {
@@ -20,20 +20,29 @@ export function registerNullTernaryCases(
     const callArms = lang === 'JavaScript' ? unbound : bindings;
     callArms.push('callOrNull', 'nullOrMemberCall');
     for (const caller of bindings) {
-      it(caller + ' binds the value arm and calls Svc.ping only', () => {
-        const owners = pingOwners(caller);
-        assert.equal(owners.length, 1);
-        assert.ok(owners[0].includes('Svc.ping'));
+      register({
+        title: caller + ' binds the value arm and calls Svc.ping only',
+        run() {
+          const owners = pingOwners(caller);
+          assert.equal(owners.length, 1);
+          assert.ok(owners[0].includes('Svc.ping'));
+        },
       });
     }
     for (const caller of unbound) {
-      it(caller + ' never links the other receiver', () => {
-        assert.ok(!pingOwners(caller).some((id) => id.includes('Other.ping')));
+      register({
+        title: caller + ' never links the other receiver',
+        run() {
+          assert.ok(!pingOwners(caller).some((id) => id.includes('Other.ping')));
+        },
       });
     }
     for (const caller of ['shadowedUndefined', 'twoValueArms']) {
-      it(caller + ' does not link a single receiver', () => {
-        assert.notEqual(pingOwners(caller).length, 1);
+      register({
+        title: caller + ' does not link a single receiver',
+        run() {
+          assert.notEqual(pingOwners(caller).length, 1);
+        },
       });
     }
   });

@@ -273,6 +273,11 @@ function visitUncertainBranches(
   }
 }
 
+/** Preserve every line's UTF-16 width and its original terminator. */
+function blankDirectiveLines(parts: string[], lines: readonly number[]): void {
+  for (const line of lines) parts[line] = ' '.repeat(parts[line]!.length);
+}
+
 function scanSwiftConditionalGroups(
   sourceText: string,
   visitGroup?: (firstLine: number, lastLine: number) => void,
@@ -355,8 +360,7 @@ function scanSwiftConditionalGroups(
     const lines = visitDirective(directive, index, braceDepthAtStart, openGroup);
     if (preprocessing && lines) {
       // Only a closed, balanced group inside braces can reach this point.
-      // Keep each line's UTF-16 width and the original line terminators.
-      for (const line of lines) parts[line] = ' '.repeat(parts[line]!.length);
+      blankDirectiveLines(parts, lines);
       blankedAny = true;
     }
   }

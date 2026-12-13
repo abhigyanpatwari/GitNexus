@@ -183,8 +183,15 @@ fn unknown_key(xs: Vec<Declared>) -> i32 { xs[make_key()].items["key"].save() }
   },
 ];
 
+const { it } = matrixApi;
 registerCollectionCases(
-  matrixApi,
+  {
+    ...matrixApi,
+    register({ title, run, skip }) {
+      if (skip) it.skipIf(true)(title, run);
+      else it(title, run);
+    },
+  },
   cases,
   [
     {

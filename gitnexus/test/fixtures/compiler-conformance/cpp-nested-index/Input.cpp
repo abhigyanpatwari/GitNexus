@@ -1,7 +1,7 @@
 struct Item { int read() { return 1; } };
 struct Entry { int read() { return 2; } };
 struct Index {
-    Item operator[](int i) { return {}; }
+    Item operator[](const int i) { return {}; }
     Entry operator[](long i) { return {}; }
 };
 int first(Index values) { return values[0].read(); }
@@ -9,7 +9,7 @@ int second(Index values) { return values[1L].read(); }
 int wideZero(Index values) { return values[0L].read(); }
 int variable(Index values, long key) { return values[key].read(); }
 struct ReadOnly {
-    Item operator[](int i) const { return {}; }
+    Item operator[](int const i) const { return {}; }
 };
 int readOnly(const ReadOnly& values) { return values[0].read(); }
 struct Qualified {

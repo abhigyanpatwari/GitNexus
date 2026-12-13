@@ -1816,4 +1816,9 @@ func outside(_ xs: Array<Item>) { xs[0].marker() }`,
   ]),
 ];
 
-registerReceiverChains(matrixApi, CASES, isLanguageAvailable);
+const { it } = matrixApi;
+registerReceiverChains(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  CASES,
+  isLanguageAvailable,
+);

@@ -330,7 +330,13 @@ fun extensionReference(xs: Bag<Declared>) = xs[0].items["key"]::save
 ];
 
 registerCollectionCases(
-  matrixApi,
+  {
+    ...matrixApi,
+    register({ title, run, skip }) {
+      if (skip) it.skipIf(true)(title, run);
+      else it(title, run);
+    },
+  },
   cases,
   [
     {

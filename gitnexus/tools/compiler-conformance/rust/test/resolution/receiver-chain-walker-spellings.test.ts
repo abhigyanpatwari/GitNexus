@@ -64,4 +64,9 @@ fn explicit_type_args_then_field(svc: &Service) {
   },
 ];
 
-registerReceiverChains(matrixApi, CASES, isLanguageAvailable);
+const { it } = matrixApi;
+registerReceiverChains(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  CASES,
+  isLanguageAvailable,
+);

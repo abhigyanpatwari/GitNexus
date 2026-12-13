@@ -24,7 +24,17 @@ const CASES = [
 ] as const;
 
 describe('same-tail nested types keep distinct node ids (#4188)', () => {
-  registerNestedTypes({ it, expect }, parseFilesWithWorkers, CASES);
+  registerNestedTypes(
+    {
+      expect,
+      register({ title, run, skip }) {
+        if (skip) it.skipIf(true)(title, run);
+        else it(title, run);
+      },
+    },
+    parseFilesWithWorkers,
+    CASES,
+  );
   it('top-level types keep their simple ids in Python and Swift', async () => {
     const files = [
       { path: 'solo.py', content: 'class Solo:\n    def run(self):\n        pass\n', skip: false },

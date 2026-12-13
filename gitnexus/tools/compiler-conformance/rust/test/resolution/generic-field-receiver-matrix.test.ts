@@ -54,4 +54,5 @@ impl Svc { pub fn run_nested(&self, u: &User) { self.repo.save(u); } }
   },
 ];
 
-registerGenericFields(matrixApi, CASES);
+const { it } = matrixApi;
+registerGenericFields({ ...matrixApi, register: ({ title, run }) => it(title, run) }, CASES);

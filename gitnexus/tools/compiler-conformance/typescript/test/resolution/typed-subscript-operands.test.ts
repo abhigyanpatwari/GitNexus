@@ -371,6 +371,29 @@ function missing(xs: User[], k: string) { return xs[k].marker }
   });
 });
 
+describe.each([false, true])('Vue context files with noResolve=%s', (noResolve) => {
+  const result = useFixture('vue-context-index-' + noResolve, {
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: { strict: true, noImplicitAny: false, noResolve },
+      files: ['App.vue'],
+    }),
+    'App.vue': `<script setup lang="ts">
+import { byName } from './other'
+</script>`,
+    'other.ts': `export class User { marker = 1 }
+export function byName(xs: User[], key: string) { return xs[key].marker }
+export function byIndex(xs: User[]) { return xs[0].marker }`,
+  });
+
+  it('applies implicit indexing only to files included in the project', () => {
+    const readers = getRelationships(result(), 'ACCESSES')
+      .filter(({ rel }) => rel.targetId === 'Property:other.ts:User.marker')
+      .map(({ source }) => source)
+      .sort(compareCodeUnits);
+    expect(readers).toEqual(noResolve ? ['byIndex'] : ['byIndex', 'byName']);
+  });
+});
+
 describe('value-only global Array in an embedded program', () => {
   const result = useFixture('vue-array-value', {
     'App.vue': `<script lang="ts">

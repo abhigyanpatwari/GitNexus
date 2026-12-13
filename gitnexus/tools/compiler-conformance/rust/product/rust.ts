@@ -65,14 +65,16 @@ describe('Rust trait implementation resolution', () => {
 
   it('resolves imports through the declared trait and implementation modules', () => {
     const imports = getRelationships(result(), 'IMPORTS');
-    expect(imports.map((edge) => `${edge.sourceFilePath} → ${edge.targetFilePath}`).sort()).toEqual(
-      [
-        'src/impls/button.rs → src/traits/mod.rs',
-        'src/main.rs → src/impls/button.rs',
-        'src/traits/mod.rs → src/traits/clickable.rs',
-        'src/traits/mod.rs → src/traits/drawable.rs',
-      ],
-    );
+    expect(
+      imports
+        .map((edge) => `${edge.sourceFilePath} → ${edge.targetFilePath}`)
+        .sort(compareCodeUnits),
+    ).toEqual([
+      'src/impls/button.rs → src/traits/mod.rs',
+      'src/main.rs → src/impls/button.rs',
+      'src/traits/mod.rs → src/traits/clickable.rs',
+      'src/traits/mod.rs → src/traits/drawable.rs',
+    ]);
   });
 
   it('detects 5 modules and functions (trait signatures + impls)', () => {
@@ -133,7 +135,7 @@ describe('Rust cross-module trait-impl collision resolution (#1951)', () => {
     expect(edgeSet(implements_)).toEqual(['User → Drawable', 'User → Drawable']);
     // The fix: each edge sources from the User in its own module — not a single
     // last-write-wins struct. Before the fix, both edges collapsed onto one file.
-    const sourceFiles = implements_.map((e) => e.sourceFilePath).sort();
+    const sourceFiles = implements_.map((e) => e.sourceFilePath).sort(compareCodeUnits);
     expect(sourceFiles).toEqual(['src/a.rs', 'src/b.rs']);
     for (const edge of implements_) {
       expect(edge.rel.reason).toBe('trait-impl');
@@ -1592,7 +1594,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
     const dogMethods = hasMethod
       .filter((e) => e.source === 'Dog')
       .map((e) => e.target)
-      .sort();
+      .sort(compareCodeUnits);
     expect(dogMethods).toContain('speak');
     expect(dogMethods).toContain('fetch');
     expect(dogMethods).toContain('new');
@@ -1604,7 +1606,7 @@ describe('Rust method enrichment (trait + inherent impl)', () => {
     const traitMethods = hasMethod
       .filter((e) => e.source === 'Animal')
       .map((e) => e.target)
-      .sort();
+      .sort(compareCodeUnits);
     expect(traitMethods).toContain('breathe');
     // With function_signature_item query, abstract speak is also captured
     expect(traitMethods).toContain('speak');
@@ -1708,7 +1710,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
     const traitMethods = hasMethod
       .filter((e) => e.source === 'Repository')
       .map((e) => e.target)
-      .sort();
+      .sort(compareCodeUnits);
     // Only default (non-abstract) methods get HAS_METHOD on the trait itself
     expect(traitMethods).toContain('count');
   });
@@ -1718,7 +1720,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
     const sqlRepoMethods = hasMethod
       .filter((e) => e.source === 'SqlRepo')
       .map((e) => e.target)
-      .sort();
+      .sort(compareCodeUnits);
     // impl Repository for SqlRepo methods should be owned by SqlRepo (concrete type)
     expect(sqlRepoMethods).toContain('find');
     expect(sqlRepoMethods).toContain('save');
@@ -1804,7 +1806,7 @@ describe('Rust abstract dispatch (Repository trait)', () => {
     // find and save are required trait methods; count has a default impl so no METHOD_IMPLEMENTS
     const libEdges = mi.filter((e) => e.sourceFilePath.includes('lib.rs'));
     expect(libEdges.length).toBe(2);
-    const names = libEdges.map((e) => e.source).sort();
+    const names = libEdges.map((e) => e.source).sort(compareCodeUnits);
     expect(names).toEqual(['find', 'save']);
   });
 });
@@ -2661,7 +2663,7 @@ pub mod shadowing {
     getRelationships(result(), 'CALLS')
       .filter((c) => c.source === source)
       .map((c) => `${c.targetFilePath}:${c.target}`)
-      .sort();
+      .sort(compareCodeUnits);
 
   it.each([
     ['via_glob_reexport', 'src/a/b/mod.rs:deep_fn'],
@@ -2784,7 +2786,7 @@ pub mod shadowing {
     getRelationships(result(), 'IMPORTS')
       .filter((r) => r.sourceFilePath === file)
       .map((r) => r.targetFilePath)
-      .sort();
+      .sort(compareCodeUnits);
 
   it('keeps the file dependency of globs whose every name collides', () => {
     expect(importsOf('src/users.rs')).toEqual(expect.arrayContaining(['src/p.rs', 'src/q.rs']));
@@ -2830,13 +2832,18 @@ describe('Rust module homonym in a crate rooted at the repository root (#821)', 
 
   it('imports and calls both the module file and the root fn', () => {
     const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'rooted');
-    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`).sort()).toEqual(
-      ['user.rs->gear.rs:cog', 'user.rs->lib.rs:gear'],
-    );
+    expect(
+      calls
+        .map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`)
+        .sort(compareCodeUnits),
+    ).toEqual(['user.rs->gear.rs:cog', 'user.rs->lib.rs:gear']);
     const imports = getRelationships(result(), 'IMPORTS').filter(
       (r) => r.sourceFilePath === 'user.rs',
     );
-    expect(imports.map((r) => r.targetFilePath).sort()).toEqual(['gear.rs', 'lib.rs']);
+    expect(imports.map((r) => r.targetFilePath).sort(compareCodeUnits)).toEqual([
+      'gear.rs',
+      'lib.rs',
+    ]);
   });
 });
 
@@ -2969,7 +2976,7 @@ describe('Rust qualified paths resolve against the module tree (#2730)', () => {
     const targets = getRelationships(result(), 'CALLS')
       .filter((c) => ['nested', 'go', 'via_reexport'].includes(c.source))
       .map((c) => c.targetFilePath)
-      .sort();
+      .sort(compareCodeUnits);
     expect(targets).toEqual(['src/a/b.rs', 'src/a/mod.rs', 'src/tools.rs']);
   });
 });
@@ -3268,7 +3275,7 @@ describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
     getRelationships(result(), 'CALLS')
       .filter((edge) => edge.source === source && edge.target === target)
       .map((edge) => edge.rel.targetId)
-      .sort();
+      .sort(compareCodeUnits);
 
   it.each([
     'alias_call',
@@ -3319,7 +3326,7 @@ describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
         (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'src/main.rs',
       )
       .map((outcome) => `${outcome.range.startLine}:${outcome.siteKind}:${outcome.name}`)
-      .sort();
+      .sort(compareCodeUnits);
     expect(dropped).toEqual(['44:call:m', '44:read:m', '48:call:m', '48:read:m']);
   });
 });

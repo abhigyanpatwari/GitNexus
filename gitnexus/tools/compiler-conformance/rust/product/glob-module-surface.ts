@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { compareCodeUnits } from '../../compare.mjs';
 import {
   describe,
   expect,
@@ -107,7 +108,7 @@ describe('Rust package library and binary scopes', () => {
       getRelationships(result(), 'CALLS')
         .filter((edge) => edge.rel.sourceId === source)
         .map((edge) => edge.rel.targetId)
-        .sort(),
+        .sort(compareCodeUnits),
     ).toEqual(expected);
   });
   it('keeps the binary imports on the three named modules', () => {
@@ -115,7 +116,7 @@ describe('Rust package library and binary scopes', () => {
       getRelationships(result(), 'IMPORTS')
         .filter((edge) => edge.rel.sourceId === 'File:src/panel.rs')
         .map((edge) => edge.rel.targetId)
-        .sort(),
+        .sort(compareCodeUnits),
     ).toEqual(['File:src/common.rs', 'File:src/gate.rs', 'File:src/local.rs']);
   });
 });
@@ -139,7 +140,7 @@ it('links the directory-named library from a sibling binary in the manifest-free
       imports
         .filter((edge) => edge.rel.sourceId === source)
         .map((edge) => edge.rel.targetId)
-        .sort();
+        .sort(compareCodeUnits);
     expect(result.graph.getNode('File:src/unknown.rs')).toBeDefined();
     expect(targets('File:src/unknown.rs')).toEqual([]);
     expect(targets('File:src/panel.rs')).toEqual([
@@ -271,7 +272,7 @@ describe.each([true, false])('Rust module visibility (manifests %s)', (cargo) =>
       getRelationships(result, 'CALLS')
         .filter((edge) => edge.rel.sourceId === source)
         .map((edge) => edge.rel.targetId)
-        .sort(),
+        .sort(compareCodeUnits),
     ).toEqual(expected);
   });
 });

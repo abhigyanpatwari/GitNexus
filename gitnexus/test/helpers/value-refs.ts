@@ -1,15 +1,16 @@
 import { getRelationships } from './resolution-graph.js';
 import type { ResolutionTests } from './resolution-matrix.js';
+import { compareCodeUnits } from '../../tools/compiler-conformance/compare.mjs';
 
 // Assert every CALLS producer. A lexical member-cell fallback must not add back
 // the overwritten target after ordered property dispatch has resolved the site.
 export function registerReceiverAllocations(
   {
     describe,
-    it,
+    register,
     expect,
     useFixture,
-  }: Pick<ResolutionTests, 'describe' | 'it' | 'expect' | 'useFixture'>,
+  }: Pick<ResolutionTests, 'describe' | 'register' | 'expect' | 'useFixture'>,
   extension: 'js' | 'ts',
 ) {
   describe('receiver allocations in .' + extension, () => {
@@ -106,20 +107,26 @@ export function registerReceiverAllocations(
     const result = useFixture('receiver-lifetime-' + extension, files, {}, 120_000);
     const calls = () => getRelationships(result(), 'CALLS');
 
-    it('clears a same-file callable seed when the receiver changes', () => {
-      expect(
-        calls().filter((edge) => edge.source === 'cleared' && edge.target === 'localHandler'),
-      ).toEqual([]);
+    register({
+      title: 'clears a same-file callable seed when the receiver changes',
+      run() {
+        expect(
+          calls().filter((edge) => edge.source === 'cleared' && edge.target === 'localHandler'),
+        ).toEqual([]);
+      },
     });
 
     for (const [name, , expected] of [...cases, ...varCases]) {
-      it(name + ' calls only the reaching handlers', () => {
-        const handlers = calls().filter(
-          (edge) =>
-            edge.sourceFilePath === name + '.' + extension &&
-            edge.targetFilePath === 'handlers.' + extension,
-        );
-        expect(handlers.map((edge) => edge.target).sort()).toEqual(expected);
+      register({
+        title: name + ' calls only the reaching handlers',
+        run() {
+          const handlers = calls().filter(
+            (edge) =>
+              edge.sourceFilePath === name + '.' + extension &&
+              edge.targetFilePath === 'handlers.' + extension,
+          );
+          expect(handlers.map((edge) => edge.target).sort(compareCodeUnits)).toEqual(expected);
+        },
       });
     }
   });

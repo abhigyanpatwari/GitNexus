@@ -72,7 +72,7 @@ interface IndexRuntime<Provider> {
 export function registerCollectionCases<
   Provider extends Pick<ScopeResolver['languageProvider'], 'collectCaptureSideChannel'>,
 >(
-  { describe, it, expect, useFixture }: ResolutionTests,
+  { describe, register, expect, useFixture }: ResolutionTests,
   cases: readonly IndexCase[],
   replays: readonly IndexReplay<Provider>[],
   {
@@ -96,36 +96,42 @@ export function registerCollectionCases<
           { workerPoolSize: 1, skipGraphPhases: true },
           120_000,
         );
-        it('reaches the element method only for supported or indeterminate keys', () => {
-          const edges = getRelationships(result(), 'CALLS').filter(
-            (edge) => edge.target === 'save',
-          );
-          expect(
-            edges
-              .map((edge) => [edge.source, edge.rel.targetId])
-              .sort((left, right) => compareCodeUnits(left.join(), right.join())),
-          ).toEqual(
-            fixture.calls
-              .map((caller) => [
-                caller,
-                `${fixture.language === SupportedLanguages.Rust ? 'Function' : 'Method'}:${fixture.file}:${fixture.owner ?? 'User'}.save#0`,
-              ])
-              .sort((left, right) => compareCodeUnits(left.join(), right.join())),
-          );
+        register({
+          title: 'reaches the element method only for supported or indeterminate keys',
+          run() {
+            const edges = getRelationships(result(), 'CALLS').filter(
+              (edge) => edge.target === 'save',
+            );
+            expect(
+              edges
+                .map((edge) => [edge.source, edge.rel.targetId])
+                .sort((left, right) => compareCodeUnits(left.join(), right.join())),
+            ).toEqual(
+              fixture.calls
+                .map((caller) => [
+                  caller,
+                  `${fixture.language === SupportedLanguages.Rust ? 'Function' : 'Method'}:${fixture.file}:${fixture.owner ?? 'User'}.save#0`,
+                ])
+                .sort((left, right) => compareCodeUnits(left.join(), right.join())),
+            );
+          },
         });
         const reads = fixture.reads;
         if (reads) {
-          it('preserves valid member reads and removes those beyond a rejected index', () => {
-            const accesses = getRelationships(result(), 'ACCESSES').filter(
-              (edge) => fixture.readMembers?.includes(edge.target) ?? true,
-            );
-            for (const [caller, expected] of Object.entries(reads)) {
-              const targets = accesses
-                .filter((edge) => edge.source === caller)
-                .map((edge) => edge.rel.targetId.split(':').at(-1)?.split('#')[0])
-                .sort(compareCodeUnits);
-              expect(targets, caller).toEqual(expected);
-            }
+          register({
+            title: 'preserves valid member reads and removes those beyond a rejected index',
+            run() {
+              const accesses = getRelationships(result(), 'ACCESSES').filter(
+                (edge) => fixture.readMembers?.includes(edge.target) ?? true,
+              );
+              for (const [caller, expected] of Object.entries(reads)) {
+                const targets = accesses
+                  .filter((edge) => edge.source === caller)
+                  .map((edge) => edge.rel.targetId.split(':').at(-1)?.split('#')[0])
+                  .sort(compareCodeUnits);
+                expect(targets, caller).toEqual(expected);
+              }
+            },
           });
         }
       },
@@ -163,9 +169,10 @@ export function registerCollectionCases<
   }
 
   for (const row of replays) {
-    it.skipIf(!isLanguageAvailable(row.resolver.language))(
-      `restores the index evidence for ${row.file} from parsed-file storage`,
-      async () => {
+    register({
+      skip: !isLanguageAvailable(row.resolver.language),
+      title: `restores the index evidence for ${row.file} from parsed-file storage`,
+      async run() {
         const fixture = cases.find(({ file }) => file === row.file);
         if (!fixture) throw new Error('Missing fixture for ' + row.file);
         const resolver = row.resolver;
@@ -199,6 +206,6 @@ export function registerCollectionCases<
           await rm(dir, { recursive: true, force: true });
         }
       },
-    );
+    });
   }
 }

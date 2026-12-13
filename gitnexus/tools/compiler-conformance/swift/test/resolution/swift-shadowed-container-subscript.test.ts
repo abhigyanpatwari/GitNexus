@@ -1676,6 +1676,28 @@ func dStandardQualified(l: Array<User>) {
     ],
   },
   {
+    name: 'a private namesake in a sibling file cannot claim an imported extension',
+    files: {
+      'Package.swift': swiftPackage({ Models: [], Coll: ['Models'], App: ['Models', 'Coll'] }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/App/Hidden.swift': 'private struct Array<T> {}',
+      'Sources/App/App.swift': `import Models
+import Coll
+extension Array { subscript(_ i: Int) -> Address { Address() } }
+func visibleArray(_ l: Array<User>) { l[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'visibleArray',
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
+        why: 'only Coll.Array is visible, and its extension has the preferred Int subscript',
+      },
+    ],
+  },
+  {
     name: 'an internal namesake in a second import does not obscure the public extension owner',
     files: {
       'Package.swift': swiftPackage({

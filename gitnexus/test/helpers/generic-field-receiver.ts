@@ -200,6 +200,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { ResolutionTests } from './resolution-matrix.js';
+import { compareCodeUnits } from '../../tools/compiler-conformance/compare.mjs';
 import { getRelationships, writeFixtureRepo } from './resolution-graph.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
 import { cleanupTempDirSync } from './test-db.js';
@@ -247,7 +248,7 @@ export interface Case {
 }
 
 export function registerGenericFields(
-  { describe, it, expect, beforeAll, runPipelineFromRepo }: ResolutionTests,
+  { describe, register, expect, beforeAll, runPipelineFromRepo }: ResolutionTests,
   CASES: readonly Case[],
   checkSpecializations?: (callTargets: (name: string, caller: string) => string[]) => void,
 ) {
@@ -320,16 +321,24 @@ export function registerGenericFields(
 
     for (const testCase of CASES) {
       describe(testCase.name, () => {
-        it('every row names exactly one live caller node', () => {
-          const found = Object.fromEntries(
-            testCase.rows.map((row) => [row.caller, callerIds(testCase.name, row.caller).length]),
-          );
-          expect(found).toEqual(Object.fromEntries(testCase.rows.map((row) => [row.caller, 1])));
+        register({
+          title: 'every row names exactly one live caller node',
+          run() {
+            const found = Object.fromEntries(
+              testCase.rows.map((row) => [row.caller, callerIds(testCase.name, row.caller).length]),
+            );
+            expect(found).toEqual(Object.fromEntries(testCase.rows.map((row) => [row.caller, 1])));
+          },
         });
 
         for (const row of testCase.rows) {
-          it(`${row.caller}: ${row.note}`, () => {
-            expect(callTargets(testCase.name, row.caller)).toEqual([...row.targets].sort());
+          register({
+            title: `${row.caller}: ${row.note}`,
+            run() {
+              expect(callTargets(testCase.name, row.caller)).toEqual(
+                [...row.targets].sort(compareCodeUnits),
+              );
+            },
           });
         }
       });
@@ -371,53 +380,63 @@ export function registerGenericFields(
     // control/generic yardstick does not apply to it — and never both, which
     // would be a case arguing with itself. A count of 0 is the omission this
     // exists to catch; a count of 2 is a contradiction.
-    it('every case is either swept as a control/generic pair or says why it is not', () => {
-      const classified = Object.fromEntries(
-        CASES.map((testCase) => [
-          testCase.name,
-          [
-            testCase.rows.some((row) => row.pairsWith !== undefined),
-            testCase.unpaired !== undefined,
-          ].filter(Boolean).length,
-        ]),
-      );
-      expect(classified).toEqual(Object.fromEntries(CASES.map((testCase) => [testCase.name, 1])));
+    register({
+      title: 'every case is either swept as a control/generic pair or says why it is not',
+      run() {
+        const classified = Object.fromEntries(
+          CASES.map((testCase) => [
+            testCase.name,
+            [
+              testCase.rows.some((row) => row.pairsWith !== undefined),
+              testCase.unpaired !== undefined,
+            ].filter(Boolean).length,
+          ]),
+        );
+        expect(classified).toEqual(Object.fromEntries(CASES.map((testCase) => [testCase.name, 1])));
 
-      // A `pairsWith` naming a caller no row of the same case declares would sweep
-      // a control that does not exist, which reads as an ordinary count mismatch
-      // rather than as the typo it is.
-      const danglingControls = CASES.flatMap((testCase) =>
-        testCase.rows.flatMap((row) =>
-          row.pairsWith === undefined ||
-          testCase.rows.some((other) => other.caller === row.pairsWith)
-            ? []
-            : [`${testCase.name}/${row.caller} -> ${row.pairsWith}`],
-        ),
-      );
-      expect(danglingControls).toEqual([]);
+        // A `pairsWith` naming a caller no row of the same case declares would sweep
+        // a control that does not exist, which reads as an ordinary count mismatch
+        // rather than as the typo it is.
+        const danglingControls: string[] = [];
+        for (const { name, rows } of CASES) {
+          const callers = new Set(rows.map((row) => row.caller));
+          for (const { caller, pairsWith } of rows) {
+            if (pairsWith !== undefined && !callers.has(pairsWith))
+              danglingControls.push(`${name}/${caller} -> ${pairsWith}`);
+          }
+        }
+        expect(danglingControls).toEqual([]);
+      },
     });
 
     const pairKey = (pair: { readonly name: string; readonly generic: string }): string =>
       `${pair.name}/${pair.generic}`;
 
-    it('each language generic field matches (or, where pinned, does not match) its own control row', () => {
-      const observed = Object.fromEntries(
-        PAIRED.map((p) => [
-          pairKey(p),
-          callTargets(p.name, p.generic).length === callTargets(p.name, p.control).length,
-        ]),
-      );
-      expect(observed).toEqual(Object.fromEntries(PAIRED.map((p) => [pairKey(p), p.matches])));
+    register({
+      title:
+        'each language generic field matches (or, where pinned, does not match) its own control row',
+      run() {
+        const observed = Object.fromEntries(
+          PAIRED.map((p) => [
+            pairKey(p),
+            callTargets(p.name, p.generic).length === callTargets(p.name, p.control).length,
+          ]),
+        );
+        expect(observed).toEqual(Object.fromEntries(PAIRED.map((p) => [pairKey(p), p.matches])));
+      },
     });
 
     // Every control row must emit SOMETHING. Without this, a fixture that stopped
     // parsing would make the comparison above pass by emptying both sides — the
     // exact way a matrix rots into a green lie.
-    it('every control row emits at least one edge', () => {
-      const observed = Object.fromEntries(
-        PAIRED.map((p) => [pairKey(p), callTargets(p.name, p.control).length > 0]),
-      );
-      expect(observed).toEqual(Object.fromEntries(PAIRED.map((p) => [pairKey(p), true])));
+    register({
+      title: 'every control row emits at least one edge',
+      run() {
+        const observed = Object.fromEntries(
+          PAIRED.map((p) => [pairKey(p), callTargets(p.name, p.control).length > 0]),
+        );
+        expect(observed).toEqual(Object.fromEntries(PAIRED.map((p) => [pairKey(p), true])));
+      },
     });
 
     checkSpecializations?.(callTargets);
@@ -437,24 +456,27 @@ export function registerGenericFields(
     // number on that case and leave every other case at zero.
     const SURPLUS_EDGES: Readonly<Record<string, number>> = {};
 
-    it('no case emits a CALLS edge more than once per call site, except where pinned', () => {
-      const observed = Object.fromEntries(
-        CASES.map((testCase) => [
-          testCase.name,
-          testCase.rows.reduce(
-            (surplus, row) =>
-              surplus +
-              rawCallTargets(testCase.name, row.caller).length -
-              callTargets(testCase.name, row.caller).length,
-            0,
+    register({
+      title: 'no case emits a CALLS edge more than once per call site, except where pinned',
+      run() {
+        const observed = Object.fromEntries(
+          CASES.map((testCase) => [
+            testCase.name,
+            testCase.rows.reduce(
+              (surplus, row) =>
+                surplus +
+                rawCallTargets(testCase.name, row.caller).length -
+                callTargets(testCase.name, row.caller).length,
+              0,
+            ),
+          ]),
+        );
+        expect(observed).toEqual(
+          Object.fromEntries(
+            CASES.map((testCase) => [testCase.name, SURPLUS_EDGES[testCase.name] ?? 0]),
           ),
-        ]),
-      );
-      expect(observed).toEqual(
-        Object.fromEntries(
-          CASES.map((testCase) => [testCase.name, SURPLUS_EDGES[testCase.name] ?? 0]),
-        ),
-      );
+        );
+      },
     });
   });
 }

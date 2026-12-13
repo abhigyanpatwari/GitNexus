@@ -39,16 +39,21 @@ const FIXTURES: Fixture[] = [
   },
 ];
 
-registerFieldDispatch(matrixApi, FIXTURES, (result) => {
-  const { it, expect, getRelationships } = matrixApi;
-  it('follows a redeclared interface field through to its concrete implementation', () => {
-    const targets = getRelationships(result(), 'ACCESSES')
-      .filter((edge) => edge.source === 'readValue' && edge.target === 'value')
-      .map((edge) => [edge.rel.targetId, edge.rel.reason])
-      .sort();
-    expect(targets).toEqual([
-      ['Property:values.ts:Base.value', 'global'],
-      ['Property:values.ts:Concrete.value', 'interface-dispatch'],
-    ]);
-  });
-});
+const { it } = matrixApi;
+registerFieldDispatch(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  FIXTURES,
+  (result) => {
+    const { expect, getRelationships } = matrixApi;
+    it('follows a redeclared interface field through to its concrete implementation', () => {
+      const targets = getRelationships(result(), 'ACCESSES')
+        .filter((edge) => edge.source === 'readValue' && edge.target === 'value')
+        .map((edge) => [edge.rel.targetId, edge.rel.reason])
+        .sort();
+      expect(targets).toEqual([
+        ['Property:values.ts:Base.value', 'global'],
+        ['Property:values.ts:Concrete.value', 'interface-dispatch'],
+      ]);
+    });
+  },
+);

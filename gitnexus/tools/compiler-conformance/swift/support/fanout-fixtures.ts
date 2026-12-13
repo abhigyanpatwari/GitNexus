@@ -807,7 +807,7 @@ export const SIZE_OPTIONAL_MODELS = 40;
  *  `==`, and importers comparing optionals that factories return. */
 export const SIZE_WRAPPED_MODELS = 20;
 
-export function sizeFixture(): Record<string, string> {
+function sizeCoreFiles(): Record<string, string> {
   const files: Record<string, string> = {};
   for (let i = 0; i < SIZE_TYPES; i++)
     files[`Core/Type${i}.swift`] = [
@@ -841,6 +841,11 @@ export function sizeFixture(): Record<string, string> {
       '}',
       '',
     ].join('\n');
+  return files;
+}
+
+export function sizeFixture(): Record<string, string> {
+  const files = sizeCoreFiles();
   files['DTO/DTO.swift'] = 'public enum DTO {\n    public static let version = 1\n}\n';
   for (let d = 0; d < SIZE_DTO_FILES; d++)
     files[`DTO/Model${d}.swift`] = `public struct Model${d} {\n    public var id = 0\n}\n`;

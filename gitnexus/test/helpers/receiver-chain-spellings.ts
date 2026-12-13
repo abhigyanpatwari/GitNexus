@@ -23,6 +23,7 @@
  * the row).
  */
 import type { ResolutionTests } from './resolution-matrix.js';
+import { compareCodeUnits } from '../../tools/compiler-conformance/compare.mjs';
 import { getRelationships, getResolutionOutcomes } from './resolution-graph.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
 import type { SupportedLanguages } from 'gitnexus-shared';
@@ -65,7 +66,7 @@ function definitionsNamed(
 }
 
 export function registerReceiverChains(
-  { describe, it, expect, useFixture }: ResolutionTests,
+  { describe, register, expect, useFixture }: ResolutionTests,
   CASES: readonly LanguageCase[],
   isLanguageAvailable: (language: SupportedLanguages) => boolean,
 ) {
@@ -74,30 +75,33 @@ export function registerReceiverChains(
       describe.skipIf(!isLanguageAvailable(language))('with the grammar loaded', () => {
         const result = useFixture(`chain-spellings-${language}`, files, {}, 180_000);
         for (const { language, source, member, targets, drops } of rows) {
-          it(`${language}: ${member} called from ${source} reaches ${JSON.stringify(targets)} with drops ${JSON.stringify(drops)}`, () => {
-            const reached = getRelationships(result(), 'CALLS')
-              .filter((edge) => edge.source === source && edge.target === member)
-              .map((edge) => edge.rel.targetId)
-              .sort();
-            expect(reached).toEqual(targets);
+          register({
+            title: `${language}: ${member} called from ${source} reaches ${JSON.stringify(targets)} with drops ${JSON.stringify(drops)}`,
+            run() {
+              const reached = getRelationships(result(), 'CALLS')
+                .filter((edge) => edge.source === source && edge.target === member)
+                .map((edge) => edge.rel.targetId)
+                .sort(compareCodeUnits);
+              expect(reached).toEqual(targets);
 
-            const definitions = definitionsNamed(result(), source);
-            expect(definitions).toHaveLength(1);
-            const [definition] = definitions;
-            const dropped = getResolutionOutcomes(result())
-              .filter((outcome) => outcome.kind === 'suppressed')
-              .filter(
-                (outcome) =>
-                  outcome.reason === 'receiver-unresolved' &&
-                  outcome.siteKind === 'call' &&
-                  outcome.name === member &&
-                  outcome.filePath === definition.filePath &&
-                  outcome.range.startLine >= definition.firstLine &&
-                  outcome.range.startLine <= definition.lastLine,
-              )
-              .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}`)
-              .sort();
-            expect(dropped).toEqual(drops);
+              const definitions = definitionsNamed(result(), source);
+              expect(definitions).toHaveLength(1);
+              const [definition] = definitions;
+              const dropped = getResolutionOutcomes(result())
+                .filter((outcome) => outcome.kind === 'suppressed')
+                .filter(
+                  (outcome) =>
+                    outcome.reason === 'receiver-unresolved' &&
+                    outcome.siteKind === 'call' &&
+                    outcome.name === member &&
+                    outcome.filePath === definition.filePath &&
+                    outcome.range.startLine >= definition.firstLine &&
+                    outcome.range.startLine <= definition.lastLine,
+                )
+                .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}`)
+                .sort(compareCodeUnits);
+              expect(dropped).toEqual(drops);
+            },
           });
         }
       });

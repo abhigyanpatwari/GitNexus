@@ -1678,7 +1678,7 @@ const CASES: readonly LanguageCase[] = [
   },
 ];
 
-registerInferredFields(matrixApi, CASES);
+registerInferredFields({ ...matrixApi, register: ({ title, run }) => it(title, run) }, CASES);
 
 // The Dart pattern rows above were written to cover a FAMILY, not the handful
 // of shapes a bug report carried — because an incomplete enumeration of binder

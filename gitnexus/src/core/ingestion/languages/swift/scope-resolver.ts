@@ -331,14 +331,19 @@ function populateSwiftExtensionOwners(
     ctx?.resolutionConfig,
     typePlacements(parsedFiles, ctx?.fileContents),
   );
+  const { visibleNominalAccess } = swiftNominalAccess(
+    parsedFiles,
+    swiftPackageRoots(ctx?.fileContents.keys() ?? []),
+    ctx?.resolutionConfig,
+  );
   for (const files of filesByTarget.values()) {
-    stampSwiftExtensionOwnersInTarget(files, { writtenOwner });
+    stampSwiftExtensionOwnersInTarget(files, { writtenOwner, visibleNominalAccess });
   }
   stampSwiftExtensionSubscriptsFromImports(
     parsedFiles,
     ctx?.resolutionConfig,
     writtenOwner,
-    swiftPackageRoots(ctx?.fileContents.keys() ?? []),
+    visibleNominalAccess,
   );
 }
 
@@ -349,6 +354,8 @@ interface StampOptions {
   readonly subscriptsOnly?: boolean;
   /** The owner table for one file; default one table for all `parsedFiles`. */
   readonly visibleOwners?: (parsed: ParsedFile) => OwnersByName;
+  /** A sibling's private type must not preempt a visible imported owner. */
+  readonly visibleNominalAccess?: ReturnType<typeof swiftNominalAccess>['visibleNominalAccess'];
   /** Narrows a subscript's owner by the extension's written name. */
   readonly writtenOwner?: SwiftWrittenOwner;
 }
@@ -375,7 +382,10 @@ function stampSwiftExtensionOwnersInTarget(
         scope,
         visibleOwners ? owners : undefined,
       );
-      for (const def of members) stampExtensionOwner(def, owners, accepts);
+      const visibleOwner = (candidate: SymbolDefinition) =>
+        options.visibleNominalAccess?.(candidate, parsed) !== false &&
+        accepts?.(candidate) !== false;
+      for (const def of members) stampExtensionOwner(def, owners, visibleOwner);
     }
   }
 }
@@ -464,14 +474,13 @@ function stampSwiftExtensionSubscriptsFromImports(
   parsedFiles: readonly ParsedFile[],
   resolutionConfig: unknown,
   writtenOwner: SwiftWrittenOwner,
-  roots: ReadonlySet<string>,
+  visibleNominalAccess: ReturnType<typeof swiftNominalAccess>['visibleNominalAccess'],
 ): void {
   const typeDefs = parsedFiles.flatMap((parsed) =>
     parsed.localDefs.filter((def) => isClassLike(def.type) && def.qualifiedName !== undefined),
   );
   if (typeDefs.length === 0) return;
   const canSee = swiftTypeVisibility(parsedFiles, resolutionConfig, { exactImports: true });
-  const { visibleNominalAccess } = swiftNominalAccess(parsedFiles, roots, resolutionConfig);
   stampSwiftExtensionOwnersInTarget(parsedFiles, {
     subscriptsOnly: true,
     visibleOwners: (parsed) =>

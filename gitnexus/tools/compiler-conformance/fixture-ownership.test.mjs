@@ -391,6 +391,8 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['java', 'A.java', 'class A {}'],
     ['go', 'a.go', 'package main'],
     ['typescript', 'a.cts', 'const obj = { key() {} };'],
+    ['typescript', 'effects.ts', "import './polyfill';"],
+    ['typescript', 'compact.mts', 'import"./polyfill";'],
     ['typescript', 'a.mts', 'export function f() {}'],
     ['typescript', 'a.tsx', 'const App = () => <div/>;'],
     ['c', 'a.c', 'int main(void) {}'],

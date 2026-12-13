@@ -45,7 +45,7 @@ function saveTargets(result: PipelineResult, caller: string): string[] {
 }
 
 export function registerFieldDispatch(
-  { describe, it, expect, useFixture }: ResolutionTests,
+  { describe, register, expect, useFixture }: ResolutionTests,
   FIXTURES: readonly Fixture[],
   checkRedeclaredField?: (result: () => PipelineResult) => void,
 ) {
@@ -58,12 +58,18 @@ export function registerFieldDispatch(
 
     describe(`${fixture.language} interface dispatch through a field receiver (#2834)`, () => {
       const result = useFixture('field-dispatch-counts', fixture.files, {}, 120000);
-      it('reaches the declaration and every implementor, with the expected edge count', () => {
-        expect(saveTargets(result(), fieldCaller)).toEqual(expected);
+      register({
+        title: 'reaches the declaration and every implementor, with the expected edge count',
+        run() {
+          expect(saveTargets(result(), fieldCaller)).toEqual(expected);
+        },
       });
 
-      it('gives the parameter receiver the same edges as the field receiver', () => {
-        expect(saveTargets(result(), paramCaller)).toEqual(saveTargets(result(), fieldCaller));
+      register({
+        title: 'gives the parameter receiver the same edges as the field receiver',
+        run() {
+          expect(saveTargets(result(), paramCaller)).toEqual(saveTargets(result(), fieldCaller));
+        },
       });
 
       checkRedeclaredField?.(result);

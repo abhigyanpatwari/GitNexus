@@ -33,4 +33,5 @@ const FIXTURES: Fixture[] = [
   },
 ];
 
-registerFieldDispatch(matrixApi, FIXTURES);
+const { it } = matrixApi;
+registerFieldDispatch({ ...matrixApi, register: ({ title, run }) => it(title, run) }, FIXTURES);

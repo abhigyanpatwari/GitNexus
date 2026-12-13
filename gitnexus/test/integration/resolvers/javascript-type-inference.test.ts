@@ -26,7 +26,7 @@ describe('JavaScript constructor-inferred type resolution', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
     const saveMethods = getNodesByLabel(result, 'Method').filter((m) => m === 'save');
-    expect(saveMethods.length).toBe(2);
+    expect(saveMethods).toHaveLength(2);
   });
 
   it('resolves user.save() to src/user.js via constructor-inferred type', () => {
@@ -46,7 +46,7 @@ describe('JavaScript constructor-inferred type resolution', () => {
   it('emits exactly 2 save() CALLS edges (one per receiver type)', () => {
     const calls = getRelationships(result, 'CALLS');
     const saveCalls = calls.filter((c) => c.target === 'save');
-    expect(saveCalls.length).toBe(2);
+    expect(saveCalls).toHaveLength(2);
   });
 });
 

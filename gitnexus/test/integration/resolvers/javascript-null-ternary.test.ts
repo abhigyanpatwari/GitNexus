@@ -27,4 +27,9 @@ export function shadowedUndefined(c, undefined) {
 export function twoValueArms(c) { const s = c ? new Svc() : new Other(); s.ping(); }
 `;
 
-registerNullTernaryCases(matrixApi, 'JavaScript', { 'svc.js': JS_CLASSES, 'use.js': JS_USE });
+const { it } = matrixApi;
+registerNullTernaryCases(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  'JavaScript',
+  { 'svc.js': JS_CLASSES, 'use.js': JS_USE },
+);

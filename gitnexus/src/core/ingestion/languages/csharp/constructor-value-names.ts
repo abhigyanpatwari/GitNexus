@@ -46,6 +46,17 @@ export function declaredValueMembers(
   return members.get(owner.nodeId + '\0' + canonicalName(name)) ?? [];
 }
 
+/** Prefer an exact empty parameter list over a list filled with defaults.
+ * Two default-only overloads are ambiguous, even at different arities. */
+export function zeroArgumentOverload<
+  T extends Pick<SymbolDefinition, 'parameterCount' | 'requiredParameterCount'>,
+>(candidates: readonly T[]): T | undefined {
+  const exact = candidates.filter((candidate) => candidate.parameterCount === 0);
+  if (exact.length) return exact.length === 1 ? exact[0] : undefined;
+  const optional = candidates.filter((candidate) => candidate.requiredParameterCount === 0);
+  return optional.length === 1 ? optional[0] : undefined;
+}
+
 /** Read a source method result only after proving the matching argument list. */
 export function declaredValueType(
   def: SymbolDefinition,
@@ -53,7 +64,7 @@ export function declaredValueType(
 ): string | undefined {
   if (lookup.kind === 'call') {
     if (def.type !== 'Method' || def.typeParameters?.length) return undefined;
-    if (!lookup.fallbackType) return def.parameterCount === 0 ? def.returnType : undefined;
+    if (!lookup.fallbackType) return zeroArgumentOverload([def])?.returnType;
     const params = def.declaredParameterTypes ?? def.parameterTypes;
     const input = lookup.inputType;
     return input &&

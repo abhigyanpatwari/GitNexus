@@ -147,14 +147,12 @@ it('binds a := range variable in the loop, not in the enclosing function', async
   )
     .filter(({ target }) => target === 'Save')
     .map(({ source: caller, rel }) => [caller, rel.targetId]);
-  assert.deepEqual(
-    calls.sort(([a], [b]) => compareCodeUnits(a, b)),
-    [
-      ['nested', 'Method:main.go:User.Save#0'],
-      ['nestedMap', 'Method:main.go:User.Save#0'],
-      ['plainValue', 'Method:main.go:User.Save#0'],
-      ['shadowOnly', 'Method:main.go:User.Save#0'],
-      ['shadowedByKey', 'Method:main.go:User.Save#0'],
-    ],
-  );
+  calls.sort(([a], [b]) => compareCodeUnits(a, b));
+  assert.deepEqual(calls, [
+    ['nested', 'Method:main.go:User.Save#0'],
+    ['nestedMap', 'Method:main.go:User.Save#0'],
+    ['plainValue', 'Method:main.go:User.Save#0'],
+    ['shadowOnly', 'Method:main.go:User.Save#0'],
+    ['shadowedByKey', 'Method:main.go:User.Save#0'],
+  ]);
 });

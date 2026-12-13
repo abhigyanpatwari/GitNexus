@@ -53,4 +53,9 @@ void explicitTypeArgs(Service* svc) {
   },
 ];
 
-registerReceiverChains(matrixApi, CASES, isLanguageAvailable);
+const { it } = matrixApi;
+registerReceiverChains(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  CASES,
+  isLanguageAvailable,
+);

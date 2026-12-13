@@ -138,6 +138,19 @@
     "edges": 12
   },
   {
+    "project": "csharp-optional-factory-results",
+    "families": ["Box"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-null-overload-order",
+    "families": ["Read", "First", "Second", "Third"],
+    "sites": 4,
+    "edges": 3,
+    "diagnostics": ["CS0121"]
+  },
+  {
     "project": "csharp-rejections",
     "families": ["Stamp", "Read", "Inspect", "Numeric"],
     "sites": 5,

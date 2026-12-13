@@ -276,10 +276,24 @@ function frameworkArgumentFit(arg: ExtensionArgument, target: string, ctx: CallC
     return 'yes';
   const callerFile = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
   const declarationFile = ctx.scopes.scopeTree.getScope(ctx.declaration)?.filePath;
+  const names = invocationTypeNames(ctx.scopes);
+  if (
+    arg.type === 'null' &&
+    declarationFile &&
+    names?.frameworkExceptionConversion(
+      target,
+      declarationFile,
+      ctx.declaration,
+      target,
+      declarationFile,
+      ctx.declaration,
+    )
+  )
+    return 'yes';
   if (
     callerFile &&
     declarationFile &&
-    invocationTypeNames(ctx.scopes)?.frameworkExceptionConversion(
+    names?.frameworkExceptionConversion(
       arg.type,
       callerFile,
       ctx.caller,

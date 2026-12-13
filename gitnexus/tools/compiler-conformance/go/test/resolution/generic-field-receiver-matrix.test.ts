@@ -112,4 +112,5 @@ func (s ControlSvc) RunPlainControl() { s.plain.Ping() }
   },
 ];
 
-registerGenericFields(matrixApi, CASES);
+const { it } = matrixApi;
+registerGenericFields({ ...matrixApi, register: ({ title, run }) => it(title, run) }, CASES);

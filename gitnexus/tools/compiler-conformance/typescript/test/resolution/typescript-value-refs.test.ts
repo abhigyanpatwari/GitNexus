@@ -786,4 +786,7 @@ export function insideJs() { const box = {}; (box).runJs = jsOne; box.runJs = js
   });
 });
 
-registerReceiverAllocations({ describe, it, expect, useFixture }, 'ts');
+registerReceiverAllocations(
+  { describe, expect, useFixture, register: ({ title, run }) => it(title, run) },
+  'ts',
+);

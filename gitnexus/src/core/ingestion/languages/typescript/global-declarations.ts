@@ -658,7 +658,10 @@ export function indexEmbeddedProjectOptions(
   possibleEmbeddedArrayExtensions.set(indexes.scopeTree, affected);
   const permissive = new Set<string>();
   for (const file of files) {
-    const projects = visiblePrograms(projectOf(file), membership?.get(file), standalone);
+    // Vue also supplies imported context files excluded by noResolve.
+    const members = membership?.get(file);
+    if (membership && !members) continue;
+    const projects = visiblePrograms(projectOf(file), members, standalone);
     if (projects.some((project) => augmented.has(project))) affected.add(file.filePath);
     if (projects.some(acceptsImplicitAny)) permissive.add(file.filePath);
   }

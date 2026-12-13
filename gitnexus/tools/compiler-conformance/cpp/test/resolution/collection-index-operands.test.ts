@@ -154,8 +154,15 @@ int specializedRead(std::vector<Declared> xs) { return xs[0].items["key"].score;
   },
 ];
 
+const { it } = matrixApi;
 registerCollectionCases(
-  matrixApi,
+  {
+    ...matrixApi,
+    register({ title, run, skip }) {
+      if (skip) it.skipIf(true)(title, run);
+      else it(title, run);
+    },
+  },
   cases,
   [
     {

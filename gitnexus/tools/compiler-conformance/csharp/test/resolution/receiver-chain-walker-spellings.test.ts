@@ -121,4 +121,9 @@ const CASES: readonly LanguageCase[] = [
   },
 ];
 
-registerReceiverChains(matrixApi, CASES, isLanguageAvailable);
+const { it } = matrixApi;
+registerReceiverChains(
+  { ...matrixApi, register: ({ title, run }) => it(title, run) },
+  CASES,
+  isLanguageAvailable,
+);
