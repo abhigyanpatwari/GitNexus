@@ -446,6 +446,29 @@ Only one process should open a repo's `.gitnexus/lbug` store at a time. If MCP a
 
 If the error text is `"Only one write transaction at a time is allowed in the system."` instead of a lock/busy message, it's the same underlying conflict — our retry matcher (`isDbBusyError` in `src/core/lbug/lbug-config.ts`) recognizes this exact string and auto-retries it. The fix if it still surfaces after retries is the same: stop the overlapping process.
 
+### Analysis stalls after COPY
+
+The last logged `COPY` can finish before the stall. LadybugDB also builds a
+string index for the full-text search (FTS) dictionary. On affected builds,
+non-ASCII terms can trigger a [native deadlock](https://github.com/LadybugDB/ladybug/issues/1669)
+at either step. Use a GitNexus build containing [#4066](https://github.com/abhigyanpatwari/GitNexus/pull/4066),
+which uses one execution thread for node imports and FTS builds.
+
+If the stall recurs, capture the last progress line and a stack sample of the
+analyzer child. On macOS, use **Sample Process** in Activity Monitor. Confirm
+that both processes have exited before retrying. Keep the original index.
+
+In a separate shell, set `GITNEXUS_HOME` and `GITNEXUS_STORAGE_PATH` to two
+new empty directories outside the repository to isolate the registry and
+index. Run `gitnexus analyze --index-only --verbose` from the repository root.
+
+- If progress stops at `FTS: creating File.file_fts` before `FTS: ready File.file_fts`,
+  investigate the File index. For comparison, point `GITNEXUS_STORAGE_PATH` at
+  another empty directory and add `--skip-fts`. That run omits keyword search.
+- If the normal build finishes, check `index.capabilities.fts.status` for
+  `available` in `gitnexus status --repo . --json`. Run `gitnexus query "knownTerm" --repo .`
+  with a term from your project and the same storage path to verify the index reopens.
+
 ---
 
 ## File acquisition/reclaim guard recovery
