@@ -82,8 +82,9 @@
   {
     "project": "csharp-enum-cast",
     "families": ["Pick"],
-    "sites": 3,
-    "edges": 3
+    "sites": 9,
+    "edges": 7,
+    "diagnostics": ["CS1503", "CS1503"]
   },
   {
     "project": "csharp-char-constant",

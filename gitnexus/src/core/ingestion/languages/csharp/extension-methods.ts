@@ -74,14 +74,10 @@ import {
   isClosedPredefined,
   nullableConversionRank,
 } from './conversion-rank.js';
-import { ordinaryArgumentRefusal } from './ordinary-arguments.js';
+import { ordinaryArgumentRefusal, ordinaryArguments } from './ordinary-arguments.js';
 import { csharpVariadicOverloads } from './variadic-overloads.js';
 import { frameworkListRank, integerToken } from './conversion-shapes.js';
-import {
-  hasBuiltinParameterIdentity,
-  isNativeInteger,
-  nativeArgumentShape,
-} from './native-integers.js';
+import { hasBuiltinParameterIdentity, nativeArgumentShape } from './native-integers.js';
 
 /** Cost of a declared conversion. An unknown user conversion or a constant
  * conversion that depends on a missing value cannot decide an overload. */
@@ -107,7 +103,8 @@ export function csharpConversionRank(
       paramType,
       hasBuiltinParameterIdentity(argType.slice(0, -1), literal),
     );
-  if (!isClosedPredefined(argType) || isNativeInteger(argType)) return undefined;
+  if (!isClosedPredefined(argType) || !hasBuiltinParameterIdentity(argType, literal))
+    return undefined;
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;
   return numericRank(argType, target, literal);
@@ -707,7 +704,7 @@ function singleArgumentWinner(
   const args = extensionArguments(scopes, file, site);
   if (args?.length !== 1 || args[0].mode || args[0].name || invocationTypeArguments(scopes, site))
     return;
-  const [argument] = actualArguments(args, site.inScope, scopes);
+  const [argument] = ordinaryArguments(args, site.inScope, scopes);
   const shape = argument.evidence?.builtinNative && nativeArgumentShape(argument.type);
   if (shape) return nativeArgumentWinner(owner, methods, site, scopes, argument.type, shape);
   if (isArrayType(argument.type))

@@ -26,6 +26,16 @@ describe('C# constant-expression conversions', () => {
     const one = { ...unknown, cv: 'const', integer: '1' } as const;
     expect(csharpConversionRank(from, to, one, formal)).toBeLessThan(Infinity);
   });
+  it.each([
+    ['nint', 'System.IntPtr', 'long'],
+    ['nuint', 'System.UIntPtr', 'ulong'],
+  ])('requires a builtin identity before widening %s', (name, base, target) => {
+    const shape = { base, cv: 'none', indirection: 'value', pointerDepth: 0 } as const;
+    expect(csharpConversionRank(name, target, shape)).toBe(1);
+    expect(csharpConversionRank(name, target, { ...shape, base: name })).toBeUndefined();
+    expect(csharpConversionRank(name, target)).toBeUndefined();
+  });
+
   it('rejects negative constants for unsigned targets', () => {
     const literal = {
       base: 'int',

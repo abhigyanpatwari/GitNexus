@@ -14,6 +14,11 @@
     "edges": 2,
     "declarations": 3
   },
+  "rust-generic-trait": {
+    "path": "compiler-conformance/rust-generic-trait",
+    "edges": 8,
+    "declarations": 14
+  },
   "rust-method-chain": {
     "path": "compiler-conformance/rust-method-chain",
     "edges": 2,

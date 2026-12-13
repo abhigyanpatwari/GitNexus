@@ -539,12 +539,12 @@ function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
     if (path.startsWith('crate::')) return syntheticCapture(tag, node, path);
     return nodeToCapture(tag, node.childForFieldName('name') ?? node);
   }
-  if (
-    node.type === 'scoped_identifier' &&
-    (tag === '@reference.qualified-name' || tag === '@type-binding.type')
-  ) {
-    // Type arguments specialize the owner, leaving its declaration and member
-    // unchanged. Their AST boundaries also handle nested paths and const expressions.
+  if (node.type === 'scoped_identifier' && tag === '@reference.qualified-name') {
+    // Trait::<T>::read can select a different impl from Trait::<U>::read.
+    return rustTypeListCapture(tag, node);
+  }
+  if (node.type === 'scoped_identifier' && tag === '@type-binding.type') {
+    // A type binding still names the owner declaration without its arguments.
     const path = node.childForFieldName('path');
     const owner = path?.type === 'generic_type' ? path.childForFieldName('type') : undefined;
     const name = node.childForFieldName('name');

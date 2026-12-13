@@ -66,6 +66,17 @@ function argumentEvidence(arg: ExtensionArgument, ctx: Caller): ExtensionArgumen
   return { ...arg, type: evidence.type, integer: evidence.integer };
 }
 
+/** Applicability and overload ranking need the same declaration-site proof
+ * for contextual keywords in casts and variable declarations. */
+export function ordinaryArguments(
+  inputs: readonly ExtensionArgument[],
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): ExtensionArgument[] {
+  const ctx = { caller, scopes };
+  return actualArguments(inputs, caller, scopes).map((arg) => argumentEvidence(arg, ctx));
+}
+
 function nullableKind(kind: ArgumentKind | undefined): ArgumentKind | undefined {
   if (kind === 'value') return 'nullable-value';
   return kind === 'reference' ? kind : undefined;
@@ -219,9 +230,7 @@ export function ordinaryArgumentRefusal(
   const inputs = site.arity === 0 ? [] : extensionArguments(scopes, path, site);
   if (!inputs) return undefined;
   const ctx = { caller: site.inScope, scopes };
-  const args = actualArguments(inputs, site.inScope, scopes).map((arg) =>
-    argumentEvidence(arg, ctx),
-  );
+  const args = ordinaryArguments(inputs, site.inScope, scopes);
   const receiver = constructedMemberReceiver(owner, site, scopes);
   if (receiver === null)
     return { kind: 'unknown', detail: 'csharp-constructed-receiver-unresolved', candidateIds: [] };

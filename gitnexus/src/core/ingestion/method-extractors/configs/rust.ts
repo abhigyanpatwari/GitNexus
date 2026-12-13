@@ -23,6 +23,46 @@ function extractRustMethodName(node: SyntaxNode): string | undefined {
   return nameNode?.text;
 }
 
+const implCollisions = new WeakMap<SyntaxNode['tree'], ReadonlySet<number>>();
+
+/** Separate impl blocks can define the same method for a single receiver.
+ * A per-block overload list cannot see the other declaration in that file. */
+function collidingImplMethods(root: SyntaxNode): ReadonlySet<number> {
+  const first = new Map<string, number>();
+  const collisions = new Set<number>();
+  for (const impl of root.descendantsOfType('impl_item')) {
+    const owner = impl.childForFieldName('type');
+    const body = impl.childForFieldName('body');
+    if (!owner || !body) continue;
+    for (const method of body.namedChildren) {
+      if (method.type !== 'function_item') continue;
+      const name = extractRustMethodName(method);
+      if (!name) continue;
+      const arity = extractRustParameters(method).length;
+      const key = owner.text + '\0' + name + '\0' + arity;
+      const previous = first.get(key);
+      if (previous === undefined) first.set(key, method.id);
+      else {
+        collisions.add(previous);
+        collisions.add(method.id);
+      }
+    }
+  }
+  return collisions;
+}
+
+function rustImplMethodSuffix(node: SyntaxNode, arity: number): string | undefined {
+  if (node.parent?.parent?.type !== 'impl_item') return;
+  let collisions = implCollisions.get(node.tree);
+  if (!collisions) {
+    collisions = collidingImplMethods(node.tree.rootNode);
+    implCollisions.set(node.tree, collisions);
+  }
+  if (!collisions.has(node.id)) return;
+  const { row, column } = node.startPosition;
+  return `#${arity}~impl:${row}:${column}`;
+}
+
 /**
  * Extract return type from the `return_type` field.
  * tree-sitter-rust puts the return type (after `->`) as the `return_type` field.
@@ -177,6 +217,7 @@ export const rustMethodConfig: MethodExtractionConfig = {
   },
 
   extractName: extractRustMethodName,
+  extractGraphIdSuffix: rustImplMethodSuffix,
   extractReturnType: extractRustReturnType,
   extractParameters: extractRustParameters,
   extractVisibility: extractRustVisibility,

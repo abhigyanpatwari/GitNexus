@@ -793,6 +793,30 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     }
   });
 
+  it('keeps C++23 size literals exact and width-dependent arithmetic unresolved', () => {
+    const file = 'size-conditions.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Signed { explicit(50000z > 0) operator int() const; };
+      struct False { explicit(50000Z == 0) operator int() const; };
+      struct Unsigned { explicit(70000uz > 0) operator int() const; };
+      struct Hex { explicit(0x10000z == 65536) operator int() const; };
+      struct Upper { explicit(0xffff'ffff'ffff'ffffuZ > 0) operator int() const; };
+      struct Width { explicit(0xffff'ffffuZ + 1uz != 0) operator int() const; };
+      struct Oversized { explicit(18446744073709551616uz != 0) operator int() const; };
+      `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    for (const name of ['Signed', 'Unsigned', 'Hex', 'Upper']) {
+      expect(facts.get(name)?.explicitConversionsOnly, name).toBe(true);
+    }
+    expect(facts.get('False')?.arithmeticConversion).toBe(true);
+    for (const name of ['Width', 'Oversized']) {
+      expect(facts.get(name)?.conditionalExplicit, name).toBe(true);
+    }
+  });
+
   it('keeps conditional operators that could add a different accessible conversion', () => {
     const file = 'conditional-family.cpp';
     emitCppScopeCaptures(

@@ -76,10 +76,9 @@ export interface ConversionRankFn {
     paramTypeClass?: ParameterTypeClass,
   ): number | undefined;
   /**
-   * When true, an unknown (`''`) argument is not an any-match: if candidates
-   * declare different parameter types in its slot, that argument may decide
-   * which overload applies, so narrowing only drops candidates a known
-   * argument rules out and does not pick one by the remaining slots.
+   * When true, an unknown (`''`) argument cannot prove applicability.
+   * Narrowing only drops candidates a known argument rules out and
+   * does not pick one by the remaining slots.
    * Eliminating competitors also cannot prove an unranked conversion
    * applicable on the sole survivor.
    */
@@ -334,7 +333,7 @@ function excludeIncompatible(
     const params = rankedParameterTypes(d, rankFn);
     return argTypes.every((argType, index) => {
       const paramType = params && parameterTypeAt(params, index);
-      // A missing argument in a divergent slot still needs proof, even
+      // A missing argument still needs proof, even
       // after a different slot has ruled out every other declaration.
       if (!paramType || argType === '') {
         unresolved.add(d);
@@ -464,8 +463,8 @@ function candidatesByArgumentTypes(
   const rank = hookCtx?.conversionRankFn;
   if (
     rank?.unknownArgumentsAreOpaque &&
-    candidates.length > 1 &&
-    hasDivergentUnknownSlot(candidates, argTypes, rank)
+    (argTypes.includes('') ||
+      (candidates.length > 1 && hasMissingParameterSlot(candidates, argTypes, rank)))
   ) {
     return excludeIncompatible(candidates, argTypes, rank, hookCtx?.argumentTypeClasses);
   }
@@ -667,16 +666,20 @@ function conversionRanks(
   for (const [i, arg] of argTypes.entries()) {
     const param = parameterTypeAt(params, i);
     if (param === undefined) return undefined;
-    const rank =
-      arg === ''
-        ? 0
-        : conversionSlotRank(
-            rankFn,
-            arg,
-            param,
-            argClasses?.[i],
-            parameterTypeClassAt(def.parameterTypeClasses, i),
-          );
+    // Providers with opaque unknowns take the excludeIncompatible path
+    // before either spelling matches or conversion ranking. For other
+    // providers a wildcard contributes the same cost to every candidate.
+    if (arg === '') {
+      ranks.push(0);
+      continue;
+    }
+    const rank = conversionSlotRank(
+      rankFn,
+      arg,
+      param,
+      argClasses?.[i],
+      parameterTypeClassAt(def.parameterTypeClasses, i),
+    );
     if (rank === Infinity) return undefined;
     ranks.push(rank);
   }

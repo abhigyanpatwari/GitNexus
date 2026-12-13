@@ -34,6 +34,7 @@ import { rustReceiverBinding, rustWildcardCollisionNamespaces } from './simple-h
 import { rustModuleLocations } from './module-tree.js';
 import { rustInlineScopePath } from './import-target.js';
 import { canonicalRustIdent } from './visibility.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import {
@@ -101,6 +102,31 @@ function addImplEntry(
 interface TraitImplementation {
   readonly structDef: SymbolDefinition;
   readonly traitDef: SymbolDefinition;
+  readonly argumentKey?: string;
+}
+
+/** Compare trait arguments in their own scopes. A nominal type must resolve
+ * to the same declaration. Never erase nested applications to a bare name. */
+function traitArgumentKey(
+  args: readonly string[] | undefined,
+  lookup: QualifiedLookup,
+): string | undefined {
+  if (!args?.length) return;
+  const identities: string[] = [];
+  for (const arg of args) {
+    if (arg.includes('<') || arg === '_') return;
+    const owner = resolveUfcsTypeOwner(arg, lookup);
+    if (owner) identities.push(owner.nodeId);
+    else {
+      if (!/^(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)$/u.test(arg)) return;
+      const claim = lookupRustNameClaim(lookup.site.inScope, arg, lookup.scopes, {
+        purpose: 'type',
+      });
+      if (claim.status !== 'absent') return;
+      identities.push(arg);
+    }
+  }
+  return identities.join('\0');
 }
 
 /** The heritage anchor retains only the final identifier. The method's
@@ -130,14 +156,19 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
     const traitDef = site.rawQualifiedName
       ? resolveUfcsTypeOwner(site.rawQualifiedName, declaration)
       : findClassBindingInScope(site.inScope, site.name, scopes);
-    if (structDef && traitDef) implementations.set(site.inScope, { structDef, traitDef });
+    if (structDef && traitDef)
+      implementations.set(site.inScope, {
+        structDef,
+        traitDef,
+        argumentKey: traitArgumentKey(site.typeArguments, declaration),
+      });
   }
   return implementations;
 }
 
 function indexImplMethods(
   scope: Scope,
-  { structDef, traitDef }: TraitImplementation,
+  { structDef, traitDef, argumentKey }: TraitImplementation,
   facts: TraitImplMaps,
 ): void {
   // Both kinds of impl item bind the owner type. Only a receiver method
@@ -148,7 +179,9 @@ function indexImplMethods(
     const name = canonicalRustIdent(tailSegment(method.qualifiedName));
     if (!name) continue;
     const traitMethod = traitDef.nodeId + '\0' + name;
-    addImplEntry(facts.ufcsImpls, structDef.nodeId + '\0' + traitMethod, method);
+    const key = structDef.nodeId + '\0' + traitMethod;
+    addImplEntry(facts.ufcsImpls, key, method);
+    if (argumentKey) addImplEntry(facts.ufcsImpls, key + '\0' + argumentKey, method);
     facts.traitImpls.add(traitMethod);
     if (receiver) facts.receiverMethods.add(method);
   }
@@ -370,10 +403,19 @@ function uniqueTraitImpl(
   facts: TraitImplMaps,
   receiver: SymbolDefinition | undefined,
   trait: SymbolDefinition | undefined,
-  name: string,
+  lookup: QualifiedLookup,
+  writtenTrait: string,
 ): SymbolDefinition | undefined {
   if (!receiver || !trait) return undefined;
-  const matches = facts.ufcsImpls.get(`${receiver.nodeId}\0${trait.nodeId}\0${name}`);
+  const name = canonicalRustIdent(lookup.site.name);
+  let key = `${receiver.nodeId}\0${trait.nodeId}\0${name}`;
+  if (writtenTrait.includes('<')) {
+    // Never fall back to a unique implementation of a different instantiation.
+    const args = traitArgumentKey(typeApplicationArguments(writtenTrait), lookup);
+    if (!args) return;
+    key += '\0' + args;
+  }
+  const matches = facts.ufcsImpls.get(key);
   return matches?.length === 1 ? matches[0] : undefined;
 }
 
@@ -396,7 +438,8 @@ function resolveUfcsOrTraitImpl(
       facts,
       resolveUfcsTypeOwner(ufcs.receiver, lookup),
       resolveUfcsTypeOwner(ufcs.trait, lookup),
-      name,
+      lookup,
+      ufcs.trait,
     );
     if (!target) {
       claimType(scopes, site);
@@ -419,7 +462,13 @@ function resolveUfcsOrTraitImpl(
   // parameter cannot disambiguate two implementations of the trait.
   const type = site.argumentTypes?.[0];
   if (type && site.arity !== undefined) {
-    const target = uniqueTraitImpl(facts, resolveUfcsTypeOwner(type, lookup), owner, name);
+    const target = uniqueTraitImpl(
+      facts,
+      resolveUfcsTypeOwner(type, lookup),
+      owner,
+      lookup,
+      lookup.writtenOwner,
+    );
     if (target && facts.receiverMethods.has(target) && target.parameterCount === site.arity - 1)
       return target;
   }
@@ -446,19 +495,21 @@ export function resolveRustQualifiedFreeCall(
   // resolved it against a local module of the same name.
   if (raw.trimStart().startsWith('::')) return undefined;
 
+  const separator = raw.lastIndexOf('::');
+  if (separator < 0) return;
+  const writtenOwner = raw.slice(0, separator).trim();
   const index = moduleIndexFor(allFilePaths);
-  const lookup = { site, callerParsed, scopes, workspaceIndex, index };
+  const lookup = { site, callerParsed, scopes, workspaceIndex, index, writtenOwner };
   // Inside <Type as Trait> either side may contain its own :: separators.
-  if (raw.trimStart().startsWith('<')) {
-    const qualifier = raw.slice(0, raw.lastIndexOf('::')).trim();
-    return resolveUfcsOrTraitImpl(qualifier, lookup) ?? undefined;
-  }
-  const segments = raw
+  if (writtenOwner.startsWith('<'))
+    return resolveUfcsOrTraitImpl(writtenOwner, lookup) ?? undefined;
+  // A turbofish can contain module separators. Resolve the owner path
+  // separately and retain its arguments for trait implementation lookup.
+  const path = writtenOwner.endsWith('>') ? writtenOwner.split('<', 1)[0] : writtenOwner;
+  const qualifier = path
     .split('::')
     .map((s) => canonicalRustIdent(s.trim()))
     .filter((s) => s.length > 0);
-  // Everything before the callee name names modules, or a type (`Meters::new`).
-  const qualifier = segments.slice(0, -1);
   if (qualifier.length === 0) return undefined;
   if (qualifier.length === 1) {
     const resolved = resolveUfcsOrTraitImpl(qualifier[0]!, lookup);
@@ -516,6 +567,7 @@ export function resolveRustQualifiedFreeCall(
 
 interface QualifiedLookup {
   readonly site: QualifiedSite;
+  readonly writtenOwner: string;
   readonly callerParsed: RustCaller;
   readonly scopes: ScopeResolutionIndexes;
   readonly workspaceIndex: WorkspaceResolutionIndex;

@@ -5,9 +5,9 @@ const maximumInteger = 2n ** 63n - 1n;
 const maximumUnsigned = 2n ** 64n - 1n;
 
 function literalLimit(digits: string, suffix: string): bigint {
-  // The size suffix depends on the target. Other non-decimal literals
-  // can use unsigned long long even without an explicit unsigned suffix.
-  if (/z/i.test(suffix)) return 32767n;
+  // A well-formed size-suffixed literal has its written value. Its width
+  // matters for arithmetic that may wrap, handled by boundedArithmetic.
+  // Non-decimal spellings can select an unsigned type without a u suffix.
   return /u/i.test(suffix) || digits.startsWith('0') ? maximumUnsigned : maximumInteger;
 }
 

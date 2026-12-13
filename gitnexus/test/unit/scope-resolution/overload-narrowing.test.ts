@@ -84,6 +84,30 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     }
   });
 
+  it.each(['int', 'short'])('keeps a missing argument unresolved after matching %s', (known) => {
+    const rank = Object.assign((arg: string, param: string) => (arg === param ? 0 : 1), {
+      unknownArgumentsAreOpaque: true,
+      ranksDeclaredParameterTypes: true,
+    });
+    const candidate = {
+      ...prototype,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', 'Text'],
+    };
+    const hooks = { conversionRankFn: rank };
+    const args = [known, ''];
+    expect(narrowOverloads([candidate], 2, args, hooks)).toEqual({
+      candidates: [candidate],
+      unresolved: true,
+    });
+    expect(narrowOverloadCandidatesOrUnknown([candidate], 2, args, hooks)).toBeUndefined();
+    expect(narrowOverloadCandidatesOrUnknown([candidate], 2, [known, 'Text'], hooks)).toEqual([
+      candidate,
+    ]);
+    expect(narrowOverloadCandidatesOrUnknown([candidate], 2, args)).toEqual([candidate]);
+  });
+
   it('drops every incompatible overload even when another argument is opaque', () => {
     const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
       unknownArgumentsAreOpaque: true,

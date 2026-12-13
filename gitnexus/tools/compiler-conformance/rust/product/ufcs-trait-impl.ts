@@ -89,6 +89,17 @@ pub fn mixed_calls(x: &ItemB) -> i32 {
     Shared::shared(&Default::default());
     Shared::shared(x)
 }
+
+pub trait Decode<T> {
+    fn decode(&self) -> i32;
+}
+impl Decode<u8> for Input {
+    fn decode(&self) -> i32 { 7 }
+}
+pub fn matching(x: &Input) -> i32 { <Input as Decode<u8>>::decode(x) }
+pub fn wrong_argument(x: &Input) -> i32 { <Input as Decode<u16>>::decode(x) }
+pub fn unknown_argument(x: &Input) -> i32 { <Input as Decode<Missing>>::decode(x) }
+pub fn wrong_turbofish(x: &Input) -> i32 { Decode::<u16>::decode(x) }
 `;
 
 const ITEMS_SOURCE = `pub trait Alpha {
@@ -185,6 +196,13 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
     expect(callTargetsFrom('no_receiver')).toEqual([]);
     expect(callTargetsFrom('extra_argument')).toEqual([]);
     expect(callTargetsFrom('chosen_factory')).toEqual([`Function:${LIB_FILE}:Output.build#1`]);
+  });
+
+  it('does not fall back to a unique impl with a different trait argument', () => {
+    expect(callTargetsFrom('matching')).toEqual([`Function:${LIB_FILE}:Input.decode#0`]);
+    for (const caller of ['wrong_argument', 'unknown_argument', 'wrong_turbofish']) {
+      expect(callTargetsFrom(caller)).toEqual([]);
+    }
   });
 
   it('keeps receiver evidence local to each call in a block', () => {
