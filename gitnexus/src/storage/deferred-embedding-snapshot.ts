@@ -127,7 +127,13 @@ export async function captureDeferredSources(
         await copyVerifiedSource(original, target, fingerprint, relative);
       }
     }
-    for (const directory of directories) await syncEmbeddingJobDirectory(directory);
+    // Durability is child before parent: a nested directory entry must be
+    // flushed before the directory that names it, so a crash cannot publish a
+    // snapshot whose source tree was only partially synced.
+    const orderedDirectories = [...directories].sort(
+      (a, b) => b.split(path.sep).length - a.split(path.sep).length,
+    );
+    for (const directory of orderedDirectories) await syncEmbeddingJobDirectory(directory);
     await syncEmbeddingJobDirectory(staging);
     await fs.rename(staging, snapshot);
     await syncEmbeddingJobDirectory(slot);

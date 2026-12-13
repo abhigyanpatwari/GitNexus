@@ -153,6 +153,35 @@ describe('shared-store logical generations', () => {
     ).toBe(content);
   });
 
+  it('syncs captured source directories child before parent', async () => {
+    const relative = 'nested/deeper/source.ts';
+    const content = 'nested source fixture';
+    await fs.mkdir(path.dirname(path.join(repo, relative)), { recursive: true });
+    await fs.writeFile(path.join(repo, relative), content);
+    const fingerprint = createHash('sha256').update(content).digest('hex');
+    const embeddingJob = await import('../../src/storage/embedding-job.js');
+    const realSync = embeddingJob.syncEmbeddingJobDirectory;
+    const synced: string[] = [];
+    vi.spyOn(embeddingJob, 'syncEmbeddingJobDirectory').mockImplementation(async (directory) => {
+      synced.push(directory);
+      await realSync(directory);
+    });
+    const id = 'f'.repeat(32);
+    await captureDeferredSources(slot, id, metadata({ fileHashes: { [relative]: fingerprint } }), [
+      relative,
+    ]);
+    // Staging uses a random id, so assert the recorded order structurally:
+    // nested entries must be durable before `source`, which precedes staging.
+    expect(synced).toHaveLength(5);
+    const [deep, parent, source, staging] = synced;
+    expect(path.dirname(staging)).toBe(slot);
+    expect(path.basename(staging)).toMatch(/^embedding-snapshot\.[a-f0-9]{32}$/);
+    expect(source).toBe(path.join(staging, 'source'));
+    expect(parent).toBe(path.join(source, 'nested'));
+    expect(deep).toBe(path.join(parent, 'deeper'));
+    expect(synced[4]).toBe(slot);
+  });
+
   it('shares modern graph facts independently of logical IDs and separate vector work', () => {
     const a = modern({ stats: { embeddings: 0 } });
     const b = modern({
