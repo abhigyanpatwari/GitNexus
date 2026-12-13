@@ -643,6 +643,74 @@ interface OrderClient {
     ).toEqual(['GET /api/v1/orders']);
   });
 
+  it('uses the bound annotation name for Kotlin import aliases and cross-file client typealiases', async () => {
+    const files = {
+      [CLIENT]: `package clients
+import org.springframework.cloud.openfeign.FeignClient as Remote
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.GetMapping as Read
+import org.springframework.web.bind.annotation.RequestMapping as Base
+import org.springframework.web.service.annotation.HttpExchange as Service
+import org.springframework.web.service.annotation.PostExchange as Send
+import feign.RequestLine as Line
+import endpoints.Bridge
+import endpoints.Fetch
+
+@Remote(name = "cart", path = "/store")
+interface Cart {
+    @GetMapping("/known") fun known(): String
+    @Read("/items") fun items(): String
+}
+interface Native {
+    @Line("GET /native") fun load(): String
+}
+@Bridge(name = "orders", path = "/bridge")
+interface Other {
+    @Fetch(value = "PUT /line") fun save(): String
+}
+@Service("/api")
+interface Write {
+    @Send("/change") fun send(): String
+}
+@Remote(name = "bad") @Base("/mvc")
+interface Rejected {
+    @Line("GET /reject") fun ignored(): String
+}`,
+      'src/main/kotlin/endpoints/Types.kt': `package endpoints
+typealias Bridge = org.springframework.cloud.openfeign.FeignClient
+typealias Fetch = feign.RequestLine`,
+    };
+    expect(await consumers(files)).toEqual([
+      'GET /native',
+      'GET /store/items',
+      'GET /store/known',
+      'POST /api/change',
+      'PUT /bridge/line',
+    ]);
+    expect(await providers(files)).toEqual([]);
+  });
+
+  it('rejects an unreadable aliased client prefix and lookalikes from other packages', async () => {
+    const files = {
+      [CLIENT]: `package clients
+import org.springframework.cloud.openfeign.FeignClient as Remote
+import feign.RequestLine as Line
+import foreign.RequestLine as Trace
+import foreign.FeignClient as FeignClient
+
+@Remote(name = "bad", path = UNKNOWN)
+interface Unknown {
+    @Line("GET /hidden") fun bad(): String
+}
+@FeignClient(name = "decoy", path = "/foreign")
+interface Native {
+    @Trace("GET /trace") fun trace(): String
+    @Line(value = "GET /real") fun keep(): String
+}`,
+    };
+    expect(await consumers(files)).toEqual(['GET /real']);
+  });
+
   it('rejects a type-level MVC prefix on a Feign client whether constant or literal', async () => {
     const files = {
       [CONSTS]: CONSTS_SRC,

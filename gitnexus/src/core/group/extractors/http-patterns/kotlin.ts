@@ -527,9 +527,19 @@ function frameworkName(
   return written;
 }
 
-/** A query for an exact marker also checks its resolved name. */
-function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
-  return !node || frameworkName(node) === unquoteKotlinIdentifier(node.text);
+/** Match the canonical name after import and typealias resolution. */
+function denotesFramework(
+  node: Parser.SyntaxNode | undefined,
+  expected: 'RequestLine' | 'FeignClient' | 'HttpExchange',
+): boolean {
+  return !!node && frameworkName(node) === expected;
+}
+
+function kotlinMappingMethods(node: Parser.SyntaxNode): readonly string[] {
+  const name = frameworkName(node);
+  return name?.endsWith('Mapping')
+    ? springAnnotationHttpMethods(name, enclosingAnnotationText(node))
+    : [];
 }
 
 /** Whether `node` names Spring's class-level mapping annotation (or a registered alias of it). */
@@ -542,6 +552,8 @@ const isClassLevelMapping = (node: Parser.SyntaxNode): boolean =>
  * and abort the whole http-route-extractor module.
  */
 function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
+  // Match the last name of a qualified type exactly once. A Kotlin import alias or
+  // typealias can have any spelling, so check the bound name after the query.
   // ─── Provider: Spring class-level @RequestMapping prefix ──────────────
   // Two patterns mirror the Java plugin's positional vs named split:
   //   @RequestMapping("/api")          → value_argument has string_literal as its first named child
@@ -573,7 +585,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument . [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))
             (type_identifier) @cls) @class
@@ -586,7 +598,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -601,7 +613,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument . ${arrayOfArg('@prefix')})))))
             (type_identifier) @cls) @class
@@ -614,7 +626,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -629,68 +641,71 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   // Same dual-pattern positional/named approach. The Kotlin AST puts the
   // function name (`simple_identifier`) outside the `modifiers` subtree,
   // so we capture it from `function_declaration` directly.
-  const SPRING_METHOD_ROUTE_PATTERNS = compilePatterns({
-    name: 'kotlin-spring-method-route',
-    language,
-    patterns: [
-      {
-        meta: {},
-        query: `
+  const methodPathPatterns = (name: string, key: 'url' | 'path') =>
+    compilePatterns({
+      name,
+      language,
+      patterns: [
+        {
+          meta: {},
+          query: `
           (function_declaration
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument . [(string_literal) @path (collection_literal (string_literal) @path)])))))
             (simple_identifier) @method_name) @method
         `,
-      },
-      {
-        meta: {},
-        query: `
+        },
+        {
+          meta: {},
+          query: `
           (function_declaration
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
-                      (simple_identifier) @key (#match? @key "^(path|value)$")
+                      (simple_identifier) @key (#match? @key "^(${key}|value)$")
                       [(string_literal) @path (collection_literal (string_literal) @path)])))))
             (simple_identifier) @method_name) @method
         `,
-      },
-      {
-        meta: {},
-        query: `
+        },
+        {
+          meta: {},
+          query: `
           (function_declaration
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument . ${arrayOfArg('@path')})))))
             (simple_identifier) @method_name) @method
         `,
-      },
-      {
-        meta: {},
-        query: `
+        },
+        {
+          meta: {},
+          query: `
           (function_declaration
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
-                      (simple_identifier) @key (#match? @key "^(path|value)$")
+                      (simple_identifier) @key (#match? @key "^(${key}|value)$")
                       ${arrayOfArg('@path')})))))
             (simple_identifier) @method_name) @method
         `,
-      },
-    ],
-  } satisfies LanguagePatterns<Record<string, never>>);
+        },
+      ],
+    } satisfies LanguagePatterns<Record<string, never>>);
+
+  const SPRING_METHOD_ROUTE_PATTERNS = methodPathPatterns('kotlin-spring-method-route', 'path');
 
   // ─── Provider: constant-valued @RequestMapping / @(Get|...)Mapping ────
   // The literal patterns above pin the path node itself (`(string_literal) @path`),
@@ -717,7 +732,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments (value_argument) @arg))))
             (type_identifier) @cls) @class
         `,
@@ -736,27 +751,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments (value_argument) @arg))))
             (simple_identifier) @method_name) @method
-        `,
-      },
-    ],
-  } satisfies LanguagePatterns<Record<string, never>>);
-
-  const SPRING_CONST_FEIGN_PATH_PATTERNS = compilePatterns({
-    name: 'kotlin-spring-const-feign-path',
-    language,
-    patterns: [
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
-                  (value_arguments (value_argument) @arg))))) @class
         `,
       },
     ],
@@ -820,10 +817,10 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
    */
   const collectFeignUnfoldablePathClassIds = (tree: Parser.Tree): Set<number> => {
     const ids = new Set<number>();
-    for (const match of runCompiledPatterns(SPRING_CONST_FEIGN_PATH_PATTERNS, tree)) {
+    for (const match of runCompiledPatterns(SPRING_CONST_CLASS_PREFIX_PATTERNS, tree)) {
       const argNode = match.captures.arg;
       const classNode = match.captures.class;
-      if (!argNode || !classNode || !denotesFramework(match.captures.ann)) continue;
+      if (!argNode || !classNode || !denotesFramework(match.captures.ann, 'FeignClient')) continue;
       const expr = kotlinFeignPathArgumentExpression(argNode);
       if (!expr || classifyPathArgument(expr) !== 'unresolvable') continue;
       ids.add(classNode.id);
@@ -1022,7 +1019,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$")))))) @class
+                  (user_type (type_identifier) @ann .))))) @class
         `,
       },
       {
@@ -1032,7 +1029,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "path")
@@ -1046,7 +1043,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "path")
@@ -1060,83 +1057,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   // Declarative client interfaces proxied by HttpServiceProxyFactory (over
   // RestClient / WebClient / RestTemplate). The path lives in `url`/`value`
   // (named) or positionally. Always a consumer — no provider ambiguity.
-  const SPRING_EXCHANGE_PATTERNS = compilePatterns({
-    name: 'kotlin-spring-http-exchange',
-    language,
-    patterns: [
-      {
-        meta: {},
-        query: `
-          (function_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
-                  (value_arguments
-                    (value_argument . [(string_literal) @path (collection_literal (string_literal) @path)])))))
-            (simple_identifier) @method_name) @method
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (function_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
-                  (value_arguments
-                    (value_argument
-                      (simple_identifier) @key (#match? @key "^(url|value)$")
-                      [(string_literal) @path (collection_literal (string_literal) @path)])))))
-            (simple_identifier) @method_name) @method
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (function_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
-                  (value_arguments
-                    (value_argument . ${arrayOfArg('@path')})))))
-            (simple_identifier) @method_name) @method
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (function_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
-                  (value_arguments
-                    (value_argument
-                      (simple_identifier) @key (#match? @key "^(url|value)$")
-                      ${arrayOfArg('@path')})))))
-            (simple_identifier) @method_name) @method
-        `,
-      },
-    ],
-  } satisfies LanguagePatterns<Record<string, never>>);
-
-  // ─── Consumer: HTTP Interface type-level @HttpExchange(url) prefix ─────
-  const SPRING_HTTP_EXCHANGE_CLASS_PATTERNS = compilePatterns({
-    name: 'kotlin-spring-http-exchange-class',
-    language,
-    patterns: [
-      {
-        meta: {},
-        query: `(class_declaration
-        (modifiers (annotation (constructor_invocation
-          (user_type (type_identifier) @ann)
-          (value_arguments (value_argument) @arg))))) @class`,
-      },
-    ],
-  } satisfies LanguagePatterns<Record<string, never>>);
+  const SPRING_EXCHANGE_PATTERNS = methodPathPatterns('kotlin-spring-http-exchange', 'url');
 
   // ─── Consumer: OpenFeign native @RequestLine("VERB /path") ────────────
   // Two patterns mirror the positional vs named split. java.ts accepts the
@@ -1156,7 +1077,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?RequestLine\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument . (string_literal) @value)))))
             (simple_identifier) @method_name) @method
@@ -1169,7 +1090,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?RequestLine\`?$"))
+                  (user_type (type_identifier) @ann .)
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "value")
@@ -1323,10 +1244,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const pathNode = match.captures.path;
       const methodNode = match.captures.method;
       if (!annNode || !pathNode || !methodNode) continue;
-      const httpMethods = springAnnotationHttpMethods(
-        frameworkName(annNode) ?? '',
-        enclosingAnnotationText(annNode),
-      );
+      const httpMethods = kotlinMappingMethods(annNode);
       if (httpMethods.length === 0) continue;
       const rawPath = unquoteLiteral(pathNode.text);
       if (rawPath === null) continue;
@@ -1516,7 +1434,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const feignPrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_FEIGN_CLIENT_PATTERNS, tree)) {
         const classNode = match.captures.class;
-        if (!classNode || !denotesFramework(match.captures.ann)) continue;
+        if (!classNode || !denotesFramework(match.captures.ann, 'FeignClient')) continue;
         feignClassIds.add(classNode.id);
         if (kotlinTypeMappings(classNode).length) blockedFeignClients.add(classNode.id);
         const prefixNode = match.captures.prefix;
@@ -1524,11 +1442,11 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
       }
       const httpExchangePrefixByClassId = new Map<number, string[]>();
-      for (const match of runCompiledPatterns(SPRING_HTTP_EXCHANGE_CLASS_PATTERNS, tree)) {
+      for (const match of runCompiledPatterns(SPRING_CONST_CLASS_PREFIX_PATTERNS, tree)) {
         const classNode = match.captures.class;
         const arg = match.captures.arg;
         const name = match.captures.ann;
-        if (!classNode || !arg || !name || frameworkName(name) !== 'HttpExchange') continue;
+        if (!classNode || !arg || !denotesFramework(name, 'HttpExchange')) continue;
         const expr = kotlinRouteArgumentExpression(arg, 'url');
         if (!expr) continue;
         const elements =
@@ -1560,10 +1478,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const pathNode = match.captures.path;
         const methodNode = match.captures.method;
         if (!annNode || !pathNode || !methodNode) continue;
-        const httpMethods = springAnnotationHttpMethods(
-          frameworkName(annNode) ?? '',
-          enclosingAnnotationText(annNode),
-        );
+        const httpMethods = kotlinMappingMethods(annNode);
         if (httpMethods.length === 0) continue;
         const rawPath = unquoteLiteral(pathNode.text);
         if (rawPath === null) continue;
@@ -1581,10 +1496,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const argNode = match.captures.arg;
         const methodNode = match.captures.method;
         if (!annNode || !argNode || !methodNode) continue;
-        const httpMethods = springAnnotationHttpMethods(
-          frameworkName(annNode) ?? '',
-          enclosingAnnotationText(annNode),
-        );
+        const httpMethods = kotlinMappingMethods(annNode);
         if (httpMethods.length === 0) continue;
         const expr = kotlinRouteArgumentExpression(argNode);
         if (!expr || !FOLDABLE_PATH_EXPRESSIONS.has(expr.type)) continue;
@@ -1781,7 +1693,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const methodNode = match.captures.method;
         if (!annNode || !pathNode || !methodNode) continue;
         const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[frameworkName(annNode) ?? ''];
-        if (!httpMethod) continue;
+        if (typeof httpMethod !== 'string') continue;
         const rawPath = readablePath(pathNode);
         if (rawPath === null) continue;
         const enclosingClass = findEnclosingClass(methodNode);
@@ -1814,7 +1726,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const valueNode = match.captures.value;
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
-        if (!valueNode || !methodNode || !denotesFramework(match.captures.ann)) continue;
+        if (!valueNode || !methodNode || !denotesFramework(match.captures.ann, 'RequestLine'))
+          continue;
         const raw = unquoteLiteral(valueNode.text);
         const parsed = raw !== null ? parseRequestLine(raw) : null;
         if (!parsed) continue;

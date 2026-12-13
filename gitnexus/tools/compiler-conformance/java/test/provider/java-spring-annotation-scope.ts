@@ -5,9 +5,10 @@
  * check that a type may carry a composed mapping.
  *
  * The expected bindings were recorded offline with javac 21 and reflection, using stand-in
- * annotations in the framework and foreign packages. These tests replay the source against
- * both extractors. A row marked `spring` bound to the framework stand-in and a row marked
- * `other` bound to a different type. Route expectations follow Spring's documented rules for
+ * annotations in the framework, vendor and foreign packages. These tests replay the source against
+ * both extractors. The `spring` flag denotes the expected declaration for the row, including
+ * com.win.WinRequestMapping. The test title reports the actual qualified name when it matched.
+ * Route expectations follow Spring's documented rules for
  * class prefixes, Feign clients and inherited mappings. They do not require Spring jars.
  */
 import assert from 'node:assert/strict';
@@ -1006,15 +1007,18 @@ function groupInherited(source: string): string[] {
   );
 }
 
-describe('Spring annotations are read only where the name binds to the framework type', () => {
+describe('Spring and vendor annotation bindings', () => {
   for (const row of ROWS) {
     const expected = {
       spring: row.kind.expectSpring,
       other: row.kind.expectOther,
       nothing: [],
     }[row.reads];
-    const note = row.reads === row.binds ? '' : `, read as ${row.reads}`;
-    it(`${row.label} (recorded binding: ${row.binds}${note})`, async () => {
+    const target = `${row.kind.pkg}.${row.kind.name}`;
+    const binding = row.binds === 'spring' ? target : 'another type';
+    const reading = row.reads === 'spring' ? target : row.reads;
+    const note = row.reads === row.binds ? '' : `, read as ${reading}`;
+    it(`${row.label} (recorded binding: ${binding}${note})`, async () => {
       if (row.kind.inheritance) {
         assert.deepEqual(ingestionInherited(row.source), expected);
         assert.deepEqual(groupInherited(row.source), expected);

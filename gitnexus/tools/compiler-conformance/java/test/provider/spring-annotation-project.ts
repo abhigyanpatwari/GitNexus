@@ -37,6 +37,8 @@ class Base { @interface GetMapping { String value(); } }
   @GetMapping("/foreign-inherited") void hidden() {}
   @${web}.GetMapping("/field-control") void keep() {}
 }`,
+  // Both Java route readers preserve the source spelling of escapes after stripping
+  // quotes, including in folded constants. The JVM value contains one backslash.
   [java + 'regex/Paths.java']: String.raw`package regex;
 import ${web}.*;
 @RestController @RequestMapping("/user/{id:\\d+}") class Paths {
@@ -246,7 +248,18 @@ import origin.Route as Declared
 private typealias LocalRoute = Declared
 typealias GetMapping = LocalRoute`,
   [kt + 'origin/Route.kt']: `package origin
-typealias Route = ${web}.GetMapping`,
+typealias Route = ${web}.GetMapping
+typealias Resource = ${web}.RestController
+typealias Root = ${web}.RequestMapping`,
+  [kt + 'app/Renamed.kt']: `package app
+import origin.Resource
+import origin.Route as Read
+import origin.Root
+import standin.Fake as Ignored
+@Resource @Root("/renamed") class Renamed {
+  @Read("/item") fun load() {}
+  @Ignored("/decoy") fun ignore() {}
+}`,
   [kt + 'visibility/Hidden.kt']:
     'package visibility\nprivate annotation class GetMapping(val value: String)\nclass Hidden { @GetMapping("/hidden") fun hidden() {} }',
   [kt + 'visibility/Public.kt']: `package visibility
@@ -400,6 +413,7 @@ if (KOTLIN_HTTP_PLUGIN)
       '/fallback-package',
       '/nested-real',
       '/qualified-alias',
+      '/renamed/item',
       '/vendor',
       '/visible',
       '/wildcard',
@@ -457,6 +471,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
         ['/vendor', kt + 'uses/Vendor.kt'],
         ['/nested-real', kt + 'app/MemberApi.kt'],
         ['/qualified-alias', kt + 'nested/NestedAlias.kt'],
+        ['/renamed/item', kt + 'app/Renamed.kt'],
         ['/alias', kt + 'app/KotlinApi.kt'],
         ['/wildcard', kt + 'app/Wildcard.kt'],
         ['/visible', kt + 'visibility/Public.kt'],

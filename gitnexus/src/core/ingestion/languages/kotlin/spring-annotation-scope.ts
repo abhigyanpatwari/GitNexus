@@ -219,8 +219,9 @@ export function kotlinAnnotationFacts(
     );
   for (const annotation of root.descendantsOfType('annotation')) {
     const path = annotationPath(annotation);
-    const name = path.at(-1) ?? '';
-    if (!springAnnotationHomes(name) && !resolveSpringAnnotationAlias(name)) continue;
+    // A sibling file can declare an annotation typealias under any name.
+    // Ignore the grammar's anonymous "annotation" tokens in qualified names.
+    if (!path.length) continue;
     tracker?.record(annotation);
     for (const target of lookupGroups(path, imports, packageName).flat()) requests.add(target);
   }
@@ -275,9 +276,7 @@ class KotlinAnnotationScope {
     if (binding === undefined) {
       const path = annotationPath(annotation);
       const name = path.at(-1) ?? '';
-      // An annotation the route extractors never recognise by name is not asked about.
-      const known = springAnnotationHomes(name) !== undefined;
-      if (!known && resolveSpringAnnotationAlias(name) === undefined) return 'unproven';
+      if (!name) return 'unproven';
       binding =
         path.length === 1
           ? this.bindSimple(annotation, name)
