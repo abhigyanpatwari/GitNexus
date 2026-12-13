@@ -134,6 +134,9 @@ function arrayInterface(
 ): Match {
   if (target.path === array || arrayCollections.has(target.path)) return 'applicable';
   if (from.rank !== '[]' || !genericInterfaces.has(target.path)) return 'inapplicable';
+  // C# permits the vector conversion to IList<T> and its base interfaces
+  // (including ICollection<T>). Ordinary collection conversions below still
+  // require identity for those invariant interfaces.
   return target.item ? elementConversion(item, target.item, true, convert) : 'unknown';
 }
 

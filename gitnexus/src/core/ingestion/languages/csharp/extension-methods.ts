@@ -97,6 +97,9 @@ export function csharpConversionRank(
   formal?: ParameterTypeClass,
 ): number | undefined {
   if (argType === 'null') return undefined;
+  // Normalize qualified object spellings only after lookup has excluded source shadows.
+  if (literal?.typeIdentity === 'object') argType = 'object';
+  if (formal?.typeIdentity === 'object') paramType = 'object';
   // Reference annotations do not lift conversions. Keep nullable value types
   // intact so a value such as int? cannot silently bind to int.
   if (argType === 'string?' || argType === 'object?') argType = argType.slice(0, -1);
@@ -844,7 +847,10 @@ function singleArgumentWinner(
   if (shape) return nativeArgumentWinner(owner, methods, site, scopes, argument.type, shape);
   if (isArrayType(argument.type))
     return arrayArgumentWinner(owner, methods, site, scopes, argument.type);
-  if (site.argumentTypeClasses?.[0]?.base === concreteList)
+  if (
+    site.argumentTypeClasses?.[0]?.base === concreteList ||
+    methods.every((method) => method.parameterTypeClasses?.[0]?.base === concreteList)
+  )
     return refuseInapplicableListCall(owner, methods, site, scopes, argument.type);
   if (!accessibleOverloads(owner, methods, site, scopes)) return;
   if (!owner.typeParameters?.length)

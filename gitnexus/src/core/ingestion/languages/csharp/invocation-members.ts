@@ -31,7 +31,7 @@ import {
   isCsharpNativeInteger,
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
-import { csharpArityCompatibility } from './arity.js';
+import { csharpArityCompatibility, hasUnboundNamedArgument } from './arity.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
 import {
   actualArguments,
@@ -647,6 +647,31 @@ function convertedMethod(possible: SymbolDefinition[], ctx: Lookup): SymbolDefin
   return undefined;
 }
 
+function namedArgumentMatch(
+  method: SymbolDefinition,
+  args: readonly ExtensionArgument[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  const params = invocationFacts(method, scopes)?.parameters;
+  const owner = method.ownerId && scopes.defs.get(method.ownerId);
+  if (!params || !owner) return 'unknown';
+  if (method.typeParameters?.length) {
+    // An unmatched label rules out the method before type inference.
+    const names = params.map((p) => p.name);
+    return hasUnboundNamedArgument(args, names, params.length) ? 'no' : 'unknown';
+  }
+  const match = matchExtensionArguments(args, params, {
+    caller: site.inScope,
+    declaration: declaringScope(owner) ?? site.inScope,
+    scopes,
+  });
+  if (match.fit !== 'yes') return match.fit;
+  return match.types.every((type, i) => isCsharpReservedTypeKeyword(type) && type === args[i].type)
+    ? 'exact'
+    : 'applicable';
+}
+
 /** A named argument may occupy a different slot in each overload. Only an
  * exact match or a single applicable signature decides this comparison. */
 function namedWinner(
@@ -659,19 +684,11 @@ function namedWinner(
   const applicable: SymbolDefinition[] = [];
   const exact: SymbolDefinition[] = [];
   for (const method of methods) {
-    const params = invocationFacts(method, scopes)?.parameters;
-    const owner = method.ownerId && scopes.defs.get(method.ownerId);
-    if (!params || !owner || method.typeParameters?.length) return;
-    const match = matchExtensionArguments(args, params, {
-      caller: site.inScope,
-      declaration: declaringScope(owner) ?? site.inScope,
-      scopes,
-    });
-    if (match.fit === 'unknown') return;
-    if (match.fit === 'no') continue;
+    const match = namedArgumentMatch(method, args, site, scopes);
+    if (match === 'unknown') return;
+    if (match === 'no') continue;
     applicable.push(method);
-    if (match.types.every((type, i) => isCsharpReservedTypeKeyword(type) && type === args[i].type))
-      exact.push(method);
+    if (match === 'exact') exact.push(method);
   }
   if (exact.length === 1) return exact[0];
   return applicable.length === 1 ? applicable[0] : undefined;

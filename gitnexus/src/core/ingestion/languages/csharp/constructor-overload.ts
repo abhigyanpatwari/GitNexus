@@ -25,7 +25,7 @@ import {
   csharpPassingMode,
 } from './heritage-type-shape.js';
 import { canonicalName } from './identifiers.js';
-import { csharpArityCompatibility } from './arity.js';
+import { csharpArityCompatibility, hasUnboundNamedArgument } from './arity.js';
 
 export type { ConstructorTypeContext } from './constructor-conversions.js';
 
@@ -283,8 +283,7 @@ function mayInferMethodTypes(
   const positions =
     argumentPositions(args, def, formals.length, false) ??
     (variadic(def) ? argumentPositions(args, def, formals.length, true) : undefined);
-  // Incomplete parameter metadata cannot rule out an inferred overload.
-  if (!positions) return true;
+  if (!positions) return !hasUnboundNamedArgument(args, def.parameterNames, formals.length);
   const names = new Set<string>();
   for (const [index, position] of positions.entries()) {
     const source = args[index].type;

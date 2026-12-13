@@ -129,12 +129,12 @@ function hasSourceCollection(name: string, via: IndexRoute, enclosing: string): 
 
 function isFrameworkCollection(type: string, names: ReadonlySet<string>, via: IndexRoute): boolean {
   const open = type.indexOf('<');
-  if (open < 0) return false;
+  return open >= 0 && isFrameworkType(type.slice(0, open).trim(), names, via);
+}
+
+function isFrameworkType(type: string, names: ReadonlySet<string>, via: IndexRoute): boolean {
   const absolute = type.startsWith('global::');
-  const spelling = type
-    .slice(0, open)
-    .trim()
-    .replace(/^global::/u, '');
+  const spelling = type.replace(/^global::/u, '');
   const name = spelling.split('.').at(-1);
   if (!names.has(name)) return false;
   if (spelling === name) return !absolute && importsFrameworkCollection(name, via);
@@ -144,12 +144,15 @@ function isFrameworkCollection(type: string, names: ReadonlySet<string>, via: In
   return absolute || !via.hasDeclaration?.('System', shadowsNamespace);
 }
 
-/** Generic Func and Action have fixed arity. Resolve their namespace at the field declaration. */
+/** Resolve the delegate at its field declaration. Only Action has a non-generic form. */
 export function csharpFrameworkDelegateArity(type: string, via: IndexRoute): number | undefined {
-  if (!isFrameworkCollection(type, FRAMEWORK_DELEGATES, via)) return;
+  type = type.trim().replace(/\?$/u, '');
+  const open = type.indexOf('<');
+  const name = (open < 0 ? type : type.slice(0, open)).trimEnd();
+  if (!isFrameworkType(name, FRAMEWORK_DELEGATES, via)) return;
+  if (open < 0) return name.endsWith('Action') ? 0 : undefined;
   const args = typeApplicationArguments(type);
   if (!args?.length) return;
-  const name = type.slice(0, type.indexOf('<')).trim();
   return name.endsWith('Func') ? args.length - 1 : args.length;
 }
 

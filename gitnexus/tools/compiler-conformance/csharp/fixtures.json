@@ -496,5 +496,29 @@
     "families": ["Equals", "SetValue"],
     "sites": 5,
     "edges": 5
-  }
+  },
+  {
+    "project": "csharp-parent-extensions",
+    "families": ["InChild", "InParent"],
+    "sites": 3,
+    "edges": 2,
+    "diagnostics": ["CS1061"]
+  },
+  { "project": "csharp-collection-variance", "families": ["Sink"], "sites": 6, "edges": 6 },
+  { "project": "csharp-named-generics", "families": ["M", "Write"], "sites": 5, "edges": 5 },
+  {
+    "project": "csharp-list-arguments",
+    "families": ["Take", "Only"],
+    "sites": 7,
+    "edges": 5,
+    "diagnostics": ["CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-array-elements",
+    "families": ["Pick", "Require"],
+    "sites": 5,
+    "edges": 4,
+    "diagnostics": ["CS1503"]
+  },
+  { "project": "csharp-array-identity", "families": ["Pick", "Nested"], "sites": 4, "edges": 4 }
 ]

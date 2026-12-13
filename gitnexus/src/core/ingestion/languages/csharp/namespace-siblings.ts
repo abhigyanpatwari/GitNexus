@@ -655,11 +655,11 @@ function installNamespaceLookup(
       imported.push(...paths);
       extensions.push(targets);
     };
-    const addNamespace = (name: string): void => {
+    const addNamespace = (name: string, typesOnly = false): void => {
       if (!seen.has(name)) {
         seen.add(name);
         tiers.push([name]);
-        extensions.push([{ path: name }]);
+        if (!typesOnly) extensions.push([{ path: name }]);
       }
     };
     const visited = new Set<ScopeId>();
@@ -678,10 +678,10 @@ function installNamespaceLookup(
     addImports(usings.compilationUnit);
     // Extension imports name the exact namespace or static class. Parent namespaces
     // synthesized below for type lookup do not import their extension methods.
-    extensionLookupTiers(indexes)?.set(scopeId, extensions.slice());
     for (const target of imported) {
-      for (const prefix of enclosingNamespaces(target)) addNamespace(prefix);
+      for (const prefix of enclosingNamespaces(target)) addNamespace(prefix, true);
     }
+    extensionLookupTiers(indexes)?.set(scopeId, extensions);
     accessibleNamespacesByScope.set(scopeId, [...new Set(tiers.flat())]);
     namespaceTiers?.set(scopeId, tiers);
   };

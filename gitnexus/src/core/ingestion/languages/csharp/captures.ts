@@ -724,6 +724,8 @@ function initializerReference(
   constructors: CsharpConstructorArguments,
   baseKeyword?: SyntaxNode,
 ): CaptureMatch | undefined {
+  // Anchor the call at the initializer keyword. Constructor lookup reads the
+  // declared type from @reference.qualified-name in the class declaration scope.
   const name = baseKeyword ?? (target && terminalTypeNameNode(target));
   if (!target || !name || isCsharpReservedTypeKeyword(name.text)) return undefined;
   const match: Record<string, Capture> = {

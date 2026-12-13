@@ -33,7 +33,11 @@ export function frameworkListRank(
     // Neither builtins nor arrays can be or derive from the framework List<T>.
     // A user-defined source can still have a conversion or a constructed base.
     const type = actual.replace(/\?$/u, '');
-    return isCsharpReservedTypeKeyword(type) || type.endsWith(']') ? Infinity : null;
+    return source?.typeIdentity === 'object' ||
+      isCsharpReservedTypeKeyword(type) ||
+      type.endsWith(']')
+      ? Infinity
+      : null;
   }
   if (target === 'object' || target === 'object?' || formal?.typeIdentity === 'object') return 14;
   if (formal?.rejectsList) return Infinity;

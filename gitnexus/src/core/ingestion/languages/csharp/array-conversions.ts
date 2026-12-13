@@ -2,7 +2,7 @@ import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
 import { conversionType } from './conversion-type.js';
-import { csharpArraySuffix } from './heritage-type-shape.js';
+import { csharpArraySuffix, renderCsharpHeritageType } from './heritage-type-shape.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { invocationTypeNames, valueTypeOf } from './extension-facts.js';
 import type { Fit } from './extension-applicability.js';
@@ -82,6 +82,47 @@ function predefinedElementFit(from: string, to: string, ctx?: TypeContext): Fit 
   return conversionType(ctx.declaration, target, ctx.scopes, false) ? 'no' : 'unknown';
 }
 
+function elementDeclaration(type: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const name = type.replace(/\?$/u, '');
+  if (name.includes('<')) {
+    const path = scopes.scopeTree.getScope(scope)?.filePath;
+    const parts = path && invocationTypeNames(scopes)?.constructedPartsAt(path, scope, name);
+    if (parts?.length === 1) return parts[0];
+  }
+  return conversionType(scope, name, scopes, false);
+}
+
+/** Compare closed types in their own scopes. The same spelling can bind to
+ * different declarations, and the same declaration can have different arguments. */
+function elementIdentity(type: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const path = scopes.scopeTree.getScope(scope)?.filePath;
+  const names = invocationTypeNames(scopes);
+  if (!path || !names) return;
+  return renderCsharpHeritageType(type, (name, arity, argumentList = '') => {
+    if (names.typeParameterAt(path, scope, name)) return;
+    const keyword = !arity && frameworkArgumentType(name, scope, scopes);
+    if (keyword) return { name: keyword, reference: keyword === 'object' || keyword === 'string' };
+    const parts = names.lookupAt(path, scope, name + argumentList);
+    if (parts?.length !== 1 || (parts[0].typeParameters?.length ?? 0) !== arity) return;
+    return { name: parts[0].nodeId, reference: referenceElement(parts[0], scopes) };
+  });
+}
+
+function constructedElementFit(
+  from: string,
+  to: string,
+  actual: SymbolDefinition,
+  ctx: TypeContext,
+): Fit {
+  if (!actual.typeParameters?.length) return from.endsWith('?') === to.endsWith('?') ? 'yes' : 'no';
+  const source = elementIdentity(from, ctx.caller, ctx.scopes);
+  const target = elementIdentity(to, ctx.declaration, ctx.scopes);
+  if (!source || !target) return 'unknown';
+  if (source === target) return 'yes';
+  // An interface or delegate may admit a variance conversion.
+  return actual.type === 'Interface' || actual.type === 'Delegate' ? 'unknown' : 'no';
+}
+
 /** Identity and standard reference conversions, also used for array covariance.
  * Boxing and user-defined conversions do not convert the enclosing array. */
 export function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
@@ -95,15 +136,16 @@ export function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
   if (to === 'object' && isStringInterface(from, ctx.caller, ctx.scopes)) return 'yes';
   // Resolve the underlying declaration, but keep the nullable value wrapper
   // for identity. Array elements do not undergo lifting or unwrapping.
-  const actual = conversionType(ctx.caller, from.replace(/\?$/u, ''), ctx.scopes, false);
+  const actual = elementDeclaration(from, ctx.caller, ctx.scopes);
   if (!actual) return 'unknown';
   if (to === 'object') return referenceElement(actual, ctx.scopes) ? 'yes' : 'no';
   if (isCsharpReservedTypeKeyword(to.replace(/\?$/u, ''))) return 'no';
-  const formal = conversionType(ctx.declaration, to.replace(/\?$/u, ''), ctx.scopes, false);
+  const formal = elementDeclaration(to, ctx.declaration, ctx.scopes);
   if (!formal) return 'unknown';
-  if (actual.nodeId === formal.nodeId)
-    return from.endsWith('?') === to.endsWith('?') ? 'yes' : 'no';
+  if (actual.nodeId === formal.nodeId) return constructedElementFit(from, to, actual, ctx);
   if (!referenceElement(actual, ctx.scopes) || !referenceElement(formal, ctx.scopes)) return 'no';
+  // The MRO alone does not establish the arguments of a constructed base.
+  if (formal.typeParameters?.length) return 'unknown';
   return ctx.scopes.methodDispatch.mroFor(actual.nodeId).includes(formal.nodeId)
     ? 'yes'
     : 'unknown';

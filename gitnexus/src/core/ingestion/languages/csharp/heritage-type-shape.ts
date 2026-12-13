@@ -98,7 +98,7 @@ function tupleElementLabel(argument: string): RegExpExecArray | null {
   return label;
 }
 
-type ResolveName = (name: string, arity: number) => NominalName | undefined;
+type ResolveName = (name: string, arity: number, argumentList?: string) => NominalName | undefined;
 
 interface TypeInfo {
   value?: boolean;
@@ -192,7 +192,7 @@ class CsharpTypeRenderer {
     const args = nominal.argumentList ? completeArguments(nominal.argumentList) : undefined;
     if (nominal.argumentList && !args) return undefined;
     const { resolveName } = this;
-    const name = resolveName(nominal.name, args?.length ?? 0);
+    const name = resolveName(nominal.name, args?.length ?? 0, nominal.argumentList);
     if (!name) return undefined;
     const annotated = nominal.nullable && !name.reference;
     if (info) info.value = !annotated && name.reference === false;
