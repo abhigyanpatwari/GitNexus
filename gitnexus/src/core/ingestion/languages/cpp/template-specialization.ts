@@ -193,10 +193,7 @@ function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): Cpp
   if (core.length === 0) return null;
   const cv = baseCv;
 
-  const withoutLeadingScope = core.startsWith('::') ? core.slice(2).trim() : core;
-  if (withoutLeadingScope.length === 0) return null;
-
-  const { qualifier, tail } = splitTopLevelQualifier(withoutLeadingScope);
+  const { qualifier, tail } = splitTopLevelQualifier(core);
   const ltIdx = findTopLevelChar(tail, '<');
   if (ltIdx >= 0) return parseTemplateApplication(tail, ltIdx, qualifier, cv, knownParamNames);
 
@@ -361,7 +358,9 @@ function splitTopLevelQualifier(text: string): { qualifier: string; tail: string
   }
   if (lastSep < 0) return { qualifier: '', tail: text.trim() };
   return {
-    qualifier: text.slice(0, lastSep).replace(/\s+/g, ''),
+    // The global namespace is itself a qualifier. Only a bare name
+    // can bind a template parameter with the same spelling.
+    qualifier: lastSep === 0 ? '::' : text.slice(0, lastSep).replace(/\s+/g, ''),
     tail: text.slice(lastSep + 2).trim(),
   };
 }
@@ -446,15 +445,19 @@ function formatCvSuffix(cv: ReadonlySet<CvFlag>): string {
   return ` ${parts.join(' ')}`;
 }
 
+function qualifierPrefix(qualifier: string): string {
+  return qualifier === '' || qualifier === '::' ? qualifier : qualifier + '::';
+}
+
 /** Deterministic canonical spelling of a parsed `CppTypeTerm`. */
 export function canonicalCppTypeTerm(term: CppTypeTerm): string {
   switch (term.kind) {
     case 'named': {
-      const q = term.qualifier.length > 0 ? `${term.qualifier}::` : '';
+      const q = qualifierPrefix(term.qualifier);
       return `${formatCvPrefix(term.cv)}${q}${term.name}`;
     }
     case 'app': {
-      const q = term.qualifier.length > 0 ? `${term.qualifier}::` : '';
+      const q = qualifierPrefix(term.qualifier);
       const args = term.args.map(canonicalCppTypeTerm).join(', ');
       return `${formatCvPrefix(term.cv)}${q}${term.name}<${args}>`;
     }

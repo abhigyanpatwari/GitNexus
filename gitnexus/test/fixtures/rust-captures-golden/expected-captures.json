@@ -149,11 +149,11 @@
   },
   "rust-ambiguous/src/services/mod.rs": {
     "captureGroups": 8,
-    "digest": "6b66020785a167a06c994ba41d6bdea5fd91d638255dbc723d99b6369faf7298"
+    "digest": "5b07dc471a6c3c1c8e21f68d90301d4b27fb39539dcfed168d187d07db8f6726"
   },
   "rust-assignment-chain/src/main.rs": {
     "captureGroups": 39,
-    "digest": "8f0a3d076f52a595c15ccab4741f9b4a8628403ea82f68fe29a37111ad0c309a"
+    "digest": "f9cdb987cd2ce2c8e6c7391a69755415a625b585818f8fab458685f58edeb5b3"
   },
   "rust-assignment-chain/src/repo.rs": {
     "captureGroups": 10,
@@ -185,7 +185,7 @@
   },
   "rust-call-result-binding/src/models.rs": {
     "captureGroups": 20,
-    "digest": "5903b67ef1027acffa48502f6bf6a6c90609ea4c4f0992f1c3b97377647b5734"
+    "digest": "bf6ec276e449e28ece1e402745889b273de25df192c27ed7e7e19e964a5ef5f1"
   },
   "rust-calls/src/main.rs": {
     "captureGroups": 11,
@@ -417,7 +417,7 @@
   },
   "rust-grouped-imports/src/helpers/mod.rs": {
     "captureGroups": 16,
-    "digest": "4363614087aacd43e98bef6c90e33a49edf7a4c4bee2a20a9e1dd8301c84310a"
+    "digest": "5a0e4aca5f85cba325c96b32fed9b9edd9a20b97a7537f0cfb0cd3a7dc111bdf"
   },
   "rust-grouped-imports/src/main.rs": {
     "captureGroups": 15,
@@ -449,7 +449,7 @@
   },
   "rust-if-let/main.rs": {
     "captureGroups": 33,
-    "digest": "d07fe566a54b69435b78f2e55e2f2def563b8c2a67f73013e435871254cc10e6"
+    "digest": "c017a6728416e996853726e5fc53c34c3ddf33d41b5214931a9142a040825625"
   },
   "rust-if-let/models.rs": {
     "captureGroups": 20,
@@ -601,7 +601,7 @@
   },
   "rust-method-chain-binding/src/models.rs": {
     "captureGroups": 34,
-    "digest": "1fa27db7a7a17b5a718760387451bf7ce005c9e22fa981526d8f163c5b4bdd98"
+    "digest": "2721f19e025782973ec14350378f79c97fa3ee895cd2ce0366e5ba5680be317b"
   },
   "rust-method-enrichment/src/lib.rs": {
     "captureGroups": 43,
@@ -661,7 +661,7 @@
   },
   "rust-qualified-factory-return/src/modx.rs": {
     "captureGroups": 32,
-    "digest": "ebea759cd5470f70b2e97a80046f0fd72cbf2963cdb07f7980c0e5b87ccf0cbf"
+    "digest": "2bef169cc660baf8d4cd3abfc99a138645357d99bcc74d976f7e0a4ab5fba5c8"
   },
   "rust-qualified-factory-return/src/shadow.rs": {
     "captureGroups": 17,
@@ -705,7 +705,7 @@
   },
   "rust-return-type-inference/src/main.rs": {
     "captureGroups": 33,
-    "digest": "dd841d6846bedfe165742c08afb9f7fb1dce35d2fe3f9bd37cb08e70eaec8aed"
+    "digest": "66ee13606cb020ac5e02cd37b7284bafe69ae9ece6b0eee9625daab438ceb337"
   },
   "rust-return-type-inference/src/models.rs": {
     "captureGroups": 21,
@@ -717,7 +717,7 @@
   },
   "rust-return-type/src/models.rs": {
     "captureGroups": 18,
-    "digest": "a43b42dca4fa26b48212073ef5d3f83e93ccf713633cbdc91689a5447715104c"
+    "digest": "07bcc497f59a75221e5b20b68dc6f41efda68bc29def2ccd9a5a48b57bfa414b"
   },
   "rust-scoped-impl/lib.rs": {
     "captureGroups": 19,
@@ -809,7 +809,7 @@
   },
   "rust-union/lib.rs": {
     "captureGroups": 10,
-    "digest": "f67a6c3625e7f0f43b7f12ef6298e7525fa77604804c86a452dbefdc9882807b"
+    "digest": "1cd916a47e4a521cd3230ff30586f362405e8df48520e3ed41cb56015fc2d8b0"
   },
   "rust-unique-return/src/main.rs": {
     "captureGroups": 14,

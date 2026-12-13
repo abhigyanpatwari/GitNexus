@@ -308,6 +308,17 @@ it('preserves the selected member only on the final repeated subscript in a comp
 });
 
 describe('foldReceiverChain — index step', () => {
+  it('only falls back to a known textual receiver when the chain is incomplete', () => {
+    // The text alone names a valid receiver. A rejected step must veto that guess.
+    const resolve = (receiverChain: string) =>
+      resolveCompoundReceiverClass('svc', ctx.inScope, tsFixture.scopes, tsFixture.index, {
+        receiverChain,
+      });
+    expect(resolve('3|missing|i')?.qualifiedName).toBe('Service');
+    expect(resolve('3|repos|ix')).toBeUndefined();
+    expect(resolve('3|nested|ix|ix')).toBeUndefined();
+  });
+
   it.each(['3|repos|ix', '3|nested|ix|ix'])('vetoes rejected-only operands in %s', (encoded) => {
     const check = IndexOperandCheck.forChain(decodeReceiverChain(encoded));
     expect(check?.rejected).toBe(true);

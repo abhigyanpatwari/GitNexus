@@ -138,6 +138,7 @@ function boundEarlier(owner: SyntaxNode, identifier: SyntaxNode, name: string): 
 interface BindingScope {
   readonly body: SyntaxNode;
   readonly parameters: readonly ParameterInfo[];
+  readonly genericNames: ReadonlySet<string>;
 }
 
 /** The type written for `name` where `owner` reads it: a parameter, or an
@@ -471,7 +472,9 @@ function addLexicalBinding(
   if (hasCapturedPropertyType(owner)) return;
   const value = bindingValue(identifier, owner, parameter, scope);
   if (!value) return;
-  pushBinding(out, anchor, identifier, parameter.name, value);
+  // A generic payload is opaque, but still hides the outer value.
+  const generic = mentionsSwiftTypeParameter(value.spelling ?? value.type, scope.genericNames);
+  pushBinding(out, anchor, identifier, parameter.name, generic ? patternType('?') : value);
 }
 
 function pushBinding(
@@ -575,13 +578,9 @@ export function nestedParameterBindings(
   regions: Set<string>,
 ): CaptureMatch[] {
   // Each lexical redeclaration takes effect only inside its visible region.
-  const parametersByName = new Map(
-    parameters
-      .filter((p) => !mentionsSwiftTypeParameter(parameterCollection(p), genericNames))
-      .map((p) => [canonicalName(p.name), p]),
-  );
+  const parametersByName = new Map(parameters.map((p) => [canonicalName(p.name), p]));
   const out: CaptureMatch[] = [];
-  const scope = { body, parameters };
+  const scope = { body, parameters, genericNames };
   for (const identifier of body.descendantsOfType('simple_identifier')) {
     if (!declaredName(identifier)) continue;
     const owner = boundRegion(identifier);

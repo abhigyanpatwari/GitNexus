@@ -305,6 +305,9 @@ class Box<T> { func open() {} }
 func ifShorthandBox(_ b: Box<User>?) { if let b { b.open() } }
 func guardShorthandBox(_ b: Box<User>?) { guard let b else { return }; b.open() }
 func commaShorthandBox(_ b: Box<User>?) { if let b, ok(User()) { b.open() } }
+func genericIf(_ item: Optional<User>) { if let item = item { item.inside() } }
+func genericGuard(_ item: Swift.Optional<User>) { guard let item else { return }; item.inside() }
+func genericPayload(_ b: Optional<Box<User>>) { if let b { b.open() } }
 func shorthandLocal(_ u: Address) { let u: User? = User(); if let u { u.save() } }
 func tupleLet(_ l: Address, _ t: (User, Int)) { l.before(); let (l, _) = t; l.inside() }
 func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { let (_, l) = t; l.inside() }; l.after() }
@@ -318,6 +321,10 @@ func catchPayload(_ l: Address) {
   l.after()
 }
 func closureTyped(_ l: Address) { let g = { (l: User) in l.inside() }; g(User()); l.after() }
+func closureGenericTyped<T>(_ l: [T]) { let g = { (l: User) in l.inside() }; g(User()) }
+func closureGenericElement<T>(_ l: Box<T>, _ xs: [User]) { xs.forEach { l in l.inside() }; l.open() }
+protocol Opens { func open() }
+func closureGenericUnknown<T: Opens>(_ l: Box<T>, _ xs: [T]) { xs.forEach { l in l.open() } }
 func closureElement(_ l: Address, _ xs: [User]) { xs.forEach { l in l.inside() }; l.after() }
 func closureUnknown(_ l: Address, _ r: Repo) { r.each { l in l.inside() }; l.after() }
 func captureCall(_ l: Address, _ u: User) { let g = { [l = u] in l.inside() }; g(); l.after() }
@@ -457,6 +464,9 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'ifShorthandBox', targets: ['Box.open'] },
     { caller: 'guardShorthandBox', targets: ['Box.open'] },
     { caller: 'commaShorthandBox', targets: ['Box.open'] },
+    { caller: 'genericIf', targets: ['User.inside'] },
+    { caller: 'genericGuard', targets: ['User.inside'] },
+    { caller: 'genericPayload', targets: ['Box.open'] },
     { caller: 'shorthandLocal', targets: ['User.save'] },
     { caller: 'tupleLet', targets: ['Address.before', 'User.inside'] },
     { caller: 'tupleInBlock', targets: ['Address.after', 'User.inside'] },
@@ -467,6 +477,9 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'tupleEntryLoop', targets: ['Address.after', 'User.inside'] },
     { caller: 'catchPayload', targets: ['Address.after', 'User.inside'] },
     { caller: 'closureTyped', targets: ['Address.after', 'User.inside'] },
+    { caller: 'closureGenericTyped', targets: ['User.inside'] },
+    { caller: 'closureGenericElement', targets: ['Box.open', 'User.inside'] },
+    { caller: 'closureGenericUnknown', targets: [] },
     { caller: 'closureElement', targets: ['Address.after', 'User.inside'] },
     { caller: 'closureUnknown', targets: ['Address.after', 'Repo.each'] },
     { caller: 'captureCall', targets: ['Address.after', 'User.inside'] },

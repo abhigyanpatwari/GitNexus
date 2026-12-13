@@ -2643,13 +2643,16 @@ function emitReceiverBoundCallsInPass(
       // expression, whatever punctuation it happens to be spelled with. Trusting
       // that instead of the text is the substitution this whole line of work
       // exists to make.
+      // An evaluated local can carry the exact call that initialized it
+      // even when the receiver is a bare name. Prefer that call to a
+      // same-named binding in the surrounding scope.
+      const producer = site.kind === 'call' ? provider.receiverCallSite?.(site, scopes) : undefined;
       if (
+        producer !== undefined ||
         receiverName.includes('.') ||
         receiverName.includes('(') ||
         site.receiverChain !== undefined
       ) {
-        const producer =
-          site.kind === 'call' ? provider.receiverCallSite?.(site, scopes) : undefined;
         const selected =
           producer === undefined
             ? undefined
@@ -2708,10 +2711,16 @@ function emitReceiverBoundCallsInPass(
             receiverChain: site.receiverChain,
           });
         }
-        if (producer !== undefined && resolved === undefined) {
-          // Defer without claiming the shared start-position key: the inner
-          // free call may still need that key during this pass. Finalization
-          // blocks generic fallback after the producer queue is exhausted.
+        if (
+          resolved &&
+          emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)
+        ) {
+          continue;
+        }
+        if (producer !== undefined) {
+          // Only the selected result owns this member. A missing member must
+          // not fall through to a different binding with the same name.
+          // Leave the shared start key free for the producer until finalization.
           waitForProducer(selectedCallKey(parsed.filePath, producer.range), site);
           options.pendingCallReceivers?.set(
             selectedCallKey(parsed.filePath, site.atRange),
@@ -2737,12 +2746,6 @@ function emitReceiverBoundCallsInPass(
           continue;
         }
         compoundReceiverUnresolved = resolved === undefined;
-        if (
-          resolved &&
-          emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)
-        ) {
-          continue;
-        }
       }
 
       if (ownedReceiver.kind === 'class-static') {

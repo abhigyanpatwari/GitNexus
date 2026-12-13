@@ -19,6 +19,7 @@ import {
   swiftSequenceElement,
 } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
+import { normalizeSwiftTypeName } from './interpret.js';
 import { omissible } from './parameter-shape.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
 
@@ -489,12 +490,17 @@ function optionalValue(ref: TypeRef, written: string, lookup: BindingLookup): Ty
   if (!unwrapped && ref.rawName !== 'Optional') return ref;
   const value = swiftOptionalSpelling(written);
   const head = value?.optionalHead;
-  if (!head || !/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
-  if (!lookup.standardWrapper(ref, head)) return ref;
+  if (!head || !lookup.standardWrapper(ref, head)) return ref;
+  // A successful binding also unwraps generic payloads such as Box<User>.
+  if (unwrapped) {
+    const rawName = normalizeSwiftTypeName(value.wrapped, { preserveArraySugar: true });
+    return { ...ref, rawName, declaredSpelling: value.wrapped };
+  }
+  if (!/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
   return {
     ...ref,
     rawName: value.wrapped,
-    declaredSpelling: unwrapped ? value.wrapped : value.wrapped + '?',
+    declaredSpelling: value.wrapped + '?',
   };
 }
 

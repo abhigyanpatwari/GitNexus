@@ -19,6 +19,75 @@ export function numberKey<K extends number>(xs: User[], k: K) { return xs[k].sav
 export function numericRecord<K extends PropertyKey>(xs: Record<PropertyKey,User>, k: K) { return xs[k].save(); }
 export function numericNarrow<K extends PropertyKey>(xs: User[], k: K) { if (typeof k === "number") return xs[k].save(); }`;
 
+describe('TypeScript indexed receivers on both sides of a call', () => {
+  const result = useFixture(
+    'typescript-indexed-producer',
+    {
+      'app.ts': `export class User { save() { return 1; } }
+export class Other { save() { return 2; } }
+export class Factory { make(): User[] { return []; } }
+export function valid(items: Factory[], key: number) { return items[key].make()[0].save(); }
+export function badFirst(items: Factory[], key: boolean) { return items[key].make()[0].save(); }
+export function badLast(items: Factory[], key: boolean) { return items[0].make()[key].save(); }
+export function badOnly(items: Factory[], key: boolean) { return items[key].make(); }`,
+      'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022' } }),
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('checks the index before the selected call as well as its result', () => {
+    const calls = getRelationships(result(), 'CALLS');
+    expect(
+      calls
+        .filter((edge) => edge.target === 'make')
+        .map((edge) => edge.source)
+        .sort(),
+    ).toEqual(['badLast', 'valid']);
+    expect(
+      calls
+        .filter((edge) => edge.target === 'save')
+        .map((edge) => [edge.source, edge.rel.targetId]),
+    ).toEqual([['valid', 'Method:app.ts:User.save#0']]);
+  });
+
+  const overloaded = useFixture(
+    'typescript-overloaded-indexed-producer',
+    {
+      'app.ts': `export class User { save() { return 1; } }
+export class Other { save() { return 2; } }
+export class Factory { make(flag: number): User[]; make(flag: string): Other[]; make(flag: number | string): User[] | Other[] { return []; } }
+export function valid(items: Factory[], key: number) { return items[key].make(1)[0].save(); }
+export function badFirst(items: Factory[], key: boolean) { return items[key].make(1)[0].save(); }
+export function badLast(items: Factory[], key: boolean) { return items[0].make(1)[key].save(); }
+export function other(items: Factory[], key: number) { return items[0].make("s")[key].save(); }
+export function named(items: Factory[], flag: number, key: number) { return items[0].make(flag)[key].save(); }
+export function badNamed(items: Factory[], flag: number, key: boolean) { return items[0].make(flag)[key].save(); }`,
+      'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022' } }),
+    },
+    { workerPoolSize: 1, skipGraphPhases: true },
+  );
+
+  it('uses the selected overload for the trailing index without skipping either check', () => {
+    const calls = getRelationships(overloaded(), 'CALLS');
+    expect(
+      calls
+        .filter((edge) => edge.target === 'make')
+        .map((edge) => edge.source)
+        .sort(),
+    ).toEqual(['badLast', 'badNamed', 'named', 'other', 'valid']);
+    expect(
+      calls
+        .filter((edge) => edge.target === 'save')
+        .map((edge) => [edge.source, edge.rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['named', 'Method:app.ts:User.save#0'],
+      ['other', 'Method:app.ts:Other.save#0'],
+      ['valid', 'Method:app.ts:User.save#0'],
+    ]);
+  });
+});
+
 describe('TypeScript native index shapes', () => {
   const result = useFixture(
     'typescript-native-index-shapes',

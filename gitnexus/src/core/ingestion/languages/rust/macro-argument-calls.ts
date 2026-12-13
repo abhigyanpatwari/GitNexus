@@ -227,6 +227,28 @@ export function rustMatchesGuard(
   return { expression, bindings };
 }
 
+/** Nearest declaration first, including successive lets in one block. */
+function* activeRustClaims(
+  node: SyntaxNode,
+  claims: ReadonlyMap<number, readonly NameClaim[]>,
+): Generator<NameClaim> {
+  const position = node.startPosition;
+  for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
+    const local = claims.get(scope.id);
+    if (!local) continue;
+    for (let i = local.length - 1; i >= 0; i--) {
+      const claim = local[i];
+      const after = claim.availableFrom;
+      if (
+        !after ||
+        after.startLine < position.row + 1 ||
+        (after.startLine === position.row + 1 && after.startCol <= position.column)
+      )
+        yield claim;
+    }
+  }
+}
+
 /** Names active at one point in a separately parsed argument. */
 export function rustBoundAt(
   node: SyntaxNode,
@@ -235,19 +257,31 @@ export function rustBoundAt(
 ): ReadonlySet<string> {
   if (!claims.size) return inherited;
   const names = new Set(inherited);
-  const position = node.startPosition;
-  for (let scope: SyntaxNode | null = node; scope; scope = scope.parent) {
-    for (const claim of claims.get(scope.id) ?? []) {
-      const after = claim.availableFrom;
-      if (
-        !after ||
-        after.startLine < position.row + 1 ||
-        (after.startLine === position.row + 1 && after.startCol <= position.column)
-      )
-        names.add(claim.name);
-    }
-  }
+  for (const claim of activeRustClaims(node, claims)) names.add(claim.name);
   return names;
+}
+
+/** A bare let initialized by a call keeps the selected return type. A
+ * pattern, annotation or closure parameter needs its own type evidence. */
+export function rustLocalInitializer(
+  receiver: SyntaxNode,
+  claims: ReadonlyMap<number, readonly NameClaim[]>,
+): SyntaxNode | undefined {
+  if (receiver.type !== 'identifier') return undefined;
+  for (const claim of activeRustClaims(receiver, claims)) {
+    if (claim.name !== receiver.text) continue;
+    const { startLine, startCol, endLine, endCol } = claim.range;
+    const declaration = receiver.tree.rootNode.namedDescendantForPosition(
+      { row: startLine - 1, column: startCol },
+      { row: endLine - 1, column: endCol },
+    );
+    if (declaration.type !== 'let_declaration' || declaration.childForFieldName('type'))
+      return undefined;
+    if (declaration.childForFieldName('pattern')?.type !== 'identifier') return undefined;
+    const value = declaration.childForFieldName('value');
+    return value?.type === 'call_expression' ? value : undefined;
+  }
+  return undefined;
 }
 
 // The expressions a destructuring assignment target is written with (`(a, Point(b, ..)) = v`).

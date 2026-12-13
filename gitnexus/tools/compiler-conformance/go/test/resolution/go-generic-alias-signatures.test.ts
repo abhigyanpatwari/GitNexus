@@ -59,3 +59,35 @@ it('substitutes generic aliases with the type identities from each side of the a
   );
   expect(edgeSet(edges)).toEqual(['Consumer → Store', 'Sink → Batch', 'Valid → Validator']);
 });
+
+const instantiated = useFixture('go-instantiated-signatures', {
+  'go.mod': `module example.test/sig
+
+go 1.23
+`,
+  'sig.go': `package sig
+
+import "net/url"
+
+type Sender[T any] interface { Send([]T) T }
+type URLs struct{}
+type Values struct{}
+func (URLs) Send(xs []url.URL) url.URL { return xs[0] }
+func (Values) Send(xs []url.Values) url.Values { return xs[0] }
+var Endpoint Sender[url.URL] = URLs{}
+
+type Writer[T any] interface { Write(T) }
+type Matching struct{}
+type OtherTag struct{}
+func (Matching) Write(struct{ X int \`json:"x"\` }) {}
+func (OtherTag) Write(struct{ X int \`json:"other"\` }) {}
+var Tagged Writer[struct{ X int \`json:"x"\` }] = Matching{}
+`,
+});
+
+it('compares instantiated imports and struct tags without parsing their identities twice', () => {
+  const edges = getRelationships(instantiated(), 'IMPLEMENTS').filter((edge) =>
+    edge.rel.reason?.startsWith('go-structural-implements'),
+  );
+  expect(edgeSet(edges)).toEqual(['Matching → Writer', 'URLs → Sender']);
+});

@@ -34,6 +34,7 @@ import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-modu
 import { collectRustNameClaims } from './lexical-bindings.js';
 import {
   rustBoundAt,
+  rustLocalInitializer,
   isRustPatternCall,
   rustMacroInput,
   rustMacroPath,
@@ -560,6 +561,24 @@ export function emitRustScopeCaptures(
           if (nameCap !== undefined) {
             grouped['@declaration.name'] = nameCap;
           }
+        } else {
+          // A selected free call needs the return type on its own declaration.
+          // An async fn returns a future, and a generic result may require
+          // substitution before it identifies a concrete owner.
+          const result = fnNode.childForFieldName('return_type');
+          if (
+            result?.type === 'type_identifier' &&
+            !fnNode.childForFieldName('type_parameters') &&
+            !fnNode.namedChildren.some(
+              (node) =>
+                node.type === 'function_modifiers' && node.children.some((c) => c.type === 'async'),
+            )
+          ) {
+            grouped['@declaration.return-type'] = rustScopeCapture(
+              '@declaration.return-type',
+              result,
+            );
+          }
         }
 
         const arity = computeRustDeclarationArity(fnNode);
@@ -852,6 +871,7 @@ function blockStatementMacro(invocation: SyntaxNode): RustBlockMacro | undefined
 
 function isMacroArgumentCall(
   nodes: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
   expression: SyntaxNode,
   claims: ReturnType<typeof collectRustNameClaims>,
   inherited: ReadonlySet<string>,
@@ -864,7 +884,25 @@ function isMacroArgumentCall(
   if (!call || !isEvaluatedIn(call, expression, resolve) || isRustPatternCall(call)) return false;
   const qualifier = nodes['@reference.receiver'] ?? nodes['@reference.qualified-name'];
   const root = qualifier ? rustReceiverRoot(qualifier) : nodes['@reference.name']?.text;
-  return root !== undefined && !rustBoundAt(call, claims, inherited).has(root);
+  if (root === undefined) return false;
+  if (!rustBoundAt(call, claims, inherited).has(root)) return true;
+  // Local bindings in a token tree are invisible at the invocation site.
+  // Link a direct receiver to its own factory, never to an outer homonym.
+  if (!nodes['@reference.call.member'] || !qualifier) return false;
+  const value = rustLocalInitializer(qualifier, claims);
+  const factory = value?.childForFieldName('function');
+  if (
+    !value ||
+    factory?.type !== 'identifier' ||
+    rustBoundAt(value, claims, inherited).has(factory.text)
+  )
+    return false;
+  grouped['@rust.receiver-producer'] = syntheticCapture(
+    '@rust.receiver-producer',
+    value,
+    factory.text,
+  );
+  return true;
 }
 
 /** Items an attribute may sit on without changing which names the code around them reads. */
@@ -960,7 +998,7 @@ function expressionMacroCalls(
         );
       continue;
     }
-    if (isMacroArgumentCall(nodeMap, expression, claims, inherited, resolve)) {
+    if (isMacroArgumentCall(nodeMap, grouped, expression, claims, inherited, resolve)) {
       attachRustReferenceFacts(grouped, nodeMap, claims);
       out.push(grouped);
     }

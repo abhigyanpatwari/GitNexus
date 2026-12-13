@@ -95,9 +95,13 @@ export function rustAttributeMatches(
   if (name !== 'cfg_attr' || !args) return false;
   const [predicate, ...attributes] = cfgOperands(args);
   const enabled = cfgPredicate(predicate ?? []);
-  return (
-    (enabled ?? allowUnknown) &&
-    attributes.some(([attr, tree]) => rustAttributeMatches(attr?.text, tree, wanted, allowUnknown))
+  if (!(enabled ?? allowUnknown)) return false;
+  // All selected attributes apply together, including a nested gate
+  // that removes the entire item.
+  if (attributes.some(([attr, tree]) => [...cfgGates(attr?.text, tree)].includes(false)))
+    return false;
+  return attributes.some(([attr, tree]) =>
+    rustAttributeMatches(attr?.text, tree, wanted, allowUnknown),
   );
 }
 

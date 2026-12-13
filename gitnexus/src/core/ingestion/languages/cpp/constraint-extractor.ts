@@ -452,15 +452,19 @@ function buildParamDeductions(
   const candidates = new Map<string, { argIdx: number; unwrap?: CppTemplateParamUnwrap }>();
 
   let argIdx = 0;
+  let afterPack = false;
   for (let i = 0; i < paramList.childCount; i++) {
     const p = paramList.child(i);
     if (!p || !DEDUCTION_PARAMETER_TYPES.has(p.type)) continue;
     const index = argIdx;
     argIdx++;
+    // A pack consumes a variable number of arguments. Keep counting
+    // occurrences after it, but only use positions before the pack.
+    if (p.type === 'variadic_parameter_declaration') afterPack = true;
     const typeNode = p.childForFieldName('type');
     if (typeNode === null) continue;
     countTemplateParamOccurrences(typeNode, templateSet, occurrences);
-    if (p.type !== 'variadic_parameter_declaration') {
+    if (!afterPack) {
       extractOneLevelDeductionsFromParameter(p, typeNode, index, templateSet, candidates);
     }
   }
@@ -485,6 +489,13 @@ function countTemplateParamOccurrences(
     (node.type === 'type_identifier' || node.type === 'identifier') &&
     templateSet.has(node.text)
   ) {
+    // A qualified name can contain a parameter in its scope or template
+    // arguments, but its last identifier names a member of that scope.
+    if (
+      node.parent?.type === 'qualified_identifier' &&
+      node.parent.childForFieldName('name')?.id === node.id
+    )
+      return;
     counts.set(node.text, (counts.get(node.text) ?? 0) + 1);
     return;
   }
@@ -509,6 +520,7 @@ function deducibleCoreType(
     if (name === null) return null;
     coreType = name;
   }
+  if (typeNode.type === 'qualified_identifier' && coreType.type === 'type_identifier') return null;
   return coreType;
 }
 
@@ -622,8 +634,9 @@ function inspectParameterDeclarator(paramNode: SyntaxNode): {
   let pointerDepth = 0;
   let refKind: 'none' | 'lvalue-ref' | 'rvalue-ref' = 'none';
   let cur: SyntaxNode | null = paramNode.childForFieldName('declarator');
-  let hops = 8;
-  while (cur !== null && hops-- > 0) {
+  // Each step descends one declarator. A partial count would leave extra
+  // pointer levels on the deduced template argument.
+  while (cur !== null) {
     if (cur.type === 'function_declarator' || cur.type === 'array_declarator') return null;
     if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
       pointerDepth++;

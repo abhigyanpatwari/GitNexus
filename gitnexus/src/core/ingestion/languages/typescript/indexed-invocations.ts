@@ -1,6 +1,6 @@
 import type { ParsedFile, Range, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import type { CallEvidence } from './argument-evidence.js';
 import { expandedSpreadArity } from './call-arguments.js';
@@ -12,6 +12,8 @@ import { declarationScope } from './module-kind.js';
 type Shape = number | 'primitive' | { min: number; max: number };
 export interface IndexedInvocations {
   calls: Record<string, number>;
+  /** Exact call below the trailing subscripts in e.g. xs[i].make(1)[j].save(). */
+  producers?: Record<string, string>;
   members: Record<string, Shape>;
   arguments?: CallEvidence;
 }
@@ -103,8 +105,17 @@ export function recordIndexedInvocation(
 ): void {
   const receiver = call.childForFieldName('function')?.childForFieldName('object');
   // A spread may be empty. Every other argument contributes to the minimum count.
-  if (receiver?.type === 'subscript_expression')
-    facts.calls[sourceRangeKey(at)] = args.filter((arg) => arg.type !== 'spread_element').length;
+  if (receiver?.type !== 'subscript_expression') return;
+  const key = sourceRangeKey(at);
+  facts.calls[key] = args.filter((arg) => arg.type !== 'spread_element').length;
+  let producer = receiver.childForFieldName('object');
+  while (producer?.type === 'subscript_expression') producer = producer.childForFieldName('object');
+  if (producer?.type === 'call_expression') {
+    facts.producers ??= {};
+    facts.producers[key] = sourceRangeKey(
+      syntheticCapture('@reference.call.member', producer, '').range,
+    );
+  }
 }
 
 const workspaces = new WeakMap<

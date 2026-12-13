@@ -24,6 +24,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   callNullModes,
   type CallNullMode,
@@ -280,6 +281,29 @@ function recordAssignmentUse(
   usesByAssignment.set(assignment, entry);
 }
 
+/** A selected signature can return a different element type from its
+ * implementation. Keep the exact producer only for a complete chain whose
+ * indexes can be checked against the receiver and selected result. */
+function indexOverloadedReceivers(
+  producers: Readonly<Record<string, string>>,
+  calls: ReadonlyMap<string, ReferenceSite>,
+  families: OverloadFamilies,
+): void {
+  for (const [outerKey, innerKey] of Object.entries(producers)) {
+    const outer = calls.get(outerKey);
+    const inner = calls.get(innerKey);
+    if (!outer || !inner?.explicitReceiver || !families.methodOwners.has(inner.name)) continue;
+    const chain = decodeReceiverChain(outer.receiverChain);
+    if (
+      !chain ||
+      chain.truncated ||
+      chain.steps.some((step) => step.kind === 'index' && !step.operand)
+    )
+      continue;
+    receiverCalls.set(outer, inner);
+  }
+}
+
 /** Join worker facts after imports and their local aliases have been bound. */
 export function indexTsCallArguments(
   files: readonly ParsedFile[],
@@ -289,11 +313,15 @@ export function indexTsCallArguments(
   const families = indexOverloadFamilies(files, indexes);
   if (!families.methodOwners.size && !families.functionNames.size) return;
   for (const file of files) {
-    const argumentFacts = declarationScope(file.captureSideChannel)?.callArguments;
+    const declarations = declarationScope(file.captureSideChannel);
+    const argumentFacts = declarations?.callArguments;
+    const producers = declarations?.indexedInvocations?.producers;
     const assignments = file.callResultAssignmentSites ?? [];
-    if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts) continue;
+    if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts && !producers)
+      continue;
     const calls = indexReferenceCalls(file.referenceSites, families, argumentFacts);
     if (!calls) continue;
+    if (producers) indexOverloadedReceivers(producers, calls, families);
     const usesByScope = assignmentScopes(assignments);
     for (const fact of file.callableFlowSites ?? [])
       recordArgumentUse(fact, calls, families, usesByScope, indexes);

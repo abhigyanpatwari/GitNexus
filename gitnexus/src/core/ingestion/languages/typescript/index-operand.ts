@@ -28,6 +28,15 @@ import {
 } from './index-signatures.js';
 
 const SIMPLE_PROPERTY_KEYS = new Set(['identifier', 'number', 'string']);
+const CONSTANT_ARGUMENTS = new Set([
+  'identifier',
+  'number',
+  'string',
+  'true',
+  'false',
+  'null',
+  'comment',
+]);
 const INVALID_INDEX_TYPE_NAMES = new Set([
   'boolean',
   'true',
@@ -54,7 +63,11 @@ function parameterNamed(owner: SyntaxNode | null, name: string): SyntaxNode | un
 
 function simpleReceiver(node: SyntaxNode | null): boolean {
   while (node && node.type !== 'identifier' && node.type !== 'this') {
-    if (node.type === 'call_expression' && !node.childForFieldName('arguments')?.namedChildCount) {
+    if (node.type === 'call_expression') {
+      // Reading a name or literal cannot assign or narrow the following index key.
+      const args = node.childForFieldName('arguments');
+      if (args?.namedChildren.some((argument) => !CONSTANT_ARGUMENTS.has(argument.type)))
+        return false;
       node = node.childForFieldName('function');
       continue;
     }

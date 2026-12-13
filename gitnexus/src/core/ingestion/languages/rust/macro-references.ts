@@ -1,4 +1,5 @@
 import {
+  type CaptureMatch,
   type ParsedFile,
   type ReferenceSite,
   type Resolution,
@@ -7,6 +8,7 @@ import {
 } from 'gitnexus-shared';
 import { createReferenceLookup } from '../../resolve-references.js';
 import { referenceSitesInScope } from '../../scope-extractor.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import type {
   ImportResolutionWorkspace,
   ScopeResolver,
@@ -44,6 +46,31 @@ import { resolveRustQualifiedFreeCall, rustImportWorkspaceOf } from './qualified
 import { canonicalRustIdent } from './visibility.js';
 
 type ParsedImport = ParsedFile['parsedImports'][number];
+
+type MacroProducer = { name: string; range: ReferenceSite['atRange'] };
+const macroProducers = new WeakMap<ReferenceSite, MacroProducer>();
+
+export const rustMacroReceiverCall: ScopeResolver['receiverCallSite'] = (site) =>
+  macroProducers.get(site);
+
+function recordMacroProducers(
+  matches: readonly CaptureMatch[],
+  sites: readonly ReferenceSite[],
+): void {
+  let byRange: Map<string, MacroProducer> | undefined;
+  for (const match of matches) {
+    const producer = match['@rust.receiver-producer'];
+    const member = match['@reference.call.member'];
+    if (!producer || !member) continue;
+    byRange ??= new Map();
+    byRange.set(sourceRangeKey(member.range), { name: producer.text, range: producer.range });
+  }
+  if (!byRange) return;
+  for (const site of sites) {
+    const source = byRange.get(sourceRangeKey(site.atRange));
+    if (source) macroProducers.set(site, source);
+  }
+}
 
 const key = (position: { startLine: number; startCol: number }) =>
   position.startLine + ':' + position.startCol;
@@ -693,15 +720,16 @@ function resolveFileMacroArguments(
     const resolve = (path: string) => resolveEvaluation(path, site, file, context);
     if (statement && statementWritesItems(statement.path, resolve)) filled.push(statement.block);
     if (!input) continue;
-    additions.push(
-      ...referenceSitesInScope(
-        synthesizeRustMacroArgumentCalls(input, resolve),
-        file.filePath,
-        site.inScope,
-        rustProvider,
-        indexes.scopeTree,
-      ),
+    const matches = synthesizeRustMacroArgumentCalls(input, resolve);
+    const sites = referenceSitesInScope(
+      matches,
+      file.filePath,
+      site.inScope,
+      rustProvider,
+      indexes.scopeTree,
     );
+    recordMacroProducers(matches, sites);
+    additions.push(...sites);
   }
   const proven = additions.filter(
     (site) => !withinAny(filled, site.atRange) && isProvenAddition(site, qualified, indexes),

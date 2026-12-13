@@ -153,6 +153,63 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     ).toBe('incompatible');
   });
 
+  it('leaves call positions after a pack unknown and keeps fixed positions before it', () => {
+    const [payload] = extractConstraintPayloads(`
+      template<class T, class... Args, class U> requires std::is_integral_v<U>
+      void mixed(T first, Args... args, U last);
+    `);
+    expect(payload.paramArgIndex).toEqual({ T: 0 });
+    const def: SymbolDefinition = {
+      nodeId: 'fn:mixed',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    expect(
+      cppConstraintCompatibility({ arity: 3 }, def, {
+        argumentTypes: ['int', 'double', 'int'],
+      }),
+    ).toBe('unknown');
+  });
+
+  it('never deduces a parameter from the final name of a qualified type', () => {
+    const [fixed, both, global] = extractConstraintPayloads(`
+      template<class Size> requires std::is_integral_v<Size>
+      void fixed(custom::Size value);
+      template<class Size> requires std::is_integral_v<Size>
+      void both(custom::Size value, Size other);
+      template<class Size> requires std::is_integral_v<Size>
+      void global(::Size value);
+    `);
+    expect(fixed.paramArgIndex).toEqual({});
+    expect(both.paramArgIndex).toEqual({ Size: 1 });
+    expect(global.paramArgIndex).toEqual({});
+  });
+
+  it('counts every pointer level before evaluating a constraint', () => {
+    const [payload] = extractConstraintPayloads(`
+      #include <type_traits>
+      template<class T> requires std::is_integral_v<T>
+      void deep(T********* p);
+    `);
+    expect(payload.paramUnwraps?.T).toEqual({ kind: 'pointer', depth: 9 });
+    const def: SymbolDefinition = {
+      nodeId: 'fn:deep',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    for (const base of ['int', 'double']) {
+      const arg = base + '*'.repeat(9);
+      expect(
+        cppConstraintCompatibility({ arity: 1 }, def, {
+          argumentTypes: [arg],
+          argumentTypeClasses: [classifyCppParameterType(arg)],
+        }),
+      ).toBe(base === 'int' ? 'compatible' : 'incompatible');
+    }
+  });
+
   it('uses the complete deduced argument types for is_same_v', () => {
     const [payload] = extractConstraintPayloads(`
       #include <type_traits>
@@ -183,6 +240,11 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     expect(verdict('Alias*, const int*')).toBe('unknown');
     expect(verdict('Alias, Alias')).toBe('compatible');
     expect(verdict('std::vector<int const*>, std::vector<const int*>')).toBe('compatible');
+    expect(verdict('Wrap<Pair<int const*, long>>, Wrap<Pair<const int*, long>>')).toBe(
+      'compatible',
+    );
+    expect(verdict('Wrap<int* const>, Wrap<const int*>')).toBe('unknown');
+    expect(verdict('enum:Mode, ModeAlias')).toBe('unknown');
     expect(verdict('enum:Mode, enum:Mode')).toBe('compatible');
     expect(verdict('enum:Mode, enum:Orientation')).toBe('unknown');
   });
@@ -208,6 +270,14 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     ['T* p, U* q', 'int* const*', 'const int**', 'incompatible'],
     ['T* p, U* q', 'int* const*', 'int* const*', 'compatible'],
     ['T* p, U* q', 'Alias*', 'int*', 'unknown'],
+    ['T& p, U& q', 'int', 'long', 'incompatible'],
+    ['T& p, U& q', 'const int', 'int', 'incompatible'],
+    ['T& p, U& q', 'int const*', 'const int*', 'compatible'],
+    ['T& p, U& q', 'int* const&', 'const int*', 'incompatible'],
+    ['T& p, U& q', 'int* const&', 'int*', 'incompatible'],
+    ['const T& p, U& q', 'const volatile int', 'int', 'incompatible'],
+    ['const T& p, U& q', 'int* const&', 'int*', 'compatible'],
+    ['T& p, U& q', 'Wrapper<int>', 'Wrapper<long>', 'unknown'],
   ])('deduces is_same_v for (%s) with %s and %s', (params, left, right, expected) => {
     const [payload] = extractConstraintPayloads(`
       #include <type_traits>
@@ -473,6 +543,14 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
     const standard = mkSpec('S:std', ['std::vector<int>']);
     const custom = mkSpec('S:custom', ['vector<int>']);
     const context = { scopeId: moduleScopeId, scopes: indexes };
+    const global = mkSpec('S:global', ['::X']);
+    const local = mkSpec('S:local', ['X']);
+    const candidates = [global, local];
+    expect(matchCppTemplateSpecializations(candidates, ['::X'], context)).toEqual([global]);
+    expect(matchCppTemplateSpecializations(candidates, ['X'], context)).toEqual([local]);
+    expect(unifyCppTypePattern('::X', 'int', new Set(['X']), new Map())).toBe(false);
+    const nested = parseCppTypeTerm('::Box<::X, ::ns::Y>');
+    expect(nested && canonicalCppTypeTerm(nested)).toBe('::Box<::X, ::ns::Y>');
     expect(matchCppTemplateSpecializations([standard, custom], ['vector<int>'], context)).toEqual([
       custom,
     ]);
@@ -612,11 +690,14 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
       template<class T, class U = T> struct Either { Either(T, U) {} };
       template<class T = int, class U = T> struct Empty {};
       template<class T, class U = T, class V = const U*> struct Ptr { Ptr(T) {} };
+      template<class T, class U = const T*, class V = U*> struct Pointers { Pointers(T) {} };
+      template<class T, class U = T, class V = Box<const U*>> struct Chain { Chain(T) {} };
       template<class T, class U = typename T::element_type> struct Dependent { Dependent(T) {} };
       struct User { using element_type = long; };
       void test() {
         Box a{1}; Deep b{2}; Either c{3, 4.0}; Empty d{};
         Ptr e{1}; User user; Dependent f{user};
+        Pointers p{42}; Chain chain{42};
       }
     `;
     const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'defaults.cpp');
@@ -633,6 +714,27 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
     expect(bindings?.get('d')?.rawName).toBe('Empty<int, int>');
     expect(bindings?.get('e')?.rawName).toBe('Ptr<int, int, const int*>');
     expect(bindings?.get('f')?.rawName).toBe('Dependent');
+    expect(bindings?.get('p')?.rawName).toBe('Pointers<int, const int*, const int**>');
+    expect(bindings?.get('chain')?.rawName).toBe('Chain<int, int, Box<const int*>>');
+  });
+
+  it('declines deduction when dependent defaults expand exponentially', () => {
+    const defaults = Array.from({ length: 13 }, (_, i) => `class T${i + 1} = Pair<T${i}, T${i}>`);
+    const src = `
+      template<class A, class B> struct Pair {};
+      template<class T0, ${defaults.join(', ')}> struct Wide { Wide(T0) {} };
+      void test() { Wide wide{42}; }
+    `;
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'wide.cpp');
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    cppScopeResolver.populateNamespaceSiblings?.([parsed], finalizeScopeModel([parsed]), {
+      fileContents: new Map([['wide.cpp', src]]),
+    });
+    const binding = parsed.scopes
+      .find((scope) => scope.typeBindings.has('wide'))
+      ?.typeBindings.get('wide');
+    expect(binding?.rawName).toBe('Wide');
   });
 
   it('preserves hexadecimal digits, exponents and built-in suffixes in deduction', () => {

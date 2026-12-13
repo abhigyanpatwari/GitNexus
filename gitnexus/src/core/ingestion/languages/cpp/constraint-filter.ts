@@ -292,6 +292,8 @@ function templateParamIdentity(
   outer: ParameterTypeClass['cv'],
 ): string | undefined {
   if (outer === 'unknown' || shape.indirection === 'unknown' || shape.pointeeKind) return undefined;
+  const base = shape.typeIdentity ?? shape.base;
+  if (!base || base === 'unknown') return undefined;
   const args = shape.templateArguments ? `<${shape.templateArguments.join(', ')}>` : '';
   let spelling = shape.typeIdentity ?? shape.base + args;
   for (let level = 0; level <= depth; level++) {
