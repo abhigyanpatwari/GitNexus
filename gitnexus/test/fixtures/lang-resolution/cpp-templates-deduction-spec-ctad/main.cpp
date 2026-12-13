@@ -57,6 +57,18 @@ void negativeAmbiguousPartialSpecFallback() {
   d.rightSpecHit();
 }
 
+void negativeAmbiguousQualified() {
+  ns::Choice<int, int> item;
+  item.choicePrimaryHit();
+  item.choiceLeftHit();
+  item.choiceRightHit();
+}
+
+void positiveQualifiedPrimary() {
+  ns::Choice<char, char> item;
+  item.choicePrimaryHit();
+}
+
 void positiveQualifiedPartialSpec() {
   ns::Holder<int*> h;
   h.nsPtrSpecHit();

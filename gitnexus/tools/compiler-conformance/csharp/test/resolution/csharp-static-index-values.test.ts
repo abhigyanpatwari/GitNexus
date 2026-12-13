@@ -69,3 +69,45 @@ it('checks imported constants and distinguishes a method group from a returned i
     ).toBe(true);
   }
 });
+
+const escapedRows = useFixture('csharp-static-index-escaped-names', {
+  'Constants.cs': `namespace Lib {
+    public static class Shelf { public const int Zero = 0, One = 1; }
+    public static class @Other { public const int @First = 0, @Second = 1; }
+}
+public class Item { public int Save() => 1; }
+public class Alternate { public int Save() => 2; }
+public enum Choice { A }`,
+  'Escaped.cs': `using static global::@Lib.@Shelf;
+using System.Collections.Generic;
+class Reader {
+    public int ZeroKey(Dictionary<Choice, Item> xs) => xs[Zero].Save();
+    public int OneKey(Dictionary<Choice, Item> xs) => xs[One].Save();
+}`,
+  'Unescaped.cs': `using static Lib.Other;
+using System.Collections.Generic;
+class SecondReader {
+    public int FirstKey(Dictionary<Choice, Item> xs) => xs[First].Save();
+    public int SecondKey(Dictionary<Choice, Item> xs) => xs[Second].Save();
+}`,
+  'Global.cs': `using System.Collections.Generic;
+class GlobalReader {
+    public int GlobalZero(Dictionary<Choice, Item> xs) => xs[0].Save();
+    public int GlobalOne(Dictionary<Choice, Item> xs) => xs[1].Save();
+}`,
+});
+
+it('uses the same identifier spelling for static imports and their owners', () => {
+  // Only a zero constant converts implicitly to Choice.
+  const saves = getRelationships(escapedRows(), 'CALLS').filter(
+    (call) => call.target === 'Save' && call.sourceFilePath !== 'Global.cs',
+  );
+  expect(saves.map((call) => call.source).sort()).toEqual(['FirstKey', 'ZeroKey']);
+});
+
+it('keeps an enum following a block namespace visible without importing that namespace', () => {
+  const saves = getRelationships(escapedRows(), 'CALLS').filter(
+    (call) => call.target === 'Save' && call.sourceFilePath === 'Global.cs',
+  );
+  expect(saves.map((call) => call.source)).toEqual(['GlobalZero']);
+});

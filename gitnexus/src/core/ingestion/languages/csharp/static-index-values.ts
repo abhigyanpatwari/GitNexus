@@ -2,6 +2,7 @@ import type { ParsedFile, Scope, ScopeId, ScopeTree, SymbolDefinition } from 'gi
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type { CsharpParsedImport } from './interpret.js';
 import { csharpIndexMemberDeclaration } from './declared-indexers.js';
@@ -103,13 +104,28 @@ interface StaticValues {
 }
 const fileValues = new WeakMap<ScopeTree, StaticValues>();
 
+/** A verbatim marker or Unicode escape on any segment can appear on
+ * either side of a using static directive. Preserve source spellings in the graph. */
+function staticTypeName(path: string): string {
+  return withoutTypeComments(path)
+    .trim()
+    .replace(/^global\s*::/u, '')
+    .split('.')
+    .map((part) => canonicalName(part.trim()))
+    .join('.');
+}
+
+function staticOwnerName(owner: SymbolDefinition): string {
+  return staticTypeName([owner.namespacePrefix, owner.qualifiedName].filter(Boolean).join('.'));
+}
+
 function addStaticFile(data: StaticValues, file: ParsedFile): void {
   const facts = file.captureSideChannel as StaticIndexFacts | undefined;
   const values = facts?.staticIndexMembers;
   if (facts?.primitiveIndexValues) data.primitives.set(file.filePath, facts.primitiveIndexValues);
   for (const def of file.localDefs) {
     if (def.type !== 'Class' || !def.declarationRange) continue;
-    const name = [def.namespacePrefix, def.qualifiedName].filter(Boolean).join('.');
+    const name = staticOwnerName(def);
     const members = values?.[coordinate(def.declarationRange)];
     if (data.owners.has(name) || !members) data.owners.set(name, null);
     else data.owners.set(name, members);
@@ -118,7 +134,7 @@ function addStaticFile(data: StaticValues, file: ParsedFile): void {
     if (!entry.importsMembers || !entry.declaredAtScope) continue;
     if (entry.global) data.ambiguousGlobals = true;
     const names = data.imports.get(entry.declaredAtScope) ?? [];
-    names.push(entry.targetRaw.replace(/^global::/u, ''));
+    names.push(staticTypeName(entry.targetRaw));
     data.imports.set(entry.declaredAtScope, names);
   }
 }
@@ -136,7 +152,9 @@ export function indexCsharpStaticValues(files: readonly ParsedFile[], tree: Scop
 
 function ambiguousEnclosingClass(scope: Scope, name: string): boolean {
   if (scope.kind !== 'Class') return false;
-  return scope.ownedDefs.some((def) => def.qualifiedName?.split('.').at(-1) === name);
+  return scope.ownedDefs.some(
+    (def) => canonicalName(def.qualifiedName?.split('.').at(-1) ?? '') === name,
+  );
 }
 
 function importedMember(name: string, via: Route): string | undefined {
@@ -182,7 +200,7 @@ function qualifiedConstantValue(
   if (claim.status !== 'resolved' || claim.typeBinding || claim.bindings.length !== 1) return;
   const owner = claim.bindings[0].def;
   if (owner.type !== 'Class') return;
-  const name = [owner.namespacePrefix, owner.qualifiedName].filter(Boolean).join('.');
+  const name = staticOwnerName(owner);
   const members = fileValues.get(indexes.scopeTree)?.owners.get(name);
   const matches = members?.filter(([key]) => key === member);
   if (matches?.length !== 1) return;

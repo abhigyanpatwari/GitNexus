@@ -22,6 +22,7 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeCppTypeName } from './interpret.js';
+import { stringLiteralElementType } from './string-literal.js';
 import {
   canonicalCppTypeTerm,
   isCppPatternMoreSpecialized,
@@ -35,15 +36,16 @@ type NumberLiteralClassifier = (raw: string) => ParameterTypeClass | undefined;
 
 export interface CppCtadArgFact {
   readonly known: boolean;
-  /** Type spelling used for deduction (`int`, `double`, `string`, `int*`, `const int*`, `User`). */
+  /** Type spelling used for deduction (`int`, `double`, `const char*`, `int*`, `const int*`, `User`). */
   readonly typeSpelling: string;
-  readonly isStringLiteral?: boolean;
   readonly identName?: string;
 }
 
 export interface CppCtadSiteFact {
   readonly varName: string;
   readonly writtenType: string;
+  /** The initializer constructs a pointer with new. */
+  readonly allocated?: true;
   readonly declRange: Range;
   readonly isBracedInit: boolean;
   readonly args: readonly CppCtadArgFact[];
@@ -111,6 +113,7 @@ function validCtadSite(site: CppCtadSiteFact): boolean {
   return (
     typeof site?.varName === 'string' &&
     typeof site.writtenType === 'string' &&
+    (site.allocated === undefined || site.allocated === true) &&
     typeof site.isBracedInit === 'boolean' &&
     Number.isInteger(site.declRange?.startLine) &&
     Number.isInteger(site.declRange?.startCol) &&
@@ -121,8 +124,7 @@ function validCtadSite(site: CppCtadSiteFact): boolean {
       (arg: CppCtadArgFact) =>
         typeof arg?.known === 'boolean' &&
         typeof arg.typeSpelling === 'string' &&
-        (arg.identName === undefined || typeof arg.identName === 'string') &&
-        (arg.isStringLiteral === undefined || typeof arg.isStringLiteral === 'boolean'),
+        (arg.identName === undefined || typeof arg.identName === 'string'),
     )
   );
 }
@@ -273,7 +275,9 @@ function localTemplateArguments(
   return undefined;
 }
 
-const CTAD_WALK_CONTAINERS: ReadonlySet<string> = new Set([
+// Local argument capture and workspace deduction must see the same declarations,
+// including templates under conditional compilation or language linkage.
+export const CTAD_TYPE_CONTAINERS: ReadonlySet<string> = new Set([
   'translation_unit',
   'namespace_definition',
   'declaration_list',
@@ -287,6 +291,10 @@ const CTAD_WALK_CONTAINERS: ReadonlySet<string> = new Set([
   'class_specifier',
   'struct_specifier',
   'field_declaration_list',
+]);
+
+const CTAD_WALK_CONTAINERS: ReadonlySet<string> = new Set([
+  ...CTAD_TYPE_CONTAINERS,
   'function_definition',
   'compound_statement',
   'if_statement',
@@ -417,6 +425,7 @@ function collectDeclarationCtadSites(
     out.push({
       varName: parsed.varName,
       writtenType: parsed.writtenType,
+      ...(parsed.allocated ? { allocated: parsed.allocated } : {}),
       declRange: nodeRange(declNode),
       isBracedInit: parsed.isBracedInit,
       args,
@@ -429,6 +438,7 @@ interface CtadCandidate {
   writtenType: string;
   argNodes: SyntaxNode[];
   isBracedInit: boolean;
+  allocated?: true;
 }
 
 function extractAutoCtadCandidate(varName: string, value: SyntaxNode): CtadCandidate | null {
@@ -456,6 +466,7 @@ function extractAutoCtadCandidate(varName: string, value: SyntaxNode): CtadCandi
     writtenType,
     argNodes: listArgumentNodes(args),
     isBracedInit: compound || args.type === 'initializer_list',
+    ...(compound ? {} : { allocated: true }),
   };
 }
 
@@ -626,8 +637,15 @@ function classifyCtadArgNode(
       return { known: true, typeSpelling: 'bool' };
     case 'string_literal':
     case 'raw_string_literal':
-    case 'concatenated_string':
-      return { known: true, typeSpelling: 'string', isStringLiteral: true };
+    case 'concatenated_string': {
+      // By-value deduction applies array-to-pointer conversion before matching guides.
+      const element = stringLiteralElementType(
+        cur.type === 'concatenated_string' ? cur.namedChildren : [cur],
+      );
+      return element
+        ? { known: true, typeSpelling: 'const ' + element + '*' }
+        : { known: false, typeSpelling: '' };
+    }
     case 'null':
     case 'nullptr':
       return { known: true, typeSpelling: 'nullptr_t' };
@@ -1034,6 +1052,7 @@ function bindCtadSites(
     const existing = bindings.get(site.varName);
     bindings.set(site.varName, {
       rawName: normalized,
+      ...(site.allocated ? { declaredSpelling: fullSpelling + '*' } : {}),
       declaredAtScope: existing?.declaredAtScope ?? hostScope.id,
       lookupPosition: existing?.lookupPosition ?? {
         startLine: site.declRange.startLine,
@@ -1048,7 +1067,8 @@ function bindCtadSites(
 
 function resolveArgFromScopeIfNeeded(arg: CppCtadArgFact, scope: Scope): CppCtadArgFact {
   if (arg.identName !== undefined && (!arg.known || !arg.typeSpelling.includes('<'))) {
-    const bound = scope.typeBindings.get(arg.identName)?.rawName;
+    const binding = scope.typeBindings.get(arg.identName);
+    const bound = binding?.declaredSpelling ?? binding?.rawName;
     if (bound !== undefined && bound.includes('<')) {
       return { known: true, typeSpelling: bound, identName: arg.identName };
     }
@@ -1375,21 +1395,9 @@ function matchParamAgainstCtadArg(
   paramSet: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
 ): boolean {
-  if (
-    unifyCppTypePattern(paramPattern, arg.typeSpelling, paramSet, bindings, {
-      adjustCallParam: true,
-    })
-  ) {
-    return true;
-  }
-  // String literal `"abc"` decays to `const char*` in C++ (`Box(const T*)` -> `T = char`,
-  // `Box(T)` -> `const char*` when primary requires pointer, or `const char*` concrete param).
-  if (arg.isStringLiteral === true) {
-    return unifyCppTypePattern(paramPattern, 'const char*', paramSet, bindings, {
-      adjustCallParam: true,
-    });
-  }
-  return false;
+  return unifyCppTypePattern(paramPattern, arg.typeSpelling, paramSet, bindings, {
+    adjustCallParam: true,
+  });
 }
 
 function nonTemplateGuideMatches(

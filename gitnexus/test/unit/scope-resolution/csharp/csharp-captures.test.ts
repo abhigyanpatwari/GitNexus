@@ -12,7 +12,19 @@ import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/language
 import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
 import { getCsharpParser } from '../../../../src/core/ingestion/languages/csharp/query.js';
 import { recoverNativeTypeParameters } from '../../../../src/core/ingestion/languages/csharp/generic-parameter-recovery.js';
-import { collectCsharpIndexerBases } from '../../../../src/core/ingestion/languages/csharp/indexer-bases.js';
+import {
+  beginIndexerBases,
+  collectCsharpIndexerBases,
+} from '../../../../src/core/ingestion/languages/csharp/indexer-bases.js';
+
+it('retains static index members when they are the only captured facts', () => {
+  const facts = beginIndexerBases('Source.cs');
+  facts.staticIndexMembers = { '1:0': [['Key', '()int']] };
+  expect(collectCsharpIndexerBases('Source.cs')?.staticIndexMembers).toEqual(
+    facts.staticIndexMembers,
+  );
+  expect(collectCsharpIndexerBases('Source.cs')).toBeUndefined();
+});
 
 it('retains the type parameter of a top-level local function across capture', () => {
   emitCsharpScopeCaptures('static void Visit<T>(T value) {}', 'Program.cs');

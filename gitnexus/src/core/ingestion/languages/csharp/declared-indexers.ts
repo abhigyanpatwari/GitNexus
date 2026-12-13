@@ -1,3 +1,4 @@
+import { invocationFacts, invocationTypeNames } from './extension-facts.js';
 import { convertsCsharpResult } from './numeric-index.js';
 import { makeScopeId, type Scope, type ScopeId, type SymbolDefinition } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -56,13 +57,56 @@ function soleIndexer(scope: Scope): SymbolDefinition | null | undefined {
   return only;
 }
 
+function uniqueDefinition(types: readonly SymbolDefinition[]): SymbolDefinition | undefined {
+  return types.every((def) => def.nodeId === types[0].nodeId) ? types[0] : undefined;
+}
+
+function indexerScope(owner: SymbolDefinition, ctx: Context): Scope | undefined {
+  if (!owner.declarationRange) return;
+  const id = makeScopeId({
+    filePath: owner.filePath,
+    range: owner.declarationRange,
+    kind: 'Class',
+  });
+  return ctx.indexes.scopeTree.getScope(id);
+}
+
+/** Look at all parts before choosing the declaration that supplies the indexer.
+ * Keep overload sets, conditional indexers and incomplete declarations opaque. */
+function partialIndexerOwner(
+  types: readonly SymbolDefinition[],
+  ctx: Context,
+): SymbolDefinition | undefined {
+  const first = types[0];
+  if (!invocationFacts(first, ctx.indexes)?.partial) return uniqueDefinition(types);
+  const parts = invocationTypeNames(ctx.indexes)?.parts(first);
+  if (!parts?.length) return;
+  const ids = new Set(parts.map((part) => part.nodeId));
+  if (types.some((type) => !ids.has(type.nodeId))) return;
+  let owner: SymbolDefinition | undefined;
+  for (const part of parts) {
+    if (part.type !== first.type || !invocationFacts(part, ctx.indexes)?.partial) return;
+    const scope = indexerScope(part, ctx);
+    if (!scope) return;
+    const member = soleIndexer(scope);
+    if (member === undefined) continue;
+    if (!member || owner) return;
+    owner = part;
+  }
+  return owner;
+}
+
 function typeAt(
   name: string,
   scope: ScopeId,
   context: Context,
   position = context.position,
+  select: (types: readonly SymbolDefinition[]) => SymbolDefinition | undefined = uniqueDefinition,
 ): SymbolDefinition | undefined {
-  if (name.includes('.')) return resolveQualifiedClassSpelling(scope, name, context.indexes);
+  if (name.includes('.')) {
+    const qualified = resolveQualifiedClassSpelling(scope, name, context.indexes);
+    return qualified && select([qualified]);
+  }
   if (bindsTypeParameter(scope, name, context.indexes)) return;
   const options = { purpose: 'type' as const, position };
   let at = scope;
@@ -71,8 +115,7 @@ function typeAt(
     const types = claim.bindings
       .map((ref) => ref.def)
       .filter((def) => typeDeclarations.has(def.type));
-    if (types.length)
-      return types.every((def) => def.nodeId === types[0].nodeId) ? types[0] : undefined;
+    if (types.length) return select(types);
     // A method of the same name cannot stand for a written parameter type.
     if (
       claim.imports.length ||
@@ -127,6 +170,7 @@ function lookupIndexerOwner(
     scope,
     ctx,
     parent?.owner.declarationRange,
+    (types) => partialIndexerOwner(types, ctx),
   );
   if (!owner?.declarationRange || !visibleOwner(owner, spelling, tiers(scope))) return;
   // A class cannot inherit an indexer from the interfaces it implements.
@@ -134,12 +178,7 @@ function lookupIndexerOwner(
   if (!INDEXER_OWNER_TYPES.has(owner.type)) return;
   const args = typeApplicationArguments(written);
   if ((owner.typeParameters?.length ?? 0) !== (args?.length ?? 0)) return;
-  const id = makeScopeId({
-    filePath: owner.filePath,
-    range: owner.declarationRange,
-    kind: 'Class',
-  });
-  const body = ctx.indexes.scopeTree.getScope(id);
+  const body = indexerScope(owner, ctx);
   if (!body) return;
   const actuals = parent ? args?.map((arg) => atomAtUse(arg, parent, ctx)) : args;
   return { scope: body, owner, actuals };
@@ -155,7 +194,11 @@ function* indexerOwners(
   while (level && !seen.has(level.scope)) {
     seen.add(level.scope);
     const base = csharpIndexerBase(level.scope, ctx.indexes.scopeTree);
-    if (base === null) return; // Partial or conditional members can supply other candidates.
+    if (base === null) {
+      // Only a checked direct indexer is known across partial declarations.
+      if (invocationFacts(level.owner, ctx.indexes)?.partial) yield level;
+      return;
+    }
     yield level;
     if (base === undefined) return; // No single known next level.
     level = base ? lookupIndexerOwner(base, ctx, tiers, level) : null;

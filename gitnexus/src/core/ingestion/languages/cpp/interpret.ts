@@ -1,3 +1,4 @@
+import { ungroupedOffsets } from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
 /**
@@ -293,7 +294,7 @@ function cleanTemplateSpelling(text: string): string | undefined {
   const rebuilt: string[] = [];
   let depth = 0;
   let segStart = 0;
-  for (let i = 0; i < text.length; i++) {
+  for (const i of ungroupedOffsets(text)) {
     const ch = text[i];
     if (ch === '<') {
       if (depth === 0) {

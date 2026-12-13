@@ -176,8 +176,8 @@
     "digest": "d543f4cf98de276389346162d9b1210f1152a07e98e4d3abfb0ffa5b176ff16e"
   },
   "rust-axum-routes/src/routes.rs": {
-    "captureGroups": 53,
-    "digest": "f0b0b81c0edcaf809af1a23cdbd596e047a4e544d94d301060699cecbb0253eb"
+    "captureGroups": 74,
+    "digest": "e15c9458fc473eb0823efe46886456b6bbc1477a01fe5b9c4426abbf9aa64400"
   },
   "rust-call-result-binding/src/main.rs": {
     "captureGroups": 12,

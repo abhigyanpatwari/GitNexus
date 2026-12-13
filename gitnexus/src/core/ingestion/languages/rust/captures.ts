@@ -226,6 +226,8 @@ export interface RustMacroFacts {
   readonly indexDeclarations?: RustIndexDeclarations;
   readonly invocations?: Readonly<Record<string, RustMacroInput>>;
   readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
+  /** A #[proc_macro] export looks like a function in the source but names an opaque macro to callers. */
+  readonly proceduralMacros?: readonly string[];
   readonly uncertainPrelude?: boolean;
   /** The `extern crate` items of the file that name or rename a standard crate. At the top level of
    * the crate root they put the name in the extern prelude of the crate; elsewhere they bind it in
@@ -282,6 +284,7 @@ function storeRustFacts(
     facts.indexDeclarations ||
     facts.invocations ||
     facts.definitions ||
+    facts.proceduralMacros ||
     facts.blockMacros ||
     facts.uncertainPrelude ||
     facts.externCrates ||
@@ -300,12 +303,15 @@ function storeRustFacts(
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: { name: string; line: number; exported: boolean }[] = [];
   const mods: RustMacroFacts['mods'][number][] = [];
+  const proceduralMacros: string[] = [];
   for (const node of root.namedChildren) {
     const name = node.childForFieldName('name')?.text;
     if (name === undefined) continue;
     const line = node.startPosition.row + 1;
     if (node.type === 'macro_definition') {
       macros.push({ name, line, exported: rustExportsMacro(node) });
+    } else if (node.type === 'function_item' && hasAttribute(node, 'proc_macro')) {
+      proceduralMacros.push(canonicalRustIdent(name));
     } else if (node.type === 'mod_item' && node.childForFieldName('body') === null) {
       mods.push({
         name: name.replace(/^r#/, ''),
@@ -319,6 +325,7 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   return {
     macros,
     mods,
+    ...(proceduralMacros.length && { proceduralMacros }),
     moduleDeclarations: rustModuleDeclarations(root),
     indexDeclarations: rustIndexDeclarations(root),
   };

@@ -1,5 +1,17 @@
 [
   {
+    "project": "csharp-partial-indexers",
+    "families": ["Save"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-member-visibility",
+    "families": ["Pick"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
     "project": "csharp-explicit-ordinary-arguments",
     "families": ["F", "G", "H", "Static"],
     "sites": 13,

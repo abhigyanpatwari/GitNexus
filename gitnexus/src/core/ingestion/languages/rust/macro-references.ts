@@ -32,13 +32,16 @@ import {
   isStandardCrate,
 } from './macro-evaluation.js';
 import {
+  importMayBindMacroName,
   rustGlobIsOpaque,
   rustLayoutChildFile,
   rustLayoutCrateRootOf,
   rustMacroFactsOf,
   type RustGlobExports,
+  type RustGlobNamespace,
 } from './import-target.js';
 import { resolveRustQualifiedFreeCall, rustImportWorkspaceOf } from './qualified-call.js';
+import { canonicalRustIdent } from './visibility.js';
 
 type ParsedImport = ParsedFile['parsedImports'][number];
 
@@ -56,13 +59,14 @@ interface VisibleImports {
   readonly imports: ParsedFile['parsedImports'];
   /** The imports that bind `name` at the invocation: a block-scoped `use`
    * shadows an outer one, so the innermost scope that imports the name wins. */
-  readonly named: (name: string) => NamedImports;
+  readonly named: (name: string, namespace?: RustGlobNamespace) => NamedImports;
 }
 
 function visibleImports(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
   start: ScopeId,
+  exportable: ExportableNames,
 ): VisibleImports {
   const chain: ScopeId[] = [];
   for (const id of [start, ...indexes.scopeTree.getAncestors(start)]) {
@@ -75,8 +79,13 @@ function visibleImports(
   const imports = file.parsedImports.filter((imp) => chain.includes(scopeOf(imp)));
   return {
     imports,
-    named(name) {
-      const named = imports.filter((imp) => 'localName' in imp && imp.localName === name);
+    named(name, namespace = 'macro') {
+      const named = imports.filter(
+        (imp) =>
+          'localName' in imp &&
+          canonicalRustIdent(imp.localName) === name &&
+          exportable.mayBind(imp, file.filePath, namespace),
+      );
       const nearerGlobs: ParsedImport[] = [];
       for (const scope of chain) {
         const sources = named.filter((imp) => scopeOf(imp) === scope);
@@ -108,15 +117,20 @@ interface MacroLookup {
  * the glob, or a module it republishes by glob (`pub use m::*`, as far as the module that wrote
  * each glob can see), has a glob that did not resolve. */
 interface ExportableNames {
-  /** An unresolved glob can export any name. For a known module, check the namespace
-   * of the declarations and imports it can export under that name. */
-  readonly exports: (glob: ParsedImport, name: string, namespace?: 'macro' | 'type') => boolean;
+  /** Type-only imports cannot shadow macros, even when a nearer block imports the same name. */
+  readonly mayBind: (source: ParsedImport, file: string, namespace: RustGlobNamespace) => boolean;
+  /** An unresolved glob can export any name. Check the requested namespace for known modules. */
+  readonly exports: (glob: ParsedImport, name: string, namespace?: RustGlobNamespace) => boolean;
   /** The glob names a standard crate (`use std::*`, `use core::prelude::v1::*`) and the module that
    * writes it declares or imports no name of that crate, so it exports standard items only. */
   readonly standard: (glob: ParsedImport) => boolean;
 }
 
-const STD_PATH = /^(::)?(std|core|alloc)::(?:(\w+)::)?(?:r#)?(\w+)$/u;
+function canonicalMacroPath(path: string): string {
+  return path.includes('r#') ? path.split('::').map(canonicalRustIdent).join('::') : path;
+}
+
+const STD_PATH = /^(::)?(std|core|alloc)::(?:(\w+)::)?(\w+)$/u;
 
 /** Whether a standard path is bound here. `::std` is the crate the extern prelude names, whatever
  * the macro prelude holds (`#[macro_use]`, `#![no_implicit_prelude]`); a bare `std` is the nearest
@@ -138,7 +152,7 @@ function importedStandard(name: string, context: MacroLookup): MacroEvaluation |
   const { sources, nearerGlobs } = context.importsNamed(name);
   if (sources.length) {
     return sources.length === 1 && !nearerGlobs.length
-      ? standardFromPath(sources[0].targetRaw, context)
+      ? standardFromPath(canonicalMacroPath(sources[0].targetRaw), context)
       : undefined;
   }
   if (context.implicitPrelude === 'available' && !globsMayExport(name, context.imports, context))
@@ -161,7 +175,7 @@ function globsMayExport(
   name: string,
   imports: ParsedFile['parsedImports'],
   context: Pick<MacroLookup, 'exportable'>,
-  namespace: 'macro' | 'type' = 'macro',
+  namespace: RustGlobNamespace = 'macro',
 ): boolean {
   const { exports, standard } = context.exportable;
   return imports.some(
@@ -177,12 +191,12 @@ const STD_RELATIVE_PATH = /^(?:std|core|alloc)::/u;
 function aliasedStandardPath(path: string, context: MacroLookup): string | undefined {
   const [first, ...rest] = path.split('::');
   if (!first || rest.length === 0 || isStandardCrate(first)) return undefined;
-  const { sources } = context.importsNamed(first);
+  const { sources } = context.importsNamed(first, 'type');
   const [imp] = sources;
-  if (sources.length !== 1 || !('importedName' in imp) || !isStandardCrate(imp.importedName))
-    return undefined;
-  return imp.targetRaw.replace(/^::/u, '') === imp.importedName
-    ? '::' + imp.importedName + '::' + rest.join('::')
+  if (sources.length !== 1 || !('importedName' in imp)) return undefined;
+  const crate = canonicalRustIdent(imp.importedName);
+  return isStandardCrate(crate) && importsCrate(imp, crate)
+    ? '::' + crate + '::' + rest.join('::')
     : undefined;
 }
 
@@ -211,8 +225,11 @@ function onlyThroughHiddenImport(
 ): boolean {
   const { sources } = context.importsNamed(name);
   if (sources.length > 0) return false;
-  const hidden = file.parsedImports.filter((imp) =>
-    'localName' in imp ? imp.localName === name : false,
+  const hidden = file.parsedImports.filter(
+    (imp) =>
+      'localName' in imp &&
+      canonicalRustIdent(imp.localName) === name &&
+      context.exportable.mayBind(imp, file.filePath, 'macro'),
   );
   return (
     hidden.length > 0 &&
@@ -230,13 +247,14 @@ function resolveEvaluation(
   file: ParsedFile,
   context: MacroLookup,
 ): MacroEvaluation | undefined {
-  const standardPath = aliasedStandardPath(path, context) ?? path;
+  const canonical = canonicalMacroPath(path);
+  const standardPath = aliasedStandardPath(canonical, context) ?? canonical;
   if (isStandardPath(standardPath, context)) return standardFromPath(standardPath, context);
   // Any other path (`self::take`, `super::take`, `a::take`) is looked up under its written
   // spelling: `bindWrittenPathMacros` (macro-scope.ts) bound each module-qualified invocation
   // under that spelling, in the scope of the invocation, to the macro the path names. A path
   // rustc rejects, or one that names nothing indexed, has no such binding and finds no candidate.
-  const name = path.includes('::') ? path : path.replace(/^r#/u, '');
+  const name = path.includes('::') ? path : canonical;
   const candidates = context
     .lookup({ ...site, kind: 'macro', name })
     .filter((candidate) =>
@@ -396,7 +414,7 @@ function exportableNamesOf(
   for (const file of files)
     for (const imp of file.parsedImports) if (imp.kind === 'wildcard') hosts.set(imp, file);
   const standard = (glob: ParsedImport): boolean => {
-    const crate = STD_GLOB.exec(glob.targetRaw)?.[1];
+    const crate = STD_GLOB.exec(canonicalMacroPath(glob.targetRaw))?.[1];
     const file = hosts.get(glob);
     if (crate === undefined || !file) return false;
     const scope = glob.declaredAtScope ?? file.moduleScope;
@@ -417,7 +435,7 @@ function exportableNamesOf(
   const exports = (
     glob: ParsedImport,
     name: string,
-    namespace: 'macro' | 'type' = 'macro',
+    namespace: RustGlobNamespace = 'macro',
   ): boolean => {
     const byName = known.get(glob) ?? new Map<string, boolean>();
     known.set(glob, byName);
@@ -430,7 +448,11 @@ function exportableNamesOf(
     }
     return result;
   };
-  return { exports, standard };
+  return {
+    exports,
+    standard,
+    mayBind: (source, file, namespace) => importMayBindMacroName(source, file, context, namespace),
+  };
 }
 
 function indexMacros(files: readonly ParsedFile[]) {
@@ -451,6 +473,23 @@ function moduleScopeOf(scope: ScopeId, indexes: ScopeResolutionIndexes): ScopeId
   return scope;
 }
 
+/** A macro never occupies the type namespace. A module-level fallback can
+ * also surface a sibling's nested module without a binding in this scope. */
+function claimShadowsCrate(
+  claim: ReturnType<typeof lookupNameClaim>,
+  crate: StandardCrate,
+): boolean {
+  if (claim.status === 'blocked') {
+    // The namespace-aware import lookup already checked named imports.
+    return !claim.imports.length || claim.claims.some((entry) => entry.kind !== 'import');
+  }
+  return claim.bindings.some(({ def, origin }) => {
+    if (def.type === 'Macro') return false;
+    if (def.type !== 'Namespace' || origin !== 'local') return true;
+    return claim.scope?.bindings.get(crate)?.some((b) => b.def.nodeId === def.nodeId);
+  });
+}
+
 /** What a site's `std` (or `core`, `alloc`) is: `shadowed` by a `mod std`, an import or a glob export
  * of the site's own module (a name of a parent module is no name here), `explicit` where the module
  * imports the standard crate (`use ::std;`) or has `extern crate std;` at its top, or `free`, the
@@ -469,21 +508,18 @@ function rootBinding(
     position: site.atRange,
     purpose: 'type',
   });
-  const { sources, nearerGlobs } = visible.named(crate);
+  const { sources, nearerGlobs } = visible.named(crate, 'type');
   const named = sources[0];
+  const shadow = claimShadowsCrate(claim, crate);
   if (named) {
     const importScope = named.declaredAtScope ?? file.moduleScope;
     const nearerItem =
-      claim.scope && indexes.scopeTree.getAncestors(claim.scope.id).includes(importScope);
+      shadow && claim.scope && indexes.scopeTree.getAncestors(claim.scope.id).includes(importScope);
     if (nearerItem || globsMayExport(crate, nearerGlobs, context, 'type')) return 'shadowed';
     return sources.every((imp) => importsCrate(imp, crate)) ? 'explicit' : 'shadowed';
   }
   const own = moduleScopeOf(site.inScope, indexes);
-  if (
-    claim.status !== 'absent' &&
-    claim.scope !== undefined &&
-    moduleScopeOf(claim.scope.id, indexes) === own
-  )
+  if (shadow && claim.scope !== undefined && moduleScopeOf(claim.scope.id, indexes) === own)
     return 'shadowed';
   const items = (rustMacroFactsOf(file).externCrates ?? []).filter(
     (item) => (item.alias ?? item.name) === crate && externItemReaches(item, site, own, file),
@@ -513,8 +549,8 @@ function withinRange(at: { startLine: number; startCol: number }, range: RustSou
 /** The import names the crate `crate` itself (`use ::std;`, `use std;`), not an item of it. */
 const importsCrate = (imp: ParsedImport, crate: StandardCrate): boolean =>
   'importedName' in imp &&
-  imp.importedName === crate &&
-  imp.targetRaw.replace(/^::/u, '') === crate;
+  canonicalRustIdent(imp.importedName) === crate &&
+  canonicalMacroPath(imp.targetRaw).replace(/^::/u, '') === crate;
 
 /** The module files that carry no extern prelude: a declaration `#[no_implicit_prelude] mod name;`
  * names them, or the module that declares them has none (a module inherits the attribute from the
@@ -597,7 +633,7 @@ function resolveFileMacroArguments(
   const importsAt = (scope: ScopeId) => {
     let visible = importsByScope.get(scope);
     if (!visible) {
-      visible = visibleImports(file, indexes, scope);
+      visible = visibleImports(file, indexes, scope, env.exportable);
       importsByScope.set(scope, visible);
     }
     return visible;

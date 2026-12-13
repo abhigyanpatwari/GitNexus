@@ -56,6 +56,7 @@ function resolutionFixtureRule(label, extensions, projectPaths, source, independ
   };
 }
 
+const cDirective = /#\s*(?:include|define)\b/;
 const rules = new Map([
   [
     'typescript',
@@ -81,7 +82,7 @@ const rules = new Map([
       'C',
       ['.c', '.h'],
       [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/c-[^/]+/],
-      /#include\b|\b(?:struct|union|typedef|int|void|static|extern|enum)\s+[\w*{]/,
+      [cDirective, /\b(?:struct|union|typedef|int|void|static|extern|enum)\s+[\w*{]/],
     ),
   ],
   [
@@ -90,7 +91,10 @@ const rules = new Map([
       'C++',
       ['.cpp', '.cc', '.cxx', '.hpp', '.hh', '.hxx', '.h'],
       [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/cpp-[^/]+/],
-      /#include\b|\b(?:namespace|class|struct|typedef|using|auto|int|void|static|enum)\s+[\w*{]|\btemplate\s*</,
+      [
+        cDirective,
+        /\b(?:namespace|class|struct|typedef|using|auto|int|void|static|enum)\s+[\w*{]|\btemplate\s*</,
+      ],
     ),
   ],
   [
@@ -366,7 +370,7 @@ function fixtureRow(node, parent, bindings, policy) {
   const source = parent.properties.find(
     (entry) => entry.type === 'ObjectProperty' && ['content', 'source'].includes(nameOf(entry.key)),
   );
-  return source && policy.source.test(literal(source.value, bindings)) ? file : undefined;
+  return source && policy.matchesSource(literal(source.value, bindings)) ? file : undefined;
 }
 
 function virtualSource(node, parent, bindings, policy) {
@@ -381,7 +385,7 @@ function virtualSource(node, parent, bindings, policy) {
     literal(value.elements[0], bindings) === policy.id;
   if (!languageRow && !policy.sourceFile(key)) return undefined;
   const source = literal(languageRow ? value.elements[1] : value, bindings);
-  return policy.source.test(source) ? key : undefined;
+  return policy.matchesSource(source) ? key : undefined;
 }
 
 function stubExports(node) {
@@ -530,8 +534,10 @@ export function fixtureUses(
   const projectFile = (value) =>
     typeof value === 'string' && extensions.some((suffix) => value.endsWith(suffix));
   const sourceFile = (value) => inspectInline && projectFile(value);
+  const sources = [rule.source].flat();
   const policy = {
     ...rule,
+    matchesSource: (text) => sources.some((pattern) => pattern.test(text)),
     id: provider,
     ownsProject:
       rule.ownsProject ??

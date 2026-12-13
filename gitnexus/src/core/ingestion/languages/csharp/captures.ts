@@ -112,8 +112,9 @@ function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode |
     node,
     JSON.stringify(keys),
   );
-  const owner = node.parent?.parent;
-  if (!owner || hasModifier(owner, 'partial')) return;
+  // A conditional branch can hide an alternative declaration. Partial
+  // owners are checked as a group once every file has been captured.
+  if (node.parent?.type !== 'declaration_list') return;
   const type = node.childForFieldName('type');
   if (type && publicGetter(node))
     group['@declaration.field-type'] = nodeToCapture('@declaration.field-type', type);

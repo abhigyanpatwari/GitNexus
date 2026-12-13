@@ -13,6 +13,7 @@ fn runs(f: fn()) -> usize { RUNS.store(0, Ordering::SeqCst); f(); RUNS.load(Orde
 
 fn via_std_absolute() { ::std::assert!(helper()); } // 1: `std` is not renamed
 fn via_std_relative() { std::assert!(helper()); } // 1
+fn via_raw_shadow() { ::r#core::r#assert!(helper()); } // 0: raw core also names other
 fn via_core_absolute() { ::core::assert!(helper()); } // 0: `core` is `other`
 fn via_core_relative() { core::assert!(helper()); } // 0
 mod child {
@@ -20,7 +21,8 @@ mod child {
     pub fn via_child_core() { core::assert!(crate::helper()); } // 0: the extern prelude names `other`
 }
 
-// The nested alias affects only bare `alloc` here. `::alloc` still names the standard crate.
+// The nested item shadows alloc only in this module. Absolute ::alloc and
+// references to alloc elsewhere in the crate still name the standard crate.
 mod nested {
     extern crate other as alloc;
     pub fn via_nested_alloc() { alloc::assert!(crate::helper()); } // 0
@@ -31,6 +33,7 @@ fn via_root_alloc() { ::alloc::vec![helper()]; } // 1
 
 fn main() {
     assert_eq!([runs(via_std_absolute), runs(via_std_relative)], [1; 2]);
+    assert_eq!(runs(via_raw_shadow), 0);
     assert_eq!([runs(via_core_absolute), runs(via_core_relative)], [0; 2]);
     assert_eq!([runs(child::via_child_std), runs(child::via_child_core)], [1, 0]);
     assert_eq!(runs(via_root_alloc), 1);

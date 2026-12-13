@@ -52,6 +52,7 @@ import {
   extractTemplateArguments,
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
+import { parameterDelimiters } from '../../utils/type-parameters.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
 import { cachedNameLookupStart } from './name-lookup-cache.js';
 
@@ -1326,23 +1327,16 @@ function classDefsByQualifiedName(
 
 function extractRawTemplateArguments(rawClassName: string): readonly string[] | undefined {
   const open = rawClassName.indexOf('<');
-  if (open < 0) return undefined;
-  let depth = 1;
+  if (open < 0) return;
   let start = open + 1;
   const args: string[] = [];
-  for (let i = start; i < rawClassName.length; i++) {
-    const ch = rawClassName[i];
-    if (ch === '<') depth++;
-    else if (ch === '>') depth--;
-
-    const separator = ch === ',' && depth === 1;
-    if (depth !== 0 && !separator) continue;
-    const argument = rawClassName.slice(start, i).trim();
-    if (argument.length > 0) args.push(argument);
-    if (depth === 0) break;
-    start = i + 1;
+  for (const end of parameterDelimiters(rawClassName, start)) {
+    const part = rawClassName.slice(start, end).trim();
+    if (part) args.push(part);
+    if (rawClassName[end] === '>') return args.length ? args : undefined;
+    start = end + 1;
   }
-  return depth === 0 && args.length > 0 ? args : undefined;
+  return undefined;
 }
 
 function selectMatchingTemplateSpecializations(
@@ -1606,7 +1600,7 @@ export function resolveClassBindingForName(
     lookup?.matchTemplateSpecializations !== undefined
       ? extractRawTemplateArguments(rawClassName)
       : extractTemplateArguments(rawClassName);
-  if (rawWantedArgs !== undefined && rawWantedArgs.length > 0) {
+  if (rawWantedArgs?.length) {
     // LEXICAL FIRST. The workspace-wide index is not scoped, so matching against
     // it up front let a field inside `namespace N` be answered by the GLOBAL
     // `Box<bool>` — or, when both namespaces declare one, by neither: two
@@ -1631,7 +1625,8 @@ export function resolveClassBindingForName(
         lookup,
       );
     }
-    if (matches !== 'ambiguous' && matches.length === 1) return matches[0];
+    if (matches === 'ambiguous') return undefined;
+    if (matches.length === 1) return matches[0];
   }
 
   // ── Base-name route ────────────────────────────────────────────────────────
@@ -1713,7 +1708,8 @@ export function resolveQualifiedClassSpelling(
     scopes,
     lookup,
   );
-  if (specMatches !== 'ambiguous' && specMatches.length === 1) return specMatches[0];
+  if (specMatches === 'ambiguous') return undefined;
+  if (specMatches.length === 1) return specMatches[0];
   return theInstantiationAgnosticDeclaration(candidates);
 }
 

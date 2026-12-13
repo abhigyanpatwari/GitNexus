@@ -17,6 +17,7 @@ import {
 } from './cargo-targets.js';
 import { rustRestrictionAdmits, rustWildcardCollisionNamespaces } from './simple-hooks.js';
 import { canonicalRustIdent } from './visibility.js';
+import { isStandardCrate } from './macro-evaluation.js';
 import {
   rustAmbiguousLayoutCrate,
   rustImportRestrictionKey,
@@ -814,15 +815,64 @@ function publishedGlobs(
     : [{ file: target, module: '', globs: moduleGlobs({ file: target, module: '' }, workspace) }];
 }
 
-/** A named re-export only hides an item in the same namespace. Without
- * enough evidence about its target, treat the import as a possible match. */
-function importMayBindMacroName(
+/** Unqualified macros and the crate roots of qualified paths occupy different namespaces. */
+export type RustGlobNamespace = 'macro' | 'type';
+
+/** A local re-export such as `use hidden as std` can export only a macro.
+ * Keep paths into another module opaque when following a second import. */
+function unqualifiedImportMayBind(
   source: ParsedImport,
   file: string,
   context: ImportResolutionWorkspace,
-  namespace: 'macro' | 'type',
+  namespace: RustGlobNamespace,
+): boolean {
+  if (!('importedName' in source) || source.targetRaw.includes('::')) return true;
+  const workspace = workspaceFor(context);
+  const parsed = workspace.files.get(file);
+  const scope = workspace.scopes.get(source.declaredAtScope ?? parsed?.moduleScope ?? '');
+  if (!scope || !parsed) return true;
+  const name = canonicalRustIdent(source.importedName);
+  const other = workspace.importsByScope.get(scope.id)?.get(name);
+  if (other?.some((imp) => imp !== source)) return true;
+  if (moduleGlobs({ file, module: workspace.moduleOf(scope.id) }, workspace).length) return true;
+  const local = scope.bindings.get(name)?.filter((entry) => entry.origin === 'local');
+  if (
+    local?.some(({ def }) =>
+      rustWildcardCollisionNamespaces(def, file, context, scope.id, source).includes(namespace),
+    )
+  )
+    return true;
+  // A re-export of the same standard crate does not displace that crate.
+  if (namespace === 'type' && isStandardCrate(name)) {
+    return (
+      canonicalRustIdent(source.localName) !== name ||
+      (rustMacroFactsOf(parsed).externCrates ?? []).some(
+        (item) => (item.alias ?? item.name) === name,
+      )
+    );
+  }
+  return !local?.length;
+}
+
+function mayExportMacro(file: string, name: string, context: ImportResolutionWorkspace): boolean {
+  const parsed = workspaceFor(context).files.get(file);
+  return (
+    !!parsed &&
+    (rustMacroFactsOf(parsed).proceduralMacros?.includes(name) ||
+      exportedMacrosOf(file, name, context).length > 0)
+  );
+}
+
+/** Follow a named import or re-export to distinguish a macro from an unrelated type or value. */
+export function importMayBindMacroName(
+  source: ParsedImport,
+  file: string,
+  context: ImportResolutionWorkspace,
+  namespace: RustGlobNamespace,
 ): boolean {
   if (!('importedName' in source)) return true;
+  if (!source.targetRaw.includes('::'))
+    return unqualifiedImportMayBind(source, file, context, namespace);
   const path = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
   path.pop();
   const targets = importModules(path, source, file, context);
@@ -833,13 +883,17 @@ function importMayBindMacroName(
   if (!scope) return true;
   const name = canonicalRustIdent(source.importedName);
   const named = workspace.importsByScope.get(scope.id);
-  if (named?.has(name) || named?.has('r#' + name) || moduleGlobs(at, workspace).length) return true;
-  if (namespace === 'macro' && !at.module && exportedMacrosOf(at.file, name, context).length)
+  const reexports = [...(named?.get(name) ?? []), ...(named?.get('r#' + name) ?? [])];
+  if (
+    moduleGlobs(at, workspace).length ||
+    reexports.some((imp) => unqualifiedImportMayBind(imp, at.file, context, namespace))
+  )
     return true;
+  if (namespace === 'macro' && !at.module && mayExportMacro(at.file, name, context)) return true;
   const local = scope.bindings.get(name)?.filter((entry) => entry.origin === 'local');
   return (
-    !local?.length ||
-    local.some((entry) =>
+    (!local?.length && !reexports.length) ||
+    !!local?.some((entry) =>
       rustWildcardCollisionNamespaces(
         entry.def,
         file,
@@ -851,14 +905,14 @@ function importMayBindMacroName(
   );
 }
 
-/** Crate names occupy the type namespace. Only a macro can shadow a macro. */
+/** Whether a glob of this module can claim the requested name in the lookup namespace. */
 function moduleBindsName(
   at: PublishedGlobs,
   name: string,
   viewer: string,
   imported: ParsedImport,
   context: ImportResolutionWorkspace,
-  namespace: 'macro' | 'type',
+  namespace: RustGlobNamespace,
 ): boolean {
   const workspace = workspaceFor(context);
   const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
@@ -896,9 +950,7 @@ function moduleBindsName(
             importMayBindMacroName(source, at.file, context, namespace),
         ),
     ) ||
-    (namespace === 'macro' &&
-      at.module === '' &&
-      exportedMacrosOf(at.file, name, context).length > 0)
+    (namespace === 'macro' && at.module === '' && mayExportMacro(at.file, name, context))
   );
 }
 
@@ -917,7 +969,7 @@ export function rustGlobIsOpaque(
   context: ImportResolutionWorkspace,
   classify: (glob: ParsedImport) => RustGlobExports,
   name?: string,
-  namespace: 'macro' | 'type' = 'macro',
+  namespace: RustGlobNamespace = 'macro',
 ): boolean {
   const workspace = workspaceFor(context);
   const stack = [{ glob: source, from }];

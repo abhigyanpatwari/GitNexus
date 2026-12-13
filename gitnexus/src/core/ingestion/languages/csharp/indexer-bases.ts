@@ -214,6 +214,7 @@ export function collectCsharpIndexerBases(filePath: string): IndexerFacts | unde
     Object.keys(facts.indexerBases).length ||
     Object.keys(facts.genericParameters).length ||
     facts.capturedSpanSites ||
+    facts.staticIndexMembers ||
     facts.primitiveIndexValues
   )
     return facts;

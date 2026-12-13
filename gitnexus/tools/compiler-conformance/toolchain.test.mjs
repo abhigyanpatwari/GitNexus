@@ -66,6 +66,15 @@ test('honors the Go binary override and uses the selected PATH when it is blank'
   assert.equal(compilerPath('go', { GO: selected }), selected);
 });
 
+test('selects Cargo from the external toolchain and respects CARGO', (t) => {
+  const name = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const { bin } = install(t, name);
+  const cargo = join(bin, name);
+  assert.equal(compilerPath('cargo', { PATH: bin }), cargo);
+  assert.equal(compilerPath('cargo', { CARGO: cargo }), cargo);
+  assert.throws(() => compilerPath('cargo', { CARGO: './cargo', PATH: bin }), /Invalid/);
+});
+
 test('selects rustc from PATH or RUSTC_BIN without looking up other drivers', (t) => {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const { bin } = install(t, 'rustc' + suffix, 'rustc-nightly' + suffix);

@@ -531,15 +531,16 @@ function collectNamespaceMembers(
   // Separate namespace blocks in one file may each declare a class with the
   // same simple name. Resolve the owner of a static import by its full path.
   const names = csharpNameScopes(parsed);
+  // With namespace scopes present, a module-level type belongs to the global
+  // namespace. Only use the scanner when no namespace has a bound name.
+  const fallback =
+    name && parsed.scopes.some((s) => names.get(s.id)?.kind === 'Namespace') ? '' : name;
   for (const scope of parsed.scopes) {
     if (scope.kind !== 'Class' || scope.parent === null) continue;
     const parent = names.get(scope.parent);
     if (!parent || parent.kind === 'Class') continue;
     const def = scope.ownedDefs.find(isTypeDef);
-    if (def)
-      namespaceBucket(parent.kind === 'Namespace' ? parent.path : name, buckets).classDefs.push(
-        def,
-      );
+    if (def) namespaceBucket(parent.path || fallback, buckets).classDefs.push(def);
   }
 }
 
@@ -829,7 +830,7 @@ interface UsingTargetsByDeclaration {
  * (CS1529), so the rule needs no other case. Namespace scopes pair with
  * `declared` by source order. When the counts disagree, as with an incomplete
  * line scan, every namespace-level directive goes to the first declared
- * namespace, matching how top-level classes are attributed above.
+ * namespace.
  */
 function usingTargetsByDeclaration(
   parsed: ParsedFile,

@@ -31,7 +31,7 @@ import { createCallExtractor } from '../call-extractors/generic.js';
 import { rustCallConfig } from '../call-extractors/configs/rust.js';
 import { macroArgumentRange } from './rust/macro-argument-calls.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
-import { extractAxumRoutes } from '../route-extractors/axum.js';
+import { extractAxumRoutes } from './rust/axum.js';
 import {
   emitRustScopeCaptures,
   collectRustCaptureSideChannel,

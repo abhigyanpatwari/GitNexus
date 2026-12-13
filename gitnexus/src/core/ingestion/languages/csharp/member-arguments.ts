@@ -245,12 +245,19 @@ class MemberResults {
     { def, info, location }: Declaration,
     receiver: readonly SymbolDefinition[],
     caller: readonly SymbolDefinition[] | undefined,
+    callerFile: string,
   ): boolean {
     const facts = typeFactsAt(def, location);
     if (facts?.event || facts?.getter === null) return false;
     if (caller?.some((part) => part.nodeId === def.ownerId)) return true;
     const access = facts?.getter ?? facts?.visibility;
     if (access === 'public' || (!access && info?.isPublic)) return true;
+    // The assembly and family paths for protected internal are independent.
+    if (
+      (access === 'internal' || access === 'protected internal') &&
+      this.typeNames().sameAssembly(def.filePath, callerFile)
+    )
+      return true;
     if (access !== 'protected' && access !== 'protected internal') return false;
     if (!caller?.length || !def.ownerId || !this.derivesFrom(caller, def.ownerId)) return false;
     return !!info?.isStatic || this.derivesFrom(receiver, caller[0].nodeId);
@@ -278,7 +285,7 @@ class MemberResults {
       return undefined;
     const visible = decls.some(
       (decl) =>
-        this.memberVisible(decl, receiver, caller) &&
+        this.memberVisible(decl, receiver, caller, at.file.filePath) &&
         (expr.receiver === undefined || decl.info?.isStatic === Boolean(staticReceiver)) &&
         this.applicable(decl.def, decl.location, expr, at),
     );

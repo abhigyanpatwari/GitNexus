@@ -8,7 +8,7 @@ import {
   routeMatches,
 } from '../../src/core/ingestion/route-extractors/nextjs.js';
 import { getRustParser } from '../../src/core/ingestion/languages/rust/query.js';
-import { extractAxumRoutes } from '../../src/core/ingestion/route-extractors/axum.js';
+import { extractAxumRoutes } from '../../src/core/ingestion/languages/rust/axum.js';
 import { phpFileToRouteURL } from '../../src/core/ingestion/route-extractors/php.js';
 import {
   extractMiddlewareChain,
@@ -309,6 +309,52 @@ describe('extractAxumRoutes', () => {
       '/api/v1/workspace/billing/usage',
       '/api/v1/provider/accounts/:id/licenses/quantity',
     ]);
+  });
+
+  it('requires router evidence through aliases, builder chains and visible bindings', () => {
+    const routes = parseRoutes(`
+      use axum::{routing::get, Router as App};
+      use axum as web;
+      fn routes(app: App<State>, other: Client) {
+        let base = App::<State>::new().layer(auth);
+        let router = base.route("/base", get(index)).with_state(state);
+        router.route("/child", get(child));
+        app.route("/param", get(index));
+        web::Router::new().route("/alias", get(index));
+        let typed: axum::Router<State> = factory();
+        typed.route("/typed", get(index));
+        other.route("/client", get(index));
+        other::Router::new().route("/foreign", get(index));
+        { let app = Client::new(); app.route("/shadowed", get(index)); }
+        Client::new().route("/other", get(index)).route("/still-other", get(index));
+        app.into_service().route("/service", get(index));
+      }
+    `);
+    expect(routes.map((route) => route.routePath)).toEqual([
+      '/base',
+      '/child',
+      '/param',
+      '/alias',
+      '/typed',
+    ]);
+  });
+
+  it('respects module-local Router names and imports', () => {
+    const routes = parseRoutes(`
+      mod first {
+        use other::Router;
+        fn routes() { Router::new().route("/other", get(index)); }
+      }
+      mod second {
+        struct Router;
+        fn routes() { Router::new().route("/local", get(index)); }
+      }
+      mod third {
+        use axum::Router;
+        fn routes() { Router::new().route("/ok", get(index)); }
+      }
+    `);
+    expect(routes.map((route) => route.routePath)).toEqual(['/ok']);
   });
 
   it('ignores non-absolute routes and deduplicates repeated paths', () => {

@@ -23,6 +23,7 @@ describe('Rust Axum route mapping', () => {
 
   it('creates Route nodes for Axum Router::route declarations', () => {
     const routes = getNodesByLabel(result, 'Route');
+    expect(routes).not.toContain('/not-axum');
     expect(routes).toContain('/api/v1/workspace/billing/usage');
     expect(routes).toContain('/api/v1/workspace/billing/subscription');
     expect(routes).toContain('/api/v1/provider/accounts/:id/licenses/quantity');

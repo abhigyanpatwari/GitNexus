@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { compilerPath } from '../../../toolchain.mjs';
 import { it as nativeTest } from 'node:test';
 import { beforeAll, describe, expect, it, runPipelineFromRepo } from '../../../support/fixtures.js';
 import {
@@ -10,9 +10,11 @@ import {
   STANDARD_PATH_CASES,
 } from '../../../../../test/helpers/rust-standard-macro-rows.js';
 
-const fixture = fileURLToPath(
-  new URL('../../../../../test/fixtures/rust-macro-evaluation/app/', import.meta.url),
+const fixtureDirectory = join(
+  import.meta.dirname,
+  '../../../../../test/fixtures/rust-macro-evaluation',
 );
+const fixture = join(fixtureDirectory, 'app');
 
 describe('Rust macro argument evaluation', () => {
   const edges = new Map<string, string[]>();
@@ -208,7 +210,7 @@ describe('Rust macro argument evaluation', () => {
   // no call inside lands on the block of the macro statement.
   // The closure inside macro arguments is part of the tokens, not a function scope of the graph: no
   // block gets the call inside its body as a callee, and the calls around it stay with the block.
-  // Re-run: `npx vitest run test/integration/rust-macro-evaluation.test.ts -t "closure of a macro argument"`.
+  // Run the Rust resolution suite with npm run test:conformance:rust.
   it.each([
     ['assert!(items.iter().all(|x| check_item(x)))', []],
     ['vec![make_with(|| closure_body_call())]', ['Function:src/main.rs:make_with']],
@@ -413,17 +415,26 @@ describe('Rust macro argument evaluation', () => {
   ])('%s has no call to an unrelated source function', (caller) => {
     expect(edges.get(caller)).toEqual([]);
   });
+  // Index a fixture once for all its callers. Keep only the edge ids between assertions.
+  const fixtureEdges = new Map<string, Promise<Map<string, string[]>>>();
   const calleesIn = async (fixtureName: string, caller: string): Promise<string[]> => {
-    const dir = fileURLToPath(
-      new URL(
-        `../../../../../test/fixtures/rust-macro-evaluation/${fixtureName}/`,
-        import.meta.url,
-      ),
-    );
-    const { graph } = await runPipelineFromRepo(dir, () => {});
-    return [...graph.iterRelationshipsByType('CALLS')]
-      .filter((edge) => graph.getNode(edge.sourceId)?.properties.name === caller)
-      .map((edge) => edge.targetId);
+    let edgesByCaller = fixtureEdges.get(fixtureName);
+    if (!edgesByCaller) {
+      edgesByCaller = (async () => {
+        const { graph } = await runPipelineFromRepo(join(fixtureDirectory, fixtureName), () => {});
+        const byCaller = new Map<string, string[]>();
+        for (const edge of graph.iterRelationshipsByType('CALLS')) {
+          const name = graph.getNode(edge.sourceId)?.properties.name;
+          if (!name) continue;
+          const ids = byCaller.get(name) ?? [];
+          ids.push(edge.targetId);
+          byCaller.set(name, ids);
+        }
+        return byCaller;
+      })();
+      fixtureEdges.set(fixtureName, edgesByCaller);
+    }
+    return (await edgesByCaller).get(caller) ?? [];
   };
 
   // rustc: a glob import hides a standard macro only if the module it imports exports a macro of
@@ -577,32 +588,8 @@ describe('Rust macro argument evaluation', () => {
   // One row per standard macro (test/helpers/rust-standard-macro-rows.ts); the fixture crate holds
   // `counted()` in an argument of each and its `main` asserts what rustc runs, in the debug and the
   // release profile. The index links the call exactly where rustc may run it.
-  const standardEdges = new Map<string, Promise<Map<string, string[]>>>();
-  const standardMacroEdges = (): Promise<Map<string, string[]>> => {
-    let edgesByCaller = standardEdges.get('std-macros');
-    if (!edgesByCaller) {
-      edgesByCaller = (async () => {
-        const dir = fileURLToPath(
-          new URL(
-            '../../../../../test/fixtures/rust-macro-evaluation/std-macros/',
-            import.meta.url,
-          ),
-        );
-        const { graph } = await runPipelineFromRepo(dir, () => {});
-        const byCaller = new Map<string, string[]>();
-        for (const edge of graph.iterRelationshipsByType('CALLS')) {
-          const caller = graph.getNode(edge.sourceId)?.properties.name ?? '';
-          byCaller.set(caller, [...(byCaller.get(caller) ?? []), edge.targetId]);
-        }
-        return byCaller;
-      })();
-      standardEdges.set('std-macros', edgesByCaller);
-    }
-    return edgesByCaller;
-  };
-
   it('records the const function in an evaluated standard macro argument', async () => {
-    expect((await standardMacroEdges()).get('m_const_dbg')).toEqual([
+    expect(await calleesIn('std-macros', 'm_const_dbg')).toEqual([
       'Function:src/main.rs:const_payload',
     ]);
   });
@@ -615,7 +602,7 @@ describe('Rust macro argument evaluation', () => {
   ])(
     '%s: %s links the call in its argument as rustc runs it: %s',
     async (_name, fn, linked) => {
-      const callees = (await standardMacroEdges()).get(fn) ?? [];
+      const callees = await calleesIn('std-macros', fn);
       expect(callees.includes('Function:src/main.rs:counted')).toBe(linked);
     },
     60000,
@@ -633,6 +620,19 @@ describe('Rust macro argument evaluation', () => {
     'via_raw_module',
     'via_raw_macro',
     'via_raw_both',
+    'via_named_type',
+    'via_named_alias',
+    'via_macro_std',
+    'via_macro_glob',
+    'via_named_macro',
+    'via_raw_first',
+    'via_raw_last',
+    'via_raw_keyword',
+    'via_raw_standard',
+    'via_raw_global',
+    'via_raw_alias',
+    'via_nested_type_glob',
+    'via_reexported_enum',
   ])(
     '%s evaluates the source call to helper where no import replaces the macro',
     async (caller) => {
@@ -641,7 +641,7 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  it.each(['via_root', 'via_body_import', 'via_inline_import'])(
+  it.each(['via_root', 'via_body_import', 'via_inline_import', 'via_local_mod_std'])(
     '%s links no call: the import in scope replaces the macro',
     async (caller) => {
       expect(await calleesIn('module-imports', caller)).toEqual([]);
@@ -684,7 +684,13 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  it.each(['via_core_absolute', 'via_core_relative', 'via_child_core', 'via_nested_alloc'])(
+  it.each([
+    'via_raw_shadow',
+    'via_core_absolute',
+    'via_core_relative',
+    'via_child_core',
+    'via_nested_alloc',
+  ])(
     '%s links no call: the name is the renamed crate, whose macro drops its arguments',
     async (caller) => {
       expect(await calleesIn('std-rebind', caller)).toEqual([]);
@@ -745,32 +751,28 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  for (const fixtureName of ['std-macros', 'module-imports']) {
+  for (const fixtureName of ['std-macros', 'module-imports', 'std-rebind']) {
     nativeTest(
       `executes ${fixtureName} assertions in debug and release`,
       { timeout: 125000 },
-      (context) => {
-        const source = fileURLToPath(
-          new URL(
-            `../../../../../test/fixtures/rust-macro-evaluation/${fixtureName}/`,
-            import.meta.url,
-          ),
-        );
+      () => {
+        const source = join(fixtureDirectory, fixtureName);
+        const cargo = compilerPath('cargo');
+        const rustc = compilerPath('rustc');
         const cwd = mkdtempSync(join(tmpdir(), 'gitnexus-rust-macro-'));
         try {
           copyFileSync(join(source, 'Cargo.toml'), join(cwd, 'Cargo.toml'));
           cpSync(join(source, 'src'), join(cwd, 'src'), { recursive: true });
+          if (fixtureName === 'std-rebind')
+            cpSync(join(source, 'other'), join(cwd, 'other'), { recursive: true });
           for (const profile of [[], ['--release']]) {
-            const run = spawnSync('cargo', ['run', '--offline', '--quiet', ...profile], {
+            const run = spawnSync(cargo, ['run', '--offline', '--quiet', ...profile], {
               cwd,
+              env: { ...process.env, RUSTC: rustc },
               encoding: 'utf8',
               timeout: 60000,
             });
-            if (run.error) {
-              if (!process.env.CI && (run.error as NodeJS.ErrnoException).code === 'ENOENT')
-                return context.skip('Cargo is required to run this native fixture');
-              throw run.error;
-            }
+            if (run.error) throw run.error;
             expect(run.status, run.stderr).toBe(0);
           }
         } finally {
@@ -784,12 +786,7 @@ describe('Rust macro argument evaluation', () => {
   // `main` asserts the counts), and a row where the index differs from rustc says why.
   const allCases = [...STANDARD_MACRO_ROWS.flatMap((row) => row.cases), ...STANDARD_PATH_CASES];
   const standardLines = readFileSync(
-    fileURLToPath(
-      new URL(
-        '../../../../../test/fixtures/rust-macro-evaluation/std-macros/src/main.rs',
-        import.meta.url,
-      ),
-    ),
+    join(fixtureDirectory, 'std-macros/src/main.rs'),
     'utf8',
   ).split('\n');
   // The run count a fixture function states: the digit of the `// N` comment closing its line.
@@ -803,7 +800,7 @@ describe('Rust macro argument evaluation', () => {
 
   // A case that `main` never calls is only compiled: every case has to be run and counted there.
   const standardMain = standardLines.slice(standardLines.findIndex((l) => l.startsWith('fn main')));
-  const mainIdentifiers = new Set(standardMain.join('\n').split(/[^A-Za-z0-9_]+/u));
+  const mainIdentifiers = new Set(standardMain.join('\n').split(/\W+/u));
   it.each(allCases.map((row) => [row.fn, row] as const))(
     '%s: the table agrees with the fixture on what rustc runs',
     (fn, row) => {
@@ -818,9 +815,7 @@ describe('Rust macro argument evaluation', () => {
   it.each(['ambiguous', 'generated'])(
     'withholds calls from the compiler-negative %s fixture',
     async (name) => {
-      const dir = fileURLToPath(
-        new URL(`../../../../../test/fixtures/rust-macro-evaluation/${name}/`, import.meta.url),
-      );
+      const dir = join(fixtureDirectory, name);
       const { graph } = await runPipelineFromRepo(dir, () => {});
       expect(
         [...graph.iterNodes()].some(

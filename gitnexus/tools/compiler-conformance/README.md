@@ -66,7 +66,7 @@ All nine providers and their controls use [toolchain.mjs](toolchain.mjs). The `c
 | TypeScript | The CLI comes from the same installed `typescript` package as the compiler API. |
 | Python | `PYTHON_BIN` or `python3` |
 | Go | `GO` or `go` |
-| Rust | `RUSTC_BIN` or `rustc` |
+| Rust | `RUSTC_BIN` or `rustc`, and `CARGO` or `cargo` |
 | C and C++ | `clang`, `clang++` and `g++` on `PATH` |
 | C# | `GITNEXUS_CONFORMANCE_DOTNET` or `dotnet` |
 | Swift | `GITNEXUS_CONFORMANCE_SWIFTC` or `swiftc` |
@@ -197,6 +197,8 @@ For one fixture, pass its directory to `node tools/compiler-conformance/go/check
 ## Rust fixtures
 
 Run `npm run test:conformance:rust` after building the CLI. The runner compiles each crate listed in [the Rust manifest](rust/fixtures.json) with debug information and optimization disabled. It reads LLVM IR to identify the source declarations and direct caller-to-callee pairs produced by `rustc`. It checks the source file and line of every observed declaration and compares those pairs with the published GitNexus graph. It does not execute the crate or compare individual expression ranges. A call that emits no direct LLVM call or invoke cannot provide a target for this comparison.
+
+The macro resolution suite also runs the `std-macros`, `module-imports` and `std-rebind` fixtures offline through Cargo. Their debug and release assertions count how often Rust evaluates each macro argument. Cargo uses the same compiler as the Rust comparison.
 
 Put a self-contained crate under `test/fixtures/compiler-conformance/rust-<case>/`. Give each callable its own source line. Use `#[inline(never)]` on callees when a test depends on their presence in the IR. Run `node tools/compiler-conformance/rust/check.mjs test/fixtures/compiler-conformance/rust-<case>` to compare just that project. Review the declarations and edges from `rust/rustc-report.mjs` before recording their counts in the manifest. The [trait fixture](../../test/fixtures/compiler-conformance/rust-ufcs-traits) distinguishes the imported type from a type with the same name in another module. The [reference fixture](../../test/fixtures/compiler-conformance/rust-trait-references) compares implementations for `T`, `&T` and `&mut T`. Each selected method retains its own source location, including methods with an explicit `self: &Self` parameter. The [specialized receiver fixture](../../test/fixtures/compiler-conformance/rust-specialized-receivers) checks how `Slot<u8>`, `Slot<u16>` and two applications with named type arguments select different implementations of the same trait.
 

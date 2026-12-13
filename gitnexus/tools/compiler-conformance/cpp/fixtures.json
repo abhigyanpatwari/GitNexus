@@ -1,5 +1,11 @@
 [
   {
+    "project": "cpp-allocated-ctad",
+    "families": ["mark"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
     "project": "cpp-explicit-enumerator",
     "families": ["numeric"],
     "sites": 4,

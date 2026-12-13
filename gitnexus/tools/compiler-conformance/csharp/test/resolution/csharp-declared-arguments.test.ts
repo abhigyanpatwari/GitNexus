@@ -327,3 +327,29 @@ it('keeps an overload-local alias distinct from a member result of the same name
   );
   expect(calls).toEqual([]);
 });
+
+const assemblyCases = useFixture('csharp-member-cross-assembly', {
+  'Lib/Lib.csproj':
+    '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>',
+  'App/App.csproj':
+    '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>',
+  'Lib/Base.cs': `namespace Lib {
+    public class Base {
+        protected internal int Shared() => 1;
+        internal int Key => 2;
+    }
+}`,
+  'App/Calls.cs': `using Lib;
+public class Derived : Base {
+    public void Pick(int value) {}
+    public void Pick(string value) {}
+    public void ThroughDerived(Derived d) => Pick(d.Shared());
+    public void ThroughBase(Base b) => Pick(b.Shared()); // CS1540
+    public void AssemblyOnly(Derived d) => Pick(d.Key); // CS1061
+}`,
+});
+
+it('requires a valid protected receiver for protected internal across assemblies', () => {
+  const calls = getRelationships(assemblyCases(), 'CALLS').filter((edge) => edge.target === 'Pick');
+  expect(calls.map((edge) => edge.source)).toEqual(['ThroughDerived']);
+});

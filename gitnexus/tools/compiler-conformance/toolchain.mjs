@@ -48,6 +48,7 @@ function driver(name, env) {
   if (name === 'python') return configuredDriver(env.PYTHON_BIN?.trim() || 'python3');
   if (name === 'go') return configuredDriver(env.GO?.trim() || 'go');
   if (name === 'rustc') return configuredDriver(env.RUSTC_BIN?.trim() || 'rustc');
+  if (name === 'cargo') return configuredDriver(env.CARGO?.trim() || 'cargo');
   const binary = binaryName(name);
   if (name === 'java') {
     if (!isAbsolute(env.JAVA_HOME ?? ''))

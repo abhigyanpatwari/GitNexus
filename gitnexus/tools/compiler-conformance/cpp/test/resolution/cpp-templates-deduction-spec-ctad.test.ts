@@ -73,9 +73,11 @@ describe('C++ template deduction, specialization selection & CTAD (#1896)', () =
     expect(callsFrom('positivePrimaryUnmatched').map((c) => c.target)).toEqual(['primaryHit']);
   });
 
-  it('falls back to primary template when partial specializations match ambiguously', () => {
-    expect(callsFrom('negativeAmbiguousPartialSpecFallback').map((c) => c.target)).toEqual([
-      'dualPrimaryHit',
+  it('leaves incomparable partial specializations unresolved, including qualified spellings', () => {
+    expect(callsFrom('negativeAmbiguousPartialSpecFallback')).toEqual([]);
+    expect(callsFrom('negativeAmbiguousQualified')).toEqual([]);
+    expect(callsFrom('positiveQualifiedPrimary').map((c) => c.target)).toEqual([
+      'choicePrimaryHit',
     ]);
   });
 

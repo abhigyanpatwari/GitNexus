@@ -2,6 +2,17 @@ use axum::{routing::{get, post, put}, Router};
 
 pub struct SharedState;
 
+struct Transport;
+
+impl Transport {
+    fn route(self, _path: &str, _target: u16) -> Self { self }
+}
+
+fn unrelated() {
+    let client = Transport;
+    client.route("/not-axum", 80);
+}
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route(

@@ -145,7 +145,8 @@ function operandOf(group: SyntaxNode[], origin: number): [number, number][] {
   let rest = group;
   if (rest[1]?.type === '=') rest = rest.slice(2); // a named operand: `name = in(reg) e`
   const [head, class_] = rest;
-  if (head?.type === 'const' || (head?.text === 'label' && class_?.type === 'token_tree'))
+  // A label operand evaluates a block. Keep its braces when reparsing the expression.
+  if (head?.type === 'const' || (head?.text === 'label' && class_?.firstChild?.type === '{'))
     rest = rest.slice(1);
   else if (head && OPERAND_DIRECTIONS.has(head.text) && class_?.type === 'token_tree')
     rest = rest.slice(2);

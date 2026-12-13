@@ -1,4 +1,9 @@
-import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type {
   StructuralImplementationResult,
   UndecidedSatisfaction,
@@ -1429,31 +1434,88 @@ function universeSignatureName(name: string) {
  * both recursion and total work for cyclic or repeated nested aliases. */
 type AliasExpansion = { active: Set<string>; remaining: number };
 
-function aliasSignature(
+type SignatureIdentifier = string | SymbolDefinition | undefined;
+type AliasApplication = {
+  readonly context: SignatureContext;
+  readonly expansion: AliasExpansion;
+  readonly parameters?: ReadonlyMap<string, string>;
+  readonly depth: number;
+};
+
+// Generic aliases have their own block. Its captured declarations preserve
+// parameter order, including grouped names such as [K, V any].
+function aliasParameters(
   definition: SymbolDefinition,
   context: SignatureContext,
-  expansion: AliasExpansion,
+): readonly string[] {
+  const range = definition.declarationRange;
+  if (!range) return [];
+  const id = makeScopeId({ filePath: definition.filePath, range, kind: 'Block' });
+  const scope = context.indexes.scopeTree.getScope(id);
+  return (
+    scope?.ownedDefs.flatMap((def) =>
+      def.type === 'Typedef' && def.qualifiedName ? [simpleTypeName(def.qualifiedName)] : [],
+    ) ?? []
+  );
+}
+
+function aliasSignature(
+  definition: SymbolDefinition,
+  use: AliasApplication,
+  args: readonly string[],
 ): string | undefined {
+  const { context, expansion, depth } = use;
   const owner = context.byFile.get(definition.filePath);
   const rhs = definition.declaredType?.trim();
   const id = definition.nodeId;
-  if (!owner || !rhs || expansion.active.has(id) || expansion.active.size >= 64) return undefined;
+  if (!owner || !rhs || expansion.active.has(id)) return undefined;
   expansion.remaining -= rhs.length;
   if (expansion.remaining < 0) return undefined;
+  const names = aliasParameters(definition, context);
+  if (names.length !== args.length) return undefined;
+  const parameters = new Map(names.map((name, i) => [name, args[i]]));
   const spelling = signatureSpelling(rhs);
   if (spelling === undefined) return undefined;
   expansion.active.add(id);
-  const type = qualifyGoSignatureTypes(spelling.replace(/\s+/gu, ''), owner, expansion);
+  const type = qualifyGoSignatureTypes(
+    spelling.replace(/\s+/gu, ''),
+    owner,
+    expansion,
+    parameters,
+    depth + 1,
+  );
   expansion.active.delete(id);
   return type;
 }
 
+// Resolve arguments in the use site before entering the alias's package.
+// An application like Identity[Identity[T]] is finite, unlike a cycle in
+// the declaration itself.
+function expandSignatureAlias(
+  definition: SymbolDefinition,
+  spelling: string,
+  end: number,
+  use: AliasApplication,
+): { type: string; end: number } | undefined {
+  const args: string[] = [];
+  if (spelling[end] === '[') {
+    const close = matchingGoDelimiter(spelling, end);
+    if (close === -1) return;
+    const { context, expansion, parameters, depth } = use;
+    for (const arg of splitTopLevelGoList(spelling.slice(end + 1, close))) {
+      const qualified = qualifyGoSignatureTypes(arg, context, expansion, parameters, depth + 1);
+      if (qualified === undefined) return;
+      args.push(qualified);
+    }
+    if (!args.length) return;
+    end = close + 1;
+  }
+  const type = aliasSignature(definition, use, args);
+  if (type !== undefined) return { type, end };
+}
+
 /** A definition without '=' retains its own package-qualified identity. */
-function signatureName(
-  name: string,
-  context: SignatureContext,
-  expansion: AliasExpansion,
-): string | undefined {
+function signatureName(name: string, context: SignatureContext): SignatureIdentifier {
   // Type constructors are language keywords, independent of the enclosing package.
   if (
     name === 'func' ||
@@ -1468,12 +1530,12 @@ function signatureName(
     ? selectGoName(name, { scope }, context.indexes, 'type')
     : 'predeclared';
   if (selected !== 'predeclared' && selected?.def.type === 'TypeAlias') {
-    return aliasSignature(selected.def, context, expansion);
+    return selected.def;
   }
   if (selected === 'predeclared' || selected?.def.type === 'Method') {
     const alias = goSignatureAlias(context.file, name);
     if (alias === null) return undefined;
-    if (alias) return aliasSignature(alias, context, expansion);
+    if (alias) return alias;
     const builtin = universeSignatureName(name);
     if (builtin) return builtin;
   }
@@ -1482,11 +1544,7 @@ function signatureName(
 
 /** Resolve a selected alias in the package that declared it. External
  * packages and distinct named types keep their qualified identity. */
-function qualifiedSignatureName(
-  token: string,
-  context: SignatureContext,
-  expansion: AliasExpansion,
-): string | undefined {
+function qualifiedSignatureName(token: string, context: SignatureContext): SignatureIdentifier {
   const [prefix, name] = token.split('.');
   if (!isExportedGoIdentifier(name)) return undefined;
   const qualifier = context.importQualifiers.get(prefix);
@@ -1500,33 +1558,53 @@ function qualifiedSignatureName(
   if (!owner) return identity;
   const alias = goSignatureAlias(owner.file, name);
   if (alias === null) return undefined;
-  return alias ? aliasSignature(alias, owner, expansion) : identity;
+  return alias ?? identity;
 }
 
-function signatureWord(
-  token: string,
-  context: SignatureContext,
-  expansion: AliasExpansion,
-): string | undefined {
-  if (token.includes('.')) return qualifiedSignatureName(token, context, expansion);
-  if (!token.endsWith(':')) return signatureName(token, context, expansion);
+function signatureWord(token: string, context: SignatureContext): SignatureIdentifier {
+  if (token.includes('.')) return qualifiedSignatureName(token, context);
+  if (!token.endsWith(':')) return signatureName(token, context);
   if (token === 'chan:' || isExportedGoIdentifier(token) || !context.packageQualifier) return token;
   return context.packageQualifier + '.' + token;
+}
+
+function signatureNameAt(token: string, use: AliasApplication): SignatureIdentifier {
+  const argument = use.parameters?.get(token);
+  if (argument === undefined) return signatureWord(token, use.context);
+  // Repeated references in nested generic aliases can multiply the output.
+  use.expansion.remaining -= argument.length;
+  return use.expansion.remaining < 0 ? undefined : argument;
 }
 
 function qualifyGoSignatureTypes(
   typeName: string,
   context: SignatureContext,
   expansion: AliasExpansion,
+  parameters?: ReadonlyMap<string, string>,
+  depth = 0,
 ): string | undefined {
-  let unresolvedQualifier = false;
-  const qualified = typeName.replace(signatureToken, (token) => {
-    if (unresolvedQualifier) return token;
-    const local = signatureWord(token, context, expansion);
-    if (local === undefined) unresolvedQualifier = true;
-    return local ?? token;
-  });
-  return unresolvedQualifier ? undefined : qualified;
+  if (depth >= 64) return;
+  const use = { context, expansion, parameters, depth };
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const match of typeName.matchAll(signatureToken)) {
+    if (match.index < cursor) continue;
+    const token = match[0];
+    const local = signatureNameAt(token, use);
+    if (local === undefined) return;
+    parts.push(typeName.slice(cursor, match.index));
+    cursor = match.index + token.length;
+    if (typeof local === 'string') {
+      parts.push(local);
+      continue;
+    }
+    const applied = expandSignatureAlias(local, typeName, cursor, use);
+    if (!applied) return;
+    parts.push(applied.type);
+    cursor = applied.end;
+  }
+  parts.push(typeName.slice(cursor));
+  return parts.join('');
 }
 
 function signatureContextForFile(

@@ -1,5 +1,6 @@
 import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
 import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
+import { stringElementTypes, stringLiteralElementType } from './string-literal.js';
 import { hasExplicitSpecifier } from './explicit-specifier.js';
 import { isArithmeticType } from './standard-conversions.js';
 import {
@@ -45,6 +46,7 @@ import {
 } from './implicit-object.js';
 import {
   captureCppCtadFacts,
+  CTAD_TYPE_CONTAINERS,
   formatMemberOrParamSpelling,
   inferLocalCppCtadTemplateArguments,
 } from './ctad.js';
@@ -1827,13 +1829,6 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   return unknownTypeClass('unknown');
 }
 
-const stringElementTypes: Readonly<Record<string, string>> = {
-  u8: 'char8_t',
-  u: 'char16_t',
-  U: 'char32_t',
-  L: 'wchar_t',
-};
-
 /** Escapes, raw spellings and non-basic characters can change the number of code units. */
 function plainStringLiteralExtent(tokens: readonly SyntaxNode[]): string {
   let extent = 1; // The concatenated array has one terminating null.
@@ -1847,12 +1842,8 @@ function plainStringLiteralExtent(tokens: readonly SyntaxNode[]): string {
 
 function stringLiteralShape(node: SyntaxNode): ParameterTypeClass {
   const tokens = node.type === 'concatenated_string' ? node.namedChildren : [node];
-  const prefixes = new Set(
-    tokens.map((token) => /^(u8|u|U|L)/.exec(token.text)?.[1]).filter(Boolean),
-  );
-  if (prefixes.size > 1) return unknownTypeClass('string');
-  const prefix = [...prefixes][0] ?? '';
-  const element = stringElementTypes[prefix] ?? 'char';
+  const element = stringLiteralElementType(tokens);
+  if (!element) return unknownTypeClass('string');
   return {
     base: 'string',
     typeIdentity: element,
@@ -2253,16 +2244,6 @@ function formatDeclarationNodeTypeSpelling(
   return formatMemberOrParamSpelling(declOrParam, typeNode, nameOrWrapper, false);
 }
 
-const TEMPLATE_CLASS_CONTAINERS = new Set([
-  'translation_unit',
-  'namespace_definition',
-  'declaration_list',
-  'template_declaration',
-  'class_specifier',
-  'struct_specifier',
-  'field_declaration_list',
-]);
-
 function templateClassName(node: SyntaxNode): string {
   if (node.type !== 'template_declaration') return '';
   const cls = findChildOfType(node, ['class_specifier', 'struct_specifier']);
@@ -2283,7 +2264,7 @@ function knownTemplateClassNames(node: SyntaxNode): ReadonlySet<string> {
     if (cur === undefined) continue;
     const name = templateClassName(cur);
     if (name) names.add(name);
-    if (!TEMPLATE_CLASS_CONTAINERS.has(cur.type)) continue;
+    if (!CTAD_TYPE_CONTAINERS.has(cur.type)) continue;
     for (let i = 0; i < cur.namedChildCount; i++) {
       const c = cur.namedChild(i);
       if (c !== null) stack.push(c);

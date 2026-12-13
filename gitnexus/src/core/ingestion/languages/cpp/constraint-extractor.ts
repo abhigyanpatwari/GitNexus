@@ -558,10 +558,11 @@ function extractOneLevelDeductionsFromParameter(
   }
 
   if (coreType.type !== 'template_type') return;
-  recordContainerDeductions(coreType, declShape.pointerDepth, argIdx, templateSet, out);
+  recordContainerDeductions(typeNode, coreType, declShape.pointerDepth, argIdx, templateSet, out);
 }
 
 function recordContainerDeductions(
+  typeNode: SyntaxNode,
   coreType: SyntaxNode,
   pointerDepth: number,
   argIdx: number,
@@ -572,13 +573,16 @@ function recordContainerDeductions(
   const argList =
     coreType.childForFieldName('arguments') ?? childOfType(coreType, 'template_argument_list');
   if (nameNode === null || argList === null) return;
-  const containerBase = stripQualifiedPrefix(nameNode.text.trim());
+  // A matching tail alone cannot prove that two templates are the same type.
+  const containerBase = typeNode.text
+    .slice(0, argList.startIndex - typeNode.startIndex)
+    .replaceAll(/\s+/g, '');
   if (containerBase === '') return;
 
   let slotIdx = 0;
   for (let i = 0; i < argList.namedChildCount; i++) {
     const argDesc = argList.namedChild(i);
-    if (argDesc === null) continue;
+    if (argDesc === null || argDesc.isExtra) continue;
     const name = bareTemplateArgument(argDesc, templateSet);
     if (name !== undefined) {
       out.set(name, {

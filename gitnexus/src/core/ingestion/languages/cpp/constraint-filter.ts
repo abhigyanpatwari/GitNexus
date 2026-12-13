@@ -28,6 +28,7 @@ import type {
   SymbolDefinition,
 } from 'gitnexus-shared';
 import { classifyCppParameterType } from './arity-metadata.js';
+import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
 import type {
   ConstraintExpr,
@@ -57,6 +58,17 @@ type AtomicEvaluator = (args: readonly ConstraintArgClass[]) => ArityVerdict;
 // family widening lives here in the predicate evaluators instead.
 function isIntegralClass(c: TypeClass | undefined): boolean {
   return c === 'integral' || c === 'bool' || c === 'char';
+}
+
+// A typedef or using-declaration can give one type several unrelated names.
+// Different spellings prove inequality only for types whose identity is known.
+function knownBuiltinType(spelling: string): boolean {
+  return CPP_FUNDAMENTAL_POINTEE.test(stripCppSpecifiers(spelling.replaceAll(/[&*]/g, ' ')));
+}
+
+function templateArgumentEquality(left: string, right: string): ArityVerdict {
+  if (left === right) return 'compatible';
+  return knownBuiltinType(left) && knownBuiltinType(right) ? 'incompatible' : 'unknown';
 }
 
 const REGISTRY = new Map<string, AtomicEvaluator>([
@@ -123,9 +135,7 @@ const REGISTRY = new Map<string, AtomicEvaluator>([
         return 'unknown';
       }
       if (args[0].templateArgument !== undefined && args[1].templateArgument !== undefined) {
-        return args[0].templateArgument === args[1].templateArgument
-          ? 'compatible'
-          : 'incompatible';
+        return templateArgumentEquality(args[0].templateArgument, args[1].templateArgument);
       }
       return args[0].typeClass === args[1].typeClass ? 'compatible' : 'incompatible';
     },
@@ -297,7 +307,8 @@ function unwrapConstraintArg(
         indirection: remDepth > 0 ? 'pointer' : 'value',
         pointerDepth: remDepth,
       };
-      return classifyConstraintArg(argToken, peeledShape);
+      // The original token can still include the pointer removed by deduction.
+      return classifyConstraintArg(argShape.base, peeledShape);
     }
     case 'lvalue-ref': {
       if (argShape === undefined) return classifyConstraintArg(argToken);
@@ -329,7 +340,7 @@ function unwrapContainerArgument(
   } else if (argShape.indirection === 'pointer') {
     return { typeClass: 'unknown' };
   }
-  if (stripQualifiedPrefix(argShape.base) !== unwrap.containerBase) {
+  if (argShape.base.replaceAll(/\s+/g, '') !== unwrap.containerBase) {
     return { typeClass: 'unknown' };
   }
   const rawElem = argShape.templateArguments?.[unwrap.argIndex];
@@ -344,11 +355,6 @@ function unwrapContainerArgument(
   }
   const elemShape = classifyCppParameterType(rawElem, undefined, rawElem);
   return { ...classifyConstraintArg(elemShape.base, elemShape), templateArgument: rawElem };
-}
-
-function stripQualifiedPrefix(text: string): string {
-  const idx = text.lastIndexOf('::');
-  return idx >= 0 ? text.slice(idx + 2) : text;
 }
 
 /** Exposed for unit tests — lets `cpp-constraint.test.ts` assert

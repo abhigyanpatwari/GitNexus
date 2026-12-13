@@ -215,6 +215,35 @@ class App {
   });
 });
 
+describe('C# indexers declared on partial types', () => {
+  const partialIndexers = useFixture('csharp-ambiguous-partial-indexers', {
+    'Models.cs': `public class Row { public int Save() => 1; }
+public class Other { public int Save() => 2; }
+public partial class Mixed { public Row this[bool key] => new Row(); }
+public partial class Conditional {
+#if OTHER
+    public Other this[int key] => new Other();
+#else
+    public Row this[int key] => new Row();
+#endif
+}`,
+    'Parts.cs': `public partial class Mixed { public Other this[int key] => new Other(); }`,
+    'Reader.cs': `public class Reader {
+    public int Direct(Row row) => row.Save();
+    public int MixedKey(Mixed xs) => xs[0].Save();
+    public int ConditionalKey(Conditional xs) => xs[0].Save();
+}`,
+  });
+
+  it('keeps a direct call and leaves competing or conditional indexers open', () => {
+    const saves = getRelationships(partialIndexers(), 'CALLS')
+      .filter(({ target }) => target === 'Save')
+      .map(({ source, rel }) => source + ' → ' + rel.targetId)
+      .sort(compareCodeUnits);
+    expect(saves).toEqual(['Direct → Method:Models.cs:Row.Save#0']);
+  });
+});
+
 describe('C# declared indexers across namespaces', () => {
   const result = useFixture('cs-declared-indexer-imports', {
     'Models.cs': `namespace Models {

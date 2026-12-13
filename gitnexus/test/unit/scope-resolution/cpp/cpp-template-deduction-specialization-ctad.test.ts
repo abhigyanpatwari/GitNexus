@@ -55,11 +55,11 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     expect(payloads).toHaveLength(2);
     expect(payloads[0].paramArgIndex).toEqual({ T: 0 });
     expect(payloads[0].paramUnwraps).toEqual({
-      T: { kind: 'template-arg', containerBase: 'vector', argIndex: 0, pointerDepth: 0 },
+      T: { kind: 'template-arg', containerBase: 'std::vector', argIndex: 0, pointerDepth: 0 },
     });
     expect(payloads[1].paramArgIndex).toEqual({ T: 0 });
     expect(payloads[1].paramUnwraps).toEqual({
-      T: { kind: 'template-arg', containerBase: 'vector', argIndex: 0, pointerDepth: 0 },
+      T: { kind: 'template-arg', containerBase: 'std::vector', argIndex: 0, pointerDepth: 0 },
     });
   });
 
@@ -126,8 +126,8 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     `);
     expect(payload.paramArgIndex).toEqual({ T: 0, U: 0 });
     expect(payload.paramUnwraps).toEqual({
-      T: { kind: 'template-arg', containerBase: 'pair', argIndex: 0, pointerDepth: 0 },
-      U: { kind: 'template-arg', containerBase: 'pair', argIndex: 1, pointerDepth: 0 },
+      T: { kind: 'template-arg', containerBase: 'std::pair', argIndex: 0, pointerDepth: 0 },
+      U: { kind: 'template-arg', containerBase: 'std::pair', argIndex: 1, pointerDepth: 0 },
     });
 
     const def: SymbolDefinition = {
@@ -178,6 +178,10 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     expect(verdict('int, unsigned int')).toBe('incompatible');
     expect(verdict('int const*, const int*')).toBe('compatible');
     expect(verdict('int, signed int')).toBe('compatible');
+    expect(verdict('Alias, int')).toBe('unknown');
+    expect(verdict('Alias, model::Another')).toBe('unknown');
+    expect(verdict('Alias*, const int*')).toBe('unknown');
+    expect(verdict('Alias, Alias')).toBe('compatible');
   });
 
   it('marks multi-occurrence, nested-container, non-deduced, and forwarding-ref shapes unknown', () => {
@@ -204,6 +208,48 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     for (const p of payloads) {
       expect(p.paramArgIndex).toEqual({});
       expect(p.paramUnwraps).toBeUndefined();
+    }
+  });
+
+  it('does not deduce through a different template with the same tail', () => {
+    const [payload] = extractConstraintPayloads(`
+      template<class T> requires std::is_integral_v<T>
+      void consume(std::vector<T> v);
+    `);
+    const def: SymbolDefinition = {
+      nodeId: 'fn:consume',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    for (const spelling of ['other::vector<int>', 'vector<double>']) {
+      expect(
+        cppConstraintCompatibility({ arity: 1 }, def, {
+          argumentTypes: [spelling],
+          argumentTypeClasses: [classifyCppParameterType(spelling)],
+        }),
+      ).toBe('unknown');
+    }
+  });
+
+  it('tests the deduced pointee when the argument token still includes the star', () => {
+    const [payload] = extractConstraintPayloads(`
+      template<class T> requires std::is_integral_v<T>
+      void consume(T* p);
+    `);
+    const def: SymbolDefinition = {
+      nodeId: 'fn:consume',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    for (const spelling of ['int*', 'int**', 'double*']) {
+      expect(
+        cppConstraintCompatibility({ arity: 1 }, def, {
+          argumentTypes: [spelling],
+          argumentTypeClasses: [classifyCppParameterType(spelling)],
+        }),
+      ).toBe(spelling === 'int*' ? 'compatible' : 'incompatible');
     }
   });
 
@@ -268,6 +314,9 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
 
   it('preserves inner cv and array tokens inside normalizeCppTypeName', () => {
     expect(normalizeCppTypeName('const S<const int*>&')).toBe('S<const int*>');
+    expect(normalizeCppTypeName('Foo<(1 < 2)>*')).toBe('Foo<(1 < 2)>');
+    expect(normalizeCppTypeName('Foo<(2 > 1), const int*>&')).toBe('Foo<(2 > 1), const int*>');
+    expect(normalizeCppTypeName("Foo<'<'>*")).toBe("Foo<'<'>");
     expect(normalizeCppTypeName('Arr<int[4]>[2]')).toBe('Arr<int[4]>');
     expect(normalizeCppTypeName('const Outer<const int*>::Inner*')).toBe(
       'Outer<const int*>::Inner',
@@ -411,6 +460,85 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
 });
 
 describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
+  it('deduces local class templates declared inside conditional compilation', () => {
+    const src = `
+      #ifdef ENABLE_BOX
+      template<class T> struct GuardedBox { GuardedBox(T value) {} };
+      template<class T> void consumeGuarded(GuardedBox<T> value) {}
+      void example() { GuardedBox b{42}; consumeGuarded(b); }
+      #endif
+    `;
+    const captures = emitCppScopeCaptures(src, 'conditional.cpp');
+    const call = [...captures].find((m) => m['@reference.name']?.text === 'consumeGuarded');
+    const shapes = JSON.parse(call?.['@reference.parameter-type-classes']?.text ?? '[]');
+    expect(shapes[0]).toMatchObject({ base: 'GuardedBox', templateArguments: ['int'] });
+  });
+
+  it('keeps the pointer from new in the declared spelling and in later deductions', () => {
+    const src = `
+      template<class T> struct Box { Box(T v) {} };
+      template<class T> struct Holder { Holder(T v) {} };
+      void test() {
+        auto* p = new Box{42};
+        auto q = new Box(17);
+        Holder holder{p};
+        delete p;
+        delete q;
+      }
+    `;
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'new.cpp');
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    const indexes = finalizeScopeModel([parsed]);
+    cppScopeResolver.populateNamespaceSiblings?.([parsed], indexes, {
+      fileContents: new Map([['new.cpp', src]]),
+    });
+    const bindings = parsed.scopes.find((s) => s.typeBindings.has('p'))?.typeBindings;
+    for (const name of ['p', 'q']) {
+      expect(bindings?.get(name)).toMatchObject({
+        rawName: 'Box<int>',
+        declaredSpelling: 'Box<int>*',
+      });
+    }
+    expect(bindings?.get('holder')?.rawName).toBe('Holder<Box<int>*>');
+  });
+
+  it('decays string literals to the matching constant character pointer for by-value deduction', () => {
+    const src = `
+      template<class T> struct Holder { Holder(T v) {} };
+      void test() {
+        std::vector narrow{"x", "y"};
+        std::vector wide{L"x"};
+        std::vector utf8{u8"x"};
+        std::vector utf16{u"x"};
+        std::vector utf32{U"x"};
+        std::vector raw{R"(x)"};
+        std::pair pair{"a" "b", 42};
+        Holder literal{"abc"};
+      }
+    `;
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'literals.cpp');
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    const indexes = finalizeScopeModel([parsed]);
+    cppScopeResolver.populateNamespaceSiblings?.([parsed], indexes, {
+      fileContents: new Map([['literals.cpp', src]]),
+    });
+    const bindings = parsed.scopes.find((s) => s.typeBindings.has('narrow'))?.typeBindings;
+    for (const [name, expected] of Object.entries({
+      narrow: 'std::vector<const char*>',
+      wide: 'std::vector<const wchar_t*>',
+      utf8: 'std::vector<const char8_t*>',
+      utf16: 'std::vector<const char16_t*>',
+      utf32: 'std::vector<const char32_t*>',
+      raw: 'std::vector<const char*>',
+      pair: 'std::pair<const char*, int>',
+      literal: 'Holder<const char*>',
+    })) {
+      expect(bindings?.get(name)?.rawName, name).toBe(expected);
+    }
+  });
+
   it('preserves hexadecimal digits, exponents and built-in suffixes in deduction', () => {
     const src = `
       template<class T> struct Box { Box(T value) {} };

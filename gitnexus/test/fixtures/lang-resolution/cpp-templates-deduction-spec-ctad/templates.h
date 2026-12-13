@@ -75,6 +75,21 @@ struct Dual<int, U> {
 };
 
 namespace ns {
+template<class T, class U>
+struct Choice {
+  void choicePrimaryHit() {}
+};
+
+template<class T>
+struct Choice<T, int> {
+  void choiceLeftHit() {}
+};
+
+template<class U>
+struct Choice<int, U> {
+  void choiceRightHit() {}
+};
+
 template <class T>
 struct Holder {
   void nsPrimaryHit() {}

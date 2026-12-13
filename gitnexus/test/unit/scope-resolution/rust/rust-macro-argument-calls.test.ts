@@ -898,7 +898,7 @@ describe('the standard macro table', () => {
       ['first()', 'fourth()', 'konst()', 'second()', 'third()'],
     ],
     ['core::arch::asm!("nop", out(reg) *place(1), lateout(reg) _);', ['place(1)']],
-    ['core::arch::asm!("/* {0} */", label { helper(); });', ['helper()']],
+    ['core::arch::asm!("/* {0} */", label { first(); second(); });', ['first()', 'second()']],
     ['core::arch::asm!("/* {to} */", to = label { helper(); });', ['helper()']],
     ['core::arch::asm!("nop", options(nomem), clobber_abi("C"));', []],
     ['core::arch::global_asm!(".text", const konst(), sym foo);', ['konst()']],
