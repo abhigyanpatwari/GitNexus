@@ -131,12 +131,11 @@ const REGISTRY = new Map<string, AtomicEvaluator>([
   [
     'is_same_v',
     (args) => {
-      if (args.length < 2 || args[0].typeClass === 'unknown' || args[1].typeClass === 'unknown') {
-        return 'unknown';
-      }
-      const [left, right] = args.map((arg) => arg.templateArgument);
+      if (args.length < 2) return 'unknown';
+      const [{ templateArgument: left }, { templateArgument: right }] = args;
       if (left !== undefined && right !== undefined) return templateArgumentEquality(left, right);
       if (left !== undefined || right !== undefined) return 'unknown';
+      if (args[0].typeClass === 'unknown' || args[1].typeClass === 'unknown') return 'unknown';
       return args[0].typeClass === args[1].typeClass ? 'compatible' : 'incompatible';
     },
   ],
@@ -351,20 +350,41 @@ function unwrapConstraintArg(
         templateArgument: templateParamIdentity(argShape, remDepth, cv),
       };
     }
-    case 'lvalue-ref': {
-      if (argShape === undefined) return classifyConstraintArg(argToken);
-      if (argShape.indirection === 'unknown') return { typeClass: 'unknown' };
-      const peeledShape: ParameterTypeClass = {
-        base: argShape.base,
-        cv: 'unknown',
-        indirection: argShape.indirection === 'pointer' ? 'pointer' : 'value',
-        pointerDepth: argShape.indirection === 'pointer' ? argShape.pointerDepth : 0,
-      };
-      return classifyConstraintArg(argToken, peeledShape);
-    }
+    case 'lvalue-ref':
+      return unwrapReferenceArgument(unwrap, argShape, argToken);
     case 'template-arg':
       return unwrapContainerArgument(unwrap, argShape);
   }
+}
+
+function referenceQualifier(shape: ParameterTypeClass, token?: string): ParameterTypeClass['cv'] {
+  if (!shape.pointerDepth) return shape.cv;
+  if (shape.pointerCv) return shape.pointerCv;
+  // The string classifier drops outer pointer cv for a by-value parameter.
+  // Read the written type as a reference when that qualifier is still present.
+  if (!token?.includes('*')) return 'none';
+  return classifyCppParameterType(token, '&').pointerCv ?? 'none';
+}
+
+function unwrapReferenceArgument(
+  unwrap: Extract<CppTemplateParamUnwrap, { kind: 'lvalue-ref' }>,
+  shape: ParameterTypeClass | undefined,
+  token: string | undefined,
+): ConstraintArgClass {
+  if (!shape) return classifyConstraintArg(token);
+  if (shape.indirection === 'unknown') return { typeClass: 'unknown' };
+  // T& keeps the argument's qualifiers. A qualifier written on const T&
+  // belongs to the reference pattern, even when T is itself a pointer.
+  const cv = qualifierAfterDeduction(referenceQualifier(shape, token), unwrap.qualifiers);
+  return {
+    ...classifyConstraintArg(token, {
+      base: shape.base,
+      cv,
+      indirection: shape.pointerDepth ? 'pointer' : 'value',
+      pointerDepth: shape.pointerDepth,
+    }),
+    templateArgument: templateParamIdentity(shape, shape.pointerDepth, cv),
+  };
 }
 
 function unwrapContainerArgument(
@@ -391,6 +411,7 @@ function unwrapContainerArgument(
   if (rawElem.startsWith('enum:')) {
     return {
       typeClass: 'enum',
+      templateArgument: rawElem,
       shape: { base: rawElem, cv: 'none', indirection: 'value', pointerDepth: 0 },
     };
   }

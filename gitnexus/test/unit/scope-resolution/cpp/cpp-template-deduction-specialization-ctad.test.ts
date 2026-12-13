@@ -182,9 +182,22 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     expect(verdict('Alias, model::Another')).toBe('unknown');
     expect(verdict('Alias*, const int*')).toBe('unknown');
     expect(verdict('Alias, Alias')).toBe('compatible');
+    expect(verdict('std::vector<int const*>, std::vector<const int*>')).toBe('compatible');
+    expect(verdict('enum:Mode, enum:Mode')).toBe('compatible');
+    expect(verdict('enum:Mode, enum:Orientation')).toBe('unknown');
   });
 
   it.each([
+    ['T& p, U& q', 'double', 'float', 'incompatible'],
+    ['T& p, U& q', 'const int', 'volatile int', 'incompatible'],
+    ['T& p, U& q', 'long', 'short', 'incompatible'],
+    ['T& p, U& q', 'int*', 'int* const', 'incompatible'],
+    ['T& p, U& q', 'const int*', 'const int* volatile', 'incompatible'],
+    ['const T& p, U& q', 'int* const', 'int*', 'compatible'],
+    ['T& p, U& q', 'Alias', 'int', 'unknown'],
+    ['const T& p, U& q', 'const int', 'int', 'compatible'],
+    ['volatile T& p, U& q', 'const volatile int', 'const int', 'compatible'],
+    ['const T& p, U& q', 'const int*', 'int*', 'incompatible'],
     ['T* p, U q', 'const int*', 'int', 'incompatible'],
     ['T* p, U q', 'int*', 'const int', 'compatible'],
     ['T* p, U q', 'unsigned int*', 'int', 'incompatible'],
@@ -214,6 +227,27 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
         argumentTypeClasses: argumentTypes.map((type) => classifyCppParameterType(type)),
       }),
     ).toBe(expected);
+  });
+
+  it('uses known type shapes even when the argument tokens are unavailable', () => {
+    const [payload] = extractConstraintPayloads(`
+      template<class T, class U> requires std::is_same_v<T, U>
+      void same(T a, U b);
+    `);
+    const def: SymbolDefinition = {
+      nodeId: 'fn:same',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    const verdict = (second: string) =>
+      cppConstraintCompatibility({ arity: 2 }, def, {
+        argumentTypes: ['', ''],
+        argumentTypeClasses: [classifyCppParameterType('int'), classifyCppParameterType(second)],
+      });
+    expect(verdict('int')).toBe('compatible');
+    expect(verdict('long')).toBe('incompatible');
+    expect(verdict('unknown')).toBe('unknown');
   });
 
   it('marks multi-occurrence, nested-container, non-deduced, and forwarding-ref shapes unknown', () => {
@@ -569,6 +603,36 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
     })) {
       expect(bindings?.get(name)?.rawName, name).toBe(expected);
     }
+  });
+
+  it('substitutes earlier deductions and defaults in declaration order', () => {
+    const src = `
+      template<class T, class U = T, class V = U> struct Box { Box(T) {} };
+      template<class T, class U = Box<T>> struct Deep { Deep(T) {} };
+      template<class T, class U = T> struct Either { Either(T, U) {} };
+      template<class T = int, class U = T> struct Empty {};
+      template<class T, class U = T, class V = const U*> struct Ptr { Ptr(T) {} };
+      template<class T, class U = typename T::element_type> struct Dependent { Dependent(T) {} };
+      struct User { using element_type = long; };
+      void test() {
+        Box a{1}; Deep b{2}; Either c{3, 4.0}; Empty d{};
+        Ptr e{1}; User user; Dependent f{user};
+      }
+    `;
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'defaults.cpp');
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    const indexes = finalizeScopeModel([parsed]);
+    cppScopeResolver.populateNamespaceSiblings?.([parsed], indexes, {
+      fileContents: new Map([['defaults.cpp', src]]),
+    });
+    const bindings = parsed.scopes.find((s) => s.typeBindings.has('a'))?.typeBindings;
+    expect(bindings?.get('a')?.rawName).toBe('Box<int, int, int>');
+    expect(bindings?.get('b')?.rawName).toBe('Deep<int, Box<int>>');
+    expect(bindings?.get('c')?.rawName).toBe('Either<int, double>');
+    expect(bindings?.get('d')?.rawName).toBe('Empty<int, int>');
+    expect(bindings?.get('e')?.rawName).toBe('Ptr<int, int, const int*>');
+    expect(bindings?.get('f')?.rawName).toBe('Dependent');
   });
 
   it('preserves hexadecimal digits, exponents and built-in suffixes in deduction', () => {

@@ -664,6 +664,15 @@ function classifyCtadArgNode(
   }
 }
 
+function defaultTypeSpelling(node: SyntaxNode): string | undefined {
+  const value = node.childForFieldName('default_type')?.text.trim();
+  // tree-sitter-cpp can split "const U*" after "const" or "T*" after "T".
+  // The type parser must accept the whole spelling before we use a default.
+  const tail = node.nextSibling;
+  if (!value || tail?.type !== 'ERROR') return value;
+  return value + ' ' + tail.text.trim();
+}
+
 function ctadParameter(node: SyntaxNode): { name: string; defaultValue?: string } | undefined {
   switch (node.type) {
     case 'type_parameter_declaration':
@@ -672,7 +681,7 @@ function ctadParameter(node: SyntaxNode): { name: string; defaultValue?: string 
       const id = firstDescendant(node, 'type_identifier');
       if (id === null) return undefined;
       if (node.type === 'optional_type_parameter_declaration') {
-        return { name: id.text, defaultValue: node.childForFieldName('default_type')?.text.trim() };
+        return { name: id.text, defaultValue: defaultTypeSpelling(node) };
       }
       return { name: id.text };
     }
@@ -1419,18 +1428,25 @@ function fillTemplateArgs(
   defaults: { readonly [paramName: string]: string },
 ): readonly string[] | undefined {
   const out: string[] = [];
+  const resolved = new Map(bindings);
+  const params = new Set(templateParams);
   for (const name of templateParams) {
-    const bound = bindings.get(name);
-    if (bound !== undefined) {
-      out.push(canonicalCppTypeTerm(bound));
-      continue;
+    let bound = resolved.get(name);
+    if (!bound) {
+      const raw = defaults[name];
+      if (typeof raw !== 'string') return undefined;
+      const term = parseCppTypeTerm(raw, params);
+      if (!term) return undefined;
+      const value = substituteTermBindings(term, params, resolved);
+      if (!value) return undefined;
+      // A later default may depend on this default, e.g. U = T, V = Box<U>.
+      resolved.set(name, value);
+      bound = value;
     }
-    const defVal = defaults[name];
-    if (defVal !== undefined) {
-      out.push(defVal);
-      continue;
-    }
-    return undefined;
+    const spelling = canonicalCppTypeTerm(bound);
+    // A chain of Pair<T,T> defaults doubles in size at every step.
+    if (spelling.length > 4096) return undefined;
+    out.push(spelling);
   }
   return out;
 }

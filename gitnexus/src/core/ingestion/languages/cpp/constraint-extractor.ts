@@ -39,7 +39,7 @@ export type CppTemplateParamUnwrap =
       /** Qualifiers supplied by the pattern (const T*), not deduced into T. */
       readonly qualifiers?: readonly ('const' | 'volatile')[];
     }
-  | { readonly kind: 'lvalue-ref' }
+  | { readonly kind: 'lvalue-ref'; readonly qualifiers?: readonly ('const' | 'volatile')[] }
   | {
       readonly kind: 'template-arg';
       readonly containerBase: string;
@@ -562,7 +562,13 @@ function extractOneLevelDeductionsFromParameter(
     if (declShape.refKind === 'rvalue-ref' && declShape.qualifiers.length === 0) {
       return;
     }
-    out.set(tname, { argIdx, unwrap: { kind: 'lvalue-ref' } });
+    out.set(tname, {
+      argIdx,
+      unwrap: {
+        kind: 'lvalue-ref',
+        ...(declShape.qualifiers.length && { qualifiers: declShape.qualifiers }),
+      },
+    });
     return;
   }
 
