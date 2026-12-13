@@ -793,6 +793,35 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     }
   });
 
+  it('keeps conditional operators that could add a different accessible conversion', () => {
+    const file = 'conditional-family.cpp';
+    emitCppScopeCaptures(
+      `
+      struct Number { operator int() const; explicit(sizeof(long) == 4) operator int*() const; };
+      struct Pointer { explicit(sizeof(long) == 4) operator int() const; operator int*() const; };
+      struct Private { operator int() const; private: explicit(sizeof(long) == 4) operator int*() const; };
+      struct Deleted { operator int() const; explicit(sizeof(long) == 4) operator int*() const = delete; };
+      `,
+      file,
+    );
+    const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
+    expect(facts.get('Number')).toMatchObject({
+      arithmeticConversion: true,
+      conditionalExplicit: true,
+    });
+    expect(facts.get('Pointer')).toMatchObject({
+      pointerConversionsOnly: true,
+      conditionalExplicit: true,
+    });
+    expect(facts.get('Private')).toMatchObject({
+      arithmeticConversion: true,
+      memberConditionalExplicit: true,
+    });
+    for (const name of ['Private', 'Deleted']) {
+      expect(facts.get(name)?.conditionalExplicit).toBeUndefined();
+    }
+  });
+
   it('captures inline, prototype, out-of-line, explicit, and deleted conversion operators', () => {
     const matches = emitCppScopeCaptures(
       `

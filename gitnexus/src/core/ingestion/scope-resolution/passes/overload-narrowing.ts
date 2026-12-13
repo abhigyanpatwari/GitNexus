@@ -365,7 +365,6 @@ function candidatesByConversion(
     hookCtx.conversionRankFn,
     hookCtx.argumentTypeClasses,
   );
-  if (!ranked) return { candidates: [] };
   if (ranked.candidates.length > 0) return ranked;
   if (
     (hookCtx.incompatibleConversionsAreFinal ||
@@ -431,7 +430,7 @@ function selectRankedCandidates(
   const rank = hooks?.conversionRankFn;
   if (typed.length > 1 && rank?.ranksDeclaredParameterTypes) {
     const result = rankByConversion(typed, args, rank, hooks?.argumentTypeClasses);
-    if (result?.candidates.length) return result;
+    if (result.candidates.length) return result;
   }
   return { candidates: typed };
 }
@@ -584,7 +583,7 @@ function rankByConversion(
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
   argTypeClasses: readonly ParameterTypeClass[] | undefined,
-): RankedCandidates | undefined {
+): RankedCandidates {
   const viable: RankedOverload[] = [];
   for (const def of candidates) {
     const params = rankedParameterTypes(def, rankFn);
@@ -597,9 +596,8 @@ function rankByConversion(
     rankFn.unknownArgumentsAreOpaque &&
     viable[0].ranks.includes(undefined)
   ) {
-    if (candidates.length === 1) return undefined;
-    // The last conversion is unproven. Keep it unresolved without
-    // restoring overloads that failed a different slot.
+    // A single arity match still needs conversion evidence. Preserve
+    // uncertainty even when no competing overload reached this step.
     const survivor = viable[0].def;
     return { candidates: [survivor], unresolved: new Set([survivor]) };
   }

@@ -286,6 +286,8 @@ describe('extractCsharpStructureViaScanner literal boundaries', () => {
     ['char quote', "var a = '\"' + '\\'';", reached],
     ['line and block comments', 'var a = 1; // " /*\n/* namespace Inside; */', reached],
     ['lone at and slash', 'var a = x @ y / z / * w;', reached],
+    ['division adjacent to a string', 'var a = x/"/*";', reached],
+    ['division adjacent to a verbatim string', 'var a = x/@"/*";', reached],
   ])('%s', (_name, source, namespaces) => {
     expect(extractCsharpStructureViaScanner(source + '\nnamespace Tail;\n').namespaces).toEqual(
       namespaces,

@@ -18,7 +18,7 @@ const mutableCollection = generic + 'ICollection`1';
 const mutableList = generic + 'IList`1';
 const readCollection = generic + 'IReadOnlyCollection`1';
 const readList = generic + 'IReadOnlyList`1';
-const concreteList = generic + 'List`1';
+export const concreteList = generic + 'List`1';
 const genericInterfaces = new Set([
   sequence,
   mutableCollection,

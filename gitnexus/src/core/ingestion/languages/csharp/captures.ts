@@ -1037,7 +1037,13 @@ function captureCallArguments(
   const types = callArgumentTypes(args, values, grouped[tag].range, facts);
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   const positional = args.every((arg) => !arg.childForFieldName('name'));
-  if (args.some(hasUtf8LiteralArgument)) {
+  // A simple name cannot distinguish e.g. in N.Item<int> from in M.Item<int>.
+  const typedReference = args.some(
+    (arg) =>
+      arg.children.some((child) => ARGUMENT_MODES.has(child.type)) &&
+      /[<.:]/u.test(constructors.argument(arg).type),
+  );
+  if (typedReference || args.some(hasUtf8LiteralArgument)) {
     captureArgumentEvidence(grouped, call, args, constructors);
   } else if (positional) {
     grouped['@reference.parameter-types'] = syntheticCapture(
@@ -1093,15 +1099,18 @@ function captureNumericLiteralShapes(
     return node?.type === 'integer_literal' && types[i] !== 'int';
   });
   if (!changed.includes(true)) return;
-  const shapes = types.map((type, i) => ({
-    base: type,
-    cv:
-      values[i]?.type === 'object_creation_expression' || values[i]?.type === 'identifier'
-        ? 'none'
-        : 'unknown',
-    pointerDepth: 0,
-    indirection: changed[i] ? 'value' : 'unknown',
-  }));
+  const shapes = types.map((type, i) => {
+    const value = values[i];
+    const runtime =
+      value?.type === 'object_creation_expression' ||
+      (value?.type === 'identifier' && localReferenceArgument(value)?.storage !== 'invalid');
+    return {
+      base: type,
+      cv: runtime ? 'none' : 'unknown',
+      pointerDepth: 0,
+      indirection: changed[i] ? 'value' : 'unknown',
+    };
+  });
   grouped['@reference.parameter-type-classes'] = syntheticCapture(
     '@reference.parameter-type-classes',
     call,
@@ -1292,8 +1301,8 @@ function nullableValueSpelling(type: SyntaxNode): string | undefined {
   return undefined;
 }
 
-/** Local and parameter types used as values. Preserve the qualifier for
- * member lookup. Numeric variables carry nonconstant evidence. */
+/** Local and parameter types used as values. Keep a constant's static type
+ * even when its exact value is unavailable for a narrowing conversion. */
 function variableTypeSpelling(
   typeNode: SyntaxNode | null,
   value: SyntaxNode | null = null,
@@ -1314,13 +1323,6 @@ function variableTypeSpelling(
   } else if (typeNode.type !== 'implicit_type') return nullableValueSpelling(typeNode) ?? '';
   // `var x = new T()` / `var s = "x"`; anything else needs inference.
   else spelling = value && value.type !== 'identifier' ? inferExpressionType(value, depth + 1) : '';
-  const declaration = typeNode.parent?.parent;
-  if (
-    (spelling === 'int' || spelling === 'long') &&
-    declaration?.type === 'local_declaration_statement' &&
-    declaration.namedChildren.some((child) => child?.type === 'modifier' && child.text === 'const')
-  )
-    return '';
   return typeof spelling === 'string' && UNTYPED_VARIABLE_SPELLINGS.has(spelling) ? '' : spelling;
 }
 

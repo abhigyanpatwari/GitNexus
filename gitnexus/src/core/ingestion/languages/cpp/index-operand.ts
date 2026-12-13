@@ -505,6 +505,12 @@ function incompatibleArithmeticKey(
   return nullPointer || (value.endsWith('*') && builtin !== 'bool');
 }
 
+function dependsOnExplicitCondition(key: string, source: KeyFact): boolean {
+  if (!source?.conditionalExplicit) return false;
+  if (key.endsWith('*')) return !source.pointerConversionsOnly;
+  return !source.arithmeticConversion || !fundamentalIdentity(stripCppSpecifiers(key));
+}
+
 function incompatibleMapOperand(
   key: string,
   value: string,
@@ -513,7 +519,7 @@ function incompatibleMapOperand(
 ): boolean | undefined {
   if (key === value) return false;
   const sourceFact = cppIndexDeclaration(value, via);
-  if (sourceFact?.conditionalExplicit) return undefined;
+  if (dependsOnExplicitCondition(key, sourceFact)) return undefined;
   if (key.endsWith('*')) return incompatiblePointerKey(key, value, sourceFact, via);
   if (
     nonConvertingClassOrEnum(cppIndexDeclaration(key, via)) &&
@@ -577,7 +583,7 @@ function cppRejectsTypedOperand(
   }
   if (written.endsWith('*') || standard) {
     const fact = cppIndexDeclaration(type, via);
-    if (fact?.conditionalExplicit) return undefined;
+    if (fact?.conditionalExplicit && !fact.arithmeticConversion) return undefined;
     return (
       pointer ||
       NON_ARITHMETIC_EXPRESSIONS.has(type) ||

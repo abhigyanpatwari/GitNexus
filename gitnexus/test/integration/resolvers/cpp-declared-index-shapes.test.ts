@@ -69,6 +69,14 @@ struct Remainder { explicit(7 % 3 == 0) operator int() const; };
 struct Selected { explicit(enabled ? false : true) operator int() const; };
 struct Restricted { explicit(enabled && (6 & 2) != 0) operator int() const; };
 struct Dependent { explicit(sizeof(long) == 8) operator int() const; };
+struct MaybePointer { operator int() const; explicit(sizeof(long) == 4) operator int*() const; };
+struct MaybeNumber { operator int*() const; explicit(sizeof(long) == 4) operator int() const; };
+class PrivateConditional {
+    explicit(sizeof(long) == 4) operator int*() const;
+public:
+    operator int() const;
+    int unknownPrivatePointer(std::map<int*,User> xs, PrivateConditional k) { return xs[k].save(); }
+};
 struct Wrapping { explicit(4294967295u + 1u == 0) operator int() const; };
 struct Precise { explicit(9007199254740992 == 9007199254740993) operator int() const; };
 struct Full { explicit(18446744073709551615ULL == 0) operator int() const; };
@@ -164,6 +172,12 @@ int rightSelected(std::vector<User> xs, Selected key) { return xs[key].save(); }
 int wrongRestricted(std::vector<User> xs, Restricted key) { return xs[key].save(); }
 int unknownWidth(std::vector<User> xs, Dependent key) { return xs[key].save(); }
 int unknownMap(std::map<int,User> xs, Dependent key) { return xs[key].save(); }
+int unknownPointer(std::map<int*,User> xs, MaybePointer key) { return xs[key].save(); }
+int unknownNumber(std::vector<User> xs, MaybeNumber key) { return xs[key].save(); }
+int unknownNumberMap(std::map<int,User> xs, MaybeNumber key) { return xs[key].save(); }
+int rightKnownNumber(std::vector<User> xs, MaybePointer key) { return xs[key].save(); }
+int rightKnownMap(std::map<int,User> xs, MaybePointer key) { return xs[key].save(); }
+int rightKnownPointer(std::map<int*,User> xs, MaybeNumber key) { return xs[key].save(); }
 int rightIdentity(std::map<Dependent,User> xs, Dependent key) { return xs[key].save(); }
 int rightPrecise(std::vector<User> xs, Precise key) { return xs[key].save(); }
 int rightFull(std::vector<User> xs, Full key) { return xs[key].save(); }
@@ -215,6 +229,9 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightIdentity',
     'rightImplicit',
     'rightKeyConversion',
+    'rightKnownMap',
+    'rightKnownNumber',
+    'rightKnownPointer',
     'rightLargeImplicit',
     'rightLargerSum',
     'rightMixedConversions',

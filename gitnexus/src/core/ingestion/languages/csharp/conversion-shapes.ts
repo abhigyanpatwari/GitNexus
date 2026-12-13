@@ -12,7 +12,8 @@ import {
   OPEN_LIST_ELEMENT,
 } from './qualified-type-names.js';
 
-const FRAMEWORK_LIST = 'System.Collections.Generic.List`1';
+import { concreteList as FRAMEWORK_LIST } from './constructor-collections.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
 
 type ConversionShape = ParameterTypeClass & { integer?: string };
 
@@ -24,8 +25,15 @@ export function frameworkListRank(
   source: ParameterTypeClass | undefined,
   formal: ParameterTypeClass | undefined,
   target: string,
+  actual: string,
 ): number | null | undefined {
-  if (source?.base !== FRAMEWORK_LIST) return formal?.base === FRAMEWORK_LIST ? null : undefined;
+  if (source?.base !== FRAMEWORK_LIST) {
+    if (formal?.base !== FRAMEWORK_LIST) return undefined;
+    // Neither builtins nor arrays can be or derive from the framework List<T>.
+    // A user-defined source can still have a conversion or a constructed base.
+    const type = actual.replace(/\?$/u, '');
+    return isCsharpReservedTypeKeyword(type) || type.endsWith(']') ? Infinity : null;
+  }
   if (target === 'object' || target === 'object?') return 14;
   if (formal?.base !== FRAMEWORK_LIST) return couldBeFrameworkList(target) ? null : undefined;
   const element = formal.templateArguments?.[0];

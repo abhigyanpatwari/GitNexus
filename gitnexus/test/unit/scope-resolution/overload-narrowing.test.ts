@@ -14,6 +14,7 @@ import type { SymbolDefinition } from 'gitnexus-shared';
 import {
   narrowOverloadCandidates,
   narrowOverloadCandidatesOrUnknown,
+  narrowOverloads,
   suppressionReasonForOverload,
 } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
@@ -75,9 +76,11 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     const rank = Object.assign(() => undefined, { unknownArgumentsAreOpaque: true });
     const extra = { ...prototype, parameterCount: 2, requiredParameterCount: 2 };
     for (const overloads of [[unresolved], [extra, unresolved]]) {
-      expect(narrowOverloadCandidates(overloads, 1, ['Input'], { conversionRankFn: rank })).toEqual(
-        [],
-      );
+      const hooks = { conversionRankFn: rank };
+      const result = narrowOverloads(overloads, 1, ['Input'], hooks);
+      expect(result).toEqual({ candidates: [unresolved], unresolved: true });
+      expect(narrowOverloadCandidatesOrUnknown(overloads, 1, ['Input'], hooks)).toBeUndefined();
+      expect(suppressionReasonForOverload(result.candidates, 1, result)).toBe('overload-unknown');
     }
   });
 

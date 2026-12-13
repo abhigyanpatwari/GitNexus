@@ -92,7 +92,7 @@ export function csharpConversionRank(
   formal?: ParameterTypeClass,
 ): number | undefined {
   if (argType === 'null') return undefined;
-  const listRank = frameworkListRank(literal, formal, paramType);
+  const listRank = frameworkListRank(literal, formal, paramType, argType);
   if (listRank !== undefined) return listRank ?? undefined;
   if (argType === paramType) return 0;
   const arrayRank = arrayArgumentRank(argType, paramType);

@@ -18,7 +18,7 @@ import {
   type Operand,
 } from './constructor-conversions.js';
 import { castArgument } from './constructor-casts.js';
-import { spanConversionPreference } from './constructor-collections.js';
+import { concreteList, spanConversionPreference } from './constructor-collections.js';
 import { csharpArraySuffix, csharpParameterMode } from './heritage-type-shape.js';
 import { canonicalName } from './identifiers.js';
 import { csharpArityCompatibility } from './arity.js';
@@ -270,7 +270,11 @@ function bestApplicable(
 
 /** Every method type parameter must be inferable from a supplied argument
  * when the call writes no type arguments. Return types cannot supply it. */
-function mayInferMethodTypes(def: SymbolDefinition, args: readonly Argument[]): boolean {
+function mayInferMethodTypes(
+  def: SymbolDefinition,
+  args: readonly Argument[],
+  context: ConstructorTypeContext,
+): boolean {
   const parameters = def.declaredParameterTypes ?? def.parameterTypes;
   if (!def.typeParameters?.length || !parameters) return true;
   const formals = parameters.filter((type) => type !== 'params');
@@ -279,9 +283,22 @@ function mayInferMethodTypes(def: SymbolDefinition, args: readonly Argument[]): 
     (variadic(def) ? argumentPositions(args, def, formals.length, true) : undefined);
   // Incomplete parameter metadata cannot rule out an inferred overload.
   if (!positions) return true;
-  const names = new Set(
-    positions.flatMap((i) => canonicalName(formals[i]).match(/\p{ID_Continue}+/gu) ?? []),
-  );
+  const names = new Set<string>();
+  for (const [index, position] of positions.entries()) {
+    const source = args[index].type;
+    // Untyped null/default supply no bounds. An unknown source or a declared
+    // class could still supply them, including through a constructed base.
+    if (source.category === 'literal') continue;
+    const formal = formals[position].replace(csharpParameterMode, '');
+    if (
+      source.category !== 'unknown' &&
+      !source.parts &&
+      source.collection?.path !== concreteList &&
+      context.collectionTypeOf?.(formal, def)?.path === concreteList
+    )
+      continue;
+    for (const name of canonicalName(formal).match(/\p{ID_Continue}+/gu) ?? []) names.add(name);
+  }
   return def.typeParameters.every((param) => names.has(canonicalName(param.name)));
 }
 
@@ -298,7 +315,7 @@ export function selectLiteralMethod(
       csharpArityCompatibility(def, call.site) !== 'incompatible' &&
       (explicitTypes
         ? def.typeParameters?.length === explicitTypes
-        : mayInferMethodTypes(def, args)),
+        : mayInferMethodTypes(def, args, context)),
   );
   const ids = eligible.map((def) => def.nodeId);
   if (!eligible.length || args.some((arg) => arg.invalidReason))

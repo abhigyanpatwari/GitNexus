@@ -28,7 +28,9 @@ function needsLiteralBinding(site: ReferenceSite): boolean {
   if (hasUtf8Argument(site)) return true;
   return (
     (site.callForm === 'free' || site.callForm === 'member') &&
-    site.argumentDetails?.some((arg) => arg.name) === true &&
+    site.argumentDetails?.some(
+      (arg, i) => arg.name || (arg.mode && /[<.:]/u.test(site.argumentTypes?.[i] ?? '')),
+    ) === true &&
     site.argumentTypes?.every((type) => type.length > 0) === true
   );
 }

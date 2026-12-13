@@ -285,5 +285,24 @@
     "families": ["Read"],
     "sites": 1,
     "edges": 1
+  },
+  {
+    "project": "csharp-local-constants",
+    "families": ["Pick", "Num", "Narrow", "Only", "Unsigned"],
+    "sites": 11,
+    "edges": 10,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-readonly-references",
+    "families": ["Take"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-list-inference",
+    "families": ["Pick", "Format", "Decide"],
+    "sites": 11,
+    "edges": 11
   }
 ]

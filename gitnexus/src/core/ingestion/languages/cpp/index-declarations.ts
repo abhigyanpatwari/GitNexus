@@ -33,8 +33,9 @@ export interface CppIndexDeclaration {
   readonly arithmeticConversion?: true;
   readonly pointerConversionsOnly?: true;
   readonly explicitConversionsOnly?: true;
-  /** No public implicit operator is established and an explicit condition is unresolved. */
+  /** An unresolved explicit condition can add a conversion of another kind. */
   readonly conditionalExplicit?: true;
+  readonly memberConditionalExplicit?: true;
   readonly conversionAccess?: 'member' | 'deleted';
   readonly memberConversions?: 'arithmetic' | 'pointer' | 'mixed';
   readonly key?: string | number;
@@ -143,33 +144,47 @@ function conversionKinds(
   return 'mixed';
 }
 
+type PotentialConversion = Conversion & { conditional: boolean };
+
+function conversionSummary(candidates: readonly PotentialConversion[]) {
+  const known = candidates.filter((entry) => !entry.conditional);
+  const kind = conversionKinds(known);
+  // A second operator in the same family cannot change the classification.
+  const conditional = known.length < candidates.length && conversionKinds(candidates) !== kind;
+  return { kind, conditional };
+}
+
 function implicitConversionFacts(conversions: readonly Conversion[]) {
-  const implicit: Conversion[] = [];
-  let conditional = false;
+  const usable: PotentialConversion[] = [];
+  let deleted = false;
   for (const conversion of conversions) {
     const declaration = conversion.cast.parent;
     const explicit = declaration ? hasExplicitSpecifier(declaration) : undefined;
-    if (explicit === false) implicit.push(conversion);
-    if (explicit === undefined) conditional = true;
-  }
-  const usable = implicit.filter(
-    ({ cast }) =>
-      !cast.parent?.namedChildren.some(
+    if (explicit) continue;
+    if (
+      declaration?.namedChildren.some(
         (child) => child.type === 'delete_method_clause' || child.type === 'delete_expression',
-      ),
-  );
+      )
+    ) {
+      deleted = true;
+      continue;
+    }
+    usable.push({ ...conversion, conditional: explicit === undefined });
+  }
   const external = usable.filter((entry) => entry.accessible);
-  const publicKind = conversionKinds(external);
+  const outside = conversionSummary(external);
+  const inside = external.length < usable.length ? conversionSummary(usable) : undefined;
   let conversionAccess: CppIndexDeclaration['conversionAccess'];
-  if (!conditional && implicit.length && !external.length)
-    conversionAccess = usable.length ? 'member' : 'deleted';
+  if (!external.length && usable.length) conversionAccess = 'member';
+  else if (!usable.length && deleted) conversionAccess = 'deleted';
   return {
     conversionAccess,
-    arithmeticConversion: publicKind === 'arithmetic',
-    pointerConversionsOnly: publicKind === 'pointer',
-    memberConversions: external.length < usable.length ? conversionKinds(usable) : undefined,
-    explicitConversionsOnly: !conditional && conversions.length > 0 && implicit.length === 0,
-    conditionalExplicit: conditional && external.length === 0,
+    arithmeticConversion: outside.kind === 'arithmetic',
+    pointerConversionsOnly: outside.kind === 'pointer',
+    memberConversions: inside?.kind,
+    memberConditionalExplicit: inside?.conditional,
+    explicitConversionsOnly: !deleted && conversions.length > 0 && usable.length === 0,
+    conditionalExplicit: outside.conditional,
   };
 }
 
@@ -221,6 +236,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
       pointerConversionsOnly: facts.pointerConversionsOnly || undefined,
       explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
       conditionalExplicit: facts.conditionalExplicit || undefined,
+      memberConditionalExplicit: facts.memberConditionalExplicit || undefined,
       conversionAccess: facts.conversionAccess,
       memberConversions: facts.memberConversions,
       subscripts: facts.subscripts,
@@ -349,13 +365,17 @@ export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclarati
       ?.filter(({ fact }) => fact.kind !== 'variable');
   if (!sites?.length || !visibleIndexType(sites, via)) return;
   const { fact } = sites[0];
-  if (!fact.memberConversions || !hasConversionAccess(name, via)) return fact;
+  if (
+    !(fact.memberConversions || fact.memberConditionalExplicit) ||
+    !hasConversionAccess(name, via)
+  )
+    return fact;
   // Members can see both private and public operators. A public pointer
   // operator alone cannot rule out a private arithmetic conversion here.
   return {
     ...fact,
     conversionAccess: undefined,
-    conditionalExplicit: undefined,
+    conditionalExplicit: fact.memberConditionalExplicit,
     arithmeticConversion: fact.memberConversions === 'arithmetic' || undefined,
     pointerConversionsOnly: fact.memberConversions === 'pointer' || undefined,
   };

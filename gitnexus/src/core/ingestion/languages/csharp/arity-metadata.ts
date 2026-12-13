@@ -37,13 +37,15 @@ function declaredParameterSpelling(
   rawType: string | null | undefined,
 ): string | undefined {
   if (!rawType || !/[<.?:]/u.test(rawType)) return undefined;
-  const raw = withoutTypeComments(rawType).replace(/^(?:ref|in|out)\s+/u, '');
+  const written = withoutTypeComments(rawType);
+  const prefix = csharpParameterMode.exec(written)?.[0] ?? '';
+  const raw = written.slice(prefix.length);
   const scalar = csharpScalarType(raw);
   let spelling: string | undefined;
   if (scalar) spelling = scalar.name + (scalar.nullable ? '?' : '');
   else spelling = renderCsharpHeritageType(raw);
   if (!spelling) return undefined;
-  const mode = csharpParameterMode.exec(type)?.[0] ?? '';
+  const mode = prefix || csharpParameterMode.exec(type)?.[0] || '';
   return mode + spelling;
 }
 

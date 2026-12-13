@@ -273,6 +273,25 @@ describe('C# constructor call argument evidence', () => {
     });
   });
 
+  it('preserves the passing mode and full nominal spelling for readonly references', () => {
+    const source = extractParsedFile(
+      csharpProvider,
+      `class Host {
+        int Take(ref readonly N.Widget<int> x, in N.Widget<int> y) => 1;
+        int Take(ref readonly M.Widget<int> x, ref N.Widget<int> y) => 2;
+      }`,
+      'Readonly.cs',
+    );
+    expect(
+      source?.localDefs
+        .filter((def) => def.qualifiedName === 'Take')
+        .map((def) => def.declaredParameterTypes),
+    ).toEqual([
+      ['ref readonly N.Widget<int>', 'in N.Widget<int>'],
+      ['ref readonly M.Widget<int>', 'ref N.Widget<int>'],
+    ]);
+  });
+
   it('keeps names in declaration order for a locally declared callable', () => {
     const local = extractParsedFile(
       csharpProvider,
