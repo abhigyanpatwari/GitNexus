@@ -766,6 +766,93 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
     expect(binding('root')).toBe('k::Y<short>');
   });
 
+  it('orders deduction guides by conversions before template tie-breaks', () => {
+    const src = `
+      template<class T> void accept(T&);
+      template<class T> struct Box { template<class A> Box(A*); };
+      Box(const void*) -> Box<void>;
+      template<class T> Box(T*) -> Box<T>;
+      template<class T> struct Ref { Ref(const int&); };
+      Ref(const int&) -> Ref<long>;
+      template<class T> Ref(T&) -> Ref<T>;
+      template<class T> struct ByVal { ByVal(int); };
+      ByVal(int) -> ByVal<long>;
+      template<class T> ByVal(T&) -> ByVal<T>;
+      template<class T> struct Forward { Forward(int); };
+      Forward(const int&) -> Forward<long>;
+      template<class T> Forward(T&&) -> Forward<T>;
+      template<class T> struct Tie { Tie(const int&); };
+      Tie(int&) -> Tie<long>;
+      template<class T> Tie(T&) -> Tie<T>;
+      void check() {
+        int x = 2;
+        const int y = 3;
+        int* ptr = nullptr;
+        Box a{ptr};
+        Ref b{x};
+        Ref c{y};
+        ByVal d{x};
+        Forward e{1};
+        Tie f{x};
+        accept(a);
+        accept(b);
+        accept(c);
+        accept(d);
+        accept(e);
+        accept(f);
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'guide-rank.cpp');
+    expect(calls).toEqual([['int'], ['int'], ['long'], ['long'], ['int'], ['long']]);
+    expect(binding('a')).toBe('Box<int>');
+    expect(binding('b')).toBe('Ref<int>');
+    expect(binding('c')).toBe('Ref<long>');
+    expect(binding('d')).toBe('ByVal<long>');
+    expect(binding('e')).toBe('Forward<int>');
+    expect(binding('f')).toBe('Tie<long>');
+  });
+
+  it('ranks implicit and forwarding guides and declines crossed conversion sequences', () => {
+    const src = `
+      template<class T> void accept(T&);
+      template<class T> struct Both { Both(T&); Both(const int&); };
+      Both(const int&) -> Both<long>;
+      template<class T> struct Cross { Cross(const int&, const int&); };
+      Cross(int&, const int&) -> Cross<long>;
+      template<class U> Cross(const U&, U&) -> Cross<U>;
+      template<class T> struct Prefer { Prefer(const int&); };
+      Prefer(const int&) -> Prefer<long>;
+      template<class U> Prefer(U&&) -> Prefer<U>;
+      template<class T> struct Compete { Compete(const int&); };
+      Compete(int&) -> Compete<int>;
+      Compete(const int&) -> Compete<long>;
+      void test() {
+        int x = 1;
+        const int y = 2;
+        Both a{x};
+        Prefer b{x};
+        Prefer c{y};
+        Compete d{x};
+        Compete e{y};
+        Cross f{x, x};
+        accept(a);
+        accept(b);
+        accept(c);
+        accept(d);
+        accept(e);
+        accept(f);
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'guide-comparison.cpp');
+    expect(calls).toEqual([['int'], ['int&'], ['long'], ['int'], ['long'], undefined]);
+    expect(binding('a')).toBe('Both<int>');
+    expect(binding('b')).toBe('Prefer<int&>');
+    expect(binding('c')).toBe('Prefer<long>');
+    expect(binding('d')).toBe('Compete<int>');
+    expect(binding('e')).toBe('Compete<long>');
+    expect(binding('f')).toBe('Cross');
+  });
+
   it('requires a unique deduction even when competing candidates yield the same type', () => {
     const src = `
       template<class T> void accept(T&);

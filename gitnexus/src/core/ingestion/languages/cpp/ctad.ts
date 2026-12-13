@@ -21,7 +21,9 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { classifyCppParameterType } from './arity-metadata.js';
 import { normalizeCppTypeName } from './interpret.js';
+import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { stringLiteralElementType } from './string-literal.js';
 import {
   canonicalCppTypeTerm,
@@ -1199,7 +1201,10 @@ function guideOrCopy(
   guides: readonly CppDeductionGuideFact[],
 ): CtadDeductionResult {
   const copy = copyCandidate(className, owner, enclosingNs, args, shapes);
-  return guides.length ? (deduceFromGuides(guides, args, copy) ?? copy) : copy;
+  if (!guides.length) return copy;
+  const local = shapes.filter((shape) => shape.enclosingNamespace === owner);
+  const primary = local.length === 1 ? local[0] : undefined;
+  return deduceFromGuides(guides, args, copy, primary) ?? copy;
 }
 
 function deduceClassTemplateArguments(
@@ -1273,12 +1278,7 @@ function deduceFromPrimaryShape(
 ): readonly string[] | undefined {
   const { constructors, templateParams, templateParamDefaults, aggregateFieldTypes } = shape;
   if (constructors.length > 0) {
-    const result = deduceFromConstructors(
-      templateParams,
-      templateParamDefaults,
-      constructors,
-      args,
-    );
+    const result = selectGuide(constructorGuides(shape, args));
     return result === 'ambiguous' ? undefined : result;
   }
   // A stub with no constructors or fields supplies only its template arity.
@@ -1360,11 +1360,9 @@ function matchCtadParameters(
 
 function deduceGuideTarget(
   guide: CppDeductionGuideFact,
-  args: readonly CppCtadArgFact[],
+  paramSet: ReadonlySet<string>,
+  bindings: ReadonlyMap<string, CppTypeTerm>,
 ): readonly string[] | undefined {
-  const paramSet = new Set(guide.templateParams);
-  const bindings = matchCtadParameters(guide.paramPatterns, args, paramSet, true);
-  if (!bindings) return undefined;
   const substituted: string[] = [];
   for (const targetArg of guide.targetTemplateArgs) {
     const sub = substituteBindingsInRawType(targetArg, paramSet, bindings);
@@ -1407,105 +1405,110 @@ function guideArguments(
   return [{ ...args[0], typeSpelling: canonicalCppTypeTerm({ ...argument, qualifier: '' }) }];
 }
 
+interface GuideConversion {
+  readonly argument: ParameterTypeClass;
+  readonly parameter: ParameterTypeClass;
+  readonly rank: number;
+}
+
+interface GuideCandidate {
+  readonly patterns: readonly string[];
+  readonly params: ReadonlySet<string>;
+  readonly conversions: readonly GuideConversion[];
+  readonly targetArgs: readonly string[];
+  readonly userDefined: boolean;
+}
+
+/** Match the pattern first. Ranking uses the substituted parameter type,
+ * including cv/ref qualifiers, never the guide's return type. */
+function guideCandidate(
+  guide: CppDeductionGuideFact | CppCtorPatternFact,
+  args: readonly CppCtadArgFact[],
+  templateParams: readonly string[],
+  defaults?: CppClassCtadShapeFact['templateParamDefaults'],
+): GuideCandidate | undefined {
+  if (args.length < guide.requiredParamCount || args.length > guide.paramPatterns.length)
+    return undefined;
+  const userDefined = 'targetTemplateArgs' in guide;
+  const patterns = guide.paramPatterns.slice(0, args.length);
+  const params = new Set(templateParams);
+  const bindings = matchCtadParameters(patterns, args, params, userDefined);
+  if (!bindings) return undefined;
+  const conversions: GuideConversion[] = [];
+  for (const [i, arg] of args.entries()) {
+    const spelling = substituteBindingsInRawType(patterns[i], params, bindings);
+    if (!spelling) return undefined;
+    const argument: ParameterTypeClass = {
+      ...classifyCppParameterType(arg.typeSpelling),
+      valueCategory: arg.identName === undefined ? 'rvalue' : 'lvalue',
+    };
+    const parameter = classifyCppParameterType(spelling);
+    const rank = cppStandardConversionRank(argument.base, parameter.base, argument, parameter);
+    if (!Number.isFinite(rank)) return undefined;
+    conversions.push({ argument, parameter, rank });
+  }
+  const targetArgs = userDefined
+    ? deduceGuideTarget(guide, params, bindings)
+    : fillTemplateArgs(templateParams, bindings, defaults ?? {});
+  return targetArgs && { patterns, params, conversions, targetArgs, userDefined };
+}
+
+/** [over.match.best.general] A better conversion on one argument cannot
+ * compensate for a worse one on another. Only a tie reaches partial ordering. */
+function betterGuide(left: GuideCandidate, right: GuideCandidate): boolean {
+  let better = false;
+  for (const [i, a] of left.conversions.entries()) {
+    const b = right.conversions[i];
+    const order = compareCppConversions(a.rank, b.rank, a.argument, a.parameter, b.parameter);
+    if (order > 0) return false;
+    if (order < 0) better = true;
+  }
+  if (better) return true;
+  if (!left.params.size || !right.params.size) return left.params.size < right.params.size;
+  const moreSpecialized = (a: GuideCandidate, b: GuideCandidate) =>
+    isCppPatternMoreSpecialized(a.patterns, a.params, b.patterns, b.params, {
+      adjustCallParam: true,
+    });
+  if (moreSpecialized(left, right)) return true;
+  if (moreSpecialized(right, left)) return false;
+  return left.userDefined && !right.userDefined;
+}
+
+function selectGuide(candidates: readonly GuideCandidate[]): CtadDeductionResult {
+  if (candidates.length === 0) return undefined;
+  // Equal targets do not break a tie. A winner must beat every other guide.
+  const winner = candidates.find((a) => candidates.every((b) => a === b || betterGuide(a, b)));
+  return winner?.targetArgs ?? 'ambiguous';
+}
+
 function deduceFromGuides(
   guides: readonly CppDeductionGuideFact[],
   args: readonly CppCtadArgFact[],
   copy: readonly string[] | undefined,
+  primary: CppClassCtadShapeFact | undefined,
 ): CtadDeductionResult {
-  const nonTemplateResults: Array<readonly string[]> = [];
-  const templateResults: Array<{
-    guide: CppDeductionGuideFact;
-    targetArgs: readonly string[];
-  }> = [];
-
+  const candidates: GuideCandidate[] = [];
   for (const guide of guides) {
-    if (args.length < guide.requiredParamCount || args.length > guide.paramPatterns.length) {
-      continue;
-    }
-
+    if (guide.templateParams.length && copyIsMoreSpecialized(guide, copy)) continue;
     const actual = guideArguments(guide, args, copy);
-    if (guide.templateParams.length === 0) {
-      if (nonTemplateGuideMatches(guide.paramPatterns, actual)) {
-        nonTemplateResults.push(guide.targetTemplateArgs);
-      }
-      continue;
-    }
-
-    if (copyIsMoreSpecialized(guide, copy)) continue;
-    const targetArgs = deduceGuideTarget(guide, actual);
-    if (targetArgs) templateResults.push({ guide, targetArgs });
+    const match = guideCandidate(guide, actual, guide.templateParams);
+    if (match) candidates.push(match);
   }
-
-  // Equal targets do not break an overload tie. Require a single best guide
-  // before using its result, just as for an implicit guide from a constructor.
-  if (nonTemplateResults.length > 0) {
-    return nonTemplateResults.length === 1 ? nonTemplateResults[0] : 'ambiguous';
-  }
-
-  return selectTemplateGuide(templateResults, args.length);
+  if (candidates.length === 0) return undefined;
+  if (primary && !copy) candidates.push(...constructorGuides(primary, args));
+  return selectGuide(candidates);
 }
 
-function selectTemplateGuide(
-  templateResults: readonly { guide: CppDeductionGuideFact; targetArgs: readonly string[] }[],
-  arity: number,
-): CtadDeductionResult {
-  if (templateResults.length === 0) return undefined;
-  if (templateResults.length === 1) return templateResults[0].targetArgs;
-
-  const undominated = templateResults.filter(
-    (cand) =>
-      !templateResults.some(
-        (other) =>
-          other !== cand &&
-          isCppPatternMoreSpecialized(
-            other.guide.paramPatterns.slice(0, arity),
-            new Set(other.guide.templateParams),
-            cand.guide.paramPatterns.slice(0, arity),
-            new Set(cand.guide.templateParams),
-            { adjustCallParam: true },
-          ),
-      ),
-  );
-  return undominated.length === 1 ? undominated[0].targetArgs : 'ambiguous';
-}
-
-function deduceFromConstructors(
-  templateParams: readonly string[],
-  defaults: { readonly [paramName: string]: string },
-  constructors: readonly CppCtorPatternFact[],
+function constructorGuides(
+  shape: CppClassCtadShapeFact,
   args: readonly CppCtadArgFact[],
-): CtadDeductionResult {
-  const paramSet = new Set(templateParams);
-  const viable: Array<{ ctor: CppCtorPatternFact; deduced: readonly string[] }> = [];
-
-  for (const ctor of constructors) {
-    if (args.length < ctor.requiredParamCount || args.length > ctor.paramPatterns.length) {
-      continue;
-    }
-    const bindings = matchCtadParameters(ctor.paramPatterns, args, paramSet);
-    if (!bindings) continue;
-    const filled = fillTemplateArgs(templateParams, bindings, defaults);
-    if (filled !== undefined) viable.push({ ctor, deduced: filled });
+): GuideCandidate[] {
+  const candidates: GuideCandidate[] = [];
+  for (const ctor of shape.constructors) {
+    const match = guideCandidate(ctor, args, shape.templateParams, shape.templateParamDefaults);
+    if (match) candidates.push(match);
   }
-
-  if (viable.length === 0) return undefined;
-  if (viable.length === 1) return viable[0].deduced;
-
-  const undominated = viable.filter(
-    (cand) =>
-      !viable.some(
-        (other) =>
-          other !== cand &&
-          isCppPatternMoreSpecialized(
-            other.ctor.paramPatterns.slice(0, args.length),
-            paramSet,
-            cand.ctor.paramPatterns.slice(0, args.length),
-            paramSet,
-            { adjustCallParam: true },
-          ),
-      ),
-  );
-  return undominated.length === 1 ? undominated[0].deduced : 'ambiguous';
+  return candidates;
 }
 
 function matchParamAgainstCtadArg(
@@ -1533,19 +1536,6 @@ function matchParamAgainstCtadArg(
   return unifyCppTypePattern(paramPattern, arg.typeSpelling, paramSet, bindings, {
     adjustCallParam: true,
   });
-}
-
-function nonTemplateGuideMatches(
-  paramPatterns: readonly string[],
-  args: readonly CppCtadArgFact[],
-): boolean {
-  const emptySet = new Set<string>();
-  for (let i = 0; i < args.length; i++) {
-    const bindings = new Map<string, CppTypeTerm>();
-    if (matchParamAgainstCtadArg(paramPatterns[i], args[i], emptySet, bindings)) continue;
-    return false;
-  }
-  return true;
 }
 
 function fillTemplateArgs(
@@ -1636,7 +1626,12 @@ function substituteTermBindings(
     case 'lvalue-ref':
     case 'rvalue-ref': {
       const target = substituteTermBindings(term.target, paramSet, bindings);
-      return target === null ? null : { ...term, target };
+      if (target === null) return null;
+      // Substituting T = U& into a forwarding reference T&& yields U&.
+      if (target.kind === 'lvalue-ref' || target.kind === 'rvalue-ref') {
+        return term.kind === 'lvalue-ref' ? { ...term, target: target.target } : target;
+      }
+      return { ...term, target };
     }
     case 'array':
       return substituteArrayTerm(term, paramSet, bindings);

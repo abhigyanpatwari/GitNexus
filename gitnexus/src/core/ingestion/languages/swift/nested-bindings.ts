@@ -524,7 +524,7 @@ function conditionalAlias(
 }
 
 /** A pattern can introduce a fresh name or reuse a local. Read the subject
- * where it is evaluated, outside the loop or case that declares the name. */
+ * where it is evaluated, outside the loop, case or catch that declares the name. */
 function addPatternBinding(
   out: CaptureMatch[],
   regions: Set<string>,
@@ -532,12 +532,8 @@ function addPatternBinding(
   owner: SyntaxNode,
   genericNames: ReadonlySet<string>,
 ) {
-  if (
-    owner.type !== 'for_statement' &&
-    owner.type !== 'switch_entry' &&
-    !CONDITIONAL_BINDERS.has(owner.type)
-  )
-    return;
+  const loopOrCatch = owner.type === 'for_statement' || owner.type === 'catch_block';
+  if (!loopOrCatch && owner.type !== 'switch_entry' && !CONDITIONAL_BINDERS.has(owner.type)) return;
   const type = CONDITIONAL_BINDERS.has(owner.type)
     ? undefined
     : derivedPatternType(owner, identifier, (name) => swiftWrittenBinding(owner, name)?.type?.text);
@@ -546,8 +542,8 @@ function addPatternBinding(
     : conditionalAlias(owner, identifier, conditionInitializer(identifier));
   const name = canonicalName(identifier.text);
   const known = value && !mentionsSwiftTypeParameter(value.spelling ?? value.type, genericNames);
-  // An opaque loop element still hides a local of the same name.
-  if (!known && (owner.type !== 'for_statement' || !swiftWrittenBinding(owner, name))) return;
+  // An opaque loop element or caught error still hides a local of the same name.
+  if (!known && (!loopOrCatch || !swiftWrittenBinding(owner, name))) return;
   for (const region of visibleRegions(owner, identifier)) {
     const anchor = scopedBindingAnchor(out, regions, region);
     pushBinding(out, anchor, identifier, name, known ? value : patternType('?'));

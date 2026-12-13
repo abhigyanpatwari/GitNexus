@@ -141,11 +141,19 @@ template<class T> struct Exact { Exact(T); };
 template<> struct Exact<int> { Exact(int); void exactHit(); };
 Exact(int) -> Exact<int>;
 Exact(char) -> Exact<char>;
+
+template<class T> struct Ref { Ref(const int&); };
+template<> struct Ref<int> { Ref(const int&); void visit(); };
+template<> struct Ref<long> { Ref(const int&); void visit(); };
+Ref(const int&) -> Ref<long>;
+template<class T> Ref(T&) -> Ref<T>;
 `,
       'main.cpp': `#include "Guides.h"
 void nonTemplate() { Box a{1}; a.boxHit(); }
 void withTemplate() { Pair b{1}; b.pairHit(); }
 void uniqueGuide() { Exact d{1}; d.exactHit(); }
+void mutableValue() { int x = 1; Ref value{x}; value.visit(); }
+void constantValue() { const int y = 2; Ref value{y}; value.visit(); }
 `,
     },
     { workerPoolSize: 2, skipGraphPhases: true },
@@ -156,5 +164,16 @@ void uniqueGuide() { Exact d{1}; d.exactHit(); }
       .filter((edge) => edge.target.endsWith('Hit'))
       .map((edge) => [edge.source, edge.rel.targetId]);
     expect(hits).toEqual([['uniqueGuide', 'Method:Guides.h:Exact<int>.exactHit#0']]);
+  });
+
+  it('prefers a better reference binding and uses the non-template guide on a tie', () => {
+    const visits = getRelationships(app(), 'CALLS')
+      .filter((edge) => edge.target === 'visit')
+      .map((edge) => [edge.source, edge.rel.targetId]);
+    visits.sort(([left], [right]) => left.localeCompare(right));
+    expect(visits).toEqual([
+      ['constantValue', 'Method:Guides.h:Ref<long>.visit#0'],
+      ['mutableValue', 'Method:Guides.h:Ref<int>.visit#0'],
+    ]);
   });
 });

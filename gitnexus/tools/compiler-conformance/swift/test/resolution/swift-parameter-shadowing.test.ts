@@ -320,6 +320,17 @@ func catchPayload(_ l: Address) {
   do { try work() } catch Wrap.user(let l) { l.inside() } catch {}
   l.after()
 }
+func catchLocalPayload() {
+  let l = Address()
+  do { try work() } catch Wrap.user(let l) where l.check() { l.inside() } catch {}
+  l.after()
+}
+extension Error { func other() {} }
+func catchLocalOpaque() {
+  let l = Address()
+  do { try work() } catch let l { l.other() }
+  l.after()
+}
 func closureTyped(_ l: Address) { let g = { (l: User) in l.inside() }; g(User()); l.after() }
 func closureGenericTyped<T>(_ l: [T]) { let g = { (l: User) in l.inside() }; g(User()) }
 func closureGenericElement<T>(_ l: Box<T>, _ xs: [User]) { xs.forEach { l in l.inside() }; l.open() }
@@ -476,6 +487,8 @@ func tickedInBlock(_ x: Address, _ flag: Bool) { x.before(); if flag { let \`x\`
     { caller: 'dictEntryLoop', targets: ['Address.after', 'User.inside'] },
     { caller: 'tupleEntryLoop', targets: ['Address.after', 'User.inside'] },
     { caller: 'catchPayload', targets: ['Address.after', 'User.inside'] },
+    { caller: 'catchLocalPayload', targets: ['Address.after', 'User.check', 'User.inside'] },
+    { caller: 'catchLocalOpaque', targets: ['Address.after'] },
     { caller: 'closureTyped', targets: ['Address.after', 'User.inside'] },
     { caller: 'closureGenericTyped', targets: ['User.inside'] },
     { caller: 'closureGenericElement', targets: ['Box.open', 'User.inside'] },
