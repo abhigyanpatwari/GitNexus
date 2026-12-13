@@ -85,8 +85,8 @@ public class MoreModes {
 }`,
     cases: [
       ['CaseBare#0', 'Select.Select#1~int'],
-      ['CaseIn#0', 'Select.Select#1~ref int'],
-      ['CaseRef#0', 'Select.Select#1~ref int'],
+      ['CaseIn#0', 'Select.Select#1~ref readonly int'],
+      ['CaseRef#0', 'Select.Select#1~ref readonly int'],
       ['CasePrimary#0', 'Primary.Primary#1'],
       ['CaseSpaced#0', 'Spaced.Spaced#1'],
       ['CaseSplit#0', 'Split.Split#1'],

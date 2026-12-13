@@ -19,6 +19,7 @@ interface ExpressionType {
   decimalCast?: 'zero' | 'nonzero';
   sourceCall?: SourcePosition;
   constantValue?: string;
+  elementConstants?: NonNullable<ReferenceSite['argumentDetails']>[number]['elementConstants'];
   booleanConstant?: boolean | null;
   constantBranches?: NonNullable<ReferenceSite['argumentDetails']>[number]['constantBranches'];
   stackAllocated?: true;
@@ -847,6 +848,8 @@ export class CsharpConstructorArguments {
           evidence.constantBranches && { constantBranches: evidence.constantBranches }),
         ...(legalMode && evidence.stackAllocated && { stackAllocated: true as const }),
         ...(evidence.constantValue !== undefined && { constantValue: evidence.constantValue }),
+        ...(legalMode &&
+          evidence.elementConstants && { elementConstants: evidence.elementConstants }),
         ...(evidence.lookup && !mode && { lookup: evidence.lookup }),
         ...(legalMode && evidence.conversion && { conversion: evidence.conversion }),
         ...(evidence.requiredBuiltin && { requiredBuiltin: evidence.requiredBuiltin }),
@@ -1282,15 +1285,21 @@ export class CsharpConstructorArguments {
   }
 
   private tuple(node: SyntaxNode, depth: number): ExpressionType {
-    const types = node.namedChildren
+    const elements = node.namedChildren
       .filter((c) => c.type === 'argument')
       .map((entry) => {
         const value = lastExpression(entry);
-        return value && this.expression(value, depth + 1).type;
+        return value ? this.expression(value, depth + 1) : unknown;
       });
-    return types.every((t) => t && t !== 'null' && t !== 'default')
-      ? { type: '(' + types.join(',') + ')' }
-      : unknown;
+    if (
+      elements.some((e) => !e.type || e.type === 'null' || e.type === 'default' || e.invalidReason)
+    )
+      return unknown;
+    const constants = elements.map((e) => e.elementConstants ?? e.constantValue ?? null);
+    return {
+      type: '(' + elements.map((e) => e.type).join(',') + ')',
+      ...(constants.some((value) => value !== null) && { elementConstants: constants }),
+    };
   }
 
   private invocation(node: SyntaxNode, depth: number): ExpressionType {

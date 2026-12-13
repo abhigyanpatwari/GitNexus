@@ -259,5 +259,31 @@
     "sites": 17,
     "edges": 14,
     "diagnostics": ["CS1503", "CS1503", "CS1503"]
+  },
+  {
+    "project": "csharp-tuple-arguments",
+    "families": ["BytePair", "Only", "Nested"],
+    "sites": 8,
+    "edges": 7,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-struct-interfaces",
+    "families": ["Comparable", "Ordered", "Equal", "Exact"],
+    "sites": 7,
+    "edges": 6,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-ref-identity",
+    "families": ["Target"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-interface-index",
+    "families": ["Read"],
+    "sites": 1,
+    "edges": 1
   }
 ]

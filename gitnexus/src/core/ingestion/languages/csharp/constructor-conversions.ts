@@ -47,6 +47,7 @@ export interface ConstructorTypeContext {
       }
     | undefined;
   readonly directBases?: (decl: SymbolDefinition) => readonly SymbolDefinition[];
+  readonly frameworkBases?: (decl: SymbolDefinition) => readonly CollectionType[];
   readonly typeOf: (
     name: string,
     formalOwner?: SymbolDefinition,
@@ -69,6 +70,8 @@ export interface Operand {
   readonly rank?: string;
   readonly collection?: CollectionType;
   readonly tuple?: readonly Operand[];
+  /** Only tuple literal elements carry their expression's integer evidence. */
+  readonly elementConstant?: string;
 }
 
 function declarationCategory(parts: readonly SymbolDefinition[]): Category {
@@ -273,6 +276,16 @@ function sourceAncestors(from: Operand, context: ConversionContext): Set<string>
   return seen;
 }
 
+function* frameworkInterfaces(from: Operand, context: ConversionContext): Iterable<CollectionType> {
+  if (!context.frameworkBases) return;
+  const owners = new Set(from.parts);
+  for (const id of sourceAncestors(from, context)) {
+    const base = context.scopes.defs.get(id);
+    if (base) owners.add(base);
+  }
+  for (const part of owners) yield* context.frameworkBases(part);
+}
+
 function inherits(from: Operand, to: Operand, context: ConversionContext): boolean {
   if (!from.parts || !to.parts || to.closedBases) return false;
   const ancestors = sourceAncestors(from, context);
@@ -298,7 +311,9 @@ function tupleConversion(
 ): Match {
   if (left.length !== right.length) return 'inapplicable';
   const matches = new Set(
-    left.map((element, index) => standardConversion(element, right[index], context)),
+    left.map((element, index) =>
+      standardConversion(element, right[index], context, element.elementConstant),
+    ),
   );
   if (matches.has('inapplicable')) return 'inapplicable';
   return matches.has('unknown') ? 'unknown' : 'applicable';
@@ -351,8 +366,12 @@ export function standardConversion(
       : 'inapplicable';
   if (to.name === 'object') return from.category === 'ref-like' ? 'inapplicable' : 'applicable';
   return (
-    collectionConversion(from, to, (a, b) => standardConversion(a, b, context)) ??
-    valueConversion(from, to, context, constant)
+    collectionConversion(
+      from,
+      to,
+      (a, b) => standardConversion(a, b, context),
+      () => frameworkInterfaces(from, context),
+    ) ?? valueConversion(from, to, context, constant)
   );
 }
 

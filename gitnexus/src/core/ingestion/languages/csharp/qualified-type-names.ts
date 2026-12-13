@@ -1,11 +1,12 @@
 import type { NullableConstraints } from './nullable-heritage.js';
 import {
   arrayCollections,
+  type CollectionType,
   frameworkCollectionMember,
   stringInterfaces,
 } from './constructor-collections.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type { ConstructorTypeContext } from './constructor-conversions.js';
+import { constructorOperand, type ConstructorTypeContext } from './constructor-conversions.js';
 import { selectImportedConstructor, selectLiteralMethod } from './constructor-overload.js';
 import {
   declaredValueMembers,
@@ -1101,27 +1102,35 @@ class CsharpConstructorNames {
     return declarations ?? [];
   }
 
-  /** A raw name cannot distinguish an array's interface conversion from
-   * the variance of a constructed list or interface. Use the same typed
-   * conversion checks for ordinary and statically imported constructors. */
+  /** Explicit passing modes, tuple elements and collection conversions require
+   * the same typed checks for ordinary and statically imported constructors. */
   private needsConstructorConversions(
     call: ConstructorCallSite | undefined,
     start: NameScope,
   ): boolean {
-    if (hasRealArgument(call)) return true;
+    if (hasRealArgument(call) || call?.site.argumentDetails?.some((item) => item.mode)) return true;
     return (
-      call?.site.argumentTypes?.some((type) => this.constructorCollection(type, start)) ?? false
+      call?.site.argumentTypes?.some(
+        (type) => type.startsWith('(') || this.constructorCollection(type, start),
+      ) ?? false
     );
   }
 
   private constructorCollection(type: string, start: NameScope): boolean {
     if (csharpArraySuffix(type)) return true;
     const name = type.endsWith('?') ? type.slice(0, -1).trimEnd() : type;
-    if (!name.includes('<') && !this.aliasNames.has(canonicalName(name))) return false;
+    if (!name || isCsharpReservedTypeKeyword(name)) return false;
     return (
       this.knownOwners(start.file)?.some((owner) => {
         const space = { ...this.space(owner), includeFrameworkCollections: true };
-        return this.lookup(name, start, owner, false, undefined, space)?.frameworkCollection;
+        const source = this.lookup(name, start, owner, false, undefined, space);
+        if (source?.frameworkCollection) return true;
+        return source?.types?.some((part) => {
+          if (part.type !== 'Struct' && !part.valueNamespaceRestrictions?.includes('struct'))
+            return false;
+          const file = this.files.get(part.filePath);
+          return file && declaredBaseNames(file).has(part.nodeId);
+        });
       }) ?? false
     );
   }
@@ -1904,6 +1913,34 @@ class CsharpConstructorNames {
     return parts.flatMap((part) => this.partBases(part, owner, call).types);
   }
 
+  /** Framework interfaces have no source definition in the dispatch index.
+   * Resolve their arguments in the declaration header, before entering the body. */
+  private frameworkBases(part: SymbolDefinition, call: ConstructorCallSite): CollectionType[] {
+    const file = this.files.get(part.filePath);
+    const scope = this.typeScopes.get(part.nodeId);
+    const owners = this.ownersOf(part.filePath);
+    if (!file || !scope?.parent || owners?.length !== 1) return [];
+    const [owner] = owners;
+    const location: ArgumentLocation = {
+      start: scope.parent,
+      owner,
+      access: this.accessAt(scope, owner, call),
+      insideDirective: false,
+      formal: { scope },
+    };
+    const bases: CollectionType[] = [];
+    for (const name of declaredBaseNames(file).get(part.nodeId) ?? []) {
+      if (!name || enclosingTypeParameter(scope, name)) continue;
+      const base = this.collectionType(name, location);
+      if (!base) continue;
+      const { path, argument } = base;
+      if (!path.endsWith('`1')) bases.push({ path });
+      else if (argument && !enclosingTypeParameter(scope, argument))
+        bases.push({ path, item: constructorOperand(argument, this.conversionContext(location)) });
+    }
+    return bases;
+  }
+
   /** Keep each written base's construction and declaring scope. A member of the
    * derived class can shadow the name used in its own header. */
   private baseBindings(
@@ -2421,6 +2458,7 @@ class CsharpConstructorNames {
       closedTypeOf: (name, formalOwner) =>
         this.closedConversionType(name, location(name, formalOwner)),
       directBases: (declaration) => this.directBases(declaration, call),
+      frameworkBases: (declaration) => this.frameworkBases(declaration, call),
       argumentValue: (lookup) => this.argumentValue(lookup, start, owner, access),
       classParameterIdentity: (name) => classParameterIdentity(call, name),
       sourceConstruction: (position) =>

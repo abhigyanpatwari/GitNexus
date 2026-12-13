@@ -67,6 +67,9 @@ export type ReferenceKind =
  */
 export type CallForm = 'free' | 'member' | 'constructor' | 'index';
 
+/** Mirrors the source element positions. Null denotes an element with no known constant. */
+type ElementConstants = readonly (string | null | ElementConstants)[];
+
 export interface ReferenceSite {
   /** Exact identifier capture; atRange still describes the whole expression. */
   readonly nameRange?: Range;
@@ -190,6 +193,8 @@ export interface ReferenceSite {
     readonly stackAllocated?: true;
     /** Signed base-ten integer, kept as text across the parse cache. */
     readonly constantValue?: string;
+    /** Integral constants of an aggregate expression, including nested elements. */
+    readonly elementConstants?: ElementConstants;
     /** A contextual type name that must denote a builtin for the captured conversion to hold. */
     readonly requiredBuiltin?: string;
     /** Ordered conversions whose validity depends on declarations at the call site. */

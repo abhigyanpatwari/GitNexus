@@ -9,9 +9,10 @@ import { firstBaseText } from './receiver-binding.js';
 const LENGTH_PROPERTIES = new Set(['Length', 'Count']);
 
 /** The first entry in a class base list is the only one that can be a class.
- * A null entry marks an incomplete chain, an empty spelling marks a root. */
+ * Null means the owner's members are incomplete, undefined stops after the
+ * known direct members, and an empty spelling marks a known root. */
 interface IndexerFacts extends StaticIndexFacts, SpanCaptureFacts {
-  indexerBases: Record<string, string | null>;
+  indexerBases: Record<string, string | null | undefined>;
   conversionOwners: Record<string, true>;
   rootSlices?: Record<string, string>;
   implicitResults?: Record<string, string[]>;
@@ -87,10 +88,10 @@ export function recordIndexerBase(
     owner.type === 'struct_declaration' || owner.children.some((child) => child.type === 'struct');
   facts.indexerBases[key] = struct ? '' : (firstBaseText(owner) ?? '');
   if (owner.type === 'interface_declaration') {
-    // A linear walk cannot choose between independent interface branches.
+    // The interface's own indexer is usable before the base paths diverge.
     const bases = owner.namedChildren.find((child) => child.type === 'base_list');
     if (bases && bases.namedChildren.filter((child) => !child.isExtra).length > 1)
-      facts.indexerBases[key] = null;
+      facts.indexerBases[key] = undefined;
   }
   const members = owner.childForFieldName('body')?.namedChildren;
   if (

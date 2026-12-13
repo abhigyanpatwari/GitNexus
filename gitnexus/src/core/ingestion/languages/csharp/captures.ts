@@ -267,16 +267,7 @@ function captureConstructorParameterTypes(
     String(params.filter((p) => !p.isOptional && !p.isVariadic).length),
   );
   if (params.length === 0) return;
-  const list = owner.type === 'parameter_list' ? owner : owner.childForFieldName('parameters');
-  const readonlyRefs = new Set(
-    list?.namedChildren
-      .filter((p) => p.namedChildren.some((c) => c.type === 'modifier' && c.text === 'readonly'))
-      .map((p) => p.childForFieldName('name')?.text),
-  );
-  const types = params.map((p) => {
-    const raw = withoutTypeComments(p.rawType ?? p.type ?? '').trim();
-    return readonlyRefs.has(p.name) ? raw.replace(/^ref /u, 'ref readonly ') : raw;
-  });
+  const types = params.map((p) => withoutTypeComments(p.rawType ?? p.type ?? '').trim());
   const tag = '@declaration.declared-parameter-types';
   group[tag] = syntheticCapture(tag, owner, JSON.stringify(types));
   captureParameterNames(
@@ -874,9 +865,6 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
     }
     const baseList = findNamedChild(node, 'base_list');
     if (baseList === null) return;
-    const partial = node.namedChildren.some(
-      (child) => child.type === 'modifier' && child.text === 'partial',
-    );
     for (const base of baseList.namedChildren) {
       if (base === null) continue;
       const nameNode = terminalTypeNameNode(base);
@@ -886,11 +874,11 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
         '@reference.inherits': nodeToCapture('@reference.inherits', base),
         '@reference.name': nodeToCapture('@reference.name', nameNode),
       };
-      // A constructor in a different part must recover this written type,
-      // including its qualifier, generic arguments and the scope binding them.
+      // Base initializers and interface conversions need the exact construction
+      // and qualifier as written in this declaration's scope.
       const written =
         base.type === 'primary_constructor_base_type' ? base.childForFieldName('type') : base;
-      if (partial && written !== null && written.id !== nameNode.id)
+      if (written !== null && written.id !== nameNode.id)
         match['@reference.qualified-name'] = nodeToCapture('@reference.qualified-name', written);
       out.push(match);
     }

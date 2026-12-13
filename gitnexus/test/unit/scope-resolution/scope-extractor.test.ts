@@ -790,6 +790,26 @@ describe('Pass 5: reference sites', () => {
     expect(result.referenceSites[0]!.explicitReceiver).toEqual({ name: 'longUserName' });
   });
 
+  it('preserves nested element constants and rejects malformed evidence', () => {
+    const details = (elementConstants: unknown) => {
+      const types = '@reference.parameter-types';
+      const tag = '@reference.argument-details';
+      const call = refMatch('call.free', 'make', 3, 0, 3, 12, {
+        [types]: cap(types, 3, 0, 3, 12, '["pair"]'),
+        [tag]: cap(tag, 3, 0, 3, 12, JSON.stringify([{ elementConstants }])),
+      });
+      return extract([scopeMatch('module', 1, 0, 5, 0), call], 'a.ts', mockProvider())
+        .referenceSites[0]?.argumentDetails;
+    };
+    const elementConstants = [['-1', null], '0'];
+    expect(details(elementConstants)).toEqual([{ elementConstants }]);
+    for (const malformed of [null, [], [true], [1], ['1.2'], ['0', ['x']], [['1', {}]]])
+      expect(details(malformed)).toBeUndefined();
+    let deep: unknown = '1';
+    for (let depth = 0; depth < 100; depth++) deep = [deep];
+    expect(details(deep)).toBeUndefined();
+  });
+
   it('parses arity from @reference.arity when present', () => {
     const result = extract(
       [

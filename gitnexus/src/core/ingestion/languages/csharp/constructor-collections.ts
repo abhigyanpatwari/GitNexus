@@ -151,14 +151,24 @@ function stringCollection(target: CollectionType): Match {
     : 'inapplicable';
 }
 
+function declaredInterfaceConversion(
+  bases: Iterable<CollectionType>,
+  target: CollectionType,
+  convert: Convert,
+): Match {
+  for (const base of bases) {
+    if (declaredCollection(base, target, convert) === 'applicable') return 'applicable';
+  }
+  // Unindexed metadata can still supply an interface.
+  return 'unknown';
+}
+
 /** The value operands known here are primitives, Guid, tuples and enums.
  * Enums implement only the non-generic comparison and conversion interfaces.
  * For a generic interface, boxing must preserve the exact type argument. */
 function boxedFrameworkInterface(from: Operand, target: CollectionType): Match {
   if (from.category === 'ref-like') return 'inapplicable';
   const enumeration = from.parts?.[0]?.type === 'Enum';
-  // Other source types may inherit interfaces through unindexed metadata.
-  if (from.parts && !enumeration) return 'unknown';
   if (from.category !== 'value' || !from.identity) return 'inapplicable';
   if (target.path === comparable) return 'applicable';
   if (target.path === convertible)
@@ -174,6 +184,7 @@ export function collectionConversion(
   from: Operand,
   to: Operand,
   convert: Convert,
+  frameworkInterfaces: () => Iterable<CollectionType>,
 ): Match | undefined {
   const target = to.collection;
   if (!target) {
@@ -187,6 +198,8 @@ export function collectionConversion(
   if (from.collection) return declaredCollection(from.collection, target, convert);
   if (from.name === 'string') return stringCollection(target);
   if (from.underlying) return convert(from.underlying, to);
+  if (from.parts && from.parts[0]?.type !== 'Enum' && from.category !== 'ref-like')
+    return declaredInterfaceConversion(frameworkInterfaces(), target, convert);
   return boxedFrameworkInterface(from, target);
 }
 

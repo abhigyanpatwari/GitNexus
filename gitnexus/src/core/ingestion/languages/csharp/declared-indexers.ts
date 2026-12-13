@@ -155,9 +155,9 @@ function* indexerOwners(
   while (level && !seen.has(level.scope)) {
     seen.add(level.scope);
     const base = csharpIndexerBase(level.scope, ctx.indexes.scopeTree);
-    if (base === null) return; // A partial declaration can supply other candidates.
+    if (base === null) return; // Partial or conditional members can supply other candidates.
     yield level;
-    if (base === undefined) return; // Capture metadata unavailable.
+    if (base === undefined) return; // No single known next level.
     level = base ? lookupIndexerOwner(base, ctx, tiers, level) : null;
   }
   if (level === null) yield null;

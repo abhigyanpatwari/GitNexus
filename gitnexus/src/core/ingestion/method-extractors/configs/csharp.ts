@@ -54,6 +54,11 @@ function rawParameterType(parameter: SyntaxNode, typeNode: SyntaxNode | null): s
   const mode = parameter.namedChildren.find(
     (child) => child.type === 'modifier' && REFERENCE_MODES.has(child.text),
   );
+  if (
+    mode?.text === 'ref' &&
+    parameter.namedChildren.some((child) => child.type === 'modifier' && child.text === 'readonly')
+  )
+    return `ref readonly ${raw}`;
   return mode ? `${mode.text} ${raw}` : raw;
 }
 

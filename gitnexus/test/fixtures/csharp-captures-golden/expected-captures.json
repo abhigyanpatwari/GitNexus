@@ -185,11 +185,11 @@
   },
   "csharp-generic-parent-resolution/src/Models/User.cs": {
     "captureGroups": 11,
-    "digest": "a9063130f49bed87816b5315a86967eb0a03b75f61e3e1c1a048a3dc5921e906"
+    "digest": "589cc5c2075246a12f7e6dfb18b35f578135467d15643d10c972182cbd0e1ff4"
   },
   "csharp-generic-type-refs/Program.cs": {
     "captureGroups": 25,
-    "digest": "4fb2531ba2ccb65943da0eaef9df2d215343b3e382f53e4cede25ca7631c198c"
+    "digest": "c2735fe77c298d666c91e7c7b9d9883e210e02498c2268b15e9eedd0a5b858da"
   },
   "csharp-global-namespace-precedence/Audit/Checker.cs": {
     "captureGroups": 12,
@@ -517,7 +517,7 @@
   },
   "csharp-primary-ctor-heritage/src/Service.cs": {
     "captureGroups": 6,
-    "digest": "8f3527ec4b9c3aa1599d66435b261e17210f0f1bbd6a8c368fc0425c18dbe3f2"
+    "digest": "723e731e1a6753f84a11dfb8df9ef5325c90d37f1ed41e079b7fb44e1b31e166"
   },
   "csharp-primary-ctor-heritage/src/User.cs": {
     "captureGroups": 13,
@@ -557,7 +557,7 @@
   },
   "csharp-qualified-base/src/Shapes.cs": {
     "captureGroups": 43,
-    "digest": "47035625e23d9f1a45ab0d04bbca55103f3032281d1db4f5a5ca0133ef2bb3b7"
+    "digest": "77fdc62ea91e88aa7aed8c9a2ab959da1cefbb746632be5408d4cb05e85280cf"
   },
   "csharp-qualified-constructor/App.cs": {
     "captureGroups": 12,

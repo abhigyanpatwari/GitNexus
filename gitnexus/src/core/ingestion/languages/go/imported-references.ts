@@ -67,7 +67,8 @@ function constantReceiver(
 }
 
 /** In f[T](x), f may denote a value, a conversion type, or a generic function.
- * A rejected invocation must not supply the receiver of an outer method call. */
+ * In funcs[i](x) the identifier reads a container. Keeping it as a free call
+ * can bind an unrelated function shadowed by that container. */
 function indexedFreeRead(
   site: ReferenceSite,
   source: { content: string },

@@ -342,6 +342,23 @@ function implicitDefault(
   return valueType && !instances.some((ctor) => !variadic(ctor) && ctor.parameterCount === 0);
 }
 
+function withElementConstants(
+  type: Operand,
+  constants: NonNullable<
+    ConstructorCallSite['site']['argumentDetails']
+  >[number]['elementConstants'],
+): Operand {
+  if (!constants?.length || type.tuple?.length !== constants.length) return type;
+  const tuple = type.tuple.map((element, i) => {
+    const value = constants[i];
+    if (value === null) return element;
+    return typeof value === 'string'
+      ? { ...element, elementConstant: value }
+      : withElementConstants(element, value);
+  });
+  return { ...type, tuple };
+}
+
 function callArguments(call: ConstructorCallSite, context: ConversionContext): Argument[] {
   return (call.site.argumentTypes ?? []).map((spelling, i) => {
     const details = call.site.argumentDetails?.[i];
@@ -354,7 +371,9 @@ function callArguments(call: ConstructorCallSite, context: ConversionContext): A
     const input = proven ? (value?.type ?? source) : '';
     const argument = conversion
       ? castArgument(conversion, input, context)
-      : { type: constructorOperand(input, context) };
+      : {
+          type: withElementConstants(constructorOperand(input, context), details?.elementConstants),
+        };
     const constant =
       details?.constantValue ?? value?.constantValue ?? (value?.isConstant ? null : undefined);
     return {
