@@ -59,7 +59,7 @@ export function resolveHostAnalysisResources(
     mainHeapLimitMb: options.mainHeapLimitMb,
     workers: options.workers ?? positiveEnvironment('GITNEXUS_WORKER_POOL_SIZE'),
     workerHeapMb: positiveEnvironment('GITNEXUS_WORKER_HEAP_MB'),
-    embeddingThreads: options.includeEmbeddings
+    embeddingThreads: options.includeEmbeddings && !options.deferEmbeddings
       ? positiveEnvironment('GITNEXUS_EMBEDDING_THREADS')
       : undefined,
     preferredWorkers: 16,
