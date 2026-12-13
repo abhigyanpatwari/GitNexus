@@ -824,6 +824,10 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     emitCppScopeCaptures(
       `
       struct Uncertain { explicit(sizeof(long) == 8) operator int() const; };
+      struct Shadowed {
+        enum { Flag = true };
+        template<bool Flag = false> explicit(Flag) operator int() const;
+      };
       struct Explicit { explicit(true) operator int() const; };
       struct Either { explicit(sizeof(long) == 8) operator int() const; operator short() const; };
       struct Mixed { explicit(sizeof(long) == 8) operator int() const; explicit operator short() const; };
@@ -836,7 +840,7 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
       file,
     );
     const facts = new Map(cppIndexDeclarations(file).map((fact) => [fact.name, fact]));
-    for (const name of ['Uncertain', 'Mixed', 'Invalid', 'Overflow']) {
+    for (const name of ['Uncertain', 'Shadowed', 'Mixed', 'Invalid', 'Overflow']) {
       const fact = facts.get(name);
       expect(fact?.explicitConversionsOnly).toBeUndefined();
       expect(fact?.conditionalExplicit).toBe(true);

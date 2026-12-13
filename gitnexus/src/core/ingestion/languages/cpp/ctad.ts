@@ -215,7 +215,7 @@ const STL_HOMOGENEOUS_CONTAINERS = new Set([
  */
 export function inferLocalCppCtadTemplateArguments(
   declStmt: SyntaxNode,
-  getInFileTemplateClassNames: () => ReadonlySet<string>,
+  templates: ReadonlyMap<string, LocalTemplates>,
   lookupIdentifierSpelling: (identNode: SyntaxNode) => string,
   numberLiteralClass: NumberLiteralClassifier,
 ): string[] | undefined {
@@ -236,48 +236,44 @@ export function inferLocalCppCtadTemplateArguments(
   );
   if (args.some((a) => !a.known)) return undefined;
 
-  return localTemplateArguments(
-    writtenType,
-    args,
-    parsedInit.isBracedInit,
-    getInFileTemplateClassNames,
-  );
+  return localTemplateArguments(writtenType, args, parsedInit.isBracedInit, templates, declStmt);
 }
 
 function localTemplateArguments(
   writtenType: string,
   args: readonly CppCtadArgFact[],
   isBracedInit: boolean,
-  getInFileTemplateClassNames: () => ReadonlySet<string>,
+  templates: ReadonlyMap<string, LocalTemplates>,
+  declaration: SyntaxNode,
 ): string[] | undefined {
   const { qualifier, tail } = splitQualifier(writtenType);
-  const standard = qualifier === 'std' || qualifier === '';
-  if (standard && STL_HOMOGENEOUS_CONTAINERS.has(tail)) {
-    const first = args[0].typeSpelling;
-    return args.every((a) => a.typeSpelling === first) ? [first] : undefined;
+  const local = templates.get(tail);
+  const enclosingNs = local ? declarationNamespace(declaration) : '';
+  const shapes = filterByNamespace(local?.shapes ?? [], qualifier, enclosingNs);
+  const guides = filterByNamespace(local?.guides ?? [], qualifier, enclosingNs);
+  if (!shapes.length && !guides.length) {
+    const external = deduceExternalStlCtad(qualifier, tail, args);
+    return external ? [...external] : undefined;
   }
-  if (
-    standard &&
-    ((tail === 'optional' && args.length === 1) ||
-      (tail === 'pair' && args.length === 2) ||
-      tail === 'tuple')
-  ) {
-    return args.map((a) => a.typeSpelling);
-  }
-  if (getInFileTemplateClassNames().has(tail)) {
-    // Same-file template class: attach single-arg or homogeneous braced-init / positional args.
-    if (args.length === 1) return [args[0].typeSpelling];
-    if (isBracedInit && args.every((a) => a.typeSpelling === args[0].typeSpelling)) {
-      return [args[0].typeSpelling];
-    }
-    return args.map((a) => a.typeSpelling);
-  }
-  return undefined;
+  const owner = shapes[0]?.enclosingNamespace ?? guides[0]?.enclosingNamespace ?? qualifier;
+  const selected = guideOrCopy(tail, owner, enclosingNs, args, local.shapes, guides);
+  if (selected === 'ambiguous') return undefined;
+  if (selected) return [...selected];
+  const deduced = shapes.length === 1 && deduceFromPrimaryShape(shapes[0], args, isBracedInit);
+  return deduced ? [...deduced] : undefined;
 }
 
-// Local argument capture and workspace deduction must see the same declarations,
-// including templates under conditional compilation or language linkage.
-export const CTAD_TYPE_CONTAINERS: ReadonlySet<string> = new Set([
+function declarationNamespace(node: SyntaxNode): string {
+  const names: string[] = [];
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.type !== 'namespace_definition') continue;
+    const name = parent.childForFieldName('name')?.text.replaceAll('::', '.').trim();
+    if (name) names.push(name);
+  }
+  return names.reverse().join('.');
+}
+
+const CTAD_TYPE_CONTAINERS: ReadonlySet<string> = new Set([
   'translation_unit',
   'namespace_definition',
   'declaration_list',
@@ -324,7 +320,11 @@ function pushCtadChildren(stack: CtadFrame[], node: SyntaxNode, ns: string): voi
   for (let i = node.namedChildCount - 1; i >= 0; i--) {
     const child = node.namedChild(i);
     if (child === null) continue;
-    const declaration = !namespace && (child.type === 'declaration' || child.type === 'ERROR');
+    const declaration =
+      !namespace &&
+      (child.type === 'declaration' ||
+        child.type === 'ERROR' ||
+        (child.type === 'expression_statement' && CTAD_TYPE_CONTAINERS.has(node.type)));
     if (declaration || CTAD_WALK_CONTAINERS.has(child.type)) stack.push({ node: child, ns });
   }
 }
@@ -349,12 +349,42 @@ function captureCtadTemplate(
   return extractDeductionGuideFromNode(declaration, ns, params);
 }
 
+// Tree-sitter reads Box(Box<int>) -> Box<long> as a call followed by
+// member access when the parameter has no name. Only recover this shape
+// at namespace scope, where an expression statement cannot occur.
+function expressionGuide(node: SyntaxNode, ns: string): CppDeductionGuideFact | null {
+  let scope = node.parent;
+  while (scope?.type.startsWith('preproc_')) scope = scope.parent;
+  if (scope?.type !== 'translation_unit' && scope?.type !== 'declaration_list') return null;
+  const access = node.firstNamedChild;
+  if (access?.type !== 'field_expression' || access.childForFieldName('operator')?.text !== '->')
+    return null;
+  const call = access.childForFieldName('argument');
+  const name = call?.childForFieldName('function');
+  const args = call?.childForFieldName('arguments')?.namedChildren.filter((n) => !n.isExtra);
+  const result = access.childForFieldName('field');
+  if (name?.type !== 'identifier' || args?.length !== 1 || result?.type !== 'template_method')
+    return null;
+  const target = parseCppTypeTerm(result.text);
+  if (target?.kind !== 'app' || target.name !== name.text || !parseCppTypeTerm(args[0].text))
+    return null;
+  return {
+    className: name.text,
+    enclosingNamespace: ns,
+    templateParams: [],
+    paramPatterns: [args[0].text],
+    requiredParamCount: 1,
+    targetTemplateArgs: target.args.map(canonicalCppTypeTerm),
+  };
+}
+
 function captureCtadGuide(
   node: SyntaxNode,
   ns: string,
   classShapes: CppClassCtadShapeFact[],
 ): CppDeductionGuideFact | null {
   if (node.type === 'template_declaration') return captureCtadTemplate(node, ns, classShapes);
+  if (node.type === 'expression_statement') return expressionGuide(node, ns);
   // Non-template guides can be parsed as a declaration with no type or an
   // ERROR recovery around `ClassName(params) -> ClassName<Args>;`.
   const untyped = node.type === 'declaration' && node.childForFieldName('type') === null;
@@ -363,17 +393,15 @@ function captureCtadGuide(
   return extractDeductionGuideFromNode(node, ns, []);
 }
 
-/**
- * Walk `root` once during `emitCppScopeCaptures` to record CTAD sites,
- * primary class template constructor/aggregate shapes, and deduction guides.
- */
-export function captureCppCtadFacts(
-  root: SyntaxNode,
-  filePath: string,
-  lookupIdentifierSpelling: (identNode: SyntaxNode) => string,
-  numberLiteralClass: NumberLiteralClassifier,
-): void {
-  const sites: CppCtadSiteFact[] = [];
+interface LocalTemplates {
+  shapes: CppClassCtadShapeFact[];
+  guides: CppDeductionGuideFact[];
+}
+
+/** Collect the same template declarations for argument capture and the
+ * workspace pass, even under conditional compilation or language linkage. */
+export function collectCppCtadDeclarations(root: SyntaxNode) {
+  const declarations: SyntaxNode[] = [];
   const classShapes: CppClassCtadShapeFact[] = [];
   const deductionGuides: CppDeductionGuideFact[] = [];
 
@@ -391,12 +419,36 @@ export function captureCppCtadFacts(
       continue;
     }
     if (node.type === 'declaration') {
-      collectDeclarationCtadSites(node, lookupIdentifierSpelling, numberLiteralClass, sites);
+      declarations.push(node);
       continue;
     }
     pushCtadChildren(stack, node, ns);
   }
 
+  const templates = new Map<string, LocalTemplates>();
+  for (const shape of classShapes) {
+    const entry = templates.get(shape.className) ?? { shapes: [], guides: [] };
+    entry.shapes.push(shape);
+    templates.set(shape.className, entry);
+  }
+  for (const guide of deductionGuides) {
+    const entry = templates.get(guide.className) ?? { shapes: [], guides: [] };
+    entry.guides.push(guide);
+    templates.set(guide.className, entry);
+  }
+  return { declarations, classShapes, deductionGuides, templates };
+}
+
+export function captureCppCtadFacts(
+  { declarations, classShapes, deductionGuides }: ReturnType<typeof collectCppCtadDeclarations>,
+  filePath: string,
+  lookupIdentifierSpelling: (identNode: SyntaxNode) => string,
+  numberLiteralClass: NumberLiteralClassifier,
+): void {
+  const sites: CppCtadSiteFact[] = [];
+  for (const declaration of declarations) {
+    collectDeclarationCtadSites(declaration, lookupIdentifierSpelling, numberLiteralClass, sites);
+  }
   applyCppCtadSideChannel(filePath, { sites, classShapes, deductionGuides });
 }
 
@@ -1114,6 +1166,37 @@ function findTargetBindingScope(
   return innermost;
 }
 
+/** The copy candidate belongs to the selected class template. A matching
+ * tail in another namespace is an ordinary constructor argument. */
+function copyCandidate(
+  className: string,
+  owner: string,
+  enclosingNs: string,
+  args: readonly CppCtadArgFact[],
+  shapes: readonly CppClassCtadShapeFact[],
+): readonly string[] | undefined {
+  if (args.length !== 1) return undefined;
+  const term = parseCppTypeTerm(args[0].typeSpelling);
+  if (term?.kind !== 'app' || term.name !== className) return undefined;
+  const qualifier = term.qualifier.replace(/^::/u, '').replaceAll('::', '.');
+  const resolved = term.qualifier.startsWith('::')
+    ? qualifier
+    : (filterByNamespace(shapes, qualifier, enclosingNs)[0]?.enclosingNamespace ?? qualifier);
+  return resolved === owner ? term.args.map(canonicalCppTypeTerm) : undefined;
+}
+
+function guideOrCopy(
+  className: string,
+  owner: string,
+  enclosingNs: string,
+  args: readonly CppCtadArgFact[],
+  shapes: readonly CppClassCtadShapeFact[],
+  guides: readonly CppDeductionGuideFact[],
+): CtadDeductionResult {
+  const copy = copyCandidate(className, owner, enclosingNs, args, shapes);
+  return guides.length ? (deduceFromGuides(guides, args, copy) ?? copy) : copy;
+}
+
 function deduceClassTemplateArguments(
   site: CppCtadSiteFact,
   args: readonly CppCtadArgFact[],
@@ -1146,20 +1229,17 @@ function deduceClassTemplateArguments(
     return deduceExternalStlCtad(qualifier, className, args);
   }
 
-  // 1. Copy-deduction candidate (`Box<int> b1; Box b2{b1};` -> `Box<int>`).
-  if (args.length === 1) {
-    const argTerm = parseCppTypeTerm(args[0].typeSpelling);
-    if (argTerm?.kind === 'app' && argTerm.name === className) {
-      return argTerm.args.map(canonicalCppTypeTerm);
-    }
-  }
-
-  // 2. Explicit user-defined deduction guides (`ClassName(params) -> ClassName<Args>`).
-  if (guides.length > 0) {
-    const fromGuides = deduceFromGuides(guides, args);
-    if (fromGuides === 'ambiguous') return undefined;
-    if (fromGuides !== undefined) return fromGuides;
-  }
+  const owner = shapes[0]?.enclosingNamespace ?? guides[0]?.enclosingNamespace ?? qualifier;
+  const selected = guideOrCopy(
+    className,
+    owner,
+    enclosingNs,
+    args,
+    allShapesByName.get(className) ?? [],
+    guides,
+  );
+  if (selected === 'ambiguous') return undefined;
+  if (selected) return selected;
 
   if (args.length === 0) return defaultTemplateArguments(shapes[0]);
   if (shapes.length === 1) return deduceFromPrimaryShape(shapes[0], args, site.isBracedInit);
@@ -1295,9 +1375,43 @@ function deduceGuideTarget(
   return substituted;
 }
 
+/** A catch-all guide (T) loses to the more specialized (Box<T>). A
+ * user-defined guide wins a tie against the generated copy candidate. */
+function copyIsMoreSpecialized(
+  guide: CppDeductionGuideFact,
+  copy: readonly string[] | undefined,
+): boolean {
+  if (!copy) return false;
+  const params = copy.map((_, i) => 'T' + i);
+  return isCppPatternMoreSpecialized(
+    [guide.className + '<' + params.join(',') + '>'],
+    new Set(params),
+    guide.paramPatterns.slice(0, 1),
+    new Set(guide.templateParams),
+    { adjustCallParam: true },
+  );
+}
+
+/** A guide can name its own template without the namespace qualifier.
+ * Strip it only after establishing that this is the same class template. */
+function guideArguments(
+  guide: CppDeductionGuideFact,
+  args: readonly CppCtadArgFact[],
+  copy: readonly string[] | undefined,
+): readonly CppCtadArgFact[] {
+  if (!copy || !guide.enclosingNamespace) return args;
+  const type = parseCppTypeTerm(guide.paramPatterns[0]);
+  const pattern = type?.kind === 'lvalue-ref' || type?.kind === 'rvalue-ref' ? type.target : type;
+  if (pattern?.kind !== 'app' || pattern.qualifier || pattern.name !== guide.className) return args;
+  const argument = parseCppTypeTerm(args[0].typeSpelling);
+  if (argument?.kind !== 'app' || !argument.qualifier) return args;
+  return [{ ...args[0], typeSpelling: canonicalCppTypeTerm({ ...argument, qualifier: '' }) }];
+}
+
 function deduceFromGuides(
   guides: readonly CppDeductionGuideFact[],
   args: readonly CppCtadArgFact[],
+  copy: readonly string[] | undefined,
 ): CtadDeductionResult {
   const nonTemplateResults: Array<readonly string[]> = [];
   const templateResults: Array<{
@@ -1310,14 +1424,16 @@ function deduceFromGuides(
       continue;
     }
 
+    const actual = guideArguments(guide, args, copy);
     if (guide.templateParams.length === 0) {
-      if (nonTemplateGuideMatches(guide.paramPatterns, args)) {
+      if (nonTemplateGuideMatches(guide.paramPatterns, actual)) {
         nonTemplateResults.push(guide.targetTemplateArgs);
       }
       continue;
     }
 
-    const targetArgs = deduceGuideTarget(guide, args);
+    if (copyIsMoreSpecialized(guide, copy)) continue;
+    const targetArgs = deduceGuideTarget(guide, actual);
     if (targetArgs) templateResults.push({ guide, targetArgs });
   }
 

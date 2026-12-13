@@ -172,7 +172,11 @@ function implicitConversionFacts(conversions: readonly Conversion[]) {
       deleted = true;
       continue;
     }
-    usable.push({ ...conversion, conditional: explicit === undefined });
+    // A conversion template can also depend on argument deduction.
+    usable.push({
+      ...conversion,
+      conditional: explicit === undefined || declaration?.parent?.type === 'template_declaration',
+    });
   }
   const external = usable.filter((entry) => entry.accessible);
   const outside = conversionSummary(external);
@@ -191,6 +195,16 @@ function implicitConversionFacts(conversions: readonly Conversion[]) {
   };
 }
 
+function conversionCasts(member: SyntaxNode) {
+  if (member.type === 'template_declaration') {
+    const cast = member.lastNamedChild?.childForFieldName('declarator');
+    return cast?.type === 'operator_cast' ? [cast] : undefined;
+  }
+  return INDEXABLE_MEMBER_DECLARATIONS.has(member.type)
+    ? member.descendantsOfType('operator_cast')
+    : undefined;
+}
+
 function indexableMembers(members: SyntaxNode, plain: boolean) {
   const keys: string[] = [];
   const subscripts: Subscript[] = [];
@@ -202,8 +216,8 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
       accessible = member.text === 'public';
       continue;
     }
-    if (!INDEXABLE_MEMBER_DECLARATIONS.has(member.type)) return;
-    const cast = member.descendantsOfType('operator_cast');
+    const cast = conversionCasts(member);
+    if (!cast) return;
     for (const operator of cast) conversions.push({ cast: operator, accessible });
     if (!member.childForFieldName('type') || cast.length) plain = false;
     collectSubscript(member, accessible, keys, subscripts);

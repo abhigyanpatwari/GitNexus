@@ -47,6 +47,40 @@ ${calls}
   });
 });
 
+for (const strictNullChecks of [false, true]) {
+  describe(`Vue overloads with strictNullChecks=${strictNullChecks}`, () => {
+    const calls = `import { Api } from './api';
+export function nil(api: Api) { return api.pick(null); }
+export function absent(api: Api) { return api.pick(undefined); }
+export function text(api: Api) { return api.pick('word'); }`;
+    const result = useFixture(
+      'vue-null-overloads-' + strictNullChecks,
+      {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, strictNullChecks } }),
+        'api.ts':
+          'export class Api { pick(value: string): string; pick(value: number): number; pick(value: string | number) { return value; } }',
+        'Call.vue': `<script lang="ts">\n${calls}\n</script>`,
+        'control.ts': calls,
+      },
+      { skipDerivedGraphPhases: true, workerPoolSize: 1 },
+    );
+    it('uses the same nullability as an ordinary TypeScript file in the project', () => {
+      const edges = [...result().graph.iterRelationshipsByType('CALLS')];
+      for (const file of ['control.ts', 'Call.vue']) {
+        const sources = edges
+          .filter(
+            (edge) =>
+              edge.targetId === 'Method:api.ts:Api.pick#1' &&
+              edge.sourceId.startsWith('Function:' + file + ':'),
+          )
+          .map((edge) => edge.sourceId.slice(edge.sourceId.lastIndexOf(':') + 1))
+          .sort();
+        expect(sources, file).toEqual(strictNullChecks ? ['text'] : ['absent', 'nil', 'text']);
+      }
+    });
+  });
+}
+
 describe('inherited method resolution in Vue scripts', () => {
   const interfaces = readFileSync(
     new URL(

@@ -201,10 +201,27 @@ function visibleEnumerator(names: readonly SyntaxNode[], use: SyntaxNode) {
   return undefined;
 }
 
+/** A conversion template's own parameters hide class enumerators and
+ * namespace constants. A sibling template's parameters are out of scope. */
+function isTemplateParameter(use: SyntaxNode): boolean {
+  for (let scope = use.parent; scope; scope = scope.parent) {
+    if (scope.type !== 'template_declaration') continue;
+    const params = scope.childForFieldName('parameters');
+    if (
+      params?.namedChildren.some(
+        (param) => param.childForFieldName('declarator')?.text === use.text,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** A visible member enumerator hides a namespace constant. Otherwise
  * require a unique namespace-scope boolean with a literal initializer. */
 function declaredConstantBoolean(condition: SyntaxNode): boolean | undefined {
-  if (condition.type !== 'identifier') return undefined;
+  if (condition.type !== 'identifier' || isTemplateParameter(condition)) return undefined;
   const names = condition.tree.rootNode
     .descendantsOfType(['identifier', 'field_identifier'])
     .filter((name) => name.text === condition.text);

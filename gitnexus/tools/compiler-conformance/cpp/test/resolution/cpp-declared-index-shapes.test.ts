@@ -26,6 +26,12 @@ struct Key { bool operator<(const Key&) const; };
 struct Catalog { :: std :: vector<User> items; };
 int rightSpacedNamespace(Catalog& catalog) { return catalog.items[0].save(); }
 int wrongSpacedNamespace(Catalog& catalog) { return catalog.items["key"].save(); }
+namespace other { template<class T> struct vector { int operator[](int); }; }
+struct CustomCatalog { other::vector<User> items; };
+int wrongCustomField(CustomCatalog& catalog) { return catalog.items[0].save(); }
+int wrongCustomValue(other::vector<User> items) { return items[0].save(); }
+struct Shadow { enum { Flag = false }; template<bool Flag = true> explicit(Flag) operator int() const; };
+int wrongShadow(std::vector<User> items, Shadow key) { return items[key].save(); }
 struct Converts { operator int() const { return 0; } };
 struct PointerOnly { operator int*() const; };
 struct MixedConversions { operator int*() const; operator int() const; };

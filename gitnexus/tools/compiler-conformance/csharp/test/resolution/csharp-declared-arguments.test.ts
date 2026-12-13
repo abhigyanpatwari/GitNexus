@@ -48,6 +48,30 @@ describe('C# member arguments in instance and extension lookup', () => {
   });
 });
 
+describe('closed generic arguments with an object fallback', () => {
+  const result = useFixture('csharp-closed-generic-arguments', {
+    'Value.cs': `public class Box<T> {}
+namespace Ns { public class Wrap<T> {} }
+class Test {
+  public static string Pick(Box<int> arg) => "int";
+  public static string Pick(Box<string> arg) => "string";
+  public static string Pick(Ns.Wrap<string> arg) => "wrap";
+  public static string Pick(object arg) => "object";
+  public static string Param(Box<int> val) => Pick(val);
+  public static string Local() { Box<string> val = new(); return Pick(val); }
+  public static string Qual(Ns.Wrap<string> val) => Pick(val);
+}`,
+  });
+  it('preserves the complete types of generic parameters and locals', () => {
+    const picks = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'Pick');
+    expect(picks.map((edge) => [edge.source, edge.rel.targetId])).toEqual([
+      ['Param', 'Method:Value.cs:Test.Pick#1~Box<int>'],
+      ['Local', 'Method:Value.cs:Test.Pick#1~Box<string>'],
+      ['Qual', 'Method:Value.cs:Test.Pick#1~Ns.Wrap<string>'],
+    ]);
+  });
+});
+
 describe('C# declaration scopes in nested calls', () => {
   const result = useFixture('csharp-null-argument-scopes', {
     'Api.cs': `namespace Api {

@@ -656,6 +656,81 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
 });
 
 describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
+  it('compares template owners and ranks user guides against the copy candidate', () => {
+    const src = `
+      namespace a { template<class T> struct Box {}; }
+      namespace b { template<class T> struct Box { Box(); Box(T); }; }
+      template<class T> struct Wrap {
+       Wrap();
+       Wrap(const Wrap&) = default;
+       template<class U> Wrap(const Wrap<U>&);
+      };
+      Wrap(Wrap<int>) -> Wrap<long>;
+      namespace nested {
+        template<class T> struct Item { Item(); template<class U> Item(const Item<U>&); };
+        Item(Item<int>) -> Item<long>;
+      }
+      template<class T> struct Weak { Weak(); Weak(const Weak&) = default; template<class U> Weak(const Weak<U>&); };
+      template<class T> Weak(T) -> Weak<double>;
+      template<class T> struct Strong { Strong(); Strong(const Strong&) = default; template<class U> Strong(const Strong<U>&); };
+      template<class T> Strong(Strong<T>) -> Strong<double>;
+      template<class T> void accept(T);
+      void test() {
+       a::Box<int> start;
+       b::Box mixed{start};
+       b::Box<int> before;
+       b::Box same{before};
+       Wrap<int> initial;
+       Wrap end{initial};
+       Wrap temp{Wrap<int>{}};
+       nested::Item<int> input;
+       nested::Item chosen{input};
+       Weak<int> weak;
+       Weak weakCopy{weak};
+       Strong<int> strong;
+       Strong strongCopy{strong};
+       accept(mixed);
+       accept(same);
+       accept(end);
+       accept(temp);
+       accept(chosen);
+       accept(weakCopy);
+       accept(strongCopy);
+      }
+    `;
+    const uses = emitCppScopeCaptures(src, 'copy.cpp')
+      .filter((match) => match['@reference.name']?.text === 'accept')
+      .map(
+        (match) =>
+          JSON.parse(match['@reference.parameter-type-classes']?.text ?? '[]')[0]
+            ?.templateArguments,
+      );
+    expect(uses).toEqual([
+      ['a::Box<int>'],
+      ['int'],
+      ['long'],
+      ['long'],
+      ['long'],
+      ['int'],
+      ['double'],
+    ]);
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'copy.cpp');
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    const indexes = finalizeScopeModel([parsed]);
+    cppScopeResolver.populateNamespaceSiblings?.([parsed], indexes, {
+      fileContents: new Map([['copy.cpp', src]]),
+    });
+    const bindings = parsed.scopes.find((s) => s.typeBindings.has('end'))?.typeBindings;
+    expect(bindings?.get('mixed')?.rawName).toBe('b::Box<a::Box<int>>');
+    expect(bindings?.get('same')?.rawName).toBe('b::Box<int>');
+    expect(bindings?.get('end')?.rawName).toBe('Wrap<long>');
+    expect(bindings?.get('temp')?.rawName).toBe('Wrap<long>');
+    expect(bindings?.get('chosen')?.rawName).toBe('nested::Item<long>');
+    expect(bindings?.get('strongCopy')?.rawName).toBe('Strong<double>');
+    expect(bindings?.get('weakCopy')?.rawName).toBe('Weak<int>');
+  });
+
   it('deduces local class templates declared inside conditional compilation', () => {
     const src = `
       #ifdef ENABLE_BOX

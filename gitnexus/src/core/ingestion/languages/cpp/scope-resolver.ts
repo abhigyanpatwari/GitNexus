@@ -63,7 +63,7 @@ import {
   incompatibleCppKey,
   registerCppIndexSpecializations,
 } from './index-operand.js';
-import { stripCppSpecifiers } from './interpret.js';
+import { isCppIndexContainerLookalike, stripCppSpecifiers } from './interpret.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
@@ -340,6 +340,7 @@ export const cppScopeResolver: ScopeResolver = {
       const pointee = t.slice(0, -1).trim();
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;
     }
+    if (isCppIndexContainerLookalike(t)) return undefined;
     return cppDeclaredIndexResult(containerType, via) ?? extractElementTypeFromString(t);
   },
   indexValidationElementType: cppIndexValidationElementType,

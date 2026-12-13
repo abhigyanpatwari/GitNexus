@@ -1341,9 +1341,7 @@ function variableTypeSpelling(
   } else if (
     typeNode.type === 'array_type' ||
     (typeNode.type === 'nullable_type' && typeNode.firstNamedChild?.type === 'array_type') ||
-    (typeNode.type === 'qualified_name' && !typeNode.text.includes('<')) ||
-    (SPELLED_TYPE_NAMES.has(typeNode.type) &&
-      /\b(?:List|ReadOnlySpan|Span)\s*</u.test(typeNode.text))
+    SPELLED_TYPE_NAMES.has(typeNode.type)
   ) {
     spelling = renderCsharpHeritageType(typeNode.text) ?? '';
   } else if (typeNode.type !== 'implicit_type') return nullableValueSpelling(typeNode) ?? '';

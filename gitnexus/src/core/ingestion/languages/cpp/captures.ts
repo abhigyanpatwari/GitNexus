@@ -46,7 +46,7 @@ import {
 } from './implicit-object.js';
 import {
   captureCppCtadFacts,
-  CTAD_TYPE_CONTAINERS,
+  collectCppCtadDeclarations,
   formatMemberOrParamSpelling,
   inferLocalCppCtadTemplateArguments,
 } from './ctad.js';
@@ -339,7 +339,8 @@ export function emitCppScopeCaptures(
   // isKnownEnumName, per-scope declaration scans) — O(calls × args × treeSize)
   // per file, 151s on a 194KB file that parses in 46ms. The index makes each
   // lookup O(1) after a single lazily-built pass.
-  resetCppFileLookupIndex();
+  const ctad = collectCppCtadDeclarations(tree.rootNode);
+  resetCppFileLookupIndex(ctad.templates);
 
   // Track ranges where typedef-struct/enum was captured as its concrete type
   // so we can suppress the duplicate @declaration.typedef match.
@@ -935,12 +936,7 @@ export function emitCppScopeCaptures(
   detectCppDependentBases(tree.rootNode, filePath);
   setCppImplicitObjects(filePath, objectFacts);
   captureCppMemberLookupFacts(tree.rootNode, filePath);
-  captureCppCtadFacts(
-    tree.rootNode,
-    filePath,
-    lookupFullTypeSpellingForIdentifier,
-    cppNumberLiteralClass,
-  );
+  captureCppCtadFacts(ctad, filePath, lookupFullTypeSpellingForIdentifier, cppNumberLiteralClass);
 
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS));
   attachCppUsingClaims(out, filePath);
@@ -2034,7 +2030,7 @@ function inferCppBracedInitType(node: SyntaxNode): string {
  */
 interface CppFileLookupIndex {
   typeNames: CppTypeNames | null;
-  templateClassNames: Set<string> | null;
+  templates: ReturnType<typeof collectCppCtadDeclarations>['templates'];
   scopeDecls: Map<number, Map<string, SyntaxNode>>;
   deducedArguments: Map<number, string[] | undefined>;
   fnParams: Map<number, Map<string, SyntaxNode> | null>;
@@ -2042,16 +2038,16 @@ interface CppFileLookupIndex {
 
 let fileLookupIndex: CppFileLookupIndex = {
   typeNames: null,
-  templateClassNames: null,
+  templates: new Map(),
   scopeDecls: new Map(),
   deducedArguments: new Map(),
   fnParams: new Map(),
 };
 
-function resetCppFileLookupIndex(): void {
+function resetCppFileLookupIndex(templates: CppFileLookupIndex['templates']): void {
   fileLookupIndex = {
     typeNames: null,
-    templateClassNames: null,
+    templates,
     scopeDecls: new Map(),
     deducedArguments: new Map(),
     fnParams: new Map(),
@@ -2215,7 +2211,7 @@ function localTemplateArguments(declarator: SyntaxNode): string[] | undefined {
   memo.set(declarator.id, undefined);
   const args = inferLocalCppCtadTemplateArguments(
     declarator.parent,
-    () => knownTemplateClassNames(declarator),
+    fileLookupIndex.templates,
     lookupFullTypeSpellingForIdentifier,
     cppNumberLiteralClass,
   );
@@ -2242,36 +2238,6 @@ function formatDeclarationNodeTypeSpelling(
     declarator.type === 'init_declarator' ? declarator.childForFieldName('declarator') : declarator;
   // A local reference keeps pointer and reference wrappers but omits array bounds.
   return formatMemberOrParamSpelling(declOrParam, typeNode, nameOrWrapper, false);
-}
-
-function templateClassName(node: SyntaxNode): string {
-  if (node.type !== 'template_declaration') return '';
-  const cls = findChildOfType(node, ['class_specifier', 'struct_specifier']);
-  if (cls === null) return '';
-  const name = getTypeIdentifierName(cls);
-  const lt = name.indexOf('<');
-  return (lt >= 0 ? name.slice(0, lt) : name).trim();
-}
-
-function knownTemplateClassNames(node: SyntaxNode): ReadonlySet<string> {
-  if (fileLookupIndex.templateClassNames !== null) return fileLookupIndex.templateClassNames;
-  let root: SyntaxNode = node;
-  while (root.parent !== null) root = root.parent;
-  const names = new Set<string>();
-  const stack: SyntaxNode[] = [root];
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    if (cur === undefined) continue;
-    const name = templateClassName(cur);
-    if (name) names.add(name);
-    if (!CTAD_TYPE_CONTAINERS.has(cur.type)) continue;
-    for (let i = 0; i < cur.namedChildCount; i++) {
-      const c = cur.namedChild(i);
-      if (c !== null) stack.push(c);
-    }
-  }
-  fileLookupIndex.templateClassNames = names;
-  return names;
 }
 
 function functionDeclaratorOf(fnNode: SyntaxNode): SyntaxNode | null {

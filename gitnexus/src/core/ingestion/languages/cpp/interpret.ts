@@ -46,7 +46,16 @@ function cppFieldSpelling(type: string, effectiveType: string): string | undefin
   if (type === effectiveType) return undefined;
   // Specializations still use the bare lookup name. Indexing must also know
   // whether the written owner was std::vector or a project-defined vector.
-  return CPP_STANDARD_INDEX_CONTAINER.test(type) ? type : effectiveType;
+  return CPP_STANDARD_INDEX_CONTAINER.test('std::' + effectiveType) ? type : effectiveType;
+}
+
+/** A qualified lookalike need not return any of its template arguments from operator[]. */
+export function isCppIndexContainerLookalike(type: string): boolean {
+  if (!type.includes('::') || !type.includes('<') || CPP_STANDARD_INDEX_CONTAINER.test(type)) {
+    return false;
+  }
+  const tail = cppQualifiedTail(type);
+  return tail !== type && CPP_STANDARD_INDEX_CONTAINER.test('std::' + tail);
 }
 
 /**

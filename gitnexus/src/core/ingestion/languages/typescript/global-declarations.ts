@@ -417,6 +417,16 @@ function visiblePrograms(
   return primary.length ? primary : configured;
 }
 
+function projectNullOverrides(indexes: ScopeResolutionIndexes, config: Projects | undefined) {
+  if (!config?.tsconfigs?.scopes.some((scope) => projectNullMode(scope) !== 'strict')) {
+    nullModesByScopeTree.delete(indexes.scopeTree);
+    return undefined;
+  }
+  const modes = new Map<string, readonly CallNullMode[]>();
+  nullModesByScopeTree.set(indexes.scopeTree, modes);
+  return modes;
+}
+
 function recordProjectNullModes(
   filePath: string,
   projects: readonly GlobalProject[],
@@ -651,7 +661,9 @@ export function indexEmbeddedProjectOptions(
   indexes: ScopeResolutionIndexes,
   config: Projects | undefined,
 ) {
+  const nullModes = projectNullOverrides(indexes, config);
   if (
+    !nullModes &&
     !config?.tsconfigs?.scopes.some(acceptsImplicitAny) &&
     !files.some((file) => file.localDefs.some((def) => def.qualifiedName === 'Array'))
   )
@@ -667,6 +679,7 @@ export function indexEmbeddedProjectOptions(
     const members = membership?.get(file);
     if (membership && !members) continue;
     const projects = visiblePrograms(projectOf(file), members, standalone);
+    if (nullModes) recordProjectNullModes(file.filePath, projects, nullModes);
     if (projects.some((project) => augmented.has(project))) affected.add(file.filePath);
     if (projects.some(acceptsImplicitAny)) permissive.add(file.filePath);
   }
@@ -679,15 +692,11 @@ export function bindGlobalDeclarations(
   indexes: ScopeResolutionIndexes,
 ) {
   implicitIndexFiles.delete(indexes.scopeTree);
-  nullModesByScopeTree.delete(indexes.scopeTree);
-  if (!projectsByFiles.has(files)) return;
   const config = projectsByFiles.get(files);
+  const nullModes = projectNullOverrides(indexes, config);
+  if (!projectsByFiles.has(files)) return;
   const { projectOf, membership, standalone } = declarationPrograms(files, indexes, config);
   const programIds = new Map(config?.tsconfigs?.scopes.map((scope, index) => [scope, index]));
-  const nullModes = config?.tsconfigs?.scopes.some((scope) => projectNullMode(scope) !== 'strict')
-    ? new Map<string, readonly CallNullMode[]>()
-    : undefined;
-  if (nullModes) nullModesByScopeTree.set(indexes.scopeTree, nullModes);
   const permissive = new Set<string>();
   implicitIndexFiles.set(indexes.scopeTree, permissive);
   const bindings = new GlobalBindings(indexes, programIds, config?.nodeWorkspacePackages);
