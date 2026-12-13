@@ -160,7 +160,6 @@ import {
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { stripTrailingTypeArguments } from '../../utils/qualified-name.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   sourceBindingForDefinition,
@@ -1026,14 +1025,13 @@ function reportsUnboundReceiver(
 }
 
 /** A dot in a type argument qualifies that argument, not the receiver's outer type. */
-function receiverQualifier(
+export function receiverQualifier(
   raw: string | undefined,
   unionOwner: SymbolDefinition | undefined,
 ): string | undefined {
   if (unionOwner || !raw?.includes('.')) return undefined;
-  const outer = stripTrailingTypeArguments(raw);
-  const dot = outer.indexOf('.');
-  return dot < 0 ? undefined : outer.slice(0, dot);
+  const segments = splitTopLevelDots(raw);
+  return segments.length > 1 ? segments[0] : undefined;
 }
 
 function emitReceiverBoundCallsInPass(

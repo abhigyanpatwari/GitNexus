@@ -26,7 +26,7 @@ import {
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { csharpArityCompatibility } from './arity.js';
-import { implementsCollection } from './constructor-collections.js';
+import { concreteList, implementsCollection } from './constructor-collections.js';
 import {
   arrayBaseRank,
   arrayCollectionType,
@@ -75,6 +75,7 @@ import {
   nullableConversionRank,
 } from './conversion-rank.js';
 import { ordinaryArgumentRefusal, ordinaryArguments } from './ordinary-arguments.js';
+import { constructedScalarOverloads } from './constructed-member.js';
 import { csharpVariadicOverloads } from './variadic-overloads.js';
 import { frameworkListRank, integerToken } from './conversion-shapes.js';
 import { hasBuiltinParameterIdentity, nativeArgumentShape } from './native-integers.js';
@@ -692,6 +693,34 @@ function nativeArgumentWinner(
   if (definition) return { kind: 'resolved', definition };
 }
 
+/** A fallback to the original overload set would turn a proven mismatch
+ * into an ambiguity. Keep deferred conversions and open signatures undecided. */
+function refuseInapplicableListCall(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  type: string,
+): ReceiverMemberResolution | undefined {
+  if (!accessibleOverloads(owner, methods, site, scopes)) return;
+  const source = site.argumentTypeClasses?.[0];
+  const rejected = methods.every((method) => {
+    const params = invocationFacts(method, scopes)?.parameters;
+    if (method.typeParameters?.length || params?.length !== 1) return false;
+    const [param] = params;
+    if (param.mode || param.variadic) return false;
+    return (
+      frameworkListRank(source, method.parameterTypeClasses?.[0], param.type, type) === Infinity
+    );
+  });
+  if (rejected)
+    return {
+      kind: 'inapplicable',
+      candidateIds: methods.map((def) => def.nodeId),
+      detail: 'incompatible-argument',
+    };
+}
+
 function singleArgumentWinner(
   owner: SymbolDefinition,
   methods: readonly SymbolDefinition[],
@@ -709,6 +738,14 @@ function singleArgumentWinner(
   if (shape) return nativeArgumentWinner(owner, methods, site, scopes, argument.type, shape);
   if (isArrayType(argument.type))
     return arrayArgumentWinner(owner, methods, site, scopes, argument.type);
+  if (site.argumentTypeClasses?.[0]?.base === concreteList)
+    return refuseInapplicableListCall(owner, methods, site, scopes, argument.type);
+  if (!owner.typeParameters?.length || !isClosedPredefined(argument.type)) return;
+  if (!accessibleOverloads(owner, methods, site, scopes)) return;
+  const views = constructedScalarOverloads(owner, methods, site, scopes);
+  const winner = views && variadicWinner(views, [argument.type], site);
+  const definition = winner && methods.find((method) => method.nodeId === winner.nodeId);
+  if (definition) return { kind: 'resolved', definition };
 }
 
 function arrayArgumentWinner(

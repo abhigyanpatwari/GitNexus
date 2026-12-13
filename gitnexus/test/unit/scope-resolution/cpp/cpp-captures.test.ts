@@ -14,6 +14,7 @@ import { createMethodExtractor } from '../../../../src/core/ingestion/method-ext
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
 import { splitIntegerLiteral } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -641,6 +642,30 @@ describe('emitCppScopeCaptures — callable-flow passing modes (#2522 review, M5
  * entirely on the spelling being reconstructed here.
  */
 describe('C++ pointer parameter — declared spelling', () => {
+  it('checks floating subscripts through assignments while respecting a shadowing block', () => {
+    const source = `struct Item { int save(); };
+      struct Local { Item operator[](double); };
+      void check(Item a[4], int& value) {
+        value = a[1.5].save();
+        value += 2 * a[1.5].save();
+        value = a[1].save();
+        { Local a; value = a[1.5].save(); }
+      }`;
+    const byLine = new Map();
+    for (const match of emitCppScopeCaptures(source, 'assignment.cpp')) {
+      const name = match['@reference.name'];
+      if (name?.text !== 'save') continue;
+      const first = decodeReceiverChain(match['@reference.receiver-chain']?.text)?.steps[0];
+      if (first?.kind === 'index') byLine.set(name.range.startLine, first.operand);
+    }
+    expect([...byLine.values()]).toEqual([
+      { kind: 'rejected' },
+      { kind: 'rejected' },
+      { kind: 'literal', value: 'int' },
+      { kind: 'literal', value: 'double' },
+    ]);
+  });
+
   function bindingsFor(src: string): Record<string, { raw: string; spelling: string | undefined }> {
     const parsed = extractParsedFile(cppProvider, src, 'test.cpp');
     const out: Record<string, { raw: string; spelling: string | undefined }> = {};

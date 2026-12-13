@@ -515,7 +515,14 @@ export function resolveRustQualifiedFreeCall(
     const resolved = resolveUfcsOrTraitImpl(qualifier[0]!, lookup);
     if (resolved !== undefined) return resolved ?? undefined;
   }
+  return resolveQualifiedModuleCall(qualifier, lookup);
+}
 
+function resolveQualifiedModuleCall(
+  qualifier: readonly string[],
+  lookup: QualifiedLookup,
+): SymbolDefinition | undefined {
+  const { site, callerParsed, scopes, workspaceIndex, index } = lookup;
   // Cheap rejection before the candidate SEARCH. The capture that carries
   // `rawQualifiedName` matches every `scoped_identifier` callee, so this hook is
   // reached by `Vec::new()`, `String::from()`, `Self::method()` and every other

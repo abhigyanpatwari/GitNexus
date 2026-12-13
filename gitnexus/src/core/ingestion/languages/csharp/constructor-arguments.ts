@@ -323,7 +323,8 @@ function nameOfOperand(node: SyntaxNode): SyntaxNode | undefined {
     ?.namedChildren.filter((c) => c.type === 'argument');
   if (args?.length !== 1) return undefined;
   const parts = args[0].children.filter((child) => child.type !== 'comment');
-  return parts.length === 1 && ['identifier', 'member_access_expression'].includes(parts[0].type)
+  return parts.length === 1 &&
+    ['identifier', 'generic_name', 'member_access_expression'].includes(parts[0].type)
     ? parts[0]
     : undefined;
 }
@@ -753,7 +754,7 @@ function directStackArgument(node: SyntaxNode): boolean {
   const list = node.parent?.parent;
   if (
     list?.parent?.type !== 'object_creation_expression' ||
-    list.namedChildren.filter((part) => part.type === 'argument').length !== 1 ||
+    node.parent?.type !== 'argument' ||
     node.namedChildren.some((part) => part.type === 'initializer_expression')
   )
     return false;

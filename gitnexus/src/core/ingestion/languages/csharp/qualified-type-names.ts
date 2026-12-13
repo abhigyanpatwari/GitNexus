@@ -3025,6 +3025,23 @@ export function couldBeFrameworkList(type: string): boolean {
   return /(?:^|[.:])@?List\s*</u.test(type);
 }
 
+/** A namespace, alias or type parameter can shadow the written framework name. */
+export function frameworkObjectAt(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  files: readonly ParsedFile[],
+  config: unknown,
+): 'object' | SymbolDefinition | undefined {
+  const name = raw.replace(/\?$/u, '');
+  const scope = csharpNameScopes(file).get(id);
+  if (!scope || listParametersAt(file, id)?.has(canonicalName(name.split('.', 1)[0]))) return;
+  const names = namesFor(files, config);
+  if (names.isFrameworkObject(name, scope)) return 'object';
+  const parts = names.typeDeclarations(name, scope);
+  if (parts?.length === 1 && parts[0].length === 1) return parts[0][0];
+}
+
 export function frameworkListElement(
   raw: string,
   file: ParsedFile,

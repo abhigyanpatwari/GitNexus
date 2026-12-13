@@ -305,5 +305,38 @@
     "families": ["Pick", "Format", "Decide"],
     "sites": 11,
     "edges": 11
+  },
+  {
+    "project": "csharp-constructed-field-overloads",
+    "families": ["Put"],
+    "sites": 6,
+    "edges": 5,
+    "diagnostics": ["CS0122"]
+  },
+  {
+    "project": "csharp-list-object",
+    "families": ["QualifiedObject", "KeywordObject", "GlobalObject", "NullableObject", "ExactList"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-stackalloc-arguments",
+    "families": ["Views"],
+    "sites": 6,
+    "edges": 5,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-list-shadow",
+    "families": ["Pick", "Only"],
+    "sites": 2,
+    "edges": 1,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-nameof-generics",
+    "families": ["Pick"],
+    "sites": 6,
+    "edges": 6
   }
 ]

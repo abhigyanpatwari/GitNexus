@@ -18,7 +18,9 @@ export function constructorRefusal(
   return {
     kind,
     detail,
-    candidateSetComplete: kind !== 'unknown' && definitions.length > 0,
+    // A known arity mismatch can have no source constructors at all.
+    candidateSetComplete:
+      kind === 'inapplicable' || (kind === 'ambiguous' && definitions.length > 0),
     candidateIds: definitions.map((def) => def.nodeId),
   };
 }

@@ -181,4 +181,19 @@ public partial class GenericSplit { public GenericSplit(int value) : base(value)
     expect(calls.targetsOf(callerId)).toEqual([]);
     expect(calls.outcomes).toContainEqual(expect.objectContaining({ callerId, detail }));
   });
+
+  it('distinguishes a known empty base overload set from an unavailable source constructor', () => {
+    for (const [name, complete] of [
+      ['WrongImplicit', true],
+      ['Implicit', false],
+    ] as const) {
+      expect(calls.outcomes).toContainEqual(
+        expect.objectContaining({
+          callerId: `Constructor:App/Implicit.cs:${name}.${name}#0`,
+          candidateIds: [],
+          candidateSetComplete: complete,
+        }),
+      );
+    }
+  });
 });

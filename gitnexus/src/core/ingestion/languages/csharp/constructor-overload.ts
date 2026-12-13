@@ -493,6 +493,20 @@ function chooseConstructor(
   return constructorRefusal('constructor argument types', candidates);
 }
 
+/** Evidence is stored in source order, before named arguments are mapped to parameters. */
+function unverifiedStackArgument(
+  call: ConstructorCallSite,
+  args: readonly Argument[],
+  parts: readonly SymbolDefinition[],
+): boolean {
+  const details = call.site.argumentDetails;
+  if (!details?.some((item) => item.stackAllocated)) return false;
+  return (
+    details.some((item, i) => item.stackAllocated && !args[i]?.type.collection) ||
+    parts.some((part) => part.valueNamespaceRestrictions?.includes('ref'))
+  );
+}
+
 export function selectImportedConstructor(
   parts: readonly SymbolDefinition[],
   call: ConstructorCallSite,
@@ -522,11 +536,7 @@ export function selectImportedConstructor(
   const args = callArguments(call, conversions);
   const invalidConversion = args.find((arg) => arg.invalidReason)?.invalidReason;
   if (invalidConversion) return constructorRefusal(invalidConversion, candidates);
-  if (
-    call.site.argumentDetails?.some((details) => details.stackAllocated) &&
-    (!args[0]?.type.collection ||
-      parts.some((part) => part.valueNamespaceRestrictions?.includes('ref')))
-  )
+  if (unverifiedStackArgument(call, args, parts))
     return constructorRefusal('unknown argument type', candidates, 'unknown');
   if (args.length !== arity || args.some((arg) => arg.type.category === 'unknown')) {
     return constructorRefusal('unknown argument type', candidates, 'unknown');

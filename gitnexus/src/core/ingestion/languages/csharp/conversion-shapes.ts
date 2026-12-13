@@ -9,13 +9,14 @@ import { recordedCallArguments, type collectExtensionFacts } from './extension-f
 import {
   couldBeFrameworkList,
   frameworkListElement,
+  frameworkObjectAt,
   OPEN_LIST_ELEMENT,
 } from './qualified-type-names.js';
 
 import { concreteList as FRAMEWORK_LIST } from './constructor-collections.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 
-type ConversionShape = ParameterTypeClass & { integer?: string };
+type ConversionShape = ParameterTypeClass & { integer?: string; rejectsList?: true };
 
 export function integerToken(shape?: ConversionShape): string | undefined {
   return shape?.integer;
@@ -23,7 +24,7 @@ export function integerToken(shape?: ConversionShape): string | undefined {
 
 export function frameworkListRank(
   source: ParameterTypeClass | undefined,
-  formal: ParameterTypeClass | undefined,
+  formal: ConversionShape | undefined,
   target: string,
   actual: string,
 ): number | null | undefined {
@@ -34,7 +35,8 @@ export function frameworkListRank(
     const type = actual.replace(/\?$/u, '');
     return isCsharpReservedTypeKeyword(type) || type.endsWith(']') ? Infinity : null;
   }
-  if (target === 'object' || target === 'object?') return 14;
+  if (target === 'object' || target === 'object?' || formal?.typeIdentity === 'object') return 14;
+  if (formal?.rejectsList) return Infinity;
   if (formal?.base !== FRAMEWORK_LIST) return couldBeFrameworkList(target) ? null : undefined;
   const element = formal.templateArguments?.[0];
   if (source.templateArguments?.[0] === element) return 0;
@@ -42,7 +44,30 @@ export function frameworkListRank(
   return element?.startsWith(OPEN_LIST_ELEMENT) ? null : Infinity;
 }
 
-type ElementLookup = (type: string, scope: ScopeId) => string | undefined;
+type ElementLookup = (
+  type: string,
+  scope: ScopeId,
+) =>
+  | Pick<ConversionShape, 'typeIdentity' | 'base' | 'templateArguments' | 'rejectsList'>
+  | undefined;
+
+function needsConversionShape(type: string): boolean {
+  return type.includes('<') || /(?:^|[.:])@?Object\??$/u.test(type);
+}
+
+/** A class shadowing System.Object cannot receive a framework list by
+ * inheritance. Keep possible user conversions open if the class is incomplete. */
+function unrelatedClass(
+  def: SymbolDefinition | undefined,
+  declarations: ReadonlyMap<string, ParsedFile>,
+): boolean {
+  if (def?.type !== 'Class' || !def.nameRange) return false;
+  const file = declarations.get(def.filePath);
+  const facts = file?.captureSideChannel as ReturnType<typeof collectExtensionFacts>;
+  const { startLine, startCol } = def.nameRange;
+  const type = facts?.invocations?.[startLine + ':' + startCol];
+  return type?.partial === false && !type.hasImplicitConversion && !type.bases?.length;
+}
 
 function conversionShapes(
   types: readonly string[] | undefined,
@@ -51,7 +76,8 @@ function conversionShapes(
   scope: ScopeId,
   recorded?: readonly { integer?: string }[],
 ): ParameterTypeClass[] | undefined {
-  if (!types?.some((type, i) => type.includes('<') || recorded?.[i]?.integer)) return undefined;
+  if (!types?.some((type, i) => needsConversionShape(type) || recorded?.[i]?.integer))
+    return undefined;
   let updated = false;
   const shapes = types.map((type, i): ConversionShape => {
     const shape: ParameterTypeClass = current?.[i] ?? {
@@ -65,17 +91,16 @@ function conversionShapes(
       updated = true;
       return { ...shape, cv: 'const', integer };
     }
-    const element = type.includes('<') && lookup(type, scope);
-    if (!element) return shape;
+    const identity = needsConversionShape(type) && lookup(type, scope);
+    if (!identity) return shape;
     updated = true;
-    return { ...shape, base: FRAMEWORK_LIST, templateArguments: [element] };
+    return { ...shape, ...identity };
   });
   return updated ? shapes : undefined;
 }
 
 function markFormals(def: SymbolDefinition, scope: ScopeId, lookup: ElementLookup): void {
   const params = def.declaredParameterTypes ?? def.parameterTypes;
-  if (!params?.some((p) => p.includes('<'))) return;
   const shapes = conversionShapes(params, def.parameterTypeClasses, lookup, scope);
   if (shapes) def.parameterTypeClasses = shapes;
 }
@@ -102,9 +127,17 @@ function markCallShapes(file: ParsedFile, lookup: ElementLookup): ParsedFile {
 /** Preserve declaration identities at both ends of a conversion and the value of
  * integer literal arguments. The source facts survive parser-cache replay. */
 export function populateCsharpConversionShapes(files: ParsedFile[], config: unknown): void {
+  const declarations = new Map(files.map((file) => [file.filePath, file]));
   for (const [i, file] of files.entries()) {
-    const lookup: ElementLookup = (type, scope) =>
-      frameworkListElement(type, file, scope, files, config);
+    const lookup: ElementLookup = (type, scope) => {
+      if (!type.includes('<')) {
+        const target = frameworkObjectAt(type, file, scope, files, config);
+        if (target === 'object') return { base: type, typeIdentity: target };
+        return unrelatedClass(target, declarations) ? { base: type, rejectsList: true } : undefined;
+      }
+      const element = frameworkListElement(type, file, scope, files, config);
+      return element ? { base: FRAMEWORK_LIST, templateArguments: [element] } : undefined;
+    };
     for (const scope of file.scopes) {
       for (const def of scope.ownedDefs) markFormals(def, scope.id, lookup);
     }

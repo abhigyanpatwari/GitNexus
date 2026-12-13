@@ -246,6 +246,40 @@ function referenceInputFit(
     : undefined;
 }
 
+/** Rank closed scalar overloads using the type of the actual receiver.
+ * Keep declaration IDs intact and never specialize the shared definitions. */
+export function constructedScalarOverloads(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] | undefined {
+  const parameters = owner.typeParameters;
+  if (!parameters?.length) return;
+  const receiver = constructedMemberReceiver(owner, site, scopes);
+  if (!receiver || receiverConstraints(receiver, scopes) !== 'yes') return;
+  const views: SymbolDefinition[] = [];
+  let substituted = false;
+  for (const method of methods) {
+    const formals = invocationFacts(method, scopes)?.parameters;
+    if (method.typeParameters?.length || formals?.length !== 1) return;
+    const formal = formals[0];
+    if (formal.mode || formal.variadic) return;
+    if (isCsharpReservedTypeKeyword(formal.type)) {
+      views.push(method);
+      continue;
+    }
+    const index = parameters.findIndex((p) => canonicalName(p.name) === canonicalName(formal.type));
+    if (index < 0) return;
+    const argument = receiver.arguments[index];
+    const type = argument && knownTypeArgument(argument.type, argument.scope, scopes)?.identity;
+    if (!type || !isCsharpReservedTypeKeyword(type)) return;
+    views.push({ ...method, parameterTypes: [type], declaredParameterTypes: [type] });
+    substituted = true;
+  }
+  return substituted ? views : undefined;
+}
+
 /** An owner parameter is bound at the receiver declaration. A concrete method
  * formal retains its own declaration scope even on the same constructed type. */
 export function constructedParameterFit(

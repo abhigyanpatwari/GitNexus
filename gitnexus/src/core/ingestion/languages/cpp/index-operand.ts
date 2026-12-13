@@ -39,6 +39,13 @@ const NON_CLASS_KEY_EXPRESSIONS = new Set(['<zero>', ...NON_ARITHMETIC_EXPRESSIO
 const STRING_NODES = new Set(['string_literal', 'raw_string_literal']);
 
 const RECEIVER_EXPRESSIONS = new Set([
+  'assignment_expression',
+  'binary_expression',
+  'conditional_expression',
+  'unary_expression',
+  'update_expression',
+  'cast_expression',
+  'subscript_argument_list',
   'subscript_expression',
   'field_expression',
   'call_expression',
