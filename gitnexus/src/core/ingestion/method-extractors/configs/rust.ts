@@ -8,7 +8,11 @@ import type {
   MethodVisibility,
 } from '../../method-types.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
-import { isRustSelfParameter, rustSelfParameter } from '../../languages/rust/receiver-binding.js';
+import {
+  isRustSelfParameter,
+  rustSelfParameter,
+  specializedTraitReceiver,
+} from '../../languages/rust/receiver-binding.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -59,13 +63,8 @@ function rustImplMethodSuffix(node: SyntaxNode, arity: number): string | undefin
     collisions = collidingImplMethods(node.tree.rootNode);
     implCollisions.set(node.tree, collisions);
   }
-  // Reference impls lack a nominal owner, so distinguish even a single
-  // method from same-name free functions and other reference impls.
-  if (
-    !collisions.has(node.id) &&
-    node.parent.parent.childForFieldName('type')?.type !== 'reference_type'
-  )
-    return;
+  // Impl methods without a distinct nominal owner still need their own ID.
+  if (!collisions.has(node.id) && !specializedTraitReceiver(node.parent.parent)) return;
   const { row, column } = node.startPosition;
   return `#${arity}~impl:${row}:${column}`;
 }
@@ -203,10 +202,8 @@ export const rustMethodConfig: MethodExtractionConfig = {
   // For `trait Foo`, let the default name-field resolution handle it.
   extractOwnerName(node) {
     if (node.type !== 'impl_item') return undefined;
-    // The trait identifier is not the owner of an impl for a reference.
-    // Keep the written receiver in the extracted method metadata.
-    const receiver = node.childForFieldName('type');
-    if (receiver?.type === 'reference_type') return receiver.text;
+    const receiver = specializedTraitReceiver(node);
+    if (receiver) return receiver.text;
     const children = node.children ?? [];
     const forIdx = children.findIndex((c: SyntaxNode) => c.text === 'for');
     if (forIdx !== -1) {

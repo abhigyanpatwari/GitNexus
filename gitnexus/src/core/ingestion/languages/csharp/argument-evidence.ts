@@ -1,6 +1,7 @@
 import type { Range } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { expressionEvidence } from './expression-evidence.js';
+import { hasImplicitNumericConversion } from './conversion-rank.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 export type ArgumentValue = string | MemberExpression;
@@ -55,15 +56,26 @@ function integerSuffixStart(token: string): number {
   return end;
 }
 
+function integerInitializer(node: SyntaxNode | null | undefined): SyntaxNode | null | undefined {
+  while (
+    node?.type === 'parenthesized_expression' ||
+    (node?.type === 'prefix_unary_expression' && node.firstChild?.type === '+')
+  ) {
+    node = node.namedChildren.find((child) => !child.isExtra);
+  }
+  return node;
+}
+
 /** An int or long initializer must have an implicit conversion to its declared type. */
 export function constantIntegerValue(
   type: string,
-  value: SyntaxNode | null | undefined,
+  initializer: SyntaxNode | null | undefined,
 ): string | undefined {
+  const value = integerInitializer(initializer);
   if (!value || (type !== 'int' && type !== 'long')) return undefined;
   if (value.type !== 'integer_literal') {
     const evidence = expressionEvidence(value);
-    return evidence && (evidence.type === 'int' || evidence.type === type)
+    return evidence && (evidence.type === type || hasImplicitNumericConversion(evidence.type, type))
       ? evidence.integer
       : undefined;
   }

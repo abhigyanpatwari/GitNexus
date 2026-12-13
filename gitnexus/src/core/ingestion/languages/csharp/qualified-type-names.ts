@@ -1102,13 +1102,17 @@ class CsharpConstructorNames {
     return declarations ?? [];
   }
 
-  /** Explicit passing modes, tuple elements and collection conversions require
+  /** Casts, passing modes, tuple elements and collection conversions require
    * the same typed checks for ordinary and statically imported constructors. */
   private needsConstructorConversions(
     call: ConstructorCallSite | undefined,
     start: NameScope,
   ): boolean {
-    if (hasRealArgument(call) || call?.site.argumentDetails?.some((item) => item.mode)) return true;
+    if (
+      hasRealArgument(call) ||
+      call?.site.argumentDetails?.some((item) => item.mode || item.conversion)
+    )
+      return true;
     return (
       call?.site.argumentTypes?.some(
         (type) => type.startsWith('(') || this.constructorCollection(type, start),

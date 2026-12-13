@@ -34,6 +34,11 @@
     "edges": 1,
     "declarations": 3
   },
+  "rust-specialized-receivers": {
+    "path": "compiler-conformance/rust-specialized-receivers",
+    "edges": 8,
+    "declarations": 12
+  },
   "rust-super-self-paths": {
     "path": "compiler-conformance/rust-super-self-paths",
     "edges": 3,

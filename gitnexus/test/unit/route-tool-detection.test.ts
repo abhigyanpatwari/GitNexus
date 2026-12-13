@@ -258,6 +258,41 @@ describe('extractAxumRoutes', () => {
     ]);
   });
 
+  it('decodes Rust strings before checking the leading slash and deduplicating routes', () => {
+    const routes = parseRoutes(`
+      Router::new()
+        .route("/api/\\x75sers", get(a))
+        .route("\\x2fapi/users", get(b))
+        .route("\\u{2f}api/\\u{1F_980}", get(c))
+        .route(r#"/api/\\x75sers"#, get(d))
+        .route("/api/\\
+           continued", get(e))
+        .route("/escaped/\\\\x75/\\"/\\'", get(f))
+    `);
+    expect(routes.map((route) => route.routePath)).toEqual([
+      '/api/users',
+      '/api/🦀',
+      String.raw`/api/\x75sers`,
+      '/api/continued',
+      String.raw`/escaped/\x75/"/'`,
+    ]);
+  });
+
+  it('declines invalid Rust escapes, non-ASCII byte escapes and non-string literals', () => {
+    for (const literal of [
+      '"/bad/\\x80"',
+      '"/bad/\\q"',
+      '"/bad/\\u{D800}"',
+      '"/bad/\\u{110000}"',
+      '"/bad/\\u{_2f}"',
+      '"/bad/\\u{000002f}"',
+      'b"/bytes"',
+      'cr"/c"',
+    ]) {
+      expect(parseRoutes(`Router::new().route(${literal}, get(a))`)).toEqual([]);
+    }
+  });
+
   it('extracts chained single-line and multiline Router::route declarations', () => {
     const routes = parseRoutes(`
       pub fn routes() -> axum::Router<State> {

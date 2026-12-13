@@ -6,12 +6,21 @@ import { SupportedLanguages } from '../../../../src/config/supported-languages.j
 
 it.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp)).each([
   ['4_294_967_295U', '4294967295'],
+  ['1U', '1'],
+  ['(uint)4_294_967_295U', '4294967295'],
+  ['checked((uint)0)', '0'],
+  ['((uint)3)', '3'],
+  ['(1U)', '1'],
+  ['+1U', '1'],
+  ['(ulong)1', undefined],
+  ['(1UL)', undefined],
   ['4_294_967_296U', undefined],
   ['0x1_0000_0000u', undefined],
   ['1UL', undefined],
   ['4_294_967_296L', '4294967296'],
 ])('checks the implicit conversion of %s to long', (written, expected) => {
   const tree = getCsharpParser().parse(`class C { const long Limit = ${written}; }`);
-  const literal = tree.rootNode.descendantsOfType('integer_literal')[0];
-  expect(constantIntegerValue('long', literal)).toBe(expected);
+  const initializer = tree.rootNode.descendantsOfType('variable_declarator')[0]?.lastNamedChild;
+  expect(initializer).toBeDefined();
+  expect(constantIntegerValue('long', initializer)).toBe(expected);
 });

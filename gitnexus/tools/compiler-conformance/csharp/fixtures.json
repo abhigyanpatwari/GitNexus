@@ -1,5 +1,29 @@
 [
   {
+    "project": "csharp-constructor-enum-real-casts",
+    "families": ["N"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
+    "project": "csharp-repeated-namespace-receivers",
+    "families": ["Value"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-named-params-elements",
+    "families": ["Pack", "M"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-constructor-uint-constants",
+    "families": ["Take"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
     "project": "csharp-overloads",
     "families": ["Pick", "Accept"],
     "sites": 6,

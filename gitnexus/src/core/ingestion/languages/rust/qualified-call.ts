@@ -100,7 +100,7 @@ function addImplEntry(
 }
 
 interface TraitImplementation {
-  readonly receiver: string;
+  readonly receiver: string | undefined;
   readonly methods: Readonly<Record<string, string>>;
   readonly traitDef: SymbolDefinition;
   readonly argumentKey?: string;
@@ -147,7 +147,13 @@ function qualifiedReceiver(type: string, lookup: QualifiedLookup): string | unde
     prefix += mutable ? '&mut ' : '&';
   }
   const owner = resolveUfcsTypeOwner(path, lookup);
-  return owner && prefix + owner.nodeId;
+  if (!owner) return;
+  const key = prefix + owner.nodeId;
+  if (!path.includes('<')) return key;
+  // A nominal lookup intentionally erases type arguments. Dispatch must
+  // distinguish impls for Slot<u8> and Slot<u16> in their own scopes.
+  const argumentsKey = traitArgumentKey(typeApplicationArguments(path), lookup);
+  return argumentsKey && key + '<' + argumentsKey + '>';
 }
 
 function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
@@ -163,7 +169,7 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
     const declaration = { ...lookup, callerParsed: parsed, site };
     const receiver = qualifiedReceiver(impl.type, declaration);
     const traitDef = resolveUfcsTypeOwner(impl.trait, declaration);
-    if (receiver && traitDef)
+    if (traitDef)
       implementations.set(scope.id, {
         receiver,
         methods: impl.methods,
@@ -172,6 +178,20 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
       });
   }
   return implementations;
+}
+
+/** Explicit UFCS names Self. An inferred call supplies the complete
+ * receiver parameter, which can reborrow &mut T as &T for an &self method. */
+function indexTraitMethod(
+  facts: TraitImplMaps,
+  key: string,
+  method: SymbolDefinition,
+  mode: string | undefined,
+): void {
+  addImplEntry(facts.ufcsImpls, key, method);
+  if (mode === undefined) return;
+  addImplEntry(facts.receiverMethods, mode + key, method);
+  if (mode === '&') addImplEntry(facts.receiverMethods, '&mut ' + key, method);
 }
 
 function indexImplMethods(
@@ -187,15 +207,11 @@ function indexImplMethods(
     if (!name) continue;
     const traitMethod = traitDef.nodeId + '\0' + name;
     facts.traitImpls.add(traitMethod);
+    // An unproven receiver still rules out a fallback to the signature.
+    if (!receiver) continue;
     const base = receiver + '\0' + traitMethod;
-    for (const key of argumentKey ? [base, base + '\0' + argumentKey] : [base]) {
-      // <T as Trait>::method names Self. Trait::method(expr) supplies the
-      // entire first parameter, including the borrow in fn method(&self).
-      addImplEntry(facts.ufcsImpls, key, method);
-      if (mode === undefined) continue;
-      addImplEntry(facts.receiverMethods, mode + key, method);
-      if (mode === '&') addImplEntry(facts.receiverMethods, '&mut ' + key, method);
-    }
+    indexTraitMethod(facts, base, method, mode);
+    if (argumentKey) indexTraitMethod(facts, base + '\0' + argumentKey, method, mode);
   }
 }
 

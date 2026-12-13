@@ -4,6 +4,7 @@ import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.j
 const source = `using System;
 class User {
     public int Marker = 1;
+    public global::System.Action Run = () => {};
     public Func<int> Handler = () => 1;
     public Func<string,int> Written = value => value.Length;
     public int Save() => 1;
@@ -13,6 +14,8 @@ class User {
 class App {
     static int WrongArity(User[] v) => v[0].Save("x");
     static int WrongFieldArity(User[] v) => v[0].Handler("x");
+    static void WrongActionArity(User[] v) => v[0].Run(1);
+    static void ValidAction(User[] v) => v[0].Run();
     static int Utf8Method(User[] v) => v[0].Save("x"u8);
     static int Utf8Field(User[] v) => v[0].Handler("x"u8);
     static int WrongNoncallable(User[] v) => v[0].Marker();
@@ -73,11 +76,13 @@ it('checks the selected member when the C# array index is valid', () => {
   for (const [caller, name] of [
     ['WrongArity', 'Save'],
     ['WrongFieldArity', 'Handler'],
+    ['WrongActionArity', 'Run'],
     ['WrongNoncallable', 'Marker'],
   ])
     expect.soft(linked(caller, name), caller).toBe(false);
   for (const [caller, name] of [
     ['ValidInvoke', 'Handler'],
+    ['ValidAction', 'Run'],
     ['ValidSave', 'Save'],
     ['ValidWritten', 'Written'],
     ['ValidOptional', 'Optional'],

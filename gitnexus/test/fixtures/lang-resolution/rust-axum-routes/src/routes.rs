@@ -8,7 +8,7 @@ pub fn routes() -> Router<SharedState> {
             "/api/v1/workspace/billing/subscription",
             get(my_subscription_handler),
         )
-        .route("/api/v1/workspace/billing/usage", get(my_usage_handler))
+        .route("/api/v1/workspace/billing/\x75sage", get(my_usage_handler))
         .route("/api/v1/workspace/billing/plan", get(my_plan_handler))
         .route(
             "/api/v1/provider/accounts/:id/subscription",

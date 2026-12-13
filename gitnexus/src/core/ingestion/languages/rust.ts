@@ -17,6 +17,7 @@ import { defineLanguage } from '../language-provider.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 import { createLeadingDocDescriptionExtractor, type SyntaxNode } from '../utils/ast-helpers.js';
 import { typeConfig as rustConfig } from '../type-extractors/rust.js';
+import { specializedTraitReceiver } from './rust/receiver-binding.js';
 import { rustExportChecker } from '../export-detection.js';
 import { RUST_QUERIES } from '../tree-sitter-queries.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
@@ -174,12 +175,9 @@ export const rustProvider = defineLanguage({
   mroStrategy: 'qualified-syntax',
   callExtractor: createCallExtractor(rustCallConfig),
   fieldExtractor: createFieldExtractor(rustFieldConfig),
-  // A reference impl has no published struct. The fallback would pick
-  // the trait name, folding this method into its signature.
-  resolveContainerTypeOwner: (node) =>
-    node.type === 'impl_item' && node.childForFieldName('type')?.type === 'reference_type'
-      ? false
-      : null,
+  // Otherwise the container fallback can fold the implementation into
+  // the trait signature when its target is not a plain identifier.
+  resolveContainerTypeOwner: (node) => (specializedTraitReceiver(node) ? false : null),
   methodExtractor: createMethodExtractor({
     ...rustMethodConfig,
     extractFunctionName: rustExtractFunctionName,

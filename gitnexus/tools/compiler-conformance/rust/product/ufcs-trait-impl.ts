@@ -100,6 +100,18 @@ pub fn matching(x: &Input) -> i32 { <Input as Decode<u8>>::decode(x) }
 pub fn wrong_argument(x: &Input) -> i32 { <Input as Decode<u16>>::decode(x) }
 pub fn unknown_argument(x: &Input) -> i32 { <Input as Decode<Missing>>::decode(x) }
 pub fn wrong_turbofish(x: &Input) -> i32 { Decode::<u16>::decode(x) }
+
+pub struct Slot<T>(T);
+pub trait Select {
+    fn pick(&self) -> i32;
+}
+impl Select for Slot<u8> {
+    fn pick(&self) -> i32 { 8 }
+}
+pub fn matching_receiver(x: &Slot<u8>) -> i32 { Select::pick(x) }
+pub fn wrong_receiver(x: &Slot<u16>) -> i32 { Select::pick(x) }
+pub fn wrong_explicit(x: &Slot<u16>) -> i32 { <Slot<u16> as Select>::pick(x) }
+pub fn unknown_receiver(x: &Slot<Missing>) -> i32 { Select::pick(x) }
 `;
 
 const ITEMS_SOURCE = `pub trait Alpha {
@@ -201,6 +213,13 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
   it('does not fall back to a unique impl with a different trait argument', () => {
     expect(callTargetsFrom('matching')).toEqual([`Function:${LIB_FILE}:Input.decode#0`]);
     for (const caller of ['wrong_argument', 'unknown_argument', 'wrong_turbofish']) {
+      expect(callTargetsFrom(caller)).toEqual([]);
+    }
+  });
+
+  it('does not erase a mismatched or unknown receiver argument when only one impl exists', () => {
+    expect(callTargetsFrom('matching_receiver')).toHaveLength(1);
+    for (const caller of ['wrong_receiver', 'wrong_explicit', 'unknown_receiver']) {
       expect(callTargetsFrom(caller)).toEqual([]);
     }
   });

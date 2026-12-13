@@ -36,6 +36,15 @@ describe('Rust Axum route mapping', () => {
     expect(usageRoute!.rel.reason).toBe('rust-axum-route');
   });
 
+  it('matches a frontend fetch to the decoded value of a Rust route literal', () => {
+    const usage = getRelationships(result, 'FETCHES').find(
+      (edge) =>
+        edge.sourceFilePath.includes('provider-api.ts') &&
+        edge.target === '/api/v1/workspace/billing/usage',
+    );
+    expect(usage).toBeDefined();
+  });
+
   it('matches frontend fetch consumers to Axum colon-parameter routes', () => {
     const edges = getRelationships(result, 'FETCHES');
     expect(

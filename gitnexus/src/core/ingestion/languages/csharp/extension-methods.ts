@@ -351,6 +351,20 @@ function extensionTable(scopes: ScopeResolutionIndexes): ExtensionTable {
   return table;
 }
 
+/** A namespace can be repeated as a sequence of enclosing types. Resolve
+ * the written path before a lookup by its final identifier can lose it. */
+function qualifiedReceiverOwner(
+  actual: string,
+  path: string | undefined,
+  scope: ScopeId,
+  names: ReturnType<typeof invocationTypeNames>,
+): SymbolDefinition | null | undefined {
+  if (!path || !names || !actual.includes('.') || /[[<(?*]/u.test(actual)) return;
+  const parts = names.lookupAt(path, scope, actual);
+  if (parts === null) return null;
+  return parts?.length === 1 ? parts[0] : undefined;
+}
+
 /** A framework primitive has no source owner. Numeric widening is an argument
  * conversion, but cannot make a differently typed extension receiver applicable. */
 export const selectCsharpExtensionReceiver: NonNullable<
@@ -366,6 +380,8 @@ export const selectCsharpExtensionReceiver: NonNullable<
   if (path && names?.typeParameterAt(path, scope, actual)) return null;
   const alias = path ? names?.receiverAlias(path, scope, actual) : undefined;
   if (alias !== undefined) return alias;
+  const qualified = qualifiedReceiverOwner(actual, path, scope, names);
+  if (qualified !== undefined) return qualified;
   const constructed = path ? names?.constructedPartsAt(path, scope, actual) : undefined;
   if (constructed?.length === 0) return null;
   if (actual === 'dynamic') {
