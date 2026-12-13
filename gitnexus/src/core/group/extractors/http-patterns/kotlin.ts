@@ -1411,15 +1411,11 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         if (!rel.endsWith('.kt') && !rel.endsWith('.kts')) return;
         try {
           const src = args.readFile(rel);
-          // Cheap content gate: only constant-DEFINITION candidates are parsed
-          // here. Import-only files (every controller) are deliberately NOT
-          // parsed in this pass — `scan` extracts the importing file's own
-          // import table from the tree it already holds, on demand, for the
-          // rare file that actually references a constant. A gate that also
-          // matched `import …` would parse the entire repository here.
           if (!src) return;
           const hasConstants = isKotlinConstantFile(src);
-          if (!hasConstants && !/\btypealias\b|\bannotation\s+class\b/.test(src)) return;
+          // Comments can separate annotation from class. Match the modifier
+          // without matching the .annotation. segment of a Spring import.
+          if (!hasConstants && !/\btypealias\b|\bannotation[\s/]/.test(src)) return;
           // Lets the previous iterations' dropped trees be freed.
           await releaseTrees();
           const tree = args.parseSource(args.parser, src);

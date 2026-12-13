@@ -222,6 +222,14 @@ import ${web}.*
 @RestController class SamePackage {
   @GetMapping("/shadowed") fun ignored(): String = ""
 }`,
+  [kt + 'commented/GetMapping.kt']: `package commented
+annotation /* internal */ class GetMapping(val value: String)`,
+  [kt + 'commented/Consumer.kt']: `package commented
+import ${web}.*
+@RestController class Consumer {
+  @GetMapping("/comment-shadow") fun ignored() {}
+  @${web}.GetMapping("/comment-real") fun real() {}
+}`,
   [kt + 'app/Wildcard.kt']: `package app
 import ${web}.*
 @RestController class Wildcard {
@@ -281,6 +289,7 @@ if (KOTLIN_HTTP_PLUGIN)
   it('binds imported alias chains in their declaring package and source set', async () => {
     assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), [
       '/alias',
+      '/comment-real',
       '/default-alias',
       '/nested-real',
       '/qualified-alias',
@@ -324,6 +333,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
     ];
     if (KOTLIN_HTTP_PLUGIN)
       expected.push(
+        ['/comment-real', kt + 'commented/Consumer.kt'],
         ['/default-alias', kt + 'DefaultAlias.kt'],
         ['/vendor', kt + 'uses/Vendor.kt'],
         ['/nested-real', kt + 'app/MemberApi.kt'],
