@@ -1,4 +1,4 @@
-import type { Capture, NameClaim } from 'gitnexus-shared';
+import type { Capture, LookupPurpose, NameClaim } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -249,15 +249,22 @@ function* activeRustClaims(
   }
 }
 
-/** Names active at one point in a separately parsed argument. */
+/** A local value can hide a call to Foo() without hiding Foo::make().
+ * Keep the namespaces distinct across separately parsed nested arguments. */
+export type RustMacroBindings = Readonly<Record<LookupPurpose, ReadonlySet<string>>>;
+
 export function rustBoundAt(
   node: SyntaxNode,
   claims: ReadonlyMap<number, readonly NameClaim[]>,
-  inherited: ReadonlySet<string>,
-): ReadonlySet<string> {
+  inherited: RustMacroBindings,
+): RustMacroBindings {
   if (!claims.size) return inherited;
-  const names = new Set(inherited);
-  for (const claim of activeRustClaims(node, claims)) names.add(canonicalRustIdent(claim.name));
+  const names = { value: new Set(inherited.value), type: new Set(inherited.type) };
+  for (const claim of activeRustClaims(node, claims)) {
+    const name = canonicalRustIdent(claim.name);
+    if (claim.purpose !== 'type') names.value.add(name);
+    if (claim.purpose !== 'value') names.type.add(name);
+  }
   return names;
 }
 
@@ -270,7 +277,7 @@ export function rustLocalInitializer(
   if (receiver.type !== 'identifier') return undefined;
   const name = canonicalRustIdent(receiver.text);
   for (const claim of activeRustClaims(receiver, claims)) {
-    if (canonicalRustIdent(claim.name) !== name) continue;
+    if (claim.purpose === 'type' || canonicalRustIdent(claim.name) !== name) continue;
     const { startLine, startCol, endLine, endCol } = claim.range;
     const declaration = receiver.tree.rootNode.namedDescendantForPosition(
       { row: startLine - 1, column: startCol },
@@ -324,11 +331,20 @@ export function isRustPatternCall(call: SyntaxNode): boolean {
   );
 }
 
-/** The leftmost name of a receiver expression: `item` in `item.owner.save()`. */
-export function rustReceiverRoot(receiver: SyntaxNode): string {
+/** The root of `item.owner.save()` is a value, but the root of
+ * `Build::new().save()` is a type or module path. */
+export function rustReceiverRoot(receiver: SyntaxNode): { name: string; purpose: LookupPurpose } {
   let node = receiver;
-  while (node.firstNamedChild !== null) node = node.firstNamedChild;
-  return node.text;
+  let purpose: LookupPurpose = 'value';
+  while (node.firstNamedChild !== null) {
+    if (node.type === 'scoped_identifier' || node.type === 'scoped_type_identifier')
+      purpose = 'type';
+    node = node.firstNamedChild;
+  }
+  return {
+    name: canonicalRustIdent(node.text),
+    purpose: node.type === 'type_identifier' ? 'type' : purpose,
+  };
 }
 
 /** Move a capture from parsed-argument coordinates back to the invocation's. */

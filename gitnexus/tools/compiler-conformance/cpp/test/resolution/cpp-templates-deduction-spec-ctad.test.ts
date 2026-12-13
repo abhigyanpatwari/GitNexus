@@ -154,6 +154,10 @@ namespace boxes {
   template<> struct Crate<long> { Crate(); void open(); };
   Crate(void) -> Crate<long>;
 }
+
+template<class T> struct Letter { Letter(T); };
+template<> struct Letter<wchar_t> { Letter(wchar_t); void read(); };
+template<> struct Letter<char> { Letter(char); void read(); };
 `,
       'main.cpp': `#include "Guides.h"
 void nonTemplate() { Box a{1}; a.boxHit(); }
@@ -163,10 +167,20 @@ void mutableValue() { int x = 1; Ref value{x}; value.visit(); }
 void constantValue() { const int y = 2; Ref value{y}; value.visit(); }
 void copyCrate() { boxes::Crate<int> seed; boxes::Crate value{seed}; value.open(); }
 void emptyCrate() { boxes::Crate value{}; value.open(); }
+void wideLetter() { Letter value{L'x'}; value.read(); }
+void plainLetter() { Letter value{'x'}; value.read(); }
 `,
     },
     { workerPoolSize: 2, skipGraphPhases: true },
   );
+
+  function specializationCalls(method: string) {
+    const calls = getRelationships(app(), 'CALLS')
+      .filter((edge) => edge.target === method)
+      .map((edge) => [edge.source, edge.rel.targetId]);
+    calls.sort(([left], [right]) => left.localeCompare(right));
+    return calls;
+  }
 
   it('links the specialization only when its guide wins uniquely', () => {
     const hits = getRelationships(app(), 'CALLS')
@@ -175,23 +189,22 @@ void emptyCrate() { boxes::Crate value{}; value.open(); }
     expect(hits).toEqual([['uniqueGuide', 'Method:Guides.h:Exact<int>.exactHit#0']]);
   });
 
+  it('keeps wide and ordinary character literal deductions distinct across files', () => {
+    expect(specializationCalls('read')).toEqual([
+      ['plainLetter', 'Method:Guides.h:Letter<char>.read#0'],
+      ['wideLetter', 'Method:Guides.h:Letter<wchar_t>.read#0'],
+    ]);
+  });
+
   it('keeps zero-argument guides out of copy deduction across files', () => {
-    const opens = getRelationships(app(), 'CALLS')
-      .filter((edge) => edge.target === 'open')
-      .map((edge) => [edge.source, edge.rel.targetId]);
-    opens.sort(([left], [right]) => left.localeCompare(right));
-    expect(opens).toEqual([
+    expect(specializationCalls('open')).toEqual([
       ['copyCrate', 'Method:Guides.h:boxes.Crate<int>.open#0'],
       ['emptyCrate', 'Method:Guides.h:boxes.Crate<long>.open#0'],
     ]);
   });
 
   it('prefers a better reference binding and uses the non-template guide on a tie', () => {
-    const visits = getRelationships(app(), 'CALLS')
-      .filter((edge) => edge.target === 'visit')
-      .map((edge) => [edge.source, edge.rel.targetId]);
-    visits.sort(([left], [right]) => left.localeCompare(right));
-    expect(visits).toEqual([
+    expect(specializationCalls('visit')).toEqual([
       ['constantValue', 'Method:Guides.h:Ref<long>.visit#0'],
       ['mutableValue', 'Method:Guides.h:Ref<int>.visit#0'],
     ]);

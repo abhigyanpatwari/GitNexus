@@ -39,6 +39,7 @@ import {
   rustMacroInput,
   rustMacroPath,
   rustStatementBlock,
+  type RustMacroBindings,
   type RustMacroInput,
   offsetRustCapture,
   rustReceiverRoot,
@@ -900,7 +901,7 @@ function isMacroArgumentCall(
   grouped: Record<string, Capture>,
   expression: SyntaxNode,
   claims: ReturnType<typeof collectRustNameClaims>,
-  inherited: ReadonlySet<string>,
+  inherited: RustMacroBindings,
   resolve: (path: string) => MacroEvaluation | undefined,
 ): boolean {
   const call =
@@ -908,10 +909,15 @@ function isMacroArgumentCall(
     nodes['@reference.call.member'] ??
     nodes['@reference.call.constructor'];
   if (!call || !isEvaluatedIn(call, expression, resolve) || isRustPatternCall(call)) return false;
-  const qualifier = nodes['@reference.receiver'] ?? nodes['@reference.qualified-name'];
-  const root = qualifier ? rustReceiverRoot(qualifier) : nodes['@reference.name']?.text;
-  if (root === undefined) return false;
-  if (!rustBoundAt(call, claims, inherited).has(canonicalRustIdent(root))) return true;
+  const qualifier = nodes['@reference.receiver'];
+  const callee =
+    qualifier ??
+    nodes['@reference.qualified-name'] ??
+    nodes['@reference.call.constructor']?.childForFieldName('name') ??
+    nodes['@reference.name'];
+  if (!callee) return false;
+  const root = rustReceiverRoot(callee);
+  if (!rustBoundAt(call, claims, inherited)[root.purpose].has(root.name)) return true;
   // Local bindings in a token tree are invisible at the invocation site.
   // Link a direct receiver to its own factory, never to an outer homonym.
   if (!nodes['@reference.call.member'] || !qualifier) return false;
@@ -920,7 +926,7 @@ function isMacroArgumentCall(
   if (
     !value ||
     factory?.type !== 'identifier' ||
-    rustBoundAt(value, claims, inherited).has(canonicalRustIdent(factory.text))
+    rustBoundAt(value, claims, inherited).value.has(canonicalRustIdent(factory.text))
   )
     return false;
   grouped['@rust.receiver-producer'] = syntheticCapture(
@@ -1003,7 +1009,7 @@ function definesBlockItems(
 function expressionMacroCalls(
   expression: SyntaxNode,
   resolve: (path: string) => MacroEvaluation | undefined,
-  inherited: ReadonlySet<string>,
+  inherited: RustMacroBindings,
   depth: number,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
@@ -1036,7 +1042,7 @@ function expressionMacroCalls(
 export function synthesizeRustMacroArgumentCalls(
   input: RustMacroInput,
   resolve: (path: string) => MacroEvaluation | undefined,
-  inherited: ReadonlySet<string> = new Set(),
+  inherited: RustMacroBindings = { type: new Set(), value: new Set() },
   depth = 0,
 ): CaptureMatch[] {
   if (depth >= MAX_MACRO_NESTING) return [];
@@ -1047,9 +1053,8 @@ export function synthesizeRustMacroArgumentCalls(
     out.push(...expressionMacroCalls(expression, resolve, inherited, depth));
   for (const { expression, bindings } of parseRustMacroGuards(input, resolve)) {
     if (!inCallingScope(expression, resolve)) continue;
-    out.push(
-      ...expressionMacroCalls(expression, resolve, new Set([...inherited, ...bindings]), depth),
-    );
+    const guard = { type: inherited.type, value: new Set([...inherited.value, ...bindings]) };
+    out.push(...expressionMacroCalls(expression, resolve, guard, depth));
   }
   return out.map((match) =>
     Object.fromEntries(

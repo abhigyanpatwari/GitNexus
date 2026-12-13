@@ -126,6 +126,16 @@ function calls(body: string, resolve?: Resolve): string[] {
 describe('Rust calls in macro arguments', () => {
   it.each([
     ['println!("{}", helper(1));', ['helper(1)']],
+    ['wrap!({ let Build = 1; Build::revision() });', ['Build::revision()']],
+    ['wrap!({ let r#Build = 1; wrap!(Build::revision()) });', ['Build::revision()']],
+    ['matches!(value, Some(Build) if Build::revision() == Build);', ['Build::revision()']],
+    ['wrap!({ type stamp = Build; wrap!(stamp()) });', ['stamp()']],
+    ['wrap!({ type Build = Alternate; Build::revision() });', []],
+    ['wrap!({ type Build = Alternate; wrap!(Build::revision()) });', []],
+    ['wrap!({ let Build = 0; Build::new().finish() });', ['Build::new()', 'Build::new().finish()']],
+    ['wrap!({ let Build = 0; Build {} });', ['Build {}']],
+    ['wrap!({ let Build = 0; Build.run() });', []],
+    ['wrap!({ let Build = 0; Build() });', []],
     ['format!("{x}", x = helper());', ['helper()']],
     ['let v = vec![first(), second()];', ['first()', 'second()']],
     ['let v = vec![filler(); size()];', ['filler()', 'size()']],

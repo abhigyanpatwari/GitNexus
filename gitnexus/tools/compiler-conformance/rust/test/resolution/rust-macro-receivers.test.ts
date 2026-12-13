@@ -61,7 +61,36 @@ fn raw_closure() -> u8 {
 fn raw_pattern() -> bool {
     matches!(Some(|| 3), Some(r#invoked) if invoked() == 3)
 }
+struct Build {}
+impl Build { fn revision() -> u8 { 8 } }
+fn stamp() -> u8 { 3 }
+fn qualified() -> u8 {
+    wrap!({ let Build = 1; Build::revision() + Build })
+}
+fn nested_qualified() -> u8 {
+    wrap!({ let r#Build = 2; wrap!(Build::revision()) + Build })
+}
+fn guard_qualified() -> bool {
+    matches!(Some(8), Some(Build) if Build::revision() == Build)
+}
+fn type_and_value() -> u8 {
+    wrap!({ type stamp = Build; wrap!(stamp()) })
+}
+fn receiver_and_type() -> u8 {
+    wrap!({ let value = make(); type value = Outer; value.process() })
+}
+struct Alternate {}
+impl Alternate { fn revision() -> u8 { 4 } }
+fn type_only() -> u8 {
+    wrap!({ type Build = Alternate; wrap!(Build::revision()) })
+}
 fn main() {
+    assert_eq!(qualified(), 9);
+    assert_eq!(nested_qualified(), 10);
+    assert!(guard_qualified());
+    assert_eq!(type_and_value(), 3);
+    assert_eq!(receiver_and_type(), 3);
+    assert_eq!(type_only(), 4);
     assert_eq!(raw_item(), 5);
     assert_eq!(raw_call(), 9);
     assert_eq!(raw_local(), 3);
@@ -83,6 +112,20 @@ fn main() {
 `,
 });
 
+it('keeps type paths separate from value calls across macro arguments and guards', () => {
+  const calls = getRelationships(result(), 'CALLS');
+  const targets = (caller: string) =>
+    calls
+      .filter((edge) => edge.source === caller && ['revision', 'stamp'].includes(edge.target))
+      .map((edge) => edge.rel.targetId);
+  for (const caller of ['qualified', 'nested_qualified', 'guard_qualified']) {
+    expect(targets(caller)).toEqual(['Function:src/main.rs:Build.revision#0']);
+  }
+  expect(targets('type_and_value')).toEqual(['Function:src/main.rs:stamp']);
+  // The macro-local type alias is invisible at the invocation site.
+  expect(targets('type_only')).not.toContain('Function:src/main.rs:Build.revision#0');
+});
+
 it('keeps the factory receiver local to the evaluated macro argument', () => {
   const calls = getRelationships(result(), 'CALLS');
   const owners = (caller: string) =>
@@ -91,6 +134,7 @@ it('keeps the factory receiver local to the evaluated macro argument', () => {
       .map((edge) => edge.rel.targetId)
       .sort();
   expect(owners('enclosing')).toEqual(['Function:src/main.rs:Outer.process#0']);
+  expect(owners('receiver_and_type')).toEqual(['Function:src/main.rs:Local.process#0']);
   for (const caller of ['inner', 'outside', 'rebound', 'nested', 'raw_binding', 'raw_use']) {
     expect(owners(caller)).toEqual(['Function:src/main.rs:Local.process#0']);
   }

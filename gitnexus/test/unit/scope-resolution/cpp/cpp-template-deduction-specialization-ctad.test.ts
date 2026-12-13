@@ -1062,6 +1062,41 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
     expect(bindings?.get('holder')?.rawName).toBe('Holder<Box<int>*>');
   });
 
+  it('preserves character-literal types in call arguments and workspace deduction', () => {
+    const src = String.raw`
+      template<class T> void accept(T&);
+      void check() {
+        std::vector ordinary{'a'};
+        accept(ordinary);
+        std::vector wide{L'a'};
+        accept(wide);
+        std::vector utf8{u8'a'};
+        accept(utf8);
+        std::vector utf16{u'b'};
+        accept(utf16);
+        std::vector utf32{U'c'};
+        accept(utf32);
+        std::vector escaped{'\n'};
+        accept(escaped);
+        std::vector multi{'ab'};
+        accept(multi);
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'characters.cpp');
+    const expected = {
+      ordinary: 'char',
+      wide: 'wchar_t',
+      utf8: 'char8_t',
+      utf16: 'char16_t',
+      utf32: 'char32_t',
+      escaped: 'char',
+      multi: 'int',
+    };
+    expect(calls).toEqual(Object.values(expected).map((type) => [type]));
+    for (const [name, type] of Object.entries(expected))
+      expect(binding(name)).toBe(`std::vector<${type}>`);
+  });
+
   it('decays string literals to the matching constant character pointer for by-value deduction', () => {
     const src = `
       template<class T> struct Holder { Holder(T v) {} };

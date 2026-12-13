@@ -7,6 +7,12 @@ export const stringElementTypes: Readonly<Record<string, string>> = {
   L: 'wchar_t',
 };
 
+/** C++20 [lex.ccon]. An ordinary multicharacter literal has type int. */
+export function characterLiteralType(node: SyntaxNode): string {
+  const prefix = node.text.slice(0, node.text.indexOf("'"));
+  return stringElementTypes[prefix] ?? (node.namedChildCount === 1 ? 'char' : 'int');
+}
+
 /** Adjacent unprefixed literals adopt the one explicit encoding, if any. */
 export function stringLiteralElementType(tokens: readonly SyntaxNode[]): string | undefined {
   const prefixes = new Set(

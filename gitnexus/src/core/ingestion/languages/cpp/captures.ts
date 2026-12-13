@@ -1,6 +1,6 @@
 import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
 import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
-import { stringElementTypes, stringLiteralElementType } from './string-literal.js';
+import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
 import { hasExplicitSpecifier } from './explicit-specifier.js';
 import { isArithmeticType } from './standard-conversions.js';
 import {
@@ -1900,10 +1900,8 @@ function inferCppLiteralType(node: SyntaxNode): string {
     case 'raw_string_literal':
     case 'concatenated_string':
       return 'string';
-    case 'char_literal': {
-      const prefix = node.text.slice(0, node.text.indexOf("'"));
-      return stringElementTypes[prefix] ?? (node.namedChildCount === 1 ? 'char' : 'int');
-    }
+    case 'char_literal':
+      return characterLiteralType(node);
     case 'true':
     case 'false':
       return 'bool';

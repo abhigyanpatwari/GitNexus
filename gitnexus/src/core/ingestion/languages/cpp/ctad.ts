@@ -24,7 +24,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType } from './arity-metadata.js';
 import { normalizeCppTypeName } from './interpret.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
-import { stringLiteralElementType } from './string-literal.js';
+import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
 import {
   canonicalCppTypeTerm,
   isCppPatternMoreSpecialized,
@@ -692,7 +692,7 @@ function classifyCtadArgNode(
       return typeSpelling ? { known: true, typeSpelling } : { known: false, typeSpelling: '' };
     }
     case 'char_literal':
-      return { known: true, typeSpelling: 'char' };
+      return { known: true, typeSpelling: characterLiteralType(cur) };
     case 'true':
     case 'false':
       return { known: true, typeSpelling: 'bool' };
