@@ -45,6 +45,47 @@ describe('graph identifier disambiguator parsing', () => {
   });
 });
 
+describe('ambiguous parameter shapes without a source position', () => {
+  it.each(['Method', 'Function'] as const)(
+    'refuses the weaker type key for %s overloads',
+    (type) => {
+      const file = 'overloads.cpp';
+      const name = type === 'Method' ? 'Owner.choose' : 'choose';
+      const classes = [
+        { base: 'T', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 },
+      ] as const;
+      const graph = createKnowledgeGraph();
+      for (const [index, suffix] of ['first', 'second'].entries()) {
+        graph.addNode({
+          id: `${type}:${file}:${name}#1~${suffix}`,
+          label: type,
+          properties: {
+            filePath: file,
+            name: 'choose',
+            startLine: index,
+            parameterTypes: ['T'],
+            parameterTypeClasses: classes,
+          },
+        });
+      }
+      const lookup = buildGraphNodeLookup(graph);
+      expect(lookup.get(qualifiedKey(file, type, name + '~T'))).toBeTruthy();
+      expect(
+        resolveDefGraphId(
+          file,
+          {
+            type,
+            qualifiedName: name,
+            parameterTypes: ['T'],
+            parameterTypeClasses: classes,
+          },
+          lookup,
+        ),
+      ).toBeUndefined();
+    },
+  );
+});
+
 interface Candidate {
   id: string;
   label?: NodeLabel;

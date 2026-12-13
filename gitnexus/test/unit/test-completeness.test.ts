@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -161,8 +170,8 @@ describe('required test execution across CI jobs', () => {
       'preflight',
       'windows-latest-1',
       'windows-latest-2',
-      'macos-latest-1',
-      'macos-latest-2',
+      'macos-26-1',
+      'macos-26-2',
     ]) {
       writeFileSync(path.join(receipts, `${name}.json`), JSON.stringify(core));
     }
@@ -201,6 +210,47 @@ describe('required test execution across CI jobs', () => {
       const skippedWeb = run('--web-only');
       expect(skippedWeb.status).toBe(1);
       expect(skippedWeb.stderr).toContain('src/lib/a.test.ts: contract case 0');
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  // POSIX only: creating a directory symlink on Windows needs elevated rights.
+  it.skipIf(process.platform === 'win32').each([
+    ['default', []],
+    ['--preserve-symlinks-main', ['--preserve-symlinks-main']],
+  ])('audits missing receipts when started through a symlinked path (%s)', (_mode, nodeFlags) => {
+    // A guard comparing a canonical path with a raw one skipped the audit and
+    // exited 0 silently: Node canonicalizes import.meta.url by default and
+    // keeps the symlink spelling under --preserve-symlinks-main. Either way
+    // an empty receipts directory must fail on the first missing receipt.
+    const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-completeness-link-'));
+    const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+    const linkedScripts = path.join(temp, 'scripts');
+    const receipts = path.join(temp, 'receipts');
+    const output = path.join(temp, 'completeness.json');
+    symlinkSync(path.join(packageRoot, 'scripts'), linkedScripts, 'dir');
+    mkdirSync(receipts);
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          ...nodeFlags,
+          '--import',
+          'tsx',
+          path.join(linkedScripts, 'test-completeness.ts'),
+          receipts,
+          output,
+          '1',
+        ],
+        { cwd: packageRoot, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(result.error).toBeUndefined();
+      expect({
+        status: result.status,
+        missingReceipt: result.stderr.includes('coverage.json'),
+        wroteOutput: existsSync(output),
+      }).toEqual({ status: 1, missingReceipt: true, wroteOutput: false });
     } finally {
       rmSync(temp, { recursive: true, force: true });
     }

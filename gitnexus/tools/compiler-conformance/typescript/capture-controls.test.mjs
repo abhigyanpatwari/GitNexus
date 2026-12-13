@@ -1,3 +1,4 @@
+import { bundledParseWorker } from '../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compareCodeUnits } from '../compare.mjs';
@@ -42,7 +43,7 @@ function synthesizedCaptureFingerprint() {
 test('the ordered captures retain the namespace on the four qualified heritage references', () => {
   assert.equal(
     synthesizedCaptureFingerprint(),
-    '05f338426fee4a7a73102be48cdb3495bafbf164c030835009f9cd1f422a571e',
+    'b1b7ae1bb8a13590d69de3fee44b02d28feacba1332e1f1378f5951b79a2bd7b',
   );
 });
 
@@ -74,10 +75,7 @@ const cases = [
 ];
 
 test('CommonJS export writes agree between main-thread and worker parsing', async () => {
-  const pool = createWorkerPool(
-    new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url),
-    1,
-  );
+  const pool = createWorkerPool(bundledParseWorker, 1);
   try {
     const output = await pool.dispatch(cases.map(({ path, content }) => ({ path, content })));
     const files = output.flatMap((result) => result.parsedFiles);

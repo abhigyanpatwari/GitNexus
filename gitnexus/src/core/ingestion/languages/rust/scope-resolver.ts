@@ -1,12 +1,27 @@
-import type { ParsedFile, TypeRef } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { rustProvider } from '../rust.js';
-import { rustArityCompatibility, rustMergeBindings, resolveRustImportTarget } from './index.js';
-import { populateRustOwners } from './method-owners.js';
-import { resolveRustQualifiedCallee, resolveRustQualifiedFreeCall } from './qualified-call.js';
+import {
+  rustArityCompatibility,
+  rustMergeBindings,
+  resolveRustImportTarget,
+  rustWildcardCollisionNamespaces,
+  rustRestrictionAdmits,
+  rustNamedItems,
+  rustModuleItemsNamed,
+  rustWildcardItems,
+  rustWildcardNames,
+} from './index.js';
+import { populateRustOwners, populateRustWorkspaceOwners } from './method-owners.js';
+import { populateRustMacroScopes } from './macro-scope.js';
+import {
+  prepareRustQualifiedCalls,
+  resolveRustQualifiedCallee,
+  resolveRustQualifiedFreeCall,
+} from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
   isClassLike,
@@ -20,7 +35,8 @@ import type { HeritageTypeArgumentSink } from '../../scope-resolution/utils/gene
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { generateId } from '../../../../lib/utils.js';
 import { rustIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
-import { loadRustCargoTargets } from './cargo-targets.js';
+import { rustImportRestrictionKey } from './module-tree.js';
+import { loadRustResolutionConfig } from './cargo-targets.js';
 
 /**
  * Emit Rust `S IMPLEMENTS T` edges from `impl T for S` trait implementations.
@@ -104,7 +120,7 @@ function emitRustTraitImplEdges(
         sourceId: structGraphId,
         targetId: traitGraphId,
         type: 'IMPLEMENTS',
-        confidence: 0.85,
+        confidence: EdgeConfidence.resolvedInheritance,
         reason: 'trait-impl',
       });
     }
@@ -154,14 +170,50 @@ function buildRustMro(
   return baseMro;
 }
 
+function restoreConstructorTypes(scope: Scope, scopes: ScopeResolutionIndexes): void {
+  for (const [name, ref] of scope.typeBindings) {
+    if (ref.source !== 'constructor-inferred') continue;
+    const separator = ref.rawName.lastIndexOf('::');
+    if (separator < 1) continue;
+    const owner = ref.rawName.slice(0, separator);
+    if (
+      findClassBindingInScope(ref.declaredAtScope, owner, scopes, undefined, {
+        uniqueQualifiedNameFallback: false,
+        purpose: 'type',
+        position: ref.lookupPosition ?? ref.bindingRange,
+      }) !== undefined
+    ) {
+      (scope.typeBindings as Map<string, TypeRef>).set(name, {
+        ...ref,
+        rawName: owner,
+        lookupPurpose: 'type',
+      });
+    }
+  }
+}
+
 export const rustScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Rust,
   languageProvider: rustProvider,
   importEdgeReason: 'rust-scope: use',
-  loadResolutionConfig: loadRustCargoTargets,
+  loadResolutionConfig: loadRustResolutionConfig,
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, resolutionConfig, context) =>
     resolveRustImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, context),
+
+  // `use m::*` binds m's items and everything m republishes (#821), skipping
+  // what the importer cannot see; a name two globs supply as different items
+  // of one namespace is ambiguous (E0659) and binds neither. One name carries
+  // an item per namespace, so `use m::x` binds m's `mod x` and `fn x` alike.
+  filterWildcardNames: rustWildcardNames,
+  exclusiveWildcardReexports: true,
+  wildcardCollisionNamespaces: rustWildcardCollisionNamespaces,
+  importRestrictionAdmits: rustRestrictionAdmits,
+  importRestrictionKey: rustImportRestrictionKey,
+  namedItems: rustNamedItems,
+  moduleItemsNamed: rustModuleItemsNamed,
+  // A glob of an inline `mod` binds that module's own items, not its file's.
+  wildcardItems: rustWildcardItems,
 
   mergeBindings: (existing, incoming, scopeId) => rustMergeBindings(existing, incoming, scopeId),
 
@@ -175,25 +227,13 @@ export const rustScopeResolver: ScopeResolver = {
   // A qualified initializer may name either a module factory or an associated
   // function. Restore the constructor's type only after lexical type ownership
   // is known, before imported-return propagation follows the remaining paths.
-  populateNamespaceSiblings: (parsedFiles, scopes) => {
+  // The owner was found as a type, so it is read as one: a fn of its name is
+  // another namespace.
+  populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
+    prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
+    populateRustMacroScopes(parsedFiles, scopes, resolutionConfig);
     for (const parsed of parsedFiles) {
-      for (const scope of parsed.scopes) {
-        for (const [name, ref] of scope.typeBindings) {
-          if (ref.source !== 'constructor-inferred') continue;
-          const separator = ref.rawName.lastIndexOf('::');
-          if (separator < 1) continue;
-          const owner = ref.rawName.slice(0, separator);
-          if (
-            findClassBindingInScope(ref.declaredAtScope, owner, scopes, undefined, {
-              uniqueQualifiedNameFallback: false,
-              purpose: 'type',
-              position: ref.lookupPosition ?? ref.bindingRange,
-            }) !== undefined
-          ) {
-            (scope.typeBindings as Map<string, TypeRef>).set(name, { ...ref, rawName: owner });
-          }
-        }
-      }
+      for (const scope of parsed.scopes) restoreConstructorTypes(scope, scopes);
     }
   },
 
@@ -203,6 +243,7 @@ export const rustScopeResolver: ScopeResolver = {
     emitRustTraitImplEdges(graph, parsedFiles, nodeLookup, scopes, recordTypeArguments),
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
+  populateWorkspaceOwners: populateRustWorkspaceOwners,
 
   isSuperReceiver: () => false,
 

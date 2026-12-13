@@ -1006,6 +1006,71 @@ describe('JavaScript default imports (#3956)', () => {
   });
 });
 
+// #323 follow-up: a parenthesized callable initializer declares the same
+// Function as the bare one.
+describe('JavaScript parenthesized callable initializers', () => {
+  const result = useFixture('js-parenthesized-callable-initializers', {
+    'lib.js': `export function helper() { return 1; }
+export const paren = (() => helper());
+export const hoc = (wrap(() => helper()));
+export const mapped = (xs.map(() => helper()));
+export const escapedHoc = (wr\\u0061p(() => helper()));
+export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
+export const commentedHoc = (wrap(/* note */ () => helper()));
+export const commentedValue = (wrap(/* note */ helper, () => helper()));
+`,
+    'use.js':
+      "import { paren, hoc } from './lib';\nexport function useAll() { return paren() + hoc(); }\n",
+  });
+  const calls = () => getRelationships(result(), 'CALLS');
+
+  it('links named imports and attributes inner calls to the Function', () => {
+    expect(
+      calls()
+        .filter((c) => c.source === 'useAll' && c.targetFilePath === 'lib.js')
+        .map((c) => c.target)
+        .sort(),
+    ).toEqual(['hoc', 'paren']);
+    const sources = calls()
+      .filter((c) => c.target === 'helper' && c.sourceFilePath === 'lib.js')
+      .map((c) => c.source);
+    expect(sources).toContain('paren');
+    expect(sources).toContain('hoc');
+    expect(sources).toContain('commentedHoc');
+    expect(sources).not.toContain('mapped');
+  });
+
+  it('declares each parenthesized initializer as one Function node, with no Const twin', () => {
+    const functions = getNodesByLabel(result(), 'Function');
+    const consts = getNodesByLabel(result(), 'Const');
+    for (const name of ['paren', 'hoc', 'escapedHoc', 'commentedHoc']) {
+      expect(functions, name).toContain(name);
+      expect(consts, name).not.toContain(name);
+    }
+    expect(functions).not.toContain('mapped');
+    expect(functions).not.toContain('escapedTimer');
+    expect(consts).toContain('escapedTimer');
+    expect(functions).not.toContain('commentedValue');
+    expect(consts).toContain('commentedValue');
+  });
+});
+
+// #323: `export default memo(Card)` publishes `Card` as the default export.
+describe('JavaScript default imports of wrapped components (#323)', () => {
+  const result = useFixture('js-wrapped-default-import', {
+    'Card.jsx':
+      "import { memo } from 'react';\nfunction Card() { return <div />; }\nexport default memo(Card);\n",
+    'App.jsx': "import Tile from './Card';\nexport function App() { return <Tile />; }\n",
+  });
+
+  it('links a JSX render of a default import to the wrapped component', () => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === 'App' && c.targetFilePath === 'Card.jsx')
+      .map((c) => c.target);
+    expect(targets).toEqual(['Card']);
+  });
+});
+
 // #1646: member references matched only `property_identifier`, so a call, read
 // or write through `this.#name` (a `private_property_identifier`) linked
 // nothing, and JavaScript did not declare private methods and fields at all.
@@ -1145,4 +1210,187 @@ describe.each(['js', 'ts'])('private class members in a .%s file (#1646)', (ext)
       expect(edgesFrom('CALLS', 'reload').map((e) => e.target)).toEqual(['#load']);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Indexed element of a JSDoc-typed array: repos[0].save() (JAVASCRIPT-01)
+// ---------------------------------------------------------------------------
+
+describe('JavaScript indexed element of a JSDoc-typed array', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'javascript-typed-array-index'),
+      () => {},
+    );
+  }, 60000);
+
+  const saveTargets = (caller: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === caller && c.target === 'save')
+      .map((c) => c.rel.targetId);
+
+  it.each(['paramArray', 'paramGeneric', 'typedConst'])(
+    'resolves %s repos[0].save() to User#save only',
+    (caller) => {
+      expect(saveTargets(caller)).toEqual(['Method:src/models.js:User.save#0']);
+    },
+  );
+
+  it('resolves a Decoy[] element to Decoy#save only', () => {
+    expect(saveTargets('decoyArray')).toEqual(['Method:src/models.js:Decoy.save#0']);
+  });
+
+  it('leaves a partial index of User[][] unresolved', () => {
+    expect(saveTargets('partialIndex')).toEqual([]);
+  });
+
+  it('leaves an untyped receiver unresolved', () => {
+    expect(saveTargets('untyped')).toEqual([]);
+  });
+
+  it('leaves a named bracket property unresolved, not User#save', () => {
+    // `repos['extra']` reads a property the code set to a Decoy, not an element.
+    expect(saveTargets('namedKey')).toEqual([]);
+  });
+
+  it('leaves a non-literal key unresolved: it is not proven to select an element', () => {
+    expect(saveTargets('variableKey')).toEqual([]);
+  });
+
+  // A refused key still mints the chain, marked untypeable, so the call stays a
+  // recorded unresolved receiver instead of vanishing.
+  it.each<readonly [OutcomeSite, readonly string[]]>([
+    [['src/app.js', 53, 2, 'save', 'call'], ['receiver-unresolved']],
+    [['src/app.js', 61, 2, 'save', 'call'], ['receiver-unresolved']],
+  ])('records the refused subscript %j as %j', (site, reasons) => {
+    expect(suppressionReasonsAt(result, site)).toEqual(reasons);
+  });
+
+  it.each(['mapIndex', 'promiseIndex'])(
+    'leaves %s unresolved: a non-array generic is not an indexed container',
+    (caller) => {
+      expect(saveTargets(caller)).toEqual([]);
+    },
+  );
+});
+
+describe('JavaScript indexed receivers with numeric properties and shadowed JSDoc types', () => {
+  const result = useFixture('js-array-index-evidence', {
+    'local-alias.cjs': `class T { save() { return 'T.save'; } nominalOnly() { return true; } }
+class Actual { save() { return 'Actual.save'; } actualOnly() { return true; } }
+function outer() {
+  /** @typedef {Actual} T */
+  /** @param {T[]} xs */
+  function localAlias(xs) { return xs[0].save(); }
+  /** @param {T[]} xs */
+  function uniqueAlias(xs) { return xs[0].actualOnly(); }
+  /** @param {T[]} xs */
+  function rejectedLocal(xs) {
+    // @ts-expect-error The local typedef resolves to Actual.
+    return xs[0].nominalOnly();
+  }
+  try { rejectedLocal([new Actual()]); } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    console.log(error.name);
+  }
+  return [localAlias([new Actual()]), uniqueAlias([new Actual()])];
+}
+/** @param {T[]} xs */
+function sibling(xs) { return xs[0].save(); }
+/** @param {T[]} xs */
+function rejectedSibling(xs) {
+  // @ts-expect-error The sibling refers to the file-level class T.
+  return xs[0].actualOnly();
+}
+try { rejectedSibling([new T()]); } catch (error) {
+  if (!(error instanceof TypeError)) throw error;
+  console.log(error.name);
+}
+console.log(...outer(), sibling([new T()]));
+`,
+    'keys.cjs': `class User { save() { return 'User'; } }
+class Decoy { save() { return 'Decoy'; } }
+/** @param {User[]} xs */
+function index(xs) { return xs[1.0].save(); }
+/** @param {User[]} xs */
+function fraction(xs) { return xs[1.5].save(); }
+/** @param {User[]} xs */
+function upperLimit(xs) { return xs[4294967295].save(); }
+const data = [new User(), new User()];
+for (const key of [1.5, 4294967295]) Object.defineProperty(data, key, { value: new Decoy() });
+console.log(index(data), fraction(data), upperLimit(data), data.length);
+`,
+    'names.cjs': `class T { save() { return 'T'; } nominalOnly() { return true; } }
+class Actual { save() { return 'Actual'; } }
+/** @template U */
+class Array {
+  /** @param {U} item */
+  constructor(item) { this.item = item; }
+  get 0() { return new Actual(); }
+}
+/** @param {Array<T>} xs */
+function localArray(xs) { return xs[0].save(); }
+/** @template {{save(): string}} T @param {T[]} xs */
+function templateArray(xs) { return xs[0].save(); }
+/** @param {T[]} xs */
+function arraySugar(xs) { return xs[0].save(); }
+/** @param {Array<T>} xs */
+function rejectedContainer(xs) {
+  // @ts-expect-error The numeric getter returns Actual.
+  return xs[0].nominalOnly();
+}
+/** @template {{save(): string}} T @param {T[]} xs */
+function rejectedTemplate(xs) {
+  // @ts-expect-error The template constraint does not declare nominalOnly.
+  return xs[0].nominalOnly();
+}
+class Holder {
+  constructor() {
+    /** @type {Array<T>} */
+    this.entries = new Array(new T());
+  }
+  viaField() { return this.entries[0].save(); }
+}
+console.log(localArray(new Array(new T())), templateArray([new Actual()]), arraySugar([new T()]), new Holder().viaField());
+`,
+  });
+
+  it.each([
+    ['index', 'save', ['Method:keys.cjs:User.save#0']],
+    ['fraction', 'save', []],
+    ['upperLimit', 'save', []],
+    ['localArray', 'save', []],
+    ['viaField', 'save', []],
+    ['templateArray', 'save', []],
+    ['arraySugar', 'save', ['Method:names.cjs:T.save#0']],
+    ['localAlias', 'save', []],
+    ['uniqueAlias', 'actualOnly', []],
+    ['rejectedLocal', 'nominalOnly', []],
+    ['rejectedSibling', 'actualOnly', []],
+    ['sibling', 'save', ['Method:local-alias.cjs:T.save#0']],
+    ['rejectedContainer', 'nominalOnly', []],
+    ['rejectedTemplate', 'nominalOnly', []],
+  ] as const)('resolves %s to its evidenced method targets', (caller, method, expected) => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller && edge.target === method)
+      .map((edge) => edge.rel.targetId);
+    expect(targets).toEqual(expected);
+  });
+
+  it.each<readonly [OutcomeSite]>([
+    [['keys.cjs', 6, 31, 'save', 'call']],
+    [['keys.cjs', 8, 33, 'save', 'call']],
+    [['names.cjs', 10, 33, 'save', 'call']],
+    [['names.cjs', 12, 36, 'save', 'call']],
+    [['names.cjs', 18, 9, 'nominalOnly', 'call']],
+    [['names.cjs', 23, 9, 'nominalOnly', 'call']],
+    [['names.cjs', 30, 22, 'save', 'call']],
+    [['local-alias.cjs', 6, 35, 'save', 'call']],
+    [['local-alias.cjs', 8, 36, 'actualOnly', 'call']],
+    [['local-alias.cjs', 12, 11, 'nominalOnly', 'call']],
+  ])('retains the unresolved call at %j', (site) => {
+    expect(suppressionReasonsAt(result(), site)).toEqual(['receiver-unresolved']);
+  });
 });

@@ -72,7 +72,7 @@ interface GraphDefinition {
 }
 
 const defGraphIdMemoKey = (filePath: string, def: GraphDefinition): string =>
-  `${filePath}\0${def.nodeId ?? ''}\0${def.graphPosition?.startLine ?? ''}:${def.graphPosition?.startCol ?? ''}\0${def.type ?? ''}\0${def.qualifiedName ?? ''}\0${def.literalMemberName ?? ''}\0${def.parameterCount ?? ''}\0${(def.parameterTypes ?? []).join(',')}\0${parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses)}\0${def.namespacePrefix ?? ''}\0${(def.templateArguments ?? []).join(',')}\0${templateConstraintsIdTag(def.templateConstraints)}`;
+  `${filePath}\0${def.nodeId ?? ''}\0${def.graphPosition?.startLine ?? ''}:${def.graphPosition?.startCol ?? ''}\0${def.type ?? ''}\0${def.qualifiedName ?? ''}\0${def.literalMemberName ?? ''}\0${def.parameterCount ?? ''}\0${(def.parameterTypes ?? []).join(',')}\0${parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true)}\0${def.namespacePrefix ?? ''}\0${(def.templateArguments ?? []).join(',')}\0${templateConstraintsIdTag(def.templateConstraints)}`;
 
 /**
  * Labels that may legitimately ANCHOR a CALLS/ACCESSES edge as the
@@ -460,15 +460,11 @@ function resolveDefGraphIdUncached(
       const cHit = lookupTagged(templateConstraintsIdTag(def.templateConstraints));
       if (cHit !== undefined) return cHit;
     }
-    if (
-      isOverloadableCallable(def.type) &&
-      def.parameterTypes !== undefined &&
-      def.parameterTypeClasses !== undefined
-    ) {
-      const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses);
+    if (isOverloadableCallable(def.type)) {
+      const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);
       if (shapeTag !== '') {
         const shapeHit = lookupTagged(shapeTag);
-        if (shapeHit !== undefined) return shapeHit;
+        if (shapeHit !== undefined) return shapeHit || undefined;
       }
     }
     // Overload disambiguation: when the def carries parameter types,

@@ -1,3 +1,5 @@
+import { projectAnnotationRoutes } from '../route-extractors/spring-annotation-project.js';
+import { getKotlinParser as annotationParser } from './kotlin/query.js';
 /**
  * Kotlin language provider.
  *
@@ -9,8 +11,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
-import { createClassExtractor } from '../class-extractors/generic.js';
-import { kotlinClassConfig } from '../class-extractors/configs/jvm.js';
+import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { assertCloneable } from '../workers/clone-safety.js';
@@ -50,6 +51,7 @@ import {
   kotlinRuntimeSymbolStrategy,
 } from './kotlin/spring-actuator.js';
 import { extractKotlinSpringRoutes } from '../route-extractors/kotlin-spring.js';
+import { kotlinAnnotationBinder, kotlinAnnotationFacts } from './kotlin/spring-annotation-scope.js';
 import {
   extractKotlinModuleConstants,
   foldKotlinOperands,
@@ -148,6 +150,13 @@ export const kotlinProvider = defineLanguage({
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
+  // Same-package declarations are visible without an import, so no IMPORTS
+  // edge leads the incremental importer walk to a caller whose binding
+  // changes when a package sibling is added, renamed or deleted. Packages are
+  // not tied to directories and a deleted file has no source to name its
+  // package, so the group is the whole language; members are rewritten only
+  // when their graph rows change (incremental/file-row-digests.ts).
+  incrementalResolutionGroup: () => 'workspace',
   readWorkspaceImports: (source) =>
     Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
       name: match[1],
@@ -203,7 +212,8 @@ export const kotlinProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(kotlinConfig),
   methodExtractor: createMethodExtractor(kotlinMethodConfig),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
-  classExtractor: createClassExtractor(kotlinClassConfig),
+  classExtractor: kotlinClassIdentity.classExtractor,
+  resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,
   builtInNames: BUILT_INS,
   externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
   isExternalModuleSpecifier: isKotlinPlatformModule,
@@ -243,7 +253,22 @@ export const kotlinProvider = defineLanguage({
   synthesizeStructureMembers: synthesizeLombokAccessors,
 
   // ── Spring decorator routes + composed path constants (#3130) ──
-  extractDecoratorRoutes: extractKotlinSpringRoutes,
+  extractRouteFacts: (tree, _file, lineOffset) => {
+    const facts = kotlinAnnotationFacts(tree.rootNode, lineOffset);
+    return facts.definitions.length || facts.requests.length ? facts : undefined;
+  },
+  resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {
+    return {
+      routes: extractKotlinSpringRoutes(
+        tree,
+        file,
+        kotlinAnnotationBinder(tree.rootNode, lookup),
+        0,
+      ),
+    };
+  }),
+  extractDecoratorRoutes: (tree, filePath, lineOffset) =>
+    extractKotlinSpringRoutes(tree, filePath, kotlinAnnotationBinder(tree.rootNode), lineOffset),
   extractModuleConstants: extractKotlinModuleConstants,
   foldRoutePathOperands: foldKotlinOperands,
 

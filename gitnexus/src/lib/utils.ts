@@ -198,3 +198,56 @@ export async function mapConcurrent<T, R>(
   }
   return results;
 }
+
+/**
+ * Applies `action` to each item strictly one after another, in order.
+ *
+ * For work that must not overlap: steps sharing one native connection, an
+ * exclusive store, or a byte budget reserved per step. `Promise.all` would
+ * start them together. Items are pulled lazily, so a generator of bounded
+ * blocks is never materialized as a whole.
+ */
+export const inSeries = <T>(
+  items: Iterable<T>,
+  action: (item: T) => Promise<void>,
+): Promise<void> => {
+  // Each step settles a fresh promise and resolves the outer one only at the
+  // end, so no chain of pending promises grows with the number of items.
+  return new Promise<void>((resolve, reject) => {
+    const iterator = items[Symbol.iterator]();
+    // A failed step closes the iterator so a suspended generator runs its
+    // finally blocks. An iterator that threw itself is already done.
+    const close = (): void => {
+      try {
+        iterator.return?.();
+      } catch {
+        // As in for...of, the step's error is reported, not one thrown while
+        // closing; letting it escape would leave an unhandled rejection.
+      }
+    };
+    const fail = (error: unknown): void => {
+      close();
+      reject(error);
+    };
+    const step = (): void => {
+      // Reading done and value can throw too (e.g. getters), like next().
+      let item: T;
+      try {
+        const next = iterator.next();
+        if (next.done) {
+          resolve();
+          return;
+        }
+        item = next.value;
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      // Calling action inside then() turns a synchronous throw into a rejection.
+      Promise.resolve()
+        .then(() => action(item))
+        .then(step, fail);
+    };
+    step();
+  });
+};

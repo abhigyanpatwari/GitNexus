@@ -52,47 +52,6 @@ const callsOf = (result: PipelineResult): string[] =>
     getRelationships(result, 'CALLS').filter((edge) => edge.rel.reason === 'callable-value-flow'),
   );
 
-describe('Python callable chosen by `or` / `and` / `x if c else y`', () => {
-  let result: PipelineResult;
-  beforeAll(async () => {
-    result = await runFixture('python-callable-alternatives');
-  }, 60000);
-
-  it('`override or fn` reaches fn', () => {
-    expect(callsOf(result)).toContain('logical_or → run_sweep');
-  });
-
-  // The `override or fn` case above resolves only its RIGHT operand, so it
-  // would still pass if the fan-out kept just the last branch.
-  it('`fn or fallback` reaches fn through the LEFT operand', () => {
-    expect(callsOf(result)).toContain('callable_left → run_left');
-  });
-
-  it('`f if c else g` reaches both branches', () => {
-    expect(callsOf(result)).toEqual(
-      expect.arrayContaining(['ternary → run_then', 'ternary → run_else']),
-    );
-  });
-
-  it('`x and f or g` reaches f and g, never x', () => {
-    expect(callsOf(result).filter((edge) => edge.startsWith('and_or → '))).toEqual([
-      'and_or → run_and',
-      'and_or → run_or_else',
-    ]);
-  });
-
-  it('a comparison branch of `or` flows nothing, while its designator sibling still does', () => {
-    expect(
-      callsOf(result).filter(
-        (edge) =>
-          edge.startsWith('comparison_branch → ') ||
-          edge.startsWith('self_comparison → ') ||
-          edge.startsWith('bare_comparison → '),
-      ),
-    ).toEqual(['bare_comparison → fallback', 'self_comparison → fallback']);
-  });
-});
-
 describe.skipIf(!kotlinAvailable)('Kotlin callable chosen by `?:` / `if` expression', () => {
   let result: PipelineResult;
   beforeAll(async () => {

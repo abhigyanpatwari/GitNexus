@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringTypes } from '../../../../dist/core/ingestion/route-extractors/spring.js';
+import { extractSpringTypes } from '../../../../dist/core/ingestion/languages/java/spring-routes.js';
 import { resolveInheritedSpringRoutes } from '../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 
@@ -37,11 +37,6 @@ export async function verifyInheritanceBenchmark() {
    */
 
   const BENCH_ENABLED = process.env.GITNEXUS_BENCH === '1';
-  const DIST_WORKER_URL = new URL(
-    '../../../../dist/core/ingestion/workers/parse-worker.js',
-    import.meta.url,
-  );
-
   /** Methods declared per interface (each becomes one inherited route). */
   const METHODS_PER_INTERFACE = 4;
 
@@ -236,9 +231,7 @@ ${impls}
       try {
         writeSpringRepo(dir, pairs);
         const start = Date.now();
-        const result = await runPipelineFromRepo(dir, () => {}, {
-          workerUrlForTest: DIST_WORKER_URL,
-        });
+        const result = await runPipelineFromRepo(dir, () => {});
         const elapsedMs = Date.now() - start;
         let routeNodes = 0;
         result.graph.forEachNode((n) => {

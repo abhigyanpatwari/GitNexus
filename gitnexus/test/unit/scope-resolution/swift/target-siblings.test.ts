@@ -6,7 +6,10 @@ import {
   type TypeRef,
 } from 'gitnexus-shared';
 import { describe, expect, it } from 'vitest';
-import { populateSwiftTargetSiblings } from '../../../../src/core/ingestion/languages/swift/target-siblings.js';
+import {
+  populateSwiftTargetSiblings,
+  swiftModuleFilesOf,
+} from '../../../../src/core/ingestion/languages/swift/target-siblings.js';
 import { mirrorSwiftSiblingTypeBindings } from '../../../../src/core/ingestion/languages/swift/sibling-type-bindings.js';
 import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../../../../src/core/ingestion/scope-resolution/workspace-index.js';
@@ -473,6 +476,20 @@ describe('Swift sibling passes — one shared table per module (#3355)', () => {
     const table = indexes.namespaceFqnBindings.get('swift-module:A')!;
     const bindings = [...table.values()].reduce((n, refs) => n + refs.length, 0);
     expect(bindings).toBe(200);
+  });
+
+  it("shares one file list per module, so a module's files are indexed once", () => {
+    const files = Array.from({ length: 200 }, (_, i) => stub(`Sources/A/F${i}.swift`));
+    const indexes = siblingIndexes(files);
+
+    populateSwiftTargetSiblings(files, indexes, {
+      fileContents: new Map(),
+      resolutionConfig: targets,
+    });
+
+    const lists = files.map((file) => swiftModuleFilesOf(indexes, file.filePath));
+    expect(lists[0]?.[0]).toHaveLength(200);
+    expect(lists.every((list) => list?.length === 1 && list[0] === lists[0]![0])).toBe(true);
   });
 
   it('mirrors sibling type bindings into the shared type table, first declaration wins', () => {

@@ -47,9 +47,15 @@ arguments or attribute receivers. Callable value references do not cover attribu
 arguments (`mod.helper`, `self.method`), collection entries, local aliases,
 parameter defaults or classes passed as callables.
 
-Two lookup limits still omit edges: a global write in another function can block
-readers in the same file, and an imported module variable assigned more than once
-does not resolve. Same-file reads of that reassigned variable still resolve.
+A `global` write in a function or class body names the module variable, so
+same-file reads still resolve, including reads in the writing function. Such a
+write is not assumed to have run: a name that only a `global` write introduces
+stays unresolved. Types inferred from assignments to the name are withheld,
+so receiver calls on it resolve only through a declared annotation.
+
+An imported module variable assigned more than once, including through a
+`global` write, still does not resolve. Same-file reads of that reassigned
+variable still resolve.
 [Value-reference regressions](../../gitnexus/test/integration/resolvers/python-value-references.test.ts)
 cover these limits, scope ownership, shadowing and callable arguments.
 

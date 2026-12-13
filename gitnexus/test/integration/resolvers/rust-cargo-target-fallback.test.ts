@@ -15,6 +15,7 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
         'src/source.rs': 'pub fn actual() {}',
       },
       'demo::wanted::helper',
+      ['Function:src/source.rs:actual'],
     ],
     [
       're-export cycle',
@@ -24,10 +25,11 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
         'src/b.rs': 'pub mod wanted { pub use crate::a::wanted::helper; }',
       },
       'demo::a::wanted::helper',
+      [], // Compiler-negative E0432. The cycle never reaches a declaration.
     ],
   ] as const)(
-    'abstains from an inline %s without exact binding identity',
-    async (_label, sources, imported) => {
+    'resolves only the declarations supplied by an inline %s',
+    async (_label, sources, imported, expected) => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-reexport-abstention-'));
       try {
         writeFixtureRepo(dir, {
@@ -38,8 +40,10 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
         });
         const result = await runPipelineFromRepo(dir, () => {});
         expect(
-          getRelationships(result, 'CALLS').filter((edge) => edge.source === 'caller'),
-        ).toEqual([]);
+          [...result.graph.iterRelationships()]
+            .filter((r) => r.type === 'CALLS' && r.sourceId === 'Function:tests/caller.rs:caller')
+            .map((r) => r.targetId),
+        ).toEqual(expected);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
@@ -71,7 +75,7 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
     },
   );
 
-  it('does not choose a same-file homonym when a named inline import cannot carry exact identity', async () => {
+  it('names the inline declaration even when the file root has a homonym', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-inline-homonym-'));
     try {
       writeFixtureRepo(dir, {
@@ -81,10 +85,10 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       });
       const result = await runPipelineFromRepo(dir, () => {});
       expect(
-        getRelationships(result, 'CALLS').filter(
-          (edge) => edge.source === 'caller' && edge.target === 'helper',
-        ),
-      ).toEqual([]);
+        [...result.graph.iterRelationships()]
+          .filter((r) => r.type === 'CALLS' && r.sourceId === 'Function:tests/caller.rs:caller')
+          .map((r) => r.targetId),
+      ).toEqual(['Function:src/lib.rs:nested.helper']);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

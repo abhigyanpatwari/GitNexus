@@ -1,7 +1,7 @@
-import type { ScopeResolutionIndexes } from '../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { ParsedFile } from 'gitnexus-shared';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import { finalizeScopeModel } from '../../src/core/ingestion/finalize-orchestrator.js';
 import { goScopeResolver } from '../../src/core/ingestion/languages/go/scope-resolver.js';
 import { cppScopeResolver } from '../../src/core/ingestion/languages/cpp/scope-resolver.js';
 import { rustScopeResolver } from '../../src/core/ingestion/languages/rust/scope-resolver.js';
@@ -47,17 +47,6 @@ function parse(resolver: ResolverLike, src: string, path: string): ParsedFile {
   return p;
 }
 
-function makeEmptyIndexes(): ScopeResolutionIndexes {
-  return {
-    bindings: new Map(),
-    bindingAugmentations: new Map(),
-    imports: [],
-    scopeTree: { roots: [] } as any,
-    methodDispatch: new Map(),
-    sccs: [],
-  } as unknown as ScopeResolutionIndexes;
-}
-
 /**
  * A source large enough that a 1ms parse budget reliably times out on the
  * hook's cache-miss re-parse (any parse taking >1ms trips the deadline, which
@@ -96,7 +85,7 @@ func main() {
     // isolated hook-level test does not run, so it would be undefined either way.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateGoRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateGoRangeBindings([badParsed, goodParsed], finalizeScopeModel([]), { fileContents }),
     ).not.toThrow();
   });
 
@@ -121,7 +110,7 @@ void f(std::vector<User>& users) {
     // value depends on earlier pipeline phases not run in this isolated test.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateCppRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateCppRangeBindings([badParsed, goodParsed], finalizeScopeModel([]), { fileContents }),
     ).not.toThrow();
   });
 
@@ -147,7 +136,7 @@ fn main() {
     // value depends on earlier pipeline phases not run in this isolated test.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateRustRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateRustRangeBindings([badParsed, goodParsed], finalizeScopeModel([]), { fileContents }),
     ).not.toThrow();
   });
 
@@ -180,7 +169,7 @@ fn main() {
 
       process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
       expect(() =>
-        populate([badParsed, aParsed, bParsed], makeEmptyIndexes(), { fileContents }),
+        populate([badParsed, aParsed, bParsed], finalizeScopeModel([]), { fileContents }),
       ).not.toThrow();
     },
   );

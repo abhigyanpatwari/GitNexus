@@ -22,7 +22,7 @@
  */
 
 import type { ParameterTypeClass } from './symbol-definition.js';
-import type { Range, ScopeId } from './types.js';
+import type { DefId, Range, ScopeId } from './types.js';
 
 /**
  * What kind of usage this reference represents — the graph-edge kind
@@ -132,7 +132,13 @@ export interface ReferenceSite {
    * Explicit receiver for dotted calls (`user.save()` → `{ name: 'user' }`).
    * Passed through to `Registry.lookup.explicitReceiver`.
    */
-  readonly explicitReceiver?: { readonly name: string };
+  readonly explicitReceiver?: {
+    readonly name: string;
+    /** Exact type of a receiver expression. Null means its value type could not be established. */
+    readonly typeId?: DefId | null;
+    /** False for temporary values that cannot supply an address to a member call. */
+    readonly addressable?: false;
+  };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
   /**
@@ -143,6 +149,24 @@ export interface ReferenceSite {
    * functions (#2437). Only set for `kind === 'value-ref'`.
    */
   readonly propertyKey?: string;
+  /** RHS of the immediately preceding member assignment for a direct JS/TS call. */
+  readonly precedingMemberWrite?: Range;
+  /**
+   * Object a `value-ref` site is assigned onto, when the source names it
+   * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
+   * connects `x.getUser()` only when `x` binds the same declaration, instead
+   * of every function registered under `getUser`. Absent for object literals.
+   */
+  readonly propertyOwner?: {
+    /** An empty name represents a computed owner that cannot be bound. */
+    readonly name: string;
+    /** A standalone assignment directly in a module or function body. */
+    readonly straightLine?: 'standalone' | 'consecutive';
+    /** A loop can revisit an earlier source position in this scope. */
+    readonly loop?: Range;
+    /** The assigned expression names no function. Its site has an empty name and no nameRange. */
+    readonly unknownValue?: true;
+  };
   /**
    * Inferred argument types at the call site, one per argument. An
    * empty-string entry means "unknown" — consumers narrowing overload

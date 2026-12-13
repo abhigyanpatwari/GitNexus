@@ -34,6 +34,26 @@ const collect = async (ids: AsyncIterable<string>) => {
 };
 
 describe('retained legacy source receipts', () => {
+  it('preserves recorded local validation provenance without inventing it for old sources', async () => {
+    const f = await fixture();
+    const old = await recordLegacyEmbeddingSource(f.root, f.input, []);
+    expect(
+      (await readLegacyEmbeddingSource(f.root, old))?.recordedIdentity?.runtimeVersion,
+    ).toBeUndefined();
+    const versioned = await recordLegacyEmbeddingSource(
+      f.root,
+      {
+        ...f.input,
+        recordedIdentity: { ...f.input.recordedIdentity, runtimeVersion: 'cpu-parity-v1' },
+      },
+      [],
+    );
+    expect(versioned).not.toBe(old);
+    expect(
+      (await readLegacyEmbeddingSource(f.root, versioned))?.recordedIdentity?.runtimeVersion,
+    ).toBe('cpu-parity-v1');
+    expect(await fs.readFile(f.source, 'utf8')).toBe('retired database');
+  });
   it('retains the sole legacy fallback through rebases and drops it only after sealing', async () => {
     const f = await fixture();
     const legacy = await recordLegacyEmbeddingSource(f.root, f.input, []);

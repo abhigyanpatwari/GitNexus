@@ -48,6 +48,7 @@ import { assertCloneable } from '../workers/clone-safety.js';
 import { collectPythonCaptureSideChannel } from './python/module-accessors.js';
 import { pythonRenameProvider } from './python/rename.js';
 import { synthesizePythonInstanceFields } from './python/instance-fields.js';
+import { pythonPropertyAccessorId } from './python/arity-metadata.js';
 
 const BUILT_INS: ReadonlySet<string> = new Set([
   'print',
@@ -218,6 +219,17 @@ function normalizePythonStringLiteral(text: string): string | undefined {
   return raw.replace(/\s+/g, ' ');
 }
 
+const pythonClassExtractor = createClassExtractor(pythonClassConfig, {
+  cacheEnclosingScopes: true,
+});
+
+const pythonResolveContainerTypeOwner = (
+  node: SyntaxNode,
+): { readonly name: string; readonly label: NodeLabel } | null => {
+  const owner = pythonClassExtractor.extract(node);
+  return owner === null ? null : { name: owner.qualifiedName, label: owner.type };
+};
+
 export const pythonProvider = defineLanguage({
   id: SupportedLanguages.Python,
   rename: pythonRenameProvider,
@@ -246,9 +258,13 @@ export const pythonProvider = defineLanguage({
   callExtractor: createCallExtractor(pythonCallConfig),
   fieldExtractor: createFieldExtractor(pythonFieldConfig),
   synthesizeStructureMembers: synthesizePythonInstanceFields,
-  methodExtractor: createMethodExtractor(pythonMethodConfig),
+  methodExtractor: createMethodExtractor({
+    ...pythonMethodConfig,
+    extractGraphIdSuffix: pythonPropertyAccessorId,
+  }),
   variableExtractor: createVariableExtractor(pythonVariableConfig),
-  classExtractor: createClassExtractor(pythonClassConfig),
+  classExtractor: pythonClassExtractor,
+  resolveContainerTypeOwner: pythonResolveContainerTypeOwner,
   descriptionExtractor: pythonDescriptionExtractor,
   builtInNames: BUILT_INS,
   isExternalModuleSpecifier: isPythonStdlibModule,

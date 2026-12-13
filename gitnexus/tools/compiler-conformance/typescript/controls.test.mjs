@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import { isFunctionLikeDeclaration, SyntaxKind } from 'typescript/unstable/ast';
@@ -41,6 +42,159 @@ test(
 );
 
 test('CommonJS loader calls match the exports of the compiled modules', checkCommonJsForwarding);
+// A structural function signature cannot identify which implementation was last
+// assigned. Execute tsc's output to obtain the target for each property call.
+for (const extension of ['js', 'ts']) {
+  test(
+    extension + ' assigned property calls match the implementations invoked by Node',
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-assigned-property-'));
+      const out = path.join(dir, 'out');
+      function declare(binding, valueType = 'typeof first | number') {
+        const type = `Record<string, ${valueType}>`;
+        return extension === 'ts' ? `${binding}: ${type}` : `/** @type {${type}} */ ${binding}`;
+      }
+      const orderedLocals = { beforeOverwrite: 'let', beforeVarOverwrite: 'var' };
+      const loopType = '{ marker?: number, run?: typeof first } | undefined';
+      const loopLocal =
+        extension === 'ts' ? `var local: ${loopType}` : `/** @type {${loopType}} */ var local`;
+      try {
+        writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+        writeFileSync(
+          path.join(dir, 'provider.' + extension),
+          `export function first() { return first.name; }
+export function second() { return second.name; }
+${declare('export const api', 'typeof first')} = {};
+api.run = first;
+`,
+        );
+        writeFileSync(
+          path.join(dir, 'use.' + extension),
+          `import { api, first, second } from './provider.js';
+export function crossFile() { return api.run(); }
+${declare('const shared')} = {};
+export function sharedBeforeOverwrite() {
+  const alias = shared;
+  alias.run = first;
+  const observed = alias.run();
+  alias.run = second;
+  return observed;
+}
+export function lastWrite() {
+  ${declare('const local')} = {};
+  local.run = first;
+  local.run = second;
+  return local.run();
+}
+${Object.entries(orderedLocals)
+  .map(
+    ([name, kind]) => `export function ${name}() {
+  ${declare(`${kind} local`)} = {};
+  local.run = first;
+  const observed = local.run();
+  local.run = second;
+  return observed;
+}`,
+  )
+  .join('\n')}
+export function unenteredLoop() {
+  while (local?.run?.()) {
+    ${loopLocal} = {};
+    local.run = first;
+  }
+}
+export function freshLoopObject() {
+  let observed;
+  for (let i = 0; i < 2; i++) {
+    ${loopLocal} = { marker: i };
+    observed = local.run?.();
+    local.run = first;
+  }
+  return observed;
+}
+export function reachableLoopHeader() {
+  let initial = true, observed;
+  while (initial || ((observed = local?.run?.()), false)) {
+    ${loopLocal} = {};
+    local.run = first;
+    initial = false;
+  }
+  return observed;
+}
+export function rebound() {
+  ${declare('let local')} = {};
+  local.run = first;
+  local = {};
+  local.run = second;
+  return local.run();
+}
+export function localShadow() {
+  ${declare('const api')} = {};
+  api.run = second;
+  return api.run();
+}
+export function nonCallable() {
+  ${declare('const local')} = {};
+  local.run = first;
+  local.run = 0;
+  // @ts-expect-error TS2349: the last write is non-callable.
+  return local.run();
+}
+`,
+        );
+        writeFileSync(
+          path.join(dir, 'tsconfig.json'),
+          JSON.stringify({
+            files: ['provider.' + extension, 'use.' + extension],
+            compilerOptions: {
+              module: 'nodenext',
+              target: 'es2022',
+              allowJs: true,
+              checkJs: true,
+              strict: true,
+              noEmitOnError: true,
+              types: [],
+              outDir: out,
+            },
+          }),
+        );
+        const { graph } = await runPipelineFromRepo(dir, () => {});
+        const cli = fileURLToPath(
+          new URL('bin/tsc', import.meta.resolve('typescript/package.json')),
+        );
+        execFileSync(process.execPath, [cli, '--project', dir], { stdio: 'inherit' });
+        const calls = await import(pathToFileURL(path.join(out, 'use.js')).href);
+        const observed = [];
+        for (const edge of graph.iterRelationshipsByType('CALLS')) {
+          const caller = graph.getNode(edge.sourceId).properties;
+          if (caller.filePath !== 'use.' + extension) continue;
+          const target = graph.getNode(edge.targetId).properties;
+          observed.push([caller.name, target.filePath, target.name]);
+        }
+        const expected = [
+          'crossFile',
+          'sharedBeforeOverwrite',
+          'lastWrite',
+          ...Object.keys(orderedLocals),
+          'rebound',
+          'localShadow',
+          'unenteredLoop',
+          'freshLoopObject',
+          'reachableLoopHeader',
+        ]
+          .map((name) => [name, 'provider.' + extension, calls[name]()])
+          .filter(([, , target]) => target !== undefined);
+        assert.throws(() => calls.nonCallable(), TypeError);
+        assert.deepEqual(
+          observed.toSorted(compareStringTuples),
+          expected.toSorted(compareStringTuples),
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+}
 test('the published graph retains the namespace constant read and prunes function-local reads', async () => {
   const key = 'lang-resolution/typescript-namespace-const';
   const project = path.resolve(root, '../..', key);
@@ -170,6 +324,7 @@ test('property access IDs retain direction, endpoints and the complete source ra
     end: '5:2',
   });
   assert.equal(publishedPropertyAccess({ ...edge, reason: 'interface-dispatch' }), undefined);
+  assert.equal(publishedPropertyAccess({ ...edge, reason: 'interface-dispatch-self' }), undefined);
   assert.throws(() => publishedPropertyAccess({ ...edge, reason: 'scope-resolution: write' }));
   assert.throws(() => publishedPropertyAccess({ ...edge, targetId: 'Property:b.ts:D.value' }));
   for (const suffix of ['read:4:10', 'call:4:10:5:2', 'read:4:10:4:10', 'read:4:10:4:2'])

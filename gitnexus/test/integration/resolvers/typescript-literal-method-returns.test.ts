@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { emitTsScopeCaptures } from '../../../src/core/ingestion/languages/typescript/captures.js';
-import { useFixture } from './helpers.js';
+import { getRelationships, useFixture } from './helpers.js';
 
 const owners = [
   'export class User { finish() {} }',
@@ -88,5 +88,77 @@ describe('TypeScript literal method return types', () => {
       );
     }
     expect(calls.filter((edge) => edge.sourceId === 'Function:use.ts:dynamicKey')).toEqual([]);
+  });
+});
+
+describe('grouping parentheses around TypeScript member uses', () => {
+  const source = [
+    'class Service { field = 0; method(value: number) { return value; } }',
+    'export function direct(s: Service) { return s["method"](1); }',
+    'export function grouped(s: Service) { return (s["method"])(1); }',
+    'export function nested(s: Service) { return (((/* receiver */ s[`method`])) )?.(2); }',
+    'export function dot(s: Service) { return ((s.method))(3); }',
+    'export function input(s: Service) { return s.method(((s["field"]))); }',
+    'export function read(s: Service) { return (((s["field"]))); }',
+    'export function assign(s: Service) { s["field"] = 4; }',
+    'export function compound(s: Service) { (((s["field"]))) += 5; }',
+    'export function increment(s: Service) { ++((s.field)); }',
+    'export function dynamic(s: Service, key: "method") { return ((s[key]))(6); }',
+  ].join('\n');
+  const result = useFixture(
+    'ts-grouped-member-uses',
+    { 'use.ts': source },
+    {
+      skipDerivedGraphPhases: true,
+      workerPoolSize: 1,
+    },
+  );
+
+  it('keeps the call, read or write kind under any grouping depth', () => {
+    const refs = emitTsScopeCaptures(source, 'use.ts').flatMap((m) => {
+      const site =
+        m['@reference.call.member'] ?? m['@reference.read.member'] ?? m['@reference.write.member'];
+      return site
+        ? [
+            [
+              site.range.startLine,
+              site.name,
+              m['@reference.name'].text,
+              m['@reference.arity']?.text,
+            ],
+          ]
+        : [];
+    });
+    expect(refs).toEqual([
+      [2, '@reference.call.member', 'method', '1'],
+      [3, '@reference.call.member', 'method', '1'],
+      [4, '@reference.call.member', 'method', '1'],
+      [5, '@reference.call.member', 'method', '1'],
+      [6, '@reference.call.member', 'method', '1'],
+      [6, '@reference.read.member', 'field', undefined],
+      [7, '@reference.read.member', 'field', undefined],
+      [8, '@reference.write.member', 'field', undefined],
+      [9, '@reference.write.member', 'field', undefined],
+      [10, '@reference.write.member', 'field', undefined],
+    ]);
+  });
+
+  it('links each invoked method once without a property read and keeps value accesses', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((e) => e.target === 'method');
+    expect(calls.map((e) => e.source).sort()).toEqual([
+      'direct',
+      'dot',
+      'grouped',
+      'input',
+      'nested',
+    ]);
+    const accesses = getRelationships(result(), 'ACCESSES');
+    expect(accesses.map((e) => [e.source, e.target]).sort()).toEqual([
+      ['assign', 'field'],
+      ['compound', 'field'],
+      ['increment', 'field'],
+      ['input', 'field'],
+      ['read', 'field'],
+    ]);
   });
 });

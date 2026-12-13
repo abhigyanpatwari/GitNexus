@@ -8,7 +8,8 @@
  *  - `true`  — the declaration sits under an `export_statement` (`export
  *              function f`, `export const x`, `export default class`), or the
  *              file names it in an `export { f }` / `export { f as g }` clause
- *              or an `export default f` / `export = f` statement.
+ *              or an `export default f` / `export = f` statement, or wraps a
+ *              local function or class in `export default memo(f)`.
  *  - `false` — an ESM-shaped file (no CommonJS export assignment) that does
  *              neither. The declaration is module-private: `export *` cannot
  *              republish it and it must not be counted as a wildcard provider.
@@ -37,6 +38,7 @@
 import type { Capture, SymbolDefinition } from 'gitnexus-shared';
 import { canonicalModuleExportName, decodeIdentifierEscapes } from './utils/ecmascript-literals.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from './utils/ast-helpers.js';
+import { unwrapComponentWrappers, unwrapTransparentExpression } from './ts-js-hoc-utils.js';
 
 interface LocalExportSpecifier {
   readonly publicName: SyntaxNode;
@@ -63,16 +65,23 @@ export interface EsmExportEvidence {
   readonly commonJs: boolean;
   /** Positive ESM declarations for a mixed file whose package or compiler determines the format. */
   readonly conditionalEsmExports?: ConditionalEsmExports;
-  /** Local published as the default export by `export default <id>` or
-   *  `export { <id> as default }`. */
+  /** Local published as the default export by `export default <id>`,
+   *  `export default wrapper(<id>)` or `export { <id> as default }`. */
   readonly defaultLocal: string | undefined;
+  /** Top-level function or class published as the default only through a
+   *  wrapper call (`export default memo(<id>)`): exported as a runtime value,
+   *  so a type of the same name stays private. */
+  readonly wrappedDefaultLocal?: string;
+  /** The local an aliased default names (`const Wrapped = memo(Card); export
+   *  default Wrapped`): exported, as the default's value, but under no name. */
+  readonly defaultAlias?: string;
 }
 
 /** Read binding patterns, never initializer expressions or property keys. */
 function bindsReceiver(node: SyntaxNode | null, name: string): boolean {
   if (node === null) return false;
   if (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') {
-    return node.text === name;
+    return decodeIdentifierEscapes(node.text) === name;
   }
   if (node.type === 'variable_declarator')
     return bindsReceiver(node.childForFieldName('name'), name);
@@ -98,59 +107,276 @@ function bindsReceiver(node: SyntaxNode | null, name: string): boolean {
   );
 }
 
-/** A locally bound `module`/`exports` is not Node's export receiver. */
-function isExportReceiverShadowed(node: SyntaxNode, name: string): boolean {
+/** Does `node` (a function or class, declared or as an expression) carry the name `name`? */
+function declaresName(node: SyntaxNode, name: string): boolean {
+  return decodeIdentifierEscapes(node.childForFieldName('name')?.text ?? '') === name;
+}
+
+/** Is `node` a `let` / `const` / `var` declaration with a declarator binding `name`? */
+function variableDeclarationBinds(node: SyntaxNode, name: string): boolean {
+  return (
+    (node.type === 'lexical_declaration' || node.type === 'variable_declaration') &&
+    node.namedChildren.some((child) => bindsReceiver(child, name))
+  );
+}
+
+/** `for (let x of …)` binds a new `x`; `for (x of …)` and `for (var x of …)` write the enclosing one. */
+function loopDeclaresBlockBinding(loop: SyntaxNode): boolean {
+  const kind = loop.childForFieldName('kind');
+  return kind !== null && kind.type !== 'var';
+}
+
+/** Does `scope` itself bind `name`: its own expression name, a parameter, a `let` loop variable? */
+function scopeHeaderBinds(scope: SyntaxNode, name: string): boolean {
+  if (
+    ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
+    declaresName(scope, name)
+  )
+    return true;
+  if (
+    bindsReceiver(scope.childForFieldName('parameters'), name) ||
+    bindsReceiver(scope.childForFieldName('parameter'), name)
+  )
+    return true;
+  if (scope.type === 'for_in_statement' || scope.type === 'for_of_statement')
+    return loopDeclaresBlockBinding(scope) && bindsReceiver(scope.childForFieldName('left'), name);
+  if (scope.type !== 'for_statement') return false;
+  const initializer = scope.childForFieldName('initializer');
+  return initializer?.type === 'lexical_declaration' && variableDeclarationBinds(initializer, name);
+}
+
+/** Owners of a body a `var` is hoisted to; any other block leaves it to the enclosing one. */
+const VAR_SCOPE_OWNERS: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'function_expression',
+  'generator_function',
+  'arrow_function',
+  'method_definition',
+  'class_static_block',
+  'internal_module',
+]);
+
+/**
+ * Does `statement` hold a `var` binding `name` outside nested functions:
+ * `var name`, `if (x) var name`, `{ var name }`, `for (var name of …)`?
+ */
+function hoistedVarDeclares(statement: SyntaxNode, name: string): boolean {
+  if (statement.type === 'variable_declaration') return variableDeclarationBinds(statement, name);
+  if (
+    statement.type === 'for_in_statement' &&
+    statement.childForFieldName('kind')?.type === 'var' &&
+    bindsReceiver(statement.childForFieldName('left'), name)
+  )
+    return true;
+  // The control flow a top-level `this` export is read through: none starts a function.
+  return (
+    TOP_LEVEL_THIS_WALK.has(statement.type) &&
+    statement.namedChildren.some((child) => hoistedVarDeclares(child, name))
+  );
+}
+
+/**
+ * Does a statement directly inside a block or the program declare `name`? A
+ * `var` binds in the program or function body it is hoisted to (`varScope`),
+ * never in a nested block.
+ */
+function statementDeclares(statement: SyntaxNode, name: string, varScope: boolean): boolean {
+  const declaration =
+    statement.type === 'export_statement' ? statement.childForFieldName('declaration') : statement;
+  if (declaration === null) return false;
+  if (declaration.type === 'import_statement') {
+    return declaration.namedChildren.some(
+      (child) => child.type === 'import_clause' && bindsReceiver(child, name),
+    );
+  }
+  if (varScope && hoistedVarDeclares(declaration, name)) return true;
+  return (
+    (declaration.type === 'lexical_declaration' && variableDeclarationBinds(declaration, name)) ||
+    (['function_declaration', 'generator_function_declaration', 'class_declaration'].includes(
+      declaration.type,
+    ) &&
+      declaresName(declaration, name))
+  );
+}
+
+/**
+ * A locally bound `module`/`exports` is not Node's export receiver. With
+ * `belowProgram`, only nested scopes count: is `name` at `node` some binding
+ * other than the top-level one?
+ */
+function isExportReceiverShadowed(node: SyntaxNode, name: string, belowProgram = false): boolean {
   for (let scope = node.parent; scope !== null; scope = scope.parent) {
-    if (
-      ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
-      scope.childForFieldName('name')?.text === name
-    )
-      return true;
-    if (
-      bindsReceiver(scope.childForFieldName('parameters'), name) ||
-      bindsReceiver(scope.childForFieldName('parameter'), name)
-    )
-      return true;
-    if (scope.type === 'for_in_statement' || scope.type === 'for_of_statement') {
-      if (bindsReceiver(scope.childForFieldName('left'), name)) return true;
-    }
-    if (scope.type === 'for_statement') {
-      const initializer = scope.childForFieldName('initializer');
-      if (
-        initializer !== null &&
-        (initializer.type === 'lexical_declaration' ||
-          initializer.type === 'variable_declaration') &&
-        initializer.namedChildren.some((child) => bindsReceiver(child, name))
-      )
-        return true;
-    }
+    if (belowProgram && scope.type === 'program') return false;
+    if (scopeHeaderBinds(scope, name)) return true;
     if (scope.type !== 'program' && scope.type !== 'statement_block') continue;
-    for (const statement of scope.namedChildren) {
-      const declaration =
-        statement.type === 'export_statement'
-          ? statement.childForFieldName('declaration')
-          : statement;
-      if (declaration === null) continue;
-      if (
-        declaration.type === 'import_statement' &&
-        declaration.namedChildren.some(
-          (child) => child.type === 'import_clause' && bindsReceiver(child, name),
-        )
-      )
-        return true;
-      if (
-        declaration.type === 'lexical_declaration' ||
-        declaration.type === 'variable_declaration'
-      ) {
-        if (declaration.namedChildren.some((child) => bindsReceiver(child, name))) return true;
-      } else if (
-        ['function_declaration', 'class_declaration'].includes(declaration.type) &&
-        declaration.childForFieldName('name')?.text === name
-      )
-        return true;
-    }
+    const varScope = scope.type === 'program' || VAR_SCOPE_OWNERS.has(scope.parent?.type ?? '');
+    if (scope.namedChildren.some((statement) => statementDeclares(statement, name, varScope)))
+      return true;
   }
   return false;
+}
+
+const CALLABLE_DECLARATIONS: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'class_declaration',
+  'abstract_class_declaration',
+]);
+const CALLABLE_VALUES: ReadonlySet<string> = new Set([
+  'arrow_function',
+  'function_expression',
+  'class',
+]);
+
+/**
+ * Each write and the pattern it writes: `x = …`, `x += …`, `x++`,
+ * `({ x } = …)`, `for (x of …)`, `var x = …`.
+ */
+function writeTargets(root: SyntaxNode): [write: SyntaxNode, target: SyntaxNode | null][] {
+  const targetOf = (field: string) => (write: SyntaxNode) =>
+    [write, write.childForFieldName(field)] as [SyntaxNode, SyntaxNode | null];
+  return [
+    ...root.descendantsOfType('assignment_expression').map(targetOf('left')),
+    ...root.descendantsOfType('augmented_assignment_expression').map(targetOf('left')),
+    ...root.descendantsOfType('update_expression').map(targetOf('argument')),
+    // `for (x of …)` and `for (var x of …)` write x; `for (const x of …)` declares a new one.
+    ...root
+      .descendantsOfType('for_in_statement')
+      .filter((loop) => !loopDeclaresBlockBinding(loop))
+      .map(targetOf('left')),
+    // A `var` with an initializer writes the binding it (re)declares.
+    ...root
+      .descendantsOfType('variable_declarator')
+      .filter(
+        (declarator) =>
+          declarator.parent?.type === 'variable_declaration' &&
+          declarator.childForFieldName('value') !== null,
+      )
+      .map(targetOf('name')),
+  ];
+}
+
+/**
+ * Is the top-level binding `name` written anywhere but by its `declaration`? A
+ * write to a nested binding of the same name (a parameter, a local `let`, a
+ * catch parameter, a function's `var`) is not one.
+ */
+function isReassigned(root: SyntaxNode, name: string, declaration: SyntaxNode): boolean {
+  return writeTargets(root).some(
+    ([write, target]) =>
+      write.id !== declaration.id &&
+      target !== null &&
+      bindsReceiver(unwrapTransparentExpression(target), name) &&
+      !isExportReceiverShadowed(write, name, true),
+  );
+}
+
+/** The top-level function / class declaration or variable declarator binding `name`. */
+function topLevelDeclaration(root: SyntaxNode, name: string): SyntaxNode | undefined {
+  for (const stmt of root.namedChildren) {
+    const declaration =
+      stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
+    if (declaration === null) continue;
+    if (CALLABLE_DECLARATIONS.has(declaration.type)) {
+      if (declaresName(declaration, name)) return declaration;
+    } else if (
+      declaration.type === 'lexical_declaration' ||
+      declaration.type === 'variable_declaration'
+    ) {
+      const declarator = declaration.namedChildren.find((child) => {
+        const binding = child.childForFieldName('name');
+        return binding?.type === 'identifier' && decodeIdentifierEscapes(binding.text) === name;
+      });
+      if (declarator !== undefined) return declarator;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The top-level function or class `name` stands for: one declared directly,
+ * bound to a function or class expression (bare or inside component wrappers:
+ * `const Field = forwardRef((p, r) => …)`), or reached through a local alias
+ * (`const Card = memo(Bar)`, `const Card = Bar` → `Bar`). Any other
+ * initializer (`createStore(() => …)`, `{ … }`, an import) is not a local
+ * component; an alias cycle resolves to nothing.
+ */
+function resolveLocalComponent(
+  root: SyntaxNode,
+  name: string,
+  seen: Set<string> = new Set(),
+): string | undefined {
+  if (seen.has(name)) return undefined;
+  seen.add(name);
+  const declaration = topLevelDeclaration(root, name);
+  // A reassigned binding has no single component: its value at the export is
+  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
+  if (declaration === undefined || isReassigned(root, name, declaration)) return undefined;
+  if (declaration.type !== 'variable_declarator') return name;
+  const value = declaration.childForFieldName('value');
+  const target = value === null ? undefined : unwrapComponentWrappers(value);
+  if (CALLABLE_VALUES.has(target?.type ?? '')) return name;
+  return target?.type === 'identifier'
+    ? resolveLocalComponent(root, decodeIdentifierEscapes(target.text), seen)
+    : undefined;
+}
+
+/**
+ * The top-level function or class a wrapper call exports: `memo(Card)`,
+ * `React.memo(Card, areEqual)`, `memo(forwardRef(Card))` and
+ * `connect(mapState)(Card)` all name `Card`, the first argument unwrapped
+ * through nested component wrappers and local aliases. An inline first
+ * argument is not a name: the synthesized HOC default owns it.
+ */
+function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): string | undefined {
+  const wrapped = unwrapComponentWrappers(call);
+  return wrapped?.type === 'identifier'
+    ? resolveLocalComponent(root, decodeIdentifierEscapes(wrapped.text))
+    : undefined;
+}
+
+/** A local published as the default. `wrapped`: only its runtime value is. */
+interface PublishedDefault {
+  readonly local: string;
+  readonly wrapped: boolean;
+  /** The spelled local when it is an alias of `local`. */
+  readonly alias?: string;
+}
+
+/**
+ * A default naming `name` (`export default Wrapped`, `export { Wrapped as
+ * default }`) publishes the local component it is an alias of
+ * (`const Wrapped = memo(Card)` → `Card`), or else `name` itself.
+ */
+function namedDefault(root: SyntaxNode, name: string): PublishedDefault {
+  const component = resolveLocalComponent(root, name);
+  return component === undefined || component === name
+    ? { local: name, wrapped: false }
+    : { local: component, wrapped: true, alias: name };
+}
+
+/** `f` in `export default f`, `(f)`, `f as T` and TS `export = f`. */
+function exportedIdentifier(value: SyntaxNode): string | undefined {
+  const target = unwrapTransparentExpression(value);
+  return target.type === 'identifier' ? decodeIdentifierEscapes(target.text) : undefined;
+}
+
+/**
+ * The local `export default <value>` publishes: `f` or what it is an alias
+ * of, or the top-level component a wrapper call stands for (`memo(Card)` →
+ * `Card`). Also under `as` / `satisfies` / parentheses.
+ */
+function defaultExportLocal(stmt: SyntaxNode, root: SyntaxNode): PublishedDefault | undefined {
+  const value = stmt.childForFieldName('value');
+  if (value === null || !isDefaultExportStatement(stmt)) return undefined;
+  const target = unwrapTransparentExpression(value);
+  if (target.type === 'call_expression') {
+    const local = wrappedDefaultLocal(target, root);
+    return local === undefined ? undefined : { local, wrapped: true };
+  }
+  const name = exportedIdentifier(target);
+  return name === undefined ? undefined : namedDefault(root, name);
 }
 
 /** Static dot and bracket spellings of the same CommonJS export object. */
@@ -247,6 +473,12 @@ function hasTopLevelThisExportAssignment(stmt: SyntaxNode): boolean {
   return stmt.namedChildren.some(hasTopLevelThisExportAssignment);
 }
 
+/** Type-only declarations: no runtime value a wrapper call could export. */
+const ERASED_DECLARATIONS: ReadonlySet<string> = new Set([
+  'interface_declaration',
+  'type_alias_declaration',
+]);
+
 /** Node types below which a declaration is nested, not module-level. */
 const NESTING_BOUNDARIES: ReadonlySet<string> = new Set([
   'class_body',
@@ -310,7 +542,7 @@ export function collectEsmExportEvidence(
   const namedLocals = new Set<string>();
   let localSpecifiers: Map<string, LocalExportSpecifier[]> | undefined;
   // Every local named as the default; two different ones (invalid input) name none.
-  const defaultLocals = new Set<string>();
+  const defaults: PublishedDefault[] = [];
   // Any CommonJS export surface anywhere in the file — a direct `module.exports
   // = …`, an alias (`const m = module.exports; m.x = …`), an `exports.x` — means
   // "not under `export`" says nothing.
@@ -333,26 +565,32 @@ export function collectEsmExportEvidence(
             }
             entries.push({ publicName, typeOnly });
             if (!typeOnly && canonicalModuleExportName(publicName.text) === 'default')
-              defaultLocals.add(name);
+              defaults.push(namedDefault(root, name));
           }
-        } else if (child.type === 'identifier') {
+        } else {
           // `export default f;` and TS `export = f;`. Only the former names a
           // default: `export =` binds `import X from` only under esModuleInterop.
-          namedLocals.add(decodeIdentifierEscapes(child.text));
-          if (isDefaultExportStatement(stmt))
-            defaultLocals.add(decodeIdentifierEscapes(child.text));
+          const name = exportedIdentifier(child);
+          if (name !== undefined) namedLocals.add(name);
         }
       }
+      const published = defaultExportLocal(stmt, root);
+      if (published !== undefined) defaults.push(published);
     } else if (format !== 'esm' && hasTopLevelThisExportAssignment(stmt)) {
       commonJs = true;
     }
   }
+  const defaultLocals = new Set(defaults.map(({ local }) => local));
   const [defaultLocal] = defaultLocals.size === 1 ? defaultLocals : [];
+  const wrapped = defaults.find(
+    (published) => published.wrapped && published.local === defaultLocal,
+  );
   return {
     namedLocals,
     localSpecifiers,
     commonJs,
     defaultLocal,
+    ...(wrapped && { wrappedDefaultLocal: wrapped.local, defaultAlias: wrapped.alias }),
     ...(commonJs &&
       format !== 'commonjs' && {
         conditionalEsmExports: {
@@ -417,8 +655,11 @@ export function namedEsmPublications(
   evidence: EsmExportEvidence,
   isDefault: boolean,
 ): { namedExports: string[]; typeOnlyExports?: string[] } | undefined {
-  const specifiers = evidence.localSpecifiers?.get(decodeIdentifierEscapes(nameNode.text));
-  if (!isDefault && !specifiers) return undefined;
+  const name = decodeIdentifierEscapes(nameNode.text);
+  const specifiers = evidence.localSpecifiers?.get(name);
+  // An aliased default publishes its value as the default, not its own name.
+  const defaultOnly = isDefault || evidence.defaultAlias === name;
+  if (!defaultOnly && !specifiers) return undefined;
   const names = new Set<string>();
   const erased = new Set<string>();
   for (const { publicName, typeOnly } of specifiers ?? []) {
@@ -430,7 +671,7 @@ export function namedEsmPublications(
   if (hasNamedExportDeclaration(nameNode)) names.add(nameNode.text);
   if (isDefault) erased.delete('default');
   removeValueExports(erased, names);
-  if (!isDefault && erased.size === 0 && names.size === 1 && names.has(nameNode.text))
+  if (!defaultOnly && erased.size === 0 && names.size === 1 && names.has(nameNode.text))
     return undefined;
   return {
     namedExports: [...names],
@@ -498,6 +739,11 @@ export function esmExportVerdict(
   }
   if (underExport) return true;
   if (commonJs) return undefined;
+  if (
+    evidence.wrappedDefaultLocal === decodeIdentifierEscapes(nameNode.text) &&
+    !ERASED_DECLARATIONS.has(nameNode.parent?.type ?? '')
+  )
+    return true;
   return (
     evidence.namedLocals.size > 0 &&
     evidence.namedLocals.has(decodeIdentifierEscapes(nameNode.text))

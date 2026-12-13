@@ -10,7 +10,11 @@ import { getGitRoot } from '../storage/git.js';
 import { requireExclusiveIndexLock, sweepStagingArtifacts } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { getStoragePaths, loadMeta } from '../storage/repo-manager.js';
-import { decideEmbeddingResume } from '../core/embedding-checkpoint.js';
+import {
+  decideEmbeddingResume,
+  embeddingIdentityDiffers,
+  type EmbeddingRunIdentity,
+} from '../core/embedding-checkpoint.js';
 import { EMBEDDING_DIMS, embeddingDimsMismatch } from '../core/lbug/schema.js';
 import { isHttpMode } from '../core/embeddings/http-client.js';
 import {
@@ -23,6 +27,11 @@ import {
   assessLocalEmbeddingRuntime,
   localEmbeddingStackMissingMessage,
 } from '../core/embeddings/runtime-support.js';
+
+const providerLabel = (identity: EmbeddingRunIdentity): string =>
+  identity.runtimeVersion === undefined
+    ? identity.provider
+    : `${identity.provider}, validation ${identity.runtimeVersion}`;
 
 /** Add missing embeddings directly to a healthy index, checkpointing periodically. */
 export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> => {
@@ -87,10 +96,6 @@ export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> =
       const checkpoint = meta.embeddingCheckpoint;
       const decision = decideEmbeddingResume(checkpoint, identity);
       if (decision.action === 'abort') throw new Error(decision.error);
-      const identityDiffers =
-        checkpoint.provider !== identity.provider ||
-        checkpoint.model !== identity.model ||
-        checkpoint.dimensions !== identity.dimensions;
       // `abandon` on a foreign identity drops the pending set only. Existing
       // rows stay; sync would then embed the holes under the new identity and
       // mix vector spaces. Fail closed — rebuild via analyze.
@@ -100,11 +105,11 @@ export const embeddingsSyncCommand = async (inputPath?: string): Promise<void> =
       // `decideEmbeddingResume` returns `abandon` for it BEFORE comparing
       // identity, so the exemption was the only thing standing between a
       // foreign identity and a silently mixed table.
-      if (identityDiffers) {
+      if (embeddingIdentityDiffers(checkpoint, identity)) {
         throw new Error(
           `Cannot sync embeddings: the index checkpoint was written by ${checkpoint.model} ` +
-            `(${checkpoint.provider}) at ${checkpoint.dimensions} dimensions, but this run ` +
-            `resolves ${identity.model} (${identity.provider}) at ${identity.dimensions}. ` +
+            `(${providerLabel(checkpoint)}) at ${checkpoint.dimensions} dimensions, but this run ` +
+            `resolves ${identity.model} (${providerLabel(identity)}) at ${identity.dimensions}. ` +
             'Run `gitnexus analyze --embeddings --force` to rebuild under the new identity.',
         );
       }

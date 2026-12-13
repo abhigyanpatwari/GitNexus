@@ -24,16 +24,9 @@
     ]
   },
   {
-    "name": "@RequestLine with @RequestMapping prefix fallback",
+    "name": "rejects a type-level MVC mapping on a Feign client using RequestLine",
     "project": "-requestline-with-requestmapping-prefix-fallback",
-    "expected": [
-      {
-        "role": "consumer",
-        "contractId": "http::GET::/orders/{param}",
-        "framework": "openfeign",
-        "confidence": 0.75
-      }
-    ]
+    "expected": []
   },
   {
     "name": "named @RequestLine(value=...)",
@@ -90,6 +83,30 @@
       {
         "role": "provider",
         "contractId": "http::GET::/warehouses/{param}/stock",
+        "framework": "spring",
+        "confidence": 0.8
+      }
+    ]
+  },
+  {
+    "name": "an enum controller serves no route, a class controller does",
+    "project": "enum-controller-serves-nothing",
+    "expected": [
+      {
+        "role": "provider",
+        "contractId": "http::GET::/c/ok",
+        "framework": "spring",
+        "confidence": 0.8
+      }
+    ]
+  },
+  {
+    "name": "a record and a data class controller inherit the route of a mapped interface",
+    "project": "record-controller-inherits-interface-route",
+    "expected": [
+      {
+        "role": "provider",
+        "contractId": "http::GET::/api/v1/items",
         "framework": "spring",
         "confidence": 0.8
       }

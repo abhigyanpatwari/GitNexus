@@ -7,8 +7,34 @@ type Node = Parser.SyntaxNode;
 export interface LexicalBindings {
   ownership(node: Node, name?: string, atUse?: boolean): NameClaimResult | undefined;
   bindingId(node: Node, name?: string, atUse?: boolean): string | undefined;
+  /** Whether a use runs before the `let`, `const` or `class` declaration of the name (it throws). */
+  inDeadZone(node: Node, name?: string): boolean;
   isGlobal(node: Node, name: string): boolean;
   ambiguous(bindingId: string): boolean;
+}
+
+// The pipeline builds this scope view before extracting decorators. A standalone
+// AST consumer can request the same value-name claims without a ParsedFile.
+const ownersByTree = new WeakMap<Parser.Tree, LexicalBindings['ownership'] | null>();
+
+/** Whether a bare value reference reaches a declaration or import in the module. */
+export function isModuleValueBinding(
+  reference: Node,
+  filePath: string,
+  standaloneOwnership: (tree: Parser.Tree, filePath: string) => LexicalBindings['ownership'],
+): boolean {
+  const tree = reference.tree;
+  let ownership = ownersByTree.get(tree);
+  if (ownership === undefined) {
+    try {
+      ownership = standaloneOwnership(tree, filePath);
+    } catch {
+      // An incomplete scope tree cannot establish the identity of this value.
+      ownersByTree.set(tree, null);
+      return false;
+    }
+  }
+  return ownership?.(reference, reference.text, true)?.scope?.kind === 'Module';
 }
 
 /** Callable boundaries: the TypeScript function scopes, which cover JavaScript's. */
@@ -217,17 +243,51 @@ export function createLexicalBindings(
     cached.set(key, owner);
     return owner;
   };
+  type Claim = NameClaimResult['claims'][number];
+  const becomesAvailableAfter = (claim: Claim, start: Parser.Point) =>
+    claim.availableFrom !== undefined &&
+    (claim.availableFrom.startLine > start.row + 1 + lineOffset ||
+      (claim.availableFrom.startLine === start.row + 1 + lineOffset &&
+        claim.availableFrom.startCol > start.column));
   // A future claim or an explicit blocked claim is a TDZ/availability barrier.
   const blockedBefore = (claims: NameClaimResult['claims'], start: Parser.Point) =>
     claims.some(
       (claim) =>
         claim.kind === 'blocked' ||
-        (claim.kind === 'binding' &&
-          claim.availableFrom &&
-          (claim.availableFrom.startLine > start.row + 1 + lineOffset ||
-            (claim.availableFrom.startLine === start.row + 1 + lineOffset &&
-              claim.availableFrom.startCol > start.column))),
+        (claim.kind === 'binding' && becomesAvailableAfter(claim, start)),
     );
+  // What a read of a name before its declaration runs does depends on the declaration. A `var`
+  // reads `undefined`, and a `const enum` is inlined or throws by compiler settings (`isolatedModules`,
+  // `preserveConstEnums`) the tool does not read; an ambient `declare` emits nothing and the runtime
+  // may supply the name: for these the read cannot be said to throw. `let`, `const` and `class` throw
+  // a ReferenceError, and a regular `enum` or `namespace` (a `var` its function fills) a TypeError.
+  const readCannotBeSaidToThrow = ({ range }: Claim) => {
+    const start = { row: range.startLine - 1 - lineOffset, column: range.startCol };
+    const end = { row: range.endLine - 1 - lineOffset, column: range.endCol };
+    let declaration = rootNode.descendantForPosition(start, end);
+    if (declaration.type === 'export_statement')
+      declaration = declaration.childForFieldName('declaration') ?? declaration;
+    if (
+      declaration.type === 'ambient_declaration' ||
+      declaration.parent?.type === 'ambient_declaration'
+    )
+      return true;
+    if (declaration.type === 'enum_declaration')
+      return declaration.children.some((child) => child.type === 'const');
+    return declaration.type === 'variable_declaration';
+  };
+  const inDeadZone: LexicalBindings['inDeadZone'] = (node, name = node.text) => {
+    const owner = ownership(node, name, true);
+    return (
+      owner?.status === 'blocked' &&
+      owner.claims.some(
+        (claim) =>
+          claim.kind === 'binding' &&
+          becomesAvailableAfter(claim, node.startPosition) &&
+          !readCannotBeSaidToThrow(claim),
+      )
+    );
+  };
   const bindingId: LexicalBindings['bindingId'] = (node, name = node.text, atUse = false) => {
     const owner = ownership(node, name, atUse);
     // Imports and untyped parameters can have no BindingRef. A future claim or
@@ -270,9 +330,11 @@ export function createLexicalBindings(
       if (id && (parameterNames.has(declaration.text) || uses.has(id))) ambiguous.add(id);
     }
   }
+  ownersByTree.set(rootNode.tree, ownership);
   return {
     ownership,
     bindingId,
+    inDeadZone,
     isGlobal: (node, name) => ownership(node, name)?.status === 'absent',
     ambiguous: (id) => ambiguous.has(id),
   };

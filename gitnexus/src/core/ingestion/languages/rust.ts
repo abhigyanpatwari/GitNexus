@@ -14,6 +14,7 @@ import type { NodeLabel } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { rustClassConfig } from '../class-extractors/configs/rust.js';
 import { defineLanguage } from '../language-provider.js';
+import { assertCloneable } from '../workers/clone-safety.js';
 import { createLeadingDocDescriptionExtractor, type SyntaxNode } from '../utils/ast-helpers.js';
 import { typeConfig as rustConfig } from '../type-extractors/rust.js';
 import { rustExportChecker } from '../export-detection.js';
@@ -30,6 +31,7 @@ import { rustCallConfig } from '../call-extractors/configs/rust.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
 import {
   emitRustScopeCaptures,
+  collectRustCaptureSideChannel,
   rustArityCompatibility,
   rustBindingScopeFor,
   rustImportOwningScope,
@@ -163,7 +165,9 @@ export const rustProvider = defineLanguage({
       patterns: ['#[tokio::main]', '#[tokio::test]'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: RUST_QUERIES,
+  treeSitterQueries:
+    RUST_QUERIES +
+    `\n(enum_variant name: (identifier) @name body: (ordered_field_declaration_list)) @definition.constructor\n`,
   typeConfig: rustConfig,
   exportChecker: rustExportChecker,
   mroStrategy: 'qualified-syntax',
@@ -185,6 +189,7 @@ export const rustProvider = defineLanguage({
   builtInNames: BUILT_INS,
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitRustScopeCaptures,
+  collectCaptureSideChannel: (filePath) => assertCloneable(collectRustCaptureSideChannel(filePath)),
   cfgVisitor: createRustCfgVisitor(),
   interpretImport: interpretRustImport,
   // `use` is a compile-time path alias, not a statement that runs. Writing one

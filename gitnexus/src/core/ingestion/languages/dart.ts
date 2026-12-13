@@ -46,6 +46,7 @@ import {
   dartArityCompatibility,
 } from './dart/index.js';
 import { DART_BUILT_INS } from './dart/built-ins.js';
+import { findFunctionBody } from './dart/captures.js';
 import { collectDartCaptureSideChannel } from './dart/language-version.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 
@@ -81,6 +82,23 @@ const dartEnclosingFunctionFinder = (
   const funcName = target.childForFieldName?.('name')?.text ?? null;
   return funcName ? { funcName, label } : null;
 };
+
+/** Local function bodies can be the last child of several grammar wrappers. */
+function hasFollowingCodeOnLine(body: SyntaxNode): boolean {
+  const row = body.endPosition.row;
+  let current: SyntaxNode | null = body;
+  while (current?.endPosition.row === row) {
+    const next: SyntaxNode | null = current.nextNamedSibling;
+    if (next === null) {
+      current = current.parent;
+      continue;
+    }
+    if (next.startPosition.row !== row) return false;
+    if (!next.isExtra) return true;
+    current = next;
+  }
+  return false;
+}
 
 export const dartProvider = defineLanguage({
   rename: dartRenameProvider,
@@ -128,6 +146,17 @@ export const dartProvider = defineLanguage({
   callExtractor: createCallExtractor(dartCallConfig),
   fieldExtractor: createFieldExtractor(dartFieldConfig),
   methodExtractor: createMethodExtractor(dartMethodConfig),
+  definitionEndPosition: (node, label) => {
+    if (
+      (label === 'Function' && node.type === 'function_signature') ||
+      (label === 'Method' && node.type === 'method_signature')
+    ) {
+      const body = findFunctionBody(node);
+      if (!body || !hasFollowingCodeOnLine(body)) return body?.endPosition;
+      return { ...body.endPosition, sharedLineSource: [node.startIndex, body.endIndex] as const };
+    }
+    return undefined;
+  },
   variableExtractor: createVariableExtractor(dartVariableConfig),
   classExtractor: createClassExtractor(dartClassConfig),
   // ── Dartdoc (`///`) → description (issue #2270) ──

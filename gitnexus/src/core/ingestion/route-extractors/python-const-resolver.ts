@@ -24,6 +24,8 @@
 import { extractStringContent, type SyntaxNode } from '../utils/ast-helpers.js';
 import type Parser from 'tree-sitter';
 import {
+  dirOf,
+  normalizePosix,
   resolveConstant as foldConstant,
   resolveOperands as foldOperands,
   type ImportResolver,
@@ -40,26 +42,6 @@ export type {
   Operand,
   RepoConstants,
 } from './constant-resolver.js';
-
-function dirOf(fileKey: string): string {
-  const slash = fileKey.lastIndexOf('/');
-  return slash >= 0 ? fileKey.slice(0, slash) : '';
-}
-
-/** Collapse `a/b/../c` and `./` segments in a POSIX-ish path. */
-function normalizePosix(path: string): string {
-  const out: string[] = [];
-  for (const seg of path.split('/')) {
-    if (seg === '' || seg === '.') continue;
-    if (seg === '..') {
-      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
-      else out.push('..');
-    } else {
-      out.push(seg);
-    }
-  }
-  return out.join('/');
-}
 
 /**
  * The Python {@link ImportResolver}: map an import specifier to the unique file

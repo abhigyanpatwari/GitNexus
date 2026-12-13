@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
@@ -470,11 +471,11 @@ export class GrpcExtractor implements ContractExtractor {
 
     const parser = new Parser();
     const releaseTrees = createTreeReleaser();
-    for (const rel of sourceFiles) {
+    await inSeries(sourceFiles, async (rel) => {
       const plugin = getPluginForFile(rel);
-      if (!plugin) continue;
+      if (!plugin) return;
       const content = readSafe(repoPath, rel);
-      if (!content) continue;
+      if (!content) return;
       let detections: GrpcDetection[] = [];
       // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
       await releaseTrees();
@@ -483,13 +484,13 @@ export class GrpcExtractor implements ContractExtractor {
         const tree = parseSourceSafe(parser, content);
         detections = plugin.scan(tree);
       } catch {
-        continue;
+        return;
       }
       for (const d of detections) {
         const contract = this.detectionToContract(d, rel, protoMap, javaPackageMap);
         if (contract) out.push(contract);
       }
-    }
+    });
 
     return this.dedupe(out);
   }

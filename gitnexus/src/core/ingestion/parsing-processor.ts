@@ -1,4 +1,5 @@
 import type { FetchWrapperCall, FetchWrapperReexport } from './route-extractors/fetch-wrapper.js';
+import type { FetchUrlConstant } from './route-extractors/fetch-url-base.js';
 import type { NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 import type { SymbolTableWriter } from './model/index.js';
@@ -40,6 +41,7 @@ export interface WorkerExtractedData {
   fetchWrapperDefs: FetchWrapperDef[];
   fetchWrapperCalls: FetchWrapperCall[];
   fetchWrapperReexports: FetchWrapperReexport[];
+  fetchUrlConstants: FetchUrlConstant[];
   decoratorRoutes: ExtractedDecoratorRoute[];
   routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
   routerIncludes: ExtractedRouterInclude[];
@@ -197,6 +199,7 @@ export const mergeChunkResults = (
   const allFetchWrapperDefs: FetchWrapperDef[] = [];
   const allFetchWrapperCalls: FetchWrapperCall[] = [];
   const allFetchWrapperReexports: FetchWrapperReexport[] = [];
+  const allFetchUrlConstants: FetchUrlConstant[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
   const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
   const allRouterIncludes: ExtractedRouterInclude[] = [];
@@ -273,6 +276,7 @@ export const mergeChunkResults = (
     for (const item of result.fetchWrapperDefs ?? []) allFetchWrapperDefs.push(item);
     for (const item of result.fetchWrapperCalls ?? []) allFetchWrapperCalls.push(item);
     for (const item of result.fetchWrapperReexports ?? []) allFetchWrapperReexports.push(item);
+    for (const item of result.fetchUrlConstants ?? []) allFetchUrlConstants.push(item);
     for (const item of result.routeFacts ?? []) allRouteFacts.push(item);
     for (const item of result.decoratorRoutes) allDecoratorRoutes.push(item);
     for (const item of result.routerIncludes ?? []) allRouterIncludes.push(item);
@@ -312,6 +316,7 @@ export const mergeChunkResults = (
     fetchWrapperDefs: byFilePath(allFetchWrapperDefs),
     fetchWrapperCalls: byFilePath(allFetchWrapperCalls),
     fetchWrapperReexports: byFilePath(allFetchWrapperReexports),
+    fetchUrlConstants: byFilePath(allFetchUrlConstants),
     decoratorRoutes,
     routeFacts,
     routerIncludes: byFilePath(allRouterIncludes),

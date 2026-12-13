@@ -24,6 +24,7 @@ import { deriveEmbeddingCap } from './embedding-mode.js';
 import { embeddingProgressFromState, type EmbeddingJobProgress } from './analysis-progress.js';
 import { ANALYZER_RUNNER_IDENTITY_SCHEMA_VERSION } from './analyzer-identity.js';
 import { resolveGraphPath } from '../storage/shared-store.js';
+import { embeddingIdentityDiffers } from './embedding-checkpoint.js';
 
 export function canPromoteLegacyGraph(metadata: RepoMeta): boolean {
   return (
@@ -199,13 +200,9 @@ export async function runAnalysisEmbeddingPhase(
       throw new Error('The checkpoint references staged embeddings; run gitnexus analyze first.');
     const decision = decideEmbeddingResume(checkpoint, identity);
     if (decision.action === 'abort') throw new Error(decision.error);
-    if (
-      checkpoint.provider !== identity.provider ||
-      checkpoint.model !== identity.model ||
-      checkpoint.dimensions !== identity.dimensions
-    )
+    if (embeddingIdentityDiffers(checkpoint, identity))
       throw new Error(
-        'The embedding checkpoint has a different provider, model or width; run gitnexus analyze --embeddings --force.',
+        'The embedding checkpoint has a different provider, model, width or local runtime validation; run gitnexus analyze --embeddings --force.',
       );
     callbacks.onLog?.(decision.log);
   }

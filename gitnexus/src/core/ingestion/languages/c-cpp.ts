@@ -1,3 +1,11 @@
+import { declaredCppMethodObject } from './cpp/captures.js';
+import { cppReceiverQualifier } from './cpp/implicit-object.js';
+import {
+  findCppFunctionDeclarator,
+  resolveCppDetachedOwnerName,
+  unwrapCppQualifiedNameNode,
+  conversionDeclaratorName,
+} from './cpp/detached-member-owner.js';
 import { cppRenameProvider } from './cpp/rename.js';
 import { cRenameProvider } from './c/rename.js';
 /**
@@ -198,37 +206,7 @@ const cCppExtractFunctionName = (
   let label: NodeLabel = 'Function';
 
   // C/C++: function_definition -> [pointer_declarator ->] function_declarator -> qualified_identifier/identifier
-  // Unwrap pointer_declarator / reference_declarator wrappers to reach function_declarator
-  let declarator = node.childForFieldName?.('declarator');
-  if (!declarator) {
-    for (let i = 0; i < node.childCount; i++) {
-      const c = node.child(i);
-      if (c?.type === 'function_declarator') {
-        declarator = c;
-        break;
-      }
-    }
-  }
-  while (
-    declarator &&
-    (declarator.type === 'pointer_declarator' || declarator.type === 'reference_declarator')
-  ) {
-    let nextDeclarator = declarator.childForFieldName?.('declarator');
-    if (!nextDeclarator) {
-      for (let i = 0; i < declarator.childCount; i++) {
-        const c = declarator.child(i);
-        if (
-          c?.type === 'function_declarator' ||
-          c?.type === 'pointer_declarator' ||
-          c?.type === 'reference_declarator'
-        ) {
-          nextDeclarator = c;
-          break;
-        }
-      }
-    }
-    declarator = nextDeclarator;
-  }
+  const declarator = findCppFunctionDeclarator(node);
   if (declarator) {
     let innerDeclarator = declarator.childForFieldName?.('declarator');
     if (!innerDeclarator) {
@@ -248,16 +226,7 @@ const cCppExtractFunctionName = (
     }
 
     if (innerDeclarator?.type === 'qualified_identifier') {
-      let nameNode = innerDeclarator.childForFieldName?.('name');
-      if (!nameNode) {
-        for (let i = 0; i < innerDeclarator.childCount; i++) {
-          const c = innerDeclarator.child(i);
-          if (c?.type === 'identifier' || c?.type === 'operator_name') {
-            nameNode = c;
-            break;
-          }
-        }
-      }
+      const nameNode = unwrapCppQualifiedNameNode(innerDeclarator);
       if (nameNode?.text) {
         funcName = nameNode.text;
         label = 'Method';
@@ -280,16 +249,7 @@ const cCppExtractFunctionName = (
         }
       }
       if (nestedId?.type === 'qualified_identifier') {
-        let nameNode = nestedId.childForFieldName?.('name');
-        if (!nameNode) {
-          for (let i = 0; i < nestedId.childCount; i++) {
-            const c = nestedId.child(i);
-            if (c?.type === 'identifier' || c?.type === 'operator_name') {
-              nameNode = c;
-              break;
-            }
-          }
-        }
+        const nameNode = unwrapCppQualifiedNameNode(nestedId);
         if (nameNode?.text) {
           funcName = nameNode.text;
           label = 'Method';
@@ -442,6 +402,7 @@ export const cProvider = defineLanguage({
 
 export const cppProvider = defineLanguage({
   overloadsFreeFunctions: true,
+  receiverQualifier: (node) => cppReceiverQualifier(declaredCppMethodObject(node)),
   rename: cppRenameProvider,
   id: SupportedLanguages.CPlusPlus,
   // CUDA files route through tree-sitter-cpp as a conservative C++-subset parser:
@@ -486,6 +447,7 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: CPP_QUERIES,
+  declaratorName: conversionDeclaratorName,
   preprocessSource: stripUeMacros,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,
@@ -496,6 +458,7 @@ export const cppProvider = defineLanguage({
     ...cppMethodConfig,
     extractFunctionName: cCppExtractFunctionName,
   }),
+  resolveDetachedOwnerName: resolveCppDetachedOwnerName,
   variableExtractor: createVariableExtractor(cppVariableConfig),
   classExtractor: cppClassExtractor,
   // ── Doxygen doc comment → description (issue #2270) ──

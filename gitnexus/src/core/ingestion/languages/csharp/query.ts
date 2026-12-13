@@ -4,7 +4,7 @@
  * Captures the structural skeleton the generic scope-resolution
  * pipeline consumes: scopes (module/namespace/class/function),
  * declarations (class-likes, method-likes, properties, variables,
- * local functions), imports (using directives), type bindings
+ * local functions), imports (using directives and extern aliases), type bindings
  * (parameter annotations, variable annotations, constructor
  * inference), and references (call sites, member writes).
  *
@@ -20,7 +20,9 @@
  *     handled at the graph-bridge layer via the qualified-name key.
  *   - `using X = Y;` aliases and `using static X;` are interpreted in
  *     `interpret.ts` via the `@import.*` captures. All three using
- *     flavors share the same anchor (`@import.statement`).
+ *     flavors share the same anchor (`@import.statement`). So does
+ *     `extern alias X;`, which also carries `@import.external-alias`
+ *     and names a compiler reference alias instead of a namespace.
  *   - Explicit interface implementations (`void IFoo.Bar() { }`)
  *     expose the qualified name via the existing `@declaration.name`
  *     — the extractor's `csharpMethodConfig.extractQualifiedName`
@@ -148,6 +150,7 @@ const CSHARP_SCOPE_QUERY = `
 
 ;; Imports — single anchor per directive; interpretCsharpImport classifies
 (using_directive) @import.statement
+(extern_alias_directive name: (identifier) @import.external-alias) @import.statement
 
 ;; Type bindings — parameter annotations: \`void F(User u)\`
 (parameter

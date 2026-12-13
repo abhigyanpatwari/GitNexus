@@ -22,6 +22,7 @@ import path from 'node:path';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
+import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 import { withTestLbugDB, type IndexedDBHandle } from '../helpers/test-indexed-db.js';
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
@@ -164,6 +165,7 @@ withTestLbugDB(
         ...meta,
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         crossLanguageProperties: [{ name: 'wickRatio', languages: ['typescript'] }],
       } as never);
       expect(fs.existsSync(metaDir)).toBe(true);

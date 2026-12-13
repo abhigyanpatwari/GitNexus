@@ -28,38 +28,34 @@ export function interpretRustImport(captures: CaptureMatch): ParsedImport | null
   const alias = captures['@import.alias']?.text;
   if (kind === undefined || source === undefined) return null;
 
-  if (kind === 'wildcard') return { kind: 'wildcard', targetRaw: source };
-  if (kind === 'namespace') {
-    if (name === undefined) return null;
-    return { kind: 'namespace', localName: name, importedName: name, targetRaw: source };
+  // The parser marks a module-level use with the boundary it can publish to.
+  // Function-local imports bind locally and do not enter a module's export closure.
+  const restriction = captures['@import.restricted-visibility']?.text;
+  if (kind === 'wildcard') {
+    if (captures['@import.reexport'] !== undefined) return { kind: 'wildcard', targetRaw: source };
+    if (restriction !== undefined)
+      return { kind: 'wildcard', targetRaw: source, restrictedVisibility: restriction };
+    return { kind: 'wildcard', targetRaw: source, reexportsName: false };
   }
-  if (kind === 'reexport') {
-    if (name === undefined) return null;
-    const originalName = captures['@import.original-name']?.text;
-    return {
-      kind: 'reexport',
-      localName: alias ?? name,
-      importedName: originalName ?? name,
-      targetRaw: source,
-    };
-  }
-  // kind === 'named'
   if (name === undefined) return null;
-  const originalName = captures['@import.original-name']?.text;
-  if (alias !== undefined)
+  const visibility =
+    restriction === undefined ? {} : { restrictedVisibility: restriction, reexportsName: true };
+  if (kind === 'namespace')
     return {
-      kind: 'alias',
-      localName: alias,
-      importedName: originalName ?? name,
-      alias,
+      kind: 'namespace',
+      localName: name,
+      importedName: name,
       targetRaw: source,
+      ...visibility,
     };
-  return {
-    kind: 'named',
-    localName: name,
-    importedName: originalName ?? name,
+  const base = {
+    localName: alias ?? name,
+    importedName: captures['@import.original-name']?.text ?? name,
     targetRaw: source,
+    ...visibility,
   };
+  if (kind === 'reexport') return { ...base, kind: 'reexport' };
+  return alias === undefined ? { ...base, kind: 'named' } : { ...base, kind: 'alias', alias };
 }
 
 // ─── interpretTypeBinding ─────────────────────────────────────────────────
@@ -76,8 +72,14 @@ export function interpretRustTypeBinding(captures: CaptureMatch): ParsedTypeBind
     source = 'self';
     normalizedType = normalizeRustTypeName(type);
   } else if (captures['@type-binding.constructor'] !== undefined) {
-    source = 'constructor-inferred';
-    normalizedType = normalizeRustTypeName(type);
+    // A struct literal names its struct by a TYPE path; a fn of that name is
+    // another namespace and must not type the binding.
+    return {
+      boundName: name,
+      rawTypeName: normalizeRustTypeName(type),
+      source: 'constructor-inferred',
+      lookupPurpose: 'type',
+    };
   } else if (captures['@type-binding.call-return'] !== undefined) {
     if (ENUM_VARIANT_NAMES.has(type)) return null;
     source = 'constructor-inferred';

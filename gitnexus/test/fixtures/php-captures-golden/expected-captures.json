@@ -72,12 +72,12 @@
     "digest": "98a1f7f498c0b8298f6ca23ace99f9a767b6b0ca402c9ed881b114ce64098eab"
   },
   "php-app/app/Traits/HasTimestamps.php": {
-    "captureGroups": 11,
-    "digest": "d114ed0515e28b83b72ead59ab33114ade0b4fc9ac417ce3bd56acab4046371d"
+    "captureGroups": 12,
+    "digest": "e1a1ec18660d797afd3ba3ba78642ead791d8fd7a099f3988bc47fd97f8bb054"
   },
   "php-app/app/Traits/SoftDeletes.php": {
-    "captureGroups": 15,
-    "digest": "0a697e33e1c98fd092918fb96d72f3fbd0d3c56158c74fe166976fd4f6a5b676"
+    "captureGroups": 17,
+    "digest": "b31f571d1b8c2ebc13a3a3bce1d2dac6f9fefb0f8c01f4fa0727d68830698971"
   },
   "php-assignment-chain/app/Models/Repo.php": {
     "captureGroups": 7,
@@ -388,8 +388,8 @@
     "digest": "9e8891046e8311bcc07fd1f726e8f28dac37c2c2a6e28ed08b780ff475dbe60a"
   },
   "php-parent-vs-trait/app/Auditable.php": {
-    "captureGroups": 7,
-    "digest": "e11a6f4e2e3eaac87cf26fe038d370672525ab4d2925125e9494eb0e275cc19c"
+    "captureGroups": 8,
+    "digest": "b7e33646529a0c6c6f446e51e460dae30d4bd66f94bffc5d682ae9b684b077b2"
   },
   "php-parent-vs-trait/app/Base.php": {
     "captureGroups": 7,
@@ -544,16 +544,16 @@
     "digest": "19b4d42452d84a4da0d1f05a03880561cee4d77ae0efd382351933875787ad96"
   },
   "php-transitive-traits/app/Traits/TraitA.php": {
-    "captureGroups": 8,
-    "digest": "485735b607fbe569527952fe697b33723626de3e974807e0bd9d84f63b789f65"
+    "captureGroups": 9,
+    "digest": "bbda88b70bae4447a0aefa208a30894ea456c662e8acbec620ba5fcff111ca85"
   },
   "php-transitive-traits/app/Traits/TraitB.php": {
-    "captureGroups": 8,
-    "digest": "ad387364baf5195af56688cf53956d40b4da193bad28a37b148963fbea68cbea"
+    "captureGroups": 9,
+    "digest": "445e37601cff0e7331d876e5400f796358f216674ad683a6345b23091ff67640"
   },
   "php-transitive-traits/app/Traits/TraitC.php": {
-    "captureGroups": 7,
-    "digest": "9d55a120a79ead7605f2e05c80b36615c228acd5cf83db5417a5efe4c9ed9e7f"
+    "captureGroups": 8,
+    "digest": "46604ff04a8ae0322795d97e3d3fc670a9d2e1ba75e6a1b1933f75b4fe8f3f08"
   },
   "php-typed-properties/app/Models/UserRepo.php": {
     "captureGroups": 12,

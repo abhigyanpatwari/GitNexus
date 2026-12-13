@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { assertionEvidence } from '../../../tools/scenario-map/consolidation/assertions.js';
 import {
@@ -307,6 +307,30 @@ it('runs the pinned external clone engine on renamed and partial fixture functio
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// POSIX only: creating a directory symlink on Windows needs elevated rights.
+it.skipIf(process.platform === 'win32')(
+  'resolves clone spans when the output directory is reached through a symlink',
+  async () => {
+    // jscpd reports canonical paths; a root kept in its symlink spelling put
+    // every reported file outside the root and rejected each span.
+    const temp = realpathSync(mkdtempSync(path.join(tmpdir(), 'fixture-clone-link-')));
+    const real = path.join(temp, 'real');
+    const linked = path.join(temp, 'linked');
+    mkdirSync(real);
+    symlinkSync(real, linked, 'dir');
+    const renamed: [string, string][] = [
+      ['main.ts', SOURCE.replaceAll('calculate', 'compute').replaceAll('value', 'amount')],
+    ];
+    const all = { ...sources, [sha1(JSON.stringify(renamed))]: renamed };
+    try {
+      const run = await runFixtureClones(all, linked);
+      expect(run.clones.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  },
+);
 
 it('verifies contained representative spans without projecting offsets or treating near misses as transitive', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'fixture-contained-test-'));

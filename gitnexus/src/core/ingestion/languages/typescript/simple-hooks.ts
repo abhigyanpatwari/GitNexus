@@ -104,7 +104,10 @@ export function tsBindingScopeFor(
   // `var` declarations: hoist to nearest enclosing Function or Module.
   const variable = decl['@declaration.variable'];
   if (variable !== undefined && isVarDeclaration(variable.text)) {
-    return walkToScope(innermost, tree, 'Function', 'Module');
+    // A class static block is a separate var environment, including from nested blocks.
+    return (
+      decl['@declaration.var-owner']?.text || walkToScope(innermost, tree, 'Function', 'Module')
+    );
   }
 
   // Function declarations are already anchored at their definition

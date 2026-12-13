@@ -37,6 +37,11 @@ const RUST_SCOPE_QUERY = `
   name: (type_identifier) @declaration.name
   type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.enum
 
+(enum_item
+  name: (type_identifier) @declaration.return-type
+  body: (enum_variant_list
+    (enum_variant name: (identifier) @declaration.name body: (ordered_field_declaration_list)) @declaration.constructor))
+
 ;; Declarations — union
 ;; Tagged @declaration.struct (→ Struct label), NOT @declaration.union.
 ;; Historically forced: the registry-primary gates (isLinkableLabel,
@@ -212,12 +217,10 @@ const RUST_SCOPE_QUERY = `
 (macro_invocation
   macro: (identifier) @reference.name) @reference.macro
 
-;; Scoped macro invocation (log::info!(…)) — capture the tail identifier,
-;; mirroring the scoped free-call pattern above, so the resolved name is
-;; the tail (info), not the full path (log::info).
+;; Crate-qualified macros use the whole path. Other scoped invocations
+;; retain the tail-name lookup in rustScopeCapture.
 (macro_invocation
-  macro: (scoped_identifier
-    name: (identifier) @reference.name)) @reference.macro
+  macro: (scoped_identifier) @reference.name) @reference.macro
 
 ;; References — field reads
 (field_expression

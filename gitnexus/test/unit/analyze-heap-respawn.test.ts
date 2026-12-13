@@ -53,6 +53,10 @@ vi.mock('os', async () => {
 vi.mock('../../src/core/analysis-host-resources.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/core/analysis-host-resources.js')>()),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
+  // Ignore the checkout's own index: a pending embedding job there would charge
+  // the embedding reservations and change every admitted heap below.
+  analysisMayEmbed: async (_repoPath: string, options: { embeddings?: boolean }) =>
+    Boolean(options.embeddings),
 }));
 
 // The admission expectations below describe a host with 4 KiB pages.
@@ -105,21 +109,23 @@ const setStreamIsTTY = (stream: NodeJS.WriteStream, value: boolean): (() => void
 
 // Admission on the mocked 16 GiB host (constrainedMemory 0) with the
 // supervisor reservation pinned to 192 MiB. The
-// family ceiling is 75% of RAM, and the main heap takes what the always-counted
-// embedding reservations leave, which exceed the one-worker parse reservation.
+// family ceiling is 75% of RAM. These runs cannot embed, so no vector pool,
+// model or queue is charged, and the main heap takes what one parser worker
+// (512 MiB heap plus 128 MiB native) leaves.
 const ADMITTED_TOTAL_MB = Math.floor(16384 * 0.75); // 12288
 const ADMITTED_MAIN_MB =
   ADMITTED_TOTAL_MB -
   (Math.ceil(ADMITTED_TOTAL_MB * 0.12) + // headroom 1475
     192 + // supervisor floor
     Math.floor(ADMITTED_TOTAL_MB * 0.15) + // graph pool 1843
-    Math.floor(ADMITTED_TOTAL_MB / 8) + // vector pool 1536
-    Math.floor(ADMITTED_TOTAL_MB / 32)); // embedding queues 384 -> 6858
+    512 + // parser worker heap
+    128); // parser worker native -> 8138
 // The respawn gives that heap as old space plus three 128 MiB semi-spaces.
 const ADMITTED_OLD_SPACE_FLAG = `--max-old-space-size=${ADMITTED_MAIN_MB - 3 * 128}`;
 
 describe('analyzeCommand heap respawn', () => {
   let initialNodeOptions: string | undefined;
+  let initialRespawnProgress: string | undefined;
   let stdoutWriteSpy: ReturnType<typeof vi.spyOn>;
   let stderrWriteSpy: ReturnType<typeof vi.spyOn>;
   let restoreStdoutIsTTY: (() => void) | undefined;
@@ -128,6 +134,7 @@ describe('analyzeCommand heap respawn', () => {
 
   beforeEach(() => {
     initialNodeOptions = process.env.NODE_OPTIONS;
+    initialRespawnProgress = process.env.GITNEXUS_RESPAWN_PROGRESS_TTY;
     delete process.env.GITNEXUS_MEMORY;
     vi.resetModules();
     spawnMock.mockReset();
@@ -155,6 +162,8 @@ describe('analyzeCommand heap respawn', () => {
     stderrWriteSpy.mockRestore();
     if (initialNodeOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = initialNodeOptions;
+    if (initialRespawnProgress === undefined) delete process.env.GITNEXUS_RESPAWN_PROGRESS_TTY;
+    else process.env.GITNEXUS_RESPAWN_PROGRESS_TTY = initialRespawnProgress;
   });
 
   it.each([
@@ -260,20 +269,25 @@ describe('analyzeCommand heap respawn', () => {
     expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBe('1');
   });
 
-  it('does not force ANSI progress when the parent output is not a TTY', async () => {
-    delete process.env.NODE_OPTIONS;
-    restoreStdoutIsTTY = setStreamIsTTY(process.stdout, false);
-    restoreStderrIsTTY = setStreamIsTTY(process.stderr, false);
-    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
-    mockSpawnExit();
+  it.each([false, true])(
+    'keeps redirected stderr progress plain when parent stdout isTTY is %s',
+    async (stdoutIsTTY) => {
+      delete process.env.NODE_OPTIONS;
+      // An inherited flag must be dropped, not forwarded, when stderr is redirected.
+      process.env.GITNEXUS_RESPAWN_PROGRESS_TTY = '1';
+      restoreStdoutIsTTY = setStreamIsTTY(process.stdout, stdoutIsTTY);
+      restoreStderrIsTTY = setStreamIsTTY(process.stderr, false);
+      getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
+      mockSpawnExit();
 
-    const { analyzeCommand } = await import('../../src/cli/analyze.js');
-    await analyzeCommand(undefined, {});
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      await analyzeCommand(undefined, {});
 
-    expect(spawnMock).toHaveBeenCalledTimes(1);
-    const [, , opts] = spawnMock.mock.calls[0];
-    expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBeUndefined();
-  });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const [, , opts] = spawnMock.mock.calls[0];
+      expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBeUndefined();
+    },
+  );
 
   it('does not re-exec when NODE_OPTIONS already defines max-old-space-size', async () => {
     process.env.NODE_OPTIONS = '--max-old-space-size=32768';

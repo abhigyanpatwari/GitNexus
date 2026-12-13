@@ -11,7 +11,7 @@
  * embedding, and wiki query builders.
  */
 import { describe, it, expect } from 'vitest';
-import { escapeCypherString } from '../../src/core/lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 
 describe('escapeCypherString', () => {
   it('passes through values with nothing to escape', () => {

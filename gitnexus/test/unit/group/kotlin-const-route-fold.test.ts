@@ -24,12 +24,9 @@
  *     ones;
  *   • a `@RequestMapping` with no path argument at all is not a prefix and does
  *     not suppress anything;
- *   • an OpenFeign consumer folds a constant method path, and both consumer
- *     lanes (`@(Get|…)Mapping` and `@RequestLine`) are suppressed by an
- *     unresolvable governing prefix for the same reason a provider is —
- *     resolved in "path wins" order, so a literal `@FeignClient(path)` rescues
- *     an interface whose `@RequestMapping` is a constant, and an unresolvable
- *     `path` is fatal on its own;
+ *   • an OpenFeign consumer folds a constant method path under a known client
+ *     prefix. OpenFeign rejects interfaces that also have a type-level MVC
+ *     mapping, including those with `@RequestLine` methods;
  *   • an unresolvable constant emits nothing rather than a guessed path;
  *   • a cross-file fold survives BACKSLASHED repository keys — the shape glob
  *     v13 hands the orchestrator on Windows, and the one every other fixture
@@ -498,6 +495,57 @@ class OrderController : OrderApi {
     ).toEqual(['GET /orders']);
   });
 
+  it.each([
+    ['', '@RequestMapping("/api")', '/api', '/api/'],
+    ['@RequestMapping("/api")', '', '/api', '/api/'],
+    ['@RequestMapping("/api")', '@RequestMapping("/api")', '/api', '/api/'],
+    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api/orders', '/api/orders/'],
+    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api/orders/', '/api/orders/'],
+    ['', '', '/', '/'],
+  ])(
+    'preserves inherited empty mappings for interface %s and controller %s',
+    (interfaceMapping, controllerMapping, emptyPath, slashPath) => {
+      const files = {
+        'src/OrderApi.kt': `package com.example.app
+
+${interfaceMapping}
+interface OrderApi {
+    @GetMapping("")
+    fun list()
+
+    @PostMapping("/")
+    fun create()
+}
+`,
+        'src/OrderController.kt': `package com.example.app
+
+@RestController
+${controllerMapping}
+class OrderController : OrderApi {
+    override fun list() {}
+    override fun create() {}
+}
+`,
+      };
+      const detections = runProjectScan(
+        plugin,
+        Object.entries(files).map(([filePath, source]) => ({
+          filePath,
+          tree: parseSource(new Parser(), source),
+        })),
+      );
+      expect(
+        detections
+          .flatMap((file) =>
+            file.detections
+              .filter((detection) => detection.role === 'provider')
+              .map((detection) => `${detection.method} ${detection.path}`),
+          )
+          .sort(),
+      ).toEqual([`GET ${emptyPath}`, `POST ${slashPath}`]);
+    },
+  );
+
   it('still suppresses a NON-empty array whose only element is a constant', async () => {
     // The control for the empty `arrayOf()` case: an array that DOES designate
     // a prefix still suppresses when that prefix is unknowable.
@@ -595,13 +643,75 @@ interface OrderClient {
     ).toEqual(['GET /api/v1/orders']);
   });
 
-  it('drops a @FeignClient consumer whose interface prefix is a CONSTANT', async () => {
-    // In tree-sitter-kotlin an `interface` is a `class_declaration`, so the
-    // suppression rule reaches a Feign interface too — and it must, for the same
-    // reason it reaches a controller: the prefix is not knowable here, so the
-    // alternative is publishing the remote call at `/orders` when the service is
-    // really called at `/api/v1/orders`. A dropped consumer edge is a missing
-    // fact; a wrong URL is a false edge.
+  it('uses the bound annotation name for Kotlin import aliases and cross-file client typealiases', async () => {
+    const files = {
+      [CLIENT]: `package clients
+import org.springframework.cloud.openfeign.FeignClient as Remote
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.GetMapping as Read
+import org.springframework.web.bind.annotation.RequestMapping as Base
+import org.springframework.web.service.annotation.HttpExchange as Service
+import org.springframework.web.service.annotation.PostExchange as Send
+import feign.RequestLine as Line
+import endpoints.Bridge
+import endpoints.Fetch
+
+@Remote(name = "cart", path = "/store")
+interface Cart {
+    @GetMapping("/known") fun known(): String
+    @Read("/items") fun items(): String
+}
+interface Native {
+    @Line("GET /native") fun load(): String
+}
+@Bridge(name = "orders", path = "/bridge")
+interface Other {
+    @Fetch(value = "PUT /line") fun save(): String
+}
+@Service("/api")
+interface Write {
+    @Send("/change") fun send(): String
+}
+@Remote(name = "bad") @Base("/mvc")
+interface Rejected {
+    @Line("GET /reject") fun ignored(): String
+}`,
+      'src/main/kotlin/endpoints/Types.kt': `package endpoints
+typealias Bridge = org.springframework.cloud.openfeign.FeignClient
+typealias Fetch = feign.RequestLine`,
+    };
+    expect(await consumers(files)).toEqual([
+      'GET /native',
+      'GET /store/items',
+      'GET /store/known',
+      'POST /api/change',
+      'PUT /bridge/line',
+    ]);
+    expect(await providers(files)).toEqual([]);
+  });
+
+  it('rejects an unreadable aliased client prefix and lookalikes from other packages', async () => {
+    const files = {
+      [CLIENT]: `package clients
+import org.springframework.cloud.openfeign.FeignClient as Remote
+import feign.RequestLine as Line
+import foreign.RequestLine as Trace
+import foreign.FeignClient as FeignClient
+
+@Remote(name = "bad", path = UNKNOWN)
+interface Unknown {
+    @Line("GET /hidden") fun bad(): String
+}
+@FeignClient(name = "decoy", path = "/foreign")
+interface Native {
+    @Trace("GET /trace") fun trace(): String
+    @Line(value = "GET /real") fun keep(): String
+}`,
+    };
+    expect(await consumers(files)).toEqual(['GET /real']);
+  });
+
+  it('rejects a type-level MVC prefix on a Feign client whether constant or literal', async () => {
     const files = {
       [CONSTS]: CONSTS_SRC,
       [CLIENT]: `package com.example.app.client
@@ -617,18 +727,19 @@ interface OrderClient {
 `,
     };
     expect(await consumers(files)).toEqual([]);
-    // Control: the identical interface with a LITERAL prefix is still detected,
-    // so the empty result above is the suppression rule and not a blind spot in
-    // Feign detection itself.
+    const clientPath = '/api/v1';
+    const literal = files[CLIENT].replace('ApiPaths.BASE', `"${clientPath}"`);
+    expect(await consumers({ ...files, [CLIENT]: literal })).toEqual([]);
+    // Moving the prefix to the Feign client itself gives a valid client mapping.
     expect(
       await consumers({
         ...files,
         [CLIENT]: files[CLIENT].replace(
-          '@RequestMapping(ApiPaths.BASE)',
-          '@RequestMapping("/api/v1")',
+          '@FeignClient(name = "orders")\n@RequestMapping(ApiPaths.BASE)',
+          `@FeignClient(name = "orders", path = "${clientPath}")`,
         ),
       }),
-    ).toEqual(['GET /api/v1/orders']);
+    ).toEqual([`GET ${clientPath}/orders`]);
   });
 
   it('drops a @FeignClient consumer whose `path` argument is a CONSTANT', async () => {
@@ -660,17 +771,15 @@ interface OrderClient {
     ).toEqual(['GET /svc/api/v1/orders']);
   });
 
-  it('lets a literal @FeignClient(path) outrank a CONSTANT @RequestMapping', async () => {
-    // `path` wins over `@RequestMapping` when the URL is assembled, so it has to
-    // win when resolvability is judged too — otherwise an interface whose real
-    // prefix is perfectly knowable loses its consumer to a `@RequestMapping`
-    // that never governed it.
+  it('rejects a Feign client with both a literal client path and a type-level MVC mapping', async () => {
     expect(
       await consumers({
         [CONSTS]: CONSTS_SRC,
         [CLIENT]: `package com.example.app.client
 
 import com.example.app.api.ApiPaths
+import org.springframework.cloud.openfeign.FeignClient
+import org.springframework.web.bind.annotation.*
 
 @FeignClient(name = "orders", path = "/svc")
 @RequestMapping(ApiPaths.BASE)
@@ -680,14 +789,10 @@ interface OrderClient {
 }
 `,
       }),
-    ).toEqual(['GET /svc/orders']);
+    ).toEqual([]);
   });
 
   it('drops a @RequestLine consumer under an unresolvable interface prefix', async () => {
-    // `@RequestLine` carries its own verb and path but is still prefixed by the
-    // interface, and it resolves through the same "path wins" fallback chain as
-    // the `@(Get|…)Mapping` lane — so an unresolvable governing prefix leaves
-    // the remote URL just as unknowable here.
     const files = {
       [CONSTS]: CONSTS_SRC,
       [CLIENT]: `package com.example.app.client
@@ -703,13 +808,15 @@ interface OrderClient {
 `,
     };
     expect(await consumers(files)).toEqual([]);
-    // Control: a literal interface prefix still yields the prefixed consumer.
+    const literal = files[CLIENT].replace('ApiPaths.BASE', '"/mvc"');
+    expect(await consumers({ ...files, [CLIENT]: literal })).toEqual([]);
+    // The client path alone provides a known prefix.
     expect(
       await consumers({
         ...files,
         [CLIENT]: files[CLIENT].replace(
-          '@RequestMapping(ApiPaths.BASE)',
-          '@RequestMapping("/lit")',
+          '@FeignClient(name = "orders")\n@RequestMapping(ApiPaths.BASE)',
+          '@FeignClient(name = "orders", path = "/lit")',
         ),
       }),
     ).toEqual(['GET /lit/list']);
@@ -774,15 +881,30 @@ class OrderController {
     ).toEqual(['GET /api/v1/orders']);
   });
 
+  it('preserves a trailing slash on the prefix for literal and folded empty paths', async () => {
+    const paths = await providers({
+      'src/main/kotlin/r/KtCtl.kt': `package r
+import org.springframework.web.bind.annotation.*
+@RestController
+@RequestMapping(path = ["/kt/"])
+class KtCtl {
+    @GetMapping("")
+    fun kotlinEmpty() {}
+    @DeleteMapping("/")
+    fun kotlinSlash() {}
+    @PutMapping(KtPaths.EMPTY)
+    fun kotlinConst() {}
+}
+object KtPaths {
+    const val EMPTY = ""
+}`,
+    });
+    expect(paths).toEqual(['DELETE /kt/', 'GET /kt/', 'PUT /kt/']);
+  });
+
   it('treats a constant that folds to "" as the class prefix itself', async () => {
-    // `const val ROOT = ""` is Spring's idiom for "the collection root", and
-    // `joinPath` resolves it against the class prefix exactly as it resolves the
-    // literal `@PostMapping("")` beside it. The fold used to collapse `''` into
-    // the skip floor, so the two annotations below — the same path, written two
-    // ways — disagreed: the literal published `POST /api`, the constant
-    // published nothing. Asserting BOTH in one class is the point; a test on the
-    // constant alone would pass against any chosen convention rather than
-    // pinning the two spellings together.
+    // Literal and folded empty paths both map to the controller prefix.
+    // A deliberately explicit slash (unlike an empty path) is preserved.
     expect(
       await providers({
         [CONSTS]: `package com.example.app.api
@@ -803,10 +925,13 @@ class OrderController {
 
     @PostMapping("")
     fun create() {}
+
+    @DeleteMapping("/")
+    fun remove() {}
 }
 `,
       }),
-    ).toEqual(['GET /api/', 'POST /api/']);
+    ).toEqual(['DELETE /api/', 'GET /api', 'POST /api']);
   });
 
   it('serves the same route whichever of two same-named objects is declared first', async () => {

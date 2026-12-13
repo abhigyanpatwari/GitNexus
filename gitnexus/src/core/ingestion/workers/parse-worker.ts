@@ -3,6 +3,7 @@ import {
   type FetchWrapperFacts,
   type FetchWrapperReexport,
 } from '../route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from '../route-extractors/fetch-url-base.js';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 import {
   boundCallableStartPosition,
@@ -10,9 +11,25 @@ import {
   nestedCallableQualifiedName,
   positionQualifiedCallableName,
 } from './callable-id.js';
+import {
+  detachedMemberOwner,
+  findClassNodeByQualifiedName,
+  getQualifiedOwnerNameForProvider,
+  memberOwnerName,
+} from './member-owner.js';
 import Parser from 'tree-sitter';
 import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
-import { buildPositionIndex, SupportedLanguages, type PositionIndex } from 'gitnexus-shared';
+import {
+  EdgeConfidence,
+  buildPositionIndex,
+  getLanguageFromFilename,
+  SupportedLanguages,
+  type NodeLabel,
+  type ParameterTypeClass,
+  type ParsedFile,
+  type PositionIndex,
+  type Range,
+} from 'gitnexus-shared';
 import { getLanguageForFileContent, getProvider } from '../languages/index.js';
 import {
   getTreeSitterBufferSize,
@@ -41,7 +58,6 @@ import type {
   ExtractedRouterModuleAlias,
 } from '../route-extractors/fastapi-router-bindings.js';
 
-import { getLanguageFromFilename } from 'gitnexus-shared';
 import {
   buildDefinitionPreScan,
   FUNCTION_NODE_TYPES,
@@ -49,6 +65,7 @@ import {
   findSplitBodyCallableAncestor,
   SPLIT_SIGNATURE_NODE_TYPES,
   getDefinitionNodeFromCaptures,
+  definitionCaptureMap,
   findEnclosingClassInfo,
   findObjectLiteralBindingInfo,
   isArrayContainedObjectLiteralMember,
@@ -72,6 +89,7 @@ import {
   type SyntaxNode,
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
+import { storedDefinitionRange } from './definition-range.js';
 import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
@@ -87,7 +105,6 @@ import {
   mapExtractLine,
   type NotebookLineSegment,
 } from '../ipynb-extractor.js';
-import type { NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
 import type { FieldInfo, FieldExtractorContext } from '../field-types.js';
 import type { MethodInfo, MethodExtractorContext } from '../method-types.js';
 import type { VariableExtractorContext, VariableInfo } from '../variable-types.js';
@@ -111,7 +128,6 @@ import {
   runDefinitionPropertiesExtractor,
   shouldHarvestModuleConstants,
 } from '../language-provider.js';
-import type { ParsedFile } from 'gitnexus-shared';
 import { setTreeParseContext } from '../file-parse-context.js';
 import { extractParsedFile, type ScopeCaptureSourceKind } from '../scope-extractor-bridge.js';
 import {
@@ -284,7 +300,52 @@ export interface ExtractedAssignment {
   line?: number;
 }
 
-export interface ExtractedFetchCall {
+export interface FetchMountEvidence {
+  hasOmittedBase?: true;
+  /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
+  mountedFetchURL?: string | null;
+  httpMethod?: string;
+  /** The transport default can verify a mount but does not narrow ordinary URL matches. */
+  implicitHttpMethod?: true;
+}
+
+/** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
+export interface FetchHttpFacts extends FetchMountEvidence {
+  /**
+   * What the leading `${name}` of a template URL names, when it may hold a
+   * path. The routes phase reads the URL under that path as well as written,
+   * where the leading `${…}` is an origin.
+   */
+  urlBase?: FetchUrlBase;
+}
+
+/** The fields of `FetchHttpFacts`: a field added to the interface fails to compile until listed. */
+const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
+  hasOmittedBase: true,
+  mountedFetchURL: true,
+  httpMethod: true,
+  implicitHttpMethod: true,
+  urlBase: true,
+};
+const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
+
+/** The HTTP facts of one request site, as the hooks returned them: defined fields only. */
+function httpFactsOf(...sources: (FetchHttpFacts | undefined)[]): FetchHttpFacts {
+  const facts: Record<string, unknown> = {};
+  for (const source of sources)
+    for (const field of HTTP_FACT_FIELDS)
+      if (source?.[field] !== undefined) facts[field] = source[field];
+  return facts as FetchHttpFacts;
+}
+
+/** Remove every HTTP fact from a request site, which stays recorded as written. */
+function withdrawHttpFacts(call: FetchHttpFacts): void {
+  for (const field of HTTP_FACT_FIELDS) delete call[field];
+}
+
+export interface ExtractedFetchCall extends FetchHttpFacts {
+  /** Zero-based line of a callback's enclosing application method. */
+  ownerLine?: number;
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -294,6 +355,22 @@ export interface ExtractedFetchCall {
    * (text scans or callable forms the identity walk cannot name) (#3644).
    */
   enclosingId?: string | null;
+  /**
+   * Set by the routes phase on the readings of one request, the URL as written
+   * and the URL under its base path: a number no other request of the run
+   * has. `fetches:` counts a site once per route its readings link, so two
+   * readings that link one route are one request.
+   */
+  site?: number;
+  /**
+   * Set by the routes phase on the reading under a base path:
+   * `<name>=<path>`, the name the URL opens with and the path it holds. The
+   * edge that reading links carries it, so a reader of the edge can find the
+   * request in the client file.
+   */
+  underBase?: string;
+  /** 1-based line and 0-based column of the captured request, for group attribution. */
+  requestSite?: string;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -314,6 +391,9 @@ export interface ExtractedDecoratorRoute {
   httpMethod: string;
   decoratorName: string;
   lineNumber: number;
+  /** File-local declaration offsets for retaining independent routes after a failed rescan. */
+  ownerStart?: number;
+  methodStart?: number;
   /**
    * Decorator receiver identifier (e.g. `router` for `@router.get(...)`,
    * `app` for `@app.get(...)`). Used by parse-impl to decide which routes
@@ -335,6 +415,8 @@ export interface ExtractedDecoratorRoute {
    * attribute access), in which case the route is dropped at resolution.
    */
   routePathOperands?: Operand[];
+  /** An empty path can be unresolved or explicitly attributed to its file. */
+  emptyPathTarget?: 'unresolved' | 'file';
   /**
    * FastAPI `app.include_router(prefix='/x')` prefix that applies to
    * this route. Filled by parse-impl after cross-file aggregation; the
@@ -343,15 +425,39 @@ export interface ExtractedDecoratorRoute {
    */
   prefix?: string | null;
   /**
+   * The value `prefix` had before a mount declared in another file was joined
+   * to it: a NestJS controller prefix before `app.setGlobalPrefix()`. Present
+   * only on a route such a mount moved. The route is served under `prefix`;
+   * this one records the URL a client reaches it by when its base URL already
+   * holds the mount, so the routes phase can keep matching those clients.
+   */
+  unmountedPrefix?: string | null;
+  /**
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
    * Captured at extraction where the decorated definition node is in hand, so
-   * the routes phase can resolve it to a real handler symbol UID via the
-   * SemanticModel (same `(filePath, name) → nodeId` lookup Laravel routes use).
+   * the routes phase can resolve it to a symbol in the declaring file. It looks
+   * up `(handlerFilePath ?? filePath, handlerName)` and uses `handlerRange`
+   * to distinguish declarations that share a name.
    * Absent when the extractor could not identify the decorated definition;
    * resolution then falls back (the Route node simply carries no handlerSymbolId).
    */
   handlerName?: string;
+  /**
+   * File that declares {@link handlerName}, when it is not the route's own
+   * file: a NestJS controller serves, under its own prefix, the handlers of a
+   * base class another file declares. The route stays in `filePath`, the file
+   * that mounts it; only the name lookup moves. Absent ⇒ `filePath`.
+   */
+  handlerFilePath?: string;
+  /**
+   * Source range of the declaration of {@link handlerName}, in the file that
+   * declares it. Set when the extractor has singled that declaration out: a
+   * file may hold two methods of that name, on two classes or on one line,
+   * and the controller inherits only one of them. Absent ⇒ the name resolves
+   * only when the file declares it once.
+   */
+  handlerRange?: Range;
   /**
    * Static hint for what the receiver of a qualified {@link handlerName}
    * (`h.Method`, `pkg.Func`) is, read from the registering file's own syntax.
@@ -475,6 +581,8 @@ export interface ParseWorkerResult {
   /** URL-bearing candidates, kept separate from confirmed outward-call sinks. */
   fetchWrapperCalls?: FetchWrapperCall[];
   fetchWrapperReexports?: FetchWrapperReexport[];
+  /** Exported URL bases that carry a path, for the calls that import one. */
+  fetchUrlConstants?: FetchUrlConstant[];
   decoratorRoutes: ExtractedDecoratorRoute[];
   /** JSON-safe per-file provider facts; relationships are resolved on every run. */
   routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
@@ -637,75 +745,6 @@ function findEnclosingClassNodeOrFileOwner(
     if (provider.resolveFileTypeOwner(root, filePath) !== null) return root;
   }
   return provider.resolveMemberOwnerNode?.(node) ?? null;
-}
-
-/**
- * For C++ out-of-class method definitions (e.g. `void Foo::bar() {}`), extract the
- * class name from the qualified_identifier scope and find the class declaration in the
- * file's AST. Returns the class SyntaxNode or null if not found.
- *
- * Handles pointer/reference return types where function_declarator is nested inside
- * pointer_declarator or reference_declarator.
- */
-function findClassNodeByQualifiedName(node: SyntaxNode): SyntaxNode | null {
-  const declarator = node.childForFieldName('declarator');
-  if (!declarator) return null;
-
-  // Find the function_declarator, recursively unwrapping pointer_declarator /
-  // reference_declarator chains (e.g. int** Foo::bar() has
-  // pointer_declarator → pointer_declarator → function_declarator).
-  let funcDecl: SyntaxNode | null = null;
-  if (declarator.type === 'function_declarator') {
-    funcDecl = declarator;
-  } else {
-    let current: SyntaxNode | null = declarator;
-    while (current && !funcDecl) {
-      for (let i = 0; i < current.namedChildCount; i++) {
-        const child = current.namedChild(i);
-        if (child?.type === 'function_declarator') {
-          funcDecl = child;
-          break;
-        }
-      }
-      if (!funcDecl) {
-        const next = current.namedChildren.find(
-          (c) => c.type === 'pointer_declarator' || c.type === 'reference_declarator',
-        );
-        current = next ?? null;
-      }
-    }
-  }
-  if (!funcDecl) return null;
-
-  // Check if the inner declarator is a qualified_identifier (Foo::bar)
-  const innerDecl = funcDecl.childForFieldName('declarator');
-  if (!innerDecl || innerDecl.type !== 'qualified_identifier') return null;
-
-  const scope = innerDecl.childForFieldName('scope');
-  if (!scope) return null;
-  const className = scope.text;
-
-  // Search the file for a matching class/struct specifier, including inside
-  // namespace_definition blocks (the majority of production C++ uses namespaces).
-  const root = node.tree.rootNode;
-  const classTypes = new Set(['class_specifier', 'struct_specifier']);
-  const searchIn = (parent: SyntaxNode): SyntaxNode | null => {
-    for (let i = 0; i < parent.namedChildCount; i++) {
-      const child = parent.namedChild(i);
-      if (!child) continue;
-      if (classTypes.has(child.type)) {
-        const nameNode = child.childForFieldName('name');
-        if (nameNode?.text === className) return child;
-      }
-      // Recurse into namespace blocks
-      if (child.type === 'namespace_definition') {
-        const found = searchIn(child);
-        if (found) return found;
-      }
-    }
-    return null;
-  };
-  return searchIn(root);
 }
 
 /**
@@ -994,11 +1033,16 @@ const callableOwnQualifiedName = (
   const prefix = enclosingCallablePrefix(fnNode, filePath, provider);
   const classInfo =
     prefix === undefined ? cachedFindEnclosingClassInfo(fnNode, filePath, provider) : null;
+  const detachedOwner =
+    prefix === undefined && classInfo === null ? detachedMemberOwner(provider, fnNode) : undefined;
   const objectOwner =
-    prefix === undefined && classInfo === null && shouldObjectOwnerQualifyCallable(finalLabel)
+    prefix === undefined &&
+    classInfo === null &&
+    detachedOwner === undefined &&
+    shouldObjectOwnerQualifyCallable(finalLabel)
       ? findObjectLiteralBindingInfo(fnNode, filePath, { includeOwnerName: true })?.ownerName
       : undefined;
-  const owner = prefix ?? classInfo?.className ?? objectOwner;
+  const owner = prefix ?? memberOwnerName(classInfo) ?? detachedOwner ?? objectOwner;
   const needsArrayPosition =
     owner === undefined &&
     ownName !== null &&
@@ -1076,16 +1120,22 @@ const enclosingFunctionIdAt = (
       // to the METHOD, not directly to the class, and a Go receiver method can
       // never itself be nested inside another callable.
       const nestedPrefix = enclosingCallablePrefix(current, filePath, provider);
+      const detachedOwnerName =
+        nestedPrefix === undefined && classInfo === null
+          ? detachedMemberOwner(provider, current)
+          : undefined;
       const objectOwnerName =
         nestedPrefix === undefined &&
         classInfo === null &&
+        detachedOwnerName === undefined &&
         shouldObjectOwnerQualifyCallable(finalLabel)
           ? findObjectLiteralBindingInfo(current, filePath, { includeOwnerName: true })?.ownerName
           : undefined;
       const ownerName =
         nestedPrefix ??
-        classInfo?.className ??
+        memberOwnerName(classInfo) ??
         standaloneMethodInfo?.receiverType ??
+        detachedOwnerName ??
         objectOwnerName;
       const needsArrayPosition =
         ownerName === undefined &&
@@ -1122,7 +1172,7 @@ const enclosingFunctionIdAt = (
           // id carries the `#<arity>` suffix only if that owner is found.
           const classNode =
             findEnclosingClassNodeOrFileOwner(current, provider, filePath) ??
-            findClassNodeByQualifiedName(current);
+            findClassNodeByQualifiedName(current, provider);
           if (classNode && encLang) {
             const methodMap = getMethodInfo(classNode, provider, {
               filePath,
@@ -1183,7 +1233,7 @@ const enclosingFunctionIdAt = (
         filePath,
         provider,
       );
-      const customOwner = nestedPrefix2 ?? classInfo?.className;
+      const customOwner = nestedPrefix2 ?? memberOwnerName(classInfo);
       const qualifiedName = customOwner
         ? `${customOwner}.${customResult.funcName}`
         : customResult.funcName;
@@ -1195,7 +1245,8 @@ const enclosingFunctionIdAt = (
       let graphIdSuffix2: string | undefined;
       if (finalLabel === 'Method' || finalLabel === 'Constructor') {
         const encLang2 = getLanguageFromFilename(filePath);
-        const classNode2 = findEnclosingClassNode(sigNode) ?? findClassNodeByQualifiedName(sigNode);
+        const classNode2 =
+          findEnclosingClassNode(sigNode) ?? findClassNodeByQualifiedName(sigNode, provider);
         if (classNode2 && encLang2) {
           const methodMap2 = getMethodInfo(classNode2, provider, {
             filePath,
@@ -1233,7 +1284,6 @@ const cachedFindEnclosingClassInfo = (
   node: SyntaxNode,
   filePath: string,
   provider: LanguageProvider,
-  getQualifiedOwnerName?: (node: SyntaxNode, simpleName: string) => string | null,
 ): EnclosingClassInfo | null => {
   const cached = classIdCache.get(node);
   if (cached !== undefined) return cached;
@@ -1242,10 +1292,13 @@ const cachedFindEnclosingClassInfo = (
     node,
     filePath,
     provider.resolveEnclosingOwner,
-    getQualifiedOwnerName,
+    getQualifiedOwnerNameForProvider(provider),
     provider.resolveFileTypeOwner,
     provider.resolveContainerTypeOwner,
-    provider.resolveDetachedOwnerName,
+    {
+      resolveDetachedOwnerName: provider.resolveDetachedOwnerName,
+      qualifiedMemberIds: provider.classExtractor?.qualifiedMemberIds,
+    },
   );
   classIdCache.set(node, result);
   return result;
@@ -1621,6 +1674,7 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
+    const originalContent = parseContent;
     parseContent =
       getProvider(language).preprocessSource?.(parseContent, file.path) ?? parseContent;
 
@@ -1699,7 +1753,11 @@ const processFileGroupFiles = (
         reportWarning(message);
       },
       tree,
-      { sourceKind: scopeSourceKind, parseContext: file.parseContext },
+      {
+        sourceKind: scopeSourceKind,
+        parseContext: file.parseContext,
+        originalText: originalContent,
+      },
       notebookSegments,
       lineOffset,
       scriptLanguage,
@@ -1905,6 +1963,7 @@ const processFileGroupFiles = (
     // group; it drops only this file's HTTP facts.
     const wrapperDefs: FetchWrapperDef[] = [];
     const wrapperFunctions: { name: string; node: SyntaxNode }[] = [];
+    const firstFetchCall = result.fetchCalls.length;
     let httpFailed = false;
     const httpFailure = (err: unknown) => {
       if (!httpFailed)
@@ -1913,12 +1972,17 @@ const processFileGroupFiles = (
         );
       httpFailed = true;
     };
+    const fetchMountEvidence = (call: SyntaxNode, argument?: SyntaxNode) => {
+      if (!parsedFile || !argument || httpFailed) return;
+      try {
+        return provider.fetchMountEvidence?.(tree, parsedFile, lineOffset, call, argument);
+      } catch (err) {
+        httpFailure(err);
+      }
+    };
 
     for (const match of matches) {
-      const captureMap: Record<string, SyntaxNode> = {};
-      for (const c of match.captures) {
-        captureMap[c.name] = c.node;
-      }
+      const captureMap = definitionCaptureMap(match, provider);
 
       if (isSuppressedConcreteTypedefDuplicate(captureMap, concreteTypedefRanges)) continue;
 
@@ -2018,11 +2082,22 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
+        const fetchURL = urlNode?.text ?? '';
+        let urlBase: FetchUrlBase | undefined;
+        if (urlNode && parsedFile && !httpFailed) {
+          try {
+            urlBase = provider.extractFetchUrlBase?.(urlNode, parsedFile, lineOffset);
+          } catch (err) {
+            httpFailure(err);
+          }
+        }
         result.fetchCalls.push({
           filePath: file.path,
-          fetchURL: urlNode ? urlNode.text : '',
-          lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
+          fetchURL,
+          ...httpFactsOf(fetchMountEvidence(captureMap['route.fetch'], urlNode), { urlBase }),
+          lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
+          requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
         });
         continue;
       }
@@ -2037,7 +2112,7 @@ const processFileGroupFiles = (
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
-            lineNumber: captureMap['http_client'].startPosition.row + lineOffset,
+            lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
           });
         }
@@ -2057,16 +2132,10 @@ const processFileGroupFiles = (
         // points at the *qualified* nested-class node (Outer.Inner) rather
         // than a now-nonexistent simple `Class:file:Inner` id. Gated on the
         // flag → byte-identical when off. Mirrors the main owner path.
-        const propGetQualifiedOwnerName =
-          provider.classExtractor?.qualifiedNodeId === true
-            ? (node: SyntaxNode, simpleName: string): string | null =>
-                provider.classExtractor!.extractQualifiedName(node, simpleName)
-            : undefined;
         const propEnclosingInfo = cachedFindEnclosingClassInfo(
           captureMap['call'],
           file.path,
           provider,
-          propGetQualifiedOwnerName,
         );
         const propEnclosingClassId =
           propEnclosingInfo?.qualifiedClassId ?? propEnclosingInfo?.classId ?? null;
@@ -2089,8 +2158,9 @@ const processFileGroupFiles = (
             captureMap['call'].startPosition.row + 1,
             captureMap['call'].startPosition.column,
           );
-          const propQualifiedName = propEnclosingInfo
-            ? `${propEnclosingInfo.className}.${item.propName}`
+          const propOwnerName = memberOwnerName(propEnclosingInfo);
+          const propQualifiedName = propOwnerName
+            ? `${propOwnerName}.${item.propName}`
             : item.propName;
           const nodeId = generateId('Property', `${file.path}:${propQualifiedName}`);
           result.nodes.push({
@@ -2159,7 +2229,7 @@ const processFileGroupFiles = (
               sourceId: fileId,
               targetId: nodeId,
               type: 'DEFINES',
-              confidence: 1.0,
+              confidence: EdgeConfidence.fileDefinition,
               reason: '',
             });
           }
@@ -2170,7 +2240,7 @@ const processFileGroupFiles = (
               sourceId: propEnclosingClassId,
               targetId: nodeId,
               type: 'HAS_PROPERTY',
-              confidence: 1.0,
+              confidence: EdgeConfidence.memberOwnership,
               reason: '',
             });
           }
@@ -2315,11 +2385,15 @@ const processFileGroupFiles = (
       )
         continue;
 
+      const literalProperty = nodeLabel === 'Property' ? captureMap['name.literal'] : undefined;
+      const propertyName =
+        literalProperty && provider.fieldExtractor?.extractLiteralName?.(literalProperty);
       const nodeName =
         extractedClassSymbol?.name ??
         defaultExportHocName ??
         cjsDefaultExportName ??
         inferredFunctionName ??
+        propertyName ??
         (nameNode ? nameNode.text : 'init');
       // Dedup: variable captures (Const/Static/Variable) may overlap with higher-priority
       // captures (e.g. `const fn = () => {}` matches both @definition.function and @definition.const).
@@ -2392,21 +2466,6 @@ const processFileGroupFiles = (
         nodeLabel === 'Constructor' ||
         nodeLabel === 'Property' ||
         nodeLabel === 'Function';
-      // #1978: thread the class-extractor's qualifier into the owner walk when the
-      // language opts into qualified node ids, so a nested member's owner resolves
-      // to the *qualified* class id (Outer.Inner). Gated on the flag → byte-identical
-      // when off. Mirrors parsing-processor.ts.
-      const getQualifiedOwnerName =
-        provider.classExtractor?.qualifiedNodeId === true
-          ? (node: SyntaxNode, simpleName: string): string | null =>
-              // #1991: LOCKSTEP — a Ruby `module` owner is not a typeDeclaration, so
-              // extractQualifiedName returns null; fall back to the scope walk so a
-              // method inside a nested module owns through the SAME qualified Trait
-              // id its node uses on the worker path too.
-              provider.classExtractor!.extractQualifiedName(node, simpleName) ??
-              provider.classExtractor!.qualifyScopeName?.(node, simpleName) ??
-              null
-          : undefined;
       // A Property declared inside a function/lambda BODY is a function-LOCAL
       // binding (e.g. Kotlin `val (a,b) = pair` or a `for ((k,v) in m)` loop
       // destructuring emitted as `@definition.property` to dodge the local-symbol
@@ -2446,12 +2505,7 @@ const processFileGroupFiles = (
         ) === null;
       const enclosingClassInfo =
         needsOwner && !isFunctionLocalProperty
-          ? cachedFindEnclosingClassInfo(
-              nameNode || definitionNode,
-              file.path,
-              provider,
-              getQualifiedOwnerName,
-            )
+          ? cachedFindEnclosingClassInfo(nameNode || definitionNode, file.path, provider)
           : null;
       const enclosingClassId =
         enclosingClassInfo?.qualifiedClassId ?? enclosingClassInfo?.classId ?? null;
@@ -2588,7 +2642,7 @@ const processFileGroupFiles = (
               : nestedCallablePrefix !== undefined && definitionNode
                 ? nestedCallableQualifiedName(nestedCallablePrefix, definitionNode, nodeName)
                 : enclosingClassInfo
-                  ? `${enclosingClassInfo.className}.${nodeName}`
+                  ? `${memberOwnerName(enclosingClassInfo)}.${nodeName}`
                   : // A member whose owner is named by the assignment rather than
                     // by an enclosing container (`Foo.prototype.bar = …`) qualifies
                     // by that owner, so two constructors in one file that both
@@ -2670,7 +2724,7 @@ const processFileGroupFiles = (
         if (provider.methodExtractor && definitionNode) {
           const classNode =
             findEnclosingClassNodeOrFileOwner(definitionNode, provider, file.path) ??
-            findClassNodeByQualifiedName(definitionNode);
+            findClassNodeByQualifiedName(definitionNode, provider);
           if (classNode) {
             const methodMap = getMethodInfo(classNode, provider, {
               filePath: file.path,
@@ -2715,6 +2769,10 @@ const processFileGroupFiles = (
         nodeLabel === 'Function' &&
         enclosingClassId === null &&
         provider.overloadsFreeFunctions === true;
+      const receiverQualifier =
+        nodeLabel === 'Method' && definitionNode
+          ? provider.receiverQualifier?.(definitionNode)
+          : undefined;
       // When same-arity collisions exist, append ~type1,type2 for further disambiguation.
       const needsAritySuffix =
         nodeLabel === 'Method' ||
@@ -2722,7 +2780,7 @@ const processFileGroupFiles = (
         (nodeLabel === 'Function' && enclosingClassId !== null) ||
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
-      if (freeFunctionOverloads) {
+      if (freeFunctionOverloads || receiverQualifier) {
         const parameterTypes = methodProps.parameterTypes as string[] | undefined;
         if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
       } else if (arityTag && defMethodMap && defMethodInfo) {
@@ -2738,11 +2796,16 @@ const processFileGroupFiles = (
         arityTag += constTagForId(defMethodMap, nodeName, arityForId, defMethodInfo, groups);
       }
       if (defMethodInfo?.graphIdSuffix !== undefined) arityTag = defMethodInfo.graphIdSuffix;
+      if (receiverQualifier) {
+        arityTag += `~receiver:${receiverQualifier}`;
+        methodProps.receiverQualifier = receiverQualifier;
+      }
       const parameterShapeTag =
         nodeLabel === 'Function' || nodeLabel === 'Method'
           ? parameterShapeIdTag(
               methodProps.parameterTypes as string[] | undefined,
               methodProps.parameterTypeClasses as ParameterTypeClass[] | undefined,
+              freeFunctionOverloads || arityTag.includes('~'),
             )
           : '';
       const classTemplateArguments =
@@ -2977,7 +3040,7 @@ const processFileGroupFiles = (
           ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
             ? { startColumn }
             : {}),
-          endLine: definitionNode ? mapRow(definitionNode.endPosition.row) : startLine,
+          ...storedDefinitionRange(provider, definitionNode, nodeLabel, startLine, mapRow),
           language: language,
           isExported,
           ...(qualifiedTypeName !== undefined ? { qualifiedName: qualifiedTypeName } : {}),
@@ -3075,7 +3138,7 @@ const processFileGroupFiles = (
           sourceId: fileId,
           targetId: nodeId,
           type: 'DEFINES',
-          confidence: 1.0,
+          confidence: EdgeConfidence.fileDefinition,
           reason: '',
         });
       }
@@ -3089,7 +3152,7 @@ const processFileGroupFiles = (
           sourceId: ownerId,
           targetId: nodeId,
           type: memberEdgeType,
-          confidence: 1.0,
+          confidence: EdgeConfidence.memberOwnership,
           reason: objectLiteralOwnerInfo
             ? 'object literal member belongs to exported object binding'
             : '',
@@ -3111,6 +3174,7 @@ const processFileGroupFiles = (
               facts &&
               (facts.seed ||
                 facts.forwardsUrl ||
+                facts.forwardsOptions ||
                 facts.forwardsTo.length > 0 ||
                 facts.moduleScope ||
                 facts.urlReturn !== undefined ||
@@ -3202,6 +3266,9 @@ const processFileGroupFiles = (
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
         const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset);
+        // Every hook runs before anything is recorded: one that throws leaves
+        // none of the file's facts behind.
+        const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);
         for (const call of calls ?? []) {
           // The wrapper call is a request site too (#3644): record the callable
           // that holds it, as the direct fetch sites do.
@@ -3211,6 +3278,11 @@ const processFileGroupFiles = (
         }
         for (const reexport of reexports ?? [])
           (result.fetchWrapperReexports ??= []).push(reexport);
+        if (urlConstants?.length) {
+          result.fetchUrlConstants ??= [];
+          // A loop, not spread arguments: a generated file may export thousands.
+          for (const constant of urlConstants) result.fetchUrlConstants.push(constant);
+        }
         if (routeFacts)
           (result.routeFacts ??= []).push({
             filePath: file.path,
@@ -3222,7 +3294,11 @@ const processFileGroupFiles = (
       }
     }
     if (parsedFile && !httpFailed) for (const def of wrapperDefs) result.fetchWrapperDefs.push(def);
-    else
+    else {
+      // A request site is a capture and stays; the base its URL opens with and the mount
+      // evidence are HTTP facts, withdrawn together, including the ones recorded before the failure.
+      for (let i = firstFetchCall; i < result.fetchCalls.length; i++)
+        withdrawHttpFacts(result.fetchCalls[i]);
       // These records stand for unknown facts. With `seed` false and nothing
       // forwarded they never prove a wrapper; they only make a name-only
       // match, a barrel or an import that may reach this file decline.
@@ -3237,6 +3313,7 @@ const processFileGroupFiles = (
           forwardsUrl: false,
           forwardsTo: [],
         });
+    }
 
     // Language-specific decorator route extraction via provider hook.
     // The provider's extractDecoratorRoutes walks the AST for framework-specific

@@ -119,7 +119,7 @@ describe('gitnexus build scripts', () => {
   it('compiles gitnexus-shared with gitnexus TypeScript, not a separate TypeScript 7 install', () => {
     const src = readFileSync(path.join(REPO_ROOT, 'gitnexus/scripts/build.js'), 'utf8');
     expect(src).toContain("path.join(ROOT, 'node_modules', 'typescript', 'lib', 'tsc.js')");
-    expect(src).toContain('execFileSync(process.execPath, [tscJs]');
+    expect(src).toContain('execFileSync(process.execPath, [tscJs, ...flags]');
     expect(src).not.toMatch(/node_modules['"]?, ['"]\.bin/);
     expect(src).not.toMatch(/execFileSync\([^)]*tsc\.cmd/);
     expect(src).not.toContain("typescript', 'bin', 'tsc'");
@@ -286,7 +286,7 @@ describe('workflows that need the web UI install it themselves', () => {
     const job = ciJobs['packaged-install-smoke'];
     expect(job?.strategy?.matrix?.os).toEqual([
       'windows-latest',
-      'macos-latest',
+      'macos-26',
       'ubuntu-latest',
       'ubuntu-24.04-arm',
     ]);

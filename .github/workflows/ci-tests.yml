@@ -22,8 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { provider: go, label: Go }
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
+          - { provider: python, label: Python }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -34,19 +36,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Coverage evidence is limited to sources changed in the tested merge tree.
+          fetch-depth: 2
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.provider == 'go'
+        with:
+          go-version: '1.23'
+          cache: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.provider == 'java'
         with:
           distribution: temurin
           java-version: '21'
-      - name: Enable source maps for conformance coverage
-        working-directory: gitnexus
-        run: |
-          jq '.compilerOptions.sourceMap = true' tsconfig.json > "$RUNNER_TEMP/conformance-tsconfig.json"
-          mv "$RUNNER_TEMP/conformance-tsconfig.json" tsconfig.json
-      # npm ci runs prepare, including the production build and shared-module rewrites.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.provider == 'python'
+        with:
+          python-version: '3.13'
       - uses: ./.github/actions/setup-gitnexus
+        env:
+          GITNEXUS_BUILD_SOURCE_MAPS: '1'
       - name: Ensure FTS + VECTOR extensions installed
         working-directory: gitnexus
         run: node --import tsx scripts/ensure-fts.ts
@@ -66,21 +75,29 @@ jobs:
                /^SF:/ { provider = index($0, prefix) == 1 }
                provider && /^DA:[0-9]+,[1-9][0-9]*$/ { hit = 1 }
                END { exit !hit }' coverage/conformance/lcov.info
+      - name: Record conformance source coverage
+        if: github.event_name == 'pull_request'
+        working-directory: gitnexus
+        run: >-
+          node tools/compiler-conformance/report-source-coverage.mjs
+          "$RUNNER_TEMP/conformance-v8" coverage/conformance/source-coverage.json --require-bundled-worker
       - name: Upload compiler conformance LCOV
         uses: ./.github/actions/upload-test-artifact
         with:
           name: ${{ matrix.provider }}-conformance-coverage
-          path: gitnexus/coverage/conformance/lcov.info
+          path: gitnexus/coverage/conformance/
 
-  java-platform-conformance:
+  platform-conformance:
     if: fromJSON(inputs.plan).release
-    name: Java platform conformance (${{ matrix.os }})
+    name: Go and Java platform conformance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # Pin macOS to macos-26 (Tahoe GA) instead of floating macos-latest;
+        # keeps native-binding CI on a versioned runner label (#2483).
+        os: [windows-latest, macos-26]
     env:
       GITNEXUS_WORKER_READY_TIMEOUT_MS: '60000'
     steps:
@@ -98,6 +115,9 @@ jobs:
       - name: Check persisted Java behavior and non-ASCII paths
         working-directory: gitnexus
         run: node tools/compiler-conformance/java/check-products.mjs --platform
+      - name: Check Go worker and incremental behavior
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/go/check-products.mjs --platform
 
   benchmark-baseline:
     if: fromJSON(inputs.plan).release
@@ -454,7 +474,9 @@ jobs:
     name: ubuntu / coverage ${{ matrix.shard }}/${{ needs.shard-plan.outputs.cov_total }}
     needs: shard-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The slowest shard takes 19 to 22 minutes on a normal runner; 25 left no
+    # room for a slow one, and a shard cut off there fails the whole run.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -544,14 +566,17 @@ jobs:
     needs: [tests, compiler-conformance, shard-plan]
     if: ${{ !cancelled() && (fromJSON(inputs.plan).coverage || fromJSON(inputs.plan).run.docker) }}
     runs-on: ubuntu-latest
-    # The optional LCOV upload has its own two-minute timeout after the tests.
     timeout-minutes: 17
     env:
       GITNEXUS_REQUIRE_FTS: '1'
+      # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
+      CONFORMANCE_PROVIDERS: go java typescript python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Compare the tested PR merge tree with its actual base (first parent).
+          fetch-depth: 2
       - name: Require selected CLI suites
         env:
           RUN_CLI: ${{ fromJSON(inputs.plan).run.cli }}
@@ -610,29 +635,48 @@ jobs:
           --outputFile=test-results.json
           --coverage
           --coverage.reporter=lcovonly
+          ${{ github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance && '--coverage.reporter=json' || '' }}
           --coverage.thresholds.autoUpdate=false
         working-directory: gitnexus
-      - name: Download Java conformance LCOV
+      - name: Preserve Vitest CLI LCOV for changed-code coverage
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
+        # Keep Vitest's line and branch inventory separate from the combined Sonar LCOV.
+        run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
+      - name: Download Go conformance coverage
+        id: go-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: go-conformance-coverage
+          path: ${{ runner.temp }}/go-conformance-coverage
+      - name: Download Java conformance coverage
         id: java-lcov-download
         if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
         uses: ./.github/actions/download-test-artifact
         with:
           name: java-conformance-coverage
           path: ${{ runner.temp }}/java-conformance-coverage
-      - name: Download TypeScript conformance LCOV
+      - name: Download TypeScript conformance coverage
         id: typescript-lcov-download
         if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
         uses: ./.github/actions/download-test-artifact
         with:
           name: typescript-conformance-coverage
           path: ${{ runner.temp }}/typescript-conformance-coverage
-      - name: Add compiler conformance to the CLI SonarQube report
+      - name: Download Python conformance coverage
+        id: python-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: python-conformance-coverage
+          path: ${{ runner.temp }}/python-conformance-coverage
+      - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.go-lcov-download.outcome == 'success' && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info
-          for provider in java typescript; do
+          for provider in $CONFORMANCE_PROVIDERS; do
             report="$RUNNER_TEMP/$provider-conformance-coverage/lcov.info"
             test -s "$report"
             cat "$report" >> coverage/lcov.info
@@ -667,7 +711,7 @@ jobs:
         run: node --import tsx scripts/test-completeness.ts --web-only
       - name: Set up the Docker image's Node version
         if: fromJSON(inputs.plan).run.docker && !fromJSON(inputs.plan).run.cli && !fromJSON(inputs.plan).run.web
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -695,32 +739,45 @@ jobs:
           counts=$(jq -sr '"\(map(.numPassedTests) | add) passed, \(map(.numPendingTests) | add) skipped"' \
             "$RUNNER_TEMP"/package-evidence/*/*test-results.json)
           echo "counts=$counts" >> "$GITHUB_OUTPUT"
-      # Vitest writes LCOV before it reports a threshold failure. Preserve the
-      # original test outcomes and let the scanner report any transfer failure.
-      - name: Stage LCOV for the scanner
+      # Vitest also writes LCOV when a threshold fails, so keep it for diagnosis.
+      - name: Stage LCOV reports
+        id: stage-lcov
         if: >-
-          !cancelled() && fromJSON(inputs.plan).coverage &&
-          ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+          !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).coverage
         env:
           CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
           WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
-        run: bash .github/scripts/copy-ci-reports.sh . "$RUNNER_TEMP/sonar-coverage" lcov
-      - name: Upload SonarQube coverage
-        if: >-
-          !cancelled() && fromJSON(inputs.plan).coverage &&
-          (!fromJSON(inputs.plan).run.conformance || steps.conformance-lcov.outcome == 'success') && ((github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository) ||
-          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        run: |
+          # Keep surviving reports even when another selected suite failed.
+          [[ -s gitnexus/coverage/lcov.info ]] || CLI=false
+          [[ -s gitnexus-web/coverage/lcov.info ]] || WEB=false
+          if [[ "$CLI" != true && "$WEB" != true ]]; then
+            echo "::error::No selected package produced an LCOV report."
+            exit 1
+          fi
+          bash .github/scripts/copy-ci-reports.sh . "$RUNNER_TEMP/lcov" lcov
+      - name: Upload LCOV reports
+        if: ${{ !cancelled() && steps.stage-lcov.outcome == 'success' }}
+        uses: ./.github/actions/upload-test-artifact
         with:
-          name: sonar-coverage
-          path: ${{ runner.temp }}/sonar-coverage/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 5
+          name: lcov
+          path: ${{ runner.temp }}/lcov/
+      - name: Require 80% coverage on changed code
+        if: ${{ !cancelled() && steps.stage-lcov.outcome == 'success' }}
+        env:
+          CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
+          WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
+          CLI_REPORT: ${{ fromJSON(inputs.plan).run.conformance && 'vitest-lcov.info' || 'lcov.info' }}
+          CONFORMANCE: ${{ fromJSON(inputs.plan).run.conformance }}
+        run: |
+          # Name every provider's report; a missing one fails the gate.
+          evidence=()
+          for provider in $CONFORMANCE_PROVIDERS; do
+            evidence+=("$RUNNER_TEMP/$provider-conformance-coverage/source-coverage.json")
+          done
+          node .github/scripts/changed-coverage.cjs \
+            "$RUNNER_TEMP/lcov/gitnexus/coverage/$CLI_REPORT" "$RUNNER_TEMP/lcov/gitnexus-web/coverage/lcov.info" \
+            gitnexus/coverage/coverage-final.json "${evidence[@]}"
 
   # Single source of truth for the platform-sensitive shard count. TOTAL below
   # generates both the shard index list (the matrix) and the /N denominator (job
@@ -776,14 +833,14 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: .vitest/timings
-          key: test-timings-v1-node22-vitest5-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: test-timings-v1-node22-vitest5-
+          key: test-timings-v2-macos26-node22-vitest5-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: test-timings-v2-macos26-node22-vitest5-
       - name: Prepare timing snapshot
         if: steps.execution.outputs.initialize == 'true'
         shell: bash
         run: |
           mkdir -p .vitest/timings
-          for profile in coverage windows-latest macos-latest; do
+          for profile in coverage windows-latest macos-26; do
             file=".vitest/timings/$profile.json"
             if [ ! -f "$file" ]; then printf '{}\n' > "$file"; fi
           done
@@ -826,7 +883,7 @@ jobs:
       fail-fast: false
       matrix:
         # Ubuntu already covered by the coverage job above
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-26]
         # Timing-based assignment uses the same frozen input for all N runners.
         # Keep the existing per-shard watchdog and matrix count.
         shard: ${{ fromJSON(needs.shard-plan.outputs.shards) }}
@@ -864,6 +921,10 @@ jobs:
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
+      - name: Check Python import paths on the native filesystem
+        if: matrix.shard == 1
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/python/check-products.mjs --platform
       # Warm-cache the installed LadybugDB FTS + VECTOR extensions
       # (~/.lbdb/extension) per OS + lockfile so a warm run skips the network
       # install entirely, and the parallel shards share one download across
@@ -923,7 +984,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-26]
     env:
       GITNEXUS_SHARD_PROFILE: ${{ matrix.os }}
     steps:
@@ -972,7 +1033,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: .vitest/timings
-          key: test-timings-v1-node22-vitest5-${{ github.run_id }}-${{ github.run_attempt }}
+          key: test-timings-v2-macos26-node22-vitest5-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Legacy three-shard check names summarize the release's native matrix.
   # PR branch protection uses CI Gate and the selected-suite execution check.
@@ -984,7 +1045,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-26]
         check: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -1017,7 +1078,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -1034,7 +1095,7 @@ jobs:
 
       # GITNEXUS_REQUIRE_ZIG=1: every OS in this matrix has a committed
       # vendored tree-sitter-zig prebuild (linux-arm64 is rebuilt by the
-      # prebuild workflow; ubuntu/windows/macos latest are x64/arm64 with
+      # prebuild workflow; ubuntu/windows/macos runners are x64/arm64 with
       # shipped binaries), so the smoke's "optional grammar may be absent"
       # exemption is revoked here and an ABI-broken Zig binding fails the
       # job instead of being accepted as a clean absence.
@@ -1057,7 +1118,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+        os: [windows-latest, macos-26, ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     # Windows pack + web install regularly exceeds 15 minutes when setup also
     # runs prepare/postinstall/build before prepack compiles the same tree again.
@@ -1078,7 +1139,7 @@ jobs:
           lifecycle-scripts: 'false'
 
       # Reproduce #3599's runtime after the shared action selects Node 22.x.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.os == 'ubuntu-24.04-arm'
         with:
           node-version: '22.23.1'
@@ -1291,7 +1352,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -1307,7 +1368,7 @@ jobs:
       # Switch to the engines-floor Node AFTER building — native deps built on
       # 22.x load across the whole 22.x ABI line, and nothing installs after this
       # (so no package-manager cache is needed).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.18.0'
           package-manager-cache: false
@@ -1498,6 +1559,19 @@ jobs:
         with:
           name: go-route-facts-benchmark
           path: gitnexus/go-route-facts.json
+          retention-days: 5
+
+      - name: Go ownership and deferred callable-flow scaling (#4027)
+        if: ${{ !cancelled() }}
+        working-directory: gitnexus
+        run: node --experimental-test-module-mocks bench/go-resolution-scaling/measure.cjs --check --output go-resolution-scaling.json
+
+      - name: Upload Go resolution measurements
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: go-resolution-scaling
+          path: gitnexus/go-resolution-scaling.json
           retention-days: 5
 
       - name: Cross-language scope-capture fingerprint + scaling guards
@@ -1917,6 +1991,13 @@ jobs:
         run: node --import tsx bench/inline-taint/measure.cjs --check
         working-directory: gitnexus
 
+      - name: Taint barrier-guard scaling / cleanliness (#3913)
+        if: ${{ !cancelled() }}
+        # Build-free: guarded corpus stays finding-free; unguarded keeps findings;
+        # scaling ratio gated vs baseline.json.
+        run: node --import tsx bench/taint-barrier-guards/measure.mjs --check
+        working-directory: gitnexus
+
       - name: Staged publication durability / scaling guards (#3591)
         if: ${{ !cancelled() }}
         run: node --import tsx bench/staged-publication/measure.cjs --check
@@ -2044,7 +2125,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         id: uv
         with:
           version: '0.11.23'
@@ -2091,7 +2172,7 @@ jobs:
         coverage-merge,
         abi-assert,
         cross-platform,
-        java-platform-conformance,
+        platform-conformance,
         benchmarks,
         eval-tests,
         eval-containment-linux,
@@ -2200,14 +2281,14 @@ jobs:
           persist-credentials: false
           # Oracle controls replay the immutable historical task sources.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.18.0'
           cache: npm
           cache-dependency-path: |
             gitnexus/package-lock.json
             gitnexus-shared/package-lock.json
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.11.23'
           python-version: '3.13'
@@ -2302,6 +2383,7 @@ jobs:
           tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout
           tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes
           tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs
+          tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path
           -q --junitxml="$JUNIT_REPORT"
         working-directory: eval
       - name: Upload pytest execution report
@@ -2323,7 +2405,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.11.23'
           python-version: '3.13'

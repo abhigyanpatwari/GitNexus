@@ -53,6 +53,39 @@ const EMPTY_MODEL = {
   methods: { lookupMethodByName: () => [] as readonly SymbolDefinition[] },
 } as unknown as SemanticModel;
 
+it('does not turn an unresolved global conversion into a selection in either index', () => {
+  const only = mkDef({
+    nodeId: 'def:one',
+    qualifiedName: 'one',
+    parameterCount: 1,
+    parameterTypes: ['T'],
+  });
+  const zero = { ...only, nodeId: 'def:zero', parameterCount: 0, parameterTypes: [] };
+  for (const pool of [[only], [zero, only]]) {
+    const model = {
+      ...EMPTY_MODEL,
+      symbols: { lookupCallableByName: () => pool },
+    } as unknown as SemanticModel;
+    for (const indexed of [[], pool]) {
+      const pick = (rank: number) =>
+        pickUniqueGlobalCallable(
+          'one',
+          model,
+          new Map([['one', indexed]]),
+          'caller.cpp',
+          undefined,
+          1,
+          undefined,
+          ['Input'],
+          undefined,
+          () => rank,
+        );
+      expect(pick(Number.NaN)).toBeUndefined();
+      expect(pick(0)).toBe(only);
+    }
+  }
+});
+
 // Corpus: a mix of unique names, a same-name-across-files bucket with one
 // file-local (C `static`) member, a distinct-qualifiedName ambiguous pair,
 // and a same-file arity-overload pair.

@@ -128,6 +128,19 @@ export function emitCsharpScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    // The grammar ends this node at the semicolon. Its lexical scope includes
+    // the declarations and usings that follow it in the compilation unit.
+    const namespace = grouped['@scope.namespace'];
+    if (namespace && nodeMap['@scope.namespace']?.type === 'file_scoped_namespace_declaration') {
+      grouped['@scope.namespace'] = {
+        ...namespace,
+        range: {
+          ...namespace.range,
+          endLine: tree.rootNode.endPosition.row + 1,
+          endCol: tree.rootNode.endPosition.column,
+        },
+      };
+    }
 
     // Decompose each `using_directive` so `interpretCsharpImport` sees
     // the kind/source/name/alias markers it consumes. Raw query match

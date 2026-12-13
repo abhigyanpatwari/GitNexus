@@ -93,7 +93,7 @@ try {
       const actual = gitNexusCallReport(pipeline, {
         names,
         ambiguousReasons: ['member-lookup-ambiguous', 'overload-ambiguous'],
-        excludeEdgeReasons: ['interface-dispatch'],
+        excludeEdgeReasons: ['interface-dispatch', 'interface-dispatch-self'],
         typeCaller: javaTypeIdentity,
       });
       for (const site of actual.sites) {

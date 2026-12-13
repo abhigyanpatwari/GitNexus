@@ -3,9 +3,14 @@ import { assertValidGraphNodeId } from '../graph/node-identity.js';
 /** Integrity failures must stop preservation before graph writeback. */
 export class EmbeddingIntegrityError extends Error {}
 
-export function assertValidEmbeddingKey(nodeId: string, chunkIndex: number, context: string): void {
+export function assertValidEmbeddingKey(
+  nodeId: string,
+  chunkIndex: number,
+  context: string,
+  nodeIdRecoveryHint?: string,
+): void {
   try {
-    assertValidGraphNodeId(nodeId, context);
+    assertValidGraphNodeId(nodeId, context, nodeIdRecoveryHint);
   } catch (cause) {
     throw new EmbeddingIntegrityError((cause as Error).message, { cause });
   }

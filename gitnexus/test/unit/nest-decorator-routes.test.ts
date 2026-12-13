@@ -1,8 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
-import { extractNestRoutes } from '../../src/core/ingestion/route-extractors/nest.js';
+import {
+  extractNestInheritanceFacts,
+  extractNestRoutes,
+} from '../../src/core/ingestion/languages/typescript/nest.js';
 import { normalizeExtractedRoutePath } from '../../src/core/ingestion/route-extractors/route-path.js';
 
 const tsParser = new Parser();
@@ -29,6 +32,17 @@ const urls = (source: string) => format(extract(source));
 const jsUrls = (source: string) => format(extractJs(source));
 
 describe('NestJS decorator routes', () => {
+  it.each([extract, extractJs])('enumerates array indices before other prototype keys', (read) => {
+    const names = ['10', '09', '4294967295', '2', '4294967294', '__proto__', '0'];
+    const members = names.map((name) => `@Get('${name}') '${name}'() {}`).join('\n');
+    const expected = ['0', '2', '10', '4294967294', '09', '4294967295', '__proto__'];
+    const direct = `@Controller('x') class Direct { ${members} }`;
+    const inherited = `class Base { ${members} } @Controller('x') class Child extends Base {}`;
+    for (const source of [direct, inherited]) {
+      expect(read(source).map((route) => route.routePath)).toEqual(expected);
+    }
+  });
+
   it('joins the controller prefix with each method path', () => {
     expect(
       urls(`
@@ -295,6 +309,16 @@ describe('NestJS decorator routes', () => {
     // Everything other than the path is the same route twice — in particular
     // the handler, or only one of the two URLs would resolve to a symbol.
     expect(routes.map((r) => r.handlerName)).toEqual(['search', 'search']);
+  });
+
+  it('skips comments in both the controller options array and the method paths', () => {
+    expect(
+      urls(`@Controller({ path: ['cats' /* controller */] })
+export class Cats {
+  @Get(['first', /* method */ 'second'])
+  both() {}
+}`),
+    ).toEqual(['GET /cats/first', 'GET /cats/second']);
   });
 
   it('reads a single-element array as that one path', () => {
@@ -712,6 +736,38 @@ describe('NestJS decorator routes', () => {
     expect(memberUrls(member)).toEqual(['GET /v/s']);
   });
 
+  it.each([
+    ['ts', tsParser],
+    ['js', jsParser],
+  ] as const)(
+    'recognizes method names across distinct syntax-node wrappers in %s',
+    (ext, parser) => {
+      const tree = parser.parse(`
+      @Controller('v') class C {
+        @Get('instance') get() {}
+        @Get('getter') get actual() { return 1; }
+        @Get('static') static hidden() {}
+      }
+    `);
+      const method = tree.rootNode.descendantsOfType('method_definition')[0];
+      const prototype = Object.getPrototypeOf(method) as Parser.SyntaxNode;
+      const original = prototype.childForFieldName;
+      // The native binding can return another JS wrapper for the same syntax node.
+      const fields = vi.spyOn(prototype, 'childForFieldName').mockImplementation(function (
+        this: Parser.SyntaxNode,
+        key: string,
+      ) {
+        const node = original.call(this, key);
+        return key === 'name' && node ? (Object.create(node) as Parser.SyntaxNode) : node;
+      });
+      try {
+        expect(format(extractNestRoutes(tree, 'controller.' + ext))).toEqual(['GET /v/instance']);
+      } finally {
+        fields.mockRestore();
+      }
+    },
+  );
+
   it('drops a decorated static method under the JavaScript grammar too', () => {
     // tree-sitter-javascript makes a method decorator a CHILD of
     // `method_definition`, so `children` reads `decorator | static |
@@ -738,8 +794,13 @@ describe('NestJS decorator routes', () => {
 
   // ─── Routes inherited from a base class in the same file ───────────
   //
-  // Every expectation below was checked against a running NestJS 12.5.0
-  // application: the listed URLs answer, the absent ones return 404.
+  // Where the extractor follows the chain, the expectation was checked against
+  // a running NestJS 12.5.0 application: the listed URLs answer, the absent
+  // ones return 404. Two kinds of case say nothing about NestJS. A base class
+  // the extractor cannot single out pins a refusal: those snippets are only
+  // parsed, and do not establish what NestJS serves. A chain that loops cannot
+  // run at all: its case pins that the walk ends, with the routes it met
+  // before the chain closed.
 
   it('mounts the handlers of a same-file base class under the controller prefix', () => {
     const routes = extract(`
@@ -913,6 +974,62 @@ describe('NestJS decorator routes', () => {
     ).toEqual(['POST /x/moved', 'GET /x/kept']);
   });
 
+  it.each([
+    ['TypeScript', urls],
+    ['JavaScript', jsUrls],
+  ] as const)('respects lexical value bindings in standalone %s extraction', (_language, read) => {
+    expect(
+      read(`
+      class Base { @Get('ping') ping() {} }
+      function build({ provider: Base }) {
+        @Controller('parameter') class FromParameter extends Base {}
+      }
+      function initialize() {
+        if (true) { var Base = class {}; }
+        @Controller('variable') class FromVariable extends Base {}
+      }
+      try {} catch (Base) {
+        @Controller('catch') class FromCatch extends Base {}
+      }
+      for (const Base of []) {
+        @Controller('loop') class FromLoop extends Base {}
+      }
+      function useModule({ Base: other = Base }) {
+        { const Base = other; void Base; }
+        @Controller('visible') class FromModule extends Base {}
+      }
+    `),
+    ).toEqual(['GET /visible/ping']);
+  });
+
+  it.each([
+    ['JavaScript', JavaScript, 'misleading.ts'],
+    ['TypeScript', TypeScript.typescript, ''],
+    ['TSX', TypeScript.tsx, 'embedded.vue'],
+  ] as const)(
+    'reuses the parsed %s tree for standalone inheritance',
+    (_name, grammar, filePath) => {
+      const parser = new Parser();
+      parser.setLanguage(grammar);
+      const source = String.raw`
+      class Base { @Get('ping') ['p\u0069ng']() {} }
+      function visible() { @Controller('visible') class Good extends Base {} }
+      function shadowed(Base) { @Controller('shadowed') class Hidden extends Base {} }
+    `;
+      const tree = parser.parse(source);
+      expect(tree.rootNode.hasError).toBe(false);
+      const parse = vi.spyOn(Parser.prototype, 'parse');
+      try {
+        const routes = extractNestRoutes(tree, filePath);
+        expect(format(routes)).toEqual(['GET /visible/ping']);
+        expect(routes.map((route) => route.handlerName)).toEqual(['ping']);
+        expect(parse).not.toHaveBeenCalled();
+      } finally {
+        parse.mockRestore();
+      }
+    },
+  );
+
   it('does not inherit a decorated static method or accessor of the base', () => {
     expect(
       urls(`
@@ -1038,5 +1155,260 @@ describe('NestJS decorator routes', () => {
         export class HealthController extends Base {}
       `),
     ).toEqual(['GET /health/ping']);
+  });
+
+  // ─── A controller written without a name ───────────────────────────
+  //
+  // `export default class { … }` is a class declaration without a name.
+  // tree-sitter gives it the `class` node of a class expression, as the value
+  // of the export statement, where a named class is a `class_declaration`.
+  // NestJS 12.5.0 serves each form below as listed.
+
+  it.each([
+    {
+      label: 'the decorator before `export`',
+      source: `
+        @Controller('x')
+        export default class {
+          @Get('own')
+          own() {}
+        }
+      `,
+    },
+    {
+      label: 'the decorator after `default`',
+      source: `
+        export default @Controller('x') class {
+          @Get('own')
+          own() {}
+        }
+      `,
+    },
+  ])('reads a controller without a name, with $label', ({ source }) => {
+    expect(urls(source)).toEqual(['GET /x/own']);
+    expect(jsUrls(source)).toEqual(['GET /x/own']);
+  });
+
+  it('gives a controller without a name the routes of a same-file base class', () => {
+    expect(
+      urls(`
+        class Base {
+          @Get('ping')
+          ping() {}
+
+          @Get('hidden')
+          hidden() {}
+        }
+
+        @Controller('x')
+        export default class extends Base {
+          @Get('own')
+          own() {}
+
+          hidden() {}
+        }
+      `),
+    ).toEqual(['GET /x/own', 'GET /x/ping']);
+  });
+
+  it('reads a controller without a name beside a named one', () => {
+    expect(
+      urls(`
+        @Controller('named')
+        export class NamedController {
+          @Get('a')
+          a() {}
+        }
+
+        @Controller('x')
+        export default class {
+          @Get('b')
+          b() {}
+        }
+      `),
+    ).toEqual(['GET /named/a', 'GET /x/b']);
+  });
+
+  it('reads a decorated class bound directly to an exported const', () => {
+    // SWC legacy decorators preserve both decorators. tsc experimentalDecorators
+    // rejects class-expression decorators with TS1206.
+    const source = `class Base { @Get('base') parent() {} }
+      export const Built = @Controller('x') class extends Base { @Get('own') own() {} };`;
+    expect(urls(source)).toEqual(['GET /x/own', 'GET /x/base']);
+    expect(jsUrls(source)).toEqual(['GET /x/own', 'GET /x/base']);
+  });
+
+  it('reads a module-local const controller mounted in its own Nest module', () => {
+    const source = `class Base { @Get('base') parent() {} }
+      const Built = @Controller('x') class Inner extends Base { @Get('own') own() {} };
+      @Module({ controllers: [Built] }) class AppModule {}
+      @Controller('child') class Child extends Built {}
+      @Controller('outside') class Outside extends Inner {}`;
+    for (const read of [urls, jsUrls]) {
+      expect(read(source)).toEqual([
+        'GET /x/own',
+        'GET /x/base',
+        'GET /child/own',
+        'GET /child/base',
+      ]);
+    }
+  });
+
+  it.each([
+    'export let Built = EXPR;',
+    'export var Built = EXPR;',
+    'export const Built = factory(EXPR);',
+    'export const { Built } = EXPR;',
+    'function make() { const Built = EXPR; return Built; }',
+  ])('declines an indirect, mutable or nested controller binding: %s', (source) => {
+    const expression = "@Controller('x') class { @Get('own') own() {} }";
+    expect(urls(source.replace('EXPR', expression))).toEqual([]);
+    expect(jsUrls(source.replace('EXPR', expression))).toEqual([]);
+  });
+
+  it('declines a namespace-local export', () => {
+    expect(
+      urls("namespace Outer { export const Built = @Controller('x') class { @Get() own() {} }; }"),
+    ).toEqual([]);
+  });
+});
+
+describe.each([
+  ['TypeScript', tsParser],
+  ['JavaScript', jsParser],
+] as const)('Nest extraction work in one %s file', (_language, parser) => {
+  it.each([16, 64])(
+    'bounds shared prototype body reads across %i controllers and preserves method identity',
+    (size) => {
+      const cases = Array.from({ length: size }, (_, i) => i);
+      const source = [
+        `class Root { @Get('original') 'action'() {} @Get('other') other() {} }`,
+        `class Middle extends Root {
+          get action() { return 1 }
+          ${cases.map((i) => `@Post('skip') static helper${i}() {}`).join('\n')}
+        }`,
+        ...cases.map(
+          (i) => `export const C${i} = @Controller('c${i}') class N${i} extends Middle {
+          @Get('own') own() {}
+        };`,
+        ),
+      ].join('\n');
+      const tree = parser.parse(source);
+      const middle = tree.rootNode.namedChildren.find(
+        (node) => node.childForFieldName('name')?.text === 'Middle',
+      );
+      const body = middle?.childForFieldName('body');
+      expect(body?.type).toBe('class_body');
+      const prototype: Parser.SyntaxNode = Object.getPrototypeOf(body);
+      // Different wrappers can represent this body. Count the native node across all of them.
+      const bodyReads = vi.spyOn(prototype, 'namedChildren', 'get');
+      const countReads = () =>
+        bodyReads.mock.contexts.filter((node: Parser.SyntaxNode) => node.id === body.id).length;
+      try {
+        expect(format(extractNestRoutes(tree, 'routes.ts'))).toEqual(
+          cases.flatMap((i) => [`GET /c${i}/own`, `GET /c${i}/other`]),
+        );
+        const routeReads = countReads();
+        expect(routeReads).toBeGreaterThan(0);
+        expect(extractNestInheritanceFacts(tree, 'routes.ts', [])?.controllers).toEqual([]);
+        const totalReads = countReads();
+        expect(totalReads).toBeGreaterThan(routeReads);
+        expect(totalReads).toBeLessThan(10);
+      } finally {
+        bodyReads.mockRestore();
+      }
+    },
+  );
+
+  it('preserves controller order across shared ancestors declared at different depths', () => {
+    const tree = parser.parse(`
+      class Root { @Get('root') root() {} }
+      class Shallow extends Root { @Get('shared') shared() {} }
+      class Deep extends Shallow { get root() {return 0} }
+      @Controller('first') class First extends Deep {}
+      @Controller('second') class Second extends Shallow {}
+      @Controller('third') class Third extends Deep { shared() {} }
+    `);
+    expect(format(extractNestRoutes(tree, 'routes.ts'))).toEqual([
+      'GET /first/shared',
+      'GET /second/shared',
+      'GET /second/root',
+    ]);
+  });
+
+  it('exports aliases of a redeclared var and retains its directly exported binding', () => {
+    const tree = parser.parse(`
+      export var item; var item;
+      export { item as one, item as two };
+      export * from './base';
+    `);
+    const facts = extractNestInheritanceFacts(tree, 'barrel.js', [
+      { kind: 'wildcard', targetRaw: './base', exportsOnly: true },
+    ]);
+    expect(facts?.explicitValueExports).toEqual(['item', 'one', 'two']);
+  });
+
+  it('indexes all imported bases once, preserving value, duplicate and type-only aliases', () => {
+    const cases = Array.from({ length: 32 }, (_, i) => i);
+    const tree = parser.parse(
+      cases.map((i) => `@Controller('c${i}') class C${i} extends B${i} {}`).join('\n'),
+    );
+    let reads = 0;
+    const imports = cases.map((i) => ({
+      get kind(): 'alias' {
+        reads++;
+        return 'alias';
+      },
+      localName: `B${i}`,
+      alias: `B${i}`,
+      importedName: `Base${i}`,
+      targetRaw: './base',
+      typeOnly: i === 0,
+    }));
+    imports.push(imports[1]);
+    const facts = extractNestInheritanceFacts(tree, 'routes.ts', imports);
+    expect(facts?.controllers.map(({ base }) => base.name)).toEqual(
+      cases.slice(2).map((i) => `Base${i}`),
+    );
+    expect(reads).toBeLessThanOrEqual(6 * imports.length);
+  });
+});
+
+describe('Nest module value export evidence', () => {
+  const facts = (source: string, file = 'leaf.ts') =>
+    extractNestInheritanceFacts(tsParser.parse(source), file, []);
+
+  it('keeps local value aliases while omitting erased exports, private bindings and declaration files', () => {
+    const source = `
+      const local = 42; export { local as Base };
+      export interface Erased { key: string }
+      export type OnlyType = string;
+      export declare const ambient: number;
+      const privateValue = 0;
+    `;
+    expect(facts(source)?.explicitValueExports).toEqual(['Base']);
+    expect(facts('export type { Local as Base }; interface Local {}')).toBeUndefined();
+    expect(facts('interface Local {}; export default (Local);')).toBeUndefined();
+    expect(facts('class Internal {}')).toBeUndefined();
+    expect(facts('export class Ambient {}', 'leaf.d.mts')).toBeUndefined();
+    expect(facts('export default 42')?.explicitValueExports).toEqual(['default']);
+  });
+
+  it('distinguishes a captured default expression from live aliases of the class binding', () => {
+    const member = "class Base { @Get('ping') ping() {} }";
+    const snapshot = facts(`export ${member}; export default (/* value */ Base);`);
+    expect(snapshot?.classes[0]).toMatchObject({
+      name: 'Base',
+      exportedAs: ['Base', 'default'],
+      defaultExpression: true,
+    });
+    for (const src of [
+      `export default ${member}; export { Base };`,
+      `export ${member}; export { Base as default };`,
+    ]) {
+      const cls = facts(src)?.classes[0];
+      expect(cls?.exportedAs.slice().sort()).toEqual(['Base', 'default']);
+      expect(cls).not.toHaveProperty('defaultExpression');
+    }
   });
 });

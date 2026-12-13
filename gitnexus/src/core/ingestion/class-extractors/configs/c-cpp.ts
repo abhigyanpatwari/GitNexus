@@ -1,11 +1,49 @@
 // gitnexus/src/core/ingestion/class-extractors/configs/c-cpp.ts
 
 import { SupportedLanguages } from 'gitnexus-shared';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ClassExtractionConfig } from '../../class-types.js';
 import {
   extractTemplateArguments,
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
+
+const anonNsOrdinalByTree = new WeakMap<object, Map<number, number>>();
+
+/** An unnamed `namespace { ... }` block. */
+export const isCppAnonymousNamespace = (node: SyntaxNode): boolean =>
+  node.type === 'namespace_definition' && !node.childForFieldName?.('name');
+
+/**
+ * Deterministic per-parent ordinal (`@anon1`, `@anon2`, ...) for unnamed
+ * `namespace_definition` blocks. Disambiguates sibling anonymous namespaces
+ * in one file without encoding shifting byte offsets into node IDs.
+ */
+export const cppAnonymousNamespaceSegment = (node: SyntaxNode): string => {
+  const treeKey = node.tree as object | undefined;
+  const cachedByTree = treeKey ? anonNsOrdinalByTree.get(treeKey) : undefined;
+  const cachedOrdinal = cachedByTree?.get(node.startIndex);
+  if (cachedOrdinal !== undefined) return `@anon${cachedOrdinal}`;
+
+  const parent = node.parent;
+  let ordinal = 1;
+  if (parent) {
+    let treeMap = cachedByTree;
+    if (treeKey && !treeMap) {
+      treeMap = new Map<number, number>();
+      anonNsOrdinalByTree.set(treeKey, treeMap);
+    }
+    let seen = 0;
+    for (const sibling of parent.namedChildren ?? []) {
+      if (isCppAnonymousNamespace(sibling)) {
+        seen += 1;
+        treeMap?.set(sibling.startIndex, seen);
+        if (sibling.startIndex === node.startIndex) ordinal = seen;
+      }
+    }
+  }
+  return `@anon${ordinal}`;
+};
 
 function shouldSkipCppTemplateDuplicateCapture(
   captureMap: Record<string, { text: string } | undefined>,
@@ -59,19 +97,19 @@ export const cppClassConfig: ClassExtractionConfig = {
   // #1978: key nested-type nodes by their fully-qualified path (Outer.Inner) so
   // same-tail nested types in one TU stay distinct instead of silently merging.
   qualifiedNodeId: true,
+  qualifiedMemberIds: true,
   // #1995: anonymous namespaces have no `name` child, so the generic scope walker
   // drops them (empty segment) and two `namespace { struct Inner {} }` blocks in one
   // TU collapse onto a single `Inner` node. Give each anonymous namespace_definition
-  // a deterministic per-block discriminator (its start byte — stable across the
-  // sequential and worker full-file parses) so the nested types stay distinct.
+  // a deterministic per-parent ordinal (`@anon1`, `@anon2`, ... — stable across the
+  // sequential and worker full-file parses and across edits above the block) so the
+  // nested types stay distinct.
   // Returning `undefined` for every other scope — named namespaces (incl. `inline
   // namespace`), classes, structs, named unions — falls through to the default
   // name-based extraction, leaving them unchanged. Anonymous UNIONS are not matched
   // here (members inject into the enclosing scope), so they keep yielding [].
   extractScopeSegments: (node) =>
-    node.type === 'namespace_definition' && !node.childForFieldName?.('name')
-      ? [`@anon${node.startIndex}`]
-      : undefined,
+    isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined,
   extractName: (node) => {
     const nameNode = node.childForFieldName?.('name');
     if (!nameNode) return undefined;

@@ -29,9 +29,11 @@ import {
   type HeritageSubstitutions,
 } from '../../heritage-substitutions.js';
 import {
+  EdgeConfidence,
   makeScopeId,
   type CallResultAssignmentSite,
   type ParsedFile,
+  type GroupedImportKind,
   type ReferenceSite,
   type RegistryProviders,
   type Scope,
@@ -75,6 +77,7 @@ import {
   DEFAULT_PDG_MAX_TAINT_HOPS,
   type TaintEmitLimits,
 } from '../../taint/emit.js';
+import { discoverBarrierValidators, discoverProtoGuardRefs } from '../../taint/barrier-guards.js';
 import { registerBuiltinTaintModels } from '../../taint/typescript-model.js';
 import { createMemoizedRefinement } from '../../taint/guard-refinement.js';
 import { getSourceSinkConfig } from '../../taint/source-sink-registry.js';
@@ -94,7 +97,7 @@ import {
   emitReceiverBoundCalls,
   MAX_INTERFACE_DISPATCH_FANOUT,
 } from '../passes/receiver-bound-calls.js';
-import { emitFreeCallFallback } from '../passes/free-call-fallback.js';
+import { emitFreeCallFallback, type PublishedFreeCallSite } from '../passes/free-call-fallback.js';
 import {
   emitPropertyDispatchCalls,
   MAX_PROPERTY_DISPATCH_FANOUT,
@@ -113,6 +116,7 @@ import {
   type CalleeIdAccumulator,
 } from '../graph-bridge/callee-id-sink.js';
 import { emitImportEdges } from '../graph-bridge/imports-to-edges.js';
+import { resolvedFilesReader } from '../graph-bridge/on-demand-targets.js';
 import {
   callableFlowSiteKey,
   collectDeferredIndirectCollection,
@@ -381,9 +385,26 @@ function emitInheritanceEdgeDirect(
     sourceId: callerGraphId,
     targetId: targetGraphId,
     type: edgeType,
-    confidence: 0.85,
+    confidence: EdgeConfidence.resolvedInheritance,
     reason: 'scope-resolution: inherits',
   });
+}
+
+function refineImportedReferences(
+  files: ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  provider: ScopeResolver,
+  fileContents: () => ReadonlyMap<string, string>,
+): ScopeResolutionIndexes {
+  const replacements = provider.refineImportedReferences?.(files, scopes, fileContents());
+  if (!replacements?.size) return scopes;
+  const refine = (site: ReferenceSite) => replacements.get(site) ?? site;
+  for (const [index, file] of files.entries()) {
+    if (file.referenceSites.some((site) => replacements.has(site))) {
+      files[index] = { ...file, referenceSites: file.referenceSites.map(refine) };
+    }
+  }
+  return { ...scopes, referenceSites: Object.freeze(scopes.referenceSites.map(refine)) };
 }
 
 /**
@@ -614,6 +635,29 @@ function preEmitInheritanceEdges(
   return handledSites;
 }
 
+function emitStructuralMethodImplementations(
+  graph: KnowledgeGraph,
+  nodeLookup: ReturnType<typeof buildGraphNodeLookup>,
+  matches: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>> | undefined,
+): void {
+  matches?.forEach((contracts, method) => {
+    const sourceId = resolveDefGraphId(method.filePath, method, nodeLookup);
+    if (!sourceId) return;
+    for (const contract of contracts) {
+      const targetId = resolveDefGraphId(contract.filePath, contract, nodeLookup);
+      if (!targetId) continue;
+      graph.addRelationship({
+        id: generateId('METHOD_IMPLEMENTS', `${sourceId}->${targetId}`),
+        sourceId,
+        targetId,
+        type: 'METHOD_IMPLEMENTS',
+        confidence: EdgeConfidence.methodImplementationMatch,
+        reason: '',
+      });
+    }
+  });
+}
+
 /**
  * Emit language-inferred structural interface implementations before MRO and
  * interface dispatch are built. Languages such as Go do not declare
@@ -665,7 +709,7 @@ function emitDetectedInterfaceImplementations(
         sourceId,
         targetId,
         type: 'IMPLEMENTS',
-        confidence: 0.85,
+        confidence: EdgeConfidence.interfaceImplementation,
         // The receiver form rides in `reason` because relationships carry no
         // arbitrary properties — adding one would change the relation DDL and
         // move SCHEMA_FINGERPRINT, forcing a full re-analyze for a fact that a
@@ -680,6 +724,8 @@ function emitDetectedInterfaceImplementations(
       });
     }
   }
+
+  emitStructuralMethodImplementations(graph, nodeLookup, detected.methodImplementations);
 
   // The interfaces this provider could not decide. They mint no edges — they
   // exist so a query can report a lower bound instead of a confident zero
@@ -703,6 +749,7 @@ interface RunScopeResolutionInput {
     readonly indexes: ScopeResolutionIndexes;
     readonly referenceBindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
   }) => void;
+  readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
   readonly graph: KnowledgeGraph;
   /**
    * Semantic model populated by the legacy `parse` phase. Scope-
@@ -828,6 +875,8 @@ interface RunScopeResolutionInput {
    * Cache miss is safe — falls back to fresh extract.
    */
   readonly preExtractedParsedFiles?: ReadonlyMap<string, ParsedFile>;
+  /** Owning resolver for parsing and scope-sensitive fallback in a mixed-language pass. */
+  readonly sourceResolverForFile?: (filePath: string) => ScopeResolver | undefined;
   /**
    * Out-of-core scope index. Under PDG heap pressure for eligible providers,
    * or when enabled with `GITNEXUS_DISK_SCOPE_INDEX`, the scope tree is sealed at
@@ -998,13 +1047,15 @@ export function runScopeResolution(
     if (parsed === undefined) {
       const cachedTree = treeCache?.get(file.path);
       let extractionWarned = false;
-      const parseContext = provider.fileParseContext?.(
+      const sourceResolver = input.sourceResolverForFile?.(file.path) ?? provider;
+      const sourceProvider = sourceResolver.languageProvider;
+      const parseContext = sourceResolver.fileParseContext?.(
         file.path,
         file.content,
         input.resolutionConfig,
       );
       parsed = extractParsedFile(
-        provider.languageProvider,
+        sourceProvider,
         file.content,
         file.path,
         (warning) => {
@@ -1019,15 +1070,15 @@ export function runScopeResolution(
         if (extractionWarned) scopeExtractionFailedPaths.push(file.path);
         continue;
       }
-      const captureSideChannel = provider.languageProvider.collectCaptureSideChannel?.(file.path);
+      const captureSideChannel = sourceProvider.collectCaptureSideChannel?.(file.path);
       if (captureSideChannel !== undefined) parsed = { ...parsed, captureSideChannel };
-      if (input.pdg === true && provider.languageProvider.collectSourceCfgs) {
+      if (input.pdg === true && sourceProvider.collectSourceCfgs) {
         const warnCfg = (message: string): void => {
           logger.warn(message);
           input.onWarn?.(message);
         };
         try {
-          const { cfgs, skipped } = provider.languageProvider.collectSourceCfgs(
+          const { cfgs, skipped } = sourceProvider.collectSourceCfgs(
             file.content,
             file.path,
             input.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
@@ -1192,6 +1243,14 @@ export function runScopeResolution(
     }
   }
   const filterWildcardNames = provider.filterWildcardNames;
+  const groupedImportKinds = new Set<GroupedImportKind>([
+    ...(provider.groupsWildcardImportTargets === true ? (['wildcard'] as const) : []),
+    ...(provider.groupsImportTargetKinds ?? []),
+  ]);
+  const moduleItemsNamed = provider.moduleItemsNamed;
+  const { wildcardItems, namedItems, importRestrictionAdmits, importRestrictionKey } = provider;
+  const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
+  const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
   const forceScopeSpill = parseTruthyEnv(diskScopeSetting);
@@ -1202,7 +1261,7 @@ export function runScopeResolution(
     scopeStorePath !== undefined &&
     input.onResolved === undefined &&
     !parseTruthyEnv(process.env.INGESTION_EMIT_SCOPES);
-  const finalized = finalizeScopeModel(parsedFiles, {
+  const extracted = finalizeScopeModel(parsedFiles, {
     spillableScopeTree: forceScopeSpill || allowPressureSpill,
     moduleExports: provider.moduleExports,
     hooks: {
@@ -1211,8 +1270,8 @@ export function runScopeResolution(
       // `GITNEXUS_DISABLE_IMPORT_GROUPS=1` restores one edge per imported file,
       // for comparing the two storage forms on the same build.
       groupsWildcardTargets:
-        provider.groupsWildcardImportTargets === true &&
-        !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
+        groupedImportKinds.size > 0 && !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
+      groupedImportKinds,
       resolveImportTarget: (targetRaw, fromFile, _workspaceIndex, parsedImport) =>
         provider.resolveImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, {
           parsedFiles,
@@ -1225,16 +1284,49 @@ export function runScopeResolution(
       filterWildcardNames:
         filterWildcardNames === undefined
           ? undefined
-          : (targetModuleScope, names) =>
-              filterWildcardNames(targetModuleScope, names, parsedFiles),
+          : (targetModuleScope, names, _workspace, reexports) =>
+              filterWildcardNames(targetModuleScope, names, parsedFiles, reexports),
       mergeBindings: (existing, incoming, scopeId) =>
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
+      wildcardCollisionNamespaces:
+        wildcardCollisionNamespaces === undefined
+          ? undefined
+          : (def, importingFile, scope, source) =>
+              wildcardCollisionNamespaces(def, importingFile, importWorkspace, scope, source),
+      importRestrictionKey:
+        importRestrictionKey &&
+        ((restriction, file) => importRestrictionKey(restriction, file, importWorkspace)),
+      importRestrictionAdmits:
+        importRestrictionAdmits &&
+        ((restriction, declaringFile, file, scope, source) =>
+          importRestrictionAdmits(
+            restriction,
+            declaringFile,
+            file,
+            importWorkspace,
+            scope,
+            source,
+          )),
+      namedItems:
+        namedItems &&
+        ((source, targetFile, fromFile) =>
+          namedItems(source, targetFile, fromFile, importWorkspace)),
+      moduleItemsNamed:
+        moduleItemsNamed === undefined
+          ? undefined
+          : (targetModuleScope, name) => moduleItemsNamed(targetModuleScope, name, parsedFiles),
+      wildcardItems:
+        wildcardItems === undefined
+          ? undefined
+          : (parsedImport, targetFile, importingFile) =>
+              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles, importWorkspace),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
   });
+  const finalized = refineImportedReferences(parsedFiles, extracted, provider, getFileContents);
   // Import-visible namespaces are bindings: publish them before the first pass
   // that reads one (inheritance resolution below).
   provider.populateImportNamespaces?.(parsedFiles, finalized);
@@ -1371,8 +1463,19 @@ export function runScopeResolution(
   // finalized result through an `as` cast — every member is written here,
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
+  const sourceResolverForFile = input.sourceResolverForFile;
   const indexes: ScopeResolutionIndexes = {
     ...finalized,
+    namespaceReceiverPaths: provider.namespaceReceiverPaths,
+    // Keep all files available through lexical and import bindings. Name-only
+    // guesses see the same file universe as the pass's own language.
+    nameFallbackFiles:
+      sourceResolverForFile &&
+      new Set(
+        parsedFiles
+          .filter((file) => (sourceResolverForFile(file.filePath) ?? provider) === provider)
+          .map((file) => file.filePath),
+      ),
     methodDispatch,
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
@@ -1639,6 +1742,12 @@ export function runScopeResolution(
     scopes: indexes,
     providers: registryProviders,
     qualifiedTypeMemberKind: provider.qualifiedTypeMemberKind,
+    typeReferenceBindings: provider.bindTypeReferences?.(
+      parsedFiles,
+      indexes,
+      input.resolutionConfig,
+    ),
+    recordResolutionOutcome,
     isNamespaceMemberVisible:
       memberVisibleToQualifier === undefined
         ? undefined
@@ -1857,7 +1966,10 @@ export function runScopeResolution(
         {
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
+          invocationRejection: provider.invocationRejection,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
+          resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
+          isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
@@ -1886,6 +1998,7 @@ export function runScopeResolution(
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
+          onFreeCallSite: input.onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -2080,7 +2193,8 @@ export function runScopeResolution(
         answeredAfterReceiverPass,
       );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+  const nameFallbackDisabled =
+    (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
   const uniqueNameProperties = callableFlowOnly
     ? {
         emitted: 0,
@@ -2100,6 +2214,7 @@ export function runScopeResolution(
         sharedPropertyIndex,
         nameFallbackDisabled,
         answeredAfterReceiverPass,
+        provider.excludeEnumMembersFromNameFallback === true,
       );
   withdrawAnsweredReceiverDrops(resolutionOutcomes, answeredAfterReceiverPass);
   probeEmit('properties-end', `outcomes=${resolutionOutcomes.length}`);
@@ -2111,6 +2226,13 @@ export function runScopeResolution(
   // wrapper calls must populate the callee accumulator before actual→formal
   // propagation. `graph.addRelationship` remains first-write-wins, so precise
   // edges already emitted for a site retain ownership.
+  const handledPropertyCalls = new Set<string>();
+  const recordHandledPropertyCall = deferredIndirectSites.size
+    ? (filePath: string, site: ReferenceSite) => {
+        const key = callableFlowSiteKey(filePath, site.atRange);
+        if (deferredIndirectSites.has(key)) handledPropertyCalls.add(key);
+      }
+    : undefined;
   const propertyDispatch = callableFlowOnly
     ? {
         usesEmitted: 0,
@@ -2136,6 +2258,7 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
         },
         recordSourceBinding,
+        recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the
@@ -2174,6 +2297,7 @@ export function runScopeResolution(
           qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           deferredIndirectSites,
+          handledPropertyCalls,
           callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
           onWarn: (warning) =>
             logger.warn(
@@ -2187,6 +2311,24 @@ export function runScopeResolution(
     onDemandImportTargets === undefined
       ? undefined
       : new Map(emitParsedFiles.map((parsed) => [parsed.filePath, parsed]));
+  const onDemandKinds =
+    provider.onDemandImportEdgeKinds === undefined
+      ? undefined
+      : new Set(provider.onDemandImportEdgeKinds);
+  const resolvedFilesOf = resolvedFilesReader(graph);
+  const onDemandTargetsOf =
+    onDemandImportTargets === undefined || importSources === undefined
+      ? undefined
+      : (sourceFile: string) => {
+          const parsed = importSources.get(sourceFile);
+          if (parsed === undefined) return undefined;
+          return onDemandImportTargets(
+            parsed,
+            indexes,
+            (file) => importSources.get(file),
+            resolvedFilesOf,
+          );
+        };
   const importsEmitted = callableFlowOnly
     ? 0
     : emitImportEdges(
@@ -2194,12 +2336,8 @@ export function runScopeResolution(
         indexes.imports,
         indexes.scopeTree,
         provider.importEdgeReason,
-        onDemandImportTargets === undefined
-          ? undefined
-          : (sourceFile) => {
-              const parsed = importSources?.get(sourceFile);
-              return parsed === undefined ? undefined : onDemandImportTargets(parsed, indexes);
-            },
+        onDemandTargetsOf,
+        onDemandKinds,
       );
   probeEmit('imports-end', `emitted=${importsEmitted}`);
 
@@ -2314,6 +2452,35 @@ export function runScopeResolution(
     // harvest needs it for EVERY language (it is pure data-dependence, no taint
     // model), and the taint summary harvest reuses it when taintSpec is present.
     const fnNodeIndex = input.prebuiltFunctionNodeIndex ?? buildFunctionNodeIndex(graph);
+    // Cross-file proto-reject helpers (name + filePath): discover once over
+    // every emit-safe CFG. emitFileTaint scopes by import target so a proto
+    // isValidKey in module A does not disable a genuine isValidKey from B.
+    // Per-element try + discoverProtoGuardRefs' own try: throwing getters
+    // (including block.text) skip that CFG, not abort runScopeResolution.
+    // Proto/alphabet discovery is only consumed by emitFileTaint (gated on
+    // taintSpec). Skip the repo-wide CFG/CDG scan for PDG languages with no
+    // taint model.
+    const allEmitSafeCfgs =
+      taintSpec === undefined
+        ? []
+        : emitParsedFiles.flatMap((pf) => {
+            const side = pf.cfgSideChannel;
+            if (!Array.isArray(side)) return [];
+            const out: FunctionCfg[] = [];
+            for (const c of side as readonly (FunctionCfg | undefined | null)[]) {
+              try {
+                if (isEmitSafeCfg(c)) out.push(c);
+              } catch {
+                // Malformed / hostile CFG element — skip (same isolation as below).
+              }
+            }
+            return out;
+          });
+    const repoProtoGuards = taintSpec === undefined ? [] : discoverProtoGuardRefs(allEmitSafeCfgs);
+    // Repo-wide alphabet validators (#3913 body evidence) — scoped per file
+    // via resolveVisibleValidators inside emitFileTaint.
+    const repoValidators =
+      taintSpec === undefined ? [] : discoverBarrierValidators(allEmitSafeCfgs);
     for (const pf of emitParsedFiles) {
       const cfgs = pf.cfgSideChannel;
       // Defensive: cfgSideChannel is opaque (`unknown`) and crosses the cache /
@@ -2453,6 +2620,16 @@ export function runScopeResolution(
             rdSolve,
             pf,
             refine,
+            repoProtoGuards,
+            (imp) =>
+              provider.resolveImportTarget(
+                imp.targetRaw ?? '',
+                pf.filePath,
+                allFilePaths,
+                resolutionConfig,
+                { parsedFiles, parsedImport: imp },
+              ),
+            repoValidators,
           );
           if (PROF) taintMs += performance.now() - t1;
           taintTotals.analyzed += taint.functionsAnalyzed;

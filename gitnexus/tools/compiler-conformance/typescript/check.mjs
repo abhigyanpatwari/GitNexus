@@ -7,7 +7,7 @@ import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
 import { lookupNameClaim } from '../../../dist/core/ingestion/scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/ids.js';
 import { buildGraphNodeLookup } from '../../../dist/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
-import { compareReports } from '../compare.mjs';
+import { compareReports, relationshipSite } from '../compare.mjs';
 import { graphDeclaration } from '../gitnexus-report.mjs';
 import { compilerReport, emptyReport, graphRelations, relations } from './compiler-report.mjs';
 
@@ -42,7 +42,8 @@ export function publishedPropertyAccess(edge) {
   const statedKind = edge.reason?.split(': ').at(-1);
   if (statedKind === 'read' || statedKind === 'write')
     assert.equal(kind, statedKind, 'Conflicting property access direction: ' + edge.id);
-  if (edge.reason === 'interface-dispatch') return undefined;
+  if (edge.reason === 'interface-dispatch' || edge.reason === 'interface-dispatch-self')
+    return undefined;
   return { kind, start: line + ':' + col, end: endLine + ':' + endCol };
 }
 
@@ -155,14 +156,6 @@ function recordInventory(result, graph, owners, { graphIdentity, callableIdentit
   }
 }
 
-function relationshipSite(relation, edge, file) {
-  if (relation !== 'CALLS' && relation !== 'USES') return;
-  const prefix = 'rel:' + relation + ':' + edge.sourceId + '->' + edge.targetId + ':';
-  if (!edge.id.startsWith(prefix)) return;
-  const span = /^(\d+:\d+):(\d+:\d+)$/.exec(edge.id.slice(prefix.length));
-  if (span) return { file, start: span[1], end: span[2] };
-}
-
 function reportedRelation(relation, edge, to) {
   if (relation === 'CALLS' && to.label === 'Property') return 'CALLABLE_PROPERTIES';
   if (relation === 'USES' && edge.reason === 'scope-resolution: value-ref')
@@ -171,7 +164,7 @@ function reportedRelation(relation, edge, to) {
 }
 
 function recordRelationship(result, graph, relation, edge, context) {
-  if (edge.reason === 'interface-dispatch') return;
+  if (edge.reason === 'interface-dispatch' || edge.reason === 'interface-dispatch-self') return;
   if (
     relation === 'USES' &&
     !['scope-resolution: value-ref', 'scope-resolution: type-reference'].includes(edge.reason)

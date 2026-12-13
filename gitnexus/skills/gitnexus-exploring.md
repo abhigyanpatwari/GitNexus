@@ -30,8 +30,8 @@ the bound repository and index freshness alongside your explanation.
 
 ```
 1. Bind the repository once; use hot-tool staleness on subsequent calls
-2. If no symbol is known: query({search_query: "<concept>", limit: 3, max_symbols: 3})
-3. context({uid: "<returned id>"})                → Inspect the selected symbol
+2. If no symbol is known: query({search_query: "<concept>", repo: "my-app", limit: 3, max_symbols: 3})
+3. context({uid: "<returned id>", repo: "my-app"}) → Inspect the selected symbol
 4. Read a process resource only when its full trace answers an unresolved question
 ```
 
@@ -73,9 +73,10 @@ or `maxLines` for a whole-file read, if that tool is available. Use
 Filters retain requested sections/categories and hide the others; they do not prove other references
 are absent or make the existing bounded search exhaustive. Read `response_filter`,
 `warning`, `partial`, `truncated`, `epistemic` and `staleness`. Remove filters when
-broader evidence is needed. `maxTokens` is a last-resort byte cutoff that can cut
-JSON: narrow the request rather than treating a cut response as complete. Never
-use a filtered caller view to waive the required impact check or an UNKNOWN risk.
+broader evidence is needed. `maxTokens` keeps the first items of each list and
+records what it dropped in `trimmedForBudget`: a trimmed list is not complete, so
+narrow the request when you need all of it. Never use a filtered or trimmed caller
+view to waive the required impact check or an UNKNOWN risk.
 
 ## Checklist
 

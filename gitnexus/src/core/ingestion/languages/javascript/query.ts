@@ -49,10 +49,14 @@
 import Parser from 'tree-sitter';
 import { literalPropertyKeyQuery } from '../typescript/identifiers.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
+import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
+import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
 import JS from 'tree-sitter-javascript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  JS_INITIALIZER_WRAPPERS,
+  wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
 const JS_GRAMMAR = JS as Parameters<Parser['setLanguage']>[0];
@@ -80,6 +84,9 @@ ${unboundCallableQuery('declaration.function')}
 (generator_function) @scope.function @receiver-owner.this
 (arrow_function) @scope.function
 (method_definition) @scope.function @receiver-owner.this
+;; ES2022 class static initialization blocks (§15.7.3.3): isolate \`var\` and
+;; bind their own (class-static) \`this\` without creating a named callable node.
+(class_static_block) @scope.function @receiver-owner.this
 
 ;; Object literals get their own scope boundary -- see the matching
 ;; comment in typescript/query.ts (#2545/#2551). Prevents a
@@ -587,6 +594,12 @@ ${unboundCallableQuery('declaration.function')}
         (function_expression) @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
+;; Parenthesized callable initializers (#323): \`const F = (fn)\` and
+;; \`const F = (forwardRef((p, r) => ...))\`. The shapes of the plain and
+;; HOC-wrapped rules above under parentheses (\`JS_INITIALIZER_WRAPPERS\`),
+;; with the same anchors.
+${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declaration.name', fn: ' @declaration.function', definition: '' })}
+
 ;; HOC-wrapped default exports (JS parity with TS patterns in
 ;; languages/typescript/query.ts). The emit phase rewrites
 ;; @declaration.name to a file-derived name so wrapper helpers do not
@@ -715,6 +728,9 @@ ${unboundCallableQuery('declaration.function')}
     (call_expression
       function: (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Null ternary: const u = id ? new User() : null / id ? getUser() : null.
+;; See the matching block in typescript/query.ts.
+${nullTernaryQuery('javascript')}
 ;; Member-access alias: const addr = user.address
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -845,6 +861,12 @@ ${unboundCallableQuery('declaration.function')}
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule above still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2). VALUE POSITIONS ONLY — a blanket
 ;; \`(identifier)\` rule would mint a site for every token in the file.

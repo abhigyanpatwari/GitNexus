@@ -9,7 +9,7 @@ import { perFileSet } from '../../utils/per-file-set.js';
 import { getWorkspaceFileIndex } from '../../utils/workspace-file-index.js';
 import type { SuffixIndex } from '../../utils/suffix-index.js';
 import { suffixResolve } from '../../utils/suffix-index.js';
-import type { CSharpProjectConfig, CSharpNamespaceEvidence } from '../../language-config.js';
+import type { CSharpProjectConfig, CSharpNamespaceEvidence } from './project-scan.js';
 import { csharpSuffixFallbackAllowed } from './namespace-gate.js';
 import { EXTENSIONS } from '../import-candidates.js';
 

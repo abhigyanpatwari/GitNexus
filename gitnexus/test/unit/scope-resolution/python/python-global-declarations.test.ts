@@ -122,4 +122,40 @@ describe('Python global declaration ownership', () => {
 `;
     expect(bindingScopes(source, 'target')).toEqual(['Function']);
   });
+
+  it('withholds inferred value types only for module variables rebound through global', () => {
+    const source = `class Foo: pass
+class Bar: pass
+declared: Foo = Foo()
+current = Foo()
+stable = Foo()
+alias = stable
+[(comp := Foo()) for _ in range(1)]
+def refresh():
+    global declared, current, alias, comp
+    declared = Foo()
+    current = Bar()
+    alias = Bar()
+    comp = Bar()
+def local_use():
+    current = Foo()
+`;
+    const typeBindings = emitPythonScopeCaptures(source, 'globals.py').flatMap((match) => {
+      const name = match['@type-binding.name'];
+      if (name === undefined) return [];
+      const kind = ['annotation', 'constructor', 'alias'].find(
+        (suffix) => match[`@type-binding.${suffix}`] !== undefined,
+      );
+      return [`${kind} ${name.text}@${name.range.startLine}`];
+    });
+    // The annotation survives, an untouched module variable keeps its inferred
+    // type, and a function-local of the same name is not the module variable.
+    // Every inferred value of a global-written name is withheld, including the
+    // comprehension walrus that binds in the module.
+    expect(typeBindings.sort()).toEqual([
+      'annotation declared@3',
+      'constructor current@15',
+      'constructor stable@5',
+    ]);
+  });
 });

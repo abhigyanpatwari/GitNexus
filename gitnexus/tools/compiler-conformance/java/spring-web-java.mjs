@@ -51,7 +51,7 @@ export function compareSpringJava(root, result) {
     const report = gitNexusCallReport(result, {
       names: ref.declarations.filter(({ kind }) => kind === 'Method').map(({ name }) => name),
       typeCaller: javaTypeIdentity,
-      excludeEdgeReasons: ['interface-dispatch'],
+      excludeEdgeReasons: ['interface-dispatch', 'interface-dispatch-self'],
     });
     if (ref.sites.length || ref.edges.length) compareReports(ref, report);
     else {
