@@ -74,7 +74,11 @@ jobs:
       - name: Verify shared toolchain and compiler comparison controls
         if: matrix.provider == 'c'
         working-directory: gitnexus
-        run: node --test tools/compiler-conformance/toolchain.test.mjs tools/compiler-conformance/native/controls.test.mjs
+        run: >-
+          node --import tsx --test
+          tools/compiler-conformance/toolchain.test.mjs
+          tools/compiler-conformance/native/controls.test.mjs
+          tools/compiler-conformance/support/fixtures.test.ts
       - name: Compare fixture declarations with GitNexus
         working-directory: gitnexus
         env:
@@ -110,7 +114,7 @@ jobs:
 
   platform-conformance:
     if: fromJSON(inputs.plan).release
-    name: Go and Java platform conformance (${{ matrix.os }})
+    name: Native platform conformance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -139,6 +143,9 @@ jobs:
       - name: Check Go worker and incremental behavior
         working-directory: gitnexus
         run: node tools/compiler-conformance/go/check-products.mjs --platform
+      - name: Check resolution through workers and persistent stores
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/check-resolution.mjs --platform
 
   benchmark-baseline:
     if: fromJSON(inputs.plan).release

@@ -11,7 +11,7 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 
 const roots: string[] = [];
 after(() => {

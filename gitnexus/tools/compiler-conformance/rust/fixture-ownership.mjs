@@ -27,17 +27,15 @@ function ownsProject(candidate) {
 
 export const rustFixtureRule = {
   label: 'Rust',
+  resolutionRows: true,
   extension: '.rs',
   mentionsFixture: /rust|qualified-over-local-rust|FIXTURES|\.rs\b/i,
   ownsProject,
   source:
     /\b(?:fn|struct|enum|trait|type|mod|use|const|static|impl)\s+[\p{XID_Start}_]|\bimpl\s*</u,
   inlineSuites: /(?:^|\/)(?:integration\/(?:resolvers\/|rust[-.])|conformance\/rust\/)/,
-  // Shared cross-language suites that legitimately test Rust alongside other languages.
+  // Performance measurements stay in the integration benchmark job.
   independentSuites: new Set([
-    'generic-field-receiver-matrix.test.ts',
-    'local-import-persistence.test.ts',
-    'receiver-chain-walker-spellings.test.ts',
     'rust-pipeline-benchmark.test.ts',
     'rust-scope-capture-tripwire.test.ts',
   ]),

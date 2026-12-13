@@ -70,9 +70,8 @@
  *      `using static X = Y.Z;`, attributes, and preprocessor-gated
  *      declarations are all recognized correctly.
  *
- * The `test/integration/resolvers/csharp.test.ts` resolver suite is the
- * authoritative signal for which of these matter in practice; it runs in
- * the standard CI test workflow, so a regression blocks the merge.
+ * The C# conformance job runs the resolver regressions in
+ * `tools/compiler-conformance/csharp/test/resolution/csharp.test.ts`.
  */
 
 export { emitCsharpScopeCaptures } from './captures.js';

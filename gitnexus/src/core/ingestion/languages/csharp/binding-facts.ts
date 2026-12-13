@@ -72,7 +72,10 @@ function implicitNativeInputs(
     .filter((input) => input !== undefined);
 }
 
-/** Parameterized instance constructors suppress the default constructor only on classes. */
+/** A class gets an implicit constructor only in the absence of instance constructors.
+ * A struct keeps one alongside parameterized overloads, but an explicit parameterless
+ * constructor supplies the sole target for new S(). The expression default(S) always
+ * produces the zero-initialized value without calling a constructor. */
 function hasImplicitDefaultConstructor(decl: SyntaxNode): boolean {
   const record = decl.type === 'record_declaration';
   const struct =

@@ -26,10 +26,9 @@ import {
 } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
-// Kotlin, Swift and Dart grammars are optional installs; skip their suites
+// Kotlin and Dart grammars are optional installs; skip their suites
 // when the grammar did not load, as the per-language resolver suites do.
 const kotlinAvailable = isLanguageAvailable(SupportedLanguages.Kotlin);
-const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 // A loaded tree-sitter-dart module can still fail on setLanguage, so probe the
 // parser too (same guard as dart.test.ts).
 let dartAvailable = isLanguageAvailable(SupportedLanguages.Dart);
@@ -82,27 +81,6 @@ describe.skipIf(!kotlinAvailable)('Kotlin callable chosen by `?:` / `if` express
 
   it('a multi-statement branch keeps the whole `if` opaque', () => {
     expect(callsOf(result).filter((edge) => edge.startsWith('multiStatement →'))).toEqual([]);
-  });
-});
-
-describe.skipIf(!swiftAvailable)('Swift callable chosen by `??` / `?:`', () => {
-  let result: PipelineResult;
-  beforeAll(async () => {
-    result = await runFixture('swift-callable-alternatives');
-  }, 60000);
-
-  it('`override ?? fn` reaches fn', () => {
-    expect(callsOf(result)).toContain('nilCoalescing → runSweep');
-  });
-
-  it('`fn ?? fallback` reaches fn through the LEFT operand', () => {
-    expect(callsOf(result)).toContain('callableLeft → runLeft');
-  });
-
-  it('`c ? f : g` reaches both branches', () => {
-    expect(callsOf(result)).toEqual(
-      expect.arrayContaining(['ternary → runThen', 'ternary → runElse']),
-    );
   });
 });
 

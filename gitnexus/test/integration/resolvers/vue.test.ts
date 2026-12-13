@@ -25,16 +25,10 @@ describe('Vue SFC support', () => {
 
   it('extracts Function nodes from <script setup> .vue files', () => {
     const functions = getNodesByLabel(result, 'Function');
-    // App.vue: onButtonClick; Button.vue: handleClick; types.ts: formatUser
+    // App.vue: onButtonClick; Button.vue: handleClick
     // OldStyle.vue: defineComponent call not a function definition, but greet/data might be
     expect(functions).toContain('handleClick');
     expect(functions).toContain('onButtonClick');
-    expect(functions).toContain('formatUser');
-  });
-
-  it('extracts Interface nodes from .ts files used by .vue', () => {
-    const interfaces = getNodesByLabel(result, 'Interface');
-    expect(interfaces).toContain('User');
   });
 
   it('marks <script setup> top-level bindings as exported', () => {
@@ -62,16 +56,8 @@ describe('Vue SFC support', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Import resolution: .vue ↔ .ts
+  // Import resolution between components
   // -------------------------------------------------------------------------
-
-  it('resolves imports from .vue to .ts files', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const vueToTs = imports.filter(
-      (e) => e.sourceFilePath.endsWith('App.vue') && e.targetFilePath.endsWith('types.ts'),
-    );
-    expect(vueToTs.length).toBeGreaterThanOrEqual(1);
-  });
 
   it('resolves imports between .vue files', () => {
     const imports = getRelationships(result, 'IMPORTS');
@@ -82,16 +68,8 @@ describe('Vue SFC support', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Cross-file function calls
+  // Template calls
   // -------------------------------------------------------------------------
-
-  it('resolves CALLS edges from .vue to .ts functions', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const vueToTs = calls.filter(
-      (e) => e.sourceFilePath.endsWith('App.vue') && e.target === 'formatUser',
-    );
-    expect(vueToTs.length).toBeGreaterThanOrEqual(1);
-  });
 
   it('emits CALLS edge for PascalCase component used in <template>', () => {
     const calls = getRelationships(result, 'CALLS');

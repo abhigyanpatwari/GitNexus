@@ -289,6 +289,7 @@ function scanSwiftConditionalGroups(
     braceDepth: 0,
   };
   const openGroups: DirectiveGroup[] = [];
+  const preprocessing = !visitGroup && !visitInactive;
   let blankedAny = false;
 
   function classifyBranches(group: DirectiveGroup): void {
@@ -301,7 +302,7 @@ function scanSwiftConditionalGroups(
     index: number,
     braceDepthAtStart: number,
     openGroup: DirectiveGroup | undefined,
-  ): void {
+  ): readonly number[] | undefined {
     // Directive lines are blanked as a unit, so their own braces (if any) never
     // reach the parser and must not count toward a branch's balance.
     if (kind === 'if') {
@@ -330,12 +331,8 @@ function scanSwiftConditionalGroups(
     // — not one branch's delta.
     if (parentGroup !== undefined) parentGroup.currentBranchDelta += openGroup.totalDelta;
 
-    if (openGroup.braceDepthAtStart > 0 && openGroup.allBranchesBalanced) {
-      // Safe to mutate in place: every line of this group has already been
-      // scanned, and the decision never reopens.
-      for (const line of openGroup.directiveLines) parts[line] = ' '.repeat(parts[line]!.length);
-      blankedAny = true;
-    }
+    if (openGroup.braceDepthAtStart > 0 && openGroup.allBranchesBalanced)
+      return openGroup.directiveLines;
   }
 
   for (let index = 0; index < parts.length; index += 2) {
@@ -355,7 +352,13 @@ function scanSwiftConditionalGroups(
       continue;
     }
 
-    visitDirective(directive, index, braceDepthAtStart, openGroup);
+    const lines = visitDirective(directive, index, braceDepthAtStart, openGroup);
+    if (preprocessing && lines) {
+      // Only a closed, balanced group inside braces can reach this point.
+      // Keep each line's UTF-16 width and the original line terminators.
+      for (const line of lines) parts[line] = ' '.repeat(parts[line]!.length);
+      blankedAny = true;
+    }
   }
 
   // Classify the last branch of every unfinished group as if it ended

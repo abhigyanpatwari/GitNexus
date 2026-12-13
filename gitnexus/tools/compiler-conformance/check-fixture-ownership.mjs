@@ -34,11 +34,88 @@ const projectReaders = new Set([
   'writeFixtureRepo',
 ]);
 const renameFixtureWriters = new Set(['fixture', 'expectRename']);
+// Only split resolution suites opt their remaining integration rows into these checks.
+// A graph API test can legitimately name e.g. a TypeScript file as metadata.
+const sharedResolutionSuites = new Set(
+  globSync('*/test/resolution/*.test.ts', { cwd: import.meta.dirname }).map((file) =>
+    path.basename(file),
+  ),
+);
+
+function resolutionFixtureRule(label, extensions, projectPaths, source, independentSuites) {
+  return {
+    label,
+    extensions,
+    projectPaths,
+    source,
+    independentSuites,
+    resolutionRows: true,
+    inlineSuites: /(?:^|\/)integration\/resolvers\//,
+    limitProjectMapsToInlineSuites: true,
+    integrationOnly: true,
+  };
+}
+
 const rules = new Map([
+  [
+    'typescript',
+    resolutionFixtureRule(
+      'TypeScript',
+      ['.ts', '.tsx', '.mts', '.cts'],
+      [
+        /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:typescript|ts|tsx)-[^/]+/,
+        /(?:^|\/)lang-resolution\/nuxt-auto-imports(?:\/|$)/,
+      ],
+      /\b(?:class|type|interface|enum|import|export|let|const|var|function|namespace)\s+[\p{L}_$*{]/u,
+      // The application code supplies HTTP endpoints for these product tests.
+      new Set([
+        'express-routes.test.ts',
+        'fetch-wrapper-consumers.test.ts',
+        'fetch-wrapper-persistence.test.ts',
+      ]),
+    ),
+  ],
+  [
+    'c',
+    resolutionFixtureRule(
+      'C',
+      ['.c', '.h'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/c-[^/]+/],
+      /#include\b|\b(?:struct|union|typedef|int|void|static|extern|enum)\s+[\w*{]/,
+    ),
+  ],
+  [
+    'cpp',
+    resolutionFixtureRule(
+      'C++',
+      ['.cpp', '.cc', '.cxx', '.hpp', '.hh', '.hxx', '.h'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/cpp-[^/]+/],
+      /#include\b|\b(?:namespace|class|struct|typedef|using|auto|int|void|static|enum)\s+[\w*{]|\btemplate\s*</,
+    ),
+  ],
+  [
+    'csharp',
+    resolutionFixtureRule(
+      'C#',
+      ['.cs'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/csharp-[^/]+/],
+      /\b(?:class|record|struct|enum|using|namespace|interface|delegate|static|void)\s+[\p{L}_@]/u,
+    ),
+  ],
+  [
+    'swift',
+    resolutionFixtureRule(
+      'Swift',
+      ['.swift'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/swift-[^/]+/],
+      /\b(?:class|struct|func|protocol|extension|actor|let|var|enum|import)\s+[\p{L}_]/u,
+    ),
+  ],
   [
     'java',
     {
       label: 'Java',
+      resolutionRows: true,
       extension: '.java',
       mentionsFixture: /java|FIXTURES/i,
       projectPaths: [
@@ -52,6 +129,7 @@ const rules = new Map([
     'go',
     {
       label: 'Go',
+      resolutionRows: true,
       extension: '.go',
       mentionsFixture: /\bgo\b|FIXTURES/i,
       projectPaths: [
@@ -278,8 +356,23 @@ function writesFiles(binding, mocked, seen = new Set()) {
   return writes;
 }
 
-function virtualSource(node, bindings, policy) {
+function fixtureRow(node, parent, bindings, policy) {
+  if (parent?.type !== 'ObjectExpression') return undefined;
+  const key = nameOf(node.key);
+  if (key !== 'file' && key !== 'path' && key !== 'extension') return undefined;
+  const value = literal(node.value, bindings);
+  const file = key === 'extension' ? 'main.' + value : value;
+  if (!policy.sourceFile(file)) return undefined;
+  const source = parent.properties.find(
+    (entry) => entry.type === 'ObjectProperty' && ['content', 'source'].includes(nameOf(entry.key)),
+  );
+  return source && policy.source.test(literal(source.value, bindings)) ? file : undefined;
+}
+
+function virtualSource(node, parent, bindings, policy) {
   if (node.type !== 'ObjectProperty') return undefined;
+  const row = policy.resolutionRows && fixtureRow(node, parent, bindings, policy);
+  if (row) return row;
   const key = node.computed ? literal(node.key, bindings) : nameOf(node.key);
   const value = node.value;
   const languageRow =
@@ -408,16 +501,29 @@ function writtenFixture(node, bindings, { identifier, binding }, mocked, policy)
   return '';
 }
 
+function parseSuite(source, filename) {
+  return parse(source, {
+    sourceType: 'unambiguous',
+    plugins: ['typescript', ...(filename.endsWith('x') ? ['jsx'] : [])],
+  });
+}
+
 /** Check compiler-owned project paths throughout Vitest and source maps in the migrated suites. */
-export function fixtureUses(provider, source, filename = 'suite.test.ts') {
+export function fixtureUses(provider, source, filename = 'suite.test.ts', readTree) {
   const rule = rules.get(provider);
   if (!rule) throw new Error('Unknown fixture owner: ' + provider);
-  if (!rule.mentionsFixture.test(source)) return [];
   const suite = filename.replaceAll('\\', '/');
+  const basename = path.posix.basename(suite);
+  const integration = /(?:^|\/)integration\//.test(suite);
+  if (rule.integrationOnly && !integration) return [];
+  if (rule.mentionsFixture && !rule.mentionsFixture.test(source)) return [];
+  const sharedSuite = rule.resolutionRows && integration && sharedResolutionSuites.has(basename);
   const inspectInline =
-    (rule.inlineSuites?.test(suite) ?? true) &&
-    !rule.independentSuites?.has(path.posix.basename(suite));
-  const projectFile = (value) => typeof value === 'string' && value.endsWith(rule.extension);
+    ((rule.inlineSuites?.test(suite) ?? true) || sharedSuite) &&
+    !rule.independentSuites?.has(basename);
+  const extensions = rule.extensions ?? [rule.extension];
+  const projectFile = (value) =>
+    typeof value === 'string' && extensions.some((suffix) => value.endsWith(suffix));
   const sourceFile = (value) => inspectInline && projectFile(value);
   const policy = {
     ...rule,
@@ -428,10 +534,7 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts') {
     projectFile: rule.limitProjectMapsToInlineSuites ? sourceFile : projectFile,
     sourceFile,
   };
-  const tree = parse(source, {
-    sourceType: 'unambiguous',
-    plugins: ['typescript', ...(filename.endsWith('x') ? ['jsx'] : [])],
-  });
+  const tree = readTree ? readTree() : parseSuite(source, filename);
   const findings = [];
   const inlineSources = [];
   const mocked = new Set();
@@ -448,8 +551,8 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts') {
     for (const child of children(node)) findMocks(child);
   }
   findMocks(tree.program);
-  function visit({ node, scope: bindings }) {
-    const virtual = inspectInline && virtualSource(node, bindings, policy);
+  function visit({ node, parent, scope: bindings }) {
+    const virtual = inspectInline && virtualSource(node, parent, bindings, policy);
     if (virtual)
       inlineSources.push({
         line: node.loc.start.line,
@@ -468,21 +571,38 @@ export function fixtureUses(provider, source, filename = 'suite.test.ts') {
   return [...findings, ...inlineSources.filter((issue) => !reportedPaths.has(issue.path))];
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const provider = process.argv[2];
-  const rule = rules.get(provider);
-  if (!rule) throw new Error('Specify a fixture owner: ' + [...rules.keys()].join(', '));
+function checkFixtures(owner) {
+  const providers = owner === '--all' ? [...rules.keys()] : [owner];
+  if (!providers.every((provider) => rules.has(provider)))
+    throw new Error('Specify a fixture owner: ' + [...rules.keys(), '--all'].join(', '));
   const root = fileURLToPath(new URL('../../test/', import.meta.url));
   const findings = [];
   for (const file of globSync('**/*.{test,spec}.{ts,tsx,js,jsx,mts,mjs,cts,cjs}', { cwd: root })) {
-    for (const issue of fixtureUses(provider, readFileSync(path.join(root, file), 'utf8'), file))
-      findings.push(file + ':' + issue.line + ' ' + issue.method + ' ' + issue.path);
+    const source = readFileSync(path.join(root, file), 'utf8');
+    // Share a single parse across owners and skip parsing when no rule applies.
+    let tree;
+    const readTree = () => (tree ??= parseSuite(source, file));
+    for (const provider of providers) {
+      for (const issue of fixtureUses(provider, source, file, readTree))
+        findings.push(
+          file +
+            ':' +
+            issue.line +
+            ' ' +
+            rules.get(provider).label +
+            ' ' +
+            issue.method +
+            ' ' +
+            issue.path,
+        );
+    }
   }
   if (findings.length) {
     findings.sort(compareCodeUnits);
-    console.error(
-      `Run ${rule.label} source fixtures in compiler conformance:\n` + findings.join('\n'),
-    );
+    console.error('Run source fixtures in compiler conformance:\n' + findings.join('\n'));
     process.exitCode = 1;
-  } else console.log(`${rule.label} fixture ownership passed`);
+  } else console.log(`${providers.join(', ')} fixture ownership passed`);
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href)
+  checkFixtures(process.argv[2]);

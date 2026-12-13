@@ -385,3 +385,80 @@ test('requires Go resolver source maps and local fixture writers to live in conf
     [['writeFixtureRepo', 'api/api.go']],
   );
 });
+
+test('owns resolution fixtures embedded as matrix rows, file maps and worker inputs', () => {
+  for (const [provider, file, code] of [
+    ['java', 'A.java', 'class A {}'],
+    ['go', 'a.go', 'package main'],
+    ['typescript', 'a.cts', 'const obj = { key() {} };'],
+    ['typescript', 'a.mts', 'export function f() {}'],
+    ['typescript', 'a.tsx', 'const App = () => <div/>;'],
+    ['c', 'a.c', 'int main(void) {}'],
+    ['cpp', 'a.hpp', 'struct Box {};'],
+    ['cpp', 'a.cpp', '#include "a.hpp"'],
+    ['csharp', 'A.cs', 'namespace App; class A {}'],
+    ['swift', 'A.swift', 'struct Box {}'],
+    ['rust', 'a.rs', 'fn main() {}'],
+  ]) {
+    const snippet = `const src = ${JSON.stringify(code)}; const name = '${file}';`;
+    for (const row of [
+      '{ file: name, source: src }',
+      '{ path: name, content: src }',
+      '{ [name]: src }',
+      `{ extension: '${file.split('.')[1]}', source: src }`,
+    ]) {
+      const uses = fixtureUses(
+        provider,
+        snippet + 'const cases = [' + row + '];',
+        'integration/resolvers/mixed.test.ts',
+      );
+      assert.equal(uses.length, 1, provider + ' ' + row);
+      assert.ok(uses[0].path.endsWith(file.slice(file.indexOf('.'))));
+    }
+  }
+});
+
+test('guards shared resolution suites without claiming unrelated products or metadata', () => {
+  const row = "const cases = [{ path: 'example.ts', content: 'export class Example {}' }];";
+  for (const filename of [
+    'integration/closure-binding-labels.test.ts',
+    'test\\integration\\resolvers\\receiver.test.ts',
+  ]) {
+    assert.equal(fixtureUses('typescript', row, filename).length, 1);
+  }
+  for (const filename of [
+    'unit/fts.test.ts',
+    'integration/resolvers/express-routes.test.ts',
+    'integration/embedding.test.ts',
+  ]) {
+    assert.deepEqual(fixtureUses('typescript', row, filename), []);
+  }
+  const metadata = "const edges = [{ file: 'src/main.go', source: 'Function:src/main.go:call' }];";
+  assert.deepEqual(fixtureUses('go', metadata, 'integration/resolvers/matrix.test.ts'), []);
+  assert.deepEqual(
+    fixtureUses(
+      'python',
+      "const cases = [{ file: 'a.py', source: 'class Example: pass' }];",
+      'integration/resolvers/matrix.test.ts',
+    ),
+    [],
+  );
+});
+
+test('reserves provider project paths even when a suite is outside the resolver directory', () => {
+  for (const [owner, folder] of [
+    ['typescript', 'ts-references'],
+    ['typescript', 'nuxt-auto-imports'],
+    ['c', 'c-simple'],
+    ['cpp', 'cpp-overloads'],
+    ['csharp', 'csharp-global-using'],
+    ['swift', 'swift-extension-access'],
+  ]) {
+    const source = `import path from 'node:path'; runPipelineFromRepo(path.join(FIXTURES, '${folder}'));`;
+    const uses = fixtureUses(owner, source, 'integration/shared.test.ts');
+    assert.ok(
+      uses.some((issue) => issue.path.endsWith(folder)),
+      owner,
+    );
+  }
+});

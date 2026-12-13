@@ -1,4 +1,4 @@
-import { expect, it, getRelationships, useFixture } from '../support/fixtures.js';
+import { expect, it, getRelationships, useFixture } from '../../support/fixtures.js';
 const source = `#![allow(dead_code, unused_imports)]
 use std::collections::HashMap;
 struct User; impl User { fn save(&self) {} }

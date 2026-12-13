@@ -595,7 +595,7 @@ export interface ScopeResolver {
    * (`GITNEXUS_DISABLE_IMPORT_GROUPS=1`) is not enough before opting in: a
    * reader's answer can differ without changing the graph (a claim's status,
    * for example). Run the reader-parity harness
-   * (`test/integration/resolvers/import-reader-parity.test.ts`) and the rename
+   * (`tools/compiler-conformance/swift/test/resolution/import-reader-parity.test.ts`) and the rename
    * parity test (`test/unit/rename-swift-module-import.test.ts`) over the
    * provider's shapes. Default: none. */
   readonly groupsImportTargetKinds?: readonly GroupedImportKind[];

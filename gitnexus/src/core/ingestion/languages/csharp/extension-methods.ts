@@ -33,6 +33,7 @@ import {
   arrayCollectionType,
   arrayConversion,
   frameworkArgumentType,
+  elementFit as referenceConversionFit,
 } from './array-conversions.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 import { conversionType } from './conversion-type.js';
@@ -56,12 +57,16 @@ import {
   actualArguments,
   genericArguments,
   integerFits,
+  isUnboxableArgument,
   literalRulesOut,
   matchExtensionArguments,
+  refLikeIdentity,
   type Fit,
 } from './extension-applicability.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
 import {
+  declaringScope,
+  fixedParameters,
   hasScalarOverload,
   lookupInvocationMember,
   namedStaticMethod,
@@ -91,6 +96,9 @@ export function csharpConversionRank(
   formal?: ParameterTypeClass,
 ): number | undefined {
   if (argType === 'null') return undefined;
+  // Reference annotations do not lift conversions. Keep nullable value types
+  // intact so a value such as int? cannot silently bind to int.
+  if (argType === 'string?' || argType === 'object?') argType = argType.slice(0, -1);
   const listRank = frameworkListRank(literal, formal, paramType, argType);
   if (listRank !== undefined) return listRank ?? undefined;
   if (argType === paramType) return 0;
@@ -745,6 +753,45 @@ function refuseInapplicableListCall(
     };
 }
 
+/** Some unqualified calls only carry their argument's type in its lexical
+ * binding. Compare a reference overload against object in declaration scope. */
+function ordinaryReferenceWinner(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  argument: ExtensionArgument,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  if (!argument.type) return;
+  const declaration = declaringScope(owner);
+  if (!declaration) return;
+  const context = { caller: site.inScope, declaration, scopes };
+  if (referenceConversionFit(argument.type, 'object', context) !== 'yes') return;
+  let fallback: SymbolDefinition | undefined;
+  let specific: SymbolDefinition | undefined;
+  for (const method of methods) {
+    const params = fixedParameters(method, scopes);
+    if (params?.length !== 1) return;
+    const target = params[0].type;
+    if (target === 'object' || target === 'object?') {
+      if (fallback) return;
+      fallback = method;
+      continue;
+    }
+    const { fit } = matchExtensionArguments([argument], params, context);
+    if (fit === 'no') continue;
+    // Competing reference targets or an unproven conversion need the full overload resolver.
+    if (
+      specific ||
+      fit !== 'yes' ||
+      referenceConversionFit(argument.type, target, context) !== 'yes'
+    )
+      return;
+    specific = method;
+  }
+  if (fallback) return { kind: 'resolved', definition: specific ?? fallback };
+}
+
 function singleArgumentWinner(
   owner: SymbolDefinition,
   methods: readonly SymbolDefinition[],
@@ -764,8 +811,10 @@ function singleArgumentWinner(
     return arrayArgumentWinner(owner, methods, site, scopes, argument.type);
   if (site.argumentTypeClasses?.[0]?.base === concreteList)
     return refuseInapplicableListCall(owner, methods, site, scopes, argument.type);
-  if (!owner.typeParameters?.length || !isClosedPredefined(argument.type)) return;
   if (!accessibleOverloads(owner, methods, site, scopes)) return;
+  if (!owner.typeParameters?.length)
+    return ordinaryReferenceWinner(owner, methods, argument, site, scopes);
+  if (!isClosedPredefined(argument.type)) return;
   const views = constructedScalarOverloads(owner, methods, site, scopes);
   const winner = views && variadicWinner(views, [argument.type], site);
   const definition = winner && methods.find((method) => method.nodeId === winner.nodeId);
@@ -1259,6 +1308,13 @@ function betterArgument(
   // Both candidates have already proved applicability. Exact expression
   // matches precede the pairwise comparison of their conversion targets.
   if (arg.type === a || arg.type === b) return arg.type === a && a !== b;
+  if (
+    b.replace(/\?$/u, '') === 'object' &&
+    a.replace(/\?$/u, '') !== 'object' &&
+    referenceConversionFit(a, b, { caller: first.scope, declaration: second.scope, scopes }) ===
+      'yes'
+  )
+    return true;
   if (isArrayType(a) && isArrayType(b))
     return argumentArrayPreference(a, b, first.scope, second.scope, scopes);
   const preference = compareNumericTargets(a, b);
@@ -1373,6 +1429,26 @@ function better(
   return improved;
 }
 
+/** A possible user conversion cannot beat identity. This only decides the
+ * single argument when the array receiver is identical for both candidates. */
+function exactRefLikeMatch(a: RankedCandidate, b: RankedCandidate, call: CallEvidence): boolean {
+  const { args, scopes } = call;
+  const left = a.arrayReceiver;
+  const right = b.arrayReceiver;
+  if (!left || !right || args.length !== 1 || args[0].mode || a.receiver !== 0 || b.receiver !== 0)
+    return false;
+  if (
+    arrayTargetFit(left, right, scopes) !== 'yes' ||
+    arrayTargetFit(right, left, scopes) !== 'yes'
+  )
+    return false;
+  const actual = refLikeIdentity(args[0].type, call.scope, scopes);
+  if (!actual || refLikeIdentity(a.types[0], a.scope, scopes) !== actual) return false;
+  if (isCsharpReservedTypeKeyword(b.types[0])) return true;
+  const alternative = refLikeIdentity(b.types[0], b.scope, scopes);
+  return alternative !== undefined && alternative !== actual;
+}
+
 function pickBetterConversion(
   applicable: readonly RankedCandidate[],
   call: CallEvidence,
@@ -1380,7 +1456,11 @@ function pickBetterConversion(
   const winner = applicable.find(
     (a) =>
       a.fit === 'yes' &&
-      applicable.every((b) => a === b || (b.fit === 'yes' && better(a, b, call.args, call.scopes))),
+      applicable.every(
+        (b) =>
+          a === b ||
+          (b.fit === 'yes' ? better(a, b, call.args, call.scopes) : exactRefLikeMatch(a, b, call)),
+      ),
   );
   if (winner) return { kind: 'resolved', definition: winner.def };
   const kind = applicable.some((c) => c.fit === 'unknown') ? 'unknown' : 'ambiguous';
@@ -1480,6 +1560,7 @@ function arrayValueMember(
   const namedValue = args.findIndex((arg) => arg.name === 'value');
   const value = Math.max(0, namedValue);
   if (set && args[value].name && args[value].name !== 'value') return false;
+  if (set && isUnboxableArgument(args[value], caller, scopes)) return false;
   const indices = set ? args.filter((_, i) => i !== value) : args;
   // Both params int[] and params long[] accept zero indices. Roslyn reports
   // CS0121 before extension lookup, so neither extension is a valid target.
@@ -1569,7 +1650,10 @@ function arrayInstanceMember(
   if (args.length === 0) return parameterlessArrayMembers.has(name);
   if (args.length !== 1 || args[0].mode) return false;
   const argument = args[0];
-  if (name === 'Equals') return !argument.name || argument.name === 'obj';
+  if (name === 'Equals')
+    return (
+      (!argument.name || argument.name === 'obj') && !isUnboxableArgument(argument, caller, scopes)
+    );
   if (argument.name && argument.name !== 'dimension') return false;
   return (
     ['GetLength', 'GetLongLength', 'GetLowerBound', 'GetUpperBound'].includes(name) &&

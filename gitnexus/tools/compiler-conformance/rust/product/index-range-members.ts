@@ -1,4 +1,4 @@
-import { expect, it, getRelationships, useFixture } from '../support/fixtures.js';
+import { expect, it, getRelationships, useFixture } from '../../support/fixtures.js';
 const ordinary = `#![allow(dead_code,unused_variables)]
 struct User; impl User{fn save(&self)->i32{1}}
 struct Other; impl Other{fn save(&self)->i32{2}}

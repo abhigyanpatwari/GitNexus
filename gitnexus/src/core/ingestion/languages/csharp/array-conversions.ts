@@ -82,9 +82,9 @@ function predefinedElementFit(from: string, to: string, ctx?: TypeContext): Fit 
   return conversionType(ctx.declaration, target, ctx.scopes, false) ? 'no' : 'unknown';
 }
 
-/** Array covariance uses reference conversion between elements. Boxing and
- * user-defined element conversions do not convert the enclosing array. */
-function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
+/** Identity and standard reference conversions, also used for array covariance.
+ * Boxing and user-defined conversions do not convert the enclosing array. */
+export function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
   // Nullable reference annotations are erased; a nullable value element is
   // a distinct type and still cannot be boxed through array covariance.
   from = arrayElementIdentity(from, ctx?.caller, ctx?.scopes);

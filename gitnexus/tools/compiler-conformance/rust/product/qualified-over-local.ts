@@ -23,7 +23,7 @@ import {
   getRelationships,
   runPipelineFromRepo,
   type PipelineResult,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 import path from 'node:path';
 
 const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;

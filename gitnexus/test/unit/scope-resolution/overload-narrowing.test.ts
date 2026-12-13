@@ -366,6 +366,33 @@ describe('narrowOverloadCandidates — type narrowing', () => {
     expect(narrowOverloadCandidatesOrUnknown([byInt], 1, ['int'], hooks)).toEqual([byInt]);
   });
 
+  it('tracks opaque conversions per survivor through constraint filtering', () => {
+    const ranked = { ...byInt, templateConstraints: { enabled: false } };
+    const opaque = { ...ranked, nodeId: 'm:opaque', parameterTypes: ['T'] };
+    const conversionRankFn = Object.assign(
+      (_: string, parameter: string) => (parameter === 'T' ? undefined : 1),
+      { unknownArgumentsAreOpaque: true },
+    );
+    for (const defs of [
+      [ranked, opaque],
+      [opaque, ranked],
+    ]) {
+      const hooks = {
+        conversionRankFn,
+        constraintCompatibility: (_: unknown, def: SymbolDefinition) =>
+          def === ranked ? ('incompatible' as const) : ('compatible' as const),
+      };
+      expect(narrowOverloadCandidates(defs, 1, ['input'], hooks)).toEqual([opaque]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 1, ['input'], hooks)).toBeUndefined();
+      expect(
+        narrowOverloadCandidatesOrUnknown(defs, 1, ['input'], {
+          conversionRankFn,
+          constraintCompatibility: (_, def) => (def === opaque ? 'incompatible' : 'compatible'),
+        }),
+      ).toEqual([ranked]);
+    }
+  });
+
   it('keeps an unresolved known slot when constraints leave only the partial candidate', () => {
     const ranked = mkDef({
       nodeId: 'm:ranked',

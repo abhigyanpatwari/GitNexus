@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -182,3 +183,4 @@ await checkProjects(
   readProjects(new URL('./fixtures.json', import.meta.url), ['.swift']),
   swiftReport,
 );
+runResolutionChecks(import.meta.url);

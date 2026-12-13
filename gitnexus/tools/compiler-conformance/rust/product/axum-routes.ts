@@ -9,7 +9,7 @@ import {
   it,
   runPipelineFromRepo,
   type PipelineResult,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 
 describe('Rust Axum route mapping', () => {
   let result: PipelineResult;

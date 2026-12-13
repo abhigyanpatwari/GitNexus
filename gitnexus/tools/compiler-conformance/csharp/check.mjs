@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -46,3 +47,4 @@ try {
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }
+runResolutionChecks(import.meta.url);

@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -547,13 +548,10 @@ async function main() {
   if (summary.failures.length > 0) {
     process.exitCode = 1;
   } else if (positional.length === 0 && !auditMode) {
-    for (const args of [
-      ['--test', '../fixture-ownership.test.mjs'],
-      ['../check-fixture-ownership.mjs', 'go'],
-      ['check-products.mjs'],
-    ]) {
+    for (const args of [['--test', '../fixture-ownership.test.mjs'], ['check-products.mjs']]) {
       execFileSync(process.execPath, args, { cwd: GO_DIR, stdio: 'inherit' });
     }
+    runResolutionChecks(import.meta.url);
   }
 }
 

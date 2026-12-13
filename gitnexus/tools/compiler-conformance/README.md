@@ -73,6 +73,23 @@ All nine providers and their controls use [toolchain.mjs](toolchain.mjs). The `c
 
 Use an absolute path for a trusted installation outside the checkout. Go, Rust and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing all nine compilers.
 
+## Resolution suites
+
+Build the CLI with `npm run build` from `gitnexus/`, then run `npm run test:conformance:<provider>`. Each command owns its compiler comparisons and its GitNexus resolution regressions. Compiler comparisons establish which declaration the compiler selects. The accompanying graph tests check evidence such as emitted edges, refusal reasons, worker parity and incremental results.
+
+- Add a compiler-comparable project to the provider's fixture manifest. Keep diagnostics and ambiguous or invalid calls explicit.
+- For C, C++, C#, Swift, Rust, Go and TypeScript, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
+- For a cross-language matrix, share the assertions under `test/helpers/` and register each provider's rows once in its own job. Keep rows for languages without a compiler job in Vitest. Independent API, storage and framework integration tests can still use application files.
+
+To run one graph suite during development and then check fixture ownership, use these commands from `gitnexus/`.
+
+```sh
+node --import tsx --experimental-test-module-mocks --test tools/compiler-conformance/cpp/test/resolution/cpp-declared-index-shapes.test.ts
+node tools/compiler-conformance/check-fixture-ownership.mjs --all
+```
+
+The ownership scan also runs in CI when a Vitest change skips compiler jobs. On release builds, Windows and macOS exercise selected Swift and TypeScript worker and persistence regressions via `node tools/compiler-conformance/check-resolution.mjs --platform`.
+
 ## C, C++, C# and Swift fixtures
 
 Build the CLI with `npm run build` from `gitnexus/`. Run any provider independently. CI runs each in the compiler conformance matrix and includes its source coverage in the CLI report.
@@ -154,11 +171,11 @@ The oracle uses the TypeScript compiler installed by the package lock. It reads 
 
 For generic classes, the runner compares each type parameter's name, constraint, and default in declaration order. It joins the parameters from GitNexus scope resolution to the published class by source location.
 
-Each call comparison checks the source range and the selected declaration, including overloads. The runner separately compares published calls by caller, stored range and target. A class method's published identity encodes its owner, staticness and complete property name as a JSON tuple. Runtime interface-dispatch edges have their own product assertions in `test/integration/resolvers/typescript.test.ts`. The runner also compares graph edges for imports, named types, inheritance, overrides, and interface implementations. The declaration inventory compares named functions, classes, interfaces, and their methods in the projects listed for that check. Negative controls deliberately swap same-named targets and verify that the comparison fails.
+Each call comparison checks the source range and the selected declaration, including overloads. The runner separately compares published calls by caller, stored range and target. A class method's published identity encodes its owner, staticness and complete property name as a JSON tuple. The [TypeScript resolution suite](typescript/test/resolution/typescript.test.ts) checks runtime interface-dispatch edges. The runner also compares graph edges for imports, named types, inheritance, overrides, and interface implementations. The declaration inventory compares named functions, classes, interfaces, and their methods in the projects listed for that check. Negative controls deliberately swap same-named targets and verify that the comparison fails.
 
 Fixtures that exercise compiler recovery declare their expected diagnostics in `typescript/diagnostics.json`. For example, TypeScript 7 reports two configuration errors in the legacy baseUrl fixture. Unlisted or missing diagnostics fail the job. For a type-only import used as a constructor, the runner checks that GitNexus leaves the call unbound. Annotated receivers still have compiler-selected methods.
 
-Three projects listed under `diagnosticsOnly` also pin compiler diagnostics. Their runtime graphs have separate Vitest suites in `test/integration/resolvers/`. `typescript-callable-alternatives` follows possible runtime callees, `typescript-hof-callbacks` attributes callbacks passed to higher-order functions, and `typescript-hoc-wrapped` publishes wrapper-bound functions. The default command labels these projects separately. Passing one of their directories explicitly runs the full graph comparison and reports the differences.
+Three projects listed under `diagnosticsOnly` also pin compiler diagnostics. Their runtime graphs have separate [resolution suites](typescript/test/resolution). `typescript-callable-alternatives` follows possible runtime callees, `typescript-hof-callbacks` attributes callbacks passed to higher-order functions, and `typescript-hoc-wrapped` publishes wrapper-bound functions. The default command labels these projects separately. Passing one of their directories explicitly runs the full graph comparison and reports the differences.
 
 For a call through an identifier with an inline function-type annotation, the compiler report records the parameter declaration and its annotated signature. Calls on an unchecked receiver can have no compiler-selected declaration. The comparison records those locations separately.
 

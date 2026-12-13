@@ -1,7 +1,7 @@
 /**
  * Tests for F70 — struct literal constructor calls (issue #1934).
  */
-import { describe, it, expect } from '../../support/fixtures.js';
+import { describe, it, expect } from '../../../support/fixtures.js';
 import { emitRustScopeCaptures } from '../../../../../src/core/ingestion/languages/rust/index.js';
 import type { CaptureMatch } from 'gitnexus-shared';
 

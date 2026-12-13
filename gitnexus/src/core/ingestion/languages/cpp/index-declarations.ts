@@ -1,7 +1,10 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
-import { resolveQualifiedClassSpelling } from '../../scope-resolution/scope/walkers.js';
+import {
+  findClassBindingInScope,
+  resolveQualifiedClassSpelling,
+} from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
@@ -304,31 +307,41 @@ export function registerCppIndexDeclarations(
   byWorkspace.set(indexes, names);
 }
 
-// In-class bodies have a class scope. Out-of-line definitions carry the
-// owner on the method instead. Friend declarations already make the member
-// scan inconclusive, so those classes keep the conservative fallback.
-function hasConversionAccess(name: string, via: Route): boolean {
+function sameIndexSite(site: IndexSite, def: SymbolDefinition | undefined): boolean {
+  return (
+    (def?.type === 'Class' || def?.type === 'Struct') &&
+    def.filePath === site.file &&
+    def.nameRange !== undefined &&
+    def.nameRange.startLine === site.fact.line &&
+    def.nameRange.startCol === site.fact.column
+  );
+}
+
+// Out-of-line method definitions may carry the owner only in the method's
+// qualified name. Resolve the entire path before granting member access.
+function conversionOwner(def: SymbolDefinition, scope: ScopeId, indexes: ScopeResolutionIndexes) {
+  if (def.type !== 'Method') return;
+  if (def.ownerId) return indexes.defs.get(def.ownerId);
+  const owner = def.qualifiedName?.split('.').slice(0, -1).join('::');
+  if (!owner) return;
+  return owner.includes('::')
+    ? resolveQualifiedClassSpelling(scope, owner, indexes)
+    : findClassBindingInScope(scope, owner, indexes);
+}
+
+function hasConversionAccess(site: IndexSite, via: Route): boolean {
   const ctx = via.declarationContext;
   if (!ctx) return false;
   const tree = ctx.indexes.scopeTree;
   let scope = tree.getScope(ctx.useSite.inScope);
   const visited = new Set<ScopeId>();
   while (scope && scope.kind !== 'Module' && !visited.has(scope.id)) {
-    visited.add(scope.id);
+    const { id, kind, ownedDefs } = scope;
+    visited.add(id);
+    if (kind === 'Class' && ownedDefs.some((def) => sameIndexSite(site, def))) return true;
     if (
-      scope.kind === 'Class' &&
-      scope.ownedDefs.some(
-        (def) =>
-          (def.type === 'Class' || def.type === 'Struct') &&
-          def.qualifiedName?.split('.').at(-1) === name,
-      )
-    )
-      return true;
-    if (
-      scope.kind === 'Function' &&
-      scope.ownedDefs.some(
-        (def) => def.type === 'Method' && def.qualifiedName?.split('.').at(-2) === name,
-      )
+      kind === 'Function' &&
+      ownedDefs.some((def) => sameIndexSite(site, conversionOwner(def, id, ctx.indexes)))
     )
       return true;
     scope = scope.parent ? tree.getScope(scope.parent) : undefined;
@@ -337,54 +350,30 @@ function hasConversionAccess(name: string, via: Route): boolean {
 }
 
 /** Opaque enum declarations and their definitions supply the same evidence.
- * Scope lookup must reach a recorded declaration and all kinds must agree. */
-function visibleIndexType(sites: readonly IndexSite[], via: Route): boolean {
+ * For classes all bindings must select the very same declaration. */
+function visibleIndexSite(sites: readonly IndexSite[], via: Route): IndexSite | undefined {
   const { fact } = sites[0];
-  const enumeration = fact.kind === 'enum' || fact.kind === 'scoped-enum';
-  if (sites.length > 1 && (!enumeration || sites.some((site) => site.fact.kind !== fact.kind)))
-    return false;
-  const matches = (def: SymbolDefinition) =>
-    (enumeration ? def.type === 'Enum' : def.type === 'Class' || def.type === 'Struct') &&
-    def.qualifiedName?.split('.').at(-1) === fact.name &&
-    sites.some((site) => site.file === def.filePath);
-  return (
-    via.hasDeclaration?.(
-      fact.name,
-      (claim) => claim.bindings.length > 0 && claim.bindings.every(({ def }) => matches(def)),
-    ) === true
-  );
+  if (sites.some((site) => site.fact.kind !== fact.kind) || fact.kind === 'specialization') return;
+  let selected: IndexSite | undefined;
+  const visible = via.hasDeclaration?.(fact.name, (claim) => {
+    if (!claim.bindings.length) return false;
+    if (fact.kind !== 'class') {
+      selected = sites[0];
+      return claim.bindings.every(
+        ({ def }) =>
+          def.type === 'Enum' &&
+          def.qualifiedName?.split('.').at(-1) === fact.name &&
+          sites.some((site) => site.file === def.filePath),
+      );
+    }
+    selected = sites.find((site) => sameIndexSite(site, claim.bindings[0].def));
+    const match = selected;
+    return match !== undefined && claim.bindings.every(({ def }) => sameIndexSite(match, def));
+  });
+  return visible ? selected : undefined;
 }
 
-export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclaration | undefined {
-  const indexes = via.declarationContext?.indexes;
-  const sites =
-    indexes &&
-    byWorkspace
-      .get(indexes)
-      ?.get(name)
-      ?.filter(({ fact }) => fact.kind !== 'variable');
-  if (!sites?.length || !visibleIndexType(sites, via)) return;
-  const { fact } = sites[0];
-  if (
-    !(fact.memberConversions || fact.memberConditionalExplicit) ||
-    !hasConversionAccess(name, via)
-  )
-    return fact;
-  // Members can see both private and public operators. A public pointer
-  // operator alone cannot rule out a private arithmetic conversion here.
-  return {
-    ...fact,
-    conversionAccess: undefined,
-    conditionalExplicit: fact.memberConditionalExplicit,
-    arithmeticConversion: fact.memberConversions === 'arithmetic' || undefined,
-    pointerConversionsOnly: fact.memberConversions === 'pointer' || undefined,
-  };
-}
-
-/** Match a qualified container at its declaration. A class with the same
- * short name in another namespace must not supply the subscript. */
-export function cppIndexContainer(name: string, via: Route): CppIndexDeclaration | undefined {
-  if (!name.includes('::')) return cppIndexDeclaration(name, via);
+function qualifiedIndexSite(name: string, via: Route): IndexSite | undefined {
   const context = via.declarationContext;
   if (!context) return;
   const { indexes, scope, position } = context;
@@ -400,24 +389,49 @@ export function cppIndexContainer(name: string, via: Route): CppIndexDeclaration
   const spelling = expanded ?? rawName;
   const def = resolveQualifiedClassSpelling(scope, spelling, indexes);
   if (!def?.nameRange) return;
-  const positionOfName = def.nameRange;
   const tail = spelling.slice(spelling.lastIndexOf('::') + 2);
   return byWorkspace
     .get(indexes)
     ?.get(tail)
-    ?.find(
-      ({ file, fact }) =>
-        file === def.filePath &&
-        fact.kind === 'class' &&
-        fact.line === positionOfName.startLine &&
-        fact.column === positionOfName.startCol,
-    )?.fact;
+    ?.find((site) => site.fact.kind === 'class' && sameIndexSite(site, def));
+}
+
+function resolveIndexSite(name: string, via: Route): IndexSite | undefined {
+  if (name.includes('::')) return qualifiedIndexSite(name, via);
+  const indexes = via.declarationContext?.indexes;
+  const sites =
+    indexes &&
+    byWorkspace
+      .get(indexes)
+      ?.get(name)
+      ?.filter(({ fact }) => fact.kind !== 'variable');
+  if (sites?.length) return visibleIndexSite(sites, via);
+}
+
+export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclaration | undefined {
+  const site = resolveIndexSite(name, via);
+  if (!site) return;
+  const { fact } = site;
+  if (
+    !(fact.memberConversions || fact.memberConditionalExplicit) ||
+    !hasConversionAccess(site, via)
+  )
+    return fact;
+  // Members can see both private and public operators. A public pointer
+  // operator alone cannot rule out a private arithmetic conversion here.
+  return {
+    ...fact,
+    conversionAccess: undefined,
+    conditionalExplicit: fact.memberConditionalExplicit,
+    arithmeticConversion: fact.memberConversions === 'arithmetic' || undefined,
+    pointerConversionsOnly: fact.memberConversions === 'pointer' || undefined,
+  };
 }
 
 export function cppDeclaredIndexKey(container: string, via: Route): string | undefined {
   const name = container.split('<', 1)[0].trimEnd();
   if (!name) return;
-  const key = cppIndexContainer(name, via)?.key;
+  const key = cppIndexDeclaration(name, via)?.key;
   return typeof key === 'number' ? typeApplicationArguments(container)?.[key] : key;
 }
 

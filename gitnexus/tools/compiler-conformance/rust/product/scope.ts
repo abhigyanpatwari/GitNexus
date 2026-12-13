@@ -12,7 +12,7 @@ import {
   getRelationships,
   getNodesByLabel,
   useFixture,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 
 // ---------------------------------------------------------------------------
 // 1. Impl blocks: methods classified as Method, owned by struct

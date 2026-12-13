@@ -1,4 +1,4 @@
-import { expect, it, getRelationships, useFixture } from '../support/fixtures.js';
+import { expect, it, getRelationships, useFixture } from '../../support/fixtures.js';
 const source = `#![allow(dead_code, unused_variables)]
 use std::ops::Index;
 struct User; impl User { fn save(&self)->i32 {1} }

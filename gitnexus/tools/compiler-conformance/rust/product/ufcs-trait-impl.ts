@@ -16,7 +16,7 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
 

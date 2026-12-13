@@ -440,5 +440,29 @@
     "families": ["Pick"],
     "sites": 6,
     "edges": 6
+  },
+  {
+    "project": "csharp-constructor-signed-nullable",
+    "families": ["Narrow", "Number", "Native", "Wide", "Standard"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "csharp-nullable-reference-rank",
+    "families": ["Take", "Forward", "Read", "Choose", "Text", "Compare", "Rank"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "csharp-struct-default",
+    "families": ["Point", "Choose"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-array-equals",
+    "families": ["Equals", "SetValue"],
+    "sites": 5,
+    "edges": 5
   }
 ]

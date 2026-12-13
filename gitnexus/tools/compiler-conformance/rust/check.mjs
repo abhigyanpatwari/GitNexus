@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import { compilerPath } from '../toolchain.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -71,14 +72,14 @@ async function main() {
     cwd: packageRoot,
     stdio: 'inherit',
   });
-  execFileSync(process.execPath, [script('../check-fixture-ownership.mjs'), 'rust'], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
   verifyNegativeControls();
 
   const targetArg = process.argv[2];
   if (targetArg) {
+    execFileSync(process.execPath, [script('../check-fixture-ownership.mjs'), 'rust'], {
+      cwd: packageRoot,
+      stdio: 'inherit',
+    });
     const dir = path.resolve(targetArg);
     const edgeCount = await checkRustProject(dir);
     console.log(`Rust conformance (${version}): ${dir} matched (${edgeCount} edges).`);
@@ -98,6 +99,7 @@ async function main() {
     cwd: packageRoot,
     stdio: 'inherit',
   });
+  runResolutionChecks(import.meta.url);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

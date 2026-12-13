@@ -25,7 +25,12 @@ import {
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
 import { argumentConversionType, conversionType } from './conversion-type.js';
-import { arrayConversion, arrayTypeName, frameworkArgumentType } from './array-conversions.js';
+import {
+  arrayConversion,
+  arrayTypeName,
+  frameworkArgumentType,
+  elementFit as referenceConversionFit,
+} from './array-conversions.js';
 import { utf8StringLiteral } from './constructor-collections.js';
 import {
   canConvertNumeric,
@@ -263,6 +268,7 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
 function frameworkArgumentFit(arg: ExtensionArgument, target: string, ctx: CallContext): Fit {
   const source = frameworkArgumentType(arg.type.replace(/\?$/u, ''), ctx.caller, ctx.scopes);
   if (target === 'object') return source ? 'yes' : 'unknown';
+  if (source === 'string' && referenceConversionFit(source, target, ctx) === 'yes') return 'yes';
   if (
     source?.startsWith('System.') &&
     source === frameworkArgumentType(target, ctx.declaration, ctx.scopes)
@@ -381,13 +387,13 @@ function spanArgumentFit(
   ctx: CallContext,
 ): Fit | undefined {
   const literal = arg.type === utf8StringLiteral;
-  const collection = param.variadic || arg.type === 'null';
-  if (!literal && !(collection && type === param.type && type.includes('Span'))) return;
+  if (!literal && !(type === param.type && type.includes('Span'))) return;
   const span = spanTypeAt(type, ctx.declaration, ctx.scopes);
   if (!span) return literal ? 'no' : undefined;
   if (normalSpanArgument(arg.type, span, (t) => spanTypeAt(t, ctx.caller, ctx.scopes)))
     return 'yes';
-  return literal ? 'no' : 'unknown';
+  if (literal || spanTypeAt(arg.type, ctx.caller, ctx.scopes)) return 'no';
+  return param.variadic || arg.type === 'null' ? 'unknown' : undefined;
 }
 
 function argumentFit(
@@ -476,6 +482,31 @@ function slotType(
 function spanTypeAt(type: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
   const path = scopes.scopeTree.getScope(scope)?.filePath;
   return path ? invocationTypeNames(scopes)?.span(type, path, scope) : undefined;
+}
+
+/** Compare closed ref-like types in their own lexical scopes. A spelling alone
+ * cannot distinguish a framework span from a user declaration with the same name. */
+export function refLikeIdentity(
+  type: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): string | undefined {
+  const span = spanTypeAt(type, scope, scopes);
+  if (span) return (span.readOnly ? 'ReadOnlySpan<' : 'Span<') + span.element + '>';
+  const def = conversionType(scope, type, scopes, false);
+  if (def && !def.typeParameters?.length && valueTypeOf(def, scopes) === 'ref') return def.nodeId;
+}
+
+/** An unknown argument still leaves the framework member in contention.
+ * Only proved ref-like values cannot pass through an object parameter. */
+export function isUnboxableArgument(
+  arg: ExtensionArgument,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (arg.type === utf8StringLiteral || spanTypeAt(arg.type, caller, scopes)) return true;
+  const def = argumentConversionType(caller, arg.type, scopes);
+  return objectFit(def, scopes) === 'no';
 }
 
 // Map written arguments before testing conversions. Multiple positional arguments

@@ -369,7 +369,7 @@ definition or kind uses `statementsAt`, which lists each group of a module
 import as one statement edge, with its files from `importEdgeFiles` (`edgesAt`
 leaves groups out), and asks `importEdgeNamesFiles` rather than `targetFile`.
 A reader that follows these rules answers the same for both storage forms; the
-reader-parity harness (`test/integration/resolvers/import-reader-parity.test.ts`)
+reader-parity harness (`tools/compiler-conformance/swift/test/resolution/import-reader-parity.test.ts`)
 checks the scope-resolution readers over both, and
 `test/unit/rename-swift-module-import.test.ts` checks semantic rename, because
 a wrong answer need not show in the graph.

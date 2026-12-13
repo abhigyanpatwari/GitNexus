@@ -5,7 +5,7 @@ import {
   getRelationships,
   runPipelineFromRepo,
   writeFixtureRepo,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

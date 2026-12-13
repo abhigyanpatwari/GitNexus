@@ -21,7 +21,7 @@ import {
   useFixture,
   type PipelineResult,
   type RelEdge,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 
 // Only match calls to the requested module. These fixtures intentionally
 // define identically named methods in several files.

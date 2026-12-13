@@ -590,21 +590,19 @@ function rankByConversion(
     const ranks = conversionRanks(def, params, argTypes, rankFn, argTypeClasses);
     if (ranks) viable.push({ def, params, ranks });
   }
-  if (
-    viable.length === 1 &&
-    rankFn.unknownArgumentsAreOpaque &&
-    viable[0].ranks.includes(undefined)
-  ) {
-    // A single arity match still needs conversion evidence. Preserve
-    // uncertainty even when no competing overload reached this step.
-    const survivor = viable[0].def;
-    return { candidates: [survivor], unresolved: new Set([survivor]) };
-  }
   const winners = undominatedRankedOverloads(viable, rankFn, argTypeClasses);
+  // Constraints can leave any of these winners as the sole candidate.
+  // Eliminating rivals cannot prove that candidate's conversion.
   return {
     candidates: winners.map((winner) => winner.def),
     unresolved: new Set(
-      winners.filter((winner) => winner.ranks.some(Number.isNaN)).map((winner) => winner.def),
+      winners
+        .filter(
+          ({ ranks }) =>
+            ranks.some(Number.isNaN) ||
+            (rankFn.unknownArgumentsAreOpaque && ranks.includes(undefined)),
+        )
+        .map((winner) => winner.def),
     ),
   };
 }

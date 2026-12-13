@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { compareCodeUnits } from '../../../../src/lib/utils.js';
-import { describe, expect, it, useFixture, type PipelineResult } from '../support/fixtures.js';
+import { describe, expect, it, useFixture, type PipelineResult } from '../../support/fixtures.js';
 
 function calls(result: PipelineResult, from: string) {
   expect(result.graph.getNode(from), from).toBeDefined();

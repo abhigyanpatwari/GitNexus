@@ -1,5 +1,5 @@
 import { it } from 'vitest';
-import { assertIndexOperands } from './assert-index-operands.js';
+import { assertIndexOperands } from '../../helpers/assert-index-operands.js';
 import { useFixture } from './helpers.js';
 
 const source = `<?php

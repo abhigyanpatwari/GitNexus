@@ -568,7 +568,7 @@ function betterNullTarget(possible: SymbolDefinition[], ctx: Lookup): SymbolDefi
   return possible[1 - object];
 }
 
-function fixedParameters(method: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+export function fixedParameters(method: SymbolDefinition, scopes: ScopeResolutionIndexes) {
   if (method.typeParameters?.length) return;
   const params = invocationFacts(method, scopes)?.parameters;
   return params?.some((p) => p.variadic || p.mode) ? undefined : params;

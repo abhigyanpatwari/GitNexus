@@ -46,7 +46,9 @@ type Argument = Extract<CallableFlowSite, { kind: 'argument' }>;
 const argumentsByCall = new WeakMap<ReferenceSite, Argument[]>();
 const evidenceByCall = new WeakMap<ReferenceSite, (ArgumentEvidence | null)[]>();
 
-function isSpreadArgument(arg: ArgumentEvidence | null): arg is { spread: string | null } {
+function isSpreadArgument(
+  arg: ArgumentEvidence | null,
+): arg is Extract<ArgumentEvidence, { spread: unknown }> {
   return typeof arg === 'object' && arg !== null && 'spread' in arg;
 }
 
@@ -728,26 +730,40 @@ function boundCallArguments(
   return { types, evidence: evidenceByCall.get(site), enumArguments };
 }
 
-/** Indexed calls may have just one declaration, outside the overload index. */
+function spreadBinding(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const binding = findReceiverTypeBinding(site.inScope, name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  return binding?.declaredSpelling ?? binding?.rawName;
+}
+
+/** Arity needs only the tuple lengths, even when argument types are unavailable. */
 export function expandedSpreadArity(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   evidence?: readonly (ArgumentEvidence | null)[],
 ): number | undefined {
-  if (!site.argumentTypes || !evidence?.some(isSpreadArgument)) return;
-  return expandSpreadArguments(
-    { types: [...site.argumentTypes], evidence },
-    site,
-    indexes,
-    fixedTupleItems,
-  )?.types.length;
+  if (!evidence?.some(isSpreadArgument)) return;
+  let arity = 0;
+  for (const arg of evidence) {
+    if (!isSpreadArgument(arg)) {
+      arity++;
+      continue;
+    }
+    const length = arg.spread
+      ? fixedTupleItems(spreadBinding(arg.spread, site, indexes))?.length
+      : arg.tupleLength;
+    if (length === undefined) return;
+    arity += length;
+  }
+  return arity;
 }
 
 function expandSpreadArguments(
   call: CallArguments,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
-  tupleItems = fixedPrimitiveTuple,
 ): CallArguments | undefined {
   if (!call.evidence?.some(isSpreadArgument)) return call;
   const types: string[] = [];
@@ -762,11 +778,7 @@ function expandSpreadArguments(
       continue;
     }
     if (!arg.spread) return undefined;
-    const binding = findReceiverTypeBinding(site.inScope, arg.spread, indexes, {
-      purpose: 'value',
-      position: site.atRange,
-    });
-    const items = tupleItems(binding?.declaredSpelling ?? binding?.rawName);
+    const items = fixedPrimitiveTuple(spreadBinding(arg.spread, site, indexes));
     if (!items) return undefined;
     for (const item of items) {
       types.push(item);

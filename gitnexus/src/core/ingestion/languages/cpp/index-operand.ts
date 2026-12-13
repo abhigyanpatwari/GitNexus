@@ -21,7 +21,6 @@ import type { CppCaptureSideChannel } from './capture-side-channel.js';
 import {
   cppDeclaredIndexKey,
   cppExpressionOperand,
-  cppIndexContainer,
   cppIndexDeclaration,
   cppLexicalOperand,
   registerCppIndexDeclarations,
@@ -610,7 +609,7 @@ function cppRejectsTypedOperand(
 export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): string | undefined {
   const name = stripCppReferences(indexContainer(container));
   if (!via.operand || /\bvolatile\b/u.test(container) || /[<*>[\]]/u.test(name)) return;
-  const methods = cppIndexContainer(name, via)?.subscripts;
+  const methods = cppIndexDeclaration(name, via)?.subscripts;
   if (!methods) return;
   const spelling = via.operand.value;
   const type = spelling.startsWith('<zero>')

@@ -1,4 +1,4 @@
-import { describe, expect, it, getRelationships, useFixture } from '../support/fixtures.js';
+import { describe, expect, it, getRelationships, useFixture } from '../../support/fixtures.js';
 
 const source = `#![allow(dead_code, unused_imports)]
 use std::collections::*;

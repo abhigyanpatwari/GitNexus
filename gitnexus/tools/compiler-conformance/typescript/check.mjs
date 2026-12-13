@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -563,5 +564,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       diagnostics,
       new Set(manifest.diagnosticsOnly),
     );
+    runResolutionChecks(import.meta.url);
   }
 }

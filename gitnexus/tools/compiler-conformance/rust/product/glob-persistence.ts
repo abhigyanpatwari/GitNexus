@@ -10,7 +10,7 @@ import {
   it,
   runPipelineFromRepo,
   writeFixtureRepo,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 import {
   closeLbug,
   executeQuery,

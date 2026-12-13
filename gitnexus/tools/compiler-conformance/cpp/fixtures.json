@@ -71,5 +71,11 @@
     "families": ["read"],
     "sites": 5,
     "edges": 5
+  },
+  {
+    "project": "cpp-index-access",
+    "families": ["save"],
+    "sites": 2,
+    "edges": 2
   }
 ]

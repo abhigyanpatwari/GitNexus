@@ -1,5 +1,5 @@
 import { rustIndexValidationElementType } from '../../../../src/core/ingestion/languages/rust/index-operand.js';
-import { expect, it, getRelationships, useFixture } from '../support/fixtures.js';
+import { expect, it, getRelationships, useFixture } from '../../support/fixtures.js';
 const source = `#![allow(dead_code,unused_variables)]
 use std::ops::Index;
 use std::collections::HashMap;

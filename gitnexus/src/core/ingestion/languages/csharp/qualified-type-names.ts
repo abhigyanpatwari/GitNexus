@@ -8,6 +8,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { constructorOperand, type ConstructorTypeContext } from './constructor-conversions.js';
 import { selectImportedConstructor, selectLiteralMethod } from './constructor-overload.js';
+import { isCsharpNumericType } from './conversion-rank.js';
 import {
   declaredValueMembers,
   declaredValueType,
@@ -678,6 +679,33 @@ function hasCharacterParameter(
   );
 }
 
+function isNumericParameter(type: string): boolean {
+  const name = type
+    .replace(csharpParameterMode, '')
+    .replace(/\?$/u, '')
+    .replace(/^global::/u, '');
+  return isCsharpNumericType(csharpSystemKeyword(name) ?? name);
+}
+
+/** An arity match cannot choose between numeric overloads. Even an ordinary
+ * constructor needs the declared parameter types and the argument's nullability. */
+function needsNumericRanking(
+  parts: readonly SymbolDefinition[],
+  call: ConstructorCallSite,
+): boolean {
+  if (hasCharacterParameter(parts, call)) return true;
+  let foundNumeric = false;
+  for (const part of parts) {
+    for (const ctor of call.constructorsOf(part)) {
+      const parameters = ctor.declaredParameterTypes ?? ctor.parameterTypes;
+      if (!parameters?.some(isNumericParameter)) continue;
+      if (foundNumeric) return true;
+      foundNumeric = true;
+    }
+  }
+  return false;
+}
+
 function isTypeParameterCall(
   call: ConstructorCallSite,
   spelling = call.site.rawQualifiedName ? '' : call.site.name,
@@ -1109,7 +1137,7 @@ class CsharpConstructorNames {
     if (bare && !selectConstructor) {
       if (!call?.site.arity) return undefined;
       const parts = this.declaredTargets(raw, start, owners, false);
-      if (!parts?.some((group) => hasCharacterParameter(group, call))) return undefined;
+      if (!parts?.some((group) => needsNumericRanking(group, call))) return undefined;
     }
     if (call) {
       // Qualified nested types bind their overload in each compilation even without a static import.
@@ -2422,7 +2450,7 @@ class CsharpConstructorNames {
       !parent &&
       !bound.viaStaticImport &&
       !this.needsConstructorConversions(call, start) &&
-      !hasCharacterParameter(bound.types, call)
+      !needsNumericRanking(bound.types, call)
     )
       return undefined;
     if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);

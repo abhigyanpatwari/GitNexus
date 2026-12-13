@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import { execFileSync } from 'node:child_process';
 import { clangReport } from '../native/clang.mjs';
 import { checkProjects, readProjects } from '../native/projects.mjs';
@@ -8,3 +9,4 @@ console.log(
 );
 const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.c', '.h']);
 await checkProjects(projects, (project) => clangReport(project, 'clang', ['-std=c17']));
+runResolutionChecks(import.meta.url);

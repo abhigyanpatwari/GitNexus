@@ -9,7 +9,7 @@ import {
   runPipelineFromRepo,
   useFixture,
   writeFixtureRepo,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 import { loadRustCargoTargets } from '../../../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 const manifest = (name: string) =>

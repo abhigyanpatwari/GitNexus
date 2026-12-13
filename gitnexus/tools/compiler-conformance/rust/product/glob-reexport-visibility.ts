@@ -13,7 +13,7 @@ import {
   mock,
   useFixture,
   type PipelineResult,
-} from '../support/fixtures.js';
+} from '../../support/fixtures.js';
 import { isRustCargoTargetConfig } from '../../../../dist/core/ingestion/languages/rust/cargo-targets.js';
 import { rustScopeResolver } from '../../../../dist/core/ingestion/languages/rust/scope-resolver.js';
 

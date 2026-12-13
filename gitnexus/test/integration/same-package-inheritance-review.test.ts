@@ -37,24 +37,6 @@ fun localDeriving() {
       'kt/q/B.kt': `package q
 open class B {}
 `,
-
-      'cs/src/Feature/C.cs': `namespace P {
-class C : B<int> {}
-class Plain : B {}
-}
-`,
-      'cs/src/Feature/B.cs': `namespace P {
-class B {}
-}
-`,
-      'cs/src/Generic/B.cs': `namespace P {
-class B<T> {}
-}
-`,
-      'cs/other/B.cs': `namespace Other {
-class B {}
-}
-`,
     });
     result = await runPipelineFromRepo(root, () => {}, {});
   }, 120000);
@@ -67,12 +49,5 @@ class B {}
       .map((e) => e.targetFilePath);
   it.each(['C', 'Nested', 'Local'])('binds Kotlin %s to the package-level class', (name) => {
     expect(bases(name, 'kt/p/C.kt')).toEqual(['kt/p/B.kt']);
-  });
-
-  it('matches the written C# generic arity before path proximity', () => {
-    expect(bases('C', 'cs/src/Feature/C.cs')).toEqual(['cs/src/Generic/B.cs']);
-  });
-  it('keeps the non-generic C# base distinct', () => {
-    expect(bases('Plain', 'cs/src/Feature/C.cs')).toEqual(['cs/src/Feature/B.cs']);
   });
 });

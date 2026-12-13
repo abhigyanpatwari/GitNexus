@@ -1,3 +1,4 @@
+import { runResolutionChecks } from '../check-resolution.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -45,3 +46,4 @@ for (const compiler of ['clang++', 'g++'])
   );
 const projects = readProjects(new URL('./fixtures.json', import.meta.url), ['.cpp', '.hpp']);
 await checkProjects(projects, cppReport);
+runResolutionChecks(import.meta.url);

@@ -14,7 +14,7 @@ import {
   isSpanType,
   type CollectionType,
 } from './constructor-collections.js';
-import { hasImplicitNumericConversion } from './conversion-rank.js';
+import { compareNumericTargets, hasImplicitNumericConversion } from './conversion-rank.js';
 import { csharpArraySuffix, csharpTupleElementTypes } from './heritage-type-shape.js';
 import { csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
 
@@ -462,14 +462,6 @@ export function implicitConversion(
   return matches.length === 1 ? matches[0] : 'unknown';
 }
 
-const unsignedTargets: ReadonlyMap<string, readonly string[]> = new Map([
-  ['sbyte', ['byte', 'ushort', 'uint', 'ulong', 'nuint']],
-  ['short', ['ushort', 'uint', 'ulong', 'nuint']],
-  ['int', ['uint', 'ulong', 'nuint']],
-  ['nint', ['nuint', 'ulong']],
-  ['long', ['ulong']],
-]);
-
 /** Better conversion target uses type-to-type conversions, never the value of
  * the call-site constant. Signed integral targets also win their specified ties. */
 export function betterTarget(a: Operand, b: Operand, context: ConversionContext): boolean {
@@ -479,7 +471,5 @@ export function betterTarget(a: Operand, b: Operand, context: ConversionContext)
   if (ba === 'applicable') return false;
   const left = a.underlying ?? a;
   const right = b.underlying ?? b;
-  return (
-    builtinOperands(left, right) && unsignedTargets.get(left.name)?.includes(right.name) === true
-  );
+  return builtinOperands(left, right) && compareNumericTargets(a.name, b.name) === -1;
 }
