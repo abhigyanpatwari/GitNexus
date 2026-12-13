@@ -270,7 +270,8 @@ function declarationNamespace(node: SyntaxNode): string {
     const name = parent.childForFieldName('name')?.text.replaceAll('::', '.').trim();
     if (name) names.push(name);
   }
-  return names.reverse().join('.');
+  names.reverse();
+  return names.join('.');
 }
 
 const CTAD_TYPE_CONTAINERS: ReadonlySet<string> = new Set([

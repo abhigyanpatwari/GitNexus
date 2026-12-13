@@ -78,7 +78,7 @@ function exactSpecialization(
   let match: SymbolDefinition | undefined;
   for (const candidate of candidates) {
     const types = swiftSpecializedTypes(indexes, candidate);
-    if (!types || types.length !== args.length) return undefined;
+    if (types?.length !== args.length) return undefined;
     if (!types.every((type, i) => type === args[i])) continue;
     if (match) return undefined;
     match = candidate;

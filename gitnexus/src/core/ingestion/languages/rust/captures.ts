@@ -307,6 +307,20 @@ function storeRustFacts(
   }
 }
 
+// A nested export is a crate-root item, but it is never introduced
+// textually in this file's outer scope by its position inside a module.
+function appendNestedExportedMacros(
+  root: SyntaxNode,
+  macros: RustMacroFacts['macros'][number][],
+): void {
+  for (const node of root.descendantsOfType('macro_definition')) {
+    if (node.parent?.type === 'source_file' || !rustExportsMacro(node)) continue;
+    const name = node.childForFieldName('name')?.text;
+    if (name)
+      macros.push({ name, line: node.startPosition.row + 1, exported: true, exportOnly: true });
+  }
+}
+
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: RustMacroFacts['macros'][number][] = [];
   const mods: RustMacroFacts['mods'][number][] = [];
@@ -329,14 +343,7 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
       });
     }
   }
-  // A nested export is a crate-root item, but it is never introduced
-  // textually in this file's outer scope by its position inside a module.
-  for (const node of root.descendantsOfType('macro_definition')) {
-    if (node.parent?.type === 'source_file' || !rustExportsMacro(node)) continue;
-    const name = node.childForFieldName('name')?.text;
-    if (name)
-      macros.push({ name, line: node.startPosition.row + 1, exported: true, exportOnly: true });
-  }
+  appendNestedExportedMacros(root, macros);
   return {
     macros,
     mods,

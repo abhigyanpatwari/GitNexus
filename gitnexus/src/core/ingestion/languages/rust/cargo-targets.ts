@@ -465,11 +465,10 @@ function cargoRootImports(
           for (const [key, declared] of Object.entries(deps)) {
             const inherited = table(declared) && declared.workspace === true;
             const dep = inherited ? workspaceDeps[key] : declared;
+            const baseDir = inherited ? workspace : dir;
             const dependency =
               table(dep) && typeof dep.path === 'string'
-                ? libraries.get(
-                    path.posix.join(inherited ? workspace : dir, dep.path, 'Cargo.toml'),
-                  )
+                ? libraries.get(path.posix.join(baseDir, dep.path, 'Cargo.toml'))
                 : undefined;
             // Cargo uses the dependency key whenever `package` is explicit,
             // even if it equals the package name and [lib].name differs.
@@ -549,19 +548,14 @@ export function rustFilesShareCargoTarget(
   return [...callers].some((root) => candidates.has(root));
 }
 
-/**
- * Static, bounded, one-shot provider loader. No cargo/rustc, build scripts,
- * repository wrappers, or network. Parse only files reachable from Cargo roots.
- * Unknown expansion anywhere can add shared membership, so it invalidates the
- * negative proof for this snapshot rather than producing a partial veto.
- */
-export async function loadRustCargoTargets(
-  repoPath: string,
-  onImports?: (imports: RustCargoTargets['rootImports']) => void,
-): Promise<unknown> {
-  try {
-    const root = await fs.realpath(repoPath);
-    const files = new Set<string>();
+/** One bounded inventory shared by manifest discovery and the module walk. */
+class CargoSources {
+  readonly files = new Set<string>();
+
+  constructor(private readonly root: string) {}
+
+  async collectManifests(): Promise<string[] | undefined> {
+    const { root, files } = this;
     const manifests: string[] = [];
     for await (const entry of glob.iterate('**/Cargo.toml', {
       // Cargo metadata must include targets the graph scanner omits (notably
@@ -619,214 +613,265 @@ export async function loadRustCargoTargets(
         files.add(path.posix.join(path.posix.dirname(manifest), entry));
       }
     }
-    const read = async (file: string): Promise<string> => {
-      const requested = path.resolve(root, file);
-      const absolute = await fs.realpath(requested);
-      const rel = path.relative(root, absolute);
-      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-        throw new Error('Cargo module outside repository');
-      }
-      if (absolute !== requested) throw new Error('Cargo module alias has unknown membership');
-      // The shared reader validates its opened descriptor and bounds streamed
-      // bytes; the outer realpath check is a separate containment/alias guard.
-      const content = await readRepoControlFile(root, file);
-      if (content === null) throw new Error('Cargo source disappeared');
-      return content;
-    };
-    const contents = new Map<string, string>();
-    const manifestData = new Map<string, Table>();
-    const workspaceEditions = new Map<string, string>();
-    for (const manifest of manifests) {
-      const content = await read(manifest);
-      contents.set(manifest, content);
-      const data = parse(content);
-      // A dependency alias can replace a std/core/alloc extern-prelude entry.
-      // In that case the module walker cannot identify standard macros safely.
-      const sections = [
-        data,
-        ...(table(data.target) ? Object.values(data.target).filter(table) : []),
-      ];
+    return manifests;
+  }
+
+  async read(file: string): Promise<string> {
+    const { root } = this;
+    const requested = path.resolve(root, file);
+    const absolute = await fs.realpath(requested);
+    const rel = path.relative(root, absolute);
+    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new Error('Cargo module outside repository');
+    }
+    if (absolute !== requested) throw new Error('Cargo module alias has unknown membership');
+    // The shared reader validates its opened descriptor and bounds streamed
+    // bytes; the outer realpath check is a separate containment/alias guard.
+    const content = await readRepoControlFile(root, file);
+    if (content === null) throw new Error('Cargo source disappeared');
+    return content;
+  }
+
+  // Manifest discovery prunes artifacts, but explicit source paths and mod
+  // declarations are authoritative candidates even beneath a `target` folder.
+  // Probe only those literal paths; never crawl the artifact tree recursively.
+  async discover(candidates: Iterable<string>): Promise<void> {
+    const { root, files } = this;
+    const patterns = [...candidates].map((file) => {
       if (
-        sections.some((section) =>
-          ['dependencies', 'dev-dependencies', 'build-dependencies'].some(
-            (kind) =>
-              table(section[kind]) &&
-              ['std', 'core', 'alloc'].some((name) => Object.hasOwn(section[kind], name)),
-          ),
-        )
+        path.posix.isAbsolute(file) ||
+        file === '..' ||
+        file.startsWith('../') ||
+        file.includes('\\')
       )
-        return undefined;
-      manifestData.set(manifest, data);
+        throw new Error('Cargo source outside repository');
       if (
-        table(data.workspace) &&
-        table(data.workspace.package) &&
-        typeof data.workspace.package.edition === 'string'
-      ) {
-        workspaceEditions.set(path.posix.dirname(manifest), data.workspace.package.edition);
-      }
+        !file.endsWith('.rs') ||
+        file
+          .split('/')
+          .some((part) => ['.git', '.gitnexus', 'node_modules'].includes(part.toLowerCase()))
+      )
+        throw new Error('Cargo source excluded from inventory');
+      return escape(file);
+    });
+    for await (const entry of glob.iterate(patterns, {
+      cwd: root,
+      nodir: true,
+      follow: false,
+      posix: true,
+      dot: true,
+    })) {
+      if (files.size >= MAX_FILES) throw new Error('Cargo file limit');
+      files.add(entry);
     }
-    // Manifest discovery prunes artifacts, but explicit source paths and mod
-    // declarations are authoritative candidates even beneath a `target` folder.
-    // Probe only those literal paths; never crawl the artifact tree recursively.
-    const discover = async (candidates: Iterable<string>): Promise<void> => {
-      const patterns = [...candidates].map((file) => {
-        if (
-          path.posix.isAbsolute(file) ||
-          file === '..' ||
-          file.startsWith('../') ||
-          file.includes('\\')
-        )
-          throw new Error('Cargo source outside repository');
-        if (
-          !file.endsWith('.rs') ||
-          file
-            .split('/')
-            .some((part) => ['.git', '.gitnexus', 'node_modules'].includes(part.toLowerCase()))
-        )
-          throw new Error('Cargo source excluded from inventory');
-        return escape(file);
+  }
+}
+
+// A dependency alias can replace a std/core/alloc extern-prelude entry.
+// In that case the module walker cannot identify standard macros safely.
+function shadowsStandardCrate(data: Table): boolean {
+  const sections = [data, ...(table(data.target) ? Object.values(data.target).filter(table) : [])];
+  return sections.some((section) =>
+    ['dependencies', 'dev-dependencies', 'build-dependencies'].some((kind) => {
+      const deps = section[kind];
+      return table(deps) && ['std', 'core', 'alloc'].some((name) => Object.hasOwn(deps, name));
+    }),
+  );
+}
+
+function explicitCargoPaths(manifest: string, data: Table): string[] {
+  const explicit = [
+    data.lib,
+    ...['bin', 'test', 'bench', 'example'].flatMap((kind) =>
+      Array.isArray(data[kind]) ? data[kind] : [],
+    ),
+  ];
+  const paths = explicit
+    .filter(table)
+    .map((entry) => entry.path)
+    .filter((value): value is string => typeof value === 'string');
+  if (table(data.package) && typeof data.package.build === 'string') paths.push(data.package.build);
+  return paths.map((file) => path.posix.join(path.posix.dirname(manifest), file));
+}
+
+// A shared root or module can be reached from packages with different editions.
+function recordRelativeUse(
+  index: Map<string, boolean | null>,
+  file: string,
+  relative: boolean | null,
+): void {
+  const previous = index.get(file);
+  index.set(file, previous === undefined || previous === relative ? relative : null);
+}
+
+async function collectCargoRoots(sources: CargoSources) {
+  const manifests = await sources.collectManifests();
+  if (manifests === undefined) return undefined;
+  const contents = new Map<string, string>();
+  const manifestData = new Map<string, Table>();
+  const workspaceEditions = new Map<string, string>();
+  for (const manifest of manifests) {
+    const content = await sources.read(manifest);
+    contents.set(manifest, content);
+    const data = parse(content);
+    if (shadowsStandardCrate(data)) return undefined;
+    manifestData.set(manifest, data);
+    if (
+      table(data.workspace) &&
+      table(data.workspace.package) &&
+      typeof data.workspace.package.edition === 'string'
+    ) {
+      workspaceEditions.set(path.posix.dirname(manifest), data.workspace.package.edition);
+    }
+  }
+  for (const [manifest, data] of manifestData) {
+    await sources.discover(explicitCargoPaths(manifest, data));
+  }
+
+  const relativeUseByTarget = new Map<string, boolean | null>();
+  const targetsByManifest = new Map<string, readonly string[]>();
+  for (const [manifest, content] of contents) {
+    const targets = cargoTargetRoots(manifest, content, sources.files, workspaceEditions);
+    if (targets === undefined) return undefined;
+    targetsByManifest.set(manifest, targets);
+    const relative =
+      cargoPackageEdition(manifest, manifestData.get(manifest)!, workspaceEditions) !== '2015';
+    for (const target of targets) recordRelativeUse(relativeUseByTarget, target, relative);
+  }
+  return { relativeUseByTarget, rootImports: cargoRootImports(manifestData, targetsByManifest) };
+}
+
+async function walkCargoModules(
+  sources: CargoSources,
+  relativeUseByTarget: ReadonlyMap<string, boolean | null>,
+  rootImports: RustCargoTargets['rootImports'],
+): Promise<RustCargoTargets | undefined> {
+  const parser = new Parser();
+  parser.setLanguage(getLanguageGrammar(SupportedLanguages.Rust));
+  const targetsByFile = new Map<string, Set<string>>();
+  const publicUsesByFile = new Map<string, ReadonlySet<string>>();
+  const relativeUseByFile = new Map<string, boolean | null>();
+  const moduleChildren = new Map<string, Map<string, RustModuleLocation>>();
+  const moduleParents = new Map<string, Map<string, RustModuleLocation>>();
+  const addLocation = (
+    index: Map<string, Map<string, RustModuleLocation>>,
+    key: string,
+    location: RustModuleLocation,
+  ): void => {
+    let entries = index.get(key);
+    if (entries === undefined) index.set(key, (entries = new Map()));
+    entries.set(moduleKey(location.file, location.module), location);
+  };
+  // A file may be reached conventionally AND through #[path]. Those have
+  // different submodule bases, so cache and visit both contexts separately.
+  const childrenByFile = new Map<string, NonNullable<ReturnType<typeof rustModuleFiles>>>();
+  const namesByModule = new Map<string, RustModuleNames>();
+  const globChecks: { readonly file: string; readonly check: RustGlobCheck }[] = [];
+
+  async function childrenFor(
+    key: string,
+    file: string,
+    ownsDirectory: boolean,
+    isCrateRoot: boolean,
+  ) {
+    const cached = childrenByFile.get(key);
+    if (cached) return cached;
+    const tree = parseSourceSafe(parser, await sources.read(file));
+    const missing = new Set<string>();
+    const moduleLinks: RustModuleLink[] = [];
+    const checks: RustGlobCheck[] = [];
+    const options = { isCrateRoot, moduleLinks, globChecks: checks };
+    let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, sources.files, {
+      ...options,
+      missingFiles: missing,
+    });
+    if (result === undefined && missing.size > 0) {
+      await sources.discover(missing);
+      moduleLinks.length = 0;
+      checks.length = 0;
+      result = rustModuleFiles(tree.rootNode, file, ownsDirectory, sources.files, options);
+    }
+    if (result === undefined) return undefined;
+    publicUsesByFile.set(file, rustPublicUses(tree.rootNode));
+    for (const [module, names] of rustModuleNames(tree.rootNode)) {
+      namesByModule.set(moduleKey(file, module), names);
+    }
+    globChecks.push(...checks.map((check) => ({ file, check })));
+    for (const link of moduleLinks) {
+      addLocation(moduleChildren, moduleKey(file, link.module), {
+        file: link.file,
+        module: link.inline ? link.module : '',
       });
-      for await (const entry of glob.iterate(patterns, {
-        cwd: root,
-        nodir: true,
-        follow: false,
-        posix: true,
-        dot: true,
-      })) {
-        if (files.size >= MAX_FILES) throw new Error('Cargo file limit');
-        files.add(entry);
-      }
-    };
-    for (const [manifest, data] of manifestData) {
-      const explicit = [
-        data.lib,
-        ...['bin', 'test', 'bench', 'example'].flatMap((kind) =>
-          Array.isArray(data[kind]) ? data[kind] : [],
-        ),
-      ];
-      const paths = explicit
-        .filter(table)
-        .map((entry) => entry.path)
-        .filter((value): value is string => typeof value === 'string');
-      if (table(data.package) && typeof data.package.build === 'string')
-        paths.push(data.package.build);
-      await discover(paths.map((file) => path.posix.join(path.posix.dirname(manifest), file)));
-    }
-    const roots = new Set<string>();
-    const relativeUseByTarget = new Map<string, boolean | null>();
-    const targetsByManifest = new Map<string, readonly string[]>();
-    for (const [manifest, content] of contents) {
-      const targets = cargoTargetRoots(manifest, content, files, workspaceEditions);
-      if (targets === undefined) return undefined;
-      targetsByManifest.set(manifest, targets);
-      const relative =
-        cargoPackageEdition(manifest, manifestData.get(manifest)!, workspaceEditions) !== '2015';
-      for (const target of targets) {
-        roots.add(target);
-        const previous = relativeUseByTarget.get(target);
-        relativeUseByTarget.set(
-          target,
-          previous === undefined || previous === relative ? relative : null,
-        );
-      }
-    }
-    const rootImports = cargoRootImports(manifestData, targetsByManifest);
-    onImports?.(rootImports);
-    const parser = new Parser();
-    parser.setLanguage(getLanguageGrammar(SupportedLanguages.Rust));
-    const targetsByFile = new Map<string, Set<string>>();
-    const publicUsesByFile = new Map<string, ReadonlySet<string>>();
-    const relativeUseByFile = new Map<string, boolean | null>();
-    const moduleChildren = new Map<string, Map<string, RustModuleLocation>>();
-    const moduleParents = new Map<string, Map<string, RustModuleLocation>>();
-    const addLocation = (
-      index: Map<string, Map<string, RustModuleLocation>>,
-      key: string,
-      location: RustModuleLocation,
-    ): void => {
-      let entries = index.get(key);
-      if (entries === undefined) index.set(key, (entries = new Map()));
-      entries.set(moduleKey(location.file, location.module), location);
-    };
-    // A file may be reached conventionally AND through #[path]. Those have
-    // different submodule bases, so cache and visit both contexts separately.
-    const childrenByFile = new Map<string, NonNullable<ReturnType<typeof rustModuleFiles>>>();
-    const namesByModule = new Map<string, RustModuleNames>();
-    const globChecks: { readonly file: string; readonly check: RustGlobCheck }[] = [];
-    let visits = 0;
-    for (const target of roots) {
-      const pending = [{ file: target, ownsDirectory: true }];
-      const visited = new Set<string>();
-      while (pending.length > 0) {
-        if (++visits > MAX_FILES) return undefined;
-        const { file, ownsDirectory } = pending.pop()!;
-        const key = `${file === target ? 'root' : ownsDirectory ? 'owned' : 'module'}:${file}`;
-        if (visited.has(key)) continue;
-        visited.add(key);
-        let owners = targetsByFile.get(file);
-        if (!owners) targetsByFile.set(file, (owners = new Set()));
-        owners.add(target);
-        const relative = relativeUseByTarget.get(target)!;
-        const previous = relativeUseByFile.get(file);
-        relativeUseByFile.set(
+      if (!link.inline) {
+        addLocation(moduleParents, link.file, {
           file,
-          previous === undefined || previous === relative ? relative : null,
-        );
-        let children = childrenByFile.get(key);
-        if (!children) {
-          const tree = parseSourceSafe(parser, await read(file));
-          const missing = new Set<string>();
-          const moduleLinks: RustModuleLink[] = [];
-          const checks: RustGlobCheck[] = [];
-          const options = { isCrateRoot: file === target, moduleLinks, globChecks: checks };
-          let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, {
-            ...options,
-            missingFiles: missing,
-          });
-          if (result === undefined && missing.size > 0) {
-            await discover(missing);
-            moduleLinks.length = 0;
-            checks.length = 0;
-            result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, options);
-          }
-          if (result === undefined) return undefined;
-          publicUsesByFile.set(file, rustPublicUses(tree.rootNode));
-          for (const [module, names] of rustModuleNames(tree.rootNode)) {
-            namesByModule.set(moduleKey(file, module), names);
-          }
-          globChecks.push(...checks.map((check) => ({ file, check })));
-          children = result;
-          childrenByFile.set(key, children);
-          for (const link of moduleLinks) {
-            addLocation(moduleChildren, moduleKey(file, link.module), {
-              file: link.file,
-              module: link.inline ? link.module : '',
-            });
-            if (!link.inline) {
-              addLocation(moduleParents, link.file, {
-                file,
-                module: link.module.split('::').slice(0, -1).join('::'),
-              });
-            }
-          }
-        }
-        pending.push(...children);
+          module: link.module.split('::').slice(0, -1).join('::'),
+        });
       }
     }
-    const config = new RustCargoTargets(
-      targetsByFile,
-      rootImports,
-      publicUsesByFile,
-      relativeUseByFile,
-      new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
-      new Map([...moduleParents].map(([key, entries]) => [key, [...entries.values()]])),
-    );
-    for (const { file, check } of globChecks) {
-      if (globMaySupply(config, namesByModule, file, check.module, check.path, check.names)) {
-        return undefined;
-      }
+    childrenByFile.set(key, result);
+    return result;
+  }
+
+  let visits = 0;
+  async function visitTarget(target: string, relative: boolean | null): Promise<boolean> {
+    const pending = [{ file: target, ownsDirectory: true }];
+    const visited = new Set<string>();
+    while (pending.length > 0) {
+      if (++visits > MAX_FILES) return false;
+      const { file, ownsDirectory } = pending.pop()!;
+      const isCrateRoot = file === target;
+      const kind = ownsDirectory ? 'owned' : 'module';
+      const key = `${isCrateRoot ? 'root' : kind}:${file}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      let owners = targetsByFile.get(file);
+      if (!owners) targetsByFile.set(file, (owners = new Set()));
+      owners.add(target);
+      recordRelativeUse(relativeUseByFile, file, relative);
+      const children = await childrenFor(key, file, ownsDirectory, isCrateRoot);
+      if (children === undefined) return false;
+      pending.push(...children);
     }
-    return config;
+    return true;
+  }
+
+  for (const [target, relative] of relativeUseByTarget) {
+    if (!(await visitTarget(target, relative))) return undefined;
+  }
+  const config = new RustCargoTargets(
+    targetsByFile,
+    rootImports,
+    publicUsesByFile,
+    relativeUseByFile,
+    new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
+    new Map([...moduleParents].map(([key, entries]) => [key, [...entries.values()]])),
+  );
+  for (const { file, check } of globChecks) {
+    if (globMaySupply(config, namesByModule, file, check.module, check.path, check.names)) {
+      return undefined;
+    }
+  }
+  return config;
+}
+
+/**
+ * Static, bounded, one-shot provider loader. No cargo/rustc, build scripts,
+ * repository wrappers, or network. Parse only files reachable from Cargo roots.
+ * Unknown expansion anywhere can add shared membership, so it invalidates the
+ * negative proof for this snapshot rather than producing a partial veto.
+ */
+export async function loadRustCargoTargets(
+  repoPath: string,
+  onImports?: (imports: RustCargoTargets['rootImports']) => void,
+): Promise<unknown> {
+  try {
+    const sources = new CargoSources(await fs.realpath(repoPath));
+    const roots = await collectCargoRoots(sources);
+    if (roots === undefined) return undefined;
+    // Even an incomplete module walk can retain the manifest's extern prelude.
+    onImports?.(roots.rootImports);
+    return await walkCargoModules(sources, roots.relativeUseByTarget, roots.rootImports);
   } catch {
     // I/O, parse or containment failure cannot establish target separation.
     return undefined;
