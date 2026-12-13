@@ -8,6 +8,8 @@ public class Holder {
     public int RowVarOut(Span<User> a) { Func<int> run = () => { Fill(out var a); return a[0].Save(); }; return run(); }
     public int RowNestedOut(Span<User> a) { Func<int> run = () => { Action nested = () => Fill(out var a); return a[0].Save(); }; return run(); }
     public int RowCapture(Span<User> a) { Func<int> run = () => a[0].Save(); return run(); }
+    public int RowParenthesized(Span<User> a) { Func<int> run = () => (a)[0].Save(); return run(); }
+    public int RowNestedParentheses(ReadOnlySpan<User> a) { Func<int> run = () => ((/* before */ a /* after */))[0].Marker; return run(); }
     public int RowSpaced(System . ReadOnlySpan<User> a) { Func<int> run = () => a[0].Save(); return run(); }
     public int RowQualified(global :: System . Span<User> a) { Func<int> run = () => a[0].Save(); return run(); }
     public int RowSpacedDirect(System . ReadOnlySpan<User> a) => a[0].Save();
@@ -31,6 +33,8 @@ it('separates a captured ref-like parameter from a span created inside a closure
     for (const name of [
       'RowCapture',
       'RowRead',
+      'RowParenthesized',
+      'RowNestedParentheses',
       'RowSibling',
       'RowNestedOut',
       'RowSpaced',

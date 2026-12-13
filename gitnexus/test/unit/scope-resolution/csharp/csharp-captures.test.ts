@@ -10,6 +10,8 @@
 import { describe, it, expect } from 'vitest';
 import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/languages/csharp/captures.js';
 import { collectExtensionFacts } from '../../../../src/core/ingestion/languages/csharp/extension-facts.js';
+import { getCsharpParser } from '../../../../src/core/ingestion/languages/csharp/query.js';
+import { recoverNativeTypeParameters } from '../../../../src/core/ingestion/languages/csharp/generic-parameter-recovery.js';
 import { collectCsharpIndexerBases } from '../../../../src/core/ingestion/languages/csharp/indexer-bases.js';
 
 it('retains the type parameter of a top-level local function across capture', () => {
@@ -60,6 +62,21 @@ function ctorRefs(src: string) {
 }
 
 const wrap = (expr: string) => `class C { void M() { ${expr} } }`;
+
+it.each([
+  ['type_parameter', 'nint', '/* é界😀 */ class C { public static void A<nint>() { Alpha(); } }'],
+  ['using_directive', 'nuint', '// é界😀\r\nusing nuint = System.String; class Model {}'],
+])('preserves UTF-16 offsets while recovering a %s after Unicode', (kind, spelling, source) => {
+  const parsed = getCsharpParser().parse(source);
+  const { rootNode } = recoverNativeTypeParameters(parsed, source);
+  expect(rootNode.hasError).toBe(false);
+  const token = rootNode.descendantsOfType(kind)[0]?.childForFieldName('name');
+  const offset = source.indexOf(spelling);
+  expect(offset).not.toBe(Buffer.byteLength(source.slice(0, offset)));
+  expect(token?.startIndex).toBe(offset);
+  expect(token?.endIndex).toBe(offset + spelling.length);
+  expect(token?.text).toBe(spelling);
+});
 
 it('recovers adjacent native-named type parameters without moving later declarations or calls', () => {
   const source = `class Native {

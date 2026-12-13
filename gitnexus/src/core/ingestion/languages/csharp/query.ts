@@ -577,9 +577,10 @@ const CSHARP_SCOPE_QUERY = `
 ;; bindings, revisit with a positional pattern or a post-hoc lookup via
 ;; csharpMethodConfig.extractReturnType / csharpFieldConfig.extractType.
 
-;; References — free calls: \`Foo()\`
+;; References — free calls: \`Foo()\` and \`Foo<T>()\`
 (invocation_expression
-  function: (identifier) @reference.name) @reference.call.free
+  function: [(identifier) @reference.name
+             (generic_name (identifier) @reference.name)]) @reference.call.free
 
 ;; References — member calls: \`obj.Method()\`
 ;; \`(_)\` matches only named nodes in tree-sitter queries. \`this\` and

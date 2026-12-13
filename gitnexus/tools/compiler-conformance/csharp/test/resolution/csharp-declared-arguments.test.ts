@@ -302,3 +302,27 @@ describe.each(nativeIntegerCases)(
     });
   },
 );
+
+const aliasedTargets = useFixture('csharp-member-aliased-overload', {
+  'Caller.cs': `namespace M {
+    public class Target {}
+    public class Info { public Target Value => new Target(); }
+    public class Client {
+        public void Run(Info i, Receiver r) => r.Take(i.Value);
+    }
+}`,
+  'Overloads.cs': `using Target = System.String;
+public class Receiver {
+    public void Take(Target t) {}
+    public void Take(object t) {}
+}`,
+});
+
+it('keeps an overload-local alias distinct from a member result of the same name', () => {
+  // Roslyn binds object. If the alias cannot be expanded, decline the
+  // call instead of choosing the unrelated System.String overload.
+  const calls = getRelationships(aliasedTargets(), 'CALLS').filter(
+    (edge) => edge.source === 'Run' && edge.target === 'Take',
+  );
+  expect(calls).toEqual([]);
+});

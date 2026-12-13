@@ -1,5 +1,11 @@
 [
   {
+    "project": "cpp-explicit-enumerator",
+    "families": ["numeric"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
     "project": "cpp-overloads",
     "families": ["pick"],
     "sites": 4,

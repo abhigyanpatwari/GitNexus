@@ -82,7 +82,9 @@ export function recordSpanCaptures(facts: SpanCaptureFacts, method: SyntaxNode |
   const parameters = spanParameters(method);
   if (!parameters.size) return;
   for (const access of method.descendantsOfType('element_access_expression')) {
-    const receiver = access.childForFieldName('expression');
+    let receiver = access.childForFieldName('expression');
+    while (receiver?.type === 'parenthesized_expression')
+      receiver = receiver.namedChildren.find((child) => !child.isExtra) ?? null;
     if (receiver?.type !== 'identifier') continue;
     const spelling = parameters.get(receiver.text);
     if (!spelling) continue;

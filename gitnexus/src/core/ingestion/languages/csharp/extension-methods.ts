@@ -56,6 +56,7 @@ import {
 } from './extension-facts.js';
 import {
   actualArguments,
+  explicitArgumentFit,
   genericArguments,
   integerFits,
   isUnboxableArgument,
@@ -994,6 +995,46 @@ function ordinaryMemberCall(
   );
 }
 
+/** The generic free-call ranker cannot erase an explicit method argument.
+ * Only take a unique direct member after proving its substitution and receiver. */
+function explicitFreeCall(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  explicit: readonly string[],
+): SymbolDefinition | undefined {
+  const claim = lookupNameClaim(site.inScope, site.name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+  });
+  if (
+    claim.typeBinding ||
+    claim.bindings.some(({ def }) => def.type !== 'Method' || def.ownerId !== owner.nodeId)
+  )
+    return;
+  const methods = model.methods
+    .lookupAllByOwner(owner.nodeId, site.name)
+    .filter((def) => def.typeParameters?.length === explicit.length);
+  if (methods.length !== 1) return;
+  const [method] = methods;
+  const facts = invocationFacts(method, scopes);
+  if (!facts || facts.explicitInterface || (!facts.static && !hasEnclosingInstance(site, scopes)))
+    return;
+  const declaration = declaringScope(owner);
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const inputs = path && extensionArguments(scopes, path, site);
+  if (!declaration || !inputs) return;
+  const args = ordinaryArguments(inputs, site.inScope, scopes);
+  const fit = explicitArgumentFit(method, args, explicit, {
+    caller: site.inScope,
+    declaration,
+    scopes,
+  });
+  return fit === 'yes' ? method : undefined;
+}
+
 export function rejectCsharpUnqualifiedArguments(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
@@ -1001,6 +1042,18 @@ export function rejectCsharpUnqualifiedArguments(
 ): ReceiverMemberResolution | undefined {
   if (site.explicitReceiver) return undefined;
   const owner = findEnclosingClassDef(site.inScope, scopes);
+  const explicit = invocationTypeArguments(scopes, site);
+  if (explicit) {
+    const definition = owner && explicitFreeCall(owner, site, scopes, model, explicit);
+    return definition
+      ? { kind: 'resolved', definition }
+      : {
+          kind: 'unknown',
+          detail: 'csharp-explicit-type-arguments',
+          candidateIds: [],
+          candidateSetComplete: false,
+        };
+  }
   const imported = owner && unqualifiedExtensionImport(owner, site, scopes, model);
   if (imported) return imported;
   const candidate = owner && ordinaryMemberCall(owner, site.name, site, scopes, model);

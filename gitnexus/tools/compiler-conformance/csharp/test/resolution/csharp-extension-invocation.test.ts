@@ -545,3 +545,33 @@ checkInvocations(
     ['Unassigned', 'Passing', 'overload-unknown', 'csharp-extension-method-unknown'],
   ],
 );
+
+const nativeTargets = useFixture('csharp-contextual-extension-target', {
+  'Native.cs': `namespace Standard {
+    public class C { public void Builtin() => this.Pick(1); }
+    public static class Ops {
+        public static void Pick(this C c, nint x) {}
+        public static void Pick(this C c, uint x) {}
+    }
+}
+namespace Custom {
+    public class nint { public static implicit operator nint(int i) => new nint(); }
+    public class C { public void Shadowed() => this.Pick(1); }
+    public static class CustomOps {
+        public static void Pick(this C c, nint x) {}
+        public static void Pick(this C c, uint x) {}
+    }
+}`,
+});
+
+// Roslyn reports CS0121 for the user-defined conversion. Only the first
+// namespace gets the built-in signed-target preference.
+it('ranks only built-in native integers against unsigned extension targets', () => {
+  const calls = getRelationships(nativeTargets(), 'CALLS');
+  expect(calls.filter((edge) => edge.source === 'Shadowed' && edge.target === 'Pick')).toEqual([]);
+  expect(
+    calls
+      .filter((edge) => edge.source === 'Builtin' && edge.target === 'Pick')
+      .map((edge) => edge.rel.targetId),
+  ).toEqual(['Method:Native.cs:Ops.Pick#2~C,nint']);
+});

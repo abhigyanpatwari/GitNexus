@@ -35,6 +35,7 @@ import { csharpArityCompatibility, hasUnboundNamedArgument } from './arity.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
 import {
   actualArguments,
+  explicitArgumentFit,
   literalRulesOut,
   matchExtensionArguments,
   type Fit,
@@ -496,6 +497,15 @@ function contextualNativeFit(
 }
 
 function methodFit(method: SymbolDefinition, part: SymbolDefinition, ctx: Lookup): Fit {
+  const explicit = invocationTypeArguments(ctx.scopes, ctx.site);
+  if (explicit) {
+    const fit = explicitArgumentFit(method, ctx.args, explicit, {
+      caller: ctx.site.inScope,
+      declaration: declaringScope(part) ?? ctx.site.inScope,
+      scopes: ctx.scopes,
+    });
+    if (fit) return fit;
+  }
   const params = invocationFacts(method, ctx.scopes)?.parameters;
   const contextual = params && contextualNativeFit(method, params, part, ctx);
   if (contextual) return contextual;

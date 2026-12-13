@@ -170,21 +170,54 @@ function isDeclaredBefore(declaration: SyntaxNode, use: SyntaxNode): boolean {
   return false;
 }
 
-/**
- * The value of a named condition that the file itself proves: a namespace-scope
- * `constexpr bool` (or `const bool`) initialized with a literal, declared once
- * in the file before the use. Any other declaration of the name (a shadowing
- * constant, a template parameter, a member) leaves the value unknown.
- */
+/** Unscoped enumerators are injected into their enclosing scope. The
+ * enumerator's identifier is a name field, not a declarator. */
+function enumeratorOwner(name: SyntaxNode): SyntaxNode | undefined {
+  const entry = name.parent;
+  if (entry?.type !== 'enumerator' || entry.childForFieldName('name')?.id !== name.id) return;
+  const specifier = entry.parent?.parent;
+  if (specifier?.type !== 'enum_specifier') return;
+  if (specifier.children.some((c) => c.type === 'class' || c.type === 'struct')) return;
+  const parent = specifier.parent;
+  return parent?.type === 'field_declaration' || parent?.type === 'declaration'
+    ? (parent.parent ?? undefined)
+    : (parent ?? undefined);
+}
+
+function visibleEnumerator(names: readonly SyntaxNode[], use: SyntaxNode) {
+  const values = new Map<number, SyntaxNode>();
+  for (const name of names) {
+    if (name.endIndex > use.startIndex) continue;
+    const owner = enumeratorOwner(name);
+    if (owner && name.parent) values.set(owner.id, name.parent);
+  }
+  let insideMemberScope = true;
+  for (let scope = use.parent; scope; scope = scope.parent) {
+    const entry = values.get(scope.id);
+    const memberScope = scope.type === 'field_declaration_list';
+    if (entry) return { entry, directMember: insideMemberScope && memberScope };
+    if (memberScope) insideMemberScope = false;
+  }
+  return undefined;
+}
+
+/** A visible member enumerator hides a namespace constant. Otherwise
+ * require a unique namespace-scope boolean with a literal initializer. */
 function declaredConstantBoolean(condition: SyntaxNode): boolean | undefined {
   if (condition.type !== 'identifier') return undefined;
-  const declarators = condition.tree.rootNode
+  const names = condition.tree.rootNode
     .descendantsOfType(['identifier', 'field_identifier'])
-    .filter(
-      (name) =>
-        name.text === condition.text &&
-        name.parent?.childForFieldName('declarator')?.id === name.id,
-    );
+    .filter((name) => name.text === condition.text);
+  const declarators = names.filter(
+    (name) => name.parent?.childForFieldName('declarator')?.id === name.id,
+  );
+  const enumerator = visibleEnumerator(names, condition);
+  if (enumerator) {
+    // A template parameter or member can hide an outer enumerator.
+    if (!enumerator.directMember && declarators.length) return undefined;
+    const value = enumerator.entry.childForFieldName('value');
+    return value && !enumerator.entry.hasError ? literalBoolean(value) : undefined;
+  }
   const initializer = declarators.length === 1 ? declarators[0].parent : null;
   if (initializer?.type !== 'init_declarator') return undefined;
   const declaration = initializer.parent;

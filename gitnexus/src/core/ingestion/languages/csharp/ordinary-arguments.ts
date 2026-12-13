@@ -1,9 +1,4 @@
-import {
-  makeScopeId,
-  type ReferenceSite,
-  type ScopeId,
-  type SymbolDefinition,
-} from 'gitnexus-shared';
+import { type ReferenceSite, type ScopeId, type SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import {
@@ -14,12 +9,18 @@ import {
 import { isClosedPredefined } from './conversion-rank.js';
 import { conversionType } from './conversion-type.js';
 import { constructedMemberReceiver, constructedParameterFit } from './constructed-member.js';
-import { actualArguments, matchExtensionArguments, type Fit } from './extension-applicability.js';
+import {
+  actualArguments,
+  explicitArgumentFit,
+  matchExtensionArguments,
+  type Fit,
+} from './extension-applicability.js';
 import {
   extensionArguments,
   hasEnclosingInstance,
   hasImplicitConstruction,
   invocationFacts,
+  invocationTypeArguments,
   invocationTypeNames,
   valueTypeOf,
   type ExtensionArgument,
@@ -27,11 +28,11 @@ import {
 } from './extension-facts.js';
 import { isNativeInteger } from './native-integers.js';
 import { invocationHierarchy } from './invocation-hierarchy.js';
-import { shadowedNativeFit } from './invocation-members.js';
+import { declaringScope, shadowedNativeFit } from './invocation-members.js';
 
 type Context = { caller: ScopeId; declaration: ScopeId; scopes: ScopeResolutionIndexes };
 
-type Caller = Pick<Context, 'caller' | 'scopes'>;
+type Caller = Pick<Context, 'caller' | 'scopes'> & { explicit?: readonly string[] };
 
 type ArgumentKind = 'value' | 'nullable-value' | 'reference' | 'ref-like';
 
@@ -140,13 +141,10 @@ function checkedArgumentFit(
 ): Fit | undefined {
   const owner = def.ownerId && caller.scopes.defs.get(def.ownerId);
   const facts = invocationFacts(def, caller.scopes);
-  if (!owner?.declarationRange || !facts?.parameters) return undefined;
-  const declaration = makeScopeId({
-    filePath: owner.filePath,
-    range: owner.declarationRange,
-    kind: 'Class',
-  });
+  const declaration = owner && declaringScope(owner);
+  if (!owner || !declaration || !facts?.parameters) return undefined;
   const ctx = { ...caller, declaration };
+  if (caller.explicit) return explicitArgumentFit(def, args, caller.explicit, ctx) ?? 'unknown';
   if (args.length === 1 && args[0].evidence?.builtinNative) {
     const shadowed = shadowedNativeFit(def, args[0].type, caller.scopes);
     if (shadowed) return shadowed;
@@ -219,6 +217,26 @@ function resolvePartialThis(
   };
 }
 
+/** A lexical type alias can make equal parameter and argument spellings
+ * refer to different types. Never let spelling-based ranking break that tie. */
+function aliasedTarget(
+  def: SymbolDefinition,
+  args: readonly ExtensionArgument[],
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const owner = def.ownerId && scopes.defs.get(def.ownerId);
+  const declaration = owner && declaringScope(owner);
+  if (!owner || !declaration) return false;
+  const names = invocationTypeNames(scopes);
+  return (
+    invocationFacts(def, scopes)?.parameters?.some(
+      ({ type }) =>
+        args.some((arg) => arg.type === type) &&
+        names?.receiverAlias(owner.filePath, declaration, type) !== undefined,
+    ) === true
+  );
+}
+
 /** Arity can leave one declaration even when no legal invocation exists. A sole
  * survivor cannot use that shortcut when an argument conversion is unproved. */
 export function ordinaryArgumentRefusal(
@@ -231,7 +249,7 @@ export function ordinaryArgumentRefusal(
   if (!path || !owner.declarationRange || !methods.length) return undefined;
   const inputs = site.arity === 0 ? [] : extensionArguments(scopes, path, site);
   if (!inputs) return undefined;
-  const ctx = { caller: site.inScope, scopes };
+  const ctx = { caller: site.inScope, scopes, explicit: invocationTypeArguments(scopes, site) };
   const args = ordinaryArguments(inputs, site.inScope, scopes);
   const receiver = constructedMemberReceiver(owner, site, scopes);
   if (receiver === null)
@@ -239,6 +257,12 @@ export function ordinaryArgumentRefusal(
   const verdicts = methods.map((def) =>
     checkedArgumentFit(def, args, ctx, methods.length === 1 ? receiver : undefined),
   );
+  if (methods.some((def, i) => verdicts[i] === 'unknown' && aliasedTarget(def, args, scopes)))
+    return {
+      kind: 'unknown',
+      detail: 'csharp-argument-conversion-unproven',
+      candidateIds: methods.map((def) => def.nodeId),
+    };
   const partial = resolvePartialThis(owner, methods, site, scopes, verdicts);
   if (partial) return partial;
   if (verdicts.some((fit) => fit === undefined || fit === 'yes')) return undefined;

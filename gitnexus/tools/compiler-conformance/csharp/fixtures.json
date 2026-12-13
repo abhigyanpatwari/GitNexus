@@ -1,5 +1,18 @@
 [
   {
+    "project": "csharp-explicit-ordinary-arguments",
+    "families": ["F", "G", "H", "Static"],
+    "sites": 13,
+    "edges": 7,
+    "diagnostics": ["CS0452", "CS1503", "CS0411", "CS0411", "CS1503", "CS0452"]
+  },
+  {
+    "project": "csharp-member-alias-visibility",
+    "families": ["Take"],
+    "sites": 1,
+    "edges": 1
+  },
+  {
     "project": "csharp-member-passing-modes",
     "families": ["Read", "Take", "Alter", "Choose", "ByRef", "One"],
     "sites": 13,

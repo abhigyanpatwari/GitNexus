@@ -60,7 +60,8 @@ export function recoverNativeTypeParameters(tree: Parser.Tree, source: string): 
   const chunks: string[] = [];
   let end = 0;
   for (const token of tokens) {
-    // Nint and Nuint parse as identifiers of exactly the same length.
+    // The Node binding exposes UTF-16 code-unit indices, like String.slice.
+    // Nint and Nuint preserve the token lengths and all later ranges.
     chunks.push(source.slice(end, token.startIndex), 'N' + token.text.slice(1));
     end = token.endIndex;
   }

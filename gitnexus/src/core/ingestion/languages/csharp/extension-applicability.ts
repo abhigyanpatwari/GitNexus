@@ -558,12 +558,13 @@ function explicitConstraintFit(
   substitutions: ReadonlyMap<string, string>,
 ): Fit {
   for (const clause of constraints) {
-    const match = /^where(\p{ID_Continue}+):(class|struct)$/u.exec(clause);
+    const match = /^where(\p{ID_Continue}+):(class\??|struct)$/u.exec(clause);
     if (!match) return 'unknown';
     const actual = substitutions.get(match[1]);
     if (!actual) return 'unknown';
-    const reference = actual === 'string' || actual === 'object';
-    if (reference !== (match[2] === 'class')) return 'no';
+    const underlying = actual.replace(/\?$/u, '');
+    const reference = underlying === 'string' || underlying === 'object';
+    if (match[2] === 'struct' ? reference || actual !== underlying : !reference) return 'no';
   }
   return 'yes';
 }
@@ -571,19 +572,44 @@ function explicitConstraintFit(
 function explicitArguments(
   formals: NonNullable<SymbolDefinition['typeParameters']>,
   types: readonly string[],
-  signature: ExtensionSignature,
+  params: ExtensionParameter[],
+  constraints: readonly string[],
 ): { fit: Fit; params: ExtensionParameter[] } {
-  const params = signature.parameters.slice(1);
-  if (!types.length || types.length !== formals.length || types.includes('void'))
+  if (
+    !types.length ||
+    types.length !== formals.length ||
+    types.some((type) => /^void\??$/u.test(type))
+  )
     return { fit: 'no', params };
   // Substitution across declaration scopes requires a stable type identity.
-  if (!types.every(isCsharpReservedTypeKeyword)) return { fit: 'unknown', params };
+  if (!types.every((type) => isCsharpReservedTypeKeyword(type.replace(/\?$/u, ''))))
+    return { fit: 'unknown', params };
   const substitutions = new Map(formals.map((p, i) => [p.name, types[i]]));
-  const fit = explicitConstraintFit(signature.constraints, substitutions);
+  const fit = explicitConstraintFit(constraints, substitutions);
   return {
     fit,
     params: params.map((p) => ({ ...p, type: substitutions.get(p.type) ?? p.type })),
   };
+}
+
+/** A single ordinary T parameter is target-typed by the supplied method
+ * argument. In particular, null and default need no inference here. */
+export function explicitArgumentFit(
+  method: SymbolDefinition,
+  args: readonly ExtensionArgument[],
+  types: readonly string[],
+  ctx: CallContext,
+): Fit | undefined {
+  const facts = invocationFacts(method, ctx.scopes);
+  const params = facts?.parameters;
+  const formals = method.typeParameters;
+  if (!formals?.length || types.length !== formals.length) return 'no';
+  if (formals.length !== 1 || params?.length !== 1 || params[0].type !== formals[0].name)
+    return undefined;
+  if (!facts?.constraints) return 'unknown';
+  const fixed = explicitArguments(formals, types, params, facts.constraints);
+  if (fixed.fit !== 'yes') return fixed.fit;
+  return matchExtensionArguments(args, fixed.params, ctx).fit;
 }
 
 /** A direct receiver can fix every argument before ordinary arguments
@@ -598,8 +624,9 @@ export function genericArguments(
   if (receiver && signature.parameters.length === 1 && !signature.constraints.length)
     return { fit: 'yes', params: [] };
   const fixed = explicit ?? receiver;
-  if (fixed) return explicitArguments(def.typeParameters ?? [], fixed, signature);
   const params = signature.parameters.slice(1);
+  if (fixed)
+    return explicitArguments(def.typeParameters ?? [], fixed, params, signature.constraints);
   const formals = def.typeParameters;
   if (!formals?.length) return { fit: 'yes', params };
   const inputs = new Set(

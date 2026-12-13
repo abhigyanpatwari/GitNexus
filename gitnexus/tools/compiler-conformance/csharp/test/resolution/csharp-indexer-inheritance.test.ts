@@ -377,3 +377,19 @@ class Rows {
     ]);
   });
 });
+
+const charKeys = useFixture('csharp-char-indexer-keys', {
+  'Characters.cs': `public class Row { public int Save() => 1; }
+public class Other { public int Save() => 2; }
+public class Table { public Row this[char key] => new Row(); }
+public class Client {
+    public int RowCharacter(Table t) => t['a'].Save();
+    public int RowZero(Table t) => t[0].Save();
+    public int RowOne(Table t) => t[1].Save();
+    public int RowMaximum(Table t) => t[65535].Save();
+}`,
+});
+
+it('requires a char key even for in-range int constants (Roslyn CS1503)', () => {
+  expect(linkedIndexRows(charKeys())).toEqual(['RowCharacter']);
+});

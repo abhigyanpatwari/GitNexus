@@ -29,7 +29,7 @@ export function hasUnboundNamedArgument(
   names: readonly string[] | undefined,
   count: number,
 ): boolean {
-  if (!names || names.length !== count || names.some((name) => !name)) return false;
+  if (names?.length !== count || names.some((name) => !name)) return false;
   const parameters = new Set(names.map(canonicalName));
   return args.some((arg) => !!arg.name && !parameters.has(canonicalName(arg.name)));
 }

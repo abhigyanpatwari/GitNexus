@@ -68,7 +68,6 @@ class MemberResults {
   private readonly members = new Map<string, Map<string, Declaration[]>>();
   private readonly typeParts = new Map<string, readonly SymbolDefinition[] | undefined>();
   private readonly typeCounts = new Map<string, number>();
-  private readonly aliases = new Set<string>();
   private readonly typesWithBases = new Set<string>();
   private readonly declaredTypes = new Map<string, Location>();
   private invocationNames?: ReturnType<typeof createCsharpInvocationTypeNames>;
@@ -81,9 +80,6 @@ class MemberResults {
   }
 
   private indexFile(file: ParsedFile): void {
-    for (const directive of file.parsedImports) {
-      if (directive.kind === 'alias') this.aliases.add(canonicalName(directive.localName));
-    }
     for (const site of file.referenceSites) {
       if (site.kind !== 'inherits') continue;
       const owner = enclosingCsharpTypePath(file, site.inScope);
@@ -286,7 +282,7 @@ class MemberResults {
         (expr.receiver === undefined || decl.info?.isStatic === Boolean(staticReceiver)) &&
         this.applicable(decl.def, decl.location, expr, at),
     );
-    return visible && this.stableType(type, first.location)
+    return visible && decls.every(({ location }) => this.stableType(type, location))
       ? {
           type,
           location: first.location,
@@ -341,16 +337,26 @@ class MemberResults {
     return frameworkSpanType(type, at.file, at.scope, this.files, this.config);
   }
 
+  private typeNames() {
+    this.invocationNames ??= createCsharpInvocationTypeNames(
+      this.files,
+      this.config as CsharpResolutionConfig | undefined,
+    );
+    return this.invocationNames;
+  }
+
+  private hasVisibleAlias(type: string, { file, scope }: Location): boolean {
+    // An unresolved visible alias returns null. Only undefined proves absence.
+    return this.typeNames().receiverAlias(file.filePath, scope, type) !== undefined;
+  }
+
   /** Resolve the formal's spelling where the member was declared. The caller
    * can import a different type with the same name. */
   private acceptsNull(to: string, { file, scope }: Location): boolean {
     if (to === 'object' || to === 'string' || csharpArraySuffix(to)) return true;
     const type = to.replace(/\?$/u, '');
     if (isCsharpReservedTypeKeyword(type)) return type !== to;
-    const names = (this.invocationNames ??= createCsharpInvocationTypeNames(
-      this.files,
-      this.config as CsharpResolutionConfig | undefined,
-    ));
+    const names = this.typeNames();
     if (names.typeParameterAt(file.filePath, scope, type)) return false;
     const parts = names.sourcePartsAt(file.filePath, scope, type);
     if (!parts?.length) return false;
@@ -384,15 +390,17 @@ class MemberResults {
 
   private stableType(type: string, location: Location): boolean {
     if (isCsharpReservedTypeKeyword(type)) return true;
-    // The ranker compares spellings. Only pass a class name when that spelling
-    // identifies the same workspace type even in a different overload's file.
-    if (!this.typeCounts.has(type) || this.aliases.has(type)) return false;
+    // The ranker compares spellings. Require one source type and check
+    // aliases in the lexical scope that supplied the spelling.
+    if (!this.typeCounts.has(type) || this.hasVisibleAlias(type, location)) return false;
     return this.parts(type, location)?.length === this.typeCounts.get(type);
   }
 
   argumentType(expr: MemberExpression, at: Location): Value | undefined {
     const value = this.resolve(expr, at);
-    return value?.staticReceiver ? undefined : value;
+    if (!value || value.staticReceiver) return;
+    if (!isCsharpReservedTypeKeyword(value.type) && this.hasVisibleAlias(value.type, at)) return;
+    return value;
   }
 }
 

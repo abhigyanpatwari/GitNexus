@@ -125,6 +125,9 @@ int dependentExplicit() { return numeric(Dependent<false>{}); }
 constexpr bool shadowed = false;
 namespace inner { constexpr bool shadowed = true; struct Shadow { explicit(shadowed) operator int() const { return 1; } }; }
 int shadowedExplicit() { return numeric(inner::Shadow{}); }
+enum { outerFlag = true };
+template <bool outerFlag> struct NestedSwitch { explicit(outerFlag) operator int() const { return 1; } };
+int hiddenEnumerator() { return numeric(NestedSwitch<false>{}); }
 
 enum Plain { One };
 enum class Scoped { One };
@@ -417,6 +420,7 @@ describe('C++ overload conversion boundaries', () => {
     ['differentBaseOperator', 'takeConverted'],
     ['dependentExplicit', 'numeric'],
     ['shadowedExplicit', 'numeric'],
+    ['hiddenEnumerator', 'numeric'],
   ])('declines %s when applicability is unresolved', (caller, name) => {
     expect(
       getRelationships(fixture(), 'CALLS').filter(

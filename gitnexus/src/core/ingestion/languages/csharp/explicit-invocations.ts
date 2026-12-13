@@ -38,8 +38,8 @@ export function captureExplicitInvocation(node: SyntaxNode, facts: ExplicitInvoc
   );
 }
 
-/** The ordinary resolver does not instantiate explicit method arguments.
- * Erasing them can select a non-generic method or overlook a constraint. */
+/** Keep an explicit refusal for invocation shapes the call query missed.
+ * Erasing the argument list could select a non-generic method. */
 export function reportExplicitInvocations(
   files: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
