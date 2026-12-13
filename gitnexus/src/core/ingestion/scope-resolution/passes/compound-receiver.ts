@@ -1728,7 +1728,8 @@ export function resolveCompoundReceiverClass(
   // proved a subscript invalid rules out every member of that receiver.
   if (depth === 0 && options.receiverChain !== undefined) {
     const folded = foldCapturedReceiver(inScope, scopes, index, options);
-    if (folded !== undefined) return folded ?? undefined;
+    if (folded === null) return undefined;
+    if (folded !== undefined) return folded;
   }
 
   // ── Pre-processing: strip C-style cast expressions (opt-in) ──────

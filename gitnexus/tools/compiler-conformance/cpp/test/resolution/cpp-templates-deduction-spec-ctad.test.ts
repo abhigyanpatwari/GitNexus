@@ -147,6 +147,13 @@ template<> struct Ref<int> { Ref(const int&); void visit(); };
 template<> struct Ref<long> { Ref(const int&); void visit(); };
 Ref(const int&) -> Ref<long>;
 template<class T> Ref(T&) -> Ref<T>;
+
+namespace boxes {
+  template<class T> struct Crate { Crate(); };
+  template<> struct Crate<int> { Crate(); void open(); };
+  template<> struct Crate<long> { Crate(); void open(); };
+  Crate(void) -> Crate<long>;
+}
 `,
       'main.cpp': `#include "Guides.h"
 void nonTemplate() { Box a{1}; a.boxHit(); }
@@ -154,6 +161,8 @@ void withTemplate() { Pair b{1}; b.pairHit(); }
 void uniqueGuide() { Exact d{1}; d.exactHit(); }
 void mutableValue() { int x = 1; Ref value{x}; value.visit(); }
 void constantValue() { const int y = 2; Ref value{y}; value.visit(); }
+void copyCrate() { boxes::Crate<int> seed; boxes::Crate value{seed}; value.open(); }
+void emptyCrate() { boxes::Crate value{}; value.open(); }
 `,
     },
     { workerPoolSize: 2, skipGraphPhases: true },
@@ -164,6 +173,17 @@ void constantValue() { const int y = 2; Ref value{y}; value.visit(); }
       .filter((edge) => edge.target.endsWith('Hit'))
       .map((edge) => [edge.source, edge.rel.targetId]);
     expect(hits).toEqual([['uniqueGuide', 'Method:Guides.h:Exact<int>.exactHit#0']]);
+  });
+
+  it('keeps zero-argument guides out of copy deduction across files', () => {
+    const opens = getRelationships(app(), 'CALLS')
+      .filter((edge) => edge.target === 'open')
+      .map((edge) => [edge.source, edge.rel.targetId]);
+    opens.sort(([left], [right]) => left.localeCompare(right));
+    expect(opens).toEqual([
+      ['copyCrate', 'Method:Guides.h:boxes.Crate<int>.open#0'],
+      ['emptyCrate', 'Method:Guides.h:boxes.Crate<long>.open#0'],
+    ]);
   });
 
   it('prefers a better reference binding and uses the non-template guide on a tie', () => {

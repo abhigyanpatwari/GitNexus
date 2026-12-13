@@ -766,6 +766,27 @@ describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
     expect(binding('root')).toBe('k::Y<short>');
   });
 
+  it.each(['void', ''])('checks guide arity before matching a copy against Box(%s)', (params) => {
+    const src = `
+      template<class T> void accept(T&);
+      namespace boxes {
+        template<class T> struct Box { Box(); };
+        Box(${params}) -> Box<long>;
+      }
+      void check() {
+        boxes::Box<int> seed;
+        boxes::Box copied{seed};
+        boxes::Box empty{};
+        accept(copied);
+        accept(empty);
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'empty-guide.cpp');
+    expect(calls).toEqual([['int'], ['long']]);
+    expect(binding('copied')).toBe('boxes::Box<int>');
+    expect(binding('empty')).toBe('boxes::Box<long>');
+  });
+
   it('orders deduction guides by conversions before template tie-breaks', () => {
     const src = `
       template<class T> void accept(T&);

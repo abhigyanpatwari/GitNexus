@@ -234,7 +234,7 @@ export function inferLocalCppCtadTemplateArguments(
     return undefined;
   }
   const parsedInit = extractDeclarationCtadInit(writtenType, declarator);
-  if (parsedInit === null || parsedInit.argNodes.length === 0) return undefined;
+  if (parsedInit === null) return undefined;
 
   const args = parsedInit.argNodes.map((n) =>
     classifyCtadArgNode(n, lookupIdentifierSpelling, numberLiteralClass),
@@ -264,6 +264,7 @@ function localTemplateArguments(
   const selected = guideOrCopy(tail, owner, enclosingNs, args, local.shapes, guides);
   if (selected === 'ambiguous') return undefined;
   if (selected) return [...selected];
+  if (args.length === 0) return defaultTemplateArguments(shapes[0])?.slice();
   const deduced = shapes.length === 1 && deduceFromPrimaryShape(shapes[0], args, isBracedInit);
   return deduced ? [...deduced] : undefined;
 }
@@ -355,8 +356,8 @@ function captureCtadTemplate(
   return extractDeductionGuideFromNode(declaration, ns, params);
 }
 
-// Tree-sitter reads Box(Box<int>) -> Box<long> as a call followed by
-// member access when the parameter has no name. Only recover this shape
+// Tree-sitter reads Box() -> Box<long> and Box(Box<int>) -> Box<long>
+// as calls followed by member access. Only recover this shape
 // at namespace scope, where an expression statement cannot occur.
 function expressionGuide(node: SyntaxNode, ns: string): CppDeductionGuideFact | null {
   let scope = node.parent;
@@ -369,17 +370,18 @@ function expressionGuide(node: SyntaxNode, ns: string): CppDeductionGuideFact | 
   const name = call?.childForFieldName('function');
   const args = call?.childForFieldName('arguments')?.namedChildren.filter((n) => !n.isExtra);
   const result = access.childForFieldName('field');
-  if (name?.type !== 'identifier' || args?.length !== 1 || result?.type !== 'template_method')
+  if (name?.type !== 'identifier' || !args || args.length > 1 || result?.type !== 'template_method')
     return null;
   const target = parseCppTypeTerm(result.text);
-  if (target?.kind !== 'app' || target.name !== name.text || !parseCppTypeTerm(args[0].text))
-    return null;
+  if (target?.kind !== 'app' || target.name !== name.text) return null;
+  const paramPatterns = args.map((arg) => arg.text);
+  if (paramPatterns.some((pattern) => !parseCppTypeTerm(pattern))) return null;
   return {
     className: name.text,
     enclosingNamespace: ns,
     templateParams: [],
-    paramPatterns: [args[0].text],
-    requiredParamCount: 1,
+    paramPatterns,
+    requiredParamCount: paramPatterns.length,
     targetTemplateArgs: target.args.map(canonicalCppTypeTerm),
   };
 }
@@ -1419,6 +1421,10 @@ interface GuideCandidate {
   readonly userDefined: boolean;
 }
 
+function acceptsGuideArity(guide: CppCtorPatternFact, arity: number): boolean {
+  return arity >= guide.requiredParamCount && arity <= guide.paramPatterns.length;
+}
+
 /** Match the pattern first. Ranking uses the substituted parameter type,
  * including cv/ref qualifiers, never the guide's return type. */
 function guideCandidate(
@@ -1427,8 +1433,6 @@ function guideCandidate(
   templateParams: readonly string[],
   defaults?: CppClassCtadShapeFact['templateParamDefaults'],
 ): GuideCandidate | undefined {
-  if (args.length < guide.requiredParamCount || args.length > guide.paramPatterns.length)
-    return undefined;
   const userDefined = 'targetTemplateArgs' in guide;
   const patterns = guide.paramPatterns.slice(0, args.length);
   const params = new Set(templateParams);
@@ -1489,6 +1493,8 @@ function deduceFromGuides(
 ): CtadDeductionResult {
   const candidates: GuideCandidate[] = [];
   for (const guide of guides) {
+    // A copy has one argument. Reject empty guides before reading its parameter.
+    if (!acceptsGuideArity(guide, args.length)) continue;
     if (guide.templateParams.length && copyIsMoreSpecialized(guide, copy)) continue;
     const actual = guideArguments(guide, args, copy);
     const match = guideCandidate(guide, actual, guide.templateParams);
@@ -1505,6 +1511,7 @@ function constructorGuides(
 ): GuideCandidate[] {
   const candidates: GuideCandidate[] = [];
   for (const ctor of shape.constructors) {
+    if (!acceptsGuideArity(ctor, args.length)) continue;
     const match = guideCandidate(ctor, args, shape.templateParams, shape.templateParamDefaults);
     if (match) candidates.push(match);
   }
