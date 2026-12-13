@@ -260,6 +260,11 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     ['const T& p, U& q', 'const int', 'int', 'compatible'],
     ['volatile T& p, U& q', 'const volatile int', 'const int', 'compatible'],
     ['const T& p, U& q', 'const int*', 'int*', 'incompatible'],
+    // T*& matches the pointer in the pattern, while T& binds the whole argument.
+    ['T*& p, U q', 'int*', 'int', 'compatible'],
+    ['T& p, U q', 'int*', 'int', 'incompatible'],
+    ['T*& p, U q', 'int**', 'int*', 'compatible'],
+    ['T*& p, U& q', 'const int*', 'const int', 'compatible'],
     ['T* p, U q', 'const int*', 'int', 'incompatible'],
     ['T* p, U q', 'int*', 'const int', 'compatible'],
     ['T* p, U q', 'unsigned int*', 'int', 'incompatible'],

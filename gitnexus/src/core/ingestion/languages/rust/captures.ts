@@ -252,6 +252,7 @@ export interface RustMacroFacts {
     readonly name: string;
     readonly line: number;
     readonly exported: boolean;
+    readonly exportOnly?: boolean;
   }[];
   readonly mods: readonly {
     readonly name: string;
@@ -302,7 +303,7 @@ function storeRustFacts(
 }
 
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
-  const macros: { name: string; line: number; exported: boolean }[] = [];
+  const macros: RustMacroFacts['macros'][number][] = [];
   const mods: RustMacroFacts['mods'][number][] = [];
   const proceduralMacros: string[] = [];
   for (const node of root.namedChildren) {
@@ -322,6 +323,14 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
         ...(hasAttribute(node, 'no_implicit_prelude') && { noImplicitPrelude: true }),
       });
     }
+  }
+  // A nested export is a crate-root item, but it is never introduced
+  // textually in this file's outer scope by its position inside a module.
+  for (const node of root.descendantsOfType('macro_definition')) {
+    if (node.parent?.type === 'source_file' || !rustExportsMacro(node)) continue;
+    const name = node.childForFieldName('name')?.text;
+    if (name)
+      macros.push({ name, line: node.startPosition.row + 1, exported: true, exportOnly: true });
   }
   return {
     macros,

@@ -56,3 +56,37 @@ func useSwift() -> Int {
     ]);
   });
 });
+
+// Swift accepts each declaration and rejects an unconstrained choose(by:) as ambiguous.
+describe('Swift free functions overloaded only by result type', () => {
+  const result = useFixture('swift-result-overloads', {
+    'main.swift': `func number() -> Int { 1 }
+func text() -> String { "text" }
+func choose(by x: Int) -> Int { number() }
+func choose(by x: Int) -> String { text() }
+func make() -> Int { number() }
+func make() -> String { text() }
+func select(_ x: Int) -> Int { number() }
+func select(_ x: Int) -> String { text() }
+func ambiguous() { _ = choose(by: 0) }
+`,
+  });
+
+  it('attributes each body to its own declaration with or without argument labels', () => {
+    const { graph } = result();
+    const calls = [...graph.iterRelationships()].filter((edge) => edge.type === 'CALLS');
+    for (const signature of ['choose#1~Int~labels:by', 'make#0', 'select#1~Int']) {
+      for (const [type, helper] of [
+        ['Int', 'number'],
+        ['String', 'text'],
+      ]) {
+        const id = `Function:main.swift:${signature}~returns:${type}`;
+        expect(graph.getNode(id)).toBeDefined();
+        expect(calls.filter((edge) => edge.sourceId === id).map((edge) => edge.targetId)).toEqual([
+          `Function:main.swift:${helper}#0`,
+        ]);
+      }
+    }
+    expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
+  });
+});

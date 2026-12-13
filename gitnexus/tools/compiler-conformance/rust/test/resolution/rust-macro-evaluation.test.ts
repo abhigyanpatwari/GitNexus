@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compilerPath } from '../../../toolchain.mjs';
 import { it as nativeTest } from 'node:test';
-import { beforeAll, describe, expect, it, runPipelineFromRepo } from '../../../support/fixtures.js';
+import {
+  beforeAll,
+  describe,
+  expect,
+  getRelationships,
+  it,
+  runPipelineFromRepo,
+  useFixture,
+} from '../../../support/fixtures.js';
 import {
   STANDARD_MACRO_ROWS,
   STANDARD_PATH_CASES,
@@ -826,4 +834,77 @@ describe('Rust macro argument evaluation', () => {
     },
     60000,
   );
+});
+
+// rustc runs only ordinary's hit(). A type or value can share an import with
+// an exported or prelude macro. Neither macro here evaluates its argument.
+describe('Rust unqualified imports across namespaces', () => {
+  const local = useFixture('rust-import-namespace-overlap', {
+    'src/main.rs': `#![allow(non_camel_case_types, unused_imports)]
+mod nested {
+    #[macro_export] macro_rules! erase { ($e:expr) => { 0 } }
+}
+pub struct erase {}
+pub use erase as vec;
+pub fn stringify() {}
+pub use stringify as assert;
+pub struct Payload {}
+pub use Payload as println;
+
+fn hit() -> i32 { 42 }
+mod consumer {
+    use crate::{vec,assert,println};
+    pub fn exported() -> i32 { vec!(crate::hit()) }
+    pub fn builtin() -> &'static str { assert!(crate::hit() == 0) }
+    pub fn ordinary() { println!("{}", crate::hit()) }
+}
+fn main(){
+    assert_eq!(consumer::exported(),0);
+    assert_eq!(consumer::builtin(),"crate::hit() == 0");
+    consumer::ordinary();
+}`,
+  });
+  const external = useFixture('rust-import-extern-prelude', {
+    'Cargo.toml': `[package]
+name = "names"
+version = "1.0.0"
+edition = "2021"
+[dependencies]
+vendor = { path = "vendor" }
+`,
+    'src/main.rs': `#![allow(non_camel_case_types, unused_imports)]
+mod declarations {
+    pub fn vendor() {}
+    pub use vendor as std;
+}
+fn hit() -> i32 { panic!() }
+mod consumer {
+    use crate::declarations::std;
+    pub fn vendor_call() -> i32 { std::assert!(crate::hit() == 0) }
+}
+fn main(){assert_eq!(consumer::vendor_call(),0)}`,
+    'vendor/Cargo.toml': `[package]
+name = "vendor"
+version = "1.0.0"
+edition = "2021"
+`,
+    'vendor/src/lib.rs': '#[macro_export] macro_rules! assert { ($e:expr) => { 0 } }',
+  });
+
+  it('checks both the exported macro and the prelude before relying on a type or value', () => {
+    const { graph } = local();
+    for (const fn of ['exported', 'builtin', 'ordinary']) {
+      expect(graph.getNode('Function:src/main.rs:consumer.' + fn)).toBeDefined();
+    }
+    expect(
+      getRelationships(local(), 'CALLS')
+        .filter((e) => e.target === 'hit')
+        .map((e) => e.rel.sourceId),
+    ).toEqual(['Function:src/main.rs:consumer.ordinary']);
+  });
+
+  it('allows an external crate to share a name with a function re-exported as std', () => {
+    expect(external().graph.getNode('Function:src/main.rs:consumer.vendor_call')).toBeDefined();
+    expect(getRelationships(external(), 'CALLS').filter((e) => e.target === 'hit')).toEqual([]);
+  });
 });

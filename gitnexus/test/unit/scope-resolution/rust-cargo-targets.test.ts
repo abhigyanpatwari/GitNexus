@@ -5,6 +5,9 @@ import path from 'node:path';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
+  loadRustResolutionConfig,
+  rustCargoImportedModules,
+  rustCargoMayImportCrate,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
@@ -30,6 +33,23 @@ function fixture(files: Record<string, string>): string {
 }
 
 describe('Cargo manifest target metadata', () => {
+  it('keeps possible crate names without guessing module ownership after unknown expansion', async () => {
+    const root = fixture({
+      'Cargo.toml':
+        PACKAGE +
+        '[dependencies]\nother-crate = "1"\nvendor = { package = "tool", version = "1" }\n',
+      'src/lib.rs': '#[custom_macro] mod helper;',
+      'src/helper.rs': 'pub fn run() {}',
+    });
+    expect(await loadRustCargoTargets(root)).toBeUndefined();
+    const config = await loadRustResolutionConfig(root);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'vendor')).toBe(true);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'other_crate')).toBe(true);
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'hidden')).toBe(false);
+    expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'src/helper.rs')).toBeUndefined();
+    expect(rustCargoImportedModules(config, 'src/lib.rs', ['vendor'], '', true)).toBeUndefined();
+  });
+
   it.each(['2015', '2018'])(
     'keeps relative use lookup consistent with Cargo edition %s',
     async (edition) => {

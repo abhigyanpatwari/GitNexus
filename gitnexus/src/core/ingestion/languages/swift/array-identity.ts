@@ -19,7 +19,7 @@ import {
   swiftSequenceElement,
 } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
-import { normalizeSwiftTypeName } from './interpret.js';
+import { normalizeSwiftTypeName, swiftIndexedTypeName } from './interpret.js';
 import { omissible } from './parameter-shape.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
 
@@ -479,6 +479,11 @@ function wrapperDisplaced(
 }
 
 interface BindingLookup {
+  nominalOptional(
+    ref: TypeRef,
+    projection: boolean,
+    wrapper: string | undefined,
+  ): TypeRef | undefined;
   standardWrapper(ref: TypeRef, head: string): boolean;
   refineArray(ref: TypeRef, array: SwiftArraySpelling, projection: boolean): TypeRef;
 }
@@ -486,22 +491,24 @@ interface BindingLookup {
 // A written Optional<T> can shadow an outer array just as T? does. Only
 // reduce it to the usual receiver name after excluding workspace wrappers.
 function optionalValue(ref: TypeRef, written: string, lookup: BindingLookup): TypeRef {
-  const unwrapped = ref.rawName === UNRESOLVED_SWIFT_INDEX;
-  if (!unwrapped && ref.rawName !== 'Optional') return ref;
   const value = swiftOptionalSpelling(written);
   const head = value?.optionalHead;
-  if (!head || !lookup.standardWrapper(ref, head)) return ref;
+  if (!head) return ref;
+  const unwrapped = ref.rawName === UNRESOLVED_SWIFT_INDEX;
+  if (!unwrapped) {
+    const nominal = lookup.nominalOptional(ref, false, head);
+    if (nominal) return nominal;
+  }
+  if (!lookup.standardWrapper(ref, head))
+    return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
   // A successful binding also unwraps generic payloads such as Box<User>.
   if (unwrapped) {
     const rawName = normalizeSwiftTypeName(value.wrapped, { preserveArraySugar: true });
     return { ...ref, rawName, declaredSpelling: value.wrapped };
   }
-  if (!/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
-  return {
-    ...ref,
-    rawName: value.wrapped,
-    declaredSpelling: value.wrapped + '?',
-  };
+  const rawName = swiftIndexedTypeName(value.wrapped);
+  if (!rawName || swiftOptionalSpelling(value.wrapped)) return ref;
+  return { ...ref, rawName, declaredSpelling: value.wrapped + '?' };
 }
 
 function refineBinding(ref: TypeRef, lookup: BindingLookup): TypeRef {
@@ -697,7 +704,7 @@ export function qualifySwiftArrayBindings(
       return updated;
     }
 
-    const lookup: BindingLookup = { standardWrapper, refineArray };
+    const lookup: BindingLookup = { standardWrapper, refineArray, nominalOptional };
     const scopes = file.scopes.map((scope) => refineScope(scope, lookup));
     if (scopes.some((scope, index) => scope !== file.scopes[index])) {
       const referenceSites = resolveNominalOptionalIndices(file, scopes, nominalOptionals);

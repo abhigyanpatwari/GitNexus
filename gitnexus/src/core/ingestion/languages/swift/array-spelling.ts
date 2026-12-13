@@ -156,6 +156,15 @@ export function swiftIndexedArraySpelling(type: string) {
   };
 }
 
+/** A nominal container supplies its own element type. Only the optional
+ * layers on the receiver are known before subscript selection. */
+export function swiftBoundIndexSpelling(type: string) {
+  const array = swiftIndexedArraySpelling(type);
+  if (array !== undefined) return array;
+  const outer = optionalLayers(type);
+  return outer?.depth ? { ...outer, payload: undefined } : undefined;
+}
+
 export function mentionsSwiftTypeParameter(raw: string, names: ReadonlySet<string>): boolean {
   return (
     names.size > 0 &&

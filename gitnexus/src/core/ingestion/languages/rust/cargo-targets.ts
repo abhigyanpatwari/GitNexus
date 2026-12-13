@@ -265,9 +265,19 @@ export function isRustCargoTargetConfig(config: unknown): boolean {
   return config instanceof RustCargoTargets;
 }
 
+// A module walk can stop after all manifests and their dependencies were
+// read. The union of extern names can still rule out a crate, but cannot
+// establish a module target or prove that two files belong to one crate.
+class RustExternPrelude {
+  constructor(readonly imports: RustCargoTargets['rootImports']) {}
+}
+
 export async function loadRustResolutionConfig(repoPath: string): Promise<unknown> {
-  const targets = await loadRustCargoTargets(repoPath);
-  if (targets !== undefined) return targets;
+  let prelude: RustExternPrelude | undefined;
+  const targets = await loadRustCargoTargets(repoPath, (imports) => {
+    prelude = new RustExternPrelude(imports);
+  });
+  if (targets !== undefined || prelude) return targets ?? prelude;
   // An unsupported manifest can name its targets independently of the directory.
   const manifestMissing = await fs.lstat(path.join(repoPath, 'Cargo.toml')).then(
     () => false,
@@ -275,6 +285,22 @@ export async function loadRustResolutionConfig(repoPath: string): Promise<unknow
   );
   if (!manifestMissing) return undefined;
   return new RustLayoutCrateName(path.basename(path.resolve(repoPath)).replaceAll('-', '_'));
+}
+
+/** A dependency in the extern prelude can share its name with a value or a
+ * macro. Unavailable target information cannot exclude that possibility. */
+export function rustCargoMayImportCrate(config: unknown, file: string, name: string): boolean {
+  if (config instanceof RustExternPrelude) {
+    for (const imported of config.imports.values()) if (imported.has(name)) return true;
+    return false;
+  }
+  if (!(config instanceof RustCargoTargets)) return true;
+  const roots = config.targetsByFile.get(file);
+  if (!roots?.size) return true;
+  for (const root of roots) {
+    if (config.rootImports.get(root)?.has(name) !== false) return true;
+  }
+  return false;
 }
 
 /** External crate roots available under this name for this target. */
@@ -393,10 +419,10 @@ function cargoRootImports(
     for (const target of targets.get(manifest) ?? []) {
       let imports = result.get(target);
       if (!imports) result.set(target, (imports = new Map()));
-      const add = (name: string, root: string) => {
+      const add = (name: string, root?: string) => {
         let roots = imports.get(name);
         if (!roots) imports.set(name, (roots = new Set()));
-        roots.add(root);
+        if (root !== undefined) roots.add(root);
       };
       const own = libraries.get(manifest);
       const buildRoot = path.posix.join(
@@ -416,15 +442,21 @@ function cargoRootImports(
           for (const [key, declared] of Object.entries(deps)) {
             const inherited = table(declared) && declared.workspace === true;
             const dep = inherited ? workspaceDeps[key] : declared;
-            if (!table(dep) || typeof dep.path !== 'string') continue;
-            const dependency = libraries.get(
-              path.posix.join(inherited ? workspace : dir, dep.path, 'Cargo.toml'),
-            );
-            if (!dependency) continue;
+            // Keep the extern name even when the dependency is outside the
+            // indexed workspace. An empty set supplies no module target.
+            const dependency =
+              table(dep) && typeof dep.path === 'string'
+                ? libraries.get(
+                    path.posix.join(inherited ? workspace : dir, dep.path, 'Cargo.toml'),
+                  )
+                : undefined;
             // Cargo uses the dependency key whenever `package` is explicit,
             // even if it equals the package name and [lib].name differs.
-            const renamed = typeof dep.package === 'string';
-            add(renamed ? key.replaceAll('-', '_') : dependency.name, dependency.root);
+            const renamed = table(dep) && typeof dep.package === 'string';
+            add(
+              renamed || !dependency ? key.replaceAll('-', '_') : dependency.name,
+              dependency?.root,
+            );
           }
         }
       }
@@ -501,7 +533,10 @@ export function rustFilesShareCargoTarget(
  * Unknown expansion anywhere can add shared membership, so it invalidates the
  * negative proof for this snapshot rather than producing a partial veto.
  */
-export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
+export async function loadRustCargoTargets(
+  repoPath: string,
+  onImports?: (imports: RustCargoTargets['rootImports']) => void,
+): Promise<unknown> {
   try {
     const root = await fs.realpath(repoPath);
     const files = new Set<string>();
@@ -673,6 +708,8 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
         );
       }
     }
+    const rootImports = cargoRootImports(manifestData, targetsByManifest);
+    onImports?.(rootImports);
     const parser = new Parser();
     parser.setLanguage(getLanguageGrammar(SupportedLanguages.Rust));
     const targetsByFile = new Map<string, Set<string>>();
@@ -756,7 +793,7 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
     }
     const config = new RustCargoTargets(
       targetsByFile,
-      cargoRootImports(manifestData, targetsByManifest),
+      rootImports,
       publicUsesByFile,
       relativeUseByFile,
       new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),

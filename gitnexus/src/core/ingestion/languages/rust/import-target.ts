@@ -12,12 +12,13 @@ import type {
 import {
   RustLayoutCrateName,
   rustCargoImportedModules,
+  rustCargoMayImportCrate,
   rustIsExclusiveCargoRoot,
   rustUsesRelativeImportPaths,
 } from './cargo-targets.js';
 import { rustRestrictionAdmits, rustWildcardCollisionNamespaces } from './simple-hooks.js';
 import { canonicalRustIdent } from './visibility.js';
-import { isStandardCrate } from './macro-evaluation.js';
+import { isStandardCrate, standardMacroAt } from './macro-evaluation.js';
 import {
   rustAmbiguousLayoutCrate,
   rustImportRestrictionKey,
@@ -199,7 +200,7 @@ export function rustMacroFactsOf(file: ParsedFile): RustMacroFacts {
 /** The module-level `macro_rules!` defs of `file` whose facts pass `keep`. */
 export function rustMacroDefs(
   file: ParsedFile,
-  keep: (fact: RustMacroFacts['macros'][number]) => boolean = () => true,
+  keep: (fact: RustMacroFacts['macros'][number]) => boolean = (fact) => !fact.exportOnly,
 ): readonly SymbolDefinition[] {
   return rustMacroFactsOf(file).macros.flatMap((fact) => {
     if (!keep(fact)) return [];
@@ -818,7 +819,7 @@ function publishedGlobs(
 /** Unqualified macros and the crate roots of qualified paths occupy different namespaces. */
 export type RustGlobNamespace = 'macro' | 'type';
 
-/** A local re-export such as `use hidden as std` can export only a macro.
+/** A local re-export such as `use hidden as std` may export only a macro.
  * Keep paths into another module opaque when following a second import. */
 function unqualifiedImportMayBind(
   source: ParsedImport,
@@ -842,16 +843,24 @@ function unqualifiedImportMayBind(
     )
   )
     return true;
-  // A re-export of the same standard crate does not displace that crate.
-  if (namespace === 'type' && isStandardCrate(name)) {
+  // A use declaration imports each namespace independently. A local
+  // struct or function can coexist with a macro from the prelude or one
+  // published at the crate root by #[macro_export] in a nested module.
+  if (namespace === 'macro') {
     return (
-      canonicalRustIdent(source.localName) !== name ||
-      (rustMacroFactsOf(parsed).externCrates ?? []).some(
-        (item) => (item.alias ?? item.name) === name,
-      )
+      !local?.length ||
+      !!standardMacroAt(name) ||
+      (!workspace.moduleOf(scope.id) && mayExportMacro(file, name, context))
     );
   }
-  return !local?.length;
+  const external = (rustMacroFactsOf(parsed).externCrates ?? []).some(
+    (item) => (item.alias ?? item.name) === name,
+  );
+  // A re-export of the same standard crate does not displace that crate.
+  if (isStandardCrate(name)) return canonicalRustIdent(source.localName) !== name || external;
+  return (
+    !local?.length || external || rustCargoMayImportCrate(context.resolutionConfig, file, name)
+  );
 }
 
 function mayExportMacro(file: string, name: string, context: ImportResolutionWorkspace): boolean {

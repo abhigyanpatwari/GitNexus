@@ -1,7 +1,7 @@
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftWrittenBinding } from './binding-initializer.js';
-import { swiftIndexedArraySpelling } from './array-spelling.js';
+import { swiftBoundIndexSpelling, swiftIndexedArraySpelling } from './array-spelling.js';
 import { declaredName } from './condition-binders.js';
 import { derivedPatternType } from './pattern-binding-type.js';
 
@@ -46,12 +46,12 @@ export interface SwiftNamedOptionalIndex {
 
 function allowsBoundIndex(
   subscript: SyntaxNode,
-  array: ReturnType<typeof swiftIndexedArraySpelling>,
+  array: ReturnType<typeof swiftBoundIndexSpelling>,
   unwraps: number,
 ): boolean {
   if (!array) return array !== null;
   if (unwraps < array.required || unwraps > array.depth) return false;
-  return unwrapsElement(subscript, array.payload);
+  return !array.payload || unwrapsElement(subscript, array.payload);
 }
 
 function parameterType(subscript: SyntaxNode, name: string): string | undefined {
@@ -182,18 +182,22 @@ function switchPayload(scope: SyntaxNode, name: string): string | undefined {
     );
 }
 
-function visibleArray(site: SyntaxNode, base: SyntaxNode) {
+function visibleArray(
+  site: SyntaxNode,
+  base: SyntaxNode,
+  spelling: typeof swiftBoundIndexSpelling = swiftIndexedArraySpelling,
+) {
   const name = base.text;
   const binding = swiftWrittenBinding(site, name);
   if (!binding) {
     const declared = parameterType(site, name) ?? propertyType(base, name);
-    return declared ? swiftIndexedArraySpelling(declared) : undefined;
+    return declared ? spelling(declared) : undefined;
   }
   const local =
     writtenIndexType(binding.type?.syntax) ??
     binding.type?.text ??
     switchPayload(binding.scope, name);
-  const array = local ? swiftIndexedArraySpelling(local) : undefined;
+  const array = local ? spelling(local) : undefined;
   if (array) return array;
   // A dictionary or untyped local can hide an array parameter.
   const declared = parameterType(site, name);
@@ -253,10 +257,10 @@ export function swiftOptionalIndexAllowed(
   ) {
     const name = base.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
     const property = name && propertyType(base, name);
-    return !property || allowsBoundIndex(subscript, swiftIndexedArraySpelling(property), unwraps);
+    return !property || allowsBoundIndex(subscript, swiftBoundIndexSpelling(property), unwraps);
   }
   if (base?.type !== 'simple_identifier') return true;
-  const array = visibleArray(subscript, base);
+  const array = visibleArray(subscript, base, swiftBoundIndexSpelling);
   if (array?.optionalHead === 'Optional' && record) {
     const start = (swiftAdditiveIndexBase(subscript) ?? subscript).startPosition;
     record({

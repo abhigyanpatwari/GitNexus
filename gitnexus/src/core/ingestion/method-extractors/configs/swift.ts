@@ -251,19 +251,60 @@ function extractSwiftAnnotations(node: SyntaxNode): string[] {
 // ---------------------------------------------------------------------------
 
 const parametersOf = memoizeDeclarationFact(extractSwiftParameters);
+const returnTypeOf = memoizeDeclarationFact(extractSwiftReturnType);
+const nameOf = memoizeDeclarationFact(extractSwiftName);
 
-// The worker uses this suffix for both the declaration and the enclosing
-// caller. Keep the ordinary tag for functions whose parameters are all "_".
-function swiftFreeFunctionIdSuffix(node: SyntaxNode, arity: number): string | undefined {
-  if (arity === 0 || node.parent?.type !== 'source_file') return undefined;
+// The worker uses the same suffix for a declaration and for its outgoing calls.
+// Keep ordinary IDs stable. Add the result only if the parameter ID collides.
+const fileSuffixes = new WeakMap<object, ReadonlyMap<number, string>>();
+
+function parameterSuffix(node: SyntaxNode): string {
+  const parameters = parametersOf(node);
+  const types = declarationParameterTypes(parameters);
   const labels = node.namedChildren
     .filter((child) => child.type === 'parameter')
     .map(swiftExternalParameterLabel);
-  if (labels.length !== arity || labels.includes(undefined) || !labels.some(Boolean))
-    return undefined;
-  const types = declarationParameterTypes(parametersOf(node));
+  const labelTag =
+    labels.length === parameters.length && !labels.includes(undefined) && labels.some(Boolean)
+      ? `~labels:${labels.join(',')}`
+      : '';
   const typeTag = types.length ? `~${types.join(',')}` : '';
-  return `#${arity}${typeTag}~labels:${labels.join(',')}`;
+  return `#${parameters.length}${typeTag}${labelTag}`;
+}
+
+function topLevelSuffixes(file: SyntaxNode): ReadonlyMap<number, string> {
+  const suffixes = new Map<number, string>();
+  const groups = new Map<string, { suffix: string; functions: SyntaxNode[] }>();
+  for (const fn of file.namedChildren) {
+    if (fn.type !== 'function_declaration') continue;
+    const suffix = parameterSuffix(fn);
+    if (suffix.includes('~labels:')) suffixes.set(fn.id, suffix);
+    const key = nameOf(fn) + '\0' + suffix;
+    const group = groups.get(key);
+    if (group) group.functions.push(fn);
+    else groups.set(key, { suffix, functions: [fn] });
+  }
+  for (const { suffix, functions: group } of groups.values()) {
+    if (group.length < 2) continue;
+    const results = group.map((fn) => returnTypeOf(fn) ?? 'Void');
+    if (new Set(results).size === 1) continue;
+    group.forEach((fn, i) => {
+      suffixes.set(fn.id, `${suffix}~returns:${results[i]}`);
+    });
+  }
+  return suffixes;
+}
+
+function swiftFreeFunctionIdSuffix(node: SyntaxNode): string | undefined {
+  const file = node.parent;
+  if (file?.type !== 'source_file' || node.type !== 'function_declaration') return undefined;
+  // Native IDs survive fresh JS wrappers. Cache no syntax nodes beyond this pass.
+  let suffixes = fileSuffixes.get(file.tree);
+  if (!suffixes) {
+    suffixes = topLevelSuffixes(file);
+    fileSuffixes.set(file.tree, suffixes);
+  }
+  return suffixes.get(node.id);
 }
 
 export const swiftMethodConfig: MethodExtractionConfig = {
@@ -287,8 +328,8 @@ export const swiftMethodConfig: MethodExtractionConfig = {
   // dev-mode "body field type not in bodyNodeTypes" warning.
   bodyNodeTypes: ['class_body', 'protocol_body', 'enum_class_body'],
 
-  extractName: memoizeDeclarationFact(extractSwiftName),
-  extractReturnType: memoizeDeclarationFact(extractSwiftReturnType),
+  extractName: nameOf,
+  extractReturnType: returnTypeOf,
   extractParameters: parametersOf,
   extractGraphIdSuffix: swiftFreeFunctionIdSuffix,
 

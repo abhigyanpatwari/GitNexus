@@ -216,6 +216,54 @@ func producedOverflow(_ factory: Factory) { factory.next()[1][1000].save() }`,
     ],
   },
   {
+    name: 'Optional custom containers use the subscript only after unwrapping',
+    files: {
+      'main.swift':
+        MODELS +
+        `struct Grid { subscript(_ i: Int) -> Address { Address() } }
+struct Table<T> { subscript(_ i: Int) -> Address { Address() } }
+func chained(_ g: Optional<Grid>) { g?[0].save() }
+func forced(_ g: Optional<Grid>) { g![0].save() }
+func generic(_ g: Optional<Table<User>>) { g?[0].save() }
+func explicit(_ g: Swift.Optional<Table<User>>) { g![0].save() }
+func qualified(_ g: Swift.Optional<Grid>) { g?[0].save() }
+func bare(_ g: Optional<Grid>) { g[0].save() }
+func bareGeneric(_ g: Optional<Table<User>>) { g[0].save() }
+func guarded(_ g: Optional<Table<User>>) { if let g = g { g[0].save() } }`,
+    },
+    rows: [
+      requiredTarget('chained', 'Address'),
+      requiredTarget('forced', 'Address'),
+      requiredTarget('generic', 'Address'),
+      requiredTarget('explicit', 'Address'),
+      requiredTarget('qualified', 'Address'),
+      compilerRejects('bare', 11, 'the receiver requires unwrapping'),
+      compilerRejects('bareGeneric', 12, 'the receiver requires unwrapping'),
+      requiredTarget('guarded', 'Address'),
+    ],
+  },
+  {
+    name: 'Optional shadowing changes which custom container owns the subscript',
+    files: {
+      'Wrapper.swift': 'struct Optional<T> { subscript(_ i: Int) -> Address { Address() } }',
+      'main.swift':
+        MODELS +
+        `struct Grid { subscript(_ i: Int) -> User { User() } }
+func nominal(_ g: Optional<Grid>) { g[0].save() }
+func wrongChain(_ g: Optional<Grid>) { g?[0].save() }
+func standard(_ g: Swift.Optional<Grid>) { g?[0].save() }
+func intrinsic(_ g: Grid?) { g![0].save() }
+func invalid(_ g: Grid?) { g[0].save() }`,
+    },
+    rows: [
+      requiredTarget('nominal', 'Address'),
+      compilerRejects('wrongChain', 6, 'the declared Optional is a struct'),
+      requiredTarget('standard', 'User'),
+      requiredTarget('intrinsic', 'User'),
+      compilerRejects('invalid', 9, 'the receiver requires unwrapping'),
+    ],
+  },
+  {
     name: 'direct subscript on a nominal Optional declared in a sibling file',
     files: {
       'Model.swift': 'struct Optional<T> { subscript(_ i: Int) -> Address { Address() } }',
