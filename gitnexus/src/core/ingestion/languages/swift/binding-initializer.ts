@@ -83,6 +83,7 @@ function localPropertyBinding(
 }
 
 interface LocalDeclaration {
+  statement: SyntaxNode;
   end: number;
   read: () => Binding;
   binding?: Binding;
@@ -104,9 +105,9 @@ function declarationsIn(scope: SyntaxNode): Map<string, LocalDeclaration[]> {
   const cached = blocks.get(scope.id);
   if (cached) return cached;
   const declarations = new Map<string, LocalDeclaration[]>();
-  const add = (id: SyntaxNode, end: number, read: () => Binding) => {
+  const add = (id: SyntaxNode, statement: SyntaxNode, end: number, read: () => Binding) => {
     const entries = declarations.get(id.text) ?? [];
-    entries.push({ end, read });
+    entries.push({ statement, end, read });
     declarations.set(id.text, entries);
   };
   const addProperty = (statement: SyntaxNode) => {
@@ -114,15 +115,30 @@ function declarationsIn(scope: SyntaxNode): Map<string, LocalDeclaration[]> {
     for (const [i, pattern] of patterns.entries()) {
       const end = patterns[i + 1]?.startIndex ?? statement.endIndex;
       for (const id of pattern.descendantsOfType('simple_identifier')) {
-        if (declaredName(id)) add(id, end, () => localPropertyBinding(pattern, id, scope));
+        if (declaredName(id))
+          add(id, statement, end, () => localPropertyBinding(pattern, id, scope));
+      }
+    }
+  };
+  const addGuard = (statement: SyntaxNode) => {
+    for (const bound of statement.childrenForFieldName('bound_identifier')) {
+      add(bound, statement, statement.endIndex, () => ({
+        type: conditionBindingType(bound),
+        scope,
+      }));
+    }
+    // A guard-case payload hides the previous declaration even when its
+    // type cannot be read. Ignore names in the failure body.
+    for (const part of statement.namedChildren) {
+      if (part.type !== 'pattern') continue;
+      for (const id of part.descendantsOfType('simple_identifier')) {
+        if (declaredName(id)) add(id, statement, statement.endIndex, () => ({ scope }));
       }
     }
   };
   for (const statement of scope.namedChildren) {
     if (statement.type === 'guard_statement') {
-      for (const bound of statement.childrenForFieldName('bound_identifier')) {
-        add(bound, statement.endIndex, () => ({ type: conditionBindingType(bound), scope }));
-      }
+      addGuard(statement);
     } else if (statement.type === 'property_declaration') {
       addProperty(statement);
     }
@@ -131,22 +147,51 @@ function declarationsIn(scope: SyntaxNode): Map<string, LocalDeclaration[]> {
   return declarations;
 }
 
+/** Find the most recent declaration complete at the read site. Index once
+ * per statement list, including when many loop headers reuse a name. */
+function localBefore(
+  scope: SyntaxNode,
+  name: string,
+  position: number,
+): LocalDeclaration | undefined {
+  const entries = declarationsIn(scope).get(name);
+  if (!entries) return undefined;
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (entries[mid].end <= position) lo = mid + 1;
+    else hi = mid;
+  }
+  return entries[lo - 1];
+}
+
+export function precedingSwiftDeclaration(node: SyntaxNode, name: string): SyntaxNode | undefined {
+  const scope = node.parent;
+  return scope?.type === 'statements'
+    ? localBefore(scope, name, node.startIndex)?.statement
+    : undefined;
+}
+
 function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
   const parent = node.parent;
   const scope = parent?.type === 'property_declaration' ? parent.parent : parent;
   if (scope?.type !== 'statements') return undefined;
-  const entries = declarationsIn(scope).get(name);
-  if (!entries) return undefined;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (entry.end > node.startIndex) continue;
-    entry.binding ??= entry.read();
-    return entry.binding;
-  }
-  return undefined;
+  const entry = localBefore(scope, name, node.startIndex);
+  if (!entry) return undefined;
+  entry.binding ??= entry.read();
+  return entry.binding;
 }
 
 const UNTYPED_BINDERS = new Set(['for_statement', 'switch_entry', 'catch_block']);
+
+/** A dictionary iteration yields one (key, value) tuple per entry. Read the
+ * grammar's type children so nested dictionaries keep their component types. */
+export function swiftDictionaryEntry(type: SyntaxNode | undefined): string | undefined {
+  if (type?.type !== 'dictionary_type') return undefined;
+  const pair = type.childrenForFieldName('name');
+  return pair.length === 2 ? `(${pair[0].text}, ${pair[1].text})` : undefined;
+}
 
 /** Resolve the collection where it is evaluated, outside the loop binding.
  * In `for xs in other`, the element comes from `other` even when a parameter is named `xs`. */
@@ -158,7 +203,10 @@ function loopElementType(loop: SyntaxNode, name: string): WrittenType | undefine
     item?.childForFieldName('bound_identifier')?.text === name && item.namedChildCount === 1;
   if (!bare || (sequence?.type !== 'simple_identifier' && sequence?.type !== 'array_literal'))
     return undefined;
-  const array = swiftArraySpelling(swiftInitializerType(sequence)?.text ?? '');
+  const source = swiftInitializerType(sequence);
+  const entry = swiftDictionaryEntry(source?.syntax);
+  if (entry) return { text: entry };
+  const array = swiftArraySpelling(source?.text ?? '');
   return array && !array.arrayHead && !array.requiresUnwrap ? { text: array.element } : undefined;
 }
 

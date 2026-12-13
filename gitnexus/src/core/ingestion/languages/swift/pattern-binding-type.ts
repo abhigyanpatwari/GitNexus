@@ -10,9 +10,17 @@
  */
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { stripSwiftTypePreservingDecoration } from './interpret.js';
-import { swiftArraySpelling } from './array-spelling.js';
+import {
+  swiftArraySpelling,
+  swiftElementProjection,
+  swiftSequenceElement,
+} from './array-spelling.js';
 import { tupleParts, unparenthesize } from './tuple-type.js';
-import { swiftElementClosureCallee, swiftInitializerType } from './binding-initializer.js';
+import {
+  swiftDictionaryEntry,
+  swiftElementClosureCallee,
+  swiftInitializerType,
+} from './binding-initializer.js';
 import { findEnclosingTypeDeclaration } from './receiver-binding.js';
 
 /** The written type of a parameter or annotated local visible from the binder. */
@@ -315,7 +323,28 @@ function forType(
   const item = owner.childForFieldName('item');
   const collection = owner.childForFieldName('collection');
   if (!item || !collection) return undefined;
-  return projectPattern(root, item, identifier, elementOf(expressionType(collection, lookup)));
+  const annotation = owner.namedChildren.find((c) => c.type === 'type_annotation')?.firstNamedChild;
+  const element = annotation?.text ?? iterationType(collection, lookup);
+  return projectPattern(root, item, identifier, element);
+}
+
+function iterationType(collection: SyntaxNode, lookup: WrittenTypeLookup): string | undefined {
+  if (collection.type !== 'call_expression') {
+    const type = expressionType(collection, lookup);
+    if (type && swiftSequenceElement(type)) return `${type}.Element`;
+    const element = elementOf(type);
+    if (element || !type?.includes(':') || collection.type !== 'simple_identifier') return element;
+    return swiftDictionaryEntry(swiftInitializerType(collection)?.syntax);
+  }
+  const callee = collection.firstNamedChild;
+  if (
+    callee?.type !== 'navigation_expression' ||
+    callee.childForFieldName('suffix')?.childForFieldName('suffix')?.text !== 'enumerated' ||
+    collection.lastNamedChild?.text !== '()'
+  )
+    return undefined;
+  const element = elementOf(collectionReceiver(callee, lookup));
+  return element ? `(Int, ${element})` : undefined;
 }
 
 /** `if let x = e`, `guard let x = e`, `while let x = e` and `if case <pattern> = e`. */
@@ -445,7 +474,7 @@ export function derivedPatternType(
   const type = sourceType(owner, identifier, lookup);
   if (!type) return undefined;
   if (PLAIN_TYPE.test(type) || swiftArraySpelling(type)) return type;
-  if (type.endsWith('.Element') && swiftArraySpelling(type.slice(0, -'.Element'.length)))
-    return type;
+  if (owner.type === 'for_statement' && (tupleParts(type)?.length ?? 0) > 1) return type;
+  if (swiftElementProjection(type)) return type;
   return undefined;
 }

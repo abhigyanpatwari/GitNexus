@@ -552,8 +552,10 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     [29, 29],
     [30, 30],
     [34, 34],
+    [22, 22],
     // The nested function's own nominal parameter shadows the outer array.
     [31, 31],
+    [40, 40],
   ]);
   expect(patterns).toEqual([
     ['xs', 4],
@@ -566,7 +568,9 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     ['ys', 24],
     ['xs', 27],
     ['xs', 34],
+    ['xs', 22],
     ['xs', 31],
+    ['xs', 40],
   ]);
 });
 
@@ -769,7 +773,7 @@ ${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = optio
     ['for (items, n) in pairs { use(items) }', 'Guest'],
     ['for (n, items) in pairs { use(items) }', 'Int'],
     ['for case let items? in optionals { use(items) }', 'Guest'],
-    ['while let items = next() { use(items) }', '?'],
+    ['while let items = store.next() { use(items) }', '?'],
     ['if let items = guests.first { use(items) }', 'Guest'],
     ['if let items = items.first { use(items) }', 'Item'],
     ['guard let items = guests.last else { return }; use(items)', 'Guest'],
@@ -876,6 +880,27 @@ describe('optional named array access within its binding region', () => {
         statement,
       ).toEqual(expected);
     }
+  });
+
+  it('anchors a while-let call in the loop body', () => {
+    const source = `func f(_ items: [Item]) {
+    while let items = next() { use(items) }
+    use(items)
+}`;
+    const captures = emitSwiftScopeCaptures(source, 'loop.swift');
+    const calls = captures.filter(
+      (m) => m['@type-binding.constructor'] && m['@type-binding.name']?.text === 'items',
+    );
+    expect(calls.map((m) => m['@type-binding.type'].text)).toEqual(['next']);
+    const range = calls[0]['@type-binding.constructor'].range;
+    expect(
+      captures.some(
+        (m) =>
+          m['@scope.block']?.range.startLine === range.startLine &&
+          m['@scope.block'].range.startCol === range.startCol &&
+          m['@scope.block'].range.endLine === range.startLine,
+      ),
+    ).toBe(true);
   });
 
   it('anchors call bindings only in successful if and guard regions', () => {

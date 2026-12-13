@@ -49,7 +49,6 @@ function synthesizeParameterBindings(fnNode: SyntaxNode, regions: Set<string>): 
   const bodyNode = fnNode.childForFieldName('body');
   if (bodyNode === null) return [];
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
-  if (params.length === 0) return [];
   const genericNames = enclosingTypeParameters(fnNode);
   const out = nestedParameterBindings(bodyNode, params, genericNames, regions);
   for (const p of params) {

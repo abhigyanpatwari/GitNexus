@@ -58,8 +58,10 @@ export function conditionBinderOf(node: SyntaxNode, name: string): SyntaxNode | 
   const parent = node.parent;
   if (!parent || !CONDITION_BINDING_NODE_TYPES.has(parent.type)) return undefined;
   if (node.type === 'statements') {
-    const arm = parent.namedChildren.find((c) => c.type === 'statements');
-    return parent.type !== 'guard_statement' && arm?.id === node.id
+    // An empty success arm has no statements node. The first statement
+    // list can then belong to the else branch, where the binding failed.
+    const failure = parent.children.find((child) => child.type === 'else');
+    return parent.type !== 'guard_statement' && (!failure || node.startIndex < failure.startIndex)
       ? binderNamed(parent, name)
       : undefined;
   }

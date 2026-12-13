@@ -38,8 +38,8 @@
   {
     "project": "swift-imported-nested",
     "families": ["save"],
-    "sites": 3,
-    "edges": 3,
+    "sites": 4,
+    "edges": 4,
     "modules": ["Library", "Use"]
   },
   {
@@ -87,6 +87,12 @@
     "families": ["save"],
     "sites": 3,
     "edges": 3
+  },
+  {
+    "project": "swift-binding-regions",
+    "families": ["save"],
+    "sites": 19,
+    "edges": 18
   },
   {
     "project": "swift-extension-access",

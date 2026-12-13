@@ -137,6 +137,19 @@ const swiftScopeResolver: ScopeResolver = {
   indexedTypeName: swiftIndexedTypeName,
   qualifiedTypeLookupSpelling: swiftQualifiedTypeOrigin,
   subscriptMemberName: SWIFT_SUBSCRIPT_MEMBER,
+  // A bare type name can denote a different type in the extension's file.
+  // Explicit self has the same owner as the enclosing extension method.
+  selectReceiverTypeOwner: (receiver, site, { scopeTree, defs }) => {
+    if (receiver.source !== 'self' || site.explicitReceiver?.name !== 'self') return;
+    const method = scopeTree.getScope(receiver.declaredAtScope);
+    if (method?.kind !== 'Function') return;
+    const parent = scopeTree.getParent(method.id);
+    if (parent?.kind !== 'Class' || !isExtensionClassScope(parent)) return;
+    const owner = method.ownedDefs.find(
+      (def) => def.type === 'Method' || def.type === 'Constructor',
+    )?.ownerId;
+    return owner === undefined ? undefined : defs.get(owner);
+  },
   resolveReceiverMember: (...args) =>
     resolveSwiftSubscriptMember(...args) ?? resolveSwiftLabeledMember(...args),
   resolveExternalReceiverMember: swiftExternalArrayMember,

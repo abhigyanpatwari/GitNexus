@@ -948,25 +948,22 @@ describe.skipIf(!swiftAvailable)('Swift await / try expression unwrapping', () =
   });
 });
 
-// ---------------------------------------------------------------------------
-// For-in loop element type inference: extractForLoopBinding derives element
-// type from the iterable's declared type annotation (e.g., [User] → User).
-//
-// KNOWN GAP: The type-env correctly stores declarationTypeNodes for Swift
-// array types ([User]), but the scope-resolution call path doesn't propagate
-// the for-loop binding to receiver resolution. The type-env infrastructure
-// (extractForLoopBinding, extractSwiftElementTypeFromTypeNode,
-// declarationTypeNodes population for type_annotation) is in place — the
-// integration gap is in how the TypeEnv is rebuilt for call resolution.
-// Fixture: swift-for-loop-inference/ (ready for when this is wired up).
-// ---------------------------------------------------------------------------
-
 describe.skipIf(!swiftAvailable)('Swift for-in loop element type inference', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'swift-for-loop-inference'), () => {});
   }, 60000);
+
+  it('resolves the loop variable to User.save even when Repo defines save', () => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter(
+        ({ rel, target }) =>
+          rel.sourceId === 'Function:App.swift:processAll#0' && target === 'save',
+      )
+      .map(({ rel }) => rel.targetId);
+    expect(targets).toEqual(['Function:Models.swift:User.save#0']);
+  });
 
   it('detects User and Repo classes', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');

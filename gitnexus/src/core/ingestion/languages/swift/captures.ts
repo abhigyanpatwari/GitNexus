@@ -53,7 +53,12 @@ import {
   synthesizeSwiftReceiverBinding,
 } from './receiver-binding.js';
 import { synthesizeSwiftSignatureBindings } from './signature-bindings.js';
-import { optionalBindingCallee, optionalConstructorBindings } from './nested-bindings.js';
+import { conditionInitializer } from './binding-initializer.js';
+import {
+  optionalBindingCallee,
+  optionalConstructorBindings,
+  swiftResultAnchor,
+} from './nested-bindings.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import { getSwiftParser, getSwiftScopeQuery } from './query.js';
 import { preprocessSwiftConditionalDirectives } from './conditional-directive-preprocess.js';
@@ -688,7 +693,12 @@ export function emitSwiftScopeCaptures(
     // @type-binding.constructor (name → callee); chain-follow resolves
     // the callee to its return type. ─────────────────────────────────
     if (grouped['@optional.binding'] !== undefined) {
-      const stmtNode = nodeIfType(nodeMap['@optional.binding'], 'if_statement', 'guard_statement');
+      const stmtNode = nodeIfType(
+        nodeMap['@optional.binding'],
+        'if_statement',
+        'guard_statement',
+        'while_statement',
+      );
       if (stmtNode && !optionalStatements.has(stmtNode.id)) {
         optionalStatements.add(stmtNode.id);
         for (const synth of synthesizeOptionalBindings(stmtNode, bindingRegions)) out.push(synth);
@@ -711,6 +721,12 @@ export function emitSwiftScopeCaptures(
         property.namedChildren.some((child) => child.type === 'type_annotation')
       ) {
         continue;
+      }
+      const lhs = grouped['@call-result-assignment.lhs'];
+      const range = lhs && swiftResultAnchor(property, lhs.text, bindingRegions, out);
+      if (range) {
+        const tag = '@call-result-assignment.scope';
+        grouped[tag] = { name: tag, text: '', range };
       }
       out.push(grouped);
       continue;
@@ -1017,64 +1033,16 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
   return swiftQualifiedBaseTail(inheritsFrom);
 }
 
-/** Pre-order walk over named children (mirrors C#'s `visit`). */
-/** Synthesize a `@type-binding.constructor` for EACH clause of an
- *  if-let / guard-let optional binding:
- *    `if let u = getUser()` → one binding `u: getUser`
- *    `if let a = makeA(), let b = makeB()` → two bindings `a: makeA`, `b: makeB`
- *  (chain-follow resolves each callee → its return type).
- *
- *  The statement has a FLAT child list (verified, tree-sitter-swift 0.7.1):
- *  each clause is `value_binding_pattern` · `simple_identifier` (the bound
- *  name) · `=` · value, where value is a `call_expression` directly, or an
- *  `await_expression` / `try_expression` wrapping one. NOTE: every bound
- *  name carries the `bound_identifier` field, but `childForFieldName`
- *  returns only the FIRST — so we walk the children in order instead.
- *
- *  Clauses whose value isn't a call (`if let a = optionalVar`) are skipped
- *  WITHOUT consuming the following clause's call. Each constructor is visible only
- *  in the part of the statement reached when its condition succeeds. `if_statement`
- *  and `guard_statement` share this shape and are handled identically. */
+/** In an if, guard or while, each binding has its own initializer. A bare
+ * call supplies its return type only in regions where the binding succeeds. */
 function synthesizeOptionalBindings(stmtNode: SyntaxNode, regions: Set<string>): CaptureMatch[] {
   const out: CaptureMatch[] = [];
-
-  // State machine over the flat clause list. `pendingName` is the bound
-  // name of the clause currently awaiting its value; `awaitingName` is set
-  // right after a `value_binding_pattern` so the next `simple_identifier`
-  // is taken as the name (not as a value).
-  let pendingName: SyntaxNode | null = null;
-  let awaitingName = false;
-
-  for (const child of stmtNode.children) {
-    // The clause list ends at the body / else / statements.
-    if (child.type === 'statements' || child.type === '{' || child.text === 'else') break;
-
-    if (child.type === 'value_binding_pattern') {
-      // A new clause begins; any prior clause whose value never arrived was
-      // a non-call clause — drop it without consuming this one.
-      pendingName = null;
-      awaitingName = true;
-      continue;
-    }
-
-    if (awaitingName && child.type === 'simple_identifier') {
-      pendingName = child;
-      awaitingName = false;
-      continue;
-    }
-
-    if (pendingName === null || child.text === '=' || child.text === ',') continue;
-
-    // First non-`=` node after the name is the clause value. Take a binding
-    // only when it's a call; clear pendingName either way so a non-call
-    // clause doesn't steal the next clause's call.
-    const callee = optionalBindingCallee(child);
-    if (callee !== null) {
-      out.push(...optionalConstructorBindings(stmtNode, pendingName, callee, regions));
-    }
-    pendingName = null;
+  for (const name of stmtNode.childrenForFieldName('bound_identifier')) {
+    const initializer = conditionInitializer(name);
+    if (!initializer || initializer.annotation) continue;
+    const callee = optionalBindingCallee(initializer.value);
+    if (callee) out.push(...optionalConstructorBindings(stmtNode, name, callee, regions));
   }
-
   return out;
 }
 
@@ -1164,22 +1132,14 @@ function attachArityMetadata(grouped: Record<string, Capture>, fnNode: SyntaxNod
   }
 }
 
-/** Count call arguments: the `value_argument` named children of the
- *  call's `call_suffix > value_arguments`. */
+/** Swift puts trailing closures alongside the parenthesized arguments. */
 function countCallArguments(callNode: SyntaxNode): number {
-  for (let i = 0; i < callNode.namedChildCount; i++) {
-    const child = callNode.namedChild(i);
-    if (child === null || child.type !== 'call_suffix') continue;
-    for (let j = 0; j < child.namedChildCount; j++) {
-      const va = child.namedChild(j);
-      if (va === null || va.type !== 'value_arguments') continue;
-      let n = 0;
-      for (let k = 0; k < va.namedChildCount; k++) {
-        const arg = va.namedChild(k);
-        if (arg !== null && arg.type === 'value_argument') n++;
-      }
-      return n;
-    }
+  const suffix = callNode.namedChildren.find((child) => child.type === 'call_suffix');
+  let count = 0;
+  for (const child of suffix?.namedChildren ?? []) {
+    if (child.type === 'lambda_literal') count++;
+    if (child.type === 'value_arguments')
+      count += child.namedChildren.filter((arg) => arg.type === 'value_argument').length;
   }
-  return 0;
+  return count;
 }

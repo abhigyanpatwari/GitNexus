@@ -103,6 +103,23 @@ export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined
   };
 }
 
+/** A loop can project the element of these standard sequences after
+ * workspace lookup. This does not authorize array subscript resolution. */
+export function swiftSequenceElement(type: string) {
+  const match =
+    /^(Swift\.)?(Set|ContiguousArray|ArraySlice)\s*<\s*([\p{L}_][\p{L}\p{M}\p{N}_]*)\s*>$/u.exec(
+      type,
+    );
+  if (!match) return undefined;
+  return { head: match[1] ? 'Swift' : match[2], element: match[3] };
+}
+
+export function swiftElementProjection(type: string): boolean {
+  if (!type.endsWith('.Element')) return false;
+  const base = type.slice(0, -'.Element'.length);
+  return !!swiftArraySpelling(base) || !!swiftSequenceElement(base);
+}
+
 function optionalLayers(type: string, head?: SwiftArraySpelling['optionalHead']) {
   let text = unparenthesize(type);
   let depth = 0;

@@ -298,11 +298,9 @@ function templateParamIdentity(
   for (let level = 0; level <= depth; level++) {
     const cv = level === depth ? outer : pointeeCv(shape, level);
     if (cv === 'unknown') return undefined;
-    if (level === 0) {
-      if (cv !== 'none') spelling = `${cv} ${spelling}`;
-    } else {
-      spelling += cv === 'none' ? '*' : `* ${cv}`;
-    }
+    if (level > 0) spelling += '*';
+    if (cv === 'none') continue;
+    spelling = level === 0 ? `${cv} ${spelling}` : `${spelling} ${cv}`;
   }
   return normalizeCppTemplateArgType(spelling);
 }

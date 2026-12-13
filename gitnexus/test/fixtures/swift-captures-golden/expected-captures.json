@@ -96,8 +96,8 @@
     "digest": "cb40d6eee9315b77bb6f1b1f82644a3636e7ef9aa30cf5edddd55d845b832486"
   },
   "swift-for-loop-inference/App.swift": {
-    "captureGroups": 6,
-    "digest": "3cc11f21b6c5b8ec712c419c289736749dd0b6e4710c2fe4de3a3f1b59a854a7"
+    "captureGroups": 8,
+    "digest": "3ed4042d50a6e8d7e1e1282d3cf12d7e20f066d5e87a94f67ce704bf77b058ba"
   },
   "swift-for-loop-inference/Models.swift": {
     "captureGroups": 11,
@@ -137,7 +137,7 @@
   },
   "swift-lexical-array/main.swift": {
     "captureGroups": 164,
-    "digest": "285d12554faa4d77f87c9d573191abada99eff0f16fedc6dce778b88c4de4aff"
+    "digest": "c8dffdd62b0b0b0c6e6488d9eeb5be6784cdea16d051f403f89c90307668e741"
   },
   "swift-member-write-access/App.swift": {
     "captureGroups": 14,
@@ -468,8 +468,8 @@
     "digest": "133a8a1186742b19b7408703262fed82ebdf2aa48b9728ae78aa3b26b5b06428"
   },
   "swift-shadowed-sources/main.swift": {
-    "captureGroups": 737,
-    "digest": "b669904b70a8df883756e746c80475aab97bf2aafb7c364c66f83cc41f998576"
+    "captureGroups": 738,
+    "digest": "2ed9d7b4066c0147e9e105274f92155f5f63d752c211f4ef5a99ba575dc16ecd"
   },
   "swift-xcode-targets/App/AppMain.swift": {
     "captureGroups": 8,

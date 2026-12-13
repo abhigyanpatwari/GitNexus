@@ -6,11 +6,13 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import {
   mentionsSwiftTypeParameter,
   swiftArraySpelling,
+  swiftElementProjection,
   swiftOptionalSpelling,
 } from './array-spelling.js';
 import {
   conditionBindingType,
   conditionInitializer,
+  precedingSwiftDeclaration,
   swiftInitializerType,
   swiftSwitchBindingType,
   swiftWrittenBinding,
@@ -19,6 +21,7 @@ import {
   BINDERS,
   boundRegion,
   declaredName,
+  conditionBinderOf,
   headerBinds,
   isSameNameOptionalBinding,
 } from './condition-binders.js';
@@ -73,18 +76,6 @@ function visibleRegions(owner: SyntaxNode, identifier: SyntaxNode): BindingRegio
   return [{ start, end }, ...ordinary];
 }
 
-function precedingBinding(node: SyntaxNode, name: string): SyntaxNode | undefined {
-  if (node.parent?.type !== 'statements') return undefined;
-  for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-    if (
-      (prev.type === 'property_declaration' || prev.type === 'guard_statement') &&
-      headerBinds(prev, name)
-    )
-      return prev;
-  }
-  return undefined;
-}
-
 function masksParameter(node: SyntaxNode, name: string): boolean {
   if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return true;
   if (node.type !== 'function_declaration' && node.type !== 'init_declaration') return false;
@@ -112,7 +103,7 @@ function shadowOf(owner: SyntaxNode, body: SyntaxNode, name: string): SyntaxNode
     node = node.parent
   ) {
     if (masksParameter(node, name)) return node;
-    const preceding = precedingBinding(node, name);
+    const preceding = precedingSwiftDeclaration(node, name);
     if (preceding) return preceding;
     // A stored local takes effect after its initializer, including closures in it.
     if (
@@ -158,7 +149,11 @@ function writtenTypeOf(name: string, owner: SyntaxNode, scope: BindingScope): st
     const parameter = scope.parameters.find((p) => p.name === name);
     return parameter && parameterCollection(parameter);
   }
-  if (shadow.type === 'lambda_literal' || shadow.type === 'guard_statement')
+  if (
+    shadow.type === 'lambda_literal' ||
+    shadow.type === 'for_statement' ||
+    CONDITIONAL_BINDERS.has(shadow.type)
+  )
     return swiftWrittenBinding(owner, name)?.type?.text;
   return annotatedLocalType(shadow, owner, name, scope);
 }
@@ -248,7 +243,7 @@ function parameterCollection(parameter: ParameterInfo): string {
 }
 
 function patternType(type: string): LexicalType {
-  if (type.endsWith('.Element') && swiftArraySpelling(type.slice(0, -'.Element'.length))) {
+  if (swiftElementProjection(type)) {
     return { tag: '@type-binding.pattern', type: '?', spelling: type };
   }
   const array = swiftArraySpelling(type);
@@ -275,7 +270,10 @@ function unwrappedBinding(collection: string): LexicalType {
   const array = swiftArraySpelling(collection);
   if (array) return patternType(array.container);
   const optional = swiftOptionalSpelling(collection);
-  return patternType(optional && !optional.optionalHead ? optional.wrapped : '?');
+  // Preserve the spelling until the workspace can rule out an Optional alias.
+  if (optional?.optionalHead)
+    return { tag: '@type-binding.pattern', type: '?', spelling: collection };
+  return patternType(optional?.wrapped ?? '?');
 }
 
 /** `case .some(let x)` matched against an expression with a written optional type
@@ -340,13 +338,10 @@ function bindingValue(
   );
   if (derived) return patternType(derived);
   const initializer = conditionInitializer(identifier);
+  const alias = conditionalAlias(owner, identifier, initializer);
+  if (alias) return alias;
   // A bare call is captured separately in each successful binding region.
-  if (
-    initializer &&
-    owner.type !== 'while_statement' &&
-    !initializer.annotation &&
-    optionalBindingCallee(initializer.value)
-  )
+  if (initializer && !initializer.annotation && optionalBindingCallee(initializer.value))
     return undefined;
   if (
     initializer?.annotation ||
@@ -440,6 +435,28 @@ export function optionalConstructorBindings(
   return out;
 }
 
+/** Keep the call in the initializer's scope, but store its result in the new
+ * declaration's scope. This includes nested locals hiding an earlier local. */
+export function swiftResultAnchor(
+  property: SyntaxNode,
+  name: string,
+  regions: Set<string>,
+  out: CaptureMatch[],
+) {
+  const region = bindingRegion(property);
+  if (!region || !swiftWrittenBinding(property, name)) return undefined;
+  const local = !regions.has(`${property.endIndex}:${region.end.endIndex}`);
+  const range = scopedBindingAnchor(out, regions, region);
+  if (local && !hasCapturedPropertyType(property)) {
+    out.push({
+      '@type-binding.pattern': { name: '@type-binding.pattern', text: '', range },
+      '@type-binding.name': { name: '@type-binding.name', text: name, range },
+      '@type-binding.type': { name: '@type-binding.type', text: '?', range },
+    });
+  }
+  return range;
+}
+
 function addLexicalBinding(
   out: CaptureMatch[],
   regions: Set<string>,
@@ -454,10 +471,20 @@ function addLexicalBinding(
   if (hasCapturedPropertyType(owner)) return;
   const value = bindingValue(identifier, owner, parameter, scope);
   if (!value) return;
+  pushBinding(out, anchor, identifier, parameter.name, value);
+}
+
+function pushBinding(
+  out: CaptureMatch[],
+  anchor: ReturnType<typeof scopedBindingAnchor>,
+  identifier: SyntaxNode,
+  name: string,
+  value: LexicalType,
+): void {
   const { tag, type, spelling } = value;
   out.push({
     [tag]: { name: tag, text: '', range: anchor },
-    '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
+    '@type-binding.name': syntheticCapture('@type-binding.name', identifier, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', identifier, type),
     ...(spelling && {
       '@type-binding.declared-spelling': {
@@ -467,6 +494,78 @@ function addLexicalBinding(
       },
     }),
   });
+}
+
+function conditionalAlias(
+  owner: SyntaxNode,
+  identifier: SyntaxNode,
+  init: ReturnType<typeof conditionInitializer>,
+): LexicalType | undefined {
+  if (
+    !init ||
+    init.annotation ||
+    init.value.type !== 'simple_identifier' ||
+    init.value.text === identifier.text
+  )
+    return undefined;
+  const earlier = conditionBinderOf(init.value, init.value.text);
+  const source = earlier && conditionInitializer(earlier);
+  if (source && !source.annotation && optionalBindingCallee(source.value))
+    return { tag: '@type-binding.alias', type: init.value.text };
+  const type = derivedPatternType(
+    owner,
+    identifier,
+    (name) => swiftWrittenBinding(init.value, name)?.type?.text,
+  );
+  return type ? patternType(type) : undefined;
+}
+
+/** A pattern can introduce a fresh name or reuse a local. Read the subject
+ * where it is evaluated, outside the loop or case that declares the name. */
+function addPatternBinding(
+  out: CaptureMatch[],
+  regions: Set<string>,
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  genericNames: ReadonlySet<string>,
+) {
+  if (
+    owner.type !== 'for_statement' &&
+    owner.type !== 'switch_entry' &&
+    !CONDITIONAL_BINDERS.has(owner.type)
+  )
+    return;
+  const type = CONDITIONAL_BINDERS.has(owner.type)
+    ? undefined
+    : derivedPatternType(owner, identifier, (name) => swiftWrittenBinding(owner, name)?.type?.text);
+  const value = type
+    ? patternType(type)
+    : conditionalAlias(owner, identifier, conditionInitializer(identifier));
+  const name = canonicalName(identifier.text);
+  const known = value && !mentionsSwiftTypeParameter(value.spelling ?? value.type, genericNames);
+  // An opaque loop element still hides a local of the same name.
+  if (!known && (owner.type !== 'for_statement' || !swiftWrittenBinding(owner, name))) return;
+  for (const region of visibleRegions(owner, identifier)) {
+    const anchor = scopedBindingAnchor(out, regions, region);
+    pushBinding(out, anchor, identifier, name, known ? value : patternType('?'));
+  }
+}
+
+function insideBody(owner: SyntaxNode, body: SyntaxNode) {
+  for (let node = owner.parent; node; node = node.parent) {
+    if (node.id === body.id) return true;
+    if (node.type === 'function_body') return false;
+  }
+  return false;
+}
+
+/** A declaration in the continuation of a guard or local binding can
+ * introduce another shadow. Keep a nested condition's own initializer
+ * outside the new local's scope. */
+function canBindParameter(owner: SyntaxNode, shadow: SyntaxNode | undefined): boolean {
+  if (!shadow || shadow.type === 'property_declaration' || shadow.type === 'guard_statement')
+    return true;
+  return owner.type === 'property_declaration' && CONDITIONAL_BINDERS.has(shadow.type);
 }
 
 export function nestedParameterBindings(
@@ -481,19 +580,20 @@ export function nestedParameterBindings(
       .filter((p) => !mentionsSwiftTypeParameter(parameterCollection(p), genericNames))
       .map((p) => [canonicalName(p.name), p]),
   );
-  if (!parametersByName.size) return [];
   const out: CaptureMatch[] = [];
   const scope = { body, parameters };
   for (const identifier of body.descendantsOfType('simple_identifier')) {
-    const parameter = parametersByName.get(canonicalName(identifier.text));
-    if (!parameter || !declaredName(identifier)) continue;
+    if (!declaredName(identifier)) continue;
     const owner = boundRegion(identifier);
     if (!owner) continue;
-    const shadow = shadowOf(owner, body, parameter.name);
-    // A successful guard binds through the rest of its block. A declaration
-    // nested in that continuation starts a new binding, just as after a let.
-    if (shadow && shadow.type !== 'property_declaration' && shadow.type !== 'guard_statement')
+    const key = 'binding:' + identifier.id;
+    const parameter = parametersByName.get(canonicalName(identifier.text));
+    if (!parameter || !canBindParameter(owner, shadowOf(owner, body, parameter.name))) {
+      if (!regions.has(key) && insideBody(owner, body))
+        addPatternBinding(out, regions, identifier, owner, genericNames);
       continue;
+    }
+    regions.add(key);
     for (const region of visibleRegions(owner, identifier)) {
       addLexicalBinding(out, regions, region, identifier, owner, parameter, scope);
     }

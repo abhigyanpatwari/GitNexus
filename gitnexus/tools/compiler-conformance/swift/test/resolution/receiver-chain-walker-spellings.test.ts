@@ -1627,7 +1627,6 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
     },
     rows: [
       ...[
-        ['forShadow', 6],
         ['caseShadow', 9],
         ['catchShadow', 12],
       ].map(([source, line]) => ({
@@ -1637,7 +1636,7 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
         targets: [],
         drops: [`main.swift:${line}`],
       })),
-      ...['closureShadow', 'lambdaParam'].map((source) => ({
+      ...['forShadow', 'closureShadow', 'lambdaParam'].map((source) => ({
         language: 'swift',
         source,
         member: 'marker',
@@ -1856,6 +1855,7 @@ print(unrelated([Item()]))
         'forLocal',
         'forShadowedSource',
         'forUntypedLocal',
+        'whileLet',
         'ifGenericOptional',
         'ifQualifiedOptional',
         'nestedOptional',
@@ -1895,7 +1895,6 @@ print(unrelated([Item()]))
       ...[
         'forMember',
         'forCall',
-        'whileLet',
         'nestedUnknown',
         'closureReduce',
         'tupleLetCall',

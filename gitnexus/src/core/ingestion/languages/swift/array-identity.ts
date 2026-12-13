@@ -12,9 +12,11 @@ import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftBranchLines } from './conditional-directive-preprocess.js';
 import { splitSwiftImport } from './import-decomposer.js';
 import {
+  type SwiftArraySpelling,
   swiftArraySpelling,
   swiftIndexedArraySpelling,
   swiftOptionalSpelling,
+  swiftSequenceElement,
 } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
 import { omissible } from './parameter-shape.js';
@@ -65,7 +67,7 @@ export function swiftQualifiedArrayOrigin(
 }
 
 interface ArrayDeclaration {
-  readonly name: 'Array' | 'Swift' | 'Optional';
+  readonly name: 'Array' | 'Swift' | 'Optional' | 'Set' | 'ArraySlice' | 'ContiguousArray';
   readonly kind: 'nominal' | 'alias' | 'subscript';
   readonly access: string;
   readonly scope?: Range;
@@ -104,7 +106,15 @@ function subscriptAccess(member: SyntaxNode, extension: SyntaxNode): string {
  * subscript for a written `[T]` binding, so only an unqualified name can displace it. */
 function declarationName(node: SyntaxNode): ArrayDeclaration['name'] | undefined {
   const name = canonicalName(node.childForFieldName('name')?.text ?? '');
-  if (name === 'Array' || name === 'Swift' || name === 'Optional') return name;
+  if (
+    name === 'Array' ||
+    name === 'Swift' ||
+    name === 'Optional' ||
+    name === 'Set' ||
+    name === 'ArraySlice' ||
+    name === 'ContiguousArray'
+  )
+    return name;
   return undefined;
 }
 
@@ -608,26 +618,45 @@ export function qualifySwiftArrayBindings(
       return nominal;
     }
 
+    function standardWrapper(ref: TypeRef, head: string): boolean {
+      return (
+        !incompleteModuleVisible(file, view, incompleteModuleKeys, [head]) &&
+        !wrapperDisplaced(file, view, candidates, head, ref)
+      );
+    }
+
     // A written Optional<T> can shadow an outer array just as T? does. Only
     // reduce it to the usual receiver name after excluding workspace wrappers.
     function optionalValue(ref: TypeRef, written: string): TypeRef {
-      if (ref.rawName !== 'Optional') return ref;
+      const unwrapped = ref.rawName === UNRESOLVED_SWIFT_INDEX;
+      if (!unwrapped && ref.rawName !== 'Optional') return ref;
       const value = swiftOptionalSpelling(written);
       const head = value?.optionalHead;
       if (!head || !/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
-      if (incompleteModuleVisible(file, view, incompleteModuleKeys, [head])) return ref;
-      if (wrapperDisplaced(file, view, candidates, head, ref)) return ref;
-      return { ...ref, rawName: value.wrapped, declaredSpelling: value.wrapped + '?' };
+      if (!standardWrapper(ref, head)) return ref;
+      return {
+        ...ref,
+        rawName: value.wrapped,
+        declaredSpelling: unwrapped ? value.wrapped : value.wrapped + '?',
+      };
     }
 
     function refineBinding(ref: TypeRef): TypeRef {
       const written = ref.declaredSpelling;
       if (!written) return ref;
-      const projection = ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element');
-      const array = projection
-        ? swiftArraySpelling(written.slice(0, -'.Element'.length))
-        : swiftIndexedArraySpelling(written);
-      if (!array) return optionalValue(ref, written);
+      if (ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element')) {
+        const container = written.slice(0, -'.Element'.length);
+        const array = swiftArraySpelling(container);
+        if (array) return refineArray(ref, array, true);
+        const sequence = swiftSequenceElement(container);
+        if (!sequence || !standardWrapper(ref, sequence.head)) return ref;
+        return { ...ref, rawName: sequence.element, declaredSpelling: sequence.element };
+      }
+      const array = swiftIndexedArraySpelling(written);
+      return array ? refineArray(ref, array, false) : optionalValue(ref, written);
+    }
+
+    function refineArray(ref: TypeRef, array: SwiftArraySpelling, projection: boolean): TypeRef {
       if (!array.arrayHead && !array.optionalHead) return ref;
       const wrapper = array.optionalHead;
       const names = [array.arrayHead, array.arrayHead && 'Array', wrapper].filter(
