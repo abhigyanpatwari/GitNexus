@@ -17,6 +17,11 @@ import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import {
+  javaAnnotationFacts,
+  springAnnotationBinder,
+} from '../../../../../dist/core/ingestion/languages/java/spring-annotation-scope.js';
+import { SpringAnnotationProject } from '../../../../../dist/core/ingestion/route-extractors/spring-annotation-project.js';
+import {
   extractSpringRoutes,
   extractSpringTypes,
 } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
@@ -58,13 +63,34 @@ function groupInheritedKeys(files: Array<{ path: string; src: string }>): Set<st
 }
 
 describe('Spring interface-inheritance resolution (ingestion, #2288)', () => {
-  // Spring MVC 6.1.14 selects a controller's own mapping first. When an
-  // empty constant leaves only a composed prefix we cannot read, omit the route.
+  it('recognizes top-level annotation declarations across wrappers for the same root', () => {
+    const root = parse(`package example;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/hidden") @interface Custom {}
+@Custom interface Api {}
+@example.Custom interface Other {}`).rootNode;
+    // Tree-sitter can return a fresh JS wrapper from a child's parent accessor.
+    const bind = springAnnotationBinder(new Proxy(root, {}));
+    const markers = root.descendantsOfType('marker_annotation');
+    assert.equal(markers.length, 2);
+    for (const marker of markers) assert.deepEqual(bind.mappingPaths?.(marker), [], marker.text);
+  });
+
+  // Spring MVC 6.1.14 ignores CLASS-retained markers. A runtime marker
+  // on the controller takes precedence over an interface mapping.
   for (const [onApi, onController, expected] of [
-    ['@Custom', '', []],
-    ['', '@Custom', []],
-    ['@RequestMapping("/api")', '@Custom', []],
+    ['@Custom', '', ['/']],
+    ['', '@Custom', ['/']],
+    ['@RequestMapping("/api")', '@Custom', ['/api']],
     ['@Custom', '@RequestMapping("/own")', ['/own']],
+    ['@ClassOnly', '', ['/']],
+    ['@SourceOnly', '', ['/']],
+    ['@Visible', '', ['/hidden']],
+    ['', '@Visible', ['/hidden']],
+    ['@RequestMapping("/api")', '@Visible', ['/hidden']],
+    ['@Visible', '@RequestMapping("/own")', ['/own']],
+    ['@RuntimePath', '', []],
+    ['', '@RuntimePath', []],
     ['@RequestMapping("/api")', '@RequestMapping("/own")', ['/own']],
     ['@RequestMapping("/api")', '@RequestMapping("")', ['/']],
     ['@RequestMapping("/api")', '@RequestMapping', ['/']],
@@ -77,7 +103,12 @@ describe('Spring interface-inheritance resolution (ingestion, #2288)', () => {
         'src/main/java/example/Api.java': `package example;
 import static example.Paths.EMPTY;
 import org.springframework.web.bind.annotation.*;
+import java.lang.annotation.*;
 @RequestMapping("/hidden") @interface Custom {}
+@Retention(RetentionPolicy.CLASS) @RequestMapping("/hidden") @interface ClassOnly {}
+@Retention(RetentionPolicy.SOURCE) @RequestMapping("/hidden") @interface SourceOnly {}
+@Retention(RetentionPolicy.RUNTIME) @RequestMapping("/hidden") @interface Visible {}
+@Retention(RetentionPolicy.RUNTIME) @RequestMapping("\${prefix}") @interface RuntimePath {}
 ${onApi} interface Api { @GetMapping(EMPTY) void get(); }`,
         'src/main/java/example/Paths.java':
           'package example; public class Paths { public static final String EMPTY = ""; }',
@@ -89,7 +120,16 @@ import org.springframework.web.bind.annotation.*;
         filePath,
         tree: parse(src),
       }));
-      const types = inputs.flatMap(({ filePath, tree }) => extractSpringTypes(tree, filePath));
+      const project = new SpringAnnotationProject();
+      for (const { filePath, tree } of inputs)
+        project.add(filePath, javaAnnotationFacts(tree.rootNode));
+      const types = inputs.flatMap(({ filePath, tree }) =>
+        extractSpringTypes(
+          tree,
+          filePath,
+          springAnnotationBinder(tree.rootNode, project.lookup(filePath, 'example')),
+        ),
+      );
       assert.deepEqual(
         resolveInheritedSpringRoutes(types, () => '').map((r) => r.path),
         expected,
@@ -102,12 +142,15 @@ import org.springframework.web.bind.annotation.*;
         parseSource: (_parser, source) => parse(source),
       });
       const scan = JAVA_HTTP_PLUGIN.projectScan!;
-      for (const initial of [undefined, context]) {
+      for (const initial of [context, undefined]) {
         const facts = inputs.map((input) => scan.collect(input, initial));
         const results = scan.resolve(structuredClone(facts), context);
+        // Without a project at collection time the controller cannot see
+        // the marker in Api.java. Do not infer a root from missing evidence.
+        const unbound = initial === undefined && ['@Custom', '@Visible'].includes(onController);
         assert.deepEqual(
           results.flatMap((file) => file.detections.map((d) => d.path)),
-          expected,
+          unbound ? [] : expected,
         );
       }
     });

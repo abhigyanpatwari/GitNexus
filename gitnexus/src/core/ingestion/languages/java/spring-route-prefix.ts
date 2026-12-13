@@ -268,13 +268,11 @@ export function hasSpringAnnotation(
 }
 
 function composedPrefix(
-  annotations: Parser.SyntaxNode[],
-  bind: AnnotationBinder,
+  candidates: readonly (readonly string[] | null | undefined)[],
 ): PrefixArms | undefined {
   let result: PrefixArms | undefined;
-  for (const annotation of annotations) {
-    const paths = bind.mappingPaths?.(annotation);
-    if (paths === undefined) continue;
+  for (const paths of candidates) {
+    if (paths === undefined || paths?.length === 0) continue;
     if (result || paths === null || paths.some((path) => readablePrefix(path) === null))
       return unread;
     result = { paths: [...paths], complete: true, fromArray: paths.length > 1 };
@@ -286,7 +284,8 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const annotations = declarationAnnotations(owner);
   const mvc = annotations.find((ann) => isTypeMapping(ann, bind));
   const client = annotations.find((ann) => isNamed(ann, 'FeignClient', bind));
-  const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(annotations, bind);
+  const candidates = mvc ? [] : annotations.map((ann) => bind.mappingPaths?.(ann));
+  const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(candidates);
   const clientPrefix = client && readMemberPrefixes(client, true);
   const inheritsPrefix =
     owner.childForFieldName('superclass') ||
@@ -298,8 +297,9 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   // A local marker can be ruled out as a composed prefix on an identified controller.
   // A foreign controller stereotype cannot establish a handler for a vendor mapping.
   const mayBeComposed = annotations.some(
-    (ann) =>
+    (ann, index) =>
       ann.id !== mvc?.id &&
+      candidates[index]?.length !== 0 &&
       !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign') &&
       !(isController && bind.isNonMapping?.(ann)),
   );

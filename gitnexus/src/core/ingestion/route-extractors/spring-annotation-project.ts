@@ -15,7 +15,7 @@ export interface AnnotationDefinition {
   importPackage?: string | null;
   /** A classifier whose source proves it cannot supply a composed request mapping. */
   nonMapping?: true;
-  /** Static paths on a runtime marker, or null when its mapping needs attribute synthesis. */
+  /** Static paths on a runtime marker, [] for a non-runtime marker, null for an unreadable mapping. */
   mappingPaths?: readonly string[] | null;
   filePrivate?: boolean;
 }

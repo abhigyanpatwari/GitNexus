@@ -696,24 +696,27 @@ class AnnotationScope {
     if (decl.type !== 'annotation_type_declaration') return undefined;
     const metas =
       decl.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
-    const runtime = metas.some((meta) => {
-      const path = annotationWrittenName(meta).split('.');
-      if (path.at(-1) !== 'Retention' || !this.isJdkMetadata(meta, path)) return false;
-      const argument = meta
-        .childForFieldName('arguments')
-        ?.namedChildren.find((child) => !child.isExtra);
-      const value = argument?.childForFieldName('value') ?? argument;
-      return value !== undefined && /(?:^|\.)RUNTIME$/.test(javaIdentifier(value.text));
-    });
-    if (!runtime) return undefined;
     const mappings = metas.filter(
       (meta) =>
         annotationWrittenName(meta).split('.').at(-1) === 'RequestMapping' &&
         this.bind(meta) !== 'foreign',
     );
     if (!mappings.length) return undefined;
-    if (mappings.length !== 1 || this.bind(mappings[0]) !== 'spring') return null;
-    return markerPaths(decl, mappings[0]);
+    if (decl.hasError || mappings.length !== 1 || this.bind(mappings[0]) !== 'spring') return null;
+    const retention = metas.find(
+      (meta) => annotationWrittenName(meta).split('.').at(-1) === 'Retention',
+    );
+    // JLS 9.6.4.2 defaults to CLASS. An invisible marker does not mask
+    // the interface prefix or turn an otherwise known root into a guess.
+    if (!retention) return [];
+    if (!this.isJdkMetadata(retention, annotationWrittenName(retention).split('.'))) return null;
+    const argument = retention
+      .childForFieldName('arguments')
+      ?.namedChildren.find((child) => !child.isExtra);
+    const value = argument?.childForFieldName('value') ?? argument;
+    const policy = value && javaIdentifier(value.text).split('.').at(-1);
+    if (policy === 'CLASS' || policy === 'SOURCE') return [];
+    return policy === 'RUNTIME' ? markerPaths(decl, mappings[0]) : null;
   }
 
   mappingPaths(annotation: Parser.SyntaxNode): AnnotationDefinition['mappingPaths'] {
@@ -1063,7 +1066,9 @@ class AnnotationScope {
     // A static import of a member type with the same name as a top-level
     // declaration is a compile error (JLS 7.5.3). A valid import here can
     // only add values or methods, even when its owner is in another file.
-    const topLevel = (this.declaredTypes().get(name) ?? []).filter((t) => t.parent === this.root);
+    const topLevel = (this.declaredTypes().get(name) ?? []).filter(
+      (type) => type.parent?.id === this.root.id,
+    );
     if (topLevel.length > 0) return topLevel;
     const statics = imports.staticNames.get(name);
     if (statics?.length) {
@@ -1081,7 +1086,7 @@ class AnnotationScope {
     const [first, ...rest] = this.afterOwnPackage(path) ?? [];
     if (first === undefined) return undefined;
     const tops = (this.declaredTypes().get(first) ?? []).filter(
-      (type) => type.parent === this.root,
+      (type) => type.parent?.id === this.root.id,
     );
     return this.memberChain(tops, rest, seen);
   }

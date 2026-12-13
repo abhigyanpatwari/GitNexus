@@ -142,11 +142,12 @@ class Outer {
   [java + 'sibling/GetMapping.java']:
     'package sibling; public @interface GetMapping { String value(); }',
   [java + 'metadata/SuppressWarnings.java']: `package metadata;
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
 @${web}.RequestMapping("/actual")
-public @interface SuppressWarnings { String value(); }`,
+public @interface SuppressWarnings {}`,
   [java + 'metadata/Shadow.java']: `package metadata;
 import ${web}.*;
-@RestController @SuppressWarnings("custom") class Shadow {
+@RestController @SuppressWarnings class Shadow {
   static final String EMPTY = ""; @GetMapping(EMPTY) void root() {}
 }`,
   [kt + 'row/RelativeAlias.kt']: 'package row\ntypealias GetMapping = Holder.Layer.GetMapping',
@@ -228,7 +229,7 @@ public class ApiPaths { public static final String ROOT="/fixed", EMPTY=""; }`,
 @RequestMapping("/hidden") @interface Composed {}
 @Composed interface CustomApi { @GetMapping(ApiPaths.EMPTY) void load(); }
 @RestController class FromApi implements CustomApi { public void load() {} }
-interface PlainApi { @GetMapping(ApiPaths.EMPTY) void list(); }
+@RequestMapping("/interface-owner") interface PlainApi { @GetMapping(ApiPaths.EMPTY) void list(); }
 @RestController @Composed class FromController implements PlainApi { public void list() {} }
 @RestController @RequestMapping("/explicit-owner") class OwnMapping implements CustomApi {
   public void load() {}
@@ -384,6 +385,8 @@ async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<str
 
 it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
   assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), [
+    '/',
+    '/actual',
     '/array-a',
     '/array-b',
     '/array-c',
@@ -402,6 +405,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/import-line',
     '/independent',
     '/inherited',
+    '/interface-owner',
     '/isolated',
     '/local-method',
     '/package-block',
@@ -449,6 +453,9 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       .map((n) => [n.properties.name, n.properties.filePath])
       .sort();
     const expected = [
+      ['/', java + 'inherit/Composed.java'],
+      ['/actual', java + 'metadata/Shadow.java'],
+      ['/interface-owner', java + 'inherit/Composed.java'],
       ['/array-a', java + 'regex/Paths.java'],
       ['/array-b', java + 'regex/Paths.java'],
       ['/array-c', java + 'regex/Paths.java'],

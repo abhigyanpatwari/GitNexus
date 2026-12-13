@@ -61,7 +61,7 @@ function groupConsumers(src: string): Set<string> {
   );
 }
 
-describe('Spring route extractor parity — ingestion spring.ts vs group java.ts', () => {
+describe('Spring route extractor parity — ingestion java/spring-routes.ts vs group java.ts', () => {
   it('withholds Java text blocks while retaining ordinary mapping paths', () => {
     const source = `import org.springframework.web.bind.annotation.*;
 @RestController class Case {
@@ -123,8 +123,7 @@ public class PlainController {
   });
 
   it('agree on named-arg ARRAY forms (path = {...} / value = {...})', () => {
-    // Guards the spring.ts named-array query branch specifically: positional
-    // arrays alone would not exercise it.
+    // Exercise named array arguments separately from positional arrays.
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;
 
