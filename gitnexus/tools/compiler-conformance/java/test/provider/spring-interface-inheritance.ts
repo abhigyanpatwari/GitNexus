@@ -58,6 +58,61 @@ function groupInheritedKeys(files: Array<{ path: string; src: string }>): Set<st
 }
 
 describe('Spring interface-inheritance resolution (ingestion, #2288)', () => {
+  // Spring MVC 6.1.14 selects a controller's own mapping first. When an
+  // empty constant leaves only a composed prefix we cannot read, omit the route.
+  for (const [onApi, onController, expected] of [
+    ['@Custom', '', []],
+    ['', '@Custom', []],
+    ['@RequestMapping("/api")', '@Custom', []],
+    ['@Custom', '@RequestMapping("/own")', ['/own']],
+    ['@RequestMapping("/api")', '@RequestMapping("/own")', ['/own']],
+    ['@RequestMapping("/api")', '@RequestMapping("")', ['/']],
+    ['@RequestMapping("/api")', '@RequestMapping', ['/']],
+    ['@RequestMapping("/api")', '@RequestMapping({"/v1", "/v2"})', ['/v1', '/v2']],
+    ['', '', ['/']],
+    ['@RequestMapping("/api")', '', ['/api']],
+  ] as const) {
+    it(`folds an empty interface path under ${onApi || 'a plain API'} and ${onController || 'a plain controller'}`, async () => {
+      const files: Record<string, string> = {
+        'src/main/java/example/Api.java': `package example;
+import static example.Paths.EMPTY;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/hidden") @interface Custom {}
+${onApi} interface Api { @GetMapping(EMPTY) void get(); }`,
+        'src/main/java/example/Paths.java':
+          'package example; public class Paths { public static final String EMPTY = ""; }',
+        'src/main/java/example/C.java': `package example;
+import org.springframework.web.bind.annotation.*;
+@RestController ${onController} class C implements Api { public void get() {} }`,
+      };
+      const inputs = Object.entries(files).map(([filePath, src]) => ({
+        filePath,
+        tree: parse(src),
+      }));
+      const types = inputs.flatMap(({ filePath, tree }) => extractSpringTypes(tree, filePath));
+      assert.deepEqual(
+        resolveInheritedSpringRoutes(types, () => '').map((r) => r.path),
+        expected,
+      );
+      const context = await JAVA_HTTP_PLUGIN.prepareRepo!({
+        repoPath: '/repo',
+        files: Object.keys(files),
+        parser: new Parser(),
+        readFile: (file) => files[file] ?? null,
+        parseSource: (_parser, source) => parse(source),
+      });
+      const scan = JAVA_HTTP_PLUGIN.projectScan!;
+      for (const initial of [undefined, context]) {
+        const facts = inputs.map((input) => scan.collect(input, initial));
+        const results = scan.resolve(structuredClone(facts), context);
+        assert.deepEqual(
+          results.flatMap((file) => file.detections.map((d) => d.path)),
+          expected,
+        );
+      }
+    });
+  }
+
   it('folds deferred interface method operands in the declaring file at project resolution', async () => {
     const files: Record<string, string> = {
       'src/main/java/example/Api.java':

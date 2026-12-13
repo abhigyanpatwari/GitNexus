@@ -740,6 +740,8 @@ interface OrderClient {
 `,
     };
     expect(await consumers(files)).toEqual([]);
+    const literal = files[CLIENT].replace('ApiPaths.BASE', '"/mvc"');
+    expect(await consumers({ ...files, [CLIENT]: literal })).toEqual([]);
     // The client path alone provides a known prefix.
     expect(
       await consumers({

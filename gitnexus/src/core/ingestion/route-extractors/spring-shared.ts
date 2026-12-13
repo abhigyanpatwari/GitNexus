@@ -389,6 +389,9 @@ export interface SharedSpringType {
    * published without its prefix is one the application does not serve.
    */
   prefixUnreadable?: boolean;
+  /** An explicit mapping settles the prefix. A composed mapping can hide
+   * it. With neither, an implementing controller defers to its interface. */
+  emptyFoldPrefix?: 'resolved' | 'unresolved';
   implementedInterfaces: string[];
   isController: boolean;
   methods: Array<{
@@ -420,6 +423,7 @@ interface IntermediateRoute {
   method: string;
   path: string;
   ownerPrefix: string;
+  emptyFoldPrefix?: SharedSpringType['emptyFoldPrefix'];
 }
 
 /** A prefix the collector could not read at all: every arm of it is unreadable. */
@@ -438,7 +442,14 @@ function routesByInterfaceMethod(type: SharedSpringType, foldPath?: FoldInherite
     const routes = method.routes.flatMap((route) => {
       const path = route.pathOperands ? foldPath?.(type.filePath, route.pathOperands) : route.path;
       if (path == null) return [];
-      return prefixes.map((ownerPrefix) => ({ method: route.method, path, ownerPrefix }));
+      const emptyFoldPrefix =
+        route.pathOperands && path === '' ? (type.emptyFoldPrefix ?? 'resolved') : undefined;
+      return prefixes.map((ownerPrefix) => ({
+        method: route.method,
+        path,
+        ownerPrefix,
+        emptyFoldPrefix,
+      }));
     });
     if (routes.length > 0) methodMap.set(method.name, routes);
   }
@@ -465,21 +476,30 @@ function indexInterfaceRoutes(types: readonly SharedSpringType[], foldPath?: Fol
 }
 
 function inheritedRoutesForMethod(
-  interfaces: readonly string[],
+  controller: SharedSpringType,
   methodName: string,
   controllerPrefixes: readonly string[],
   interfaceRoutes: ReturnType<typeof indexInterfaceRoutes>,
 ) {
-  return interfaces.flatMap((iface) => {
+  return controller.implementedInterfaces.flatMap((iface) => {
     const routeMap = interfaceRoutes.get(iface);
     if (!routeMap) return [];
     const routes = routeMap.get(methodName) ?? [];
-    return routes.flatMap((route) =>
-      controllerPrefixes.map((controllerPrefix) => ({
+    return routes.flatMap((route) => {
+      if (
+        route.emptyFoldPrefix &&
+        (controller.emptyFoldPrefix ?? route.emptyFoldPrefix) === 'unresolved'
+      )
+        return [];
+      // With an empty method constant Spring uses the controller's own
+      // mapping, even an explicit root, ahead of the interface mapping.
+      const ownerPrefix =
+        route.emptyFoldPrefix && controller.emptyFoldPrefix === 'resolved' ? '' : route.ownerPrefix;
+      return controllerPrefixes.map((controllerPrefix) => ({
         method: route.method,
-        path: joinInheritedSpringPath(controllerPrefix, route.path, route.ownerPrefix),
-      })),
-    );
+        path: joinInheritedSpringPath(controllerPrefix, route.path, ownerPrefix),
+      }));
+    });
   });
 }
 
@@ -495,7 +515,7 @@ function inheritedControllerRoutes(
   for (const method of type.methods) {
     if (method.routes.length > 0) continue; // own @*Mapping → already a provider
     const inherited = inheritedRoutesForMethod(
-      type.implementedInterfaces,
+      type,
       method.name,
       controllerPrefixes,
       interfaceRoutes,

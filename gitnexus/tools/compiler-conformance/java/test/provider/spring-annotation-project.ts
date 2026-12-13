@@ -63,8 +63,13 @@ import vendor.WinGetMapping
 @RestController class VendorApi {
   @WinGetMapping("/vendor") fun keep() {}
 }`,
-  [java + 'custom/WinGetMapping.java']:
-    'package custom; import java.lang.annotation.Retention; import java.lang.annotation.RetentionPolicy; @Retention(RetentionPolicy.RUNTIME) public @interface WinGetMapping { String value(); }',
+  [java + 'custom/WinGetMapping.java']: `package custom;
+import static fields.Values.Base;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+@SuppressWarnings("unused")
+@Retention(RetentionPolicy.RUNTIME)
+public @interface WinGetMapping { String value(); }`,
   [java + 'uses/Vendor.java']:
     `package uses; import org.springframework.web.bind.annotation.RestController; import custom.WinGetMapping; @RestController class Vendor { @WinGetMapping("/foreign-vendor") public String run() { return ""; } }`,
 
@@ -202,6 +207,15 @@ import ${web}.*;
     'package isolated; public @interface GetMapping { String value(); }',
   [java + 'constants/ApiPaths.java']: `package constants;
 public class ApiPaths { public static final String ROOT="/fixed", EMPTY=""; }`,
+  [java + 'inherit/Composed.java']: `package inherit; import constants.ApiPaths; import ${web}.*;
+@RequestMapping("/hidden") @interface Composed {}
+@Composed interface CustomApi { @GetMapping(ApiPaths.EMPTY) void load(); }
+@RestController class FromApi implements CustomApi { public void load() {} }
+interface PlainApi { @GetMapping(ApiPaths.EMPTY) void list(); }
+@RestController @Composed class FromController implements PlainApi { public void list() {} }
+@RestController @RequestMapping("/explicit-owner") class OwnMapping implements CustomApi {
+  public void load() {}
+}`,
   [java + 'inherit/Routes.java']: `package inherit; import constants.ApiPaths; import ${web}.*;
 public interface Routes {
   @GetMapping(path={ApiPaths.ROOT,"/literal",java.util.jar.JarFile.MANIFEST_NAME}) String get();
@@ -302,15 +316,13 @@ class Org {
 }
 class Empty`,
   [kt + 'consumers/Masked.kt']: `package consumers
-import ${web}.RestController
 import other.Org as org
-@RestController class Masked {
+@${web}.RestController class Masked {
   @${web}.GetMapping("/masked-package") fun fake() {}
 }`,
   [kt + 'consumers/Fallback.kt']: `package consumers
-import ${web}.RestController
 import other.Empty as org
-@RestController class Fallback {
+@${web}.RestController class Fallback {
   @${web}.GetMapping("/fallback-package") fun real() {}
 }`,
   [kt + 'app/Wildcard.kt']: `package app
@@ -355,6 +367,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/comment',
     '/currency-control',
     '/explicit',
+    '/explicit-owner',
     '/field',
     '/field-control',
     '/import-control',
@@ -429,6 +442,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/wild-field', java + 'wild/Values.java'],
       ['/wild-independent', java + 'wild/Foreign.java'],
       ['/explicit', java + 'sibling/Explicit.java'],
+      ['/explicit-owner', java + 'inherit/Composed.java'],
       ['/field', java + 'app/JavaApi.java'],
       ['/field-control', java + 'holders/Child.java'],
       ['/isolated', java + 'isolated/Api.java'],

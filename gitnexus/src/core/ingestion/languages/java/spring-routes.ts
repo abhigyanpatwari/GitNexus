@@ -359,7 +359,7 @@ export function extractSpringTypes(
       hasSpringAnnotation(typeNode, CONTROLLER_ANNOTATIONS, bind) &&
       ownerServes(typeNode, mappingOf);
     const classMethods = typeRequestMethods(typeNode, bind);
-    const prefix = mappingOf(typeNode).prefix;
+    const { prefix, emptyFoldPrefix } = mappingOf(typeNode);
 
     const methods = directMethods(typeNode)
       .map((methodNode) => {
@@ -383,6 +383,7 @@ export function extractSpringTypes(
       kind,
       name,
       classPrefixes: prefix?.paths ?? [],
+      ...(emptyFoldPrefix && { emptyFoldPrefix }),
       ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? implementedInterfaceNames(typeNode) : [],
       isController,

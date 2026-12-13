@@ -270,10 +270,10 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const client = annotations.find((ann) => isNamed(ann, 'FeignClient', bind));
   const prefix = mvc && readMemberPrefixes(mvc, false);
   const clientPrefix = client && readMemberPrefixes(client, true);
-  const indirect =
+  const inheritsPrefix =
     owner.childForFieldName('superclass') ||
-    owner.childForFieldName('interfaces') ||
     owner.namedChildren.some((node) => node.type === 'extends_interfaces');
+  const indirect = inheritsPrefix || owner.childForFieldName('interfaces');
   const isController = annotations.some(
     (ann) => CONTROLLER_ANNOTATIONS.has(annotationName(ann)) && bind(ann) !== 'foreign',
   );
@@ -285,15 +285,21 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
       !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign') &&
       !(isController && bind.isNonMapping?.(ann)),
   );
+  const direct = mvc !== undefined && bind(mvc) === 'spring';
+  // The project pass knows the interface that supplied the route. A plain
+  // implementing controller can therefore use that interface's prefix.
+  let emptyFoldPrefix: 'resolved' | 'unresolved' | undefined;
+  if (direct) emptyFoldPrefix = 'resolved';
+  else if (mayBeComposed || (!mvc && inheritsPrefix)) emptyFoldPrefix = 'unresolved';
   return {
     prefix,
     clientPrefix,
+    emptyFoldPrefix,
     isController,
     isFeign: client !== undefined,
     rejectedClient: !!client && !!mvc,
     // Spring chooses a direct RequestMapping ahead of meta-annotations on the same type.
-    permitsEmptyFold:
-      (mvc !== undefined && bind(mvc) === 'spring') || (!mayBeComposed && (!!mvc || !indirect)),
+    permitsEmptyFold: direct || (!mayBeComposed && (!!mvc || !indirect)),
   };
 }
 

@@ -766,30 +766,18 @@ function fileRouteConstants(
   };
 }
 
-function inheritedMethodRoute(
-  filePath: string,
-  route: MethodRouteAnnotation,
-  getConstants: () => RepoConstants | undefined,
-): SharedSpringType['methods'][number]['routes'][number] {
-  const method = route.httpMethod;
-  if (!route.pathOperands) return { method, path: route.rawPath };
-  const constants = getConstants();
-  const path = constants && foldJavaOperands(filePath, route.pathOperands, constants);
-  return path == null ? { method, pathOperands: route.pathOperands } : { method, path };
-}
-
-function routesForInheritance(
-  filePath: string,
-  scan: RouteAnnotationScan,
-  getConstants: () => RepoConstants | undefined,
-) {
+function routesForInheritance(scan: RouteAnnotationScan) {
   const routesByMethodId = new Map<number, SharedSpringType['methods'][number]['routes']>();
   for (const route of scan.methodRoutes) {
-    // The inheritance pass cannot fold a class prefix against repository constants.
-    const owner = findEnclosingClass(route.methodNode);
-    if (owner && scan.mappingFor(owner).prefix?.paths.length === 0) continue;
     const routes = routesByMethodId.get(route.methodNode.id) ?? [];
-    routes.push(inheritedMethodRoute(filePath, route, getConstants));
+    // Fold in the project pass so an empty constant remains distinguishable
+    // from a literal path until both owners' mappings are available.
+    const method = route.httpMethod;
+    routes.push(
+      route.pathOperands
+        ? { method, pathOperands: route.pathOperands }
+        : { method, path: route.rawPath },
+    );
     routesByMethodId.set(route.methodNode.id, routes);
   }
   return routesByMethodId;
@@ -801,9 +789,8 @@ function collectSpringTypes(
   context?: unknown,
 ): SharedSpringType[] {
   const scan = scanRouteAnnotations(tree, annotationLookup(tree, filePath, context));
-  const getConstants = fileRouteConstants(tree, filePath, context as JavaRouteContext | undefined);
   const { bind, mappingFor } = scan;
-  const routesByMethodId = routesForInheritance(filePath, scan, getConstants);
+  const routesByMethodId = routesForInheritance(scan);
   const out: SharedSpringType[] = [];
 
   for (const match of runCompiledPatterns(SPRING_TYPE_DECLARATION_PATTERNS, tree)) {
@@ -811,7 +798,7 @@ function collectSpringTypes(
     const typeNameNode = match.captures.type_name;
     if (!typeNode || !typeNameNode) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
-    const prefix = mappingFor(typeNode).prefix;
+    const { prefix, emptyFoldPrefix } = mappingFor(typeNode);
     const methods = collectDirectMethods(typeNode)
       .map((methodNode) => ({
         name: getNodeName(methodNode),
@@ -824,6 +811,7 @@ function collectSpringTypes(
       kind,
       name: declaredName(typeNode) ?? typeNameNode.text,
       classPrefixes: prefix?.paths ?? [],
+      ...(emptyFoldPrefix && { emptyFoldPrefix }),
       ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? collectImplementedInterfaces(typeNode) : [],
       isController:
@@ -849,8 +837,10 @@ interface JavaInheritanceFacts {
 const JAVA_PROJECT_SCAN: HttpProjectScan<JavaInheritanceFacts> = {
   collect({ filePath, tree }, context) {
     const types = collectSpringTypes(filePath, tree, context);
-    const deferred = types.some((type) =>
-      type.methods.some((method) => method.routes.some((route) => route.pathOperands)),
+    const deferred = types.some(
+      (type) =>
+        type.kind === 'interface' &&
+        type.methods.some((method) => method.routes.some((route) => route.pathOperands)),
     );
     // Import-only interfaces are absent from prepareRepo's constant-definition index.
     // Keep their imports while the tree is live so resolution can fold in the declaring scope.
