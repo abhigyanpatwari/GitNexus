@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { it, type TestContext } from 'node:test';
 import v8 from 'node:v8';
-import { runPipelineFromRepo } from '../../../../src/core/ingestion/pipeline.js';
-import { TransitionalScopeTree } from '../../../../src/storage/scope-index-store.js';
+import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
+import { TransitionalScopeTree } from '../../../../dist/storage/scope-index-store.js';
 import { graphIdentity } from '../../../../test/helpers/graph-identity.js';
 import { cdgSourcedInHazardFunction, graphDigest } from '../../../../test/helpers/pdg-graph.js';
 

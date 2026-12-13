@@ -13,8 +13,10 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { decode } from '@jridgewell/sourcemap-codec';
 import { load } from 'js-yaml';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { rewriteSharedImports } from '../../scripts/rewrite-shared-imports.js';
 
 const root = path.resolve(__dirname, '../../..');
 const script = path.join(root, '.github/scripts/changed-coverage.cjs');
@@ -128,6 +130,150 @@ it('omits conformance coverage for compiled files whose imports were rewritten a
   expect(result.stderr).toBe('');
   expect(result.status).toBe(0);
   expect(readFileSync(path.join(cwd, 'gitnexus/source-coverage.json'), 'utf8')).toBe('{}\n');
+});
+
+it('preserves declaration map coordinates after rewriting a shared import', () => {
+  const declaration = "export type { Fixture } from 'gitnexus-shared';";
+  write('fixture.ts', declaration);
+  write('shared.d.ts', "declare module 'gitnexus-shared' { export interface Fixture {} }");
+  write(
+    'tsconfig.json',
+    JSON.stringify({
+      compilerOptions: {
+        declaration: true,
+        declarationMap: true,
+        emitDeclarationOnly: true,
+        outDir: 'dist',
+        types: [],
+      },
+      files: ['fixture.ts', 'shared.d.ts'],
+    }),
+  );
+  const tsc = path.join(root, 'gitnexus/node_modules/typescript/lib/tsc.js');
+  execFileSync(process.execPath, [tsc, '-p', 'tsconfig.json'], { cwd });
+  const file = path.join(cwd, 'dist/fixture.d.ts');
+  const target = './_shared/index.js';
+  rewriteSharedImports(file, target, true);
+  const emitted = readFileSync(file, 'utf8').split('\n')[0];
+  expect(emitted).toBe(declaration.replace('gitnexus-shared', target));
+  const map = JSON.parse(readFileSync(file + '.map', 'utf8'));
+  expect(decode(map.mappings)[0].at(-1)).toEqual([emitted.length, 0, 0, declaration.length]);
+});
+
+it('maps the standalone and bundled worker branches following a rewritten import', async () => {
+  const { buildSync, transformSync } = await import('esbuild');
+  const body =
+    "export const pick = async (side: number) => (await import('gitnexus-shared')).n + (side === 1 ? 10 : 11) + (side === 2 ? 20 : 21) + (side === 3 ? 30 : 31);";
+  const sourceFile = 'src/lib/branches.ts';
+  write('gitnexus/' + sourceFile, body);
+  write('gitnexus/package.json', '{"type":"module"}');
+  commit('add the TypeScript source');
+  const project = path.join(realpathSync(cwd), 'gitnexus');
+  const compiled = 'dist/lib/branches.js';
+  const emitted = transformSync(body, {
+    sourcefile: '../../' + sourceFile,
+    loader: 'ts',
+    target: 'esnext',
+    format: 'esm',
+    sourcemap: 'external',
+    minifyWhitespace: true,
+  });
+  write('gitnexus/' + compiled, emitted.code + '//# sourceMappingURL=branches.js.map\n');
+  write('gitnexus/' + compiled + '.map', emitted.map);
+  const sharedSource = 'export const n: number = 1;';
+  write('gitnexus-shared/src/index.ts', sharedSource);
+  const shared = transformSync(sharedSource, {
+    sourcefile: '../src/index.ts',
+    loader: 'ts',
+    format: 'esm',
+    sourcemap: 'external',
+  });
+  write('gitnexus-shared/dist/index.js', shared.code + '//# sourceMappingURL=index.js.map\n');
+  write('gitnexus-shared/dist/index.js.map', shared.map);
+  cpSync(path.join(cwd, 'gitnexus-shared/dist'), path.join(project, 'dist/_shared'), {
+    recursive: true,
+  });
+  const rewriteScript = pathToFileURL(
+    path.join(root, 'gitnexus/scripts/rewrite-shared-imports.js'),
+  );
+  const invoke = (program: string, extraEnv = {}) =>
+    execFileSync(process.execPath, ['--input-type=module', '--eval', program], {
+      cwd: project,
+      env: { ...env, ...extraEnv },
+    });
+  invoke(`import { relocateSharedSourceMap, rewriteSharedImports } from ${JSON.stringify(rewriteScript.href)};
+    relocateSharedSourceMap('../gitnexus-shared/dist/index.js.map', 'dist/_shared/index.js.map');
+    rewriteSharedImports(${JSON.stringify(path.join(project, compiled))}, '../_shared/index.js', true);`);
+  write('gitnexus/dist/worker.mjs', "import { pick } from './lib/branches.js'; await pick(2);");
+  const bundled = 'dist/core/ingestion/workers/parse-worker.bundled.js';
+  buildSync({
+    absWorkingDir: project,
+    entryPoints: ['dist/worker.mjs'],
+    outfile: bundled,
+    format: 'esm',
+    platform: 'node',
+    bundle: true,
+    sourcemap: 'linked',
+  });
+  const workerMap = JSON.parse(readFileSync(path.join(project, bundled + '.map'), 'utf8'));
+  const sources = workerMap.sources.map((name: string) =>
+    path.resolve(project, path.dirname(bundled), name),
+  );
+  expect(sources).toContain(path.resolve(project, '../gitnexus-shared/src/index.ts'));
+  const runWorker = (entry: string, raw: string) =>
+    invoke(
+      `import { Worker } from 'node:worker_threads';
+     import { pick } from './${compiled}';
+     await pick(1);
+     new Worker(new URL('./${entry}', import.meta.url), { execArgv: [] });`,
+      { NODE_V8_COVERAGE: path.join(project, raw) },
+    );
+  const produce = (raw: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        path.join(root, 'gitnexus/tools/compiler-conformance/report-source-coverage.mjs'),
+        raw,
+        'source.json',
+        '--require-bundled-worker',
+      ],
+      { cwd: project, env, encoding: 'utf8' },
+    );
+  runWorker('dist/worker.mjs', 'unbundled');
+  expect(produce('unbundled')).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('No worker thread executed'),
+  });
+  runWorker(bundled, 'raw');
+  expect(produce('raw')).toMatchObject({
+    status: 0,
+    stdout: expect.stringContaining('parse-worker.bundled.js'),
+  });
+  const result = JSON.parse(readFileSync(path.join(project, 'source.json'), 'utf8'))[sourceFile];
+  const outcomes = new Map<number, boolean>();
+  for (const [id, branch] of Object.entries(result.branchMap)) {
+    const { locations } = branch as { locations: { start: { column: number } }[] };
+    locations.forEach(({ start }, index) => {
+      outcomes.set(start.column, outcomes.get(start.column) || result.b[id][index] > 0);
+    });
+  }
+  expect(outcomes.get(body.indexOf('10'))).toBe(true);
+  expect(outcomes.get(body.indexOf('20'))).toBe(true);
+  expect(outcomes.get(body.indexOf('30'))).toBe(false);
+  const fallback = 'dist/core/ingestion/workers/parse-worker.js';
+  write('gitnexus/' + fallback, "import '../../../worker.mjs';");
+  runWorker(bundled, 'mixed');
+  runWorker(fallback, 'mixed');
+  expect(produce('mixed')).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('Worker thread executed an unbundled parse worker'),
+  });
+  const modulePath = path.join(project, compiled);
+  writeFileSync(modulePath, '// shifted generated offsets\n' + readFileSync(modulePath, 'utf8'));
+  expect(produce('raw')).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('Stale packaged import source map'),
+  });
 });
 
 it('credits conformance coverage only for lines and uniquely matched Vitest branch outcomes', () => {

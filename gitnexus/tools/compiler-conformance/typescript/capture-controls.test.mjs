@@ -1,3 +1,4 @@
+import { bundledParseWorker } from '../bundled-worker.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compareCodeUnits } from '../compare.mjs';
@@ -74,10 +75,7 @@ const cases = [
 ];
 
 test('CommonJS export writes agree between main-thread and worker parsing', async () => {
-  const pool = createWorkerPool(
-    new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url),
-    1,
-  );
+  const pool = createWorkerPool(bundledParseWorker, 1);
   try {
     const output = await pool.dispatch(cases.map(({ path, content }) => ({ path, content })));
     const files = output.flatMap((result) => result.parsedFiles);

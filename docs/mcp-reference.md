@@ -314,6 +314,8 @@ changed_symbols: [validateUser, AuthService, ...]
 affected_processes: [LoginFlow, RegistrationFlow, ...]
 ```
 
+When a changed symbol is a registered HTTP handler or its direct callee, `affected_route_consumers` lists matching requests. Each entry identifies the route, HTTP method, handler, changed symbol, requesting file and immediate caller files. Reindex to discover new routes and callers, including Go Kratos registrations and WeChat Mini Programs. A failed lookup sets `partial`. A shortened list sets `truncated`.
+
 ### Rename (Graph and Semantic Layer)
 
 ```js

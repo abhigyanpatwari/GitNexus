@@ -5,14 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createKnowledgeGraph } from '../../../../src/core/graph/graph.js';
-import { runChunkedParseAndResolve } from '../../../../src/core/ingestion/pipeline-phases/parse-impl.js';
-import { runtimeParseIdentity } from '../../../../test/helpers/runtime-parse-identity.js';
-import { type ParseCache } from '../../../../src/storage/parse-cache.js';
+import { createKnowledgeGraph } from '../../../../dist/core/graph/graph.js';
+import { runChunkedParseAndResolve } from '../../../../dist/core/ingestion/pipeline-phases/parse-impl.js';
+import { runtimeParseIdentity } from '../../bundled-worker.mjs';
+import { type ParseCache } from '../../../../dist/storage/parse-cache.js';
 import {
   getDurableParsedFileDir,
   pruneAndSaveDurableParsedFileStore,
-} from '../../../../src/storage/parsedfile-store.js';
+} from '../../../../dist/storage/parsedfile-store.js';
 
 const API_PATHS = `package com.example.common;
 
@@ -106,10 +106,6 @@ async function runPipeline(
     {
       workerPoolSize: 1,
       parseCache: cache,
-      workerUrlForTest: new URL(
-        '../../../../dist/core/ingestion/workers/parse-worker.js',
-        import.meta.url,
-      ),
     },
   );
 }
@@ -180,7 +176,8 @@ describe('#2980 provider-hook constant harvest — real pipeline (cold + warm)',
       // durable store cannot replay the chunk and silently falls back to the
       // workers — which is what this test used to do while still passing.
       const run1 = await runPipeline(cache, files);
-      const { saveParseCache, pruneCache } = await import('../../../../src/storage/parse-cache.js');
+      const { saveParseCache, pruneCache } =
+        await import('../../../../dist/storage/parse-cache.js');
       pruneCache(cache, cache.usedKeys);
       const savedKeys = await saveParseCache(storageDir, cache);
       assert.ok(savedKeys.length > 0);
@@ -192,7 +189,7 @@ describe('#2980 provider-hook constant harvest — real pipeline (cold + warm)',
 
       // Run #2 — warm: every chunk is a cache HIT, no worker spawn, the cached
       // ParseWorkerResult (moduleConstants included) is replayed from disk.
-      const { loadParseCache } = await import('../../../../src/storage/parse-cache.js');
+      const { loadParseCache } = await import('../../../../dist/storage/parse-cache.js');
       const warm = await loadParseCache(storageDir, identity, storageDir);
       assert.deepEqual(warm.onDiskKeys, new Set(savedKeys));
       const run2 = await runPipeline(warm, files);
