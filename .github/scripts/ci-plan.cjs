@@ -32,6 +32,7 @@ const conformanceFixtureRoots = [
   'lang-resolution/spring-conditional-app/',
   'lang-resolution/spring-constructor-bean-lookup/',
   'lang-resolution/vue-basic/',
+  'mini-repo/src/',
   'nullable-reference-heritage/',
   'vue-scope/',
 ];

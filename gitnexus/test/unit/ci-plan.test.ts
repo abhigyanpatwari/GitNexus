@@ -132,6 +132,7 @@ it.each([
     ['gitnexus/test/fixtures/lang-resolution/vue-basic/types.ts'],
     ['quality', 'cli', 'conformance'],
   ],
+  [['gitnexus/test/fixtures/mini-repo/src/index.ts'], ['quality', 'cli', 'conformance', 'browser']],
   [
     ['gitnexus/test/fixtures/vue-scope/vue-cross-file/src/models.ts'],
     ['quality', 'cli', 'conformance'],
