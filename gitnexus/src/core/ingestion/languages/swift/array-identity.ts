@@ -477,10 +477,46 @@ function wrapperDisplaced(
   );
 }
 
-function refineScope(scope: Scope, refineBinding: (ref: TypeRef) => TypeRef): Scope {
+interface BindingLookup {
+  standardWrapper(ref: TypeRef, head: string): boolean;
+  refineArray(ref: TypeRef, array: SwiftArraySpelling, projection: boolean): TypeRef;
+}
+
+// A written Optional<T> can shadow an outer array just as T? does. Only
+// reduce it to the usual receiver name after excluding workspace wrappers.
+function optionalValue(ref: TypeRef, written: string, lookup: BindingLookup): TypeRef {
+  const unwrapped = ref.rawName === UNRESOLVED_SWIFT_INDEX;
+  if (!unwrapped && ref.rawName !== 'Optional') return ref;
+  const value = swiftOptionalSpelling(written);
+  const head = value?.optionalHead;
+  if (!head || !/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
+  if (!lookup.standardWrapper(ref, head)) return ref;
+  return {
+    ...ref,
+    rawName: value.wrapped,
+    declaredSpelling: unwrapped ? value.wrapped : value.wrapped + '?',
+  };
+}
+
+function refineBinding(ref: TypeRef, lookup: BindingLookup): TypeRef {
+  const written = ref.declaredSpelling;
+  if (!written) return ref;
+  if (ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element')) {
+    const container = written.slice(0, -'.Element'.length);
+    const array = swiftArraySpelling(container);
+    if (array) return lookup.refineArray(ref, array, true);
+    const sequence = swiftSequenceElement(container);
+    if (!sequence || !lookup.standardWrapper(ref, sequence.head)) return ref;
+    return { ...ref, rawName: sequence.element, declaredSpelling: sequence.element };
+  }
+  const array = swiftIndexedArraySpelling(written);
+  return array ? lookup.refineArray(ref, array, false) : optionalValue(ref, written, lookup);
+}
+
+function refineScope(scope: Scope, lookup: BindingLookup): Scope {
   let bindings: Map<string, TypeRef> | undefined;
   for (const [name, ref] of scope.typeBindings) {
-    const updated = refineBinding(ref);
+    const updated = refineBinding(ref, lookup);
     if (updated === ref) continue;
     bindings ??= new Map(scope.typeBindings);
     bindings.set(name, updated);
@@ -625,37 +661,6 @@ export function qualifySwiftArrayBindings(
       );
     }
 
-    // A written Optional<T> can shadow an outer array just as T? does. Only
-    // reduce it to the usual receiver name after excluding workspace wrappers.
-    function optionalValue(ref: TypeRef, written: string): TypeRef {
-      const unwrapped = ref.rawName === UNRESOLVED_SWIFT_INDEX;
-      if (!unwrapped && ref.rawName !== 'Optional') return ref;
-      const value = swiftOptionalSpelling(written);
-      const head = value?.optionalHead;
-      if (!head || !/^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u.test(value.wrapped)) return ref;
-      if (!standardWrapper(ref, head)) return ref;
-      return {
-        ...ref,
-        rawName: value.wrapped,
-        declaredSpelling: unwrapped ? value.wrapped : value.wrapped + '?',
-      };
-    }
-
-    function refineBinding(ref: TypeRef): TypeRef {
-      const written = ref.declaredSpelling;
-      if (!written) return ref;
-      if (ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element')) {
-        const container = written.slice(0, -'.Element'.length);
-        const array = swiftArraySpelling(container);
-        if (array) return refineArray(ref, array, true);
-        const sequence = swiftSequenceElement(container);
-        if (!sequence || !standardWrapper(ref, sequence.head)) return ref;
-        return { ...ref, rawName: sequence.element, declaredSpelling: sequence.element };
-      }
-      const array = swiftIndexedArraySpelling(written);
-      return array ? refineArray(ref, array, false) : optionalValue(ref, written);
-    }
-
     function refineArray(ref: TypeRef, array: SwiftArraySpelling, projection: boolean): TypeRef {
       if (!array.arrayHead && !array.optionalHead) return ref;
       const wrapper = array.optionalHead;
@@ -686,7 +691,8 @@ export function qualifySwiftArrayBindings(
       return updated;
     }
 
-    const scopes = file.scopes.map((scope) => refineScope(scope, refineBinding));
+    const lookup: BindingLookup = { standardWrapper, refineArray };
+    const scopes = file.scopes.map((scope) => refineScope(scope, lookup));
     if (scopes.some((scope, index) => scope !== file.scopes[index])) {
       const referenceSites = resolveNominalOptionalIndices(file, scopes, nominalOptionals);
       parsedFiles[i] = { ...file, scopes, referenceSites };
