@@ -677,6 +677,24 @@ describe('C++ pointer parameter — declared spelling', () => {
     });
   });
 
+  it('preserves cv qualifiers on qualified types without changing their lookup names', () => {
+    const bindings = bindingsFor(`
+      namespace ns { struct Index {}; }
+      struct Record { const ns::Index field; };
+      void f(const ns::Index& a, ns::Index const b, volatile ns::Index& c, ns::Index d) {
+        const ns::Index item;
+      }
+    `);
+    expect(bindings).toMatchObject({
+      a: { raw: 'ns::Index', spelling: 'const ns::Index' },
+      b: { raw: 'ns::Index', spelling: 'const ns::Index' },
+      c: { raw: 'ns::Index', spelling: 'volatile ns::Index' },
+      d: { raw: 'ns::Index', spelling: undefined },
+      field: { raw: 'ns::Index', spelling: 'const ns::Index' },
+      item: { raw: 'ns::Index', spelling: 'const ns::Index' },
+    });
+  });
+
   it('preserves pointee constness and keeps references and indirect declarators distinct', () => {
     // The pointer map uses the same qualification that g++ reports for decltype(ro).
     const bindings = bindingsFor(

@@ -37,10 +37,10 @@
   },
   {
     "project": "csharp-rejections",
-    "families": ["Stamp", "Read", "Inspect"],
-    "sites": 4,
+    "families": ["Stamp", "Read", "Inspect", "Numeric"],
+    "sites": 5,
     "edges": 0,
-    "diagnostics": ["CS1503", "CS1739", "CS0121", "CS0121"]
+    "diagnostics": ["CS1503", "CS1739", "CS0121", "CS0121", "CS0121"]
   },
   {
     "project": "csharp-index-members",
@@ -183,9 +183,9 @@
   {
     "project": "csharp-constructed-fields",
     "families": ["Pick"],
-    "sites": 3,
-    "edges": 2,
-    "diagnostics": ["CS1503"]
+    "sites": 8,
+    "edges": 6,
+    "diagnostics": ["CS1503", "CS1503"]
   },
   {
     "project": "csharp-real-integral-casts",

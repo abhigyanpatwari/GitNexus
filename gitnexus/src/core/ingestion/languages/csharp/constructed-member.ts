@@ -2,6 +2,7 @@ import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
+import { frameworkArgumentType } from './array-conversions.js';
 import { constructedReceiverAt, type ConstructedReceiver } from './constructed-receiver.js';
 import { matchExtensionArguments, type Fit } from './extension-applicability.js';
 import {
@@ -78,9 +79,10 @@ function knownTypeArgument(
 ): KnownTypeArgument | undefined {
   const nullable = raw.endsWith('?');
   const type = nullable ? raw.slice(0, -1) : raw;
-  if (type === 'void') return undefined;
-  if (type === 'object' || type === 'string') return { identity: type, kind: 'reference' };
-  if (isCsharpReservedTypeKeyword(type)) return valueArgument(type, nullable);
+  const keyword = frameworkArgumentType(type, scope, scopes);
+  if (keyword === 'void') return undefined;
+  if (keyword === 'object' || keyword === 'string') return { identity: keyword, kind: 'reference' };
+  if (keyword && isCsharpReservedTypeKeyword(keyword)) return valueArgument(keyword, nullable);
   return sourceTypeArgument(type, nullable, scope, scopes);
 }
 
@@ -265,8 +267,10 @@ export function constructedParameterFit(
   const input = args[0];
   const source = input.variable && findReceiverTypeBinding(caller, input.variable, scopes);
   const actualScope = source ? source.declaredAtScope : caller;
-  if (index >= 0 && isCsharpReservedTypeKeyword(type))
-    return matchExtensionArguments(args, [{ ...formal, type }], {
+  // Canonicalize in the receiver's scope so qualified and aliased framework
+  // types get the same conversions as keywords, including boxing to object.
+  if (index >= 0 && isCsharpReservedTypeKeyword(target.identity.replace(/\?$/u, '')))
+    return matchExtensionArguments(args, [{ ...formal, type: target.identity }], {
       caller: actualScope,
       declaration,
       scopes,

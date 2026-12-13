@@ -252,6 +252,8 @@ function cppTypeParameterCapture(node: SyntaxNode, source: string, existing?: Ca
   return { ...capture, text: capture.text.slice(0, equals.startIndex - node.startIndex) + '>' };
 }
 
+const objectTypes = new Set(['type_identifier', 'qualified_identifier', 'template_type']);
+
 /** Object cv-qualifiers sit beside the type node. Keep them for overload
  * resolution without qualifying the name used by ordinary class lookup. */
 function preserveCppObjectQualifiers(
@@ -259,7 +261,7 @@ function preserveCppObjectQualifiers(
   type: SyntaxNode | undefined,
   pointerChain: boolean,
 ): void {
-  if (!type?.parent || (!pointerChain && type.type !== 'type_identifier')) return;
+  if (!type?.parent || (!pointerChain && !objectTypes.has(type.type))) return;
   const declaration = type.parent;
   if (declaration.childForFieldName('type')?.id !== type.id) return;
   const cv = declaration.namedChildren

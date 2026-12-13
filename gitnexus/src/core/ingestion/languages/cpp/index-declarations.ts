@@ -1,11 +1,13 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { resolveQualifiedClassSpelling } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
 import { hasExplicitSpecifier } from './explicit-specifier.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import { cppQualifiedTypeLookupSpelling } from './using-bindings.js';
 
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
   'field_declaration',
@@ -40,10 +42,8 @@ export interface CppIndexDeclaration {
 }
 
 const byFile = new Map<string, CppIndexDeclaration[]>();
-const byWorkspace = new WeakMap<
-  ScopeResolutionIndexes,
-  Map<string, { file: string; fact: CppIndexDeclaration }[]>
->();
+type IndexSite = { file: string; fact: CppIndexDeclaration };
+const byWorkspace = new WeakMap<ScopeResolutionIndexes, Map<string, IndexSite[]>>();
 
 export function resetCppIndexDeclarations(file: string): void {
   byFile.delete(file);
@@ -249,15 +249,20 @@ function scalarVariable(nodes: Record<string, SyntaxNode>): CppIndexDeclaration 
 }
 
 function indexDeclaration(node: SyntaxNode): CppIndexDeclaration | undefined {
-  const name = node.childForFieldName('name')?.text;
-  if (!name) return;
+  const id = node.childForFieldName('name');
+  if (!id) return;
+  const name = id.text;
   if (node.type === 'enum_specifier') {
     const scoped = node.children.some((c) => c.type === 'class' || c.type === 'struct');
+    // An elaborated use such as `enum Mode key` can name a scoped enum.
+    // A real opaque declaration of an unscoped enum specifies its base.
+    if (!scoped && !node.childForFieldName('base') && !node.childForFieldName('body')) return;
     return { name, kind: scoped ? 'scoped-enum' : 'enum' };
   }
   if (name.includes('<'))
     return { name: name.split('<', 1)[0].split('::').at(-1), kind: 'specialization' };
-  return classDeclaration(node, name);
+  const fact = classDeclaration(node, name);
+  if (fact) return { ...fact, line: id.startPosition.row + 1, column: id.startPosition.column };
 }
 
 export function recordCppIndexDeclaration(nodes: Record<string, SyntaxNode>, file: string): void {
@@ -315,6 +320,25 @@ function hasConversionAccess(name: string, via: Route): boolean {
   return false;
 }
 
+/** Opaque enum declarations and their definitions supply the same evidence.
+ * Scope lookup must reach a recorded declaration and all kinds must agree. */
+function visibleIndexType(sites: readonly IndexSite[], via: Route): boolean {
+  const { fact } = sites[0];
+  const enumeration = fact.kind === 'enum' || fact.kind === 'scoped-enum';
+  if (sites.length > 1 && (!enumeration || sites.some((site) => site.fact.kind !== fact.kind)))
+    return false;
+  const matches = (def: SymbolDefinition) =>
+    (enumeration ? def.type === 'Enum' : def.type === 'Class' || def.type === 'Struct') &&
+    def.qualifiedName?.split('.').at(-1) === fact.name &&
+    sites.some((site) => site.file === def.filePath);
+  return (
+    via.hasDeclaration?.(
+      fact.name,
+      (claim) => claim.bindings.length > 0 && claim.bindings.every(({ def }) => matches(def)),
+    ) === true
+  );
+}
+
 export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclaration | undefined {
   const indexes = via.declarationContext?.indexes;
   const sites =
@@ -323,20 +347,8 @@ export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclarati
       .get(indexes)
       ?.get(name)
       ?.filter(({ fact }) => fact.kind !== 'variable');
-  if (sites?.length !== 1) return;
-  const { file, fact } = sites[0];
-  const visible = via.hasDeclaration?.(
-    name,
-    (claim) =>
-      claim.bindings.length > 0 &&
-      claim.bindings.every(
-        ({ def }) =>
-          def.filePath === file &&
-          (def.type === 'Class' || def.type === 'Struct' || def.type === 'Enum') &&
-          def.qualifiedName?.split('.').at(-1) === name,
-      ),
-  );
-  if (!visible) return;
+  if (!sites?.length || !visibleIndexType(sites, via)) return;
+  const { fact } = sites[0];
   if (!fact.memberConversions || !hasConversionAccess(name, via)) return fact;
   // Members can see both private and public operators. A public pointer
   // operator alone cannot rule out a private arithmetic conversion here.
@@ -349,10 +361,43 @@ export function cppIndexDeclaration(name: string, via: Route): CppIndexDeclarati
   };
 }
 
+/** Match a qualified container at its declaration. A class with the same
+ * short name in another namespace must not supply the subscript. */
+export function cppIndexContainer(name: string, via: Route): CppIndexDeclaration | undefined {
+  if (!name.includes('::')) return cppIndexDeclaration(name, via);
+  const context = via.declarationContext;
+  if (!context) return;
+  const { indexes, scope, position } = context;
+  const rawName = name
+    .split('::')
+    .map((part) => part.trim())
+    .join('::');
+  const expanded = cppQualifiedTypeLookupSpelling(
+    { rawName, declaredAtScope: scope, lookupPosition: position, source: 'annotation' },
+    indexes,
+  );
+  if (expanded === null) return;
+  const spelling = expanded ?? rawName;
+  const def = resolveQualifiedClassSpelling(scope, spelling, indexes);
+  if (!def?.nameRange) return;
+  const positionOfName = def.nameRange;
+  const tail = spelling.slice(spelling.lastIndexOf('::') + 2);
+  return byWorkspace
+    .get(indexes)
+    ?.get(tail)
+    ?.find(
+      ({ file, fact }) =>
+        file === def.filePath &&
+        fact.kind === 'class' &&
+        fact.line === positionOfName.startLine &&
+        fact.column === positionOfName.startCol,
+    )?.fact;
+}
+
 export function cppDeclaredIndexKey(container: string, via: Route): string | undefined {
-  const name = /^(\w+)\s*(?:<|$)/.exec(container)?.[1];
+  const name = container.split('<', 1)[0].trimEnd();
   if (!name) return;
-  const key = cppIndexDeclaration(name, via)?.key;
+  const key = cppIndexContainer(name, via)?.key;
   return typeof key === 'number' ? typeApplicationArguments(container)?.[key] : key;
 }
 

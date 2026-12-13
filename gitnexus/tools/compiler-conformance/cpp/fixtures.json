@@ -56,8 +56,8 @@
   {
     "project": "cpp-nested-index",
     "families": ["read"],
-    "sites": 8,
-    "edges": 8
+    "sites": 13,
+    "edges": 13
   },
   {
     "project": "cpp-ambiguous-call",

@@ -31,6 +31,34 @@ describe('narrowOverloadCandidates — empty input', () => {
   });
 });
 
+describe('pairwise conversion target preferences', () => {
+  const candidates = ['A', 'B', 'C'].map((name) =>
+    mkDef({ nodeId: name, parameterCount: 1, parameterTypes: [name] }),
+  );
+  const narrow = (order: string[], definitions = candidates) => {
+    const conversionRankFn = Object.assign(() => 1, {
+      compareConversionTargets(left: string, right: string) {
+        if (order.includes(left + right)) return -1;
+        return order.includes(right + left) ? 1 : 0;
+      },
+    });
+    return narrowOverloadCandidates(definitions, 1, ['Input'], { conversionRankFn }).map(
+      (d) => d.nodeId,
+    );
+  };
+
+  it('drops a dominated alternative from an otherwise ambiguous set', () => {
+    expect(narrow(['AB'])).toEqual(['A', 'C']);
+    expect(narrow(['AB'], [...candidates].reverse())).toEqual(['C', 'A']);
+    expect(narrow(['AB', 'AC'])).toEqual(['A']);
+  });
+
+  it('requires a sole survivor to beat every rival, even with non-transitive preferences', () => {
+    expect(narrow(['AB', 'BC'])).toHaveLength(3);
+    expect(narrow(['AB', 'BC', 'CA'])).toHaveLength(3);
+  });
+});
+
 describe('narrowOverloadCandidates — definitive block declaration conversions', () => {
   const prototype = mkDef({
     nodeId: 'record:int',

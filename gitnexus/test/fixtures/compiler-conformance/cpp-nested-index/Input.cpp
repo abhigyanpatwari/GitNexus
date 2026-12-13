@@ -19,3 +19,18 @@ struct Qualified {
 int mutableValue(Qualified& values) { return values[0].read(); }
 int constValue(Qualified const& values) { return values[0].read(); }
 int pointer(Entry* values) { return values[1].read(); }
+namespace ns {
+struct Access {
+    Item operator[](int) { return {}; }
+    Entry operator[](int) const { return {}; }
+};
+}
+namespace other {
+struct Access { Item operator[](int) const { return {}; } };
+}
+namespace alias = ns;
+int qualified(ns::Access& values) { return values[0].read(); }
+int qualifiedConst(const ns::Access& values) { return values[0].read(); }
+int qualifiedLocal() { const ns::Access values; return values[0].read(); }
+int otherConst(const other::Access& values) { return values[0].read(); }
+int aliased(const alias::Access& values) { return values[0].read(); }

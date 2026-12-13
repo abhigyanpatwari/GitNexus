@@ -618,16 +618,17 @@ function undominatedRankedOverloads(
   argTypeClasses?: readonly ParameterTypeClass[],
 ): readonly RankedOverload[] {
   if (viable.length <= 1) return viable;
-  if (rankFn.compareConversionTargets) {
-    const winner = viable.find((a) =>
-      viable.every((b) => a === b || dominatesWithUnranked(a, b, rankFn)),
-    );
-    return winner ? [winner] : viable;
-  }
-  if (viable.some((v) => v.ranks.includes(undefined))) {
-    return viable.filter(
+  if (rankFn.compareConversionTargets || viable.some((v) => v.ranks.includes(undefined))) {
+    const survivors = viable.filter(
       (b) => !viable.some((a) => a !== b && dominatesWithUnranked(a, b, rankFn)),
     );
+    if (!rankFn.compareConversionTargets || survivors.length > 1) return survivors;
+    // A pairwise preference need not be transitive. A cycle, or a sole
+    // survivor tied with a defeated rival, cannot establish a unique winner.
+    const [winner] = survivors;
+    return winner && viable.every((b) => winner === b || dominatesWithUnranked(winner, b, rankFn))
+      ? survivors
+      : viable;
   }
   return compareFullyRankedOverloads(viable, rankFn, argTypeClasses);
 }

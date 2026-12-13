@@ -11,4 +11,8 @@ class Caller {
     Stamp WrongName() => new Stamp(other: 42);
     string Ambiguous(Caller x) => x.Read(null);
     int Incomparable(int[] values) => values.Inspect();
+    int Numeric(float value) => 1;
+    int Numeric(double value) => 2;
+    int Numeric(decimal value) => 3;
+    int NoBest(ulong value) => Numeric(value);
 }

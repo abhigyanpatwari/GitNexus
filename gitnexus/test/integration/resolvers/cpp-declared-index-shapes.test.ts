@@ -82,8 +82,12 @@ struct ImplicitKey { explicit(false) operator int() const; };
 struct MixedKey { explicit operator int() const; operator short() const; };
 struct AcceptsInt { AcceptsInt(int); bool operator<(const AcceptsInt&) const; };
 struct ConvertsToKey { operator Key() const; };
+enum class Mode;
 enum class Mode { first };
-enum Legacy { first };
+enum Mode elaborated;
+enum class Opaque;
+enum Legacy : int;
+enum Legacy : int { first };
 template<class T> struct Bag { T& operator[](const Key&); };
 template<class K,class V> struct Generic { V& operator[](const K&); };
 int indexValue() { return 1; }
@@ -124,7 +128,11 @@ int rightConvertedBool(std::map<bool,User> xs) { return xs[Converts{}].save(); }
 int rightKeyConversion(std::map<Key,User> xs) { return xs[ConvertsToKey{}].save(); }
 int wrongConstant(std::map<int*,User> xs) { return xs[K].save(); }
 int wrongEnum(std::vector<User> xs) { return xs[Mode::first].save(); }
+int wrongEnumValue(std::vector<User> xs, Mode key) { return xs[key].save(); }
+int wrongForward(std::vector<User> xs, Opaque key) { return xs[key].save(); }
+int wrongLegacyPointer(std::map<int*,User> xs, Legacy key) { return xs[key].save(); }
 int rightEnum(std::vector<User> xs) { return xs[Legacy::first].save(); }
+int rightEnumKey(std::map<Mode,User> xs, Mode key) { return xs[key].save(); }
 int wrongClass(std::vector<User> xs, Key key) { return xs[key].save(); }
 int rightConverted(std::vector<User> xs, Converts key) { return xs[key].save(); }
 int wrongPointerOnly(std::vector<User> xs, PointerOnly key) { return xs[key].save(); }
@@ -196,6 +204,7 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightConvertedBool',
     'rightDeclared',
     'rightEnum',
+    'rightEnumKey',
     'rightExternalIndex',
     'rightExternalPointer',
     'rightFormatted',
