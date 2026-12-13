@@ -2,6 +2,7 @@ import type { Range } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { expressionEvidence } from './expression-evidence.js';
 import { hasImplicitNumericConversion } from './conversion-rank.js';
+import { integerLiteralType } from './integer-literal.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 export type ArgumentValue = string | MemberExpression;
@@ -79,13 +80,10 @@ export function constantIntegerValue(
       ? evidence.integer
       : undefined;
   }
-  const suffix = value.text.slice(integerSuffixStart(value.text));
-  const integer = integerConstantValue(value.text);
-  if (integer === undefined || (type === 'int' && suffix)) return undefined;
-  // A U-only literal wider than uint is ulong, which has no implicit conversion to long.
-  if (/u/i.test(suffix) && (suffix.length !== 1 || integer > 4_294_967_295n)) return undefined;
-  const limit = type === 'int' ? 2147483647n : 9223372036854775807n;
-  return integer <= limit ? integer.toString() : undefined;
+  const literal = integerLiteralType(value.text);
+  return literal.type === type || hasImplicitNumericConversion(literal.type, type)
+    ? literal.constantValue
+    : undefined;
 }
 
 export function integerConstantValue(token: string): bigint | undefined {

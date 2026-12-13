@@ -16,7 +16,7 @@ export interface InvocationFacts {
   scalarConversion?: { input?: string; outputs: string[] };
   partial?: boolean;
   implicitDefaultConstructor?: true;
-  abstract?: true;
+  readonly abstract?: true;
   recordKind?: 'class' | 'struct';
   topLevelVisibility?: 'public' | 'internal' | 'file';
   bases?: readonly string[];

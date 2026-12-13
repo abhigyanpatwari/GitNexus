@@ -68,6 +68,16 @@ export function csharpArraySuffix(type: string): { element: string; ranks: strin
 
 export const csharpParameterMode = /^(?:ref(?:\s+readonly)?|out|in|this)\s+/u;
 
+/** For overload checks, a ref readonly parameter accepts the same passing
+ * modes as in. Keep the full written mode in the declaration's graph ID. */
+export function csharpPassingMode(text: string) {
+  const prefix = csharpParameterMode.exec(text)?.[0] ?? '';
+  return {
+    spelling: text.slice(prefix.length),
+    mode: prefix.includes('readonly') ? 'in' : prefix.trim() || undefined,
+  };
+}
+
 interface TupleElements {
   visit(label: string | undefined, offset: number, length: number): void;
   omitLabels?: boolean;

@@ -324,7 +324,8 @@ function referenceArgumentFit(
   param: ExtensionParameter,
   type: string,
 ): Fit {
-  if (arg.mode !== param.mode || !arg.variable) return 'no';
+  const readonlyReference = param.mode === 'in' && arg.mode === 'ref';
+  if (!arg.variable || (arg.mode !== param.mode && !readonlyReference)) return 'no';
   if (arg.storage === 'invalid' || (arg.storage === 'readonly' && arg.mode !== 'in')) return 'no';
   if (
     !arg.storage ||
@@ -538,15 +539,19 @@ function explicitArguments(
   };
 }
 
-/** Infer one type parameter directly from its single, by-value input. More
- * complicated inference or constraints keep the candidate undecided. */
+/** A direct receiver can fix every argument before ordinary arguments
+ * are considered. Otherwise infer from a single by-value input. */
 export function genericArguments(
   def: SymbolDefinition,
   signature: ExtensionSignature,
   args: readonly ExtensionArgument[],
   explicit?: readonly string[],
+  receiver?: readonly string[],
 ): { fit: Fit; params: ExtensionParameter[] } {
-  if (explicit) return explicitArguments(def.typeParameters ?? [], explicit, signature);
+  if (receiver && signature.parameters.length === 1 && !signature.constraints.length)
+    return { fit: 'yes', params: [] };
+  const fixed = explicit ?? receiver;
+  if (fixed) return explicitArguments(def.typeParameters ?? [], fixed, signature);
   const params = signature.parameters.slice(1);
   const formals = def.typeParameters;
   if (!formals?.length) return { fit: 'yes', params };

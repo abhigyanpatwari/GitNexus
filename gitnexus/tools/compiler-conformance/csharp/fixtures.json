@@ -1,5 +1,32 @@
 [
   {
+    "project": "csharp-extension-readonly",
+    "families": ["Read", "View"],
+    "sites": 9,
+    "edges": 7,
+    "diagnostics": ["CS1615", "CS1503"]
+  },
+  {
+    "project": "csharp-specialized-extensions",
+    "families": ["Ext", "Read", "Constrained", "PairValue"],
+    "sites": 14,
+    "edges": 10,
+    "diagnostics": ["CS1929", "CS0411", "CS0453", "CS1929"]
+  },
+  {
+    "project": "csharp-char-constructor",
+    "families": ["Only", "Either"],
+    "sites": 6,
+    "edges": 5,
+    "diagnostics": ["CS1503"]
+  },
+  {
+    "project": "csharp-split-constructors",
+    "families": ["Split", "Other"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
     "project": "csharp-constructor-enum-real-casts",
     "families": ["N"],
     "sites": 6,
@@ -20,8 +47,8 @@
   {
     "project": "csharp-constructor-uint-constants",
     "families": ["Take"],
-    "sites": 6,
-    "edges": 6
+    "sites": 10,
+    "edges": 10
   },
   {
     "project": "csharp-overloads",

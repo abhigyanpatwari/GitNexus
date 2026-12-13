@@ -23,6 +23,8 @@ namespace Lib {
             static Both() {}
             public Both() { Tag = "instance"; }
         }
+        public partial class Split { static Split() {} }
+        public partial class Split { public Split() {} }
     }
 }
 namespace Client {
@@ -35,6 +37,7 @@ namespace Client {
         public Variadic InValues(long n) => new Variadic(in n, "a", "b");
         public Variadic OutValues(short n) => new Variadic(out n, 1.0, 2.0);
         public Both Instance() => new Both();
+        public Split Partial() => new Split();
     }
 }`;
 
@@ -49,6 +52,7 @@ describe('C# overloaded constructor endpoints', () => {
     ['InValues#1', 'Variadic.Variadic#2~in long,string[]'],
     ['OutValues#1', 'Variadic.Variadic#2~out short,double[]'],
     ['Instance#0', 'Both.Both#0'],
+    ['Partial#0', 'Split.Split#0'],
   ])('links %s to its declared overload', (method, constructor) => {
     expect(calls.targetsOf('Method:Endpoint.cs:Calls.' + method)).toEqual([
       'Constructor:Endpoint.cs:' + constructor,
@@ -56,6 +60,8 @@ describe('C# overloaded constructor endpoints', () => {
   });
   it('retains the static constructor alongside its instance constructor', () => {
     expect(calls.declarations.has('Constructor:Endpoint.cs:Both.Both#0~static')).toBe(true);
+    expect(calls.declarations.has('Constructor:Endpoint.cs:Split.Split#0~static')).toBe(true);
+    expect(calls.declarations.has('Constructor:Endpoint.cs:Split.Split#0')).toBe(true);
   });
 });
 

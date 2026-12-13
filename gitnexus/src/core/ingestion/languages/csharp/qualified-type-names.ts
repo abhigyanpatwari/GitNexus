@@ -661,6 +661,23 @@ function hasRealArgument(call: ConstructorCallSite | undefined): boolean {
   );
 }
 
+/** Unlike byte and ushort, char does not accept even an in-range int
+ * constant implicitly. A constructor's arity alone cannot prove the call. */
+function hasCharacterParameter(
+  parts: readonly SymbolDefinition[],
+  call: ConstructorCallSite,
+): boolean {
+  return parts.some((part) =>
+    call
+      .constructorsOf(part)
+      .some((ctor) =>
+        (ctor.declaredParameterTypes ?? ctor.parameterTypes)?.some((type) =>
+          /^(?:char|(?:global::)?System\.Char)\??$/u.test(type.replace(csharpParameterMode, '')),
+        ),
+      ),
+  );
+}
+
 function isTypeParameterCall(
   call: ConstructorCallSite,
   spelling = call.site.rawQualifiedName ? '' : call.site.name,
@@ -1089,7 +1106,11 @@ class CsharpConstructorNames {
       this.needsConstructorConversions(call, start) ||
       this.seesStaticImport(start) ||
       (call !== undefined && bare && this.declaresNestedType(start, written.path, owners));
-    if (bare && !selectConstructor) return undefined;
+    if (bare && !selectConstructor) {
+      if (!call?.site.arity) return undefined;
+      const parts = this.declaredTargets(raw, start, owners, false);
+      if (!parts?.some((group) => hasCharacterParameter(group, call))) return undefined;
+    }
     if (call) {
       // Qualified nested types bind their overload in each compilation even without a static import.
       const construction = this.staticConstruction(raw, start, owners, call);
@@ -2400,7 +2421,8 @@ class CsharpConstructorNames {
       !call.site.constructorInitializer &&
       !parent &&
       !bound.viaStaticImport &&
-      !this.needsConstructorConversions(call, start)
+      !this.needsConstructorConversions(call, start) &&
+      !hasCharacterParameter(bound.types, call)
     )
       return undefined;
     if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);

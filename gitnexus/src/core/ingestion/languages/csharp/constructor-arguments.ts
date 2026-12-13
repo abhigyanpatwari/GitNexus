@@ -10,6 +10,7 @@ import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-
 import { csharpArraySuffix } from './heritage-type-shape.js';
 import { utf8StringLiteral } from './constructor-collections.js';
 import { frameworkFieldType } from './constructor-value-names.js';
+import { integerLiteralType } from './integer-literal.js';
 
 interface ExpressionType {
   type: string;
@@ -162,10 +163,6 @@ function characterLiteralEvidence(text: string): ExpressionType {
     : unknown;
 }
 
-const INT_MAX = 2_147_483_647n;
-const UINT_MAX = 4_294_967_295n;
-const LONG_MAX = 9_223_372_036_854_775_807n;
-const ULONG_MAX = (1n << 64n) - 1n;
 const integralBits = new Map([
   ['sbyte', 8],
   ['byte', 8],
@@ -269,44 +266,6 @@ function checkedCast(target: string, value: ExpressionType): ExpressionType {
   return result.type
     ? requireNativeBuiltin(result, [target, value.type, value.requiredBuiltin])
     : unknown;
-}
-
-function positiveIntegerType(value: bigint, suffix: string): string {
-  const isLong = suffix.includes('l');
-  const isUnsigned = suffix.includes('u');
-  if ((isLong && isUnsigned) || value > LONG_MAX) return 'ulong';
-  if (isLong) return 'long';
-  if (value > UINT_MAX) return isUnsigned ? 'ulong' : 'long';
-  return isUnsigned || value > INT_MAX ? 'uint' : 'int';
-}
-
-/** The special int.MinValue and long.MinValue spellings require a directly
- * negated decimal token. Unary minus otherwise promotes uint to long. */
-function negativeIntegerType(type: string, value: bigint, token: string, suffix: string): string {
-  const decimal = !/^0[xb]/iu.test(token);
-  if (decimal && !suffix && value === INT_MAX + 1n) return 'int';
-  if (decimal && !suffix.includes('u') && value === LONG_MAX + 1n) return 'long';
-  if (type === 'ulong') return '';
-  return type === 'uint' ? 'long' : type;
-}
-
-function integerLiteralType(text: string, sign = '+'): ExpressionType {
-  const suffix = /[ul]{1,2}$/iu.exec(text)?.[0].toLowerCase() ?? '';
-  const token = text.slice(0, text.length - suffix.length).replaceAll('_', '');
-  let value: bigint;
-  try {
-    value = BigInt(token);
-  } catch {
-    return unknown;
-  }
-  if (value > ULONG_MAX) return unknown;
-  let type = positiveIntegerType(value, suffix);
-  if (sign === '-') {
-    type = negativeIntegerType(type, value, token, suffix);
-    if (!type) return unknown;
-    value = -value;
-  }
-  return { type, constantValue: value.toString() };
 }
 
 function signedLiteral(node: SyntaxNode): ExpressionType {

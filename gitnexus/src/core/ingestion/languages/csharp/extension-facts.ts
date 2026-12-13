@@ -21,6 +21,7 @@ import {
   type InvocationFacts,
 } from './binding-facts.js';
 import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
+import { csharpPassingMode } from './heritage-type-shape.js';
 import {
   canonicalName,
   isCsharpNativeInteger,
@@ -130,13 +131,16 @@ function hasModifier(node: SyntaxNode, text: string): boolean {
 
 function signatureParameters(method: SyntaxNode): ExtensionParameter[] {
   const params = csharpMethodConfig.extractParameters?.(method) ?? [];
-  return params.map((p) => ({
-    type: p.rawType?.replace(/^(?:ref|in|out)\s+/u, '') ?? '',
-    name: p.name,
-    mode: /^(ref|out|in)\s/u.exec(p.type ?? '')?.[1],
-    optional: p.isOptional === true,
-    variadic: p.isVariadic === true,
-  }));
+  return params.map((p) => {
+    const { spelling, mode } = csharpPassingMode(p.rawType ?? '');
+    return {
+      type: spelling,
+      name: p.name,
+      mode,
+      optional: p.isOptional === true,
+      variadic: p.isVariadic === true,
+    };
+  });
 }
 
 function extensionSignature(
@@ -161,7 +165,7 @@ function extensionSignature(
   return {
     privateMember: !hasModifier(method, 'public') && !hasModifier(method, 'internal'),
     fileLocal: hasModifier(owner, 'file'),
-    byRefReceiver: hasModifier(receiver, 'ref'),
+    byRefReceiver: parameters[0].mode === 'ref',
     constraints: csharpMethodConstraints(method),
     parameters,
   };

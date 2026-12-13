@@ -36,9 +36,12 @@ function collidingConstructorIds(
 ): ConstructorIds {
   const ids: ConstructorIds = new Map();
   for (const [key, group] of constructorGroups(ownerName, methods)) {
-    if (group.length < 2) continue;
+    // Each partial declaration is extracted separately. Its static constructor
+    // must stay distinct from an instance constructor in another part.
+    const variadic = key.startsWith('params:');
+    if (group.length === 1 && (variadic || !group[0].isStatic)) continue;
     for (const method of group) {
-      const suffix = collidingSuffix(method, key.startsWith('params:'));
+      const suffix = collidingSuffix(method, variadic);
       if (suffix) ids.set(methodInfoKey(method.name, method.line, method.column), suffix);
     }
   }

@@ -46,16 +46,16 @@ namespace Matrix;
 public static class Precision {
 ${boundaries.map(([name, literal]) => ` public static object Case${name}() => new Box(${literal});`).join('\n')}
 }`,
-    'Casts.cs': String.raw`using static Matrix.Shelf;
+    'Casts.cs': `using static Matrix.Shelf;
 namespace Matrix;
 public static class Casts {
-public static object CaseConstIntCast() { const char c='\0'; return new Box((int)c); }
-public static object CaseConstFromChar() { const int z='\0'; return new Box(z); }
-public static object CaseHexCast() { const char c='\x0'; return new Box((int)c); }
+public static object CaseConstIntCast() { const char c='\\0'; return new Box((int)c); }
+public static object CaseConstFromChar() { const int z='\\0'; return new Box(z); }
+public static object CaseHexCast() { const char c='\\x0'; return new Box((int)c); }
 public static object CaseNonzeroCast() { const char c='A'; return new Box((int)c); }
-public static object CaseUnicode16() { const char c='\u0000'; return new Box((int)c); }
-public static object CaseUnicode32() { const char c='\U00000000'; return new Box((int)c); }
-public static object CaseEscapeCast() { const char c='\n'; return new Box((int)c); }
+public static object CaseUnicode16() { const char c='\\u0000'; return new Box((int)c); }
+public static object CaseUnicode32() { const char c='\\U00000000'; return new Box((int)c); }
+public static object CaseEscapeCast() { const char c='\\n'; return new Box((int)c); }
 }`,
     'Calls.cs': String.raw`using static Matrix.Shelf;
 namespace Matrix;

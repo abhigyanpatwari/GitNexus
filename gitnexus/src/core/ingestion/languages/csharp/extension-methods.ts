@@ -25,6 +25,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { csharpArityCompatibility } from './arity.js';
 import { concreteList, implementsCollection } from './constructor-collections.js';
 import {
@@ -1011,6 +1012,7 @@ function isInstanceReceiverCall(
 interface ReceiverMatch {
   fit: Fit;
   rank: number;
+  typeArguments?: readonly string[];
 }
 interface RankedCandidate {
   def: SymbolDefinition;
@@ -1022,8 +1024,12 @@ interface RankedCandidate {
   fit: Fit;
 }
 
-function constructedReceiverFit(formal: string, actual?: string): Fit {
-  if (!formal.includes('<')) return 'yes';
+function constructedReceiverFit(
+  formal: string,
+  actual?: string,
+  typeArguments?: readonly string[],
+): Fit {
+  if (!formal.includes('<') || typeArguments) return 'yes';
   if (!actual?.includes('<')) return 'unknown';
   const args = (type: string) => type.slice(type.indexOf('<')).replace(/\s/gu, '');
   // Only keywords have scope-independent identity. A substituted generic base
@@ -1036,10 +1042,46 @@ function constructedReceiverFit(formal: string, actual?: string): Fit {
   return a === b ? 'yes' : 'no';
 }
 
-function valueReceiverFit(formal: string, actual?: string): Fit {
+function valueReceiverFit(formal: string, actual?: string, typeArguments?: readonly string[]): Fit {
   if (!actual) return 'unknown';
   if (formal.endsWith('?') !== actual.endsWith('?')) return 'no';
-  return constructedReceiverFit(formal, actual);
+  return constructedReceiverFit(formal, actual, typeArguments);
+}
+
+/** Both the explicit arguments and the type of the receiver are written
+ * at the call site. Unknown names cannot establish a substitution. */
+function knownReceiverArgument(name: string, call: CallEvidence): string | undefined {
+  if (isCsharpReservedTypeKeyword(name)) return name === 'void' ? undefined : name;
+  const names = invocationTypeNames(call.scopes);
+  if (!names || name.includes('<')) return;
+  if (names.typeParameterAt(call.path, call.scope, name)) return canonicalName(name);
+  const declarations = names.lookupAt(call.path, call.scope, name);
+  if (declarations === null) return;
+  if (declarations?.length)
+    return declarations[0].typeParameters?.length ? undefined : declarations[0].nodeId;
+  return names.frameworkScalarAt(name, call.path, call.scope);
+}
+
+/** A direct Store<T> receiver supplies T even when there are no other
+ * arguments. Only bind a one-to-one list of the method's own parameters.
+ * A base type can reorder or replace its receiver's arguments. */
+function receiverTypeArguments(
+  candidate: ExtensionCandidate,
+  call: CallEvidence,
+): readonly string[] | undefined {
+  const formals = candidate.def.typeParameters;
+  if (!formals?.length || !call.spelling || !candidate.spelling.includes('<')) return;
+  const pattern = typeApplicationArguments(candidate.spelling.replace(/\?$/u, ''));
+  if (pattern?.length !== formals.length || pattern.some((p, i) => p !== formals[i].name)) return;
+  const args = typeApplicationArguments(call.spelling.replace(/\?$/u, ''));
+  if (args?.length !== formals.length) return;
+  const explicit = call.typeArguments;
+  if (explicit && explicit.length !== args.length) return;
+  for (const [i, arg] of args.entries()) {
+    const key = knownReceiverArgument(arg, call);
+    if (!key || (explicit && knownReceiverArgument(explicit[i], call) !== key)) return;
+  }
+  return args;
 }
 
 function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
@@ -1057,9 +1099,13 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
   const value = valueTypeOf(owner, call.scopes);
   if (value === 'ref' && (key === 'object' || candidate.interfaceReceiver))
     return { fit: 'no', rank };
-  if (rank === 0 && value) return { fit: valueReceiverFit(candidate.spelling, spelling), rank };
-  const fit = constructedReceiverFit(candidate.spelling, rank === 0 ? spelling : undefined);
-  return { fit, rank };
+  const typeArguments = rank === 0 ? receiverTypeArguments(candidate, call) : undefined;
+  const actual = rank === 0 ? spelling : undefined;
+  const fit =
+    rank === 0 && value
+      ? valueReceiverFit(candidate.spelling, actual, typeArguments)
+      : constructedReceiverFit(candidate.spelling, actual, typeArguments);
+  return { fit, rank, typeArguments };
 }
 
 interface CallEvidence {
@@ -1084,7 +1130,13 @@ function checkCandidate(
   if (signature.privateMember && !insideOwner(def, call.scope, call.scopes)) return undefined;
   const receiver = receiverMatch(candidate, call);
   if (receiver.fit === 'no') return undefined;
-  const generic = genericArguments(def, signature, call.args, call.typeArguments);
+  const generic = genericArguments(
+    def,
+    signature,
+    call.args,
+    call.typeArguments,
+    receiver.typeArguments,
+  );
   if (generic.fit === 'no') return undefined;
   const { fit, types } = matchExtensionArguments(call.args, generic.params, {
     caller: call.scope,

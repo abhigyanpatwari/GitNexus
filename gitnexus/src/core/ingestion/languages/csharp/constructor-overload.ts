@@ -19,7 +19,11 @@ import {
 } from './constructor-conversions.js';
 import { castArgument } from './constructor-casts.js';
 import { concreteList, spanConversionPreference } from './constructor-collections.js';
-import { csharpArraySuffix, csharpParameterMode } from './heritage-type-shape.js';
+import {
+  csharpArraySuffix,
+  csharpParameterMode,
+  csharpPassingMode,
+} from './heritage-type-shape.js';
 import { canonicalName } from './identifiers.js';
 import { csharpArityCompatibility } from './arity.js';
 
@@ -78,12 +82,10 @@ function fitsArity(def: SymbolDefinition, arity: number): boolean {
 }
 
 function formalAt(text: string, context: ConstructorTypeContext, def: SymbolDefinition): Formal {
-  const prefix = csharpParameterMode.exec(text)?.[0] ?? '';
-  const spelling = text.slice(prefix.length);
+  const { spelling, mode } = csharpPassingMode(text);
   return {
     type: constructorOperand(spelling, context, def),
-    // Callers can pass a readonly reference using in, ref or an omitted modifier.
-    mode: prefix.includes('readonly') ? 'in' : prefix.trim() || undefined,
+    mode,
     genericParameter: context.substitutions.has(csharpArraySuffix(spelling)?.element ?? spelling),
   };
 }

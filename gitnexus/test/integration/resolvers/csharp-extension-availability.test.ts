@@ -1,8 +1,10 @@
 import { expect, it, vi, type TestContext } from 'vitest';
 import './csharp-extension-methods.test.js';
 
+type ParserLoader = typeof import('../../../src/core/tree-sitter/parser-loader.js');
+
 vi.mock('../../../src/core/tree-sitter/parser-loader.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../src/core/tree-sitter/parser-loader.js')>()),
+  ...(await importOriginal<ParserLoader>()),
   isLanguageAvailable: () => false,
 }));
 

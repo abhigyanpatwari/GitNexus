@@ -1,4 +1,5 @@
 import { isCsharpNativeInteger, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { integerLiteralType } from './integer-literal.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 export interface ExpressionEvidence {
@@ -112,13 +113,8 @@ function negativeInteger(expr: SyntaxNode): ExpressionEvidence | undefined {
   if (expr.firstChild?.type !== '-') return undefined;
   const operand = expr.lastNamedChild;
   if (operand?.type !== 'integer_literal') return undefined;
-  // Only decimal literals directly under unary minus can name these signed minima.
-  const digits = operand.text.replaceAll('_', '');
-  if (digits === '2147483648') return { type: 'int', integer: '-2147483648' };
-  if (/^9223372036854775808[lL]?$/u.test(digits))
-    return { type: 'long', integer: '-9223372036854775808' };
-  const value = intLiteral(operand);
-  return value === undefined ? undefined : { type: 'int', integer: String(-value) };
+  const { type, constantValue } = integerLiteralType(operand.text, '-');
+  return constantValue === undefined ? undefined : { type, integer: constantValue };
 }
 
 /** Additional evidence for applicability checks. Casts and checked arithmetic
