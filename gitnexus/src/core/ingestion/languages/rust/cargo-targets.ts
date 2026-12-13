@@ -679,19 +679,27 @@ function shadowsStandardCrate(data: Table): boolean {
   );
 }
 
-function explicitCargoPaths(manifest: string, data: Table): string[] {
-  const explicit = [
-    data.lib,
-    ...['bin', 'test', 'bench', 'example'].flatMap((kind) =>
-      Array.isArray(data[kind]) ? data[kind] : [],
-    ),
-  ];
-  const paths = explicit
-    .filter(table)
-    .map((entry) => entry.path)
-    .filter((value): value is string => typeof value === 'string');
-  if (table(data.package) && typeof data.package.build === 'string') paths.push(data.package.build);
-  return paths.map((file) => path.posix.join(path.posix.dirname(manifest), file));
+function explicitCargoPaths(manifests: ReadonlyMap<string, Table>): Set<string> {
+  const paths = new Set<string>();
+  for (const [manifest, data] of manifests) {
+    const dir = path.posix.dirname(manifest);
+    const explicit = [
+      data.lib,
+      ...['bin', 'test', 'bench', 'example'].flatMap((kind) =>
+        Array.isArray(data[kind]) ? data[kind] : [],
+      ),
+    ];
+    for (const entry of explicit) {
+      if (table(entry) && typeof entry.path === 'string') {
+        paths.add(path.posix.join(dir, entry.path));
+      }
+    }
+    if (table(data.package) && typeof data.package.build === 'string') {
+      paths.add(path.posix.join(dir, data.package.build));
+    }
+    if (paths.size > MAX_FILES) throw new Error('Cargo file limit');
+  }
+  return paths;
 }
 
 // A shared root or module can be reached from packages with different editions.
@@ -724,9 +732,8 @@ async function collectCargoRoots(sources: CargoSources) {
       workspaceEditions.set(path.posix.dirname(manifest), data.workspace.package.edition);
     }
   }
-  for (const [manifest, data] of manifestData) {
-    await sources.discover(explicitCargoPaths(manifest, data));
-  }
+  const paths = explicitCargoPaths(manifestData);
+  if (paths.size > 0) await sources.discover(paths);
 
   const relativeUseByTarget = new Map<string, boolean | null>();
   const targetsByManifest = new Map<string, readonly string[]>();
