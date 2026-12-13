@@ -125,8 +125,10 @@ function constraintFit(
   if (!kind || constraints.length > 1) return 'unknown';
   if (kind === 'ref-like') return constraints.length ? 'unknown' : 'no';
   if (!constraints.length) return 'yes';
-  if (constraints[0] === 'where' + name + ':class') return kind === 'reference' ? 'yes' : 'no';
-  if (constraints[0] === 'where' + name + ':struct') return kind === 'value' ? 'yes' : 'no';
+  const prefix = 'where' + name + ':';
+  if (constraints[0] === prefix + 'class' || constraints[0] === prefix + 'class?')
+    return kind === 'reference' ? 'yes' : 'no';
+  if (constraints[0] === prefix + 'struct') return kind === 'value' ? 'yes' : 'no';
   return 'unknown';
 }
 

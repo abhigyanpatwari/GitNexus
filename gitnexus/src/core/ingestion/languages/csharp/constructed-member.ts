@@ -20,12 +20,12 @@ import type { ScopedTypeParameter } from './qualified-type-names.js';
 function validReceiver(
   receiver: ConstructedReceiver,
   scopes: ScopeResolutionIndexes,
-  onInvalid?: () => void,
+  onInvalid?: (fit: 'unknown' | 'no') => void,
 ): boolean {
   if (!receiver.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length))
     return true;
   const fit = receiverConstraints(receiver, scopes);
-  if (fit === 'no') onInvalid?.();
+  if (fit !== 'yes') onInvalid?.(fit);
   return fit === 'yes';
 }
 
@@ -44,7 +44,7 @@ export function constructedMemberReceiver(
   owner: SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
-  onInvalidParent?: () => void,
+  onInvalidParent?: (fit: 'unknown' | 'no') => void,
 ): ConstructedReceiver | null | undefined {
   if (!owner.typeParameters?.length && !(onInvalidParent && site.receiverChain)) return undefined;
   const receiver = constructedReceiverAt({ site, scopes }, (parent) =>
@@ -57,10 +57,14 @@ export function constructedMemberReceiver(
 interface KnownTypeArgument {
   identity: string;
   kind: 'reference' | 'value' | 'nullable' | 'parameter';
+  /** A struct alone does not prove the absence of managed fields. */
+  unmanaged?: boolean;
 }
 
-function valueArgument(identity: string, nullable: boolean): KnownTypeArgument {
-  return nullable ? { identity: identity + '?', kind: 'nullable' } : { identity, kind: 'value' };
+function valueArgument(identity: string, nullable: boolean, unmanaged = false): KnownTypeArgument {
+  return nullable
+    ? { identity: identity + '?', kind: 'nullable' }
+    : { identity, kind: 'value', unmanaged };
 }
 
 /** Binding facts retain source escaping in the compact "whereT:..." spelling. */
@@ -85,7 +89,8 @@ function parameterArgument(
   const key = canonicalName(name);
   const bound = clauses?.map(typeParameterConstraint).find((c) => c?.parameter === key)
     ?.requirements[0];
-  if (bound === 'struct') return valueArgument(parameter.identity, nullable);
+  if (bound === 'struct' || bound === 'unmanaged')
+    return valueArgument(parameter.identity, nullable, bound === 'unmanaged');
   if (bound === 'class' || bound === 'class?')
     return { identity: parameter.identity, kind: 'reference' };
   return nullable ? undefined : { identity: parameter.identity, kind: 'parameter' };
@@ -101,7 +106,8 @@ function knownTypeArgument(
   const keyword = frameworkArgumentType(type, scope, scopes);
   if (keyword === 'void') return undefined;
   if (keyword === 'object' || keyword === 'string') return { identity: keyword, kind: 'reference' };
-  if (keyword && isCsharpReservedTypeKeyword(keyword)) return valueArgument(keyword, nullable);
+  if (keyword && isCsharpReservedTypeKeyword(keyword))
+    return valueArgument(keyword, nullable, true);
   return sourceTypeArgument(type, nullable, scope, scopes);
 }
 
@@ -129,7 +135,8 @@ function sourceTypeArgument(
     return undefined;
   const value = valueTypeOf(def, scopes);
   if (value === 'ref') return undefined;
-  if (value === 'boxable' || def.type === 'Enum') return valueArgument(def.nodeId, nullable);
+  if (value === 'boxable' || def.type === 'Enum')
+    return valueArgument(def.nodeId, nullable, def.type === 'Enum');
   return { identity: def.nodeId, kind: 'reference' };
 }
 
@@ -142,6 +149,10 @@ function requiredTypeFit(
   if (requirement === 'class' || requirement === 'class?')
     return type.kind === 'reference' ? 'yes' : 'no';
   if (requirement === 'struct') return type.kind === 'value' ? 'yes' : 'no';
+  if (requirement === 'unmanaged') {
+    if (type.kind !== 'value') return 'no';
+    return type.unmanaged ? 'yes' : 'unknown';
+  }
   // Other constraint forms, including generic interface constructions, need their own evidence.
   if (!/^[\p{ID_Start}_][\p{ID_Continue}.]*$/u.test(requirement)) return 'unknown';
   const required = invocationTypeNames(scopes)?.lookup(part, requirement);
@@ -191,24 +202,25 @@ function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolut
   return fits.has('unknown') ? 'unknown' : 'yes';
 }
 
-/** A failed type constraint invalidates the receiver before overload, delegate
- * or extension lookup, including calls with no arguments. */
+/** A constrained receiver must satisfy its bounds before overload, delegate
+ * or extension lookup. Keep unproved bounds distinct from a known violation. */
 export function rejectConstructedTypeConstraint(
   owner: SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution | undefined {
-  let invalidParent = false;
-  const receiver = constructedMemberReceiver(owner, site, scopes, () => {
-    invalidParent = true;
-  });
-  const constrained = receiver?.parts.some(
-    (part) => invocationFacts(part, scopes)?.constraints?.length,
-  );
-  return invalidParent ||
-    (receiver && constrained && receiverConstraints(receiver, scopes) === 'no')
-    ? { kind: 'inapplicable', detail: 'csharp-constructed-type-constraint', candidateIds: [] }
-    : undefined;
+  let failure: 'no' | 'unknown' | undefined;
+  const reject = (fit: 'no' | 'unknown') => {
+    failure = fit;
+  };
+  const receiver = constructedMemberReceiver(owner, site, scopes, reject);
+  if (receiver) validReceiver(receiver, scopes, reject);
+  if (!failure) return;
+  return {
+    kind: failure === 'no' ? 'inapplicable' : 'unknown',
+    detail: 'csharp-constructed-type-constraint',
+    candidateIds: [],
+  };
 }
 
 /** Explicit in (or ref with CS9191) requires addressable storage and identity.

@@ -145,7 +145,7 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
       );
     if (incompleteNamespaces) causes.push('a namespace declaration could not be fully parsed');
     logger.warn(
-      `[csharp] namespace scan of ${repoRoot} truncated (${causes.join(', ')}). The #1881 suffix fallback allows unmatched usings.`,
+      `[csharp] namespace scan of ${repoRoot} truncated (${causes.join(', ')}). The #1881 suffix fallback may allow unmatched usings. Known external roots remain gated.`,
     );
   }
   return {

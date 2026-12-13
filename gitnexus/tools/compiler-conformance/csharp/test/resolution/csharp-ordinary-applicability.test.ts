@@ -572,6 +572,47 @@ describe('C# lexical type arguments and receiver constraints', () => {
   );
 });
 
+describe('C# constructed receivers with unmanaged and unproved bounds', () => {
+  const project = useFixture('csharp-unmanaged-receivers', {
+    'Calls.cs': `public struct Managed { public string Text; }
+public class Native<T> where T : unmanaged { public void Ping() {} }
+public class NoDefault { public NoDefault(int value) {} }
+public class Creator<T> where T : new() { public void Build() {} }
+public class Calls {
+  public void Primitive(Native<int> x) => x.Ping();
+  public void Generic<U>(Native<U> x) where U : unmanaged => x.Ping();
+  public void Reference(Native<string> x) => x.Ping();
+  public void Nullable(Native<int?> x) => x.Ping();
+  public void WithReferences(Native<Managed> x) => x.Ping();
+  public void Constructor(Creator<NoDefault> x) => x.Build();
+}`,
+  });
+  it.each(['Primitive', 'Generic'])(
+    'resolves %s with evidence for the unmanaged bound',
+    (caller) => {
+      const calls = getRelationships(project(), 'CALLS').filter((edge) => edge.source === caller);
+      expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Calls.cs:Native.Ping#0']);
+    },
+  );
+  it.each(['Reference', 'Nullable', 'WithReferences', 'Constructor'])(
+    'does not accept a violated or unverified constraint in %s',
+    (caller) => {
+      const result = project();
+      expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual(
+        [],
+      );
+      expect(result.resolutionOutcomes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            detail: 'csharp-constructed-type-constraint',
+            callerId: expect.stringContaining('.' + caller + '#'),
+          }),
+        ]),
+      );
+    },
+  );
+});
+
 describe('C# members of a receiver with a class constraint', () => {
   const valid = useFixture('csharp-valid-receiver-constraint', {
     'Types.cs': fixture('ReceiverConstraint'),

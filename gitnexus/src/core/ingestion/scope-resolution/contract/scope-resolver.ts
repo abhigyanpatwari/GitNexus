@@ -1462,11 +1462,11 @@ export interface ScopeResolver {
   /**
    * Resolve a written constructor path in the caller's lexical scope and compilation.
    * A call written with a bare name passes that name.
-   * Returns one list of declarations per selected type (a type split across files is one
-   * list; a file compiled several times can select a different type in each compilation,
-   * and the call constructs each), an empty list for an unresolved path, or undefined to
-   * defer to the usual lookup. A provider call decision is final and uses the ordinary
-   * call outcome recorder.
+   * Return one declaration list per selected type. A type split across files forms one
+   * list. Each compilation of a file can select a different type that the call constructs.
+   * Return an empty list for an unresolved path or undefined to defer to ordinary lookup.
+   * A provider that decides the call itself returns `{ resolution, additionalTargets? }`.
+   * That decision is final and uses the ordinary call outcome recorder.
    */
   readonly resolveQualifiedConstructor?: (ctx: {
     readonly callerParsed: ParsedFile;

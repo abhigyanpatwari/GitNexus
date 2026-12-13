@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { csharpProvider } from '../../../../src/core/ingestion/languages/csharp.js';
+import { integralCast } from '../../../../src/core/ingestion/languages/csharp/constructor-arguments.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 
 const source = `using System;
@@ -59,6 +60,9 @@ namespace Client {
         public Pick UnsignedCast() => new Pick((ushort)2);
         public Any NativeSigned() => new Any((nint)3);
         public Any NativeUnsigned() => new Any((nuint)3);
+        public Any WideSigned() => new Any(unchecked((nint)4294967296L));
+        public Any WideUnsigned() => new Any(unchecked((nuint)4294967296UL));
+        public Any WideThenLong() => new Any((long)unchecked((nint)4294967296L));
         public Any BoxedText() => new Any((object)"text");
         public Any FloatZero() => new Any(0e3F);
         public Any DecimalZero() => new Any((decimal)0U);
@@ -242,6 +246,23 @@ describe('C# constructor call argument evidence', () => {
     const site = construction(method);
     expect(site.argumentTypes).toEqual([type]);
     expect(site.argumentDetails?.[0]?.constantValue).toBe(value);
+  });
+
+  it.each(['nint', 'nuint'])('keeps the type but no platform-dependent value for %s', (type) => {
+    const input = { type: 'long', constantValue: '4294967296' };
+    expect(integralCast(type, input, true)).toEqual({ type });
+    expect(integralCast('int', input, true)).toEqual({ type: 'int', constantValue: '0' });
+  });
+
+  it.each([
+    ['WideSigned', 'nint', 'nint'],
+    ['WideUnsigned', 'nuint', 'nuint'],
+    ['WideThenLong', 'long', 'nint'],
+  ])('keeps the cast type without assuming a native width in %s', (caller, type, builtin) => {
+    const site = construction(caller);
+    expect(site.argumentTypes).toEqual([type]);
+    expect(site.argumentDetails?.[0]?.requiredBuiltin).toBe(builtin);
+    expect(site.argumentDetails?.[0]?.constantValue).toBeUndefined();
   });
 
   it('carries the contextual type required by a numeric cast', () => {

@@ -777,8 +777,11 @@ function nullReferenceDecision(
   }
   const converts = (from: string, to: string) =>
     from === to || to === 'object' || exceptionConversion(from, to);
+  // A better conversion target must convert to its rival in only one direction.
+  const moreSpecific = (candidate: string, rival: string) =>
+    converts(candidate, rival) && !converts(rival, candidate);
   const winner = targets.findIndex((from, i) =>
-    targets.every((to, j) => i === j || (converts(from, to) && !converts(to, from))),
+    targets.every((to, j) => i === j || moreSpecific(from, to)),
   );
   return winner < 0
     ? { kind: 'ambiguous', candidateIds: methods.map((method) => method.nodeId) }

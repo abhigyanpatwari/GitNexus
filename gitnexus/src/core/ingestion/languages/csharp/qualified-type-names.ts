@@ -1161,7 +1161,8 @@ class CsharpConstructorNames {
     if (
       hasRealArgument(call) ||
       call?.site.argumentDetails?.some(
-        (item) => item.mode || item.conversion || item.lookup?.kind === 'call',
+        (item) =>
+          item.mode || item.conversion || item.requiredBuiltin || item.lookup?.kind === 'call',
       )
     )
       return true;

@@ -4,6 +4,7 @@ import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
   canonicalName,
   CSHARP_PREDEFINED_TYPE_ALIASES,
+  isCsharpNativeInteger,
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
 import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-rank.js';
@@ -192,9 +193,12 @@ export function integralCast(target: string, value: ExpressionType, wrap = false
   const narrowed = signedTypes.has(target)
     ? BigInt.asIntN(bits, integer)
     : BigInt.asUintN(bits, integer);
-  return wrap || narrowed === integer
-    ? { type: target, constantValue: narrowed.toString() }
-    : unknown;
+  if (narrowed !== integer) {
+    if (!wrap) return unknown;
+    // The cast is legal, but its value may differ on a 64-bit target.
+    if (isCsharpNativeInteger(target)) return { type: target };
+  }
+  return { type: target, constantValue: narrowed.toString() };
 }
 
 function declaredConstant(target: string, value: ExpressionType): ExpressionType {
@@ -772,13 +776,10 @@ function numericCastResult(
     return integralLiteralCast(node, value.type, target);
   // Inspect the closest context at the cast, including an unchecked block
   // or an unchecked expression with parentheses around the conversion.
-  if (
-    !value.requiredBuiltin &&
-    integralBits.has(target) &&
-    isCsharpReservedTypeKeyword(target) &&
-    uncheckedConstantCast(node, value)
-  )
-    return integralCast(target, value, true);
+  if (!value.requiredBuiltin && integralBits.has(target) && uncheckedConstantCast(node, value)) {
+    const result = integralCast(target, value, true);
+    return result.type ? requireNativeBuiltin(result, [target, value.type]) : unknown;
+  }
   const known = checkedCast(target, value);
   return known.type || (isCsharpNumericType(value.type) && isCsharpNumericType(target))
     ? known

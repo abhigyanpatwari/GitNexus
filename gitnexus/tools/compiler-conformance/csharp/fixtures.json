@@ -316,6 +316,25 @@
     "edges": 3
   },
   {
+    "project": "csharp-native-width",
+    "families": ["Number"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-span-nulls",
+    "families": ["Take", "View"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
+    "project": "csharp-constraint-forms",
+    "families": ["Select", "Ping"],
+    "sites": 5,
+    "edges": 4,
+    "diagnostics": ["CS0452"]
+  },
+  {
     "project": "csharp-escaped-constructed-constraints",
     "families": ["Put"],
     "sites": 3,
