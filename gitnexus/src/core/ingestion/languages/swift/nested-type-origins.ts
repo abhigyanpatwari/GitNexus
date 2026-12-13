@@ -2,11 +2,15 @@ import type { ParsedFile, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitn
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { swiftPackageDirectory, swiftPackageRoots } from './declared-access.js';
-import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
+import { swiftModuleKeysOf } from './target-grouping.js';
 import { canonicalName } from './identifiers.js';
 import { swiftUnavailableLines } from './conditional-directive-preprocess.js';
 import type { SwiftCaptureSideChannel } from './name-facts.js';
-import { type TypePlacement, swiftFullTypeName } from './extension-owner-visibility.js';
+import {
+  type TypePlacement,
+  swiftFullTypeName,
+  swiftVisibleModuleKeys,
+} from './extension-owner-visibility.js';
 import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { contains, swiftQualifiedArrayOrigin } from './array-identity.js';
 
@@ -24,7 +28,12 @@ interface NestedOrigin {
 const origins = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, readonly NestedOrigin[]>>();
 const configurations = new WeakMap<
   ScopeResolutionIndexes,
-  { config: unknown; packages: ReadonlySet<string>; files: ReadonlyMap<string, ParsedFile> }
+  {
+    config: unknown;
+    packages: ReadonlySet<string>;
+    files: ReadonlyMap<string, ParsedFile>;
+    visibleKeysOf: ReturnType<typeof swiftVisibleModuleKeys>;
+  }
 >();
 
 function openingType(scope: Scope): SymbolDefinition | undefined {
@@ -139,20 +148,9 @@ export function prepareSwiftNestedTypeOrigins(
       config,
       packages,
       files: new Map(files.map((file) => [file.filePath, file])),
+      visibleKeysOf: swiftVisibleModuleKeys(files, config),
     });
   }
-}
-
-function importedRoot(caller: ParsedFile, rootName: string, key: string, config: unknown): boolean {
-  const spec = swiftModuleSpecOf(key, config);
-  if (!spec?.importable) return false;
-  return caller.parsedImports.some(
-    (imp) =>
-      imp.targetRaw.split('.')[0] === spec.name &&
-      (imp.kind === 'namespace' ||
-        ('importedName' in imp &&
-          (imp.importedName === spec.name || imp.importedName === rootName))),
-  );
 }
 
 export function swiftQualifiedTypeOrigin(
@@ -180,6 +178,8 @@ export function swiftQualifiedTypeOrigin(
     uniqueQualifiedNameFallback: false,
   });
   const caller = context.files.get(from);
+  const visibleKeys = caller && context.visibleKeysOf?.(caller, modules, rootName);
+  const importedRoot = (key: string) => !modules.includes(key) && visibleKeys?.has(key) === true;
   const accessible = candidates.filter(
     (c) =>
       c.file === from ||
@@ -187,7 +187,7 @@ export function swiftQualifiedTypeOrigin(
       (caller &&
         (c.exported ||
           (packageDirectory !== undefined && c.packageDirectory === packageDirectory)) &&
-        [...c.modules].some((key) => importedRoot(caller, rootName, key, context.config))),
+        [...c.modules].some(importedRoot)),
   );
   if (!root && caller && accessible.length) {
     const facts = caller.captureSideChannel as SwiftCaptureSideChannel | undefined;
@@ -200,14 +200,14 @@ export function swiftQualifiedTypeOrigin(
     )
       return undefined;
     // An import can expose a top-level owner without adding a lexical binding.
-    // Ask the scope walker for a unique root and require the corresponding written import.
+    // Require a unique root exposed by a direct import or re-export.
     root = findClassBindingInScope(scope, rootName, indexes, undefined, {
       ...options,
       uniqueQualifiedNameFallback: true,
       classCandidateFilter: (def) => {
         if (def.qualifiedName !== rootName || def.ownerId) return false;
         const keys = swiftModuleKeysOf(def.filePath, context.config);
-        return keys.length === 1 && importedRoot(caller, rootName, keys[0], context.config);
+        return keys.length === 1 && importedRoot(keys[0]);
       },
     });
   }

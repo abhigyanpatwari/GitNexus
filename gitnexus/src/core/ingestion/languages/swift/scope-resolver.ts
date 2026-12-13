@@ -369,7 +369,12 @@ function stampSwiftExtensionOwnersInTarget(
       );
       if (members.length === 0) continue;
       owners ??= visibleOwners?.(parsed) ?? new Map();
-      const accepts = writtenOwnerFilter(writtenOwner, parsed, scope, owners);
+      const accepts = writtenOwnerFilter(
+        writtenOwner,
+        parsed,
+        scope,
+        visibleOwners ? owners : undefined,
+      );
       for (const def of members) stampExtensionOwner(def, owners, accepts);
     }
   }
@@ -383,12 +388,12 @@ function writtenOwnerFilter(
   writtenOwner: SwiftWrittenOwner | undefined,
   parsed: ParsedFile,
   scope: Scope,
-  owners: OwnersByName,
+  visibleTypes: OwnersByName | undefined,
 ): ((candidate: SymbolDefinition) => boolean) | undefined {
   if (writtenOwner === undefined || scope.kind !== 'Class') return undefined;
   const written = writtenOwner.of(parsed, scope);
   if (written === undefined) return undefined;
-  return (candidate) => writtenOwner.names(candidate, written, owners);
+  return (candidate) => writtenOwner.names(candidate, written, visibleTypes);
 }
 
 /**

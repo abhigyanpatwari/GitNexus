@@ -2,6 +2,14 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 const maximumInteger = 2n ** 63n - 1n;
+const maximumUnsigned = 2n ** 64n - 1n;
+
+function literalLimit(digits: string, suffix: string): bigint {
+  // The size suffix depends on the target. Other non-decimal literals
+  // can use unsigned long long even without an explicit unsigned suffix.
+  if (/z/i.test(suffix)) return 32767n;
+  return /u/i.test(suffix) || digits.startsWith('0') ? maximumUnsigned : maximumInteger;
+}
 
 /** Non-negative literals are exact even when their C++ type varies by
  * target. Keep arithmetic independent of integer width and signedness. */
@@ -13,10 +21,9 @@ function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
     const literal = splitIntegerLiteral(node.text.replaceAll("'", ''));
     if (!literal) return undefined;
     const value = integerLiteralValue(literal.digits);
-    // Decimal signed literals must fit a signed long long. A size suffix
-    // depends on the target, so keep its original portable range.
-    const max = /z/i.test(literal.suffix) ? 32767n : maximumInteger;
-    return value !== undefined && value <= max ? value : undefined;
+    return value !== undefined && value <= literalLimit(literal.digits, literal.suffix)
+      ? value
+      : undefined;
   }
   if (node.type === 'parenthesized_expression') {
     const inner = node.namedChildren.find((child) => !child.isExtra);
@@ -32,8 +39,8 @@ function literalValue(node: SyntaxNode | null, depth = 0): bigint | undefined {
  * can wrap, so keep a potentially unsigned sum only when no width can wrap it. */
 function integerSum(node: SyntaxNode, left: bigint, right: bigint): bigint | undefined {
   const sum = left + right;
-  if (sum > maximumInteger) return undefined;
   if (left === 0n || right === 0n || sum <= 0xffffn) return sum;
+  if (sum > maximumInteger) return undefined;
   // Unsuffixed hexadecimal, octal and binary literals can also be unsigned.
   const signed = node
     .descendantsOfType('number_literal')

@@ -28,7 +28,8 @@ export interface CSharpNamespaceEvidence {
    *  namespace — the anchor set for the parent-namespace gate direction. */
   readonly rootNamespaces?: ReadonlySet<string>;
   /** True when scan limits, unreadable inputs or a partially parsed namespace
-   *  may leave the namespace set incomplete. The gate then allows unmatched usings. */
+   *  may leave the namespace set incomplete. Unmatched usings can then fall
+   *  back to suffix lookup except under known external roots such as System. */
   readonly truncated?: boolean;
 }
 

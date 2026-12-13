@@ -64,6 +64,10 @@ struct Sum { explicit(40000 + 0 == 40000) operator int() const; };
 struct LargerSum { explicit(40000 + 30000 != 70000) operator int() const; };
 struct Wrapping { explicit(4294967295u + 1u == 0) operator int() const; };
 struct Precise { explicit(9007199254740992 == 9007199254740993) operator int() const; };
+struct Full { explicit(18446744073709551615ULL == 0) operator int() const; };
+struct Hex { explicit(0xffff'ffff'ffff'ffff != 18446744073709551615u) operator int() const; };
+struct Upper { explicit(18446744073709551615ULL > 0) operator int() const; };
+struct TooLarge { explicit(18446744073709551616ULL == 0) operator int() const; };
 struct HexExplicit { explicit(0x1u) operator int() const; };
 struct BinaryExplicit { explicit((0b0'1ULL)) operator int() const; };
 struct ZeroKey { explicit(0x0u) operator int() const; };
@@ -139,6 +143,11 @@ int wrongSum(std::vector<User> xs, Sum key) { return xs[key].save(); }
 int rightLargerSum(std::vector<User> xs, LargerSum key) { return xs[key].save(); }
 int wrongWrapping(std::vector<User> xs, Wrapping key) { return xs[key].save(); }
 int rightPrecise(std::vector<User> xs, Precise key) { return xs[key].save(); }
+int rightFull(std::vector<User> xs, Full key) { return xs[key].save(); }
+int rightHex(std::vector<User> xs, Hex key) { return xs[key].save(); }
+int wrongUpper(std::vector<User> xs, Upper key) { return xs[key].save(); }
+int wrongOversize(std::vector<User> xs, TooLarge key) { return xs[key].save(); }
+int wrongNullBool(std::map<bool,User> xs) { return xs[nullptr].save(); }
 int wrongHexExplicit(std::vector<User> xs, HexExplicit key) { return xs[key].save(); }
 int wrongBinaryExplicit(std::vector<User> xs, BinaryExplicit key) { return xs[key].save(); }
 int rightZeroKey(std::vector<User> xs, ZeroKey key) { return xs[key].save(); }
@@ -175,8 +184,10 @@ it('checks native and declared C++ subscript shapes without dropping implicit co
     'rightExternalIndex',
     'rightExternalPointer',
     'rightFormatted',
+    'rightFull',
     'rightFunction',
     'rightGeneric',
+    'rightHex',
     'rightImplicit',
     'rightKeyConversion',
     'rightLargeImplicit',

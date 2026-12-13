@@ -1547,6 +1547,67 @@ func dOnlyImportedEscaped(l: \`Array\`<User>) {
       },
     ],
   },
+  ...['Other', 'Facade'].map(
+    (imported): FixtureCase => ({
+      name: `an imported type shadows the local module in an extension qualifier via ${imported}`,
+      files: {
+        'Package.swift': swiftPackage({
+          Models: [],
+          Other: [],
+          Facade: ['Other'],
+          Coll: ['Models', imported],
+        }),
+        'Sources/Models/Models.swift': PUBLIC_MODELS,
+        'Sources/Other/Other.swift': 'public enum Coll { public struct Array {} }',
+        'Sources/Facade/Facade.swift': '@_exported import Other',
+        'Sources/Coll/Array.swift': INT8_ARRAY,
+        'Sources/Coll/Extend.swift': `import Models
+import ${imported}
+extension Coll.Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+func local(_ xs: Array<User>) { xs[0].save() }
+func nested(_ xs: Coll.Array) { xs[0].save() }
+`,
+      },
+      rows: [
+        {
+          source: 'local',
+          targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+          drops: [],
+          why: 'the imported Coll shadows the module, so the local Array keeps its own subscript',
+        },
+        {
+          source: 'nested',
+          targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+          drops: [],
+          why: 'the extension adds its Int subscript to the nested type from Other',
+        },
+      ],
+    }),
+  ),
+  {
+    name: 'a local nested extension takes precedence over an imported namesake',
+    files: {
+      'Package.swift': swiftPackage({ Models: [], Other: [], Coll: ['Models', 'Other'] }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Other/Other.swift': 'public enum Outer { public struct Box {} }',
+      'Sources/Coll/Extend.swift': `import Models
+import Other
+enum Outer { struct Box {} }
+extension Outer.Box { subscript(_ i: Int) -> Address { Address() } }
+func local(_ xs: Outer.Box) { xs[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'local',
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
+        why: 'the local Outer.Box owns the extension even when Other also exports Outer.Box',
+      },
+    ],
+  },
   {
     name: 'module-qualified extension',
     files: {

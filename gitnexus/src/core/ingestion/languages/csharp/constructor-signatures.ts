@@ -25,10 +25,8 @@ function collidingSuffix(method: MethodInfo, variadic: boolean): string | undefi
   if (method.isStatic && !variadic) return '#0~static';
   const byRef = method.parameters.some((p) => /^(?:in|out|ref)\s/u.test(p.type ?? ''));
   if (!variadic && !byRef) return undefined;
-  const types = method.parameters.map((p) => {
-    const mode = /^(?:in|out|ref)\s+/u.exec(p.type ?? '')?.[0] ?? '';
-    return mode + (p.rawType ?? p.type ?? '');
-  });
+  // Both spellings already carry the passing mode.
+  const types = method.parameters.map((p) => p.rawType ?? p.type ?? '');
   return '#' + types.length + '~' + types.join(',');
 }
 

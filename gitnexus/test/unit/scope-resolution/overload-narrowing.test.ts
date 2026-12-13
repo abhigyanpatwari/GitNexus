@@ -72,6 +72,28 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     );
   });
 
+  it('does not select a sole survivor with a divergent opaque argument', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const possible = {
+      ...prototype,
+      parameterCount: 2,
+      requiredParameterCount: 2,
+      parameterTypes: ['int', 'A'],
+    };
+    const rejected = { ...possible, nodeId: 'other', parameterTypes: ['Event', 'B'] };
+    const hooks = { conversionRankFn: rank };
+    for (const defs of [
+      [possible, rejected],
+      [rejected, possible],
+    ]) {
+      expect(narrowOverloadCandidates(defs, 2, ['int', ''], hooks)).toEqual([possible]);
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['int', ''], hooks)).toBeUndefined();
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, ['int', 'A'], hooks)).toEqual([possible]);
+    }
+  });
+
   it('keeps only the unresolved survivor when a known argument rules out the other conversion', () => {
     const possible = { ...prototype, nodeId: 'opaque', parameterTypes: ['Opaque'] };
     const rank = Object.assign(

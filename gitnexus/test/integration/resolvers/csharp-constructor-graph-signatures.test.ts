@@ -13,6 +13,11 @@ namespace Lib {
             public Many(params int[] values) { Tag = "ints"; }
             public Many(params string[] values) { Tag = "strings"; }
         }
+        public class Variadic {
+            public Variadic(ref int n, params int[] xs) {}
+            public Variadic(in long n, params string[] xs) {}
+            public Variadic(out short n, params double[] xs) { n = 0; }
+        }
         public class Both {
             public string Tag;
             static Both() {}
@@ -26,6 +31,9 @@ namespace Client {
         public Mode In(int n) => new Mode(in n);
         public Many Ints() => new Many(1, 2);
         public Many Strings() => new Many("a", "b");
+        public Variadic RefValues(int n) => new Variadic(ref n, 1, 2);
+        public Variadic InValues(long n) => new Variadic(in n, "a", "b");
+        public Variadic OutValues(short n) => new Variadic(out n, 1.0, 2.0);
         public Both Instance() => new Both();
     }
 }`;
@@ -37,6 +45,9 @@ describe('C# overloaded constructor endpoints', () => {
     ['In#1', 'Mode.Mode#1~in int'],
     ['Ints#0', 'Many.Many#1~int[]'],
     ['Strings#0', 'Many.Many#1~string[]'],
+    ['RefValues#1', 'Variadic.Variadic#2~ref int,int[]'],
+    ['InValues#1', 'Variadic.Variadic#2~in long,string[]'],
+    ['OutValues#1', 'Variadic.Variadic#2~out short,double[]'],
     ['Instance#0', 'Both.Both#0'],
   ])('links %s to its declared overload', (method, constructor) => {
     expect(calls.targetsOf('Method:Endpoint.cs:Calls.' + method)).toEqual([

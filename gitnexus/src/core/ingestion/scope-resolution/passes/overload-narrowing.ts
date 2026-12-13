@@ -334,11 +334,12 @@ function excludeIncompatible(
     const params = rankedParameterTypes(d, rankFn);
     return argTypes.every((argType, index) => {
       const paramType = params && parameterTypeAt(params, index);
-      if (!paramType) {
+      // A missing argument in a divergent slot still needs proof, even
+      // after a different slot has ruled out every other declaration.
+      if (!paramType || argType === '') {
         unresolved.add(d);
         return true;
       }
-      if (argType === '') return true;
       const rank = rankFn(
         argType,
         paramType,

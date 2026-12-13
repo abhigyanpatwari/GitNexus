@@ -1236,7 +1236,7 @@ function arrayIndexArgument(
 function normalIndexArray(type: string, caller: ScopeId, scopes: ScopeResolutionIndexes) {
   if (!type || type === 'null' || type === 'default') return true;
   const shape = csharpArraySuffix(type);
-  if (!shape || shape.ranks.length !== 1 || shape.ranks[0] !== '[]') return false;
+  if (shape?.ranks.length !== 1 || shape.ranks[0] !== '[]') return false;
   const element = frameworkArgumentType(shape.element, caller, scopes);
   return element === 'int' || element === 'long';
 }

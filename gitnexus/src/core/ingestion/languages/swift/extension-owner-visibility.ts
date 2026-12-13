@@ -79,18 +79,14 @@ export function swiftNominalAccess(
   return { nominalAccess, visibleNominalAccess };
 }
 
-/** Whether `from` can name `candidate`'s type, for the files of one workspace. */
-export function swiftTypeVisibility(
+/** Compute the current module keys and the imports that expose a name,
+ * following scoped re-exports through the same workspace. */
+export function swiftVisibleModuleKeys(
   parsedFiles: readonly ParsedFile[],
   resolutionConfig: unknown,
-  options?: { readonly exactImports?: boolean },
-): SwiftTypeVisibility {
+) {
   const specs = swiftModuleSpecs(resolutionConfig);
-  if (specs === null) {
-    // No module list: the path heuristic the fallback veto uses.
-    return (from, candidate) =>
-      swiftIsGlobalNameFallbackPlausible({ callerParsed: from, candidate, resolutionConfig });
-  }
+  if (specs === null) return undefined;
 
   const keysByName = new Map<string, string[]>();
   for (const spec of specs) {
@@ -145,7 +141,21 @@ export function swiftTypeVisibility(
     visibleByFile.set(cacheKey, visible);
     return visible;
   };
+  return visibleKeysOf;
+}
 
+/** Whether `from` can name `candidate`'s type, for the files of one workspace. */
+export function swiftTypeVisibility(
+  parsedFiles: readonly ParsedFile[],
+  resolutionConfig: unknown,
+  options?: { readonly exactImports?: boolean },
+): SwiftTypeVisibility {
+  const visibleKeysOf = swiftVisibleModuleKeys(parsedFiles, resolutionConfig);
+  if (!visibleKeysOf) {
+    // No module list: the path heuristic the fallback veto uses.
+    return (from, candidate) =>
+      swiftIsGlobalNameFallbackPlausible({ callerParsed: from, candidate, resolutionConfig });
+  }
   const keysOf = moduleKeysCache(resolutionConfig);
   // A key no import can name: `__default__`, a one-file module (discovery may
   // have missed the target that owns it), or a module that is not importable.
@@ -211,11 +221,11 @@ export function swiftFullTypeName(
 export interface SwiftWrittenOwner {
   /** The extended type as written (`Foo.Bar`), or undefined when unknown. */
   readonly of: (parsed: ParsedFile, scope: Scope) => string | undefined;
-  /** Whether `written` can mean `candidate`, given the types visible there by qualified name. */
+  /** An absent import table restricts matching to exact type paths in the local target. */
   readonly names: (
     candidate: SymbolDefinition,
     written: string,
-    visibleTypes: ReadonlyMap<string, readonly SymbolDefinition[]>,
+    visibleTypes: ReadonlyMap<string, readonly SymbolDefinition[]> | undefined,
   ) => boolean;
 }
 
@@ -248,6 +258,9 @@ export function swiftWrittenOwner(
       const name = swiftFullTypeName(candidate, placementOf(candidate));
       if (!name) return false;
       if (name === written) return true;
+      // An imported type can shadow a module. Wait for the import-aware
+      // pass before interpreting the first segment as a module qualifier.
+      if (!visibleTypes) return false;
       const dot = written.indexOf('.');
       return (
         dot > 0 &&
