@@ -460,7 +460,7 @@ function buildParamDeductions(
     argIdx++;
     // A pack consumes a variable number of arguments. Keep counting
     // occurrences after it, but only use positions before the pack.
-    if (p.type === 'variadic_parameter_declaration') afterPack = true;
+    afterPack ||= p.type === 'variadic_parameter_declaration';
     const typeNode = p.childForFieldName('type');
     if (typeNode === null) continue;
     countTemplateParamOccurrences(typeNode, templateSet, occurrences);
