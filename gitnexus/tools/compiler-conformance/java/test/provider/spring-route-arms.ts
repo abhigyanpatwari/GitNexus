@@ -136,6 +136,21 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
       [],
       true,
     ],
+    [
+      'a path variable with an escaped regex and a bounded repetition',
+      CLASS(String.raw`@RequestMapping("/user/{id:\\d{2}\\w+}")`),
+      [String.raw`GET /user/{id:\\d{2}\\w+}/m`],
+      [String.raw`/user/{id:\\d{2}\\w+}`],
+      false,
+    ],
+    ['an escape outside a constraint', CLASS(String.raw`@RequestMapping("/a\\b")`), [], [], true],
+    [
+      'a Java escape in a constraint needs decoding',
+      CLASS(String.raw`@RequestMapping("/user/{id:\t}")`),
+      [],
+      [],
+      true,
+    ],
     ['a placeholder prefix', CLASS('@RequestMapping("${api.base}")'), [], [], true],
     [
       'a non-route member only',

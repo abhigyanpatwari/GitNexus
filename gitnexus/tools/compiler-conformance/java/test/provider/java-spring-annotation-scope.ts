@@ -4,14 +4,11 @@
  * method-level mapping annotations, `@RestController`, `@Controller` and `@FeignClient`, and the
  * check that a type may carry a composed mapping.
  *
- * javac 21 is the judge of the binding: every row below was compiled with stand-in annotation
- * types in the packages the Spring annotations live in (and in a package named `foreign`, and one
- * named `other` with an empty `Base`, `Iface` and `Holder`), and the annotations of the declaration
- * read by reflection. A row marked `spring` bound the annotation to
- * the stand-in of the Spring package; a row marked `other` bound it to another type. What a
- * mapping then serves rests on Spring's documented rules (a class-level mapping is the prefix of
- * its handlers, a `@FeignClient` interface is a client and not a controller, a controller
- * inherits the mappings of its interfaces); no Spring jar was run here.
+ * The expected bindings were recorded offline with javac 21 and reflection, using stand-in
+ * annotations in the framework and foreign packages. These tests replay the source against
+ * both extractors. A row marked `spring` bound to the framework stand-in and a row marked
+ * `other` bound to a different type. Route expectations follow Spring's documented rules for
+ * class prefixes, Feign clients and inherited mappings. They do not require Spring jars.
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -50,7 +47,7 @@ interface Kind {
   pkg: string;
   /** The annotation spelled with its arguments. */
   args: string;
-  /** The class the probe reads, and where the annotation under test sits in it. */
+  /** The declaration containing the annotation under test. */
   declare: (annotation: string, members: string) => string;
   /** Declarations the row needs beside the annotated one. */
   support?: string;
@@ -210,8 +207,8 @@ interface Spelling {
   before: (kind: Kind) => string;
   /** How the annotation name is written. */
   spell: (kind: Kind) => string;
-  /** A wrapper around the annotated declaration, and the prefix of its binary name. */
-  wrap?: { open: string; probe: string; close?: string };
+  /** A wrapper around the annotated declaration. */
+  wrap?: { open: string; close?: string };
   /** Kinds the spelling does not apply to: a field named like a package obscures it in an argument expression. */
   appliesTo?: (kind: Kind) => boolean;
   /** What replaces `MEMBER` in the wrapper: a type of the annotation's name unless given. */
@@ -283,7 +280,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: none,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    wrap: { open: 'class Outer { MEMBER' },
     binds: () => 'other',
   },
   {
@@ -299,7 +296,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Base {' },
     binds: () => 'other',
   },
   {
@@ -309,7 +306,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends other.Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends other.Base {' },
     binds: () => 'spring',
   },
   {
@@ -317,7 +314,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `interface Iface { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer implements other.Iface {', probe: 'Outer$' },
+    wrap: { open: 'class Outer implements other.Iface {' },
     binds: () => 'spring',
   },
   {
@@ -326,7 +323,7 @@ const SPELLINGS: Spelling[] = [
     before: (kind) =>
       `class Base { ${localType(kind.name)} } class Holder { static class Base { } }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Holder.Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Holder.Base {' },
     binds: () => 'spring',
   },
   {
@@ -334,7 +331,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Holder { static class Inner { ${localType(kind.name)} } }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Holder.Inner {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Holder.Inner {' },
     binds: () => 'other',
   },
   {
@@ -343,7 +340,7 @@ const SPELLINGS: Spelling[] = [
     before: (kind) =>
       `class Base { static class Inner { ${localType(kind.name)} } } class Holder extends Base { }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Holder.Inner {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Holder.Inner {' },
     binds: () => 'other',
   },
   {
@@ -475,7 +472,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends row.Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends row.Base {' },
     binds: () => 'other',
   },
   {
@@ -493,7 +490,7 @@ const SPELLINGS: Spelling[] = [
     imports: (kind) => `import other.Base; ${single(kind)}`,
     before: (kind) => `class Holder { static class Base { ${localType(kind.name)} } }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Base {' },
     binds: () => 'spring',
   },
   {
@@ -501,7 +498,7 @@ const SPELLINGS: Spelling[] = [
     imports: (kind) => `import other.Iface; ${single(kind)}`,
     before: (kind) => `class Holder { interface Iface { ${localType(kind.name)} } }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer implements Iface {', probe: 'Outer$' },
+    wrap: { open: 'class Outer implements Iface {' },
     binds: () => 'spring',
   },
   {
@@ -512,7 +509,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder { static class Base { MEMBER } static class Outer extends Base {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -525,7 +521,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder { interface Iface { MEMBER } static class Outer implements Iface {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -537,7 +532,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder { static class Base { MEMBER } static class Mid { static class Outer extends Base {',
       close: ' } } }',
-      probe: 'Holder$Mid$Outer$',
     },
     binds: () => 'other',
   },
@@ -546,7 +540,7 @@ const SPELLINGS: Spelling[] = [
     imports: (kind) => `import other.*; ${single(kind)}`,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Base {' },
     binds: () => 'other',
   },
   {
@@ -555,7 +549,7 @@ const SPELLINGS: Spelling[] = [
     imports: (kind) => `import row.Holder.*; ${single(kind)}`,
     before: (kind) => `class Holder { static class Base { ${localType(kind.name)} } }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Base {' },
     binds: () => 'other',
   },
   {
@@ -564,7 +558,7 @@ const SPELLINGS: Spelling[] = [
     imports: (kind) => `import static row.Holder.Base; ${single(kind)}`,
     before: (kind) => `class Holder { static class Base { ${localType(kind.name)} } }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends Base {' },
     binds: () => 'other',
   },
   {
@@ -639,7 +633,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: none,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    wrap: { open: 'class Outer { MEMBER' },
     member: (kind) => localType(escapedAt(kind.name, 2)),
     binds: () => 'other',
   },
@@ -672,7 +666,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: `class Outer extends ${escapedAt('Base', 2)} {`, probe: 'Outer$' },
+    wrap: { open: `class Outer extends ${escapedAt('Base', 2)} {` },
     binds: () => 'other',
   },
   {
@@ -680,7 +674,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: `class Outer extends ${escaped('Base')} {`, probe: 'Outer$' },
+    wrap: { open: `class Outer extends ${escaped('Base')} {` },
     binds: () => 'other',
   },
   {
@@ -688,7 +682,7 @@ const SPELLINGS: Spelling[] = [
     imports: single,
     before: (kind) => `class Base { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: `class Outer extends other.${escapedAt('Base', 2)} {`, probe: 'Outer$' },
+    wrap: { open: `class Outer extends other.${escapedAt('Base', 2)} {` },
     binds: () => 'spring',
   },
   {
@@ -719,7 +713,7 @@ const SPELLINGS: Spelling[] = [
     imports: none,
     before: none,
     spell: (kind) => `${kind.pkg}.${kind.name}`,
-    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    wrap: { open: 'class Outer { MEMBER' },
     member: (kind) => `static String ${kind.pkg.split('.')[0]};`,
     binds: () => 'spring',
   },
@@ -729,7 +723,7 @@ const SPELLINGS: Spelling[] = [
     imports: none,
     before: none,
     spell: (kind) => `${kind.pkg}.${kind.name}`,
-    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    wrap: { open: 'class Outer { MEMBER' },
     member: (kind) => `static void ${kind.pkg.split('.')[0]}() {}`,
     binds: () => 'spring',
   },
@@ -745,7 +739,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<String>.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -757,7 +750,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<java.util.List<java.util.List<String>>>.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -769,7 +761,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<String[]>.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -781,7 +772,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<java.util.List<?>>.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -795,7 +785,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends row.Holder<String>.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -808,7 +797,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends @Nn Holder.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -822,7 +810,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<String>.@Nn Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'other',
   },
@@ -832,7 +819,7 @@ const SPELLINGS: Spelling[] = [
     before: (kind) =>
       `@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Nn { Class<?> value() default Object.class; }\nclass Base { }\nclass Named { ${localType(kind.name)} }`,
     spell: (kind) => kind.name,
-    wrap: { open: 'class Outer extends @Nn(Named.class) Base {', probe: 'Outer$' },
+    wrap: { open: 'class Outer extends @Nn(Named.class) Base {' },
     binds: () => 'spring',
   },
   {
@@ -843,7 +830,6 @@ const SPELLINGS: Spelling[] = [
     wrap: {
       open: 'class Holder<T> { class Inner { } class Outer extends Holder<Named>.Inner {',
       close: ' } }',
-      probe: 'Holder$Outer$',
     },
     binds: () => 'spring',
   },
@@ -911,14 +897,10 @@ interface Row {
   label: string;
   kind: Kind;
   source: string;
-  /** The binary name of the class the probe reads. */
-  probe: string;
   binds: 'spring' | 'other';
   /** What the extractors read: javac's binding, or the framework's where the file cannot show it. */
   reads: 'spring' | 'other' | 'nothing';
 }
-
-const probeClass = (kind: Kind): string => (kind.inheritance ? 'Impl' : 'Ctl');
 
 const readOf = (spelling: Spelling, kind: Kind): Row['reads'] => {
   if (spelling.unreadable)
@@ -949,7 +931,6 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
     label: `${kind.title}: ${spelling.label}`,
     kind,
     source,
-    probe: `${spelling.inPackage ? `${spelling.inPackage}.` : ''}${spelling.wrap?.probe ?? ''}${probeClass(kind)}`,
     binds: spelling.binds(kind),
     reads: readOf(spelling, kind),
   };
@@ -1033,7 +1014,7 @@ describe('Spring annotations are read only where the name binds to the framework
       nothing: [],
     }[row.reads];
     const note = row.reads === row.binds ? '' : `, read as ${row.reads}`;
-    it(`${row.label} (javac: ${row.binds}${note})`, async () => {
+    it(`${row.label} (recorded binding: ${row.binds}${note})`, async () => {
       if (row.kind.inheritance) {
         assert.deepEqual(ingestionInherited(row.source), expected);
         assert.deepEqual(groupInherited(row.source), expected);

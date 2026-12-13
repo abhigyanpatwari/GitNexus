@@ -68,7 +68,7 @@ describeKotlin('Kotlin class-level paths the extractor cannot read', () => {
   it.each([
     ['a placeholder', `path = "${PLACEHOLDER}"`, []],
     ['a SpEL expression', 'path = "#{props.base}"', []],
-    ['an array with one placeholder', `path = ["/a", "${PLACEHOLDER}"]`, ['GET /a/x']],
+    ['a placeholder after a literal segment', `path = "/a/${PLACEHOLDER}"`, []],
     ['a plain literal', 'path = "/a"', ['GET /a/x']],
   ])('%s on a Feign client', (_label, argument, expected) => {
     expect(detections(client(argument), 'consumer')).toEqual(expected);

@@ -108,10 +108,32 @@ interface PrefixArms {
 
 const unread: PrefixArms = { paths: [], complete: false, fromArray: false };
 
+/** Match the method reader's source spelling for escaped regexes in
+ * {variable:pattern}. Ordinary Java string escapes still need decoding. */
+function unsupportedPathEscape(path: string): boolean {
+  if (!path.includes('\\')) return false;
+  let depth = 0;
+  let pattern = false;
+  let i = 0;
+  while (i < path.length) {
+    const char = path[i++];
+    if (char === '{') depth++;
+    else if (char === '}' && depth > 0) {
+      depth--;
+      if (!depth) pattern = false;
+    } else if (char === ':' && depth === 1) pattern = true;
+    else if (char === '\\') {
+      if (!pattern || path[i] !== '\\') return true;
+      i++;
+    }
+  }
+  return depth !== 0;
+}
+
 function literalPrefix(node: Parser.SyntaxNode): string | null {
   const path = javaRouteStringLiteral(node);
   // A property placeholder or SpEL expression needs the application's value resolver.
-  if (path === null || path.includes('${') || path.includes('#{') || path.includes('\\'))
+  if (path === null || path.includes('${') || path.includes('#{') || unsupportedPathEscape(path))
     return null;
   return path;
 }

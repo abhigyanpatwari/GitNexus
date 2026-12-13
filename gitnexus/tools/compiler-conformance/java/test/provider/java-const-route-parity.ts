@@ -45,6 +45,7 @@ import {
   extractJavaModuleConstants,
   foldJavaOperands,
 } from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
 
 const parser = new Parser();
@@ -1282,6 +1283,7 @@ interface Client { @GetMapping("/books") String books(); }`);
       'nested in the annotated controller itself',
       `@RestController @Validated @RequestMapping("/api") class Ctl {
   ${LOCAL_MAPPING}
+  @RequestMapping("/not-spring") public void local() {}
   @GetMapping(ApiPaths.EMPTY) public void root() {}
 }`,
       ['GET /api'],
@@ -1399,11 +1401,25 @@ class Outer {
   }
 
   it('publishes a mapping without a path on an interface through its implementing class', () => {
-    const tree = parse(`@RestController interface Contract { @GetMapping String root(); }
-@RestController class Impl implements Contract {}`);
+    const source = `@RestController interface Contract { @GetMapping String root(); }
+@RestController @RequestMapping("/base") class Impl implements Contract {
+  public String root() { return ""; }
+}`;
+    const tree = parse(source);
     assert.deepEqual(extractSpringRoutes(tree, 'Contract.java'), []);
-    const contract = extractSpringTypes(tree, 'Contract.java').find((t) => t.name === 'Contract');
-    assert.deepEqual(contract?.methods, [{ name: 'root', routes: [{ method: 'GET', path: '' }] }]);
+    const types = extractSpringTypes(tree, 'Contract.java');
+    const contract = types.find((t) => t.name === 'Contract');
+    assert.deepEqual(contract?.methods, [
+      {
+        name: 'root',
+        startIndex: source.indexOf('@GetMapping'),
+        routes: [{ method: 'GET', path: '' }],
+      },
+    ]);
+    assert.deepEqual(
+      resolveInheritedSpringRoutes(types).map((route) => route.path),
+      ['/base'],
+    );
   });
 
   it('reads duplicate prefix arrays a bounded number of times per declaration', (t) => {

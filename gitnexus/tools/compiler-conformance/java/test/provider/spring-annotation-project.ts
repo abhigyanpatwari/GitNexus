@@ -11,6 +11,8 @@ import {
   extractSpringRoutes,
   extractSpringTypes,
 } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import type { RouteRetention } from '../../../../../dist/core/ingestion/language-provider.js';
+import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { projectAnnotationRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-annotation-project.js';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
@@ -25,6 +27,32 @@ const web = 'org.springframework.web.bind.annotation';
 const java = 'app/src/main/java/';
 const kt = 'app/src/main/kotlin/';
 const files: Record<string, string> = {
+  [java + 'regex/Paths.java']: String.raw`package regex;
+import ${web}.*;
+@RestController @RequestMapping("/user/{id:\\d+}") class Paths {
+  @GetMapping("/child") void child() {}
+}
+@RestController class Arrays {
+  @GetMapping({"/array-a", "/array-b"}) void value() {}
+  @GetMapping(path = {"/array-c", "/array-d"}) void path() {}
+}`,
+  [kt + 'DefaultAlias.kt']: `import ${web}.RestController
+import vendor.Fake as WinGetMapping
+class Inside {
+  class Layer { typealias GetMapping = ${web}.GetMapping }
+  class Local { typealias GetMapping = standin.Fake }
+}
+@RestController class DefaultAlias {
+  @Inside.Layer.GetMapping("/default-alias") fun keep() {}
+  @Inside.Local.GetMapping("/foreign-default-alias") fun ignore() {}
+  @WinGetMapping("/foreign-renamed") fun renamed() {}
+}`,
+  [kt + 'uses/Vendor.kt']: `package uses
+import ${web}.RestController
+import vendor.WinGetMapping
+@RestController class VendorApi {
+  @WinGetMapping("/vendor") fun keep() {}
+}`,
   [java + 'custom/WinGetMapping.java']:
     'package custom; import java.lang.annotation.Retention; import java.lang.annotation.RetentionPolicy; @Retention(RetentionPolicy.RUNTIME) public @interface WinGetMapping { String value(); }',
   [java + 'uses/Vendor.java']:
@@ -225,6 +253,10 @@ async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<str
 
 it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
   assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), [
+    '/array-a',
+    '/array-b',
+    '/array-c',
+    '/array-d',
     '/base',
     '/base/fixed',
     '/base/literal',
@@ -238,6 +270,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/inherited',
     '/isolated',
     '/real/requires-prefix',
+    String.raw`/user/{id:\\d+}/child`,
     '/wild-explicit',
     '/wild-field',
     '/wild-independent',
@@ -248,8 +281,10 @@ if (KOTLIN_HTTP_PLUGIN)
   it('binds imported alias chains in their declaring package and source set', async () => {
     assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), [
       '/alias',
+      '/default-alias',
       '/nested-real',
       '/qualified-alias',
+      '/vendor',
       '/visible',
       '/wildcard',
     ]);
@@ -265,6 +300,11 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       .map((n) => [n.properties.name, n.properties.filePath])
       .sort();
     const expected = [
+      ['/array-a', java + 'regex/Paths.java'],
+      ['/array-b', java + 'regex/Paths.java'],
+      ['/array-c', java + 'regex/Paths.java'],
+      ['/array-d', java + 'regex/Paths.java'],
+      [String.raw`/user/{id:\\d+}/child`, java + 'regex/Paths.java'],
       ['/base', java + 'inherit/Controller.java'],
       ['/base/fixed', java + 'inherit/Controller.java'],
       ['/base/literal', java + 'inherit/Controller.java'],
@@ -284,6 +324,8 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
     ];
     if (KOTLIN_HTTP_PLUGIN)
       expected.push(
+        ['/default-alias', kt + 'DefaultAlias.kt'],
+        ['/vendor', kt + 'uses/Vendor.kt'],
         ['/nested-real', kt + 'app/MemberApi.kt'],
         ['/qualified-alias', kt + 'nested/NestedAlias.kt'],
         ['/alias', kt + 'app/KotlinApi.kt'],
@@ -308,9 +350,17 @@ it('retains independent first-pass routes on timeout, continues with the next re
   });
   const slowSource = `package app;
 import org.springframework.web.bind.annotation.*;
-@org.springframework.web.bind.annotation.RestController class Slow {
-  @GetMapping("/uncertain") void bad() {}
+interface Contract {
+  @org.springframework.web.bind.annotation.GetMapping("/from-contract") void inherited();
+  @org.springframework.web.bind.annotation.GetMapping("/must-not-fall-back") void bad();
+  @GetMapping("/also-uncertain") void unknown();
+}
+@org.springframework.web.bind.annotation.RestController class Slow implements Contract {
+  @GetMapping("/uncertain") public void bad() {}
+  @org.springframework.web.bind.annotation.GetMapping("/overload") public void bad(int id) {}
   @org.springframework.web.bind.annotation.GetMapping("/stable") void good() {}
+  public void inherited() {}
+  public void unknown() {}
 }
 @org.springframework.web.bind.annotation.RestController class Independent {
   @org.springframework.web.bind.annotation.GetMapping("/other") void other() {}
@@ -321,6 +371,7 @@ import org.springframework.web.bind.annotation.*;
   const inherited = extractSpringTypes(original, slowFile);
   assert.deepEqual(capturedRoutes.map((r) => r.routePath).sort(), [
     '/other',
+    '/overload',
     '/stable',
     '/uncertain',
   ]);
@@ -360,24 +411,29 @@ import org.springframework.web.bind.annotation.*;
       if (file === 'app/Good.java') return 'class Good {}';
       return undefined;
     },
-    replaceFileRoutes: (
-      file: string,
-      _replacement?: typeof inherited,
-      retain?: (capture: (typeof capturedRoutes)[number] | (typeof inherited)[number]) => boolean,
-    ) => {
+    replaceFileRoutes: (file: string, _replacement?: typeof inherited, retain?: RouteRetention) => {
       replaced.push(file);
       if (file !== slowFile) return;
       assert.ok(retain);
       assert.deepEqual(
         capturedRoutes
-          .filter(retain)
+          .filter(retain.route)
           .map((r) => r.routePath)
           .sort(),
-        ['/other', '/stable'],
+        ['/other', '/overload', '/stable'],
+      );
+      const retained = inherited.flatMap((type) => retain.inheritance(type) ?? []);
+      assert.deepEqual(
+        retained.map((type) => [type.name, type.methods.map((method) => method.name)]),
+        [
+          ['Contract', ['inherited', 'bad']],
+          ['Slow', ['bad', 'good', 'inherited', 'unknown']],
+          ['Independent', ['other']],
+        ],
       );
       assert.deepEqual(
-        inherited.filter(retain).map((type) => type.name),
-        ['Independent'],
+        resolveInheritedSpringRoutes(retained).map((r) => r.path),
+        ['/from-contract'],
       );
     },
     resolveImportTargets: () => [],

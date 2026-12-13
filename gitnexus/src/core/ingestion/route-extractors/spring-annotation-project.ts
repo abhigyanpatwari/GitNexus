@@ -1,5 +1,5 @@
 import type Parser from 'tree-sitter';
-import type { LanguageProvider } from '../language-provider.js';
+import type { LanguageProvider, RouteRetention } from '../language-provider.js';
 import { logger } from '../../logger.js';
 import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { springAnnotationHomes, type SharedSpringType } from './spring-shared.js';
@@ -30,7 +30,8 @@ interface AnnotationRead {
   names: string[];
   start: number;
   end: number;
-  owner?: string;
+  ownerStart?: number;
+  methodStart?: number;
 }
 
 /** Include every name observed by the first-pass binder in the project rescan requests. */
@@ -143,7 +144,6 @@ export function trackAnnotationReads(
   binder: (lookup: AnnotationLookup) => (annotation: Parser.SyntaxNode) => unknown,
   classes: ReadonlySet<string>,
   methodKind: string,
-  typeName: (node: Parser.SyntaxNode) => string | undefined,
   lineOffset: number,
 ) {
   const names = new Set<string>();
@@ -176,8 +176,35 @@ export function trackAnnotationReads(
         names: [...names],
         start: declaration.startPosition.row + lineOffset,
         end: declaration.endPosition.row + lineOffset,
-        owner: node ? typeName(node) : undefined,
+        ownerStart: node?.startIndex,
+        methodStart: declaration.type === methodKind ? declaration.startIndex : undefined,
       });
+    },
+  };
+}
+
+/** A failed rescan invalidates only declarations that relied on a sibling.
+ * File-local offsets distinguish overloaded methods and same-named nested classes. */
+function annotationRetention(affected: AnnotationRead[]): RouteRetention {
+  return {
+    route: (route) =>
+      affected.every((read) => route.lineNumber < read.start || route.lineNumber > read.end),
+    inheritance(type) {
+      const local = affected.filter(
+        (read) =>
+          read.ownerStart === undefined ||
+          type.startIndex === undefined ||
+          read.ownerStart === type.startIndex,
+      );
+      if (!local.length) return type;
+      if (local.some((read) => read.methodStart === undefined)) return undefined;
+      const excluded = new Set(local.map((read) => read.methodStart));
+      return {
+        ...type,
+        methods: type.methods.filter(
+          (method) => method.startIndex !== undefined && !excluded.has(method.startIndex),
+        ),
+      };
     },
   };
 }
@@ -223,15 +250,7 @@ export function projectAnnotationRoutes(
       if (!tree) {
         const affected = reads?.filter((read) => read.names.some((name) => lookup.has(name)));
         if (affected?.length) {
-          context.replaceFileRoutes(filePath, [], (capture) => {
-            if ('lineNumber' in capture)
-              return affected.every(
-                (read) => capture.lineNumber < read.start || capture.lineNumber > read.end,
-              );
-            return affected.every(
-              (read) => read.owner !== undefined && read.owner !== capture.name,
-            );
-          });
+          context.replaceFileRoutes(filePath, [], annotationRetention(affected));
         }
         continue;
       }

@@ -15,7 +15,7 @@
  * @module
  */
 
-import type { LanguageProvider } from '../language-provider.js';
+import type { LanguageProvider, RouteRetention } from '../language-provider.js';
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
 import {
@@ -1681,10 +1681,7 @@ export async function runChunkedParseAndResolve(
     (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
   >();
   const replacedRoutes = new Map<string, readonly SharedSpringType[]>();
-  const retainFirstPass = new Map<
-    string,
-    (capture: ExtractedDecoratorRoute | SharedSpringType) => boolean
-  >();
+  const retainFirstPass = new Map<string, RouteRetention>();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
@@ -1731,7 +1728,8 @@ export async function runChunkedParseAndResolve(
     const captured = allDecoratorRoutes[index];
     if (
       captured &&
-      (!replacedRoutes.has(captured.filePath) || retainFirstPass.get(captured.filePath)?.(captured))
+      (!replacedRoutes.has(captured.filePath) ||
+        retainFirstPass.get(captured.filePath)?.route(captured))
     )
       withResolvedRoutes.push(captured);
   }
@@ -1991,9 +1989,10 @@ export async function runChunkedParseAndResolve(
   // interface's own per-file routes were suppressed at extraction). Mirrors the
   // group layer via the shared `resolveInheritedSpringRoutes` so both agree.
   const inheritanceTypes = replacedRoutes.size
-    ? allSpringTypes.filter(
-        (type) => !replacedRoutes.has(type.filePath) || retainFirstPass.get(type.filePath)?.(type),
-      )
+    ? allSpringTypes.flatMap((type) => {
+        if (!replacedRoutes.has(type.filePath)) return type;
+        return retainFirstPass.get(type.filePath)?.inheritance(type) ?? [];
+      })
     : allSpringTypes;
   for (const types of replacedRoutes.values())
     for (const type of types) inheritanceTypes.push(type);

@@ -201,7 +201,6 @@ export function kotlinAnnotationFacts(
           (lookup) => kotlinAnnotationBinder(root, lookup),
           TYPE_DECLARATIONS,
           'function_declaration',
-          nameOf,
           lineOffset,
         );
   const packageName = kotlinAnnotationPackage(root);
@@ -331,7 +330,8 @@ class KotlinAnnotationScope {
     if (external) return external;
     if (springAnnotationHomes(terminal)?.includes(target.slice(0, separator)))
       return springTarget(terminal, name);
-    return homes ? 'foreign' : 'unproven';
+    // An import alias alone cannot turn a foreign annotation into a vendor mapping.
+    return homes || terminal !== name ? 'foreign' : 'unproven';
   }
 
   /** A class binds to itself, so the annotation is another class; a typealias binds to its target. */
@@ -528,8 +528,8 @@ class KotlinAnnotationScope {
 
   /** The segments of `path` after the package the file declares, if it leads through that package. */
   private afterOwnPackage(path: string[]): string[] | undefined {
-    const own = this.packageName()?.split('.');
-    if (!own || path.length <= own.length || !own.every((segment, i) => path[i] === segment)) {
+    const own = this.packageName()?.split('.') ?? [];
+    if (path.length <= own.length || !own.every((segment, i) => path[i] === segment)) {
       return undefined;
     }
     return path.slice(own.length);

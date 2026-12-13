@@ -376,6 +376,8 @@ export function joinInheritedSpringPath(
  */
 export interface SharedSpringType {
   filePath: string;
+  /** Start offsets identify the exact first-pass declarations during a partial rescan. */
+  startIndex?: number;
   kind: 'class' | 'interface';
   name: string;
   /** Class-level `@RequestMapping` prefixes — one per array element. */
@@ -389,7 +391,11 @@ export interface SharedSpringType {
   prefixUnreadable?: boolean;
   implementedInterfaces: string[];
   isController: boolean;
-  methods: Array<{ name: string; routes: Array<{ method: string } & SpringMethodPath> }>;
+  methods: Array<{
+    name: string;
+    startIndex?: number;
+    routes: Array<{ method: string } & SpringMethodPath>;
+  }>;
 }
 
 export type SpringMethodPath =

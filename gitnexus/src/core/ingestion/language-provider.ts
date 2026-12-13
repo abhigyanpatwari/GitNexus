@@ -317,6 +317,12 @@ export interface DeclaredSourceDirectory {
   ): readonly (readonly string[])[];
 }
 
+/** Select independent first-pass captures when a provider cannot rescan a file. */
+export interface RouteRetention {
+  route(capture: ExtractedDecoratorRoute): boolean;
+  inheritance(capture: SharedSpringType): SharedSpringType | undefined;
+}
+
 interface LanguageProviderConfig {
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
@@ -815,7 +821,7 @@ interface LanguageProviderConfig {
       readonly replaceFileRoutes?: (
         filePath: string,
         inheritance?: readonly SharedSpringType[],
-        retainFirstPass?: (capture: ExtractedDecoratorRoute | SharedSpringType) => boolean,
+        retainFirstPass?: RouteRetention,
       ) => void;
       readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];

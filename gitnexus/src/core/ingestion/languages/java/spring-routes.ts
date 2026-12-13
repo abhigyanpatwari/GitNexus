@@ -373,12 +373,13 @@ export function extractSpringTypes(
             for (const path of annotationRoutePaths(ann)) routes.push({ method: verb, ...path });
           }
         }
-        return { name: methodName, routes };
+        return { name: methodName, startIndex: methodNode.startIndex, routes };
       })
       .filter((m): m is NonNullable<typeof m> => m !== null);
 
     out.push({
       filePath,
+      startIndex: typeNode.startIndex,
       kind,
       name,
       classPrefixes: prefix?.paths ?? [],

@@ -442,7 +442,6 @@ export function javaAnnotationFacts(
           },
           namedTypes,
           'method_declaration',
-          declaredName,
           lineOffset,
         );
   const packageName = javaAnnotationPackage(root);
