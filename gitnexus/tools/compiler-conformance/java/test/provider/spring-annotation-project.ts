@@ -58,6 +58,29 @@ import vendor.WinGetMapping
   [java + 'uses/Vendor.java']:
     `package uses; import org.springframework.web.bind.annotation.RestController; import custom.WinGetMapping; @RestController class Vendor { @WinGetMapping("/foreign-vendor") public String run() { return ""; } }`,
 
+  [java + 'foo/bar/RequestMapping.java']: `package foo.bar;
+public @interface RequestMapping { String value(); }`,
+  [java + 'foo/bar/Block.java']: String.raw`package foo./* comment */\u0062ar;
+import ${web}.*;
+@RestController @RequestMapping("/foreign") class Block {
+  @GetMapping("/package-block") void keep() {}
+}`,
+  [java + 'foo/bar/Line.java']: String.raw`package foo // a ; .
+  . \u0062ar;
+import ${web}.*;
+@RestController @RequestMapping("/foreign") class Line {
+  @GetMapping("/package-line") void keep() {}
+}`,
+  [java + 'foo/bar/Escaped.java']: String.raw`package foo.\u002f* ; comment *\u002f\u0062ar;
+import ${web}.*;
+@RestController @RequestMapping("/foreign") class Escaped {
+  @GetMapping("/package-escaped") void keep() {}
+}`,
+  [java + 'foo/bar/Plain.java']: String.raw`package foo. /* normal */ bar;
+import ${web}.*;
+@RestController @RequestMapping("/foreign") class Plain {
+  @GetMapping("/package-plain") void keep() {}
+}`,
   [java + 'escaped/ImportComment.java']: String.raw`package escaped;
 import sibling./* embedded ; static ignored */Get\u004dapping;
 import ${web}.RestController;
@@ -321,6 +344,10 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/independent',
     '/inherited',
     '/isolated',
+    '/package-block',
+    '/package-escaped',
+    '/package-line',
+    '/package-plain',
     '/real/requires-prefix',
     '/shadow-item',
     String.raw`/user/{id:\\d+}/child`,
@@ -374,6 +401,10 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/currency-control', java + 'escaped/Currency.java'],
       ['/import-control', java + 'escaped/ImportComment.java'],
       ['/import-line', java + 'escaped/ImportLine.java'],
+      ['/package-block', java + 'foo/bar/Block.java'],
+      ['/package-line', java + 'foo/bar/Line.java'],
+      ['/package-escaped', java + 'foo/bar/Escaped.java'],
+      ['/package-plain', java + 'foo/bar/Plain.java'],
       ['/wild-explicit', java + 'wild/Explicit.java'],
       ['/wild-field', java + 'wild/Values.java'],
       ['/wild-independent', java + 'wild/Foreign.java'],

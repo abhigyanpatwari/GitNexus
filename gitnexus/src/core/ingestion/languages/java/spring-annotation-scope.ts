@@ -191,40 +191,39 @@ interface ImportDeclaration {
   onDemand: boolean;
 }
 
-/** The text of a `keyword ... ;` declaration between its keyword and its first semicolon. */
-function textAfterKeyword(text: string, keyword: string): string | undefined {
-  const start = text.indexOf(keyword);
-  if (start < 0) return undefined;
-  const end = text.indexOf(';', start);
-  return text.slice(start + keyword.length, end < 0 ? undefined : end);
+/** Translate escapes before lexing the name. A package can even have an
+ * escaped comment delimiter that hid the real end of the declaration. */
+function nameDeclaration(node: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+  if (!node.hasError) return node;
+  if (!node.text.includes(String.raw`\u`)) return undefined;
+  const isPackage = node.type === 'package_declaration';
+  const source = isPackage ? node.tree.rootNode.text.slice(node.startIndex) : node.text;
+  try {
+    const root = parseSourceSafe(getJavaParser(), javaIdentifier(source)).rootNode;
+    const recovered = root.firstNamedChild;
+    if (recovered?.type !== node.type || recovered.hasError) return undefined;
+    if (!isPackage && (root.hasError || root.namedChildCount !== 1)) return undefined;
+    return recovered;
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return undefined;
+    throw error;
+  }
 }
 
-/**
- * What an import declaration imports. A name written with an escape leaves `ERROR` nodes in the
- * declaration, so it is read from the source text, unicode escapes translated.
- */
-function readImportDeclaration(node: Parser.SyntaxNode): ImportDeclaration | undefined {
-  let declaration = node;
-  if (node.hasError) {
-    const source = javaIdentifier(node.text);
-    if (source === node.text) return undefined;
-    try {
-      const root = parseSourceSafe(getJavaParser(), source).rootNode;
-      const recovered = root.firstNamedChild;
-      if (root.hasError || root.namedChildCount !== 1 || recovered?.type !== 'import_declaration')
-        return undefined;
-      declaration = recovered;
-    } catch (error) {
-      if (error instanceof ParseTimeoutError) return undefined;
-      throw error;
-    }
-  }
+function declarationTarget(declaration: Parser.SyntaxNode): string | undefined {
   const target = declaration.namedChildren.find(
     (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
   );
+  return target && javaTypeText(target);
+}
+
+function readImportDeclaration(node: Parser.SyntaxNode): ImportDeclaration | undefined {
+  const declaration = nameDeclaration(node);
+  if (!declaration) return undefined;
+  const target = declarationTarget(declaration);
   if (!target) return undefined;
   return {
-    target: javaTypeText(target),
+    target,
     isStatic: declaration.children.some((child) => child.type === 'static'),
     onDemand: declaration.namedChildren.some((child) => child.type === 'asterisk'),
   };
@@ -316,13 +315,9 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
 }
 
 export function javaAnnotationPackage(root: Parser.SyntaxNode): string {
-  const declaration = root.namedChildren.find((node) => node.type === 'package_declaration');
-  if (!declaration) return '';
-  return declaration.hasError
-    ? (textAfterKeyword(javaIdentifier(declaration.text), 'package')?.replace(/\s+/g, '') ?? '')
-    : (declaration.namedChildren.find(
-        (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
-      )?.text ?? '');
+  const node = root.namedChildren.find((child) => child.type === 'package_declaration');
+  const declaration = node && nameDeclaration(node);
+  return declaration ? (declarationTarget(declaration) ?? '') : '';
 }
 
 // These JDK annotations describe a declaration and carry no Spring request mapping.
@@ -424,26 +419,26 @@ function collectAnnotationMembers(
     collectAnnotationMembers(member, ownerName, packageName, out, scope, importPackage);
 }
 
+function javaAnnotationTracker(root: Parser.SyntaxNode, lineOffset: number) {
+  return trackAnnotationReads(
+    (lookup) => {
+      const bind = springAnnotationBinder(root, lookup);
+      return (annotation) => {
+        bind(annotation);
+        if (namedTypes.has(annotation.parent?.parent?.type ?? '')) bind.isNonMapping?.(annotation);
+      };
+    },
+    namedTypes,
+    'method_declaration',
+    lineOffset,
+  );
+}
+
 export function javaAnnotationFacts(
   root: Parser.SyntaxNode,
   lineOffset?: number,
 ): AnnotationFileFacts {
-  const tracker =
-    lineOffset === undefined
-      ? undefined
-      : trackAnnotationReads(
-          (lookup) => {
-            const bind = springAnnotationBinder(root, lookup);
-            return (annotation) => {
-              bind(annotation);
-              if (namedTypes.has(annotation.parent?.parent?.type ?? ''))
-                bind.isNonMapping?.(annotation);
-            };
-          },
-          namedTypes,
-          'method_declaration',
-          lineOffset,
-        );
+  const tracker = lineOffset === undefined ? undefined : javaAnnotationTracker(root, lineOffset);
   const packageName = javaAnnotationPackage(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
   const qualified = (name: string) => (packageName ? packageName + '.' + name : name);
@@ -571,6 +566,14 @@ function parseSpringModifiers(
   return standard;
 }
 
+/** A wildcard supplies a candidate only. The binder checks lexical, explicit
+ * and same-package names in the original compilation unit. */
+function headerAnnotationName(written: string, imports: Imports, home: string): string | undefined {
+  if (written.includes('.')) return written;
+  const wildcard = imports.onDemand.has(home) ? home + '.' + written : undefined;
+  return imports.single.get(written) ?? wildcard;
+}
+
 /** A recovered header proves the prefix only if each annotation is classified. */
 function detachedSpringMappings(
   owner: Parser.SyntaxNode,
@@ -586,10 +589,7 @@ function detachedSpringMappings(
   for (const annotation of annotations) {
     const written = annotation.childForFieldName('name')?.text;
     if (!written) return undefined;
-    // A wildcard supplies a candidate only. The binder checks lexical,
-    // explicit and same-package names in the original compilation unit.
-    const wildcard = imports.onDemand.has(home) ? home + '.' + written : undefined;
-    const name = written.includes('.') ? written : (imports.single.get(written) ?? wildcard);
+    const name = headerAnnotationName(written, imports, home);
     if (name === home + '.RestController') standard.push(annotation);
     else if (name?.endsWith('.RequestMapping')) {
       hasMapping = true;
@@ -995,14 +995,7 @@ class AnnotationScope {
   private packageName(): string | undefined {
     if (!this.packageRead) {
       this.packageRead = true;
-      const declaration = this.root.namedChildren.find(
-        (child) => child.type === 'package_declaration',
-      );
-      this.packageText = declaration?.hasError
-        ? textAfterKeyword(javaIdentifier(declaration.text), 'package')?.split(/\s+/).join('')
-        : declaration?.namedChildren.find(
-            (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
-          )?.text;
+      this.packageText = javaAnnotationPackage(this.root) || undefined;
     }
     return this.packageText;
   }
