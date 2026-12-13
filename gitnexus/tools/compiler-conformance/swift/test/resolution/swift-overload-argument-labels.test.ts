@@ -48,6 +48,13 @@ func runWrongLabel(svc: Service) { svc.route(bcc: "c") }
 func runAmbiguousLabel(svc: Service) -> Int {
     return svc.ping(id: 9)
 }
+
+class Widget {
+    init(from value: Int) {}
+    init(with value: Int) {}
+}
+func buildFrom() -> Widget { Widget(from: 1) }
+func buildWith() -> Widget { Widget(with: 2) }
 `;
 
 describe.skipIf(!swiftAvailable)(
@@ -69,6 +76,11 @@ describe.skipIf(!swiftAvailable)(
         .filter((edge) => edge.source === callerName)
         .map((edge) => edge.rel.targetId);
     }
+
+    it('links labeled initializer calls to the type even with two same-arity init declarations', () => {
+      expect(callTargetsFrom('buildFrom')).toEqual([`Class:${FILE}:Widget`]);
+      expect(callTargetsFrom('buildWith')).toEqual([`Class:${FILE}:Widget`]);
+    });
 
     it('disambiguates same-arity labeled overloads (svc.load(id: 1))', () => {
       expect(callTargetsFrom('runById')).toEqual([`Function:${FILE}:Service.load#1~Int`]);

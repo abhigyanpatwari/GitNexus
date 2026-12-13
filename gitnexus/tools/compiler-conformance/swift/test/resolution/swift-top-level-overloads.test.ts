@@ -16,6 +16,11 @@ func plain() -> Int { labelled(1) }
 func direct() -> Int { labelled(x: 1) }
 func external() -> Int { labelled(with: 1) }
 
+func load(from path: String) -> Int { swiftHelperOne() }
+func convert(from x: Int) -> Int { swiftHelperOne() }
+func convert(to x: String) -> Int { swiftHelperTwo() }
+func useLoad() -> Int { load(from: "path") }
+
 func useSwift() -> Int {
     return f(1, 2)
 }
@@ -28,6 +33,19 @@ func useSwift() -> Int {
       .map((rel) => rel.targetId)
       .sort();
   }
+
+  it('keeps ordinary IDs when the name and parameter types already distinguish the function', () => {
+    expect(callsFrom('Function:s.swift:useLoad#0')).toEqual(['Function:s.swift:load#1~String']);
+    expect(callsFrom('Function:s.swift:load#1~String')).toEqual([
+      'Function:s.swift:swiftHelperOne#0',
+    ]);
+    expect(callsFrom('Function:s.swift:convert#1~Int')).toEqual([
+      'Function:s.swift:swiftHelperOne#0',
+    ]);
+    expect(callsFrom('Function:s.swift:convert#1~String')).toEqual([
+      'Function:s.swift:swiftHelperTwo#0',
+    ]);
+  });
 
   it('preserves external labels on both sides of calls between equal-type overloads', () => {
     const [plain, direct, external] = ['plain', 'direct', 'external'].map((caller) => {
@@ -64,6 +82,9 @@ describe('Swift free functions overloaded only by result type', () => {
 func text() -> String { "text" }
 func choose(by x: Int) -> Int { number() }
 func choose(by x: Int) -> String { text() }
+func mixed(by x: Int) -> Int { number() }
+func mixed(by x: Int) -> String { text() }
+func mixed(with x: Int) -> Int { number() }
 func make() -> Int { number() }
 func make() -> String { text() }
 func select(_ x: Int) -> Int { number() }
@@ -75,7 +96,7 @@ func ambiguous() { _ = choose(by: 0) }
   it('attributes each body to its own declaration with or without argument labels', () => {
     const { graph } = result();
     const calls = [...graph.iterRelationships()].filter((edge) => edge.type === 'CALLS');
-    for (const signature of ['choose#1~Int~labels:by', 'make#0', 'select#1~Int']) {
+    for (const signature of ['choose#1~Int', 'mixed#1~Int~labels:by', 'make#0', 'select#1~Int']) {
       for (const [type, helper] of [
         ['Int', 'number'],
         ['String', 'text'],
@@ -87,6 +108,7 @@ func ambiguous() { _ = choose(by: 0) }
         ]);
       }
     }
+    expect(graph.getNode('Function:main.swift:mixed#1~Int~labels:with')).toBeDefined();
     expect(calls.filter((edge) => edge.sourceId === 'Function:main.swift:ambiguous#0')).toEqual([]);
   });
 });

@@ -145,10 +145,34 @@ export interface RustModuleLocation {
 
 const moduleKey = (file: string, module: string): string => JSON.stringify([file, module]);
 
+/** One target's extern prelude. An unknown name can prevent a negative
+ * lookup, but only a proven dependency root can supply a module. */
+class CargoImports {
+  private readonly roots = new Map<string, Set<string>>();
+  hasUnknownLibraryName = false;
+
+  add(name: string, root?: string): void {
+    let roots = this.roots.get(name);
+    if (!roots) {
+      roots = new Set();
+      this.roots.set(name, roots);
+    }
+    if (root !== undefined) roots.add(root);
+  }
+
+  get(name: string): ReadonlySet<string> | undefined {
+    return this.roots.get(name);
+  }
+
+  possibleExternName(name: string): boolean {
+    return this.hasUnknownLibraryName || this.roots.has(name);
+  }
+}
+
 class RustCargoTargets {
   constructor(
     readonly targetsByFile: ReadonlyMap<string, ReadonlySet<string>>,
-    readonly rootImports: ReadonlyMap<string, ReadonlyMap<string, ReadonlySet<string>>>,
+    readonly rootImports: ReadonlyMap<string, CargoImports>,
     readonly publicUsesByFile: ReadonlyMap<string, ReadonlySet<string>>,
     readonly relativeUseByFile: ReadonlyMap<string, boolean | null>,
     readonly moduleChildren: ReadonlyMap<string, readonly RustModuleLocation[]>,
@@ -291,14 +315,15 @@ export async function loadRustResolutionConfig(repoPath: string): Promise<unknow
  * macro. Unavailable target information cannot exclude that possibility. */
 export function rustCargoMayImportCrate(config: unknown, file: string, name: string): boolean {
   if (config instanceof RustExternPrelude) {
-    for (const imported of config.imports.values()) if (imported.has(name)) return true;
+    for (const imported of config.imports.values())
+      if (imported.possibleExternName(name)) return true;
     return false;
   }
   if (!(config instanceof RustCargoTargets)) return true;
   const roots = config.targetsByFile.get(file);
   if (!roots?.size) return true;
   for (const root of roots) {
-    if (config.rootImports.get(root)?.has(name) !== false) return true;
+    if (config.rootImports.get(root)?.possibleExternName(name) !== false) return true;
   }
   return false;
 }
@@ -377,7 +402,7 @@ export function rustImportReachesCargoTarget(
 function cargoRootImports(
   manifests: ReadonlyMap<string, Table>,
   targets: ReadonlyMap<string, readonly string[]>,
-): Map<string, Map<string, Set<string>>> {
+): Map<string, CargoImports> {
   const libraries = new Map<string, { root: string; name: string }>();
   for (const [manifest, data] of manifests) {
     if (!table(data.package)) continue;
@@ -395,7 +420,7 @@ function cargoRootImports(
       });
     }
   }
-  const result = new Map<string, Map<string, Set<string>>>();
+  const result = new Map<string, CargoImports>();
   for (const [manifest, data] of manifests) {
     if (!table(data.package)) continue;
     const dir = path.posix.dirname(manifest);
@@ -418,19 +443,17 @@ function cargoRootImports(
     ];
     for (const target of targets.get(manifest) ?? []) {
       let imports = result.get(target);
-      if (!imports) result.set(target, (imports = new Map()));
-      const add = (name: string, root?: string) => {
-        let roots = imports.get(name);
-        if (!roots) imports.set(name, (roots = new Set()));
-        if (root !== undefined) roots.add(root);
-      };
+      if (!imports) {
+        imports = new CargoImports();
+        result.set(target, imports);
+      }
       const own = libraries.get(manifest);
       const buildRoot = path.posix.join(
         dir,
         typeof data.package.build === 'string' ? data.package.build : 'build.rs',
       );
       const isBuild = data.package.build !== false && target === buildRoot;
-      if (own && !isBuild) add(own.name, own.root);
+      if (own && !isBuild) imports.add(own.name, own.root);
       for (const section of sections) {
         // Libraries/binaries can also compile as unit-test targets, so retain
         // dev dependencies across cfg modes. Build scripts have their own
@@ -442,8 +465,6 @@ function cargoRootImports(
           for (const [key, declared] of Object.entries(deps)) {
             const inherited = table(declared) && declared.workspace === true;
             const dep = inherited ? workspaceDeps[key] : declared;
-            // Keep the extern name even when the dependency is outside the
-            // indexed workspace. An empty set supplies no module target.
             const dependency =
               table(dep) && typeof dep.path === 'string'
                 ? libraries.get(
@@ -453,10 +474,11 @@ function cargoRootImports(
             // Cargo uses the dependency key whenever `package` is explicit,
             // even if it equals the package name and [lib].name differs.
             const renamed = table(dep) && typeof dep.package === 'string';
-            add(
-              renamed || !dependency ? key.replaceAll('-', '_') : dependency.name,
-              dependency?.root,
-            );
+            // Without a rename, [lib].name need not match the package key.
+            // An unindexed manifest cannot disprove any particular name.
+            if (renamed) imports.add(key.replaceAll('-', '_'), dependency?.root);
+            else if (dependency) imports.add(dependency.name, dependency.root);
+            else imports.hasUnknownLibraryName = true;
           }
         }
       }

@@ -255,21 +255,62 @@ const returnTypeOf = memoizeDeclarationFact(extractSwiftReturnType);
 const nameOf = memoizeDeclarationFact(extractSwiftName);
 
 // The worker uses the same suffix for a declaration and for its outgoing calls.
-// Keep ordinary IDs stable. Add the result only if the parameter ID collides.
+// Add labels and then results only when they distinguish colliding IDs.
 const fileSuffixes = new WeakMap<object, ReadonlyMap<number, string>>();
 
 function parameterSuffix(node: SyntaxNode): string {
   const parameters = parametersOf(node);
   const types = declarationParameterTypes(parameters);
-  const labels = node.namedChildren
-    .filter((child) => child.type === 'parameter')
-    .map(swiftExternalParameterLabel);
-  const labelTag =
-    labels.length === parameters.length && !labels.includes(undefined) && labels.some(Boolean)
-      ? `~labels:${labels.join(',')}`
-      : '';
   const typeTag = types.length ? `~${types.join(',')}` : '';
-  return `#${parameters.length}${typeTag}${labelTag}`;
+  return `#${parameters.length}${typeTag}`;
+}
+
+function swiftLabelGroups(functions: readonly SyntaxNode[]): Map<string, SyntaxNode[]> {
+  const groups = new Map<string, SyntaxNode[]>();
+  for (const fn of functions) {
+    const labels = fn.namedChildren
+      .filter((child) => child.type === 'parameter')
+      .map(swiftExternalParameterLabel);
+    const tag =
+      labels.length === parametersOf(fn).length &&
+      !labels.includes(undefined) &&
+      labels.some(Boolean)
+        ? `~labels:${labels.join(',')}`
+        : '';
+    const group = groups.get(tag);
+    if (group) group.push(fn);
+    else groups.set(tag, [fn]);
+  }
+  return groups;
+}
+
+function recordSwiftResultSuffixes(
+  group: readonly SyntaxNode[],
+  suffix: string,
+  suffixes: Map<number, string>,
+): void {
+  if (group.length < 2) return;
+  const results = group.map((fn) => returnTypeOf(fn) ?? 'Void');
+  if (new Set(results).size === 1) return;
+  group.forEach((fn, i) => {
+    suffixes.set(fn.id, `${suffix}~returns:${results[i]}`);
+  });
+}
+
+function recordSwiftLabelSuffixes(
+  functions: readonly SyntaxNode[],
+  suffix: string,
+  suffixes: Map<number, string>,
+): void {
+  if (functions.length < 2) return;
+  const labels = swiftLabelGroups(functions);
+  for (const [tag, overloads] of labels) {
+    const labelTag = labels.size > 1 ? tag : '';
+    if (labelTag) {
+      for (const fn of overloads) suffixes.set(fn.id, suffix + labelTag);
+    }
+    recordSwiftResultSuffixes(overloads, suffix + labelTag, suffixes);
+  }
 }
 
 function topLevelSuffixes(file: SyntaxNode): ReadonlyMap<number, string> {
@@ -278,19 +319,13 @@ function topLevelSuffixes(file: SyntaxNode): ReadonlyMap<number, string> {
   for (const fn of file.namedChildren) {
     if (fn.type !== 'function_declaration') continue;
     const suffix = parameterSuffix(fn);
-    if (suffix.includes('~labels:')) suffixes.set(fn.id, suffix);
     const key = nameOf(fn) + '\0' + suffix;
     const group = groups.get(key);
     if (group) group.functions.push(fn);
     else groups.set(key, { suffix, functions: [fn] });
   }
   for (const { suffix, functions: group } of groups.values()) {
-    if (group.length < 2) continue;
-    const results = group.map((fn) => returnTypeOf(fn) ?? 'Void');
-    if (new Set(results).size === 1) continue;
-    group.forEach((fn, i) => {
-      suffixes.set(fn.id, `${suffix}~returns:${results[i]}`);
-    });
+    recordSwiftLabelSuffixes(group, suffix, suffixes);
   }
   return suffixes;
 }

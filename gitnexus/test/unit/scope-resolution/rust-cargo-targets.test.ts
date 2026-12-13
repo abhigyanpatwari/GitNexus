@@ -37,7 +37,7 @@ describe('Cargo manifest target metadata', () => {
     const root = fixture({
       'Cargo.toml':
         PACKAGE +
-        '[dependencies]\nother-crate = "1"\nvendor = { package = "tool", version = "1" }\n',
+        '[dependencies]\nother-crate = { package = "other-crate", version = "1" }\nvendor = { package = "tool", version = "1" }\n',
       'src/lib.rs': '#[custom_macro] mod helper;',
       'src/helper.rs': 'pub fn run() {}',
     });
@@ -48,6 +48,36 @@ describe('Cargo manifest target metadata', () => {
     expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'hidden')).toBe(false);
     expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'src/helper.rs')).toBeUndefined();
     expect(rustCargoImportedModules(config, 'src/lib.rs', ['vendor'], '', true)).toBeUndefined();
+  });
+
+  it.each(['"1"', '{ git = "https://example.invalid/upstream" }', '{ path = "../missing" }'])(
+    'allows an unknown library name for an unindexed dependency %s without inventing a target',
+    async (dependency) => {
+      const root = fixture({
+        'Cargo.toml': `${PACKAGE}[dependencies]\nupstream = ${dependency}\n`,
+        'src/lib.rs': '',
+        'build.rs': 'fn main() {}',
+      });
+      const config = await loadRustCargoTargets(root);
+      expect(config).toBeDefined();
+      expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'public_api')).toBe(true);
+      expect(rustCargoMayImportCrate(config, 'build.rs', 'public_api')).toBe(false);
+      expect(rustImportNamesCargoRoot(config, 'src/lib.rs', 'src/lib.rs', 'public_api')).toBe(
+        false,
+      );
+    },
+  );
+
+  it('preserves possible custom library names when the module walk stops', async () => {
+    const root = fixture({
+      'Cargo.toml': `${PACKAGE}[dependencies]\nupstream = "1"\n`,
+      'src/lib.rs': '#[custom_macro] mod helper;',
+      'src/helper.rs': 'pub fn run() {}',
+    });
+    expect(await loadRustCargoTargets(root)).toBeUndefined();
+    const config = await loadRustResolutionConfig(root);
+    expect(config).toBeDefined();
+    expect(rustCargoMayImportCrate(config, 'src/lib.rs', 'public_api')).toBe(true);
   });
 
   it.each(['2015', '2018'])(
@@ -378,6 +408,7 @@ describe('Rust module membership', () => {
         'consumer/src/lib.rs': '',
       });
       const config = await loadRustCargoTargets(dir);
+      expect(rustCargoMayImportCrate(config, 'consumer/src/lib.rs', 'unrelated')).toBe(false);
       expect(
         rustImportNamesCargoRoot(
           config,

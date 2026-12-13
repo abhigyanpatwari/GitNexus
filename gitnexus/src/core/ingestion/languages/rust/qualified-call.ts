@@ -85,6 +85,7 @@ interface TraitImplMaps {
   readonly ufcsImpls: Map<string, SymbolDefinition[]>;
   readonly traitImpls: Set<string>;
   readonly receiverMethods: Map<string, SymbolDefinition[]>;
+  readonly defaults: Map<string, TraitDefaults>;
 }
 
 const qualifiedFacts = new WeakMap<ScopeResolutionIndexes['defs'], QualifiedFacts>();
@@ -104,6 +105,53 @@ interface TraitImplementation {
   readonly methods: Readonly<Record<string, string>>;
   readonly traitDef: SymbolDefinition;
   readonly argumentKey?: string;
+  /** Only populated for traits with default bodies and a known list of overrides. */
+  readonly overrides?: Set<string>;
+}
+
+interface TraitDefault {
+  readonly method: SymbolDefinition;
+  readonly mode: string | undefined;
+}
+
+interface TraitDefaults {
+  readonly methods: Map<string, TraitDefault[]>;
+  readonly implementations: TraitImplementation[];
+}
+
+function collectTraitDefaults(
+  scope: Scope,
+  mode: string | null,
+  byOwner: Map<string, TraitDefaults>,
+): void {
+  for (const method of scope.ownedDefs) {
+    if (!method.ownerId || !method.qualifiedName || method.type !== 'Method') continue;
+    let owner = byOwner.get(method.ownerId);
+    if (!owner) {
+      owner = { methods: new Map(), implementations: [] };
+      byOwner.set(method.ownerId, owner);
+    }
+    const name = canonicalRustIdent(tailSegment(method.qualifiedName));
+    const entry = { method, mode: mode ?? undefined };
+    const list = owner.methods.get(name);
+    if (list) list.push(entry);
+    else owner.methods.set(name, [entry]);
+  }
+}
+
+function traitDefaultsByOwner(files: readonly ParsedFile[]): Map<string, TraitDefaults> {
+  const byOwner = new Map<string, TraitDefaults>();
+  for (const parsed of files) {
+    const defaults = rustMacroFactsOf(parsed).traitDefaults;
+    if (!defaults) continue;
+    for (const scope of parsed.scopes) {
+      if (scope.kind !== 'Function') continue;
+      const { startLine, startCol } = scope.range;
+      const mode = defaults[startLine + ':' + startCol];
+      if (mode !== undefined) collectTraitDefaults(scope, mode, byOwner);
+    }
+  }
+  return byOwner;
 }
 
 /** Compare trait arguments in their own scopes. A nominal type must resolve
@@ -156,7 +204,11 @@ function qualifiedReceiver(type: string, lookup: QualifiedLookup): string | unde
   return argumentsKey && key + '<' + argumentsKey + '>';
 }
 
-function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
+function traitImplementations(
+  parsed: ParsedFile,
+  lookup: QualifiedLookup,
+  defaults: ReadonlyMap<string, TraitDefaults>,
+) {
   const implementations = new Map<ScopeId, TraitImplementation>();
   const receivers = rustMacroFactsOf(parsed).traitReceivers;
   if (!receivers) return implementations;
@@ -169,13 +221,17 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
     const declaration = { ...lookup, callerParsed: parsed, site };
     const receiver = qualifiedReceiver(impl.type, declaration);
     const traitDef = resolveUfcsTypeOwner(impl.trait, declaration);
-    if (traitDef)
-      implementations.set(scope.id, {
-        receiver,
-        methods: impl.methods,
-        traitDef,
-        argumentKey: traitArgumentKey(typeApplicationArguments(impl.trait), declaration),
-      });
+    if (!traitDef) continue;
+    const inherited = defaults.get(traitDef.nodeId);
+    const entry: TraitImplementation = {
+      receiver,
+      methods: impl.methods,
+      traitDef,
+      overrides: inherited && !impl.unknownOverrides ? new Set() : undefined,
+      argumentKey: traitArgumentKey(typeApplicationArguments(impl.trait), declaration),
+    };
+    implementations.set(scope.id, entry);
+    inherited?.implementations.push(entry);
   }
   return implementations;
 }
@@ -184,34 +240,55 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
  * receiver parameter, which can reborrow &mut T as &T for an &self method. */
 function indexTraitMethod(
   facts: TraitImplMaps,
-  key: string,
+  { receiver, traitDef, argumentKey }: TraitImplementation,
+  name: string,
   method: SymbolDefinition,
   mode: string | undefined,
 ): void {
-  addImplEntry(facts.ufcsImpls, key, method);
-  if (mode === undefined) return;
-  addImplEntry(facts.receiverMethods, mode + key, method);
-  if (mode === '&') addImplEntry(facts.receiverMethods, '&mut ' + key, method);
+  const traitMethod = traitDef.nodeId + '\0' + name;
+  facts.traitImpls.add(traitMethod);
+  // An unproven receiver still rules out a fallback to the signature.
+  if (!receiver) return;
+  const base = receiver + '\0' + traitMethod;
+  for (const key of argumentKey ? [base, base + '\0' + argumentKey] : [base]) {
+    addImplEntry(facts.ufcsImpls, key, method);
+    if (mode === undefined) continue;
+    addImplEntry(facts.receiverMethods, mode + key, method);
+    if (mode === '&') addImplEntry(facts.receiverMethods, '&mut ' + key, method);
+  }
 }
 
-function indexImplMethods(
-  scope: Scope,
-  { receiver, methods, traitDef, argumentKey }: TraitImplementation,
-  facts: TraitImplMaps,
-): void {
+function indexImplMethods(scope: Scope, impl: TraitImplementation, facts: TraitImplMaps): void {
   const { startLine, startCol } = scope.range;
-  const mode = methods[startLine + ':' + startCol];
+  const mode = impl.methods[startLine + ':' + startCol];
   for (const method of scope.ownedDefs) {
     if (!method.qualifiedName || !isOverloadableCallable(method.type)) continue;
     const name = canonicalRustIdent(tailSegment(method.qualifiedName));
     if (!name) continue;
-    const traitMethod = traitDef.nodeId + '\0' + name;
-    facts.traitImpls.add(traitMethod);
-    // An unproven receiver still rules out a fallback to the signature.
-    if (!receiver) continue;
-    const base = receiver + '\0' + traitMethod;
-    indexTraitMethod(facts, base, method, mode);
-    if (argumentKey) indexTraitMethod(facts, base + '\0' + argumentKey, method, mode);
+    impl.overrides?.add(name);
+    indexTraitMethod(facts, impl, name, method, mode);
+  }
+}
+
+/** Expand only a requested default, once per trait and method. An unused
+ * body should not multiply the two dispatch indexes by the impl count. */
+function indexInheritedMethods(
+  facts: TraitImplMaps,
+  trait: SymbolDefinition | undefined,
+  name: string,
+): void {
+  if (!trait) return;
+  const owner = facts.defaults.get(trait.nodeId);
+  if (!owner?.implementations.length) return;
+  const bodies = owner.methods.get(name);
+  if (!bodies) return;
+  owner.methods.delete(name);
+  if (!owner.methods.size) facts.defaults.delete(trait.nodeId);
+  facts.traitImpls.add(trait.nodeId + '\0' + name);
+  for (const impl of owner.implementations) {
+    // A macro can supply an override absent from the source.
+    if (!impl.overrides || impl.overrides.has(name)) continue;
+    for (const { method, mode } of bodies) indexTraitMethod(facts, impl, name, method, mode);
   }
 }
 
@@ -223,9 +300,10 @@ function populateTraitImplMaps(
     ufcsImpls: new Map(),
     traitImpls: new Set(),
     receiverMethods: new Map(),
+    defaults: traitDefaultsByOwner(parsedFiles),
   };
   for (const parsed of parsedFiles) {
-    const implementations = traitImplementations(parsed, lookup);
+    const implementations = traitImplementations(parsed, lookup, facts.defaults);
     if (!implementations.size) continue;
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Function' || scope.parent === null) continue;
@@ -469,10 +547,12 @@ function resolveUfcsOrTraitImpl(
 
   const ufcs = typeof qualifier === 'string' && ufcsQualifier(qualifier);
   if (ufcs) {
+    const trait = resolveUfcsTypeOwner(ufcs.trait, lookup);
+    indexInheritedMethods(facts, trait, name);
     const target = uniqueTraitImpl(
       facts.ufcsImpls,
       qualifiedReceiver(ufcs.receiver, lookup),
-      resolveUfcsTypeOwner(ufcs.trait, lookup),
+      trait,
       lookup,
       ufcs.trait,
     );
@@ -490,6 +570,7 @@ function resolveUfcsOrTraitImpl(
   if (!owner) return undefined;
   if (owner.type !== 'Trait' && owner.type !== 'Interface')
     return associatedMember(owner, site, scopes) ?? null;
+  indexInheritedMethods(facts, owner, name);
   if (!facts.traitImpls.has(owner.nodeId + '\0' + name))
     return associatedMember(owner, site, scopes) ?? null;
 

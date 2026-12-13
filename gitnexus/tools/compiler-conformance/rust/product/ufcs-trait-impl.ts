@@ -28,7 +28,16 @@ const ITEMS_FILE = 'src/items.rs';
 const LIB_SOURCE = `pub mod items;
 pub mod left;
 pub mod right;
+pub mod provided;
+use provided::Message;
 use items::{Alpha, Beta, ItemA, ItemB, Shared};
+
+macro_rules! override_text { () => { fn text(&self) -> i32 { 99 } }; }
+impl Message for ItemA { override_text!(); }
+impl Message for ItemB {}
+pub fn supplied_by_macro(x: &ItemA) -> i32 { Message::text(x) }
+pub fn default_in_another_file(x: &ItemB) -> i32 { <ItemB as Message>::text(x) }
+pub fn repeated_default(x: &mut ItemB) -> i32 { Message::text(x) }
 
 pub fn pick_alpha(a: &ItemA) -> i32 {
     <ItemA as Alpha>::tag(a)
@@ -48,6 +57,15 @@ pub fn pick_shared(a: &ItemA) -> i32 {
 pub fn pick_borrowed(value: ItemB) -> i32 {
     Shared::shared(&value)
 }
+
+pub fn inherited(b: &ItemB) -> i32 { Shared::extra(b) }
+pub fn inherited_explicit(b: &ItemB) -> i32 { <ItemB as Shared>::extra(b) }
+pub fn inherited_borrowed(b: ItemB) -> i32 { Shared::extra(&b) }
+pub fn overridden(a: &ItemA) -> i32 { Shared::extra(a) }
+pub fn not_implemented(x: &Input) -> i32 { Shared::extra(x) }
+pub fn not_implemented_explicit(x: &Input) -> i32 { <Input as Shared>::extra(x) }
+pub fn missing_borrow(x: ItemB) -> i32 { Shared::extra(x) }
+pub fn missing_receiver() -> i32 { Shared::extra() }
 
 pub fn before_shadow(a: &ItemA) -> i32 {
     let a = Shared::shared(a);
@@ -96,6 +114,8 @@ pub fn mixed_calls(x: &ItemB) -> i32 {
 
 pub trait Decode<T> {
     fn decode(&self) -> i32;
+    fn fallback(&self) -> i32 { 8 }
+    fn factory() -> i32 { 9 }
 }
 impl Decode<u8> for Input {
     fn decode(&self) -> i32 { 7 }
@@ -104,6 +124,10 @@ pub fn matching(x: &Input) -> i32 { <Input as Decode<u8>>::decode(x) }
 pub fn wrong_argument(x: &Input) -> i32 { <Input as Decode<u16>>::decode(x) }
 pub fn unknown_argument(x: &Input) -> i32 { <Input as Decode<Missing>>::decode(x) }
 pub fn wrong_turbofish(x: &Input) -> i32 { Decode::<u16>::decode(x) }
+pub fn default_for_u8(x: &Input) -> i32 { <Input as Decode<u8>>::fallback(x) }
+pub fn default_for_u16(x: &Input) -> i32 { <Input as Decode<u16>>::fallback(x) }
+pub fn inherited_factory() -> i32 { <Input as Decode<u8>>::factory() }
+pub fn unbound_factory() -> i32 { Decode::<u8>::factory() }
 
 pub struct Slot<T>(T);
 pub trait Select {
@@ -129,6 +153,7 @@ pub trait Beta {
 
 pub trait Shared {
     fn shared(&self) -> i32;
+    fn extra(&self) -> i32 { 12 }
 }
 
 pub struct ItemA;
@@ -156,6 +181,7 @@ impl Beta for ItemB {
 }
 
 impl Shared for ItemA {
+    fn extra(&self) -> i32 { 13 }
     fn shared(&self) -> i32 {
         3
     }
@@ -180,6 +206,7 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
           [ITEMS_FILE]: ITEMS_SOURCE,
           'src/left.rs': 'pub trait Mark { fn stamp(&self) -> i32; }',
           'src/right.rs': 'pub trait Mark { fn stamp(&self) -> i32; }',
+          'src/provided.rs': 'pub trait Message { fn text(&self) -> i32 { 1 } }',
         });
         result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
       } finally {
@@ -245,6 +272,38 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
   it('selects the receiver implementation when multiple types implement the trait', () => {
     expect(callTargetsFrom('pick_shared')).toEqual(['Function:src/items.rs:ItemA.shared#0']);
     expect(callTargetsFrom('pick_borrowed')).toEqual(['Function:src/items.rs:ItemB.shared#0']);
+  });
+
+  it('uses the inherited body only for implementations without an override', () => {
+    for (const caller of ['inherited', 'inherited_explicit', 'inherited_borrowed']) {
+      expect(callTargetsFrom(caller)).toEqual([`Function:${ITEMS_FILE}:Shared.extra#0`]);
+    }
+    expect(callTargetsFrom('overridden')).toEqual([`Function:${ITEMS_FILE}:ItemA.extra#0`]);
+  });
+
+  it('preserves a trait-only file and does not infer a default across a macro override', () => {
+    for (const caller of ['default_in_another_file', 'repeated_default']) {
+      expect(callTargetsFrom(caller)).toEqual(['Function:src/provided.rs:Message.text#0']);
+    }
+    expect(callTargetsFrom('supplied_by_macro')).toEqual([]);
+  });
+
+  it('requires the right receiver and a matching implementation before using a default', () => {
+    for (const caller of [
+      'not_implemented',
+      'not_implemented_explicit',
+      'missing_borrow',
+      'missing_receiver',
+    ]) {
+      expect(callTargetsFrom(caller)).toEqual([]);
+    }
+  });
+
+  it('matches generic defaults and requires explicit Self for an associated function', () => {
+    expect(callTargetsFrom('default_for_u8')).toEqual([`Function:${LIB_FILE}:Decode.fallback#0`]);
+    expect(callTargetsFrom('default_for_u16')).toEqual([]);
+    expect(callTargetsFrom('inherited_factory')).toEqual([`Function:${LIB_FILE}:Decode.factory#0`]);
+    expect(callTargetsFrom('unbound_factory')).toEqual([]);
   });
 
   it('suppresses Trait::method when the receiver type is ambiguous', () => {

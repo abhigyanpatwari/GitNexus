@@ -248,6 +248,9 @@ export interface RustMacroFacts {
   readonly blockMacros?: Readonly<Record<string, RustBlockMacro>>;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   readonly traitReceivers?: Readonly<Record<string, RustTraitReceiver>>;
+  /** Trait methods with bodies, keyed by their function scope. A null mode
+   * can be invoked via an explicit Self but supplies no receiver evidence. */
+  readonly traitDefaults?: Readonly<Record<string, string | null>>;
   readonly macros: readonly {
     readonly name: string;
     readonly line: number;
@@ -271,6 +274,7 @@ interface RustTraitReceiver {
   readonly type: string;
   readonly trait: string;
   readonly methods: Readonly<Record<string, string>>;
+  readonly unknownOverrides?: boolean;
 }
 
 const macroFactsByFile = new Map<string, RustMacroFacts>();
@@ -283,6 +287,7 @@ function storeRustFacts(
   if (Object.keys(traitReceivers).length) {
     macroFactsByFile.set(filePath, { ...facts, traitReceivers });
   } else if (
+    facts.traitDefaults ||
     facts.indexDeclarations ||
     facts.invocations ||
     facts.definitions ||
@@ -686,7 +691,8 @@ export function emitRustScopeCaptures(
   }
 
   const traitReceivers: Record<string, RustTraitReceiver> = {};
-  out.push(...synthesizeRustInheritanceReferences(tree.rootNode, traitReceivers));
+  const traitDefaults: Record<string, string | null> = {};
+  out.push(...synthesizeRustInheritanceReferences(tree.rootNode, traitReceivers, traitDefaults));
 
   // An external macro prelude or an include can introduce names invisible to the index.
   const uncertainPrelude = hasOpaqueMacroPrelude(tree.rootNode, sourceText);
@@ -712,6 +718,7 @@ export function emitRustScopeCaptures(
       ...(preludeScopes.length > 0 && { noImplicitPreludeScopes: preludeScopes }),
       ...(noStd && { noStd }),
       ...(unexpandedItems && { unexpandedItems }),
+      ...(Object.keys(traitDefaults).length && { traitDefaults }),
     },
     traitReceivers,
   );
@@ -1076,18 +1083,30 @@ export function synthesizeRustMacroArgumentCalls(
 function synthesizeRustInheritanceReferences(
   root: SyntaxNode,
   receivers: Record<string, RustTraitReceiver>,
+  defaults: Record<string, string | null>,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   walkNamedTree(root, (node) => {
+    // Required signatures have no body. An ordinary function nested
+    // inside a default method is not a member of the trait either.
+    if (node.type === 'function_item' && node.parent?.parent?.type === 'trait_item') {
+      const { row, column } = node.startPosition;
+      defaults[row + 1 + ':' + column] = traitMethodReceiver(node) ?? null;
+      return;
+    }
     if (node.type !== 'impl_item') return;
     const traitField = node.childForFieldName('trait');
     const typeField = node.childForFieldName('type');
     if (traitField === null || typeField === null) return;
+    const body = node.childForFieldName('body');
+    const unknownOverrides =
+      !body || body.hasError || body.namedChildren.some((item) => item.type === 'macro_invocation');
     const { row, column } = node.startPosition;
     receivers[row + 1 + ':' + column] = {
       trait: traitField.text,
       type: typeField.text,
       methods: collectTraitMethods(node),
+      ...(unknownOverrides && { unknownOverrides }),
     };
     const traitName = bareTypeIdentifier(traitField);
     const structName = bareTypeIdentifier(typeField);
