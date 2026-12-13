@@ -23,6 +23,7 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { nestedParameterBindings } from './nested-bindings.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 
 const NAMED_FUNCTION_NODE_TYPES = new Set([
@@ -40,6 +41,7 @@ export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMat
     // Anchor params inside the body when present; for bodyless protocol
     // requirements there is no Function scope to bind locals into, so skip.
     if (bodyNode !== null) {
+      out.push(...nestedParameterBindings(bodyNode, params));
       for (const p of params) {
         if (p.type === null || p.name === '') continue;
         out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));

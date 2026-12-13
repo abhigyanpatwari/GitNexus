@@ -385,6 +385,8 @@ interface LanguageProviderConfig {
   /** Tree-sitter query strings for definitions, imports, calls, heritage.
    *  Required for tree-sitter languages; empty string for standalone processors. */
   readonly treeSitterQueries: string;
+  /** Extract the terminal name from a nested `@name.declarator` in a definition query. */
+  readonly declaratorName?: (declarator: SyntaxNode) => SyntaxNode | null;
 
   /**
    * Optional source-text transform that runs **before** tree-sitter parses the file.
@@ -604,6 +606,8 @@ interface LanguageProviderConfig {
 
   /** Free functions have distinct graph identities for each callable signature. */
   readonly overloadsFreeFunctions?: boolean;
+  /** Additional receiver qualification that distinguishes member overloads with the same explicit signature. */
+  readonly receiverQualifier?: (declaration: SyntaxNode) => string | undefined;
 
   // ── Template constraint extraction (SFINAE / `requires`) ────────────
   /**
@@ -814,6 +818,7 @@ interface LanguageProviderConfig {
   readonly resolveRouteFacts?: (
     files: readonly { filePath: string; facts: unknown }[],
     context: {
+      readonly graph?: KnowledgeGraph;
       readonly routeHookConfig?: RouteHookConfig;
       /** Read the source of a fact-bearing file when other files settle its bindings. */
       readonly readRouteSource?: (filePath: string) => string | undefined;

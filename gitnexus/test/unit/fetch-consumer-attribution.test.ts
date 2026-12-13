@@ -10,10 +10,29 @@ import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import type { KnowledgeGraph } from '../../src/core/graph/types.js';
 import { processNextjsFetchRoutes } from '../../src/core/ingestion/call-processor.js';
+import { linkMiniProgramCalls } from '../../src/core/ingestion/languages/typescript/mini-program.js';
 import type { ExtractedFetchCall } from '../../src/core/ingestion/workers/parse-worker.js';
 
 const FILE = 'src/client.ts';
 const REPOS = new Map([['/api/repos', ['GET /api/repos']]]);
+
+it('joins zero-based app methods and stops at the root for unrelated absolute paths', () => {
+  const graph = createKnowledgeGraph();
+  addCallable(graph, 'Method:app:refresh', 0, 0, 'Method', '/project/app.js');
+  addCallable(graph, 'Method:page:onLoad', 1, 1, 'Method', '/project/pages/list.js');
+  const calls = [{ name: 'refresh', line: 1 }];
+  linkMiniProgramCalls(graph, [
+    {
+      filePath: '/project/app.js',
+      facts: { mini: { appMethods: [{ name: 'refresh', line: 0 }], calls: [] } },
+    },
+    { filePath: '/project/pages/list.js', facts: { mini: { appMethods: [], calls } } },
+    { filePath: '/elsewhere/page.js', facts: { mini: { appMethods: [], calls } } },
+  ]);
+  expect([...graph.iterRelationshipsByType('CALLS')]).toMatchObject([
+    { sourceId: 'Method:page:onLoad', targetId: 'Method:app:refresh' },
+  ]);
+});
 
 function addCallable(
   graph: KnowledgeGraph,
@@ -44,6 +63,51 @@ const reasons = (graph: KnowledgeGraph): string[] =>
   [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
 
 describe('FETCHES consumer attribution (#3644)', () => {
+  it('uses the default method only for mounted routes and respects an explicit GET everywhere', () => {
+    const get = 'GET /api/repos';
+    const post = 'POST /api/repos';
+    const routes = new Map([['/api/repos', [get, post]]]);
+    const implicit = { ...site(3), httpMethod: 'GET', implicitHttpMethod: true as const };
+    const graph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      graph,
+      [implicit, { ...site(4, 'explicit.ts'), httpMethod: 'GET' }],
+      routes,
+    );
+    expect(
+      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([
+      ['File:' + FILE, 'Route:' + get],
+      ['File:' + FILE, 'Route:' + post],
+      ['File:explicit.ts', 'Route:' + get],
+    ]);
+    const mounted = createKnowledgeGraph();
+    processNextjsFetchRoutes(mounted, [implicit], routes, undefined, {
+      urls: routes,
+      methods: new Map([
+        [get, 'GET'],
+        [post, 'POST'],
+      ]),
+      ordinary: new Set(),
+    });
+    expect([...mounted.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:' + get,
+    ]);
+  });
+
+  it('selects the most specific path that accepts the request method', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/api/[name]', ['POST /api/[name]']],
+    ]);
+    processNextjsFetchRoutes(graph, [{ ...site(3), httpMethod: 'POST' }], routes);
+
+    expect([...graph.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:POST /api/[name]',
+    ]);
+  });
+
   it('names the callable whose span contains the request site', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 6);
@@ -348,7 +412,7 @@ describe('FETCHES consumer attribution (#3644)', () => {
     // `/api/repos` is served by an ordinary route; `POST /v2/repos` is mounted for POST and is
     // reached by the actual URL of a request sent with POST.
     const routes = new Map([
-      ['/api/repos', ['GET /api/repos']],
+      ['/api/repos', ['GET /api/repos', 'POST /api/repos']],
       ['/v2/repos', ['POST /v2/repos']],
     ]);
     const mounts = {
@@ -370,7 +434,7 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
       const edges = [...graph.iterRelationshipsByType('FETCHES')];
       expect(edges.map((edge) => edge.targetId).sort(compareCodeUnits)).toEqual([
-        'Route:GET /api/repos',
+        'Route:POST /api/repos',
         'Route:POST /v2/repos',
       ]);
       expect(edges.map((edge) => edge.reason)).toEqual([
@@ -395,7 +459,11 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
     it('counts a request that links the one URL once', () => {
       const graph = createKnowledgeGraph();
-      const plain: ExtractedFetchCall = { ...site(3, FILE, '/api/repos'), site: 0 };
+      const plain: ExtractedFetchCall = {
+        ...site(3, FILE, '/api/repos'),
+        site: 0,
+        httpMethod: 'GET',
+      };
 
       processNextjsFetchRoutes(graph, [plain], routes, undefined, mounts);
 

@@ -2,6 +2,7 @@
  * C++: diamond inheritance + include-based imports + ambiguous #include disambiguation
  */
 import { describe, it, expect, beforeAll } from 'vitest';
+import type { ParameterTypeClass } from 'gitnexus-shared';
 import path from 'path';
 import {
   FIXTURES,
@@ -2135,33 +2136,33 @@ describe('C++ anonymous namespace symbols visible in same TU', () => {
 });
 
 // ---------------------------------------------------------------------------
-// U2: integer-width overload ambiguity suppresses CALLS edge entirely
-// (PR #1520 review follow-up plan U2; Claude review Finding 5)
+// A concrete argument distinguishes integer widths. The untyped member
+// read on its own still cannot choose between the two declarations.
 // ---------------------------------------------------------------------------
 
-describe('C++ ambiguous integer-width overloads', () => {
+describe('C++ integer-width overloads', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'cpp-overload-int-long'), () => {});
   }, 60000);
 
-  it('emits zero CALLS edges when process(int)/process(long) collide after normalization', () => {
+  it('selects only process(int) for the int literal', () => {
     const calls = getRelationships(result, 'CALLS');
     const processCalls = calls.filter((c) => c.source === 'run' && c.target === 'process');
-    // Exact .toBe(0): any non-zero count is a regression. count=1 = arbitrary
-    // pick (the bug U2 fixes); count=2+ would require an ambiguous-edge model
-    // GitNexus does not have. The resolver must suppress entirely.
-    expect(processCalls.length).toBe(0);
+    expect(processCalls.map(({ rel }) => rel.targetId)).toEqual([
+      'Method:service.h:Service.process#1~int',
+    ]);
   });
 
-  it('records a structured suppression reason for normalization ambiguity', () => {
+  it('keeps the separate member read ambiguous without call argument evidence', () => {
     const outcomes = getResolutionOutcomes(result)
       .filter((o) => o.kind === 'suppressed')
       .filter(
         (o) =>
           o.name === 'process' &&
           o.phase === 'receiver-bound-calls' &&
+          o.siteKind === 'read' &&
           o.filePath.endsWith('caller.cpp') &&
           o.reason === 'overload-ambiguous-normalization',
       );
@@ -2212,12 +2213,14 @@ describe('C++ overload resolution — conversion-rank disambiguation (#1578)', (
     expect(fIntEdges.length).toBe(1);
   });
 
-  it('g(42) emits zero CALLS edges — int/long normalize to same type, ambiguous', () => {
+  it('selects distinct g(int) and g(long) declarations even with the same normalized base', () => {
     const calls = getRelationships(result, 'CALLS');
     const gCalls = calls.filter((c) => c.source === 'run' && c.target === 'g');
-    // g(int) and g(long) both normalize to parameterTypes=['int'],
-    // so isOverloadAmbiguousAfterNormalization triggers suppression.
-    expect(gCalls.length).toBe(0);
+    expect(
+      gCalls
+        .map(({ rel }) => result.graph.getNode(rel.targetId)?.properties.parameterTypes?.[0])
+        .sort(),
+    ).toEqual(['int', 'long']);
   });
 
   it("p('a') resolves to p(int) — char promotion (rank 1) beats char→double conversion (rank 2)", () => {
@@ -2938,6 +2941,14 @@ describe('C++ ADL — base-class associated namespaces', () => {
     expect(pingCalls[0].rel.targetId).toBe('Function:base_lib.h:ping#1~DiamondBase');
     expect(targetNode?.properties.parameterTypes).toEqual(['DiamondBase']);
   });
+
+  it('emits no ping call for a non-virtual diamond, which g++ rejects as an ambiguous base', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const rejected = calls.filter(
+      (c) => c.source === 'run_ambiguous_diamond' && c.target === 'ping',
+    );
+    expect(rejected).toEqual([]);
+  });
 });
 
 describe('C++ ADL — base-class namespace MRO with simple-name class collisions', () => {
@@ -3054,18 +3065,17 @@ describe('C++ ADL — reference arg unwrapping', () => {
   });
 });
 
-describe('C++ ADL — rvalue reference args participate', () => {
+describe('C++ ADL — a named rvalue reference is an lvalue', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'cpp-adl-rvalue-ref'), () => {});
   }, 60000);
 
-  it('record(rr) where rr is audit::Event&& resolves to audit::record via ADL', () => {
+  it('record(rr) with a named rvalue reference emits no call: g++ cannot bind an lvalue to Event&&', () => {
     const calls = getRelationships(result, 'CALLS');
-    const recordCalls = calls.filter((c) => c.source === 'runRvalueRef' && c.target === 'record');
-    expect(recordCalls.length).toBe(1);
-    expect(recordCalls[0].targetFilePath).toContain('record-rvalue.h');
+    const rejected = calls.filter((c) => c.source === 'runRvalueRef' && c.target === 'record');
+    expect(rejected).toEqual([]);
   });
 });
 
@@ -3173,26 +3183,19 @@ describe('C++ ADL — template specialization args contribute associated namespa
   });
 });
 
-describe('C++ ADL — int/long-collision overloads suppress via OVERLOAD_AMBIGUOUS', () => {
+describe('C++ ADL — integer-width overloads', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'cpp-adl-ambiguous'), () => {});
   }, 60000);
 
-  it('process(t, 42) emits zero CALLS edges when ADL surfaces process(Token,int)/process(Token,long) (collide after C++ int normalization)', () => {
+  it('selects process(Token, int) over process(Token, long) for process(t, 42)', () => {
     const calls = getRelationships(result, 'CALLS');
     const processCalls = calls.filter((c) => c.source === 'run' && c.target === 'process');
-    // Exact .toBe(0): both alpha::process(Token, int) and
-    // alpha::process(Token, long) are surfaced via ADL (alpha::Token's
-    // associated namespace). C++ arity-metadata normalizes int/long to
-    // 'int', so both candidates have parameterTypes ['Token', 'int'].
-    // narrowOverloadCandidates can't disambiguate (arg-types are
-    // ['', 'int']), and isOverloadAmbiguousAfterNormalization detects
-    // the collision in merged ordinary+ADL narrowing, so fallback suppresses.
-    // count=1 is the bug (arbitrary first-pick); count=2 would require
-    // an ambiguous-target edge model GitNexus does not have.
-    expect(processCalls.length).toBe(0);
+    expect(processCalls.map(({ rel }) => rel.targetId)).toEqual([
+      'Function:alpha.h:process#2~Token,int',
+    ]);
   });
 });
 
@@ -4609,6 +4612,421 @@ describe('C++ structural receiver chain through a pointer base', () => {
     expect(calls.find((c) => c.source === 'valueDotChain' && c.target === 'save')).toMatchObject({
       target: 'save',
     });
+  });
+});
+
+describe('C++ overload resolution — conversion operators (#1893 A3)', () => {
+  const fixture = useFixture('cpp-overload-conversion-operator', {
+    'main.cpp': `#include <string>
+
+struct Celsius {
+  operator double() const { return 20.0; }
+};
+
+struct ExplicitCelsius {
+  explicit operator double() const { return 20.0; }
+};
+
+struct DeletedCelsius {
+  operator double() const = delete;
+};
+
+struct DualTag {
+  operator int() const { return 1; }
+  operator double() const { return 1.0; }
+};
+
+struct PtrHolder {
+  operator const char*() const { return "ok"; }
+};
+
+struct OutOfLineConv {
+  operator double() const;
+};
+OutOfLineConv::operator double() const { return 3.5; }
+
+void take(double value) {}
+void take(std::string value) {}
+
+void preferExact(Celsius value) {}
+void preferExact(double value) {}
+
+void dual(int value) {}
+void dual(double value) {}
+
+void send(const char* value) {}
+void send(int value) {}
+
+void callBracedTemp() { take(Celsius{}); }
+void callParenTemp() { take(Celsius()); }
+void callLocalVar() { Celsius c; take(c); }
+void callOutOfLineTemp() { take(OutOfLineConv{}); }
+void callExplicitNeg() { take(ExplicitCelsius{}); }
+void callDeletedNeg() { take(DeletedCelsius{}); }
+void callExactBeatsUdc() { preferExact(Celsius{}); }
+void callAmbiguousDual() { dual(DualTag{}); }
+void callPtrConv() { send(PtrHolder{}); }
+`,
+  });
+
+  const targetParamTypes = (caller: string, callee: string) => {
+    const res = fixture();
+    return getRelationships(res, 'CALLS')
+      .filter((c) => c.source === caller && c.target === callee)
+      .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypes);
+  };
+
+  it('resolves braced temporary, paren temporary, local variable, and out-of-line operator double()', () => {
+    expect(targetParamTypes('callBracedTemp', 'take')).toEqual([['double']]);
+    expect(targetParamTypes('callParenTemp', 'take')).toEqual([['double']]);
+    expect(targetParamTypes('callLocalVar', 'take')).toEqual([['double']]);
+    expect(targetParamTypes('callOutOfLineTemp', 'take')).toEqual([['double']]);
+  });
+
+  it('excludes explicit and deleted conversion operators', () => {
+    expect(targetParamTypes('callExplicitNeg', 'take')).toEqual([]);
+    expect(targetParamTypes('callDeletedNeg', 'take')).toEqual([]);
+  });
+
+  it('prefers exact match over conversion operator and suppresses tied dual conversions', () => {
+    expect(targetParamTypes('callExactBeatsUdc', 'preferExact')).toEqual([['Celsius']]);
+    expect(targetParamTypes('callAmbiguousDual', 'dual')).toEqual([]);
+  });
+
+  it('resolves pointer conversion operators with matching const qualification', () => {
+    expect(targetParamTypes('callPtrConv', 'send')).toEqual([['char']]);
+  });
+});
+
+describe('C++ overload resolution — cv-qualified references and pointers (#1893 A4)', () => {
+  const fixture = useFixture('cpp-overload-cv-qualifiers', {
+    'main.cpp': `void f(int& value) {}
+void f(const int& value) {}
+
+void p(int* value) {}
+void p(const int* value) {}
+
+void q(const int& value) {}
+void q(double value) {}
+
+void noLoss(int& value) {}
+void noLoss(double value) {}
+
+void run() {
+  int x = 1;
+  const int cx = 2;
+  int* ptr = &x;
+  const int* cptr = &cx;
+
+  f(x);
+  f(cx);
+  p(ptr);
+  p(cptr);
+  q(x);
+  noLoss(cx);
+}
+
+void callTopConstPtr() {
+  int x = 1;
+  int* const topConstPtr = &x;
+  p(topConstPtr);
+}
+`,
+  });
+
+  const resolvedClassMap = (caller: string, callee: string) => {
+    const res = fixture();
+    return getRelationships(res, 'CALLS')
+      .filter((c) => c.source === caller && c.target === callee)
+      .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypeClasses);
+  };
+
+  it('selects int& vs const int& and int* vs const int* overloads (including int* const)', () => {
+    expect(resolvedClassMap('run', 'f')).toEqual([
+      [{ base: 'int', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 }],
+      [{ base: 'int', cv: 'const', indirection: 'lvalue-ref', pointerDepth: 0 }],
+    ]);
+    expect(resolvedClassMap('run', 'p')).toEqual([
+      [{ base: 'int', cv: 'none', indirection: 'pointer', pointerDepth: 1 }],
+      [{ base: 'int', cv: 'const', indirection: 'pointer', pointerDepth: 1 }],
+    ]);
+    expect(resolvedClassMap('callTopConstPtr', 'p')).toEqual([
+      [{ base: 'int', cv: 'none', indirection: 'pointer', pointerDepth: 1 }],
+    ]);
+  });
+
+  it('ranks added const ahead of standard conversion and rejects cv-loss in favor of arithmetic fallback', () => {
+    expect(resolvedClassMap('run', 'q')).toEqual([
+      [{ base: 'int', cv: 'const', indirection: 'lvalue-ref', pointerDepth: 0 }],
+    ]);
+    expect(resolvedClassMap('run', 'noLoss')).toEqual([
+      [{ base: 'double', cv: 'none', indirection: 'value', pointerDepth: 0 }],
+    ]);
+  });
+});
+
+describe('C++ overload resolution — function call spelled like a class (#4418)', () => {
+  // g++ -std=c++20: `take(Widget())` calls the global function `const char* Widget()`
+  // and picks take(const char*). `other::Widget` is an unrelated class with `operator int()`.
+  const fixture = useFixture('cpp-call-hidden-class-name', {
+    'main.cpp': `#include <cstdio>
+namespace other {
+struct Widget {
+  operator int() const { return 7; }
+};
+}
+
+const char* Widget() { return "s"; }
+
+void take(int) { std::puts("take(int)"); }
+void take(const char*) { std::puts("take(const char*)"); }
+
+void caller() { take(Widget()); }
+
+int main() { caller(); }
+`,
+  });
+
+  // The index does not type a call result, so it cannot prove which `take` g++ selects. The
+  // call stays unresolved: no `take` edge at all (not take(int) through other::Widget, and
+  // not a guess at take(const char*)), a refusal naming both overloads, and the call to the
+  // function `Widget` itself is still linked.
+  it('refuses take(Widget()) without linking either overload', () => {
+    const res = fixture();
+    const calls = getRelationships(res, 'CALLS').filter((c) => c.source === 'caller');
+    expect(calls.map((c) => c.target)).toEqual(['Widget']);
+    const refusals = getResolutionOutcomes(res).filter(
+      (outcome) => outcome.kind === 'suppressed' && outcome.name === 'take',
+    );
+    expect(refusals).toEqual([
+      expect.objectContaining({
+        reason: 'conversion-rank-tied',
+        candidateIds: [expect.any(String), expect.any(String)],
+      }),
+    ]);
+  });
+});
+
+describe('C++ overload resolution — multi-level qualification and value categories (#4418)', () => {
+  // The fixture is a program g++ -std=c++20 compiles and runs; the expected
+  // overload per caller is the one it printed:
+  //   c_p1 p1(int* const*)   c_p2 p2(const int* const*)   c_p3 p3(int* const* const*)
+  //   c_p4 p4(int** const*)  c_p5 p5(int**)               c_p6 p6(int* const*)
+  //   c_r1_literal r1(const int&)   c_r1_lvalue r1(int&)  c_r1_constlvalue r1(const int&)
+  //   c_r2_literal r2(int&&)  c_r2_lvalue r2(const int&)  c_r3_literal r3(const int&&)
+  //   c_r4_lvalue_converts r4(double&&)  c_fw_generic fw(T&&)  c_m_literal m(const int&)
+  //   c_w1_temp w1(const Widget&)  c_w1_brace w1(const Widget&)  c_w2_lvalue w2(const Widget&)
+  // Calls whose argument category is not known to the index (`x + 1`, `int()`,
+  // `std::move(x)`, a call result) record no edge, as on main.
+  const fixture = useFixture('cpp-overload-qualification-categories', {
+    'main.cpp': `#include <cstdio>
+#include <utility>
+
+// ---- qualification conversions through pointers
+void p1(int* const*) { std::puts("p1(int* const*)"); }
+void p1(double) { std::puts("p1(double)"); }
+void p2(const int* const*) { std::puts("p2(const int* const*)"); }
+void p2(double) { std::puts("p2(double)"); }
+void p3(int* const* const*) { std::puts("p3(int* const* const*)"); }
+void p3(double) { std::puts("p3(double)"); }
+void p4(int** const*) { std::puts("p4(int** const*)"); }
+void p4(double) { std::puts("p4(double)"); }
+void p5(int**) { std::puts("p5(int**)"); }
+void p5(double) { std::puts("p5(double)"); }
+void p6(int* const*) { std::puts("p6(int* const*)"); }
+void p6(const int* const*) { std::puts("p6(const int* const*)"); }
+
+// ---- depth one
+void d1(const int*) { std::puts("d1(const int*)"); }
+void d1(double) { std::puts("d1(double)"); }
+void d2(int*) { std::puts("d2(int*)"); }
+void d2(const int*) { std::puts("d2(const int*)"); }
+
+void c_p1() { int x = 0; int* p = &x; int** pp = &p; p1(pp); }
+void c_p2() { int x = 0; int* p = &x; int** pp = &p; p2(pp); }
+void c_p3() { int x = 0; int* p = &x; int** pp = &p; int*** ppp = &pp; p3(ppp); }
+void c_p4() { int x = 0; int* p = &x; int** pp = &p; int*** ppp = &pp; p4(ppp); }
+void c_p5() { int x = 0; int* p = &x; int** pp = &p; p5(pp); }
+void c_p6() { int x = 0; int* p = &x; int** pp = &p; p6(pp); }
+void c_d1() { int x = 0; int* p = &x; d1(p); }
+void c_d2_nonconst() { int x = 0; int* p = &x; d2(p); }
+void c_d2_const() { const int x = 0; const int* p = &x; d2(p); }
+
+// ---- lvalue references and rvalue categories (int)
+void r1(int&) { std::puts("r1(int&)"); }
+void r1(const int&) { std::puts("r1(const int&)"); }
+void r2(int&&) { std::puts("r2(int&&)"); }
+void r2(const int&) { std::puts("r2(const int&)"); }
+int gi() { return 1; }
+int& gr() { static int s = 0; return s; }
+
+void c_r1_literal() { r1(1); }
+void c_r1_lvalue() { int x = 0; r1(x); }
+void c_r1_constlvalue() { const int cx = 0; r1(cx); }
+void c_r1_arith() { int x = 0; r1(x + 1); }
+void c_r1_tempint() { r1(int()); }
+void c_r1_castint() { int x = 0; r1(int(x)); }
+void c_r1_callval() { r1(gi()); }
+void c_r1_callref() { r1(gr()); }
+void c_r1_param(int a) { r1(a); }
+void c_r2_literal() { r2(1); }
+void c_r2_lvalue() { int x = 0; r2(x); }
+void c_r2_constlvalue() { const int cx = 0; r2(cx); }
+void c_r2_move() { int x = 0; r2(std::move(x)); }
+void c_r2_arith() { int x = 0; r2(x + 1); }
+void c_r2_callval() { r2(gi()); }
+
+// ---- class type
+struct Widget { Widget() {} };
+Widget mk() { return Widget(); }
+void w1(Widget&) { std::puts("w1(Widget&)"); }
+void w1(const Widget&) { std::puts("w1(const Widget&)"); }
+void w2(Widget&&) { std::puts("w2(Widget&&)"); }
+void w2(const Widget&) { std::puts("w2(const Widget&)"); }
+
+void c_w1_temp() { w1(Widget()); }
+void c_w1_brace() { w1(Widget{}); }
+void c_w1_lvalue() { Widget w; w1(w); }
+void c_w1_constlvalue() { const Widget cw; w1(cw); }
+void c_w1_call() { w1(mk()); }
+void c_w2_temp() { w2(Widget()); }
+void c_w2_brace() { w2(Widget{}); }
+void c_w2_lvalue() { Widget w; w2(w); }
+void c_w2_call() { w2(mk()); }
+void c_w2_move() { Widget w; w2(std::move(w)); }
+
+// ---- const rvalue reference, generic forwarding reference, member functions
+void r3(const int&&) { std::puts("r3(const int&&)"); }
+void r3(const int&) { std::puts("r3(const int&)"); }
+void c_r3_literal() { r3(1); }
+void c_r3_lvalue() { int x = 0; r3(x); }
+
+template <class T>
+void fw(T&&) { std::puts("fw(T&&)"); }
+template <class T>
+void fw(const T&) { std::puts("fw(const T&)"); }
+template <class T>
+void c_fw_generic(T& x) { fw(x); }
+
+struct M {
+  void m(int&) { std::puts("m(int&)"); }
+  void m(const int&) { std::puts("m(const int&)"); }
+};
+void c_m_literal() { M o; o.m(1); }
+void c_m_lvalue() { M o; int x = 0; o.m(x); }
+
+void r4(int&&) { std::puts("r4(int&&)"); }
+void r4(double&&) { std::puts("r4(double&&)"); }
+void c_r4_lvalue_converts() { int x = 0; r4(x); }
+`,
+  });
+
+  const spell = (c: ParameterTypeClass): string => {
+    const stars = '*'.repeat(c.pointerDepth);
+    const ref = { 'lvalue-ref': '&', 'rvalue-ref': '&&' }[c.indirection as string] ?? '';
+    if (c.cvLevels !== undefined) {
+      const [base, ...rest] = c.cvLevels;
+      const q = (l: string) => (l === 'none' ? '' : ` ${l}`);
+      const front = base === 'none' ? '' : `${base} `;
+      return `${front}${c.base}${rest.map((l) => `*${q(l)}`).join('')}*`;
+    }
+    return `${c.cv === 'const' ? 'const ' : ''}${c.base}${stars}${ref}`;
+  };
+
+  const bound = (caller: string, callee: string): string[] => {
+    const res = fixture();
+    return getRelationships(res, 'CALLS')
+      .filter((c) => c.source === caller && c.target === callee)
+      .map((c) => {
+        const classes = res.graph.getNode(c.rel.targetId)?.properties.parameterTypeClasses;
+        return (classes as ParameterTypeClass[]).map(spell).join(', ');
+      });
+  };
+
+  it('applies the qualification conversion rule through pointer levels', () => {
+    expect(bound('c_p1', 'p1')).toEqual(['int* const*']);
+    expect(bound('c_p2', 'p2')).toEqual(['const int* const*']);
+    expect(bound('c_p3', 'p3')).toEqual(['int* const* const*']);
+    expect(bound('c_p4', 'p4')).toEqual(['int** const*']);
+    expect(bound('c_p5', 'p5')).toEqual(['int**']);
+    expect(bound('c_p6', 'p6')).toEqual(['int* const*']);
+  });
+
+  it('keeps the single-level pointer qualification cases', () => {
+    expect(bound('c_d1', 'd1')).toEqual(['const int*']);
+    expect(bound('c_d2_nonconst', 'd2')).toEqual(['int*']);
+    expect(bound('c_d2_const', 'd2')).toEqual(['const int*']);
+  });
+
+  it('binds a literal or temporary to a const lvalue reference, not a non-const one', () => {
+    expect(bound('c_r1_literal', 'r1')).toEqual(['const int&']);
+    expect(bound('c_w1_temp', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_w1_brace', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_m_literal', 'm')).toEqual(['const int&']);
+  });
+
+  it('binds named lvalues to the non-const lvalue reference, or const when they are const', () => {
+    expect(bound('c_r1_lvalue', 'r1')).toEqual(['int&']);
+    expect(bound('c_r1_param', 'r1')).toEqual(['int&']);
+    expect(bound('c_r1_constlvalue', 'r1')).toEqual(['const int&']);
+    expect(bound('c_w1_lvalue', 'w1')).toEqual(['Widget&']);
+    expect(bound('c_w1_constlvalue', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_m_lvalue', 'm')).toEqual(['int&']);
+  });
+
+  it('does not bind an lvalue to an rvalue reference, but binds a temporary to one', () => {
+    expect(bound('c_r2_literal', 'r2')).toEqual(['int&&']);
+    expect(bound('c_r2_lvalue', 'r2')).toEqual(['const int&']);
+    expect(bound('c_r2_constlvalue', 'r2')).toEqual(['const int&']);
+    expect(bound('c_w2_temp', 'w2')).toEqual(['Widget&&']);
+    expect(bound('c_w2_brace', 'w2')).toEqual(['Widget&&']);
+    expect(bound('c_w2_lvalue', 'w2')).toEqual(['const Widget&']);
+    expect(bound('c_r3_literal', 'r3')).toEqual(['const int&&']);
+    expect(bound('c_r3_lvalue', 'r3')).toEqual(['const int&']);
+    expect(bound('c_r4_lvalue_converts', 'r4')).toEqual(['double&&']);
+  });
+
+  it('lets a forwarding reference bind an lvalue', () => {
+    expect(bound('c_fw_generic', 'fw')).toEqual(['T&&']);
+  });
+
+  it('records no edge when the argument category is not known', () => {
+    for (const [caller, callee] of [
+      ['c_r1_arith', 'r1'],
+      ['c_r1_tempint', 'r1'],
+      ['c_r1_castint', 'r1'],
+      ['c_r1_callval', 'r1'],
+      ['c_r1_callref', 'r1'],
+      ['c_r2_move', 'r2'],
+      ['c_r2_arith', 'r2'],
+      ['c_r2_callval', 'r2'],
+      ['c_w1_call', 'w1'],
+      ['c_w2_call', 'w2'],
+      ['c_w2_move', 'w2'],
+    ]) {
+      expect(bound(caller, callee)).toEqual([]);
+    }
+  });
+});
+
+describe('C++ overload resolution — compiler-negative qualification calls (#4418)', () => {
+  // g++ -std=c++20 rejects both programs ("invalid conversion from 'int**' to
+  // 'const int**'", and 'const int**' to 'int**'): no overload is viable, and a
+  // pointer never converts to double, so no edge may be recorded.
+  const fixture = useFixture('cpp-overload-qualification-negative', {
+    'down.cpp': `void f(const int**) {}
+void f(double) {}
+void caller() { int x = 0; int* p = &x; int** pp = &p; f(pp); }
+`,
+    'up.cpp': `void f(int**) {}
+void f(double) {}
+void caller() { const int x = 0; const int* p = &x; const int** cpp = &p; f(cpp); }
+`,
+  });
+
+  it('records no call for a pointer that cannot gain const at an inner level or lose it', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter((c) => c.source === 'caller');
+    expect(calls).toEqual([]);
   });
 });
 

@@ -108,6 +108,45 @@ function mockProvider(hooks: Partial<ScopeExtractorHooks> = {}): ScopeExtractorH
 
 // ─── §Pass 1: scope tree construction ──────────────────────────────────────
 
+describe('parameter shape capture validation', () => {
+  const shape = { base: 'int', indirection: 'pointer', pointerDepth: 2, cv: 'const' };
+  function parsed(fields: Record<string, unknown>) {
+    const key = '@declaration.parameter-type-classes';
+    const match = declMatch('function', 'consume', 2, 0, 2, 32, {
+      [key]: cap(key, 2, 0, 2, 32, JSON.stringify([{ ...shape, ...fields }])),
+    });
+    return extract([scopeMatch('module', 1, 0, 3, 0), match], 'pointer.cpp', mockProvider())
+      .localDefs[0]?.parameterTypeClasses;
+  }
+  it('preserves the levels of a pointer to a const pointer', () => {
+    expect(parsed({ cvLevels: ['none', 'const'] })).toEqual([
+      { ...shape, cvLevels: ['none', 'const'] },
+    ]);
+  });
+  it.each(['nullPointerConstant', 'maybeNullPointerConstant', 'forwardingReference'])(
+    'keeps the flag %s only when it is true',
+    (flag) => {
+      expect(parsed({ [flag]: true })).toEqual([{ ...shape, [flag]: true }]);
+      expect(parsed({ [flag]: false })).toBeUndefined();
+      expect(parsed({ [flag]: 'yes' })).toBeUndefined();
+    },
+  );
+  it.each([
+    { cvLevels: 'const' },
+    { cvLevels: null },
+    { cvLevels: {} },
+    { cvLevels: [] },
+    { cvLevels: ['invalid', 'const'] },
+    { templateArguments: 'int' },
+    { valueCategory: 'invalid' },
+    { forwardingReference: 'yes' },
+    { pointerDepth: -1 },
+    { pointerDepth: 1.5 },
+  ])('rejects a malformed shape %j', (fields) => {
+    expect(parsed(fields)).toBeUndefined();
+  });
+});
+
 describe('Pass 1: scope tree', () => {
   it('creates a single Module scope from one @scope.module match', () => {
     const result = extract([scopeMatch('module', 1, 0, 100, 0)], 'a.ts', mockProvider());

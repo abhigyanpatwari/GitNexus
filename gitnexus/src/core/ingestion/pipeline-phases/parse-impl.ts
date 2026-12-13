@@ -1684,6 +1684,7 @@ export async function runChunkedParseAndResolve(
   const retainFirstPass = new Map<string, RouteRetention>();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
+      graph,
       resolveImportTargets: resolveRouteModuleTargets,
       readRouteSource: (file) => {
         try {

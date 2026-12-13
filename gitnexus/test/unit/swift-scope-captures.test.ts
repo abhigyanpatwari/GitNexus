@@ -113,3 +113,385 @@ describe('Swift array property type names', () => {
     expect(rawTypeOf(declaration)).toBe(rawTypeName);
   });
 });
+
+describe('Swift shadowed array parameter bindings', () => {
+  const paramTypeOf = (fnSource: string) => {
+    const capture = emitSwiftScopeCaptures(fnSource, 'shadow.swift').find(
+      (match) =>
+        match['@type-binding.parameter'] !== undefined && match['@type-binding.name']?.text === 'l',
+    );
+    return capture && interpretSwiftTypeBinding(capture)?.rawTypeName;
+  };
+
+  it.each([
+    ['func f(_ l: inout [User]) { l.append(User()) }', '[User]'],
+    ['func f(_ l: [User]) { _ = l.map { l in l.save() } }', '[User]'],
+    [
+      'func f(_ l: [User], _ o: User?) { switch o { case .some(let l): l.save(); case .none: break } }',
+      '[User]',
+    ],
+    ['func f(_ l: [User], _ t: (User, Int)) { let (l, _) = t; l.save() }', '[User]'],
+    ['func f(_ l: [User]) { do { } catch E.x(let l) { l.save() } }', '[User]'],
+    ['func f(_ l: [User]) { func inner(_ l: User) { l.save() }; l.count }', '[User]'],
+    ['func f(_ l: [User]) { let l = User(); l.save() }', '[User]'],
+    ['func f(_ l: [User]) { for l in l { l.save() } }', '[User]'],
+    ['func f(_ l: [Address]) { for l in l { l.save() } }', '[Address]'],
+    ['func f(_ l: [User]) { if let l = l.first { l.save() } }', '[User]'],
+  ])('%s resolves parameter type %s', (fnSource, expected) => {
+    expect(paramTypeOf(fnSource)).toBe(expected);
+  });
+});
+
+it('binds a captured array element only inside the nested pattern body', () => {
+  const matches = emitSwiftScopeCaptures(
+    'func f(_ xs: [Item]) { func g() { for xs in xs { xs.marker() } }; func h() { xs.marker() } }',
+    'nested.swift',
+  );
+  const local = matches.find((m) => m['@type-binding.pattern']);
+  expect(local && interpretSwiftTypeBinding(local)).toMatchObject({
+    boundName: 'xs',
+    rawTypeName: 'Item',
+  });
+  const outer = matches.find((m) => m['@type-binding.parameter']);
+  expect(outer && interpretSwiftTypeBinding(outer)?.rawTypeName).toBe('[Item]');
+});
+
+it('binds captured tuple, guard and closure names only within their lexical regions', () => {
+  const source = `struct Item { func marker() { print("item") } }
+func lexical(_ xs: [Item], _ ys: [Item], _ maybe: Item?, _ pair: (Item, Int), _ pairs: [(Item, Int)]) {
+    func inferred() {
+        let xs = pair.0
+        let _: Item = xs
+        func masked() { if let xs = maybe { let _: Item = xs } }
+        masked()
+    }
+    func guarded() {
+        guard let xs = maybe else { return }
+        let _: Item = xs
+        func masked() { let xs = pair.0; let _: Item = xs }
+        masked()
+    }
+    func tuple() {
+        let (xs, _) = pair
+        let _: Item = xs
+    }
+    func loops() {
+        for (xs, _) in pairs {
+            let _: Item = xs; xs.marker()
+            for (xs, _) in pairs { let _: Item = xs }
+        }
+        for (xs, ys) in zip(xs, ys) { let _: (Item, Item) = (xs, ys) }
+    }
+    func choices() {
+        switch pair { case let (xs, _): let _: Item = xs }
+    }
+    func annotated() { let xs: Item = pair.0; let _: Item = xs }
+    func constructed() { let xs = Item(); let _: Item = xs }
+    func shadowed(_ xs: Item) { if let xs = maybe { let _: Item = xs } }
+    func captures() {
+        let kept = { [xs] in let _: [Item] = xs }
+        let changed = { [xs = pair.0] in let _: Item = xs }
+        kept()
+        changed()
+    }
+    func last() { guard let xs = maybe else { return } }
+    struct Local {
+        func own(_ item: Item?) { if let xs = item { let _: Item = xs } }
+    }
+    inferred()
+    guarded()
+    tuple()
+    loops()
+    choices()
+    annotated()
+    constructed()
+    shadowed(pair.0)
+    captures()
+    last()
+}
+lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
+`;
+  const matches = emitSwiftScopeCaptures(source, 'lexical.swift');
+  const blocks = matches.flatMap((m) => {
+    const range = m['@scope.block']?.range;
+    return range ? [[range.startLine, range.endLine]] : [];
+  });
+  const patterns = matches.flatMap((m) => {
+    const binding = m['@type-binding.pattern'];
+    return binding ? [[m['@type-binding.name']?.text, binding.range.startLine]] : [];
+  });
+  // The nested if reads maybe, independently of the local inferred from pair.0.
+  const inner = matches.find((m) => m['@type-binding.pattern']?.range.startLine === 6);
+  expect(inner?.['@type-binding.type']?.text).toBe('Item');
+  expect(blocks).toEqual([
+    [4, 8],
+    [6, 6],
+    [10, 14],
+    [16, 18],
+    [20, 23],
+    [24, 24],
+    [27, 27],
+    [29, 29],
+    [30, 30],
+    [34, 34],
+  ]);
+  expect(patterns).toEqual([
+    ['xs', 4],
+    ['xs', 6],
+    ['xs', 10],
+    ['xs', 16],
+    ['xs', 20],
+    ['xs', 24],
+    ['ys', 24],
+    ['xs', 27],
+    ['xs', 34],
+  ]);
+});
+
+it.each([
+  ['xs.first', 'Item?'],
+  ['ys.last', 'Guest?'],
+  ['unknown()', '?'],
+])('types a capture-list alias from its initializer %s', (expression, expected) => {
+  const source = `func sample(_ xs: [Item], _ ys: [Guest]) {
+    let f = { [xs = ${expression}] in _ = xs }
+    f()
+  }`;
+  const captures = emitSwiftScopeCaptures(source, 'captures.swift');
+  expect(
+    captures
+      .filter((m) => m['@type-binding.pattern'] && m['@type-binding.name']?.text === 'xs')
+      .map((m) => m['@type-binding.type']?.text),
+  ).toEqual([expected]);
+});
+
+it('shadows outer array parameters for direct and effect-wrapped member-call initializers', () => {
+  const source = `
+struct Item {}
+struct Helper {
+    func make() -> Item { Item() }
+    func tryMake() throws -> Item { Item() }
+}
+func outer(_ xs: [Item], _ helper: Helper) throws {
+    let xs = helper.make()
+    let ys = try helper.tryMake()
+    _ = xs
+    _ = ys
+}
+func outerTry(_ xs: [Item], _ helper: Helper) throws {
+    let xs = try helper.tryMake()
+    _ = xs
+}
+`;
+  const matches = emitSwiftScopeCaptures(source, 'member_init.swift');
+  const shadowed = matches
+    .filter((m) => m['@type-binding.pattern'] !== undefined)
+    .map((m) => [
+      m['@type-binding.name']?.text,
+      m['@type-binding.type']?.text,
+      m['@type-binding.pattern']?.range.startLine,
+    ]);
+  expect(shadowed).toEqual([
+    ['xs', '?', 8],
+    ['xs', '?', 14],
+  ]);
+});
+
+describe('a local that shadows an array parameter takes its own type', () => {
+  const bindingsFor = (source: string, name: string) =>
+    emitSwiftScopeCaptures(source, 'shadow.swift')
+      .filter((m) => m['@type-binding.name']?.text === name)
+      .flatMap((m) => {
+        const kind = ['@type-binding.annotation', '@type-binding.pattern'].find((k) => m[k]);
+        return kind ? [[kind.replace('@type-binding.', ''), m['@type-binding.type']?.text]] : [];
+      });
+
+  // swiftc 6.4 binds `items` to the written type in each row. The query types the
+  // annotation shapes it matches; every other shape is bound by the lexical
+  // region, to its readable written type or else unknown (`?`), never `[Item]`.
+  it.each([
+    ['Guest', 'annotation', 'Guest'],
+    ['Guest?', 'annotation', 'Guest'],
+    ['[Guest]', 'annotation', '[Guest]'],
+    ['[Guest]?', 'annotation', '[Guest]?'],
+    ['Array<Guest>', 'annotation', 'Array'],
+    ['Dictionary<String, Guest>', 'annotation', 'Dictionary'],
+    ['Optional<Guest>', 'annotation', 'Optional'],
+    ['(Guest, Int)', 'pattern', '?'],
+    ['() -> Guest', 'pattern', '?'],
+    ['some Marked', 'pattern', '?'],
+    ['any Marked', 'pattern', '?'],
+    ['[String: Guest]', 'pattern', '?'],
+    ['([Guest])', 'pattern', '[Guest]'],
+  ])('let items: %s binds one %s of %s', (annotation, kind, type) => {
+    const source = `func f(_ items: [Item]) { let items: ${annotation} = make() }`;
+    expect(bindingsFor(source, 'items')).toEqual([[kind, type]]);
+  });
+
+  it('binds a map closure inside the initializer that shadows its input', () => {
+    const source =
+      'func f(_ items: [Item]) { let items = items.map { items in items.marker() }; use(items) }';
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Item']);
+  });
+
+  it('iterates the annotated array in an earlier tuple declaration', () => {
+    const source =
+      'func f(_ items: [Item], _ pair: ([Guest], Int)) { let (items, _) : ([Guest], Int) = pair; for items in items { use(items) } }';
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
+  });
+
+  it.each([
+    ['func make() -> [Guest] { [] }', '', 'Guest'],
+    ['func make() -> [Guest] { [] }', 'let make = { [Item]() };', '?'],
+    ['func make() -> [Guest] { [] }', 'func make() -> [Item] { [] };', '?'],
+    ['func make() -> [Guest] { [] }; func make(_ n: Int = 0) -> [Item] { [] }', '', '?'],
+  ])('looks up the unshadowed result of a local factory call', (factory, local, expected) => {
+    const source = `${factory}
+      func f(_ items: [Item]) { ${local} let guests = make(); for items in guests { use(items) } }`;
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', expected]);
+  });
+
+  it('keeps a locally redefined Optional unresolved', () => {
+    const source =
+      'typealias Optional<T> = Swift.Optional<Int>; func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use(items) } }';
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', '?']);
+  });
+
+  it('unwraps Optional when a same-spelled local type or generic belongs to a different function', () => {
+    const source = `func elsewhere() { typealias Optional = Int; let n: Optional = 1 }
+func another<Optional>(_ value: Optional) {}
+func f(_ items: [Item], _ option: Optional<Guest>) { if let items = option { use(items) } }`;
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
+  });
+
+  it.each([
+    ['class Base { typealias Optional<T> = Swift.Optional<Int> }', 'class Child: Base {', '}', '?'],
+    ['struct Other { typealias Optional = Int }', '', '', 'Guest'],
+    [
+      'struct Outer { struct Inner { typealias Optional<T> = Swift.Optional<Int> } }',
+      'extension Outer.Inner {',
+      '}',
+      '?',
+    ],
+    [
+      'struct Outer { struct Inner { typealias Optional = Int } }; struct Else { struct Inner {} }',
+      'extension Else.Inner {',
+      '}',
+      'Guest',
+    ],
+    [
+      'struct Owner {}; extension Owner { typealias Optional<T> = Swift.Optional<Int> }',
+      'extension Owner {',
+      '}',
+      '?',
+    ],
+    ['struct Owner { typealias Swift = Int }', '', '', 'Guest'],
+  ])(
+    'looks up Optional in the nominal type or extension that owns the site',
+    (declarations, open, close, expected) => {
+      const name = declarations.includes('typealias Swift') ? 'Swift.Optional' : 'Optional';
+      const source = `${declarations}
+${open} func f(_ items: [Item], _ option: ${name}<Guest>) { if let items = option { use(items) } } ${close}`;
+      expect(bindingsFor(source, 'items')).toContainEqual(['pattern', expected]);
+    },
+  );
+
+  it.each(['Optional', 'Swift.Optional', 'Swift.Optional<Guest>'])(
+    'reads the payload of %s.some from a standard optional',
+    (name) => {
+      const source = `func f(_ items: [Item], _ option: Guest?) { switch option { case ${name}.some(let items): use(items); default: break } }`;
+      expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
+    },
+  );
+
+  it('reads a qualified optional in a condition and preserves the payload of a user-declared Optional enum', () => {
+    const condition =
+      'func f(_ items: [Item], _ option: Guest?) { if case Optional.some(let items) = option { use(items) } }';
+    expect(bindingsFor(condition, 'items')).toContainEqual(['pattern', 'Guest']);
+    const shadow =
+      'func f(_ items: [Item]) { enum Optional { case some(Item) }; let option: Optional = .some(Item()); switch option { case Optional.some(let items): use(items) } }';
+    expect(bindingsFor(shadow, 'items')).toContainEqual(['pattern', 'Item']);
+  });
+
+  it('types a tuple declaration from its annotation', () => {
+    const source = 'func f(_ items: [Item]) { let (items, n): ([Guest], Int) = make() }';
+    expect(bindingsFor(source, 'items')).toEqual([['pattern', '[Guest]']]);
+  });
+
+  // `items` is the loop, `if let`, `case` or closure variable; its type comes from
+  // the expression it is matched against. Another name is typed by its written
+  // type, and an expression that is not a name with a written type is unknown.
+  it.each([
+    ['for items in guests { use(items) }', 'Guest'],
+    ['for items in items { use(items) }', 'Item'],
+    ['for items in other.items { use(items) }', '?'],
+    ['for items in makeGuests() { use(items) }', '?'],
+    ['for (items, n) in pairs { use(items) }', 'Guest'],
+    ['for (n, items) in pairs { use(items) }', 'Int'],
+    ['for case let items? in optionals { use(items) }', 'Guest'],
+    ['while let items = next() { use(items) }', '?'],
+    ['if let items = guests.first { use(items) }', 'Guest'],
+    ['if let items = items.first { use(items) }', 'Item'],
+    ['guard let items = guests.last else { return }; use(items)', 'Guest'],
+    ['if case .some(let items) = maybe { use(items) }', 'Guest'],
+    ['switch maybe { case .some(let items): use(items); default: break }', 'Guest'],
+    ['switch any { case let items as Guest: use(items); default: break }', 'Guest'],
+    ['guests.forEach { items in use(items) }', 'Guest'],
+    ['items.forEach { items in use(items) }', 'Item'],
+    ['guests.reduce(0) { n, items in use(items) }', '?'],
+    ['let (items, _) = pair; use(items)', 'Guest'],
+    // `groups` was rebound by the first clause, so the parameter's type is not read.
+    ['if let groups = pools.first, let items = groups.first { use(items) }', '?'],
+  ])('%s binds items to %s', (statement, type) => {
+    const source = `func f(_ items: [Item], _ guests: [Guest], _ pairs: [(Guest, Int)], _ pair: (Guest, Int), _ maybe: Guest?, _ optionals: [Guest?], _ any: Any, _ groups: [Guest], _ pools: [[Item]]) { ${statement} }`;
+    const bound = bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern');
+    expect(bound).toEqual([['pattern', type]]);
+  });
+
+  // The payload comes from the enum the subject's written type names, not from another
+  // enum that has a case of the same name (swiftc 6.4 runs `Guest.marker` in each row
+  // that binds Guest).
+  const nested =
+    'struct Wrapper { enum Inner { case wrapped(Address) }; enum Kind { case w(Guest) } }';
+  it.each([
+    [`${nested}\nenum Inner { case wrapped(Guest) }`, 'Inner', '.wrapped(let items)', 'Guest'],
+    [
+      `${nested}\nenum Inner { case wrapped(Guest) }`,
+      'Wrapper.Inner',
+      '.wrapped(let items)',
+      'Address',
+    ],
+    [nested, 'Wrapper.Kind', '.w(let items)', 'Guest'],
+    [
+      `${nested}\nextension Wrapper { enum Extra { case w(Guest) } }`,
+      'Wrapper.Extra',
+      '.w(let items)',
+      'Guest',
+    ],
+    ['enum Pair { case pair(first: Guest, second: Item) }', 'Pair', '.pair(let items, _)', 'Guest'],
+    ['enum Pair { case pair(first: Guest, second: Item) }', 'Pair', '.pair(_, let items)', 'Item'],
+    ['enum Tree { indirect case node(Guest) }', 'Tree', '.node(let items)', 'Guest'],
+    ['enum Choice { case some(Guest) }', 'Choice', '.some(let items)', 'Guest'],
+    ['enum Choice { case some(Guest) }', 'Choice', 'Choice.some(let items)', 'Guest'],
+    ['enum Several { case none1, some1(Guest) }', 'Several', '.some1(let items)', 'Guest'],
+    ['enum Several { case none1, some1(Guest) }', 'Several', '.none1(let items)', '?'],
+    ['enum Several { case a(Guest), b(Item) }', 'Several', '.a(let items)', 'Guest'],
+    ['enum Several { case a(Guest), b(Item) }', 'Several', '.b(let items)', 'Item'],
+    [nested, 'Wrapper.Missing', '.w(let items)', '?'],
+    [`${nested}\nenum Inner { case wrapped(Guest) }`, 'Wrapper.Kind', '.wrapped(let items)', '?'],
+    // The subject type is declared in a different file. Neither a function-local type
+    // nor a nested type in an unrelated outer declaration can supply its payload.
+    ['func other() { enum Choice { case value(Item) } }', 'Choice', '.value(let items)', '?'],
+    [
+      'struct Other { struct Box { enum Choice { case value(Item) } } }',
+      'Box.Choice',
+      '.value(let items)',
+      '?',
+    ],
+  ])('%s: %s %s binds items to %s', (declarations, subject, pattern, type) => {
+    const source = `${declarations}\nfunc f(_ items: [Item], _ e: ${subject}) { switch e { case ${pattern}: use(items); default: break } }`;
+    expect(bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern')).toEqual([
+      ['pattern', type],
+    ]);
+  });
+});

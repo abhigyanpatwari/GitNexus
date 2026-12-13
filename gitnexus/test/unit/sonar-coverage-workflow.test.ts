@@ -1,12 +1,18 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { load } from 'js-yaml';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const providers = createRequire(import.meta.url)(
+  '../../../.github/scripts/conformance-providers.cjs',
+) as { id: string; label: string }[];
+
 type Step = {
+  uses?: string;
   name?: string;
   run?: string;
   if?: string;
@@ -455,6 +461,20 @@ describe.skipIf(process.platform === 'win32')('selected CI checks', () => {
   });
 });
 
+it('records conformance coverage from the packaged worker with source maps', () => {
+  const steps = readWorkflow('ci-tests').jobs['compiler-conformance'].steps ?? [];
+  const setup = steps.find((step) => step.uses === './.github/actions/setup-gitnexus');
+  const compare = namedStep(steps, 'Compare fixture declarations with GitNexus');
+  const evidence = namedStep(steps, 'Record conformance source coverage');
+  expect(setup?.env?.GITNEXUS_BUILD_SOURCE_MAPS).toBe('1');
+  expect(steps.slice(0, steps.indexOf(compare))).toContain(setup);
+  expect(steps.indexOf(compare)).toBeLessThan(steps.indexOf(evidence));
+  const commands = steps.map((step) => step.run ?? '').join('\n');
+  expect(commands).not.toMatch(/\b(?:mv|rm|unlink)\s+[^\n]*parse-worker\.bundled\.js/u);
+  expect(compare.env?.NODE_V8_COVERAGE).toBe('${{ runner.temp }}/conformance-v8');
+  expect(evidence.run).toContain('--require-bundled-worker');
+});
+
 describe('GitHub Actions coverage reports', () => {
   it('enforces package thresholds and publishes LCOV on all PRs', () => {
     const step = (name: string) => namedStep(producer, name);
@@ -465,16 +485,15 @@ describe('GitHub Actions coverage reports', () => {
     expect(merge['continue-on-error']).toBeUndefined();
     expect(web['continue-on-error']).toBeUndefined();
     for (const name of [
-      'Download Java conformance coverage',
-      'Download TypeScript conformance coverage',
+      ...providers.map(({ label }) => `Download ${label} conformance coverage`),
       'Add compiler conformance to the CLI LCOV report',
       'Install gitnexus-web dependencies',
       'Run gitnexus-web unit tests',
     ]) {
       expect(step(name).if).toContain('!cancelled()');
     }
-    for (const provider of ['Java', 'TypeScript']) {
-      const download = step('Download ' + provider + ' conformance coverage');
+    for (const { label } of providers) {
+      const download = step('Download ' + label + ' conformance coverage');
       expect(download.if).toContain('fromJSON(inputs.plan).run.conformance');
       expect(download.if).toContain("needs.compiler-conformance.result == 'success'");
     }
@@ -500,20 +519,19 @@ describe('GitHub Actions coverage reports', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
-    'appends Java and TypeScript hits and requires the CLI report',
+    'appends every registered provider and requires the CLI report',
     () => {
       temp = mkdtempSync(path.join(tmpdir(), 'sonar-conformance-coverage-'));
       const coverage = path.join(temp, 'coverage');
-      const java = path.join(temp, 'java-conformance-coverage');
       mkdirSync(coverage);
-      mkdirSync(java);
-      const typescript = path.join(temp, 'typescript-conformance-coverage');
-      mkdirSync(typescript);
       const source = 'SF:src/index.ts\nDA:1,0\nend_of_record\n';
-      const javaSource = 'SF:src/ingestion.ts\nDA:2,1\nend_of_record\n';
-      writeFileSync(path.join(java, 'lcov.info'), javaSource);
-      const tsSource = 'SF:src/typescript.ts\nDA:3,1\nend_of_record\n';
-      writeFileSync(path.join(typescript, 'lcov.info'), tsSource);
+      const reports = providers.map(({ id }) => {
+        const dir = path.join(temp, `${id}-conformance-coverage`);
+        mkdirSync(dir);
+        const lcov = `SF:src/core/ingestion/languages/${id}/index.ts\nDA:2,1\nend_of_record\n`;
+        writeFileSync(path.join(dir, 'lcov.info'), lcov);
+        return lcov;
+      });
       const script = namedStep(producer, 'Add compiler conformance to the CLI LCOV report').run;
       if (!script) throw new Error('Missing compiler LCOV merge step');
       const combine = () =>
@@ -530,7 +548,7 @@ describe('GitHub Actions coverage reports', () => {
       writeFileSync(path.join(coverage, 'lcov.info'), source);
       expect(combine().status).toBe(0);
       expect(readFileSync(path.join(coverage, 'lcov.info'), 'utf8')).toBe(
-        source + javaSource + tsSource,
+        source + reports.join(''),
       );
     },
   );

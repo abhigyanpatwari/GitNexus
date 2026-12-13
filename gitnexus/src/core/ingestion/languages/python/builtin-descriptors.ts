@@ -160,8 +160,13 @@ function bindingOf(identifier: SyntaxNode): Omit<NameBinding, 'redirect'> | null
  * Reuse the descriptor classifier so constructor ownership observes the same
  * imports, pattern captures, and nested-scope boundaries as decorator lookup. */
 export function pythonValueBindingsInScope(scope: SyntaxNode, name: string): SyntaxNode[] {
+  const normalized = name.normalize('NFKC');
   return scope.descendantsOfType('identifier').filter((node) => {
-    if (node.text !== name || scopeOf(node)?.id !== scope.id || bindingOf(node) === null) {
+    if (
+      node.text.normalize('NFKC') !== normalized ||
+      scopeOf(node)?.id !== scope.id ||
+      bindingOf(node) === null
+    ) {
       return false;
     }
     // A bare annotation does not replace the current value.
@@ -378,7 +383,11 @@ function contains(outer: SyntaxNode, node: SyntaxNode): boolean {
 
 /** Can `binding` run before `use` in the same scope, including an earlier
  *  iteration of an enclosing loop? */
-function mayRunBefore(binding: SyntaxNode, use: SyntaxNode, scope: SyntaxNode | null): boolean {
+export function mayRunBefore(
+  binding: SyntaxNode,
+  use: SyntaxNode,
+  scope: SyntaxNode | null,
+): boolean {
   if (binding.startIndex < use.startIndex) return true;
   for (let loop = use.parent; loop !== null && loop.id !== scope?.id; loop = loop.parent) {
     if (

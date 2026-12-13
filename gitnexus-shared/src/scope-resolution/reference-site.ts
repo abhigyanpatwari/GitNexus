@@ -22,7 +22,7 @@
  */
 
 import type { ParameterTypeClass } from './symbol-definition.js';
-import type { Range, ScopeId } from './types.js';
+import type { DefId, Range, ScopeId } from './types.js';
 
 /**
  * What kind of usage this reference represents — the graph-edge kind
@@ -132,7 +132,13 @@ export interface ReferenceSite {
    * Explicit receiver for dotted calls (`user.save()` → `{ name: 'user' }`).
    * Passed through to `Registry.lookup.explicitReceiver`.
    */
-  readonly explicitReceiver?: { readonly name: string };
+  readonly explicitReceiver?: {
+    readonly name: string;
+    /** Exact type of a receiver expression. Null means its value type could not be established. */
+    readonly typeId?: DefId | null;
+    /** False for temporary values that cannot supply an address to a member call. */
+    readonly addressable?: false;
+  };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
   /**

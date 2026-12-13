@@ -65,6 +65,7 @@ import {
   findSplitBodyCallableAncestor,
   SPLIT_SIGNATURE_NODE_TYPES,
   getDefinitionNodeFromCaptures,
+  definitionCaptureMap,
   findEnclosingClassInfo,
   findObjectLiteralBindingInfo,
   isArrayContainedObjectLiteralMember,
@@ -304,6 +305,8 @@ export interface FetchMountEvidence {
   /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
   mountedFetchURL?: string | null;
   httpMethod?: string;
+  /** The transport default can verify a mount but does not narrow ordinary URL matches. */
+  implicitHttpMethod?: true;
 }
 
 /** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
@@ -321,6 +324,7 @@ const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
   hasOmittedBase: true,
   mountedFetchURL: true,
   httpMethod: true,
+  implicitHttpMethod: true,
   urlBase: true,
 };
 const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
@@ -340,6 +344,8 @@ function withdrawHttpFacts(call: FetchHttpFacts): void {
 }
 
 export interface ExtractedFetchCall extends FetchHttpFacts {
+  /** Zero-based line of a callback's enclosing application method. */
+  ownerLine?: number;
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -1973,10 +1979,7 @@ const processFileGroupFiles = (
     };
 
     for (const match of matches) {
-      const captureMap: Record<string, SyntaxNode> = {};
-      for (const c of match.captures) {
-        captureMap[c.name] = c.node;
-      }
+      const captureMap = definitionCaptureMap(match, provider);
 
       if (isSuppressedConcreteTypedefDuplicate(captureMap, concreteTypedefRanges)) continue;
 
@@ -2763,6 +2766,10 @@ const processFileGroupFiles = (
         nodeLabel === 'Function' &&
         enclosingClassId === null &&
         provider.overloadsFreeFunctions === true;
+      const receiverQualifier =
+        nodeLabel === 'Method' && definitionNode
+          ? provider.receiverQualifier?.(definitionNode)
+          : undefined;
       // When same-arity collisions exist, append ~type1,type2 for further disambiguation.
       const needsAritySuffix =
         nodeLabel === 'Method' ||
@@ -2770,7 +2777,7 @@ const processFileGroupFiles = (
         (nodeLabel === 'Function' && enclosingClassId !== null) ||
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
-      if (freeFunctionOverloads) {
+      if (freeFunctionOverloads || receiverQualifier) {
         const parameterTypes = methodProps.parameterTypes as string[] | undefined;
         if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
       } else if (arityTag && defMethodMap && defMethodInfo) {
@@ -2786,11 +2793,16 @@ const processFileGroupFiles = (
         arityTag += constTagForId(defMethodMap, nodeName, arityForId, defMethodInfo, groups);
       }
       if (defMethodInfo?.graphIdSuffix !== undefined) arityTag = defMethodInfo.graphIdSuffix;
+      if (receiverQualifier) {
+        arityTag += `~receiver:${receiverQualifier}`;
+        methodProps.receiverQualifier = receiverQualifier;
+      }
       const parameterShapeTag =
         nodeLabel === 'Function' || nodeLabel === 'Method'
           ? parameterShapeIdTag(
               methodProps.parameterTypes as string[] | undefined,
               methodProps.parameterTypeClasses as ParameterTypeClass[] | undefined,
+              freeFunctionOverloads || arityTag.includes('~'),
             )
           : '';
       const classTemplateArguments =
@@ -3159,6 +3171,7 @@ const processFileGroupFiles = (
               facts &&
               (facts.seed ||
                 facts.forwardsUrl ||
+                facts.forwardsOptions ||
                 facts.forwardsTo.length > 0 ||
                 facts.moduleScope ||
                 facts.urlReturn !== undefined ||

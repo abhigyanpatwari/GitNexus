@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { goScopeResolver } from '../../../../src/core/ingestion/languages/go/scope-resolver.js';
 import { populateGoRangeBindings } from '../../../../src/core/ingestion/languages/go/range-binding.js';
+import { createGoTypeConversionRefiner } from '../../../../src/core/ingestion/languages/go/type-conversions.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { finalizeScopeModel } from '../../../../src/core/ingestion/finalize-orchestrator.js';
 
@@ -16,6 +17,21 @@ function parseGo(src: string, path = 'main.go'): ParsedFile {
 function makeEmptyIndexes(): ScopeResolutionIndexes {
   return finalizeScopeModel([]);
 }
+
+it('leaves conversion sites unchanged when source text is unavailable', () => {
+  const parsed = parseGo('package main\ntype Count int\nfunc use() { _ = Count(1) }');
+  const indexes = finalizeScopeModel([parsed]);
+  const module = parsed.scopes.find((scope) => scope.kind === 'Module');
+  if (!module) throw new Error('Expected a Go module scope');
+  const modules = new Map([[parsed.filePath, module]]);
+  const refine = createGoTypeConversionRefiner(indexes, modules, new Map());
+  expect(parsed.referenceSites.some((site) => site.kind === 'call' && site.name === 'Count')).toBe(
+    true,
+  );
+  const proven = new Map();
+  expect(refine(parsed.filePath, parsed.referenceSites, new Map(), proven).size).toBe(0);
+  expect(proven.size).toBe(0);
+});
 
 describe('Go range binding — null guard (#1346, #1366)', () => {
   it('does not crash on plain for loop (no range_clause)', () => {
