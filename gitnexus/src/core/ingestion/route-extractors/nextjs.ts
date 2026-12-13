@@ -71,9 +71,10 @@ export function normalizeFetchURL(rawURL: string): string | null {
   return url;
 }
 
-// Check whether a (normalised) fetch URL matches a Next.js route pattern.
+// Check whether a (normalised) fetch URL matches a route pattern.
 // Dynamic segments on either side (e.g. [param], [slug]) are treated as
-// wildcards that match any single path segment.
+// wildcards that match any single path segment; a literal also fills a
+// `:id` or `{id}` route parameter under the rule of `segmentsMatch`.
 export function routeMatches(fetchURL: string, routeURL: string): boolean {
   const fetchParts = fetchURL.split('/').filter(Boolean);
   const routeParts = routeURL.split('/').filter(Boolean);
@@ -94,8 +95,34 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
 
   if (fetchParts.length !== routeParts.length) return false;
 
-  return fetchParts.every((part, i) => {
-    if (isDynamicFetchSegment(part) || isDynamicRouteSegment(routeParts[i])) return true;
-    return part === routeParts[i];
-  });
+  return segmentsMatch(fetchParts, routeParts);
+}
+
+/** A whole route segment that names one path parameter: `:id` or `{id}`. */
+const isPathParam = (segment: string): boolean =>
+  /^:[A-Za-z_]\w*$/.test(segment) || /^\{[A-Za-z_]\w*\}$/.test(segment);
+
+/**
+ * Segments of equal count match pairwise: a dynamic segment on either side
+ * (`[param]`, `[slug]`) matches any segment, and a literal fills a `:id` or
+ * `{id}` route parameter only when the route does not open with such a
+ * parameter and the request spells every static segment of the route (a
+ * request's `[param]` spells none): `/users/42` reaches
+ * `/users/:id`, while `/42/sessions` does not reach `/:projectId/sessions`,
+ * which a router mounted at an unknown prefix serves.
+ */
+function segmentsMatch(fetchParts: string[], routeParts: string[]): boolean {
+  let fillsParam = false;
+  let staticUnspelled = false;
+  for (const [i, part] of fetchParts.entries()) {
+    const route = routeParts[i];
+    if (part === route || route.startsWith('[')) continue;
+    if (part.startsWith('[')) {
+      staticUnspelled ||= !isPathParam(route);
+      continue;
+    }
+    if (!isPathParam(route)) return false;
+    fillsParam = true;
+  }
+  return !fillsParam || (!staticUnspelled && !isPathParam(routeParts[0]));
 }

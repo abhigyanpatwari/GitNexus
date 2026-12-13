@@ -108,6 +108,40 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ]);
   });
 
+  it('ranks a literal in a :id route: static first, above a catch-all, tied with [id]', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/users/me', ['GET /users/me']],
+      ['/users/:id', ['GET /users/:id']],
+      ['/api/[...slug]', ['/api/[...slug]']],
+      ['/api/users/:id', ['GET /api/users/:id']],
+      ['/pages/[id]', ['/pages/[id]']],
+      ['/pages/:id', ['GET /pages/:id']],
+    ]);
+    const requests = [
+      ['src/user.ts', '/users/42'],
+      ['src/me.ts', '/users/me'],
+      ['src/api.ts', '/api/users/42'],
+      ['src/page.ts', '/pages/42'],
+      ['src/page-template.ts', '`/pages/${id}`'],
+    ];
+    processNextjsFetchRoutes(
+      graph,
+      requests.map(([file, url]) => site(3, file, url)),
+      routes,
+    );
+
+    expect(
+      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([
+      ['File:src/user.ts', 'Route:GET /users/:id'],
+      ['File:src/me.ts', 'Route:GET /users/me'],
+      // The route that names the path beats the catch-all.
+      ['File:src/api.ts', 'Route:GET /api/users/:id'],
+      // `/pages/[id]` and `/pages/:id` tie for the literal as for the template: no edge.
+    ]);
+  });
+
   it('names the callable whose span contains the request site', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 6);
