@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../src/core/tree-sitter/vendored-grammars.js';
 import { kotlinProvider } from '../../src/core/ingestion/languages/kotlin.js';
+import { kotlinAnnotationFacts } from '../../src/core/ingestion/languages/kotlin/spring-annotation-scope.js';
 import {
   extractKotlinModuleConstants,
   type RepoConstants,
@@ -39,6 +40,40 @@ describeKotlin('extractKotlinSpringRoutes', () => {
   });
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it('retains independent declarations on a shared line when a project rescan is unavailable', () => {
+    const web = 'org.springframework.web.bind.annotation';
+    const filePath = 'app/Compact.kt';
+    const tree = parse(`package app
+import ${web}.*
+@${web}.RestController class A { @GetMapping("/drop") fun read() {}; @${web}.GetMapping("/keep") fun read(n: Int) {} }
+@RestController class B { @${web}.GetMapping("/skip") fun b() {} }; @${web}.RestController class C { @${web}.GetMapping("/ok") fun c() {} }`);
+    expect(tree.rootNode.hasError).toBe(false);
+    const routes = extractKotlinSpringRoutes(tree, filePath, 6);
+    expect(routes.map((route) => route.routePath)).toEqual(['/drop', '/keep', '/skip', '/ok']);
+    const retained: string[] = [];
+    kotlinProvider.resolveRouteFacts?.(
+      [
+        { filePath, facts: kotlinAnnotationFacts(tree.rootNode, 6) },
+        {
+          filePath: 'app/Types.kt',
+          facts: kotlinAnnotationFacts(
+            parse('package app\nannotation class GetMapping\nannotation class RestController')
+              .rootNode,
+            0,
+          ),
+        },
+      ],
+      {
+        resolveImportTargets: () => [],
+        replaceFileRoutes(file, _types, filter) {
+          if (file !== filePath || !filter) return;
+          retained.push(...routes.filter(filter.route).map((route) => route.routePath));
+        },
+      },
+    );
+    expect(retained).toEqual(['/keep', '/ok']);
   });
 
   function constantsOf(files: Record<string, string>): RepoConstants {

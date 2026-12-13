@@ -2,9 +2,11 @@ import type Parser from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getJavaParser } from './query.js';
 import { JAVA_IDENTIFIER, javaTypeText } from './type-spelling.js';
+import { javaRouteStringLiteral } from '../../route-extractors/java-const-resolver.js';
 import {
   annotationFileFacts,
   trackAnnotationReads,
+  type AnnotationDefinition,
   type AnnotationFileFacts,
   type AnnotationLookup,
 } from '../../route-extractors/spring-annotation-project.js';
@@ -26,8 +28,10 @@ export const namedTypes = new Set([
  * `@\u0047etMapping` is `@GetMapping`.
  */
 export function javaIdentifier(text: string): string {
-  return text.replace(/\\u+([0-9a-fA-F]{4})/g, (_escape, hex: string) =>
-    String.fromCodePoint(Number.parseInt(hex, 16)),
+  // Consume pairs first. In a recovered header the second backslash in a
+  // string such as "\\u005c" cannot start a Unicode escape (JLS 3.3).
+  return text.replace(/\\\\|\\u+([0-9a-fA-F]{4})/g, (escape, hex: string | undefined) =>
+    hex === undefined ? escape : String.fromCodePoint(Number.parseInt(hex, 16)),
   );
 }
 
@@ -169,6 +173,7 @@ export type AnnotationBinding = 'spring' | 'foreign' | 'unproven';
 
 export type AnnotationBinder = ((annotation: Parser.SyntaxNode) => AnnotationBinding) & {
   isNonMapping?: (annotation: Parser.SyntaxNode) => boolean;
+  mappingPaths?: (annotation: Parser.SyntaxNode) => AnnotationDefinition['mappingPaths'];
 };
 
 const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
@@ -336,6 +341,8 @@ function knownAnnotation(name: string): boolean {
 /** Prescreen declaration files without parsing the controllers that only import or use the name. */
 export function mayDefineJavaAnnotationMember(source: string): boolean {
   const text = source.includes(String.raw`\u`) ? javaIdentifier(source) : source;
+  // A project-local composed mapping can have an arbitrary name.
+  if (/@\s*interface\b/.test(text)) return true;
   // Ordinary imports and annotation uses leave the identifier qualified by '.' or '@'.
   // Whitespace and comments around a declaration name do not affect its eligibility.
   for (const match of text.matchAll(
@@ -395,14 +402,17 @@ function collectAnnotationMembers(
   if (!name) return;
   const ownerName = prefix ? prefix + '.' + name : name;
   const importPackage = classifierImportPackage(owner, packageName, containerAccess);
-  if (knownAnnotation(name))
+  if (knownAnnotation(name) || owner.type === 'annotation_type_declaration') {
+    const mappingPaths = scope.declaredMappingPaths(owner);
     out.push({
       name: ownerName,
       kind: 'type',
+      ...(mappingPaths !== undefined && { mappingPaths }),
       ...(resolveSpringAnnotationAlias(name) &&
         scope.declarationCannotMap(owner) && { nonMapping: true as const }),
       ...(importPackage !== undefined && { importPackage }),
     });
+  }
   const body = owner.childForFieldName('body');
   if (!body) return;
   const children = bodyMembers(body);
@@ -425,7 +435,10 @@ function javaAnnotationTracker(root: Parser.SyntaxNode, lineOffset: number) {
       const bind = springAnnotationBinder(root, lookup);
       return (annotation) => {
         bind(annotation);
-        if (namedTypes.has(annotation.parent?.parent?.type ?? '')) bind.isNonMapping?.(annotation);
+        if (namedTypes.has(annotation.parent?.parent?.type ?? '')) {
+          bind.isNonMapping?.(annotation);
+          bind.mappingPaths?.(annotation);
+        }
       };
     },
     namedTypes,
@@ -630,7 +643,36 @@ export function springAnnotationBinder(
   const scope = new AnnotationScope(root, project);
   return Object.assign((annotation: Parser.SyntaxNode) => scope.bind(annotation), {
     isNonMapping: (annotation: Parser.SyntaxNode) => scope.isNonMapping(annotation),
+    mappingPaths: (annotation: Parser.SyntaxNode) => scope.mappingPaths(annotation),
   });
+}
+
+/** Only marker declarations with fixed literal paths can be read without synthesizing overrides. */
+function markerPaths(
+  decl: Parser.SyntaxNode,
+  mapping: Parser.SyntaxNode,
+): readonly string[] | null {
+  if (
+    decl
+      .childForFieldName('body')
+      ?.namedChildren.some((node) => node.type === 'annotation_type_element_declaration')
+  )
+    return null;
+  const args = mapping
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((node) => !node.isExtra);
+  if (!args?.length) return [''];
+  if (args.length !== 1) return null;
+  const key = args[0].childForFieldName('key');
+  if (key && !['value', 'path'].includes(memberKeyName(key))) return null;
+  const value = args[0].childForFieldName('value') ?? args[0];
+  const elements =
+    value.type === 'element_value_array_initializer'
+      ? value.namedChildren.filter((node) => !node.isExtra)
+      : [value];
+  const paths = elements.map(javaRouteStringLiteral);
+  if (!paths.every((path) => path !== null)) return null;
+  return paths.length ? [...new Set(paths)] : [''];
 }
 
 class AnnotationScope {
@@ -648,6 +690,66 @@ class AnnotationScope {
     private readonly root: Parser.SyntaxNode,
     private readonly project?: AnnotationLookup,
   ) {}
+
+  /** Spring's reflective reader sees only runtime-retained annotations. */
+  declaredMappingPaths(decl: Parser.SyntaxNode): AnnotationDefinition['mappingPaths'] {
+    if (decl.type !== 'annotation_type_declaration') return undefined;
+    const metas =
+      decl.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
+    const runtime = metas.some((meta) => {
+      const path = annotationWrittenName(meta).split('.');
+      if (path.at(-1) !== 'Retention' || !this.isJdkMetadata(meta, path)) return false;
+      const argument = meta
+        .childForFieldName('arguments')
+        ?.namedChildren.find((child) => !child.isExtra);
+      const value = argument?.childForFieldName('value') ?? argument;
+      return value !== undefined && /(?:^|\.)RUNTIME$/.test(javaIdentifier(value.text));
+    });
+    if (!runtime) return undefined;
+    const mappings = metas.filter(
+      (meta) =>
+        annotationWrittenName(meta).split('.').at(-1) === 'RequestMapping' &&
+        this.bind(meta) !== 'foreign',
+    );
+    if (!mappings.length) return undefined;
+    if (mappings.length !== 1 || this.bind(mappings[0]) !== 'spring') return null;
+    return markerPaths(decl, mappings[0]);
+  }
+
+  mappingPaths(annotation: Parser.SyntaxNode): AnnotationDefinition['mappingPaths'] {
+    const written = annotationWrittenName(annotation);
+    const path = written.split('.');
+    if (springAnnotationHomes(path.at(-1) ?? '') && this.bind(annotation) === 'spring')
+      return undefined;
+    const local = this.typesNamed(annotation, path, new Set());
+    if (local.length) return local.length === 1 ? this.declaredMappingPaths(local[0]) : null;
+    return this.project && this.projectMappingPaths(this.project, path, written);
+  }
+
+  /** Explicit imports and the current package precede on-demand imports. */
+  private projectMappingPaths(
+    project: AnnotationLookup,
+    path: string[],
+    written: string,
+  ): AnnotationDefinition['mappingPaths'] {
+    const pkg = this.packageName() ?? '';
+    const visible = (name: string) => project.hasImportableType(name, pkg);
+    this.imports ??= readImports(this.root);
+    const { single, staticNames, onDemand, staticOnDemand } = this.imports;
+    const imported = single.get(path[0]);
+    const target = imported ? [imported, ...path.slice(1)].join('.') : written;
+    if (imported || path.length > 1)
+      return visible(target) ? project.mappingPaths(target) : undefined;
+    const own = pkg ? pkg + '.' + written : written;
+    const explicit = staticNames.get(written)?.filter(visible) ?? [];
+    if (explicit.length) return explicit.length === 1 ? project.mappingPaths(explicit[0]) : null;
+    if (visible(own)) return project.mappingPaths(own);
+    const candidates = [...new Set([...onDemand, ...staticOnDemand])]
+      .map((base) => base + '.' + written)
+      .filter(visible);
+    if (candidates.length !== 1) return candidates.length ? null : undefined;
+    return project.mappingPaths(candidates[0]);
+  }
 
   /** A local annotation decorated only with non-routing JDK metadata cannot supply a path. */
   isNonMapping(annotation: Parser.SyntaxNode): boolean {

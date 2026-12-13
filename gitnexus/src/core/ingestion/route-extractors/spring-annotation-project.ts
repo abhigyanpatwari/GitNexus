@@ -15,6 +15,8 @@ export interface AnnotationDefinition {
   importPackage?: string | null;
   /** A classifier whose source proves it cannot supply a composed request mapping. */
   nonMapping?: true;
+  /** Static paths on a runtime marker, or null when its mapping needs attribute synthesis. */
+  mappingPaths?: readonly string[] | null;
   filePrivate?: boolean;
 }
 
@@ -105,6 +107,11 @@ export class AnnotationLookup {
     return this.has(name) && this.names.get(name)?.nonMapping === true;
   }
 
+  mappingPaths(name: string): AnnotationDefinition['mappingPaths'] {
+    const definition = this.names.get(name);
+    return definition === null ? null : definition?.mappingPaths;
+  }
+
   /** A Java wildcard imports accessible classifiers. Values and Kotlin aliases cannot bind a Java type name. */
   hasImportableType(name: string, fromPackage: string): boolean {
     if (!this.has(name)) return false;
@@ -183,12 +190,24 @@ export function trackAnnotationReads(
   };
 }
 
+function affectsRoute(read: AnnotationRead, route: ExtractedDecoratorRoute): boolean {
+  if (read.methodStart !== undefined && route.methodStart !== undefined)
+    return read.methodStart === route.methodStart;
+  if (
+    read.methodStart === undefined &&
+    read.ownerStart !== undefined &&
+    route.ownerStart !== undefined
+  )
+    return read.ownerStart === route.ownerStart;
+  // Older captures may only identify the source line.
+  return route.lineNumber >= read.start && route.lineNumber <= read.end;
+}
+
 /** A failed rescan invalidates only declarations that relied on a sibling.
  * File-local offsets distinguish overloaded methods and same-named nested classes. */
 function annotationRetention(affected: AnnotationRead[]): RouteRetention {
   return {
-    route: (route) =>
-      affected.every((read) => route.lineNumber < read.start || route.lineNumber > read.end),
+    route: (route) => !affected.some((read) => affectsRoute(read, route)),
     inheritance(type) {
       const local = affected.filter(
         (read) =>

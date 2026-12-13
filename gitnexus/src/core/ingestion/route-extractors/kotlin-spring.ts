@@ -319,6 +319,8 @@ export function extractKotlinSpringRoutes(
             httpMethod,
             decoratorName,
             lineNumber: annotation.startPosition.row + lineOffset,
+            ownerStart: classNode.startIndex,
+            methodStart: functionNode.startIndex,
             ...(ownerMapping.prefix ? { prefix: ownerMapping.prefix } : {}),
             handlerName,
             ...(routePathExpr === undefined

@@ -1121,15 +1121,26 @@ class Foreign {
     );
   });
 
-  for (const [label, source] of [
-    [
-      'composed',
-      `@Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+  it('reads a runtime marker prefix for literal and folded paths and prefers a direct mapping', async () => {
+    const files = filesFor(`@Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
 @RequestMapping("/org") @interface OrgPrefix {}
 @RestController @OrgPrefix class Composed {
   @GetMapping(ApiPaths.EMPTY) public void composedRoot() {}
-}`,
-    ],
+  @GetMapping("/item") public void item() {}
+}
+@RestController @OrgPrefix @RequestMapping("/own") class Direct {
+  @GetMapping("/other") public void other() {}
+}
+@RequestMapping("/invisible") @interface OnlyInClass {}
+@RestController @OnlyInClass class Ordinary {
+  @GetMapping("/plain") public void plain() {}
+}`);
+    const expected = ['GET /org', 'GET /org/item', 'GET /own/other', 'GET /plain'];
+    assert.deepEqual(ingestionRoutes(files), expected);
+    assert.deepEqual(await groupProviders(files), expected);
+  });
+
+  for (const [label, source] of [
     [
       'aliased',
       `@Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
@@ -1138,6 +1149,7 @@ class Foreign {
 }
 @RestController @OrgPath("/alias-org") class ComposedAlias {
   @PostMapping(ApiPaths.EMPTY) public void aliasRoot() {}
+  @GetMapping("/item") public void item() {}
 }`,
     ],
     [

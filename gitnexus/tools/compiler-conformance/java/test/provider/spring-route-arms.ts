@@ -494,6 +494,20 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     });
   }
 
+  it('preserves doubled backslashes in a path when repairing a Unicode escape in the header', async () => {
+    for (const mapping of [
+      String.raw`RequestM\u0061pping`,
+      String.raw`org.springframework.web.bind.annotat\u0069on.RequestMapping`,
+    ]) {
+      const prefix = String.raw`/{v:\\u0061}/{w:\\u005c}`;
+      const source = `${HEAD}@RestController @${mapping}("${prefix}") public class A {
+        @GetMapping("/x") public void item() {}
+      }`;
+      assert.deepEqual(ingestion(source), [`GET ${prefix}/x`]);
+      assert.deepEqual(await scan({ [SRC_A]: source }), [`provider spring GET ${prefix}/x`]);
+    }
+  });
+
   it('uses the single import for a simple mapping in a recovered controller header', async () => {
     const web = 'org.springframework.web.bind.annotation';
     const escapedController = String.raw`org.springframework.web.bind.annotat\u0069on.RestController`;

@@ -143,7 +143,10 @@ function unsupportedPathEscape(path: string): boolean {
 }
 
 function literalPrefix(node: Parser.SyntaxNode): string | null {
-  const path = javaRouteStringLiteral(node);
+  return readablePrefix(javaRouteStringLiteral(node));
+}
+
+function readablePrefix(path: string | null): string | null {
   // A property placeholder or SpEL expression needs the application's value resolver.
   if (path === null || path.includes('${') || path.includes('#{') || unsupportedPathEscape(path))
     return null;
@@ -264,11 +267,26 @@ export function hasSpringAnnotation(
   );
 }
 
+function composedPrefix(
+  annotations: Parser.SyntaxNode[],
+  bind: AnnotationBinder,
+): PrefixArms | undefined {
+  let result: PrefixArms | undefined;
+  for (const annotation of annotations) {
+    const paths = bind.mappingPaths?.(annotation);
+    if (paths === undefined) continue;
+    if (result || paths === null || paths.some((path) => readablePrefix(path) === null))
+      return unread;
+    result = { paths: [...paths], complete: true, fromArray: paths.length > 1 };
+  }
+  return result;
+}
+
 function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const annotations = declarationAnnotations(owner);
   const mvc = annotations.find((ann) => isTypeMapping(ann, bind));
   const client = annotations.find((ann) => isNamed(ann, 'FeignClient', bind));
-  const prefix = mvc && readMemberPrefixes(mvc, false);
+  const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(annotations, bind);
   const clientPrefix = client && readMemberPrefixes(client, true);
   const inheritsPrefix =
     owner.childForFieldName('superclass') ||
@@ -285,7 +303,7 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
       !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign') &&
       !(isController && bind.isNonMapping?.(ann)),
   );
-  const direct = mvc !== undefined && bind(mvc) === 'spring';
+  const direct = mvc ? bind(mvc) === 'spring' : prefix?.complete === true;
   // The project pass knows the interface that supplied the route. A plain
   // implementing controller can therefore use that interface's prefix.
   let emptyFoldPrefix: 'resolved' | 'unresolved' | undefined;

@@ -27,6 +27,21 @@ const web = 'org.springframework.web.bind.annotation';
 const java = 'app/src/main/java/';
 const kt = 'app/src/main/kotlin/';
 const files: Record<string, string> = {
+  [java + 'markers/Resource.java']: `package markers;
+import ${web}.RequestMapping;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME) @Target(ElementType.TYPE)
+@RequestMapping(path = {"/resource", "/resource-v2"}) public @interface Resource {}`,
+  [java + 'app/ResourceApi.java']: `package app;
+import markers.Resource;
+@${web}.RestController @Resource class ResourceApi {
+  @${web}.GetMapping("/list") public void list() {}
+}`,
+  [java + 'markers/Adjacent.java']: `package markers;
+import ${web}.*;
+@RestController @Resource class Adjacent {
+  @GetMapping("/next") public void next() {}
+}`,
   [java + 'fields/Values.java']: `package fields;
 public class Values { public static final String Base = "unused"; }`,
   [java + 'holders/Child.java']: `package holders;
@@ -394,6 +409,10 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/package-line',
     '/package-plain',
     '/real/requires-prefix',
+    '/resource-v2/list',
+    '/resource-v2/next',
+    '/resource/list',
+    '/resource/next',
     '/shadow-item',
     String.raw`/user/{id:\\d+}/child`,
     '/wild-explicit',
@@ -452,6 +471,10 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/package-line', java + 'foo/bar/Line.java'],
       ['/package-escaped', java + 'foo/bar/Escaped.java'],
       ['/package-plain', java + 'foo/bar/Plain.java'],
+      ['/resource-v2/list', java + 'app/ResourceApi.java'],
+      ['/resource-v2/next', java + 'markers/Adjacent.java'],
+      ['/resource/list', java + 'app/ResourceApi.java'],
+      ['/resource/next', java + 'markers/Adjacent.java'],
       ['/wild-explicit', java + 'wild/Explicit.java'],
       ['/wild-field', java + 'wild/Values.java'],
       ['/wild-independent', java + 'wild/Foreign.java'],
@@ -500,8 +523,7 @@ interface Contract {
   @GetMapping("/also-uncertain") void unknown();
 }
 @org.springframework.web.bind.annotation.RestController class Slow implements Contract {
-  @GetMapping("/uncertain") public void bad() {}
-  @org.springframework.web.bind.annotation.GetMapping("/overload") public void bad(int id) {}
+  @GetMapping("/uncertain") public void bad() {} @org.springframework.web.bind.annotation.GetMapping("/overload") public void bad(int id) {}
   @org.springframework.web.bind.annotation.GetMapping("/stable") void good() {}
   public void inherited() {}
   public void unknown() {}

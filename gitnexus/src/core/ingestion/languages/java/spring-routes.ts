@@ -101,6 +101,7 @@ const ROUTE_ANNOTATION_QUERY = `
 let routeAnnotationQuery: Parser.Query | undefined;
 
 type MethodContext = {
+  ownerStart: number;
   prefixes: readonly string[];
   methods: readonly string[];
   permitsEmptyFold: boolean;
@@ -122,6 +123,7 @@ function springMethodContexts(bind: AnnotationBinder) {
     const prefixes = ingestionPrefixes(mapping.prefix);
     if (prefixes === null) return null;
     return {
+      ownerStart: owner.startIndex,
       prefixes,
       prefixedByArray: mapping.prefix?.fromArray === true && prefixes.every(Boolean),
       methods: typeRequestMethods(owner, bind),
@@ -175,6 +177,8 @@ function methodRoutes(
       httpMethod,
       decoratorName: name,
       lineNumber: annotation.startPosition.row + lineOffset,
+      ownerStart: context.ownerStart,
+      methodStart: method.startIndex,
       ...(prefix && { prefix }),
       ...(handlerName && { handlerName }),
     })),
