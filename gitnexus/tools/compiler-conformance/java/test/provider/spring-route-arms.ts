@@ -731,6 +731,22 @@ describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => 
     }
   });
 
+  it('distinguishes empty HTTP exchange paths from an explicit slash', async () => {
+    const service = 'import org.springframework.web.service.annotation.*;\n';
+    assert.deepEqual(
+      await consumers(`${service}@HttpExchange("/api") interface A {
+        @GetExchange void implicit();
+        @GetExchange("") void empty();
+        @GetExchange("/") void slash();
+      }`),
+      [
+        'spring-http-interface GET /api',
+        'spring-http-interface GET /api',
+        'spring-http-interface GET /api/',
+      ],
+    );
+  });
+
   it('publishes the interface root only when the exchange leaves the URL at its default', async () => {
     const service = 'import org.springframework.web.service.annotation.*;\n';
     assert.deepEqual(

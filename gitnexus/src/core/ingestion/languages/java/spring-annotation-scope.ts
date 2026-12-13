@@ -434,6 +434,17 @@ function javaAnnotationTracker(root: Parser.SyntaxNode, lineOffset: number) {
   );
 }
 
+/** Repaired annotations live in a synthetic tree. Retain the original
+ * class as their source location for project rescans. */
+function recordRecoveredAnnotations(
+  owner: Parser.SyntaxNode,
+  tracker: ReturnType<typeof javaAnnotationTracker>,
+): void {
+  const modifiers = owner.namedChildren.find((node) => node.type === 'modifiers');
+  const recovered = attachedSpringAnnotations(owner, modifiers) ?? detachedSpringAnnotations(owner);
+  for (const annotation of recovered) tracker.record(annotation, owner);
+}
+
 export function javaAnnotationFacts(
   root: Parser.SyntaxNode,
   lineOffset?: number,
@@ -446,14 +457,8 @@ export function javaAnnotationFacts(
   for (const owner of root.namedChildren) {
     if (!namedTypes.has(owner.type)) continue;
     collectAnnotationMembers(owner, packageName, packageName, definitions, scope);
-    if (tracker && root.hasError && owner.type === 'class_declaration') {
-      // A repaired annotation belongs to a synthetic tree. Record its
-      // dependency against the original class for rescan and retention.
-      const modifiers = owner.namedChildren.find((node) => node.type === 'modifiers');
-      const recovered =
-        attachedSpringAnnotations(owner, modifiers) ?? detachedSpringAnnotations(owner);
-      for (const annotation of recovered) tracker.record(annotation, owner);
-    }
+    if (tracker && root.hasError && owner.type === 'class_declaration')
+      recordRecoveredAnnotations(owner, tracker);
   }
   const imports = readImports(root);
   const requests = new Set(

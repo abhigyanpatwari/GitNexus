@@ -172,6 +172,13 @@ import ${web}.*;
 @RestC\u006fntroller @RequestMapping("/attached") public class Attached {
   @${web}.GetMapping("/item") public void handle() {}
 }`,
+  [java + 'local/LocalPrefix.java']: String.raw`package local;
+import ${web}.*;
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+@interface RequestMapping { String value(); }
+@RestController @RequestM\u0061pping("/foreign-top") class LocalPrefix {
+  @GetMapping("/local-method") public void handle() {}
+}`,
   [java + 'hidden/RequestMapping.java']:
     'package hidden; public @interface RequestMapping { String value(); }',
   [java + 'hidden/HiddenPrefix.java']: String.raw`package hidden;
@@ -344,6 +351,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/independent',
     '/inherited',
     '/isolated',
+    '/local-method',
     '/package-block',
     '/package-escaped',
     '/package-line',
@@ -398,6 +406,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/wild-prefix/plain', java + 'escaped/WildPrefix.java'],
       ['/attached/item', java + 'escaped/Attached.java'],
       ['/shadow-item', java + 'hidden/HiddenPrefix.java'],
+      ['/local-method', java + 'local/LocalPrefix.java'],
       ['/currency-control', java + 'escaped/Currency.java'],
       ['/import-control', java + 'escaped/ImportComment.java'],
       ['/import-line', java + 'escaped/ImportLine.java'],
