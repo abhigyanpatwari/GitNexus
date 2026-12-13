@@ -152,19 +152,21 @@ describe('doctor FTS policy claims (U12)', () => {
 });
 
 describe('doctor invalid embedding configuration', () => {
-  it('keeps the runtime and capability report while naming the invalid setting', async () => {
+  it.each([
+    ['GITNEXUS_EMBEDDING_CHUNK_SIZE', '1', 'must be a safe integer of at least 2'],
+    ['GITNEXUS_EMBEDDING_DEVICE', 'gpu', 'must be one of auto, dml, cuda, cpu, wasm'],
+  ])('keeps reporting after invalid %s', async (setting, value, reason) => {
     const previousExitCode = process.exitCode;
-    vi.stubEnv('GITNEXUS_EMBEDDING_CHUNK_SIZE', '1');
+    vi.stubEnv(setting, value);
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
       await doctorCommand();
       const output = log.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
       expect(output).toContain('VECTOR extension: available');
+      expect(output).toContain('Support:');
       expect(output).not.toMatch(/Device:\s+(?:auto|cpu|cuda|wasm|dml)/);
-      expect(stderr.mock.calls.flat().join('')).toContain(
-        'GITNEXUS_EMBEDDING_CHUNK_SIZE must be a safe integer of at least 2',
-      );
+      expect(stderr.mock.calls.flat().join('')).toContain(`${setting} ${reason}`);
       expect(process.exitCode).toBe(1);
     } finally {
       process.exitCode = previousExitCode;

@@ -1,6 +1,6 @@
 import { getRuntimeCapabilities, getRuntimeFingerprint } from '../core/platform/capabilities.js';
 import { findLegacyLocalIndex } from '../storage/shared-store-lifecycle.js';
-import { resolveEmbeddingConfig } from '../core/embeddings/config.js';
+import { InvalidEmbeddingConfigError, resolveEmbeddingConfig } from '../core/embeddings/config.js';
 import { isHttpMode } from '../core/embeddings/http-client.js';
 import {
   getLocalEmbeddingRuntimeBlocker,
@@ -394,7 +394,7 @@ export const doctorCommand = async () => {
       `  ${label('doctor.labels.subBatch', 12)}${t('doctor.chunks', { count: embeddingConfig.subBatchSize })}`,
     );
   } catch (error) {
-    if (!(error instanceof Error) || !error.message.startsWith('GITNEXUS_EMBEDDING_')) {
+    if (!(error instanceof InvalidEmbeddingConfigError)) {
       throw error;
     }
     // A diagnostic command must still report the other probes when this
