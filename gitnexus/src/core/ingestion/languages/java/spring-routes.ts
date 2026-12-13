@@ -107,7 +107,7 @@ type MethodContext = {
   prefixedByArray: boolean;
 };
 
-/** Whether the type `owner` can be a handler: a class always, a record and an enum by `nonClassOwnerServes`. */
+/** Classes are eligible. A record needs a controller stereotype. Enums never serve routes. */
 function ownerServes(owner: Parser.SyntaxNode, mappings: ReturnType<typeof springTypeMappings>) {
   return owner.type === 'class_declaration' || nonClassOwnerServes(owner, mappings(owner));
 }

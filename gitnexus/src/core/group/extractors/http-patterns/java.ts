@@ -506,7 +506,11 @@ interface RouteAnnotationScan {
   /** One entry per OpenFeign `@RequestLine` whose value parses to a verb + path. */
   requestLines: RequestLineAnnotation[];
   /** One entry per Spring HTTP Interface `@(Get|...)Exchange` method — always a consumer. */
-  exchangeRoutes: MethodRouteAnnotation[];
+  exchangeRoutes: {
+    methodNode: Parser.SyntaxNode;
+    httpMethod: string;
+    pathArguments: Parser.SyntaxNode[];
+  }[];
 }
 
 function feignMethod(methods: readonly string[]): string | null {
@@ -570,20 +574,14 @@ function collectClientAnnotation(
   name: string,
   scan: RouteAnnotationScan,
 ): void {
-  if (node.type !== 'method_declaration' || !captures.value) return;
-  const key = captures.key?.text;
-  if (key !== undefined && key !== 'value' && key !== 'url') return;
+  // Feign's single literal contains both verb and path. Its only named argument is value.
+  if (node.type !== 'method_declaration' || name !== 'RequestLine' || !captures.value) return;
+  if (captures.key && captures.key.text !== 'value') return;
   const rawPath = capturedLiteral(captures.value);
   if (rawPath === null) return;
-  const methodName = captures.member?.text ?? null;
-  if (name === 'RequestLine') {
-    // Feign's single literal contains both verb and path. Its only named argument is value.
-    const parsed = key !== 'url' && parseRequestLine(rawPath);
-    if (parsed) scan.requestLines.push({ methodNode: node, methodName, parsed });
-    return;
-  }
-  const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[name];
-  if (httpMethod) scan.exchangeRoutes.push({ methodNode: node, methodName, httpMethod, rawPath });
+  const parsed = parseRequestLine(rawPath);
+  if (parsed)
+    scan.requestLines.push({ methodNode: node, methodName: captures.member?.text ?? null, parsed });
 }
 
 function collectRouteAnnotation(
@@ -611,57 +609,58 @@ function collectRouteAnnotation(
   collectClientAnnotation(captures, node, annotationName(annotation), scan);
 }
 
-function exchangePathArguments(annotation: Parser.SyntaxNode): Parser.SyntaxNode[] {
+function exchangePathArguments(annotation: Parser.SyntaxNode): Parser.SyntaxNode[] | null {
+  // The binder already recovered the annotation name, including Unicode escapes.
   const args = annotation.childForFieldName('arguments');
-  return (
-    args?.namedChildren.filter((arg) => {
-      if (arg.isExtra) return false;
-      const key = arg.childForFieldName('key');
-      return !key || ['url', 'value'].includes(memberKeyName(key));
-    }) ?? []
-  );
+  if (!args) return annotation.type === 'marker_annotation' ? [] : null;
+  if (args.hasError) return null;
+  return args.namedChildren.filter((arg) => {
+    if (arg.isExtra) return false;
+    const key = arg.childForFieldName('key');
+    return !key || ['url', 'value'].includes(memberKeyName(key));
+  });
 }
 
-/** Spring's url and value members are aliases for one scalar path. */
 function exchangeTypePrefix(
   annotation: Parser.SyntaxNode,
   resolve: (value: Parser.SyntaxNode) => string | null,
 ): string | null {
-  // The binder already recovered the annotation name, including Unicode escapes.
-  const args = annotation.childForFieldName('arguments');
-  if (args ? args.hasError : annotation.type !== 'marker_annotation') return null;
+  const args = exchangePathArguments(annotation);
+  return args && resolveExchangeAliases(args, resolve);
+}
+
+/** Spring resolves url and value as aliases for a single scalar on both types and methods. */
+function resolveExchangeAliases(
+  pathArguments: readonly Parser.SyntaxNode[],
+  resolve: (value: Parser.SyntaxNode) => string | null,
+): string | null {
   let prefix = '';
-  for (const arg of exchangePathArguments(annotation)) {
+  for (const arg of pathArguments) {
     const value = arg.type === 'element_value_pair' ? arg.childForFieldName('value') : arg;
     if (!value) return null;
     const path = capturedLiteral(value) ?? resolve(value);
     if (path === null || path.includes('${') || path.includes('#{') || path.includes('\\'))
       return null;
-    if (prefix && path && prefix !== path) return null;
-    if (path) prefix = path;
+    // The declared default is "". Only distinct non-default values conflict.
+    if (path === '') continue;
+    if (prefix !== '' && prefix !== path) return null;
+    prefix = path;
   }
   return prefix;
 }
 
-function collectDefaultExchange(
-  method: Parser.SyntaxNode,
+function exchangeMethodArguments(
   annotation: Parser.SyntaxNode,
-  scan: RouteAnnotationScan,
-): void {
-  const name = annotationName(annotation);
-  if (
-    !Object.hasOwn(EXCHANGE_ANNOTATION_TO_HTTP, name) ||
-    scan.bind(annotation) !== 'spring' ||
-    annotation.hasError ||
-    exchangePathArguments(annotation).length !== 0
-  )
-    return;
-  scan.exchangeRoutes.push({
-    methodNode: method,
-    methodName: getNodeName(method),
-    httpMethod: EXCHANGE_ANNOTATION_TO_HTTP[name],
-    rawPath: '',
-  });
+  name: string,
+  bind: RouteAnnotationScan['bind'],
+): Parser.SyntaxNode[] | null {
+  if (!Object.hasOwn(EXCHANGE_ANNOTATION_TO_HTTP, name)) return null;
+  const binding = bind(annotation);
+  if (binding === 'foreign') return null;
+  const args = exchangePathArguments(annotation);
+  if (!args) return null;
+  // An omitted URL implies a root route only for a known Spring annotation.
+  return args.length || binding === 'spring' ? args : null;
 }
 
 function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotationScan): void {
@@ -672,7 +671,18 @@ function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotati
   if (exchange) scan.exchangeTypeAnnotations.set(type.id, exchange);
   for (const method of collectDirectMethods(type)) {
     for (const annotation of declarationAnnotations(method)) {
-      collectDefaultExchange(method, annotation, scan);
+      // A capture per literal would duplicate matching aliases and publish conflicting ones.
+      // Keep the arguments together until the importer can resolve constant expressions.
+      const name = annotationName(annotation);
+      const pathArguments = exchangeMethodArguments(annotation, name, scan.bind);
+      if (pathArguments) {
+        scan.exchangeRoutes.push({
+          methodNode: method,
+          httpMethod: EXCHANGE_ANNOTATION_TO_HTTP[name],
+          pathArguments,
+        });
+        continue;
+      }
       if (annotationHasRouteMember(annotation)) continue;
       const verbs = mappingHttpMethods(annotation, scan.bind);
       if (!verbs.length) continue;
@@ -1350,12 +1360,14 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         findEnclosingInterface(route.methodNode) ?? findEnclosingClass(route.methodNode);
       const prefix = enclosing ? exchangePrefixes.get(enclosing.id) : undefined;
       if (prefix === null) continue;
+      const path = resolveExchangeAliases(route.pathArguments, resolveConstant);
+      if (path === null) continue;
       out.push({
         role: 'consumer',
         framework: HTTP_INTERFACE_FRAMEWORK,
         method: route.httpMethod,
-        path: springProviderPath(prefix ?? '', route.rawPath),
-        name: route.methodName,
+        path: springProviderPath(prefix ?? '', path),
+        name: getNodeName(route.methodNode),
         line: route.methodNode.startPosition.row + 1,
         confidence: EXCHANGE_CONFIDENCE,
       });

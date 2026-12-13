@@ -774,6 +774,18 @@ describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => 
       'spring-http-interface GET /prefix/leaf',
     ];
     assert.deepEqual(await consumers(source('url = Paths.PREFIX'), paths), accepted);
+    for (const aliases of [
+      'url = "", value = Paths.PREFIX',
+      'value = Paths.PREFIX, url = ""',
+      'value = "", url = Paths.PREFIX',
+      'url = Paths.PREFIX, value = ""',
+    ]) {
+      assert.deepEqual(await consumers(source(aliases), paths), accepted, aliases);
+    }
+    assert.deepEqual(await consumers(source('url = "", value = ""')), [
+      'spring-http-interface GET /',
+      'spring-http-interface GET /leaf',
+    ]);
     assert.deepEqual(
       await consumers(source('value = "/prefix", url = Paths.PREFIX'), paths),
       accepted,
@@ -784,9 +796,51 @@ describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => 
       'url = {Paths.PREFIX, "/ok"}',
       'url = "${base}"',
       'value = "/other", url = Paths.PREFIX',
+      'value = " ", url = Paths.PREFIX',
+      'url = Paths.PREFIX, value = "/other"',
     ]) {
       assert.deepEqual(await consumers(source(arg), paths), []);
     }
+  });
+
+  it('resolves the URL aliases of each exchange method together, once', async () => {
+    const service = 'package example; import org.springframework.web.service.annotation.*;';
+    const paths = {
+      'src/main/java/example/Paths.java':
+        'package example; public class Paths { public static final String LEAF = "/leaf"; }',
+    };
+    assert.deepEqual(
+      await consumers(
+        `${service}@HttpExchange("/h") interface A {
+          @GetExchange(url = "", value = "/x") String x();
+          @GetExchange(value = "/y", url = "/y") String y();
+          @PutExchange(url = Paths.LEAF, value = "") void update();
+          @DeleteExchange(Paths.LEAF) void delete();
+          @PostExchange(url = "", value = "") void create();
+        }`,
+        paths,
+      ),
+      [
+        'spring-http-interface DELETE /h/leaf',
+        'spring-http-interface GET /h/x',
+        'spring-http-interface GET /h/y',
+        'spring-http-interface POST /h',
+        'spring-http-interface PUT /h/leaf',
+      ],
+    );
+  });
+
+  it('drops an exchange method if its aliases conflict or one cannot be resolved', async () => {
+    const service = 'import org.springframework.web.service.annotation.*;';
+    assert.deepEqual(
+      await consumers(`${service}@HttpExchange("/h") interface A {
+        @GetExchange(value = "/x", url = "/y") String conflict();
+        @PutExchange(url = "/x", value = " ") void blank();
+        @PostExchange(url = Missing.PATH, value = "/x") void unknown();
+        @DeleteExchange(value = "/x", url = "\${base}") void placeholder();
+      }`),
+      [],
+    );
   });
 
   it('distinguishes empty HTTP exchange paths from an explicit slash', async () => {
