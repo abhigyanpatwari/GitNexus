@@ -2179,6 +2179,14 @@ export interface ScopeResolver {
    * Existing providers retain their historical simple-receiver paths. */
   readonly receiverMemberLookupCoversAllCalls?: boolean;
 
+  /** Supply the receiver of a member chain when declaration-site type
+   * substitutions determine its owner. Decline for ordinary chain folding.
+   * The shared pass still owns member selection and edge publication. */
+  readonly resolveReceiverChainOwner?: (
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => { readonly def: SymbolDefinition; readonly declaredSpelling: string } | undefined;
+
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.
    * Enables typing from the selected compile-time declaration; an unresolved

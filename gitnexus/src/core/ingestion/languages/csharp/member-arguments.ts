@@ -188,37 +188,84 @@ class MemberResults {
     if (typeof expr === 'string') return { type: expr, location: at };
     const owner = enclosingCsharpTypePath(at.file, at.scope);
     if (!owner) return undefined;
+    const baseAccess = expr.receiver === 'base';
     const receiver: Value | undefined =
-      expr.receiver === undefined || expr.receiver === 'this'
+      baseAccess || expr.receiver === undefined || expr.receiver === 'this'
         ? { type: owner, location: at }
         : this.resolve(expr.receiver, at);
     if (!receiver) return undefined;
     const parts = this.parts(receiver.type, receiver.location);
     if (!parts?.length || parts.some((p) => p.typeParameters?.length)) return undefined;
-    const enumeration =
-      receiver.staticReceiver &&
-      parts.length === 1 &&
-      parts[0].type === 'Enum' &&
-      !expr.args &&
-      parts[0];
-    if (enumeration && this.stableType(receiver.type, receiver.location)) {
-      const location = this.declaredTypes.get(enumeration.nodeId);
-      if (location && typeFactsAt(enumeration, location)?.enumMembers?.includes(expr.name))
-        return { type: receiver.type, location: receiver.location };
-    }
-    const decls = this.declarations(parts, expr.name);
+    const constant = this.enumMemberValue(expr, receiver, parts);
+    if (constant) return constant;
+    // base.Member starts lookup on the base but still reads the current instance.
+    const lookup = baseAccess ? this.baseParts(parts) : parts;
+    const decls = lookup && this.declarations(lookup, expr.name);
     if (!decls) return undefined;
-    if (!decls.length && expr.typeReceiver && !this.typesWithBases.has(owner))
+    if (!decls.length && expr.typeReceiver && this.canUseStaticName(owner, parts, expr.name, at))
       return { type: expr.name, location: at, staticReceiver: true };
-    const sameOwner = this.parts(owner, at)?.some((part) => part.nodeId === decls[0]?.def.ownerId);
-    return this.commonResult(expr, decls, receiver.staticReceiver, sameOwner, at);
+    const caller = this.parts(owner, at);
+    return this.commonResult(expr, decls, receiver.staticReceiver, parts, caller, at);
+  }
+
+  private enumMemberValue(
+    expr: MemberExpression,
+    receiver: Value,
+    parts: readonly SymbolDefinition[],
+  ): Value | undefined {
+    if (!receiver.staticReceiver || parts.length !== 1 || expr.args) return;
+    const [enumeration] = parts;
+    if (enumeration.type !== 'Enum' || !this.stableType(receiver.type, receiver.location)) return;
+    const location = this.declaredTypes.get(enumeration.nodeId);
+    if (location && typeFactsAt(enumeration, location)?.enumMembers?.includes(expr.name))
+      return { type: receiver.type, location: receiver.location };
+  }
+
+  private canUseStaticName(
+    owner: string,
+    parts: readonly SymbolDefinition[],
+    name: string,
+    at: Location,
+  ): boolean {
+    if (!this.typesWithBases.has(owner)) return true;
+    const target = this.parts(name, at)?.[0];
+    return !!target && this.derivesFrom(parts, target.nodeId);
+  }
+
+  private derivesFrom(parts: readonly SymbolDefinition[], target: string): boolean {
+    const seen = new Set<string>();
+    let level: readonly SymbolDefinition[] | undefined = parts;
+    while (level?.length && !seen.has(level[0].nodeId)) {
+      if (level.some((part) => part.nodeId === target)) return true;
+      seen.add(level[0].nodeId);
+      level = this.baseParts(level);
+    }
+    return false;
+  }
+
+  /** A derived class may read a protected instance member through itself or
+   * a subtype, but not through a value known only as the declaring base. */
+  private memberVisible(
+    { def, info, location }: Declaration,
+    receiver: readonly SymbolDefinition[],
+    caller: readonly SymbolDefinition[] | undefined,
+  ): boolean {
+    const facts = typeFactsAt(def, location);
+    if (facts?.event || facts?.getter === null) return false;
+    if (caller?.some((part) => part.nodeId === def.ownerId)) return true;
+    const access = facts?.getter ?? facts?.visibility;
+    if (access === 'public' || (!access && info?.isPublic)) return true;
+    if (access !== 'protected' && access !== 'protected internal') return false;
+    if (!caller?.length || !def.ownerId || !this.derivesFrom(caller, def.ownerId)) return false;
+    return !!info?.isStatic || this.derivesFrom(receiver, caller[0].nodeId);
   }
 
   private commonResult(
     expr: MemberExpression,
     decls: readonly Declaration[],
     staticReceiver: boolean | undefined,
-    sameOwner: boolean | undefined,
+    receiver: readonly SymbolDefinition[],
+    caller: readonly SymbolDefinition[] | undefined,
     at: Location,
   ): Value | undefined {
     const first = decls[0];
@@ -234,10 +281,10 @@ class MemberResults {
     )
       return undefined;
     const visible = decls.some(
-      ({ info, def, location }) =>
-        (sameOwner || info?.isPublic) &&
-        (expr.receiver === undefined || info?.isStatic === Boolean(staticReceiver)) &&
-        this.applicable(def, location, expr, at),
+      (decl) =>
+        this.memberVisible(decl, receiver, caller) &&
+        (expr.receiver === undefined || decl.info?.isStatic === Boolean(staticReceiver)) &&
+        this.applicable(decl.def, decl.location, expr, at),
     );
     return visible && this.stableType(type, first.location)
       ? {

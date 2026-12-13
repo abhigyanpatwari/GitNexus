@@ -67,6 +67,7 @@ import {
   namedStaticMethod,
   protectedReceiverAllowed,
   shadowedNativeFit,
+  visibleFrom,
 } from './invocation-members.js';
 import {
   canConvertNumeric,
@@ -608,14 +609,20 @@ function protectedInstanceInvocation(
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
   if (!isInstanceReceiverCall(owner, site, scopes)) return undefined;
-  const hidden = methods.filter((method) => !protectedReceiverAllowed(method, owner, site, scopes));
+  const hidden = methods.filter((method) => {
+    const declaring = method.ownerId && scopes.defs.get(method.ownerId);
+    if (declaring && invocationFacts(method, scopes)?.visibility === 'private')
+      return !visibleFrom('private', declaring, { site, scopes, hierarchy });
+    return !protectedReceiverAllowed(method, owner, site, scopes);
+  });
   if (!hidden.length && !protectedInterfaceInvocation(owner, methods, scopes)) return undefined;
+  const protectedDetail =
+    owner.type === 'Interface' ? 'csharp-protected-interface-member' : 'csharp-protected-receiver';
   const refusal = {
     kind: 'inapplicable',
-    detail:
-      owner.type === 'Interface'
-        ? 'csharp-protected-interface-member'
-        : 'csharp-protected-receiver',
+    detail: hidden.some((method) => invocationFacts(method, scopes)?.visibility === 'private')
+      ? 'csharp-private-receiver'
+      : protectedDetail,
     candidateIds: methods.map((method) => method.nodeId),
   } as const;
   if (hidden.length === methods.length) return refusal;
@@ -799,6 +806,74 @@ function arrayArgumentWinner(
   if (winner) return { kind: 'resolved', definition: winner.definition };
 }
 
+/** A passing mode controls applicability and storage. Rank the applicable
+ * parameter types in call order, keeping the original declaration identities. */
+function passingModeViews(
+  methods: readonly SymbolDefinition[],
+  args: readonly ExtensionArgument[],
+  site: ReferenceSite,
+  declaration: ScopeId,
+  scopes: ScopeResolutionIndexes,
+) {
+  const views: { method: SymbolDefinition; types: string[]; byValue: boolean }[] = [];
+  for (const method of methods) {
+    const params = invocationFacts(method, scopes)?.parameters;
+    if (!params || method.typeParameters?.length || params.some((p) => p.variadic)) return;
+    const { fit, types } = matchExtensionArguments(args, params, {
+      caller: site.inScope,
+      declaration,
+      scopes,
+      argumentShapes: site.argumentTypeClasses,
+    });
+    if (fit === 'unknown') return;
+    if (fit === 'yes') views.push({ method, types, byValue: !params.some((p) => p.mode) });
+  }
+  // For equivalent parameter types an omitted 'in' loses to by-value.
+  const values = views.filter((view) => view.byValue);
+  return views
+    .filter(
+      ({ byValue, types }) =>
+        byValue || !values.some((other) => types.every((type, i) => type === other.types[i])),
+    )
+    .map(({ method, types }) => ({
+      ...method,
+      parameterTypes: types,
+      declaredParameterTypes: types,
+    }));
+}
+
+function referenceArgumentWinner(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  if (!site.arity || methods.length < 2 || !owner.declarationRange) return;
+  if (!methods.some((m) => invocationFacts(m, scopes)?.parameters?.some((p) => p.mode))) return;
+  if (!accessibleOverloads(owner, methods, site, scopes)) return;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const inputs = path && extensionArguments(scopes, path, site);
+  if (!inputs || inputs.some((arg) => arg.name)) return;
+  const args = ordinaryArguments(inputs, site.inScope, scopes);
+  const declaration = makeScopeId({
+    filePath: owner.filePath,
+    range: owner.declarationRange,
+    kind: 'Class',
+  });
+  const candidates = passingModeViews(methods, args, site, declaration, scopes);
+  if (!candidates?.length) return;
+  const pick =
+    candidates.length === 1
+      ? candidates[0]
+      : variadicWinner(
+          candidates,
+          args.map((a) => a.type),
+          site,
+        );
+  const definition = pick && methods.find((def) => def.nodeId === pick.nodeId);
+  if (definition) return { kind: 'resolved', definition };
+}
+
 function ordinaryMemberCall(
   owner: SymbolDefinition,
   name: string,
@@ -820,6 +895,7 @@ function ordinaryMemberCall(
   return (
     ordinaryArgumentRefusal(owner, methods, site, scopes) ??
     protectedInstanceInvocation(owner, methods, hierarchy, site, scopes, model) ??
+    referenceArgumentWinner(owner, methods, site, scopes) ??
     singleArgumentWinner(owner, methods, site, scopes) ??
     rejectIntegerCall(owner, name, site, scopes, model)
   );

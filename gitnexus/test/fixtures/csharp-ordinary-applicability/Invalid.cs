@@ -38,3 +38,14 @@ public class InvalidBoundary { public string ValueConstraint(ReviewGeneric<int> 
 public class ProtectedImplementer : IProtectedSource {
     public static string IllegalProtected(IProtectedSource self) => self.ProtectedMember();
 }
+
+public class MemberBase {
+    protected int Number { get; }
+    public int Hidden { private get; set; }
+}
+public class ForeignSubtype : MemberBase {}
+public class MemberChild : MemberBase {
+    public string ReadThroughBase(MemberBase value) => ReviewPicks.Pick(value.Number);
+    public string WrongReceiver(ForeignSubtype value) => ReviewPicks.Pick(value.Number);
+    public string HiddenGetter() => ReviewPicks.Pick(Hidden);
+}

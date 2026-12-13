@@ -17,6 +17,29 @@ import { invocationHierarchy } from './invocation-hierarchy.js';
 import { declaringScope } from './invocation-members.js';
 import type { ScopedTypeParameter } from './qualified-type-names.js';
 
+function validReceiver(
+  receiver: ConstructedReceiver,
+  scopes: ScopeResolutionIndexes,
+  onInvalid?: () => void,
+): boolean {
+  if (!receiver.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length))
+    return true;
+  const fit = receiverConstraints(receiver, scopes);
+  if (fit === 'no') onInvalid?.();
+  return fit === 'yes';
+}
+
+/** Leave ordinary members to the shared walk. Only a proven substitution
+ * on a field or method chain can supply a more precise owner here. */
+export function resolveCsharpReceiverChain(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  if (site.kind !== 'call' || !site.receiverChain) return;
+  const receiver = constructedReceiverAt({ site, scopes }, (parent) =>
+    validReceiver(parent, scopes),
+  );
+  if (!receiver?.substitutedType || receiver.parts.length !== 1) return;
+  return { def: receiver.parts[0], declaredSpelling: receiver.substitutedType };
+}
+
 export function constructedMemberReceiver(
   owner: SymbolDefinition,
   site: ReferenceSite,
@@ -24,13 +47,9 @@ export function constructedMemberReceiver(
   onInvalidParent?: () => void,
 ): ConstructedReceiver | null | undefined {
   if (!owner.typeParameters?.length && !(onInvalidParent && site.receiverChain)) return undefined;
-  const receiver = constructedReceiverAt({ site, scopes }, (parent) => {
-    if (!parent.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length))
-      return true;
-    const fit = receiverConstraints(parent, scopes);
-    if (fit === 'no') onInvalidParent?.();
-    return fit === 'yes';
-  });
+  const receiver = constructedReceiverAt({ site, scopes }, (parent) =>
+    validReceiver(parent, scopes, onInvalidParent),
+  );
   if (!receiver) return receiver;
   return receiver.parts.some((part) => part.nodeId === owner.nodeId) ? receiver : null;
 }

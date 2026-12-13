@@ -1,5 +1,56 @@
 [
   {
+    "project": "csharp-member-passing-modes",
+    "families": ["Read", "Take", "Alter", "Choose", "ByRef", "One"],
+    "sites": 13,
+    "edges": 11,
+    "diagnostics": ["CS1615", "CS1503"]
+  },
+  {
+    "project": "csharp-generic-result-chain",
+    "families": ["Hit"],
+    "sites": 8,
+    "edges": 7,
+    "diagnostics": ["CS1061"]
+  },
+  {
+    "project": "csharp-interface-range",
+    "families": ["Hit"],
+    "sites": 5,
+    "edges": 5
+  },
+  {
+    "project": "csharp-derived-method-visibility",
+    "families": ["Hit"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "csharp-protected-member-arguments",
+    "families": ["Pick"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "csharp-params-local-functions",
+    "families": ["Hit"],
+    "sites": 3,
+    "edges": 3
+  },
+  {
+    "project": "csharp-qualified-member-modes",
+    "families": ["Check", "Choose", "StaticRead", "Pair"],
+    "sites": 11,
+    "edges": 11
+  },
+  {
+    "project": "csharp-generic-result-namespace",
+    "families": ["Hit"],
+    "sites": 4,
+    "edges": 3,
+    "diagnostics": ["CS1061"]
+  },
+  {
     "project": "csharp-extension-readonly",
     "families": ["Read", "View"],
     "sites": 9,

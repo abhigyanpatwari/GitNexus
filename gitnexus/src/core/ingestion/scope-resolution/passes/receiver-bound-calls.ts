@@ -318,6 +318,7 @@ interface SiteReceiverInput {
   readonly index: WorkspaceResolutionIndex;
   readonly options: FoldOptions;
   readonly validate: ScopeResolver['indexValidationElementType'];
+  readonly resolveReceiverChainOwner: ScopeResolver['resolveReceiverChainOwner'];
   readonly producer: ReturnType<NonNullable<ScopeResolver['receiverCallSite']>>;
   readonly returned?: TypeRef;
 }
@@ -349,7 +350,9 @@ function resolveSiteReceiver(
 ): (TypedCompoundReceiver & { readonly addressable?: boolean }) | undefined {
   if (!permitsIndexLookup(input)) return undefined;
   const { site, scopes, index, options, producer, returned } = input;
-  if (!producer)
+  if (!producer) {
+    const owner = input.chain && input.resolveReceiverChainOwner?.(site, scopes);
+    if (owner) return owner;
     return resolveCompoundReceiverTyped(
       site.explicitReceiver.name,
       site.inScope,
@@ -357,6 +360,7 @@ function resolveSiteReceiver(
       index,
       options,
     );
+  }
   if (!returned) return undefined;
   // A provider can project both the type and addressability of a selected
   // result. Validate every index first, then honor a declined projection.
@@ -430,6 +434,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'resolveReceiverMember'
   | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
+  | 'resolveReceiverChainOwner'
   | 'receiverCallSite'
   | 'interfaceMembersAreTypeOnly'
   | 'resolveSelectedMethodImplementation'
@@ -2669,6 +2674,7 @@ function emitReceiverBoundCallsInPass(
               : {}),
           },
           validate: provider.indexValidationElementType,
+          resolveReceiverChainOwner: provider.resolveReceiverChainOwner,
           producer,
           returned,
         });

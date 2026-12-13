@@ -1285,7 +1285,10 @@ function memberExpression(node: SyntaxNode, depth: number, args?: string[]): Arg
   const name = node.childForFieldName('name');
   const owner = node.childForFieldName('expression');
   if (name?.type !== 'identifier' || !owner) return '';
-  const receiver = owner.type === 'this' ? 'this' : inferExpressionType(owner, depth + 1, true);
+  const receiver =
+    owner.type === 'this' || owner.type === 'base'
+      ? owner.type
+      : inferExpressionType(owner, depth + 1, true);
   return receiver ? { receiver, name: canonicalName(name.text), args } : '';
 }
 

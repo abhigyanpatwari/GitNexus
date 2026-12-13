@@ -449,7 +449,9 @@ function slotType(
   normalArity: boolean,
   ctx: CallContext,
 ): string {
-  if (!p.variadic) return p.type;
+  // Reference arguments check identity before ordinary numeric conversions.
+  // Resolve a qualified primitive at the declaration before that check.
+  if (!p.variadic) return p.mode ? arrayTypeName(p.type, ctx.declaration, ctx.scopes) : p.type;
   const span = p.type.includes('Span')
     ? spanTypeAt(p.type, ctx.declaration, ctx.scopes)
     : undefined;

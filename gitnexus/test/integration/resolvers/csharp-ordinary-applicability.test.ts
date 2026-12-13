@@ -29,6 +29,16 @@ describe('C# ordinary method applicability', () => {
     expect(calls(invalid(), 'IllegalProtected')).toEqual([]);
   });
 
+  it.each(['ReadThroughBase', 'WrongReceiver', 'HiddenGetter'])(
+    '%s cannot select an overload from an inaccessible member',
+    (caller) => {
+      const calls = getRelationships(invalid(), 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === 'Pick',
+      );
+      expect(calls).toEqual([]);
+    },
+  );
+
   it.each([
     ['InheritedProperty', 'Pick', 'int'],
     ['HiddenProperty', 'Pick', 'string'],

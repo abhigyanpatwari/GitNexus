@@ -58,7 +58,10 @@ import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resol
 import { unwrapCsharpElementType, validateCsharpIndexElement } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import { populateCsharpArgumentTypes } from './member-arguments.js';
-import { rejectConstructedTypeConstraint } from './constructed-member.js';
+import {
+  rejectConstructedTypeConstraint,
+  resolveCsharpReceiverChain,
+} from './constructed-member.js';
 import { populateCsharpConversionShapes } from './conversion-shapes.js';
 import { markNativeIntegerParameters } from './native-integers.js';
 import {
@@ -238,6 +241,7 @@ const csharpScopeResolver: ScopeResolver = {
     rejectCsharpUnqualifiedArguments(site, scopes, model) ??
     resolveCsharpNamedCall(site, scopes, model),
   resolveDeclaredReceiverMember: resolveCsharpArrayMember,
+  resolveReceiverChainOwner: resolveCsharpReceiverChain,
   selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.

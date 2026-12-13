@@ -5,6 +5,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type { StaticIndexFacts } from './static-index-values.js';
 import { firstBaseText } from './receiver-binding.js';
+import { publicMember } from './argument-evidence.js';
 
 const LENGTH_PROPERTIES = new Set(['Length', 'Count']);
 
@@ -115,7 +116,11 @@ function publicInstance(member: SyntaxNode): boolean {
   const modifiers = new Set(
     member.namedChildren.filter((n) => n.type === 'modifier').map((n) => n.text),
   );
-  return modifiers.has('public') && !modifiers.has('static') && !modifiers.has('explicit');
+  return (
+    publicMember(member, modifiers) &&
+    !modifiers.has('static') &&
+    !member.namedChildren.some((child) => child.type === 'explicit_interface_specifier')
+  );
 }
 
 function sliceLengthProperty(node: SyntaxNode): boolean {

@@ -88,5 +88,7 @@ void Observe(SyntaxNode node, BaseMethodDeclarationSyntax caller, SemanticModel 
     var definition = (method.ReducedFrom ?? method).OriginalDefinition;
     var target = Declaration(definition.DeclaringSyntaxReferences.Single().GetSyntax());
     sites.Add(new { file, start, end, status = "resolved", target, name });
-    edges.Add(new { from = Declaration(caller), to = target });
+    // A local function has its own graph node, even inside a constructor.
+    SyntaxNode source = node.Ancestors().OfType<LocalFunctionStatementSyntax>().FirstOrDefault() ?? (SyntaxNode)caller;
+    edges.Add(new { from = Declaration(source), to = target });
 }

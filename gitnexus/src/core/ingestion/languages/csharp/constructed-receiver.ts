@@ -36,6 +36,8 @@ export interface ConstructedReceiver {
   parts: readonly SymbolDefinition[];
   qualifier?: 'type' | 'type-or-value';
   arguments: readonly TypeArgument[];
+  /** Present only after a member's result used its owner's type parameter. */
+  substitutedType?: string;
 }
 
 interface Member {
@@ -50,13 +52,32 @@ type Substitution = { owner: SymbolDefinition; receiver: ConstructedReceiver };
 
 function scopedArgument(
   type: string,
-  scope: ScopeId,
+  scope: ScopeId | undefined,
   parent?: Substitution,
 ): TypeArgument | undefined {
   const index =
     parent?.owner.typeParameters?.findIndex((p) => canonicalName(p.name) === canonicalName(type)) ??
     -1;
-  return index < 0 ? { type, scope } : parent?.receiver.arguments[index];
+  if (index < 0) return scope === undefined ? undefined : { type, scope };
+  return parent?.receiver.arguments[index];
+}
+
+// A member declared as T is read in the scope that supplied T. The caller
+// can have an alias or a different type with the same simple name.
+function substitutedReceiver(
+  argument: TypeArgument,
+  annotated: boolean,
+  scopes: ScopeResolutionIndexes,
+): ConstructedReceiver | undefined {
+  const source = scopes.scopeTree.getScope(argument.scope)?.filePath;
+  if (
+    !source ||
+    invocationTypeNames(scopes)?.typeParameterAt(source, argument.scope, argument.type)
+  )
+    return;
+  const type = annotated && !argument.type.endsWith('?') ? argument.type + '?' : argument.type;
+  const value = writtenReceiver(type, argument.scope, scopes);
+  return value && { ...value, substitutedType: type };
 }
 
 function writtenReceiver(
@@ -70,8 +91,10 @@ function writtenReceiver(
   const spelling = withoutTypeComments(raw).trim();
   const annotated = spelling.endsWith('?');
   const underlying = annotated ? spelling.slice(0, -1).trimEnd() : spelling;
-  const args = typeApplicationArguments(underlying);
+  const argument = parent && scopedArgument(underlying, undefined, parent);
+  if (argument) return substitutedReceiver(argument, annotated, scopes);
   const names = invocationTypeNames(scopes);
+  const args = typeApplicationArguments(underlying);
   const parts = args
     ? names?.constructedPartsAt(file, scope, underlying)
     : names?.sourcePartsAt(file, scope, underlying);
@@ -92,7 +115,11 @@ function writtenReceiver(
     if (!value) return undefined;
     values.push(value);
   }
-  return { parts, arguments: values };
+  return {
+    parts,
+    arguments: values,
+    substitutedType: parent?.receiver.substitutedType && spelling,
+  };
 }
 
 function fromBinding(binding: TypeRef | undefined, scopes: ScopeResolutionIndexes) {
