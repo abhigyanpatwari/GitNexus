@@ -7,6 +7,7 @@ import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-brid
 import { swiftScopeResolver } from '../../src/core/ingestion/languages/swift/scope-resolver.js';
 import { isClassLike } from '../../src/core/ingestion/scope-resolution/scope/walkers.js';
 import { interpretSwiftTypeBinding } from '../../src/core/ingestion/languages/swift/interpret.js';
+import { decodeReceiverChain } from '../../src/core/ingestion/utils/receiver-chain-codec.js';
 
 describe('Swift additive call captures', () => {
   it('captures each free call and its own arity in an additive expression', () => {
@@ -68,6 +69,23 @@ describe('Swift additive call captures', () => {
 });
 
 describe('Swift subscript receiver chains', () => {
+  it.each([
+    ['[User]', 'make()[0].save()', 'Int:0:0'],
+    ['[User?]', 'make()[0]?.save()', 'Int:0:1'],
+    ['[User?]?', 'make()?[0]?.save()', 'Int:1:1'],
+  ])('preserves index and unwrap evidence for %s returned by a function', (result, call, value) => {
+    const captures = emitSwiftScopeCaptures(
+      `func make() -> ${result} { [] }\nfunc run() { ${call} }`,
+      'chain.swift',
+    );
+    const member = captures.find((match) => match['@reference.name']?.text === 'save');
+    expect(decodeReceiverChain(member?.['@reference.receiver-chain']?.text)).toEqual({
+      baseReceiverName: 'make',
+      steps: [{ kind: 'index', operand: { kind: 'literal', value } }],
+      truncated: false,
+    });
+  });
+
   // Only one unlabeled integer literal proves a subscript selects one element.
   // Every other subscript still mints its chain, marked untypeable (`|~`), so
   // the call stays a recorded unresolved receiver instead of vanishing.

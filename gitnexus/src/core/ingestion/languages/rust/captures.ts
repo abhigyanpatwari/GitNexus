@@ -390,7 +390,10 @@ function canIntroduceMacroItems(node: SyntaxNode): boolean {
   if (node.type === 'macro_invocation') {
     const owner = node.parent?.type === 'expression_statement' ? node.parent.parent : node.parent;
     return (
-      node.childForFieldName('macro')?.text === 'include' ||
+      // An include in a value position expands to an expression. Only
+      // a statement or item can introduce competing names in this scope.
+      (node.childForFieldName('macro')?.text === 'include' &&
+        rustStatementBlock(node) !== undefined) ||
       owner?.type === 'source_file' ||
       owner?.parent?.type === 'mod_item'
     );

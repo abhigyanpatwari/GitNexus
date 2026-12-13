@@ -143,7 +143,10 @@ function synthesizeSwiftReceiverChain(
     const selected = swiftSubscriptSelectsElement(receiverNode, (site) =>
       nominalIndices.push(site),
     );
-    const chain = encodeReceiverChain(base.text, [{ kind: 'index' }], { truncated: !selected });
+    const operand = typeof selected === 'object' ? selected : undefined;
+    const chain = encodeReceiverChain(base.text, [{ kind: 'index', operand }], {
+      truncated: !selected,
+    });
     if (chain)
       grouped['@reference.receiver-chain'] = syntheticCapture(
         '@reference.receiver-chain',

@@ -100,6 +100,27 @@ function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
 
 const CASES: readonly FixtureCase[] = [
   {
+    name: 'a labeled index never borrows the result of an unlabeled overload',
+    files: {
+      'main.swift': `struct RowValue { func save() {} }
+struct ColumnValue { func save() {} }
+struct PlainValue { func save() {} }
+struct Table {
+  subscript(row i: Int) -> RowValue { RowValue() }
+  subscript(column i: Int) -> ColumnValue { ColumnValue() }
+  subscript(_ i: Int) -> PlainValue { PlainValue() }
+}
+func byRow(_ value: Table) { value[row: 1].save() }
+func byColumn(_ value: Table) { value[column: 1].save() }
+func plain(_ value: Table) { value[1].save() }`,
+    },
+    rows: [
+      compilerTarget('byRow', 'RowValue', 9),
+      compilerTarget('byColumn', 'ColumnValue', 10),
+      requiredTarget('plain', 'PlainValue'),
+    ],
+  },
+  {
     name: 'nested optional wrappers around a declared Array',
     files: {
       'main.swift': `struct Item { func save() {} }

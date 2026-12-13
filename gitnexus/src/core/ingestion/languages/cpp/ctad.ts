@@ -44,6 +44,8 @@ export interface CppCtadArgFact {
 export interface CppCtadSiteFact {
   readonly varName: string;
   readonly writtenType: string;
+  /** Lexical namespace, including every component of a nested namespace definition. */
+  readonly enclosingNamespace?: string;
   /** The initializer constructs a pointer with new. */
   readonly allocated?: true;
   readonly declRange: Range;
@@ -113,6 +115,7 @@ function validCtadSite(site: CppCtadSiteFact): boolean {
   return (
     typeof site?.varName === 'string' &&
     typeof site.writtenType === 'string' &&
+    (site.enclosingNamespace === undefined || typeof site.enclosingNamespace === 'string') &&
     (site.allocated === undefined || site.allocated === true) &&
     typeof site.isBracedInit === 'boolean' &&
     Number.isInteger(site.declRange?.startLine) &&
@@ -249,13 +252,13 @@ function localTemplateArguments(
   const { qualifier, tail } = splitQualifier(writtenType);
   const local = templates.get(tail);
   const enclosingNs = local ? declarationNamespace(declaration) : '';
-  const shapes = filterByNamespace(local?.shapes ?? [], qualifier, enclosingNs);
-  const guides = filterByNamespace(local?.guides ?? [], qualifier, enclosingNs);
-  if (!shapes.length && !guides.length) {
+  const namespaces = ctadNamespaces(qualifier, writtenType.startsWith('::') ? '' : enclosingNs);
+  const visible = local && filterByNamespace(local.shapes, local.guides, namespaces);
+  if (!visible) {
     const external = deduceExternalStlCtad(qualifier, tail, args);
     return external ? [...external] : undefined;
   }
-  const owner = shapes[0]?.enclosingNamespace ?? guides[0]?.enclosingNamespace ?? qualifier;
+  const { owner, shapes, guides } = visible;
   const selected = guideOrCopy(tail, owner, enclosingNs, args, local.shapes, guides);
   if (selected === 'ambiguous') return undefined;
   if (selected) return [...selected];
@@ -402,7 +405,7 @@ interface LocalTemplates {
 /** Collect the same template declarations for argument capture and the
  * workspace pass, even under conditional compilation or language linkage. */
 export function collectCppCtadDeclarations(root: SyntaxNode) {
-  const declarations: SyntaxNode[] = [];
+  const declarations: CtadFrame[] = [];
   const classShapes: CppClassCtadShapeFact[] = [];
   const deductionGuides: CppDeductionGuideFact[] = [];
 
@@ -420,7 +423,7 @@ export function collectCppCtadDeclarations(root: SyntaxNode) {
       continue;
     }
     if (node.type === 'declaration') {
-      declarations.push(node);
+      declarations.push(frame);
       continue;
     }
     pushCtadChildren(stack, node, ns);
@@ -454,7 +457,7 @@ export function captureCppCtadFacts(
 }
 
 function collectDeclarationCtadSites(
-  declNode: SyntaxNode,
+  { node: declNode, ns }: CtadFrame,
   lookupIdentifierSpelling: (identNode: SyntaxNode) => string,
   numberLiteralClass: NumberLiteralClassifier,
   out: CppCtadSiteFact[],
@@ -478,6 +481,7 @@ function collectDeclarationCtadSites(
     out.push({
       varName: parsed.varName,
       writtenType: parsed.writtenType,
+      ...(ns && { enclosingNamespace: ns }),
       ...(parsed.allocated ? { allocated: parsed.allocated } : {}),
       declRange: nodeRange(declNode),
       isBracedInit: parsed.isBracedInit,
@@ -1182,7 +1186,7 @@ function copyCandidate(
   const qualifier = term.qualifier.replace(/^::/u, '').replaceAll('::', '.');
   const resolved = term.qualifier.startsWith('::')
     ? qualifier
-    : (filterByNamespace(shapes, qualifier, enclosingNs)[0]?.enclosingNamespace ?? qualifier);
+    : (filterByNamespace(shapes, [], ctadNamespaces(qualifier, enclosingNs))?.owner ?? qualifier);
   return resolved === owner ? term.args.map(canonicalCppTypeTerm) : undefined;
 }
 
@@ -1207,12 +1211,17 @@ function deduceClassTemplateArguments(
   allGuidesByName: ReadonlyMap<string, readonly CppDeductionGuideFact[]>,
 ): readonly string[] | undefined {
   const { qualifier, tail: className } = splitQualifier(site.writtenType);
-  const enclosingNs = enclosingNamespacePath(hostScope.id, indexes);
+  const enclosingNs = site.enclosingNamespace ?? enclosingNamespacePath(hostScope.id, indexes);
+  const namespaces = ctadNamespaces(
+    qualifier,
+    site.writtenType.startsWith('::') ? '' : enclosingNs,
+  );
 
   // Locate class-like definitions in the workspace matching `(qualifier, className)`.
-  const matchingDefs = findCandidateClassDefs(className, qualifier, enclosingNs, indexes);
-  const shapes = filterByNamespace(allShapesByName.get(className) ?? [], qualifier, enclosingNs);
-  const guides = filterByNamespace(allGuidesByName.get(className) ?? [], qualifier, enclosingNs);
+  const matchingDefs = findCandidateClassDefs(className, namespaces, indexes);
+  const allShapes = allShapesByName.get(className) ?? [];
+  const visible = filterByNamespace(allShapes, allGuidesByName.get(className) ?? [], namespaces);
+  const { owner, shapes, guides } = visible ?? { owner: qualifier, shapes: [], guides: [] };
 
   const isKnownTemplateInWorkspace =
     shapes.length > 0 ||
@@ -1230,15 +1239,7 @@ function deduceClassTemplateArguments(
     return deduceExternalStlCtad(qualifier, className, args);
   }
 
-  const owner = shapes[0]?.enclosingNamespace ?? guides[0]?.enclosingNamespace ?? qualifier;
-  const selected = guideOrCopy(
-    className,
-    owner,
-    enclosingNs,
-    args,
-    allShapesByName.get(className) ?? [],
-    guides,
-  );
+  const selected = guideOrCopy(className, owner, enclosingNs, args, allShapes, guides);
   if (selected === 'ambiguous') return undefined;
   if (selected) return selected;
 
@@ -1288,11 +1289,7 @@ function deduceFromPrimaryShape(
   const bindings = new Map<string, CppTypeTerm>();
   const paramSet = new Set(templateParams);
   for (const [i, arg] of args.entries()) {
-    if (
-      !unifyCppTypePattern(aggregateFieldTypes[i], arg.typeSpelling, paramSet, bindings, {
-        adjustCallParam: true,
-      })
-    )
+    if (!matchParamAgainstCtadArg(aggregateFieldTypes[i], arg, paramSet, bindings))
       return undefined;
   }
   return fillTemplateArgs(templateParams, bindings, templateParamDefaults);
@@ -1352,10 +1349,11 @@ function matchCtadParameters(
   patterns: readonly string[],
   args: readonly CppCtadArgFact[],
   paramSet: ReadonlySet<string>,
+  guide = false,
 ): Map<string, CppTypeTerm> | undefined {
   const bindings = new Map<string, CppTypeTerm>();
   for (const [i, arg] of args.entries()) {
-    if (!matchParamAgainstCtadArg(patterns[i], arg, paramSet, bindings)) return undefined;
+    if (!matchParamAgainstCtadArg(patterns[i], arg, paramSet, bindings, guide)) return undefined;
   }
   return bindings;
 }
@@ -1365,7 +1363,7 @@ function deduceGuideTarget(
   args: readonly CppCtadArgFact[],
 ): readonly string[] | undefined {
   const paramSet = new Set(guide.templateParams);
-  const bindings = matchCtadParameters(guide.paramPatterns, args, paramSet);
+  const bindings = matchCtadParameters(guide.paramPatterns, args, paramSet, true);
   if (!bindings) return undefined;
   const substituted: string[] = [];
   for (const targetArg of guide.targetTemplateArgs) {
@@ -1520,7 +1518,23 @@ function matchParamAgainstCtadArg(
   arg: CppCtadArgFact,
   paramSet: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
+  guide = false,
 ): boolean {
+  // A named variable is an lvalue even when declared T&&. During CTAD
+  // only a guide's own cv-unqualified parameter can forward it [temp.deduct.call].
+  if (arg.identName !== undefined && paramPattern.endsWith('&&')) {
+    const pattern = parseCppTypeTerm(paramPattern);
+    if (!guide || pattern?.kind !== 'rvalue-ref') return false;
+    const target = pattern.target;
+    if (target.kind !== 'named' || target.qualifier || target.cv.size || !paramSet.has(target.name))
+      return false;
+    return unifyCppTypePattern(
+      target.name,
+      stripReferenceSuffix(arg.typeSpelling) + '&',
+      paramSet,
+      bindings,
+    );
+  }
   return unifyCppTypePattern(paramPattern, arg.typeSpelling, paramSet, bindings, {
     adjustCallParam: true,
   });
@@ -1667,42 +1681,42 @@ function enclosingNamespacePath(scopeId: ScopeId, indexes: ScopeResolutionIndexe
   return parts.join('.');
 }
 
-function filterByNamespace<T extends { readonly enclosingNamespace: string }>(
-  items: readonly T[],
-  writtenQualifier: string,
-  enclosingNs: string,
-): readonly T[] {
-  if (items.length === 0) return items;
-  if (writtenQualifier.length > 0) {
-    const exact = items.filter((it) => it.enclosingNamespace === writtenQualifier);
-    if (exact.length > 0) return exact;
-    if (enclosingNs.length > 0) {
-      const rel = items.filter(
-        (it) => it.enclosingNamespace === `${enclosingNs}.${writtenQualifier}`,
-      );
-      if (rel.length > 0) return rel;
-    }
-    return [];
+/** Relative names start at the declaration, then search each enclosing namespace. */
+function ctadNamespaces(qualifier: string, enclosingNs: string): string[] {
+  const paths: string[] = [];
+  let scope = enclosingNs;
+  while (scope) {
+    paths.push(qualifier ? `${scope}.${qualifier}` : scope);
+    scope = scope.substring(0, scope.lastIndexOf('.'));
   }
-  if (enclosingNs.length > 0) {
-    const sameNs = items.filter((it) => it.enclosingNamespace === enclosingNs);
-    if (sameNs.length > 0) return sameNs;
+  paths.push(qualifier);
+  return paths;
+}
+
+/** A nearer template also hides any deduction guides of an outer namesake. */
+function filterByNamespace(
+  shapes: readonly CppClassCtadShapeFact[],
+  guides: readonly CppDeductionGuideFact[],
+  namespaces: readonly string[],
+) {
+  for (const owner of namespaces) {
+    const localShapes = shapes.filter((shape) => shape.enclosingNamespace === owner);
+    const localGuides = guides.filter((guide) => guide.enclosingNamespace === owner);
+    if (localShapes.length || localGuides.length)
+      return { owner, shapes: localShapes, guides: localGuides };
   }
-  return items.filter((it) => it.enclosingNamespace === '');
+  return undefined;
 }
 
 function findCandidateClassDefs(
   className: string,
-  writtenQualifier: string,
-  enclosingNs: string,
+  namespaces: readonly string[],
   indexes: ScopeResolutionIndexes,
 ): SymbolDefinition[] {
-  const written = writtenQualifier ? `${writtenQualifier}.${className}` : className;
-  const keys = enclosingNs ? [`${enclosingNs}.${written}`, written] : [written];
-
   const out: SymbolDefinition[] = [];
   const seen = new Set<string>();
-  for (const key of keys) {
+  for (const namespace of namespaces) {
+    const key = namespace ? `${namespace}.${className}` : className;
     for (const id of indexes.qualifiedNames.get(key)) {
       if (seen.has(id)) continue;
       const def = indexes.defs.get(id);

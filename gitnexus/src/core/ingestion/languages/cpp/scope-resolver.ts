@@ -340,8 +340,9 @@ export const cppScopeResolver: ScopeResolver = {
       const pointee = t.slice(0, -1).trim();
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;
     }
-    if (isCppIndexContainerLookalike(t)) return undefined;
-    return cppDeclaredIndexResult(containerType, via) ?? extractElementTypeFromString(t);
+    const declared = cppDeclaredIndexResult(containerType, via);
+    if (declared !== undefined || isCppIndexContainerLookalike(t)) return declared;
+    return extractElementTypeFromString(t);
   },
   indexValidationElementType: cppIndexValidationElementType,
 

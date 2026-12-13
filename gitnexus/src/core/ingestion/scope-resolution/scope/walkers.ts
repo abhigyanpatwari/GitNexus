@@ -1754,18 +1754,23 @@ function qualifiedClassCandidatesInNamespace(
     if (defs.length > 0) return defs;
   }
 
-  return classesWithNamespacePrefix(normParts, scopes);
+  return classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
 }
 
 function classesWithNamespacePrefix(
   normParts: readonly string[],
   scopes: ScopeResolutionIndexes,
+  isRootAnchored: boolean,
 ): readonly SymbolDefinition[] {
   const tail = normParts.at(-1);
   const qualifier = normParts.slice(0, -1).join('.');
   if (tail === undefined || qualifier.length === 0) return [];
+  // A leading :: requires the whole namespace. Only a relative qualifier can
+  // omit outer segments, including when choosing a template specialization.
   return classDefsByQualifiedName(tail, scopes).filter(
-    (def) => def.namespacePrefix === qualifier || def.namespacePrefix?.endsWith(`.${qualifier}`),
+    (def) =>
+      def.namespacePrefix === qualifier ||
+      (!isRootAnchored && def.namespacePrefix?.endsWith(`.${qualifier}`)),
   );
 }
 
@@ -1948,7 +1953,7 @@ export function resolveQualifiedInheritanceBase(
   // same-tail collision by matching the explicit qualifier (`B`) against each
   // candidate's `namespacePrefix` sidecar. Commit only on a unique match — a
   // still-ambiguous qualifier refuses (never guesses a wrong EXTENDS/CALLS edge).
-  const matches = classesWithNamespacePrefix(normParts, scopes);
+  const matches = classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
   return matches.length === 1 ? matches[0] : undefined;
 }
 

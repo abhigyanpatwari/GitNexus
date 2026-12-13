@@ -150,6 +150,9 @@ const swiftScopeResolver: ScopeResolver = {
     )?.ownerId;
     return owner === undefined ? undefined : defs.get(owner);
   },
+  // Index sites represent a single unlabeled operand. swiftElementIndexOperand
+  // truncates labeled chains before dispatch, and operandParameters excludes
+  // declarations that require a label. An uncertain index must stay unresolved.
   resolveReceiverMember: (...args) =>
     resolveSwiftSubscriptMember(...args) ?? resolveSwiftLabeledMember(...args),
   resolveExternalReceiverMember: swiftExternalArrayMember,

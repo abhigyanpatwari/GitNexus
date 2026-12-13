@@ -10,7 +10,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
 import { hasExplicitSpecifier } from './explicit-specifier.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import { cppQualifiedTypeLookupSpelling } from './using-bindings.js';
+import { cppClassScopeId, cppQualifiedTypeLookupSpelling } from './using-bindings.js';
 
 const INDEXABLE_MEMBER_DECLARATIONS = new Set([
   'field_declaration',
@@ -205,7 +205,8 @@ function conversionCasts(member: SyntaxNode) {
     : undefined;
 }
 
-function indexableMembers(members: SyntaxNode, plain: boolean) {
+function indexableMembers(members: SyntaxNode) {
+  let plain = true;
   const keys: string[] = [];
   const subscripts: Subscript[] = [];
   let accessible = members.parent?.type === 'struct_specifier';
@@ -233,11 +234,13 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
 function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration | undefined {
   const members = node.childForFieldName('body');
   if (!members || node.namedChildren.some((n) => n.type === 'base_class_clause')) return;
-  const facts = indexableMembers(members, node.parent?.type !== 'template_declaration');
+  const facts = indexableMembers(members);
   if (!facts) return;
+  const plain = facts.plain && node.parent?.type !== 'template_declaration';
   const key = facts.keys.length === 1 ? declaredKey(node, facts.keys[0]) : undefined;
   if (
-    facts.plain ||
+    plain ||
+    facts.subscripts ||
     facts.arithmeticConversion ||
     facts.pointerConversionsOnly ||
     facts.explicitConversionsOnly ||
@@ -248,7 +251,7 @@ function classDeclaration(node: SyntaxNode, name: string): CppIndexDeclaration |
     return {
       name,
       kind: 'class',
-      plain: facts.plain || undefined,
+      plain: plain || undefined,
       arithmeticConversion: facts.arithmeticConversion || undefined,
       pointerConversionsOnly: facts.pointerConversionsOnly || undefined,
       explicitConversionsOnly: facts.explicitConversionsOnly || undefined,
@@ -387,7 +390,7 @@ function visibleIndexSite(sites: readonly IndexSite[], via: Route): IndexSite | 
   return visible ? selected : undefined;
 }
 
-function qualifiedIndexSite(name: string, via: Route): IndexSite | undefined {
+function qualifiedIndexSite(name: string, via: Route) {
   const context = via.declarationContext;
   if (!context) return;
   const { indexes, scope, position } = context;
@@ -404,10 +407,44 @@ function qualifiedIndexSite(name: string, via: Route): IndexSite | undefined {
   const def = resolveQualifiedClassSpelling(scope, spelling, indexes);
   if (!def?.nameRange) return;
   const tail = spelling.slice(spelling.lastIndexOf('::') + 2);
-  return byWorkspace
+  const site = byWorkspace
     .get(indexes)
     ?.get(tail)
     ?.find((site) => site.fact.kind === 'class' && sameIndexSite(site, def));
+  return site && { ...site, def };
+}
+
+/** A fixed result on a qualified template can be used without instantiating
+ * it only when the operator's result names the same class at both sites. */
+export function cppIndexSubscripts(name: string, via: Route): readonly Subscript[] | undefined {
+  const open = name.indexOf('<');
+  if (open < 0) {
+    const declaration = cppIndexDeclaration(name, via);
+    return declaration?.plain ? declaration.subscripts : undefined;
+  }
+  const head = name.slice(0, open).trimEnd();
+  const indexes = via.declarationContext?.indexes;
+  if (!indexes || !head.includes('::')) return;
+  const site = qualifiedIndexSite(head, via);
+  const methods = site?.fact.subscripts;
+  const parameters = site?.def.typeParameters;
+  if (
+    !methods ||
+    !parameters?.length ||
+    parameters.length !== typeApplicationArguments(name)?.length
+  )
+    return;
+  const entries = byWorkspace.get(indexes)?.get(site.fact.name);
+  if (entries?.some((entry) => entry.fact.kind === 'specialization')) return;
+  const scope = cppClassScopeId(indexes, site.def.nodeId);
+  if (!scope) return;
+  for (const { result } of methods) {
+    if (parameters.some((param) => param.name === result)) return;
+    const visible = resolveIndexSite(result, via);
+    if (!visible || !sameIndexSite(visible, findClassBindingInScope(scope, result, indexes)))
+      return;
+  }
+  return methods;
 }
 
 function resolveIndexSite(name: string, via: Route): IndexSite | undefined {

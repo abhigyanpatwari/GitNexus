@@ -1070,6 +1070,7 @@ function visibleDeclaredTypeElement(
       (candidate): candidate is SymbolDefinition =>
         candidate !== undefined &&
         isClassLike(candidate.type) &&
+        reachesNestedType(candidate, declaredAtScope, scopes, index) &&
         (visible === undefined || visible(declaredAtScope, candidate)),
     );
   const [only] = declaredTypes;

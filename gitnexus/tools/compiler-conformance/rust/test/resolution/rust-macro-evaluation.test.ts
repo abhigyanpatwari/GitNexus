@@ -836,6 +836,24 @@ describe('Rust macro argument evaluation', () => {
   );
 });
 
+describe('Rust expression includes', () => {
+  const app = useFixture('rust-include-expression', {
+    'src/value.inc': '42',
+    'src/main.rs': `mod display;
+fn main() { let n = include!("value.inc"); display::show(n); }`,
+    'src/display.rs': `fn twice(n: i32) -> i32 { n * 2 }
+pub fn show(n: i32) { println!("{}", twice(n)); }`,
+  });
+
+  it('keeps macro argument calls in another file of the crate', () => {
+    expect(
+      getRelationships(app(), 'CALLS')
+        .filter((edge) => edge.target === 'twice')
+        .map((edge) => edge.rel.sourceId),
+    ).toEqual(['Function:src/display.rs:show']);
+  });
+});
+
 // rustc runs only ordinary's hit(). A type or value can share an import with
 // an exported or prelude macro. Neither macro here evaluates its argument.
 describe('Rust unqualified imports across namespaces', () => {

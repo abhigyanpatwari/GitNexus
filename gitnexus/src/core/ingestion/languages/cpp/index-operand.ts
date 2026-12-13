@@ -22,6 +22,7 @@ import {
   cppDeclaredIndexKey,
   cppExpressionOperand,
   cppIndexDeclaration,
+  cppIndexSubscripts,
   cppLexicalOperand,
   registerCppIndexDeclarations,
   resetCppIndexDeclarations,
@@ -608,8 +609,8 @@ function cppRejectsTypedOperand(
  * for overloads whose object qualifiers or return type cannot be proved. */
 export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): string | undefined {
   const name = stripCppReferences(indexContainer(container));
-  if (!via.operand || /\bvolatile\b/u.test(container) || /[<*>[\]]/u.test(name)) return;
-  const methods = cppIndexDeclaration(name, via)?.subscripts;
+  if (!via.operand || /\bvolatile\b/u.test(container) || /[*[\]]/u.test(name)) return;
+  const methods = cppIndexSubscripts(name, via);
   if (!methods) return;
   const spelling = via.operand.value;
   const type = spelling.startsWith('<zero>')

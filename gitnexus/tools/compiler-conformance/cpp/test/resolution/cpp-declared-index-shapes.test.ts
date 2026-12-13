@@ -1,5 +1,38 @@
-import { it, useFixture } from '../../../support/fixtures.js';
+import { expect, getRelationships, it, useFixture } from '../../../support/fixtures.js';
 import { assertIndexOperands } from '../../../../../test/helpers/assert-index-operands.js';
+
+const declaredSource = `struct User { int save(); };
+struct Actual { int save(); };
+namespace lib { template<class T> struct vector { Actual operator[](int); }; }
+struct Catalog { lib::vector<User> values; };
+int byField(Catalog& c) { return c.values[0].save(); }
+int byValue(lib::vector<User> xs) { return xs[0].save(); }
+namespace dependent { template<class Actual> struct vector { Actual operator[](int); }; }
+int shadow(dependent::vector<int> xs) { return xs[0].save(); }
+namespace hidden { template<class T> struct vector { private: Actual operator[](int); }; }
+int inaccessible(hidden::vector<User> xs) { return xs[0].save(); }
+namespace custom {
+template<class T> struct deque { Actual operator[](int); };
+template<> struct deque<User> { int operator[](int); };
+}
+int specialized(custom::deque<User> xs) { return xs[0].save(); }
+`;
+const declared = useFixture(
+  'cpp-qualified-subscript',
+  { 'Index.cpp': declaredSource },
+  {
+    workerPoolSize: 1,
+    skipGraphPhases: true,
+  },
+);
+
+it('uses a fixed subscript result instead of a qualified container’s type argument', () => {
+  const graph = declared();
+  assertIndexOperands(graph, 'Index.cpp', declaredSource, ['byField', 'byValue']);
+  for (const edge of getRelationships(graph, 'CALLS').filter((edge) => edge.target === 'save')) {
+    expect(edge.rel.targetId).toBe('Method:Index.cpp:Actual.save#0');
+  }
+});
 
 const source = `#include <map>
 #include <string>

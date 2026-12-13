@@ -30,6 +30,10 @@ import {
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { finalizeScopeModel } from '../../../../src/core/ingestion/finalize-orchestrator.js';
 import { cppScopeResolver } from '../../../../src/core/ingestion/languages/cpp/scope-resolver.js';
+import {
+  resolveQualifiedClassSpelling,
+  resolveQualifiedInheritanceBase,
+} from '../../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 
 afterEach(() => {
   clearCppCtadState();
@@ -554,6 +558,43 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
     ).toBe(false);
   });
 
+  it('keeps root-qualified specializations and bases out of same-tail nested namespaces', () => {
+    const src = `
+      namespace X { namespace N {
+        template<class T> struct Foo;
+        template<class U> struct Foo<U*> {};
+        struct OnlyNested {};
+        struct Base {};
+      } }
+      namespace Y { namespace N {
+        template<class T> struct Foo;
+        template<class U> struct Foo<U&> {};
+      } }
+      namespace N { struct Base {}; }
+      namespace X { void lookup() {} }
+    `;
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, 'qualified.cpp');
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    const indexes = finalizeScopeModel([parsed]);
+    const spelling = (name: string) =>
+      resolveQualifiedClassSpelling(parsed.moduleScope, name, indexes, {
+        matchTemplateSpecializations: cppScopeResolver.matchTemplateSpecializations,
+      });
+    const base = (name: string) =>
+      resolveQualifiedInheritanceBase(parsed.moduleScope, name, indexes);
+    expect(spelling('::N::Foo<int*>')).toBeUndefined();
+    expect(spelling('::X::N::Foo<int*>')?.namespacePrefix).toBe('X.N');
+    expect(spelling('::Y::N::Foo<int&>')?.namespacePrefix).toBe('Y.N');
+    expect(base('::N::OnlyNested')).toBeUndefined();
+    expect(base('::N::Base')?.namespacePrefix).toBe('N');
+    const insideX = parsed.scopes.find((scope) => scope.kind === 'Function');
+    if (!insideX) throw new Error('expected lookup scope');
+    expect(
+      resolveQualifiedInheritanceBase(insideX.id, 'N::OnlyNested', indexes)?.namespacePrefix,
+    ).toBe('X.N');
+  });
+
   it('selects explicit > most-specialized partial > ambiguous sentinel, and declines dependent use-site args', () => {
     const parsed = extractParsedFile(
       cppScopeResolver.languageProvider,
@@ -656,6 +697,105 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
 });
 
 describe('B6 — CTAD side-channel & workspace synthesis (#1896)', () => {
+  function deductionAtCallsAndBindings(src: string, file: string) {
+    const calls = emitCppScopeCaptures(src, file)
+      .filter((match) => match['@reference.name']?.text === 'accept')
+      .map(
+        (match) =>
+          JSON.parse(match['@reference.parameter-type-classes']?.text ?? '[]')[0]
+            ?.templateArguments,
+      );
+    const parsed = extractParsedFile(cppScopeResolver.languageProvider, src, file);
+    if (!parsed) throw new Error('expected parsed file');
+    cppScopeResolver.populateOwners(parsed);
+    const indexes = finalizeScopeModel([parsed]);
+    cppScopeResolver.populateNamespaceSiblings?.([parsed], indexes, {
+      fileContents: new Map([[file, src]]),
+    });
+    const binding = (name: string) =>
+      parsed.scopes.find((s) => s.typeBindings.has(name))?.typeBindings.get(name)?.rawName;
+    return { calls, binding };
+  }
+
+  it('selects shapes and guides together in the nearest enclosing namespace', () => {
+    const src = `
+      template<class T> void accept(T&);
+      template<class T = long> struct Box { Box(int); };
+      Box(int) -> Box<long>;
+      namespace a {
+        template<class T> struct Box { Box(T); };
+        void test() {
+          Box local{1};
+          accept(local);
+        }
+        namespace b {
+          void test() {
+            Box parent{1};
+            ::Box global{1};
+            accept(parent);
+            accept(global);
+          }
+        }
+      }
+      namespace a::b {
+        void other() {
+          Box compound{1};
+          accept(compound);
+        }
+      }
+      namespace k { template<class T = short> struct Y { Y(int); }; }
+      namespace a {
+        namespace k { template<class T> struct Y { Y(T); }; }
+        namespace b {
+          void relative() {
+            k::Y child{2};
+            ::k::Y root{2};
+            accept(child);
+            accept(root);
+          }
+        }
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'namespaces.cpp');
+    expect(calls).toEqual([['int'], ['int'], ['long'], ['int'], ['int'], ['short']]);
+    expect(binding('local')).toBe('Box<int>');
+    expect(binding('parent')).toBe('Box<int>');
+    expect(binding('global')).toBe('Box<long>');
+    expect(binding('compound')).toBe('Box<int>');
+    expect(binding('child')).toBe('k::Y<int>');
+    expect(binding('root')).toBe('k::Y<short>');
+  });
+
+  it('forwards an lvalue only through a guide with its own deduced parameter', () => {
+    const src = `
+      template<class T> void accept(T&);
+      template<class T> struct Explicit { Explicit(T&&); };
+      template<class U> Explicit(U&&) -> Explicit<U>;
+      template<class T> struct Implicit { Implicit(T&&); };
+      void test() {
+        int x = 1;
+        const int z = 2;
+        Explicit ref{x};
+        Explicit cref{z};
+        Explicit val{1};
+        Implicit temporary{1};
+        accept(ref);
+        accept(cref);
+        accept(val);
+        accept(temporary);
+        Implicit invalid{x};
+        accept(invalid);
+      }
+    `;
+    const { calls, binding } = deductionAtCallsAndBindings(src, 'references.cpp');
+    expect(calls).toEqual([['int&'], ['const int&'], ['int'], ['int'], undefined]);
+    expect(binding('ref')).toBe('Explicit<int&>');
+    expect(binding('cref')).toBe('Explicit<const int&>');
+    expect(binding('val')).toBe('Explicit<int>');
+    expect(binding('temporary')).toBe('Implicit<int>');
+    expect(binding('invalid')).toBe('Implicit');
+  });
+
   it('compares template owners and ranks user guides against the copy candidate', () => {
     const src = `
       namespace a { template<class T> struct Box {}; }

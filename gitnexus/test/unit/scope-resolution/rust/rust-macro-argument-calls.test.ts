@@ -556,6 +556,19 @@ describe('Rust calls in macro arguments', () => {
     );
   });
 
+  it.each([
+    ['fn f() { let n = include!("value.rs"); }', false],
+    ['fn f() -> i32 { include!("value.rs") }', false],
+    ['fn f() { println!("{}", include!("value.rs")); }', false],
+    ['fn f() { include!("items.rs"); }', true],
+    ['fn f() { include! { "items.rs" } }', true],
+    ['include!("items.rs");', true],
+    ['mod sub { include!("items.rs"); }', true],
+  ] as const)('accounts for the position of include! in %s', (source, items) => {
+    emitRustScopeCaptures(source, 'src/lib.rs');
+    expect(collectRustCaptureSideChannel('src/lib.rs')?.unexpandedItems ?? false).toBe(items);
+  });
+
   // The facts the resolver reads: a statement of a block, with the block it stands in, and the
   // renaming of `std`, which only an `extern crate ... as std` does.
   it('records the invocations that are statements of a block, and the block of each', () => {
