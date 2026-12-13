@@ -391,6 +391,9 @@ export interface ExtractedDecoratorRoute {
   httpMethod: string;
   decoratorName: string;
   lineNumber: number;
+  /** File-local declaration offsets for retaining independent routes after a failed rescan. */
+  ownerStart?: number;
+  methodStart?: number;
   /**
    * Decorator receiver identifier (e.g. `router` for `@router.get(...)`,
    * `app` for `@app.get(...)`). Used by parse-impl to decide which routes
@@ -412,6 +415,8 @@ export interface ExtractedDecoratorRoute {
    * attribute access), in which case the route is dropped at resolution.
    */
   routePathOperands?: Operand[];
+  /** An empty path can be unresolved or explicitly attributed to its file. */
+  emptyPathTarget?: 'unresolved' | 'file';
   /**
    * FastAPI `app.include_router(prefix='/x')` prefix that applies to
    * this route. Filled by parse-impl after cross-file aggregation; the

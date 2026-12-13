@@ -9,7 +9,7 @@
  * polyglot repo emits byte-identical contract IDs from `.java` and `.kt`.
  *
  * The provider-side annotation→verb map (`METHOD_ANNOTATION_TO_HTTP`),
- * `isRouteMemberKey`, and `findEnclosingClass` live in the lower
+ * and `findEnclosingClass` live in the lower
  * `ingestion/route-extractors/spring-shared.ts` (shared with the ingestion
  * route extractor). This module is the consumer-side counterpart and lives in
  * the group layer beside the plugins that use it.
@@ -140,9 +140,12 @@ export function parseRequestLine(raw: string): { method: string; path: string } 
  * emit byte-identical provider contracts; the ingestion route extractor calls
  * the same underlying algorithm so all three stay in parity.
  */
-export function scanSpringInheritanceProject(types: SharedSpringType[]): HttpFileDetections[] {
+export function scanSpringInheritanceProject(
+  types: SharedSpringType[],
+  foldPath?: Parameters<typeof resolveInheritedSpringRoutes>[1],
+): HttpFileDetections[] {
   const detectionsByFile = new Map<string, HttpDetection[]>();
-  for (const route of resolveInheritedSpringRoutes(types)) {
+  for (const route of resolveInheritedSpringRoutes(types, foldPath)) {
     const detections = detectionsByFile.get(route.filePath) ?? [];
     detections.push({
       role: 'provider',
