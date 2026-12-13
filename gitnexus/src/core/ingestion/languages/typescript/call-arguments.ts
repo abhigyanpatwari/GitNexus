@@ -24,7 +24,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
-import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import {
   callNullModes,
   type CallNullMode,
@@ -297,6 +297,7 @@ function indexOverloadedReceivers(
     if (
       !chain ||
       chain.truncated ||
+      hasRejectedIndexOperand(chain) ||
       chain.steps.some((step) => step.kind === 'index' && !step.operand)
     )
       continue;

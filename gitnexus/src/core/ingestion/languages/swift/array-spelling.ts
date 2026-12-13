@@ -135,6 +135,13 @@ function optionalLayers(type: string, head?: SwiftArraySpelling['optionalHead'])
   return { text, depth, required, optionalHead };
 }
 
+export function swiftUnwrapsMatch(
+  { required, depth }: { required: number; depth: number },
+  count: number,
+): boolean {
+  return count >= required && count <= depth;
+}
+
 /** Count the container and element layers independently. Both use the same
  * workspace lookup, so decline a mix of qualified and bare wrapper names.
  * A dictionary (null) rules out an array even when its keys are integers. */

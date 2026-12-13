@@ -394,40 +394,38 @@ export function byIndex(xs: User[]) { return xs[0].marker }`,
   });
 });
 
-describe('value-only global Array in an embedded program', () => {
-  const result = useFixture('vue-array-value', {
-    'App.vue': `<script lang="ts">
-export {};
+describe.each(['App.vue', 'app.ts'])('value-only global Array in %s', (file) => {
+  const source = `export {};
 declare global { var Array: ArrayConstructor }
 class User { marker = 1 }
 function numeric(xs: User[]) { return xs[0].marker }
-function missing(xs: User[], k: string) { return xs[k].marker }
-</script>`,
+function missing(xs: User[], k: string) { return xs[k].marker }`;
+  const result = useFixture('ts-array-value', {
+    [file]: file.endsWith('.vue') ? `<script lang="ts">\n${source}\n</script>` : source,
     'tsconfig.json': '{"compilerOptions":{"strict":true}}',
   });
   it('keeps the built-in index signature when the global value is redeclared', () => {
     const reads = getRelationships(result(), 'ACCESSES').filter(
-      ({ rel }) => rel.targetId === 'Property:App.vue:User.marker',
+      ({ rel }) => rel.targetId === `Property:${file}:User.marker`,
     );
     expect(reads.map(({ source }) => source)).toEqual(['numeric']);
   });
 });
 
-describe('global Array augmentation in an embedded program', () => {
-  const result = useFixture('vue-global-array', {
-    'App.vue': `<script lang="ts">
-export {};
+describe.each(['App.vue', 'app.ts'])('global Array augmentation in %s', (file) => {
+  const source = `export {};
 declare global { interface Array<T> { entry: T } }
 class User { marker = 1 }
-function globalEntry(xs: User[]) { return xs['entry'].marker }
-</script>`,
+function globalEntry(xs: User[]) { return xs['entry'].marker }`;
+  const result = useFixture('ts-global-array', {
+    [file]: file.endsWith('.vue') ? `<script lang="ts">\n${source}\n</script>` : source,
     'tsconfig.json': '{"compilerOptions":{"strict":true}}',
   });
   it('preserves the element reached through the global property', () => {
     expect(
       getRelationships(result(), 'ACCESSES').some(
         ({ source, rel }) =>
-          source === 'globalEntry' && rel.targetId === 'Property:App.vue:User.marker',
+          source === 'globalEntry' && rel.targetId === `Property:${file}:User.marker`,
       ),
     ).toBe(true);
   });

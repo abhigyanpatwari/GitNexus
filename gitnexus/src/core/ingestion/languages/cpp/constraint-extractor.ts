@@ -442,8 +442,9 @@ function buildParamDeductions(
   paramArgIndex: { [paramName: string]: number };
   paramUnwraps: { [paramName: string]: CppTemplateParamUnwrap };
 } {
-  const paramArgIndex: { [paramName: string]: number } = {};
-  const paramUnwraps: { [paramName: string]: CppTemplateParamUnwrap } = {};
+  // Template names must survive JSON capture even when they name an Object property.
+  const paramArgIndex: Record<string, number> = Object.create(null);
+  const paramUnwraps: Record<string, CppTemplateParamUnwrap> = Object.create(null);
   const paramList = funcDeclarator?.childForFieldName('parameters');
   if (!paramList || templateParams.length === 0) return { paramArgIndex, paramUnwraps };
 

@@ -34,7 +34,7 @@
  * metadata onto ParsedFile before the next file is extracted. No I/O.
  */
 
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, IndexOperand } from 'gitnexus-shared';
 import {
   nodeIfType,
   nodeToCapture,
@@ -72,6 +72,7 @@ import {
   swiftAdditiveIndexBase,
   swiftArrayCallBase,
   swiftOptionalIndexAllowed,
+  swiftOptionalIndexEvidence,
   swiftRepeatedIndexBase,
   swiftRepeatedElementSubscript,
   type SwiftNamedOptionalIndex,
@@ -115,12 +116,12 @@ function swiftElementIndexOperand(subscript: SyntaxNode): SyntaxNode | undefined
 function swiftSubscriptSelectsElement(
   subscript: SyntaxNode,
   record?: (site: SwiftNamedOptionalIndex) => void,
-): boolean {
+): boolean | IndexOperand {
   const operand = swiftElementIndexOperand(subscript);
   return (
     operand !== undefined &&
     SWIFT_INTEGER_LITERALS.has(operand.type) &&
-    swiftOptionalIndexAllowed(subscript, record)
+    swiftOptionalIndexEvidence(subscript, record)
   );
 }
 

@@ -1,7 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import { buildScopeModel } from '../../../helpers/scope-model.js';
-import { expandedSpreadArity } from '../../../../src/core/ingestion/languages/typescript/call-arguments.js';
+import {
+  expandedSpreadArity,
+  indexTsCallArguments,
+  tsReceiverCallSite,
+} from '../../../../src/core/ingestion/languages/typescript/call-arguments.js';
 import { typescriptScopeResolver } from '../../../../src/core/ingestion/languages/typescript/scope-resolver.js';
+import { encodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
+
+it('keeps the overloaded producer only for a usable indexed receiver', () => {
+  const { parsed, scopes, sites } = buildScopeModel(
+    typescriptScopeResolver,
+    `class User { save() {} }
+     class Factory {
+       make(flag: number): User[];
+       make(flag: string): string[];
+       make(flag: number | string): User[] | string[] { return []; }
+     }
+     function run(items: Factory[]) { items[0].make(1)[0].save(); }`,
+    'app.ts',
+  );
+  const captureSideChannel =
+    typescriptScopeResolver.languageProvider.collectCaptureSideChannel?.('app.ts');
+  const outer = sites.find((site) => site.kind === 'call' && site.name === 'save');
+  if (!outer) throw new Error('Expected an indexed call');
+  const producer = (receiverChain: string | undefined) => {
+    const copy = { ...outer, receiverChain };
+    const referenceSites = sites.map((site) => (site === outer ? copy : site));
+    indexTsCallArguments([{ ...parsed, captureSideChannel, referenceSites }], scopes);
+    return tsReceiverCallSite?.(copy, scopes)?.name;
+  };
+  expect(producer(outer.receiverChain)).toBe('make');
+  expect(producer(encodeReceiverChain('items', [{ kind: 'index' }]))).toBeUndefined();
+  const rejected = encodeReceiverChain('items', [{ kind: 'index', operand: { kind: 'rejected' } }]);
+  expect(rejected).toBeDefined();
+  expect(producer(rejected)).toBeUndefined();
+});
 
 describe('indexed spread arity without argument types', () => {
   const model = buildScopeModel(

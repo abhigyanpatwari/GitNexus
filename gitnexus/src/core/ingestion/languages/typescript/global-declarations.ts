@@ -148,7 +148,12 @@ export function projectAugmentsArray(scope: ScopeId, indexes: ScopeResolutionInd
   return (
     indexes.accessibleNamespacesByScope.get(module)?.some((namespace) => {
       const table = indexes.namespaceFqnBindings.get(namespace);
-      return table && overloadNameTable(table).has('Array');
+      return (
+        table &&
+        overloadNameTable(table)
+          .get('Array')
+          ?.some(({ def }) => def.type === 'Interface')
+      );
     }) ?? false
   );
 }

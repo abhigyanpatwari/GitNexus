@@ -786,8 +786,8 @@ function parseTopLevelTemplateArguments(rawType: string): string[] | undefined {
 /** Template deduction must retain which pointer level owns each qualifier. */
 export function normalizeCppTemplateArgType(raw: string): string {
   const trimmed = raw.trim();
-  // Bound recursive parsing of nested applications. Keep opaque spellings intact.
-  if (trimmed.includes('<') && trimmed.length > 512) return trimmed;
+  // Pointer and array layers recurse too, even without a nested template.
+  if (trimmed.length > 512) return trimmed;
   const term = parseCppTypeTerm(trimmed);
   return term ? canonicalCppTypeTerm(term) : trimmed;
 }

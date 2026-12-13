@@ -12,7 +12,7 @@
  */
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
-import { swiftIndexedArraySpelling } from './array-spelling.js';
+import { swiftIndexedArraySpelling, swiftUnwrapsMatch } from './array-spelling.js';
 import { unparenthesize } from './tuple-type.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalName, SWIFT_TYPE_IDENT } from './identifiers.js';
@@ -126,9 +126,21 @@ function stripArraySugar(text: string): string {
  * (`repos[0..<2]`) never reaches here: the chain walker mints no index step for it.
  */
 export function swiftElementType(type: string, via: ElementAccessRoute): string | undefined {
-  // A complete index step has already checked how many unwraps were written
-  // on both sides of the subscript. Member lookup uses the resulting value.
-  return via.kind === 'index' ? swiftIndexedArraySpelling(type)?.payload.text : undefined;
+  if (via.kind !== 'index') return;
+  const array = swiftIndexedArraySpelling(type);
+  if (!array) return;
+  // Direct bindings are checked during capture. Chained receivers need the
+  // declaration found by the fold to check both sides of the subscript.
+  if (via.operand?.kind === 'literal') {
+    const counts = /^Int:(\d+):(\d+)$/.exec(via.operand.value);
+    if (
+      !counts ||
+      !swiftUnwrapsMatch(array, Number(counts[1])) ||
+      !swiftUnwrapsMatch(array.payload, Number(counts[2]))
+    )
+      return via.rejectOperand?.();
+  }
+  return array.payload.text;
 }
 
 /** A possibly qualified type name, optionally followed by generic arguments. */

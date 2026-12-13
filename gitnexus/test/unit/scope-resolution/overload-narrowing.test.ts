@@ -221,6 +221,31 @@ describe('narrowOverloadCandidates — definitive block declaration conversions'
     }
   });
 
+  it('keeps a truncated formal list unresolved even for a sole arity match', () => {
+    const rank = Object.assign((a: string, b: string) => conversionRankFn(a, b), {
+      unknownArgumentsAreOpaque: true,
+    });
+    const partial = {
+      ...prototype,
+      nodeId: 'partial',
+      parameterCount: 2,
+      requiredParameterCount: 2,
+    };
+    const hooks = { conversionRankFn: rank };
+    const args = ['int', 'Text'];
+    for (const defs of [[partial], [prototype, partial]]) {
+      expect(narrowOverloads(defs, 2, args, hooks)).toEqual({
+        candidates: [partial],
+        unresolved: true,
+      });
+      expect(narrowOverloadCandidatesOrUnknown(defs, 2, args, hooks)).toBeUndefined();
+    }
+    const complete = { ...partial, parameterTypes: args };
+    expect(narrowOverloadCandidatesOrUnknown([prototype, complete], 2, args, hooks)).toEqual([
+      complete,
+    ]);
+  });
+
   it('rejects a known incompatible local prototype only when requested', () => {
     expect(narrowOverloadCandidates([prototype], 1, ['Event'], { conversionRankFn })).toEqual([
       prototype,

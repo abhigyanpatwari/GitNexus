@@ -120,6 +120,45 @@ const CASES: readonly LanguageCase[] = [
     language: SupportedLanguages.Swift,
     files: {
       'main.swift': `struct Item { func marker() {} }
+struct Bucket { var items: [Item?]; var maybe: [Item]?; func read() -> [Item?] { items } }
+func bareField(_ b: Bucket) { b.items[0].marker() }
+func chainedField(_ b: Bucket) { b.items[0]?.marker() }
+func forcedField(_ b: Bucket) { b.items[0]!.marker() }
+func bareContainer(_ b: Bucket) { b.maybe[0].marker() }
+func chainedContainer(_ b: Bucket) { b.maybe?[0].marker() }
+func bareNested(_ rows: [[Item?]]) { rows[0][0].marker() }
+func chainedNested(_ rows: [[Item?]]) { rows[0][0]?.marker() }
+func chainedRow(_ rows: [[Item]?]) { rows[0]?[0].marker() }
+func chainedOwner(_ b: Bucket?) { b?.items[0].marker() }
+func chainedBoth(_ b: Bucket?) { b?.items[0]?.marker() }
+func bareResult(_ b: Bucket) { b.read()[0].marker() }
+func chainedResult(_ b: Bucket) { b.read()[0]?.marker() }
+func extraUnwrap(_ b: Bucket) { b.maybe?[0]?.marker() }
+func innerMissing(_ rows: [[Item?]?]) { rows[0]?[0].marker() }
+func bothNested(_ rows: [[Item?]?]) { rows[0]?[0]?.marker() }`,
+    },
+    rows: [
+      markerRow('bareField', [], ['main.swift:3']),
+      markerRow('chainedField', ['Item']),
+      markerRow('forcedField', ['Item']),
+      markerRow('bareContainer', [], ['main.swift:6']),
+      markerRow('chainedContainer', ['Item']),
+      markerRow('bareNested', [], ['main.swift:8']),
+      markerRow('chainedNested', ['Item']),
+      markerRow('chainedRow', ['Item']),
+      markerRow('chainedOwner', [], ['main.swift:11']),
+      markerRow('chainedBoth', ['Item']),
+      markerRow('bareResult', [], ['main.swift:13']),
+      markerRow('chainedResult', ['Item']),
+      markerRow('extraUnwrap', [], ['main.swift:15']),
+      markerRow('innerMissing', [], ['main.swift:16']),
+      markerRow('bothNested', ['Item']),
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() {} }
 func n3(_ xs: [Item?]) { xs[0].marker() }
 func v1(_ xs: [Item?]) { xs[0]?.marker() }
 func v2(_ ys: [Item]?) { ys?[0].marker() }

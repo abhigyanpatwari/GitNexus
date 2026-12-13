@@ -463,8 +463,7 @@ function candidatesByArgumentTypes(
   const rank = hookCtx?.conversionRankFn;
   if (
     rank?.unknownArgumentsAreOpaque &&
-    (argTypes.includes('') ||
-      (candidates.length > 1 && hasMissingParameterSlot(candidates, argTypes, rank)))
+    (argTypes.includes('') || hasMissingParameterSlot(candidates, argTypes, rank))
   ) {
     return excludeIncompatible(candidates, argTypes, rank, hookCtx?.argumentTypeClasses);
   }

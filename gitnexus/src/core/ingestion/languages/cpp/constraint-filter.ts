@@ -269,10 +269,12 @@ function resolveTemplateParamConstraintArg(
   ctx: ConstraintContext,
   def?: SymbolDefinition,
 ): ConstraintArgClass {
+  // JSON parsing restores Object.prototype on both deduction maps.
+  if (!Object.hasOwn(payload.paramArgIndex, paramName)) return { typeClass: 'unknown' };
   const argIdx = payload.paramArgIndex[paramName];
-  if (argIdx === undefined) return { typeClass: 'unknown' };
-
-  const unwrap = payload.paramUnwraps?.[paramName];
+  const { paramUnwraps } = payload;
+  const unwrap =
+    paramUnwraps && Object.hasOwn(paramUnwraps, paramName) ? paramUnwraps[paramName] : undefined;
   if (unwrap === undefined) {
     const shape = shapeForTemplateParam(ctx, paramName, argIdx, def);
     const token = tokenForArg(ctx, argIdx);

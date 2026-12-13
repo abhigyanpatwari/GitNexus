@@ -1,7 +1,12 @@
+import type { IndexOperand } from 'gitnexus-shared';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftWrittenBinding } from './binding-initializer.js';
-import { swiftBoundIndexSpelling, swiftIndexedArraySpelling } from './array-spelling.js';
+import {
+  swiftBoundIndexSpelling,
+  swiftIndexedArraySpelling,
+  swiftUnwrapsMatch,
+} from './array-spelling.js';
 import { declaredName } from './condition-binders.js';
 import { derivedPatternType } from './pattern-binding-type.js';
 
@@ -30,10 +35,9 @@ function elementUnwrapCount(subscript: SyntaxNode): number {
 
 function unwrapsElement(
   subscript: SyntaxNode,
-  { required, depth }: NonNullable<ReturnType<typeof swiftIndexedArraySpelling>>['payload'],
+  element: NonNullable<ReturnType<typeof swiftIndexedArraySpelling>>['payload'],
 ): boolean {
-  const count = elementUnwrapCount(subscript);
-  return count >= required && count <= depth;
+  return swiftUnwrapsMatch(element, elementUnwrapCount(subscript));
 }
 
 /** Captured only for a direct integer subscript on an unqualified Optional spelling. */
@@ -50,7 +54,7 @@ function allowsBoundIndex(
   unwraps: number,
 ): boolean {
   if (!array) return array !== null;
-  if (unwraps < array.required || unwraps > array.depth) return false;
+  if (!swiftUnwrapsMatch(array, unwraps)) return false;
   return !array.payload || unwrapsElement(subscript, array.payload);
 }
 
@@ -250,6 +254,15 @@ export function swiftOptionalIndexAllowed(
   subscript: SyntaxNode,
   record?: (site: SwiftNamedOptionalIndex) => void,
 ): boolean {
+  return swiftOptionalIndexEvidence(subscript, record) !== false;
+}
+
+/** A field or call result may get its array type only during receiver lookup.
+ * Keep the integer index's two independent unwrap counts until that step. */
+export function swiftOptionalIndexEvidence(
+  subscript: SyntaxNode,
+  record?: (site: SwiftNamedOptionalIndex) => void,
+): boolean | IndexOperand {
   const { base, unwraps } = subscriptBase(subscript);
   if (
     base?.type === 'navigation_expression' &&
@@ -257,9 +270,18 @@ export function swiftOptionalIndexAllowed(
   ) {
     const name = base.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
     const property = name && propertyType(base, name);
-    return !property || allowsBoundIndex(subscript, swiftBoundIndexSpelling(property), unwraps);
+    if (property) return allowsBoundIndex(subscript, swiftBoundIndexSpelling(property), unwraps);
   }
-  if (base?.type !== 'simple_identifier') return true;
+  if (base?.type !== 'simple_identifier') {
+    // In rows[0]?[0] the first step already consumes the element's '?'.
+    const previousIndex =
+      base?.type === 'call_expression' &&
+      base.lastNamedChild?.firstNamedChild?.firstChild?.text === '[';
+    return {
+      kind: 'literal',
+      value: `Int:${previousIndex ? 0 : unwraps}:${elementUnwrapCount(subscript)}`,
+    };
+  }
   const array = visibleArray(subscript, base, swiftBoundIndexSpelling);
   if (array?.optionalHead === 'Optional' && record) {
     const start = (swiftAdditiveIndexBase(subscript) ?? subscript).startPosition;

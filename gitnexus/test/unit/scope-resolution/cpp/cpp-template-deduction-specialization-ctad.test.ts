@@ -10,7 +10,10 @@ import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/c
 import { applyCppCaptureSideChannel } from '../../../../src/core/ingestion/languages/cpp/capture-side-channel.js';
 import type { CppConstraintPayload } from '../../../../src/core/ingestion/languages/cpp/constraint-extractor.js';
 import { cppConstraintCompatibility } from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
-import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
+import {
+  classifyCppParameterType,
+  normalizeCppTemplateArgType,
+} from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
 import { normalizeCppTypeName } from '../../../../src/core/ingestion/languages/cpp/interpret.js';
 import {
   canonicalCppTypeTerm,
@@ -184,6 +187,44 @@ describe('B1 — one-level template argument deduction (#1896)', () => {
     expect(fixed.paramArgIndex).toEqual({});
     expect(both.paramArgIndex).toEqual({ Size: 1 });
     expect(global.paramArgIndex).toEqual({});
+  });
+
+  it('preserves deduction keys that overlap object properties through capture JSON', () => {
+    const [payload] = extractConstraintPayloads(`
+      #include <type_traits>
+      template<class __proto__, class constructor>
+        requires (std::is_integral_v<__proto__> && std::is_floating_point_v<constructor>)
+      void match(__proto__* a, constructor b);
+    `);
+    expect(Object.entries(payload.paramArgIndex)).toEqual([
+      ['__proto__', 0],
+      ['constructor', 1],
+    ]);
+    expect(Object.entries(payload.paramUnwraps ?? {})).toEqual([
+      ['__proto__', { kind: 'pointer', depth: 1 }],
+    ]);
+    const def: SymbolDefinition = {
+      nodeId: 'fn:match',
+      filePath: 'unit.cpp',
+      type: 'Function',
+      templateConstraints: payload,
+    };
+    for (const argumentTypes of [
+      ['int*', 'double'],
+      ['int*', 'int'],
+      ['double*', 'double'],
+    ]) {
+      expect(
+        cppConstraintCompatibility({ arity: 2 }, def, {
+          argumentTypes,
+          argumentTypeClasses: argumentTypes.map((type) => classifyCppParameterType(type)),
+        }),
+      ).toBe(
+        argumentTypes[0] === 'int*' && argumentTypes[1] === 'double'
+          ? 'compatible'
+          : 'incompatible',
+      );
+    }
   });
 
   it('counts every pointer level before evaluating a constraint', () => {
@@ -451,6 +492,12 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
     expect(classifyCppParameterType('std::pair<int* const, int const*>').templateArguments).toEqual(
       ['int* const', 'const int*'],
     );
+  });
+
+  it('keeps deep pointer-only arguments opaque before recursive normalization', () => {
+    const pointers = 'int const' + '*'.repeat(12_000);
+    expect(normalizeCppTemplateArgType(pointers)).toBe(pointers);
+    expect(normalizeCppTemplateArgType('int const**')).toBe('const int**');
   });
 
   it('preserves inner cv and array tokens inside normalizeCppTypeName', () => {
