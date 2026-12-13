@@ -25,6 +25,7 @@ import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import {
   acquireAnalysisSlotLock,
+  branchAdmissionGatePath,
   sharedMemberGatePath,
   sharedMemberRetirementLock,
 } from '../../src/storage/analysis-slot-lock.js';
@@ -294,6 +295,50 @@ describe('shared-store logical generations', () => {
     } finally {
       await held?.();
     }
+  });
+
+  it('retains a deferred snapshot while its own vectors are being read', async () => {
+    const ready = readyVectors();
+    await saveMeta(slot, ready);
+    const id = ready.graphGeneration!.id;
+    const snapshot = deferredSnapshotPath(slot, id);
+    await fs.mkdir(snapshot);
+    await writeEmbeddingJobRecord(snapshot, 'snapshot.json', {
+      version: 1,
+      generation: id,
+      stagingId: id,
+    });
+    // A reader that resolved the snapshot as its metadata directory pins it.
+    const completed: RepoMeta = { ...ready, embeddingDeferred: undefined };
+    await saveMeta(snapshot, completed);
+    await saveMeta(slot, completed);
+    const held = await pinDeferredVector(snapshot, completed, async () => {});
+    expect(held).toBeDefined();
+    try {
+      // Ordinary cleanup leaves the snapshot for a later sweep.
+      await reclaimAnalysisArtifacts(slot, completed);
+      expect((await fs.stat(snapshot)).isDirectory()).toBe(true);
+      // An explicit drop must fail instead of reporting success.
+      await expect(
+        reclaimAnalysisArtifacts(slot, completed, undefined, undefined, true),
+      ).rejects.toThrow(/readers are still active/);
+      expect((await fs.stat(snapshot)).isDirectory()).toBe(true);
+    } finally {
+      await held?.();
+    }
+    await reclaimAnalysisArtifacts(slot, completed);
+    await expect(fs.stat(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('anchors local branch admission gates to the canonical member path', async () => {
+    const member = path.join(root, 'local-member');
+    const branch = path.join(member, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const alias = path.join(root, 'local-alias');
+    await fs.symlink(member, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(branchAdmissionGatePath(path.join(alias, 'branches', 'feature'))).toBe(
+      branchAdmissionGatePath(branch),
+    );
   });
 
   it('refuses explicit vector drop before deleting snapshots if a deferred worker is active', async () => {

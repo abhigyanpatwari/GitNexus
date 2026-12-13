@@ -1595,16 +1595,26 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               status.vectorStatus = status.vectorError ? 'failed' : 'pending';
             }
           }
+          // Every other unavailable reason leaves the vector lane empty even
+          // when the embedder is ready. Mark it so the search falls back to
+          // keywords and reports why instead of silently returning nothing.
+          const vectorLaneUnavailable =
+            selection.kind === 'unavailable' &&
+            selection.reason !== 'embeddings-unavailable' &&
+            !status.vectorStatus;
           const semanticReady =
             mode !== 'bm25' &&
             !status.vectorStatus &&
+            !vectorLaneUnavailable &&
             !checkoutReceiptUnverified &&
             (await import('../core/embeddings/embedder.js')).isEmbedderReady();
           const semanticWarning =
             mode !== 'bm25' && !status.vectorStatus && !semanticReady
               ? checkoutReceiptUnverified
                 ? 'Semantic search unavailable: the checkout vector receipt is unverified.'
-                : 'Semantic search unavailable: the embedder is not ready.'
+                : selection.kind === 'unavailable' && selection.reason !== 'embeddings-unavailable'
+                  ? `Semantic search unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`
+                  : 'Semantic search unavailable: the embedder is not ready.'
               : undefined;
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');

@@ -231,6 +231,13 @@ export async function reclaimDeferredSnapshots(
           );
           continue;
         }
+        // A reader can pin the snapshot itself as its metadata directory. Its
+        // pin lives inside that snapshot, so only a per-snapshot scan protects
+        // the database from being pulled out from under it.
+        if ((await activeDeferredReaders(snapshot)).length) {
+          if (requireAll) throw new Error('Deferred vector readers are still active');
+          continue;
+        }
         if (requireAll) {
           verified.push({ snapshot, lock });
           retainLock = true;

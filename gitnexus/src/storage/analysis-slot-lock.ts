@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {
   acquireIndexLock,
+  canonicalizeDir,
   requireExclusiveIndexLock,
   type AcquireOptions,
   type IndexLockHandle,
@@ -32,23 +33,25 @@ export function sharedMemberRetirementLock(storeRoot: string, member: string): s
 /** The branch admission gate must survive deletion of the slot and its
  * branches/ parent. Shared-store gates also outlive member/store collection;
  * local gates are anchored to the actual storage so home/path aliases agree. */
+export function branchAdmissionGatePath(directory: string): string {
+  const slot = path.resolve(directory);
+  const member = path.dirname(path.dirname(slot));
+  const storeRoot = storeRootOfCheckoutSlot(member);
+  const parent = storeRoot ? sharedMemberGatePath(storeRoot, member) : canonicalizeDir(member);
+  return path.join(parent, BRANCH_ADMISSION_DIR, path.basename(slot));
+}
+
 export async function acquireBranchAdmissionLock(
   directory: string,
   options: AcquireOptions = {},
 ): Promise<IndexLockHandle> {
-  const slot = path.resolve(directory);
-  const member = path.dirname(path.dirname(slot));
-  const storeRoot = storeRootOfCheckoutSlot(member);
-  const parent = storeRoot ? sharedMemberGatePath(storeRoot, member) : member;
-  const gate = await acquireIndexLock(
-    path.join(parent, BRANCH_ADMISSION_DIR, path.basename(slot)),
-    {
-      ...options,
-      sweep: false,
-    },
-  );
+  const gatePath = branchAdmissionGatePath(directory);
+  const gate = await acquireIndexLock(gatePath, {
+    ...options,
+    sweep: false,
+  });
   try {
-    requireExclusiveIndexLock(gate, `Cannot acquire the branch admission gate at ${slot}.`);
+    requireExclusiveIndexLock(gate, `Cannot acquire the branch admission gate at ${gatePath}.`);
     return gate;
   } catch (error) {
     gate.release();

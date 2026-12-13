@@ -137,7 +137,7 @@ it('routes a cold mirror through the published branch graph that validates it', 
   await fs.writeFile(graphPath, 'published graph');
   await writeMetadata(path.join(branchDir, 'gitnexus.json'), {
     branch,
-    graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'digest' },
+    graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
     graphPath: generation,
     contentRetention: 'symbol',
   });

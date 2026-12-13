@@ -86,7 +86,7 @@ it('reconciles only the metadata mirror of the locked analysis slot', async () =
   await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
   const current = await meta();
   const stale = { ...current, indexedAt: '2000-01-01T00:00:00.000Z' };
-  const sibling = path.join(slot, 'branches', 'other');
+  const sibling = path.join(slot, 'branches', branchSlug('other'));
   const mirror = (dir: string) => path.join(dir, 'meta.json');
   await fs.mkdir(sibling, { recursive: true });
   await saveMeta(sibling, { ...current, branch: 'other' });
@@ -599,22 +599,4 @@ it('continues only the exited writer and unchanged target, without repeating for
     if (child.connected) child.send('exit');
     await exit;
   }
-}, 120_000);
-
-it('reconciles only the metadata mirror of the locked analysis slot', async () => {
-  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
-  const current = await meta();
-  const stale = { ...current, indexedAt: '2000-01-01T00:00:00.000Z' };
-  const sibling = path.join(slot, 'branches', branchSlug('other'));
-  const mirror = (dir: string) => path.join(dir, 'meta.json');
-  await fs.mkdir(sibling, { recursive: true });
-  await saveMeta(sibling, { ...current, branch: 'other' });
-  await fs.writeFile(mirror(sibling), JSON.stringify({ ...stale, branch: 'other' }));
-  const siblingMirror = await fs.readFile(mirror(sibling), 'utf8');
-  await fs.writeFile(mirror(slot), JSON.stringify(stale));
-
-  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
-
-  expect(JSON.parse(await fs.readFile(mirror(slot), 'utf8'))).toEqual(await meta());
-  expect(await fs.readFile(mirror(sibling), 'utf8')).toBe(siblingMirror);
 }, 120_000);

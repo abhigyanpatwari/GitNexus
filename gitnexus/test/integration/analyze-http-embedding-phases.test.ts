@@ -6,7 +6,7 @@ import { execFile, execFileSync, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
-import { loadMeta } from '../../src/storage/repo-manager.js';
+import { loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 
 it('serves the published graph during an HTTP outage and resumes through /api/embed without repeating paid work', async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'gn-http-phases-')));
@@ -155,6 +155,34 @@ it('serves the published graph during an HTTP outage and resumes through /api/em
     });
     expect(empty.results).toEqual([]);
     expect(empty.vectorStatus).toBeUndefined();
+    // A verified graph with a foreign vector receipt must report the reason
+    // instead of silently returning an empty vector lane.
+    const ready = await loadMeta(slot);
+    if (!ready?.vectorGeneration || !ready.graphGeneration)
+      throw new Error('Missing published vector fixture');
+    const foreign = ready.graphGeneration.id === '0'.repeat(32) ? '1'.repeat(32) : '0'.repeat(32);
+    await saveMeta(slot, {
+      ...ready,
+      vectorGeneration: {
+        ...ready.vectorGeneration,
+        graphGeneration: foreign,
+        preservedForGraph: undefined,
+      },
+    });
+    try {
+      for (const mode of ['semantic', 'hybrid'] as const) {
+        const unavailable = await request('/api/search?repo=repo', {
+          query: 'alpha000',
+          mode,
+          enrich: false,
+        });
+        expect(unavailable.warning).toContain('vector-generation-mismatch');
+        if (mode === 'semantic') expect(unavailable.results).toEqual([]);
+        else expect(JSON.stringify(unavailable)).toContain('alpha000');
+      }
+    } finally {
+      await saveMeta(slot, ready);
+    }
     const paidInputs = accepted.length;
     const generation = (await loadMeta(slot))?.graphGeneration;
     const cached = await request('/api/analyze', { path: repo, embeddings: true });
