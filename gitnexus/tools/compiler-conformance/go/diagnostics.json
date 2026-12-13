@@ -5,7 +5,10 @@
       "line": 16,
       "column": 51,
       "code": "typecheck",
-      "message": "cannot use k (variable of type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)",
+      "message": [
+        "cannot use k (variable of type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
       "category": "error"
     },
     {
@@ -13,7 +16,10 @@
       "line": 16,
       "column": 69,
       "code": "typecheck",
-      "message": "cannot use k (variable of type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)",
+      "message": [
+        "cannot use k (variable of type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadFunc) as Needs value in map index: BadFunc does not implement Needs (wrong type for method M)\n\t\thave M(func(int) bool, map[string]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
       "category": "error"
     },
     {
@@ -21,7 +27,10 @@
       "line": 17,
       "column": 49,
       "code": "typecheck",
-      "message": "cannot use k (variable of type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)",
+      "message": [
+        "cannot use k (variable of type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
       "category": "error"
     },
     {
@@ -29,7 +38,10 @@
       "line": 17,
       "column": 67,
       "code": "typecheck",
-      "message": "cannot use k (variable of type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)",
+      "message": [
+        "cannot use k (variable of type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)",
+        "cannot use k (variable of int type BadMap) as Needs value in map index: BadMap does not implement Needs (wrong type for method M)\n\t\thave M(func(int) string, map[int]int)\n\t\twant M(func(int) string, map[string]int)"
+      ],
       "category": "error"
     },
     {
@@ -527,7 +539,10 @@
       "line": 15,
       "column": 41,
       "code": "typecheck",
-      "message": "too many arguments in call to Many[int]\n\thave (number, number, []int)\n\twant (int, ...int)",
+      "message": [
+        "too many arguments in call to Many[int]\n\thave (number, number, []int)\n\twant (int, ...int)",
+        "too many arguments in call to Many[int]\n\thave (number, number, []int...)\n\twant (int, ...int)"
+      ],
       "category": "error"
     },
     {
@@ -535,7 +550,10 @@
       "line": 15,
       "column": 77,
       "code": "typecheck",
-      "message": "too many arguments in call to Many[int]\n\thave (number, number, []int)\n\twant (int, ...int)",
+      "message": [
+        "too many arguments in call to Many[int]\n\thave (number, number, []int)\n\twant (int, ...int)",
+        "too many arguments in call to Many[int]\n\thave (number, number, []int...)\n\twant (int, ...int)"
+      ],
       "category": "error"
     },
     {
@@ -591,7 +609,11 @@
       "line": 22,
       "column": 28,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v (variable of type Embeds)",
+      "message": [
+        "invalid operation: cannot index v (variable of type Embeds)",
+        "invalid operation: cannot index v (variable of struct type Embeds)",
+        "cannot index v (variable of struct type Embeds)"
+      ],
       "category": "error"
     },
     {
@@ -599,7 +621,11 @@
       "line": 22,
       "column": 45,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v (variable of type Embeds)",
+      "message": [
+        "invalid operation: cannot index v (variable of type Embeds)",
+        "invalid operation: cannot index v (variable of struct type Embeds)",
+        "cannot index v (variable of struct type Embeds)"
+      ],
       "category": "error"
     },
     {
@@ -607,7 +633,11 @@
       "line": 23,
       "column": 20,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v (variable of type any)",
+      "message": [
+        "invalid operation: cannot index v (variable of type any)",
+        "invalid operation: cannot index v (variable of interface type any)",
+        "cannot index v (variable of interface type any)"
+      ],
       "category": "error"
     },
     {
@@ -615,7 +645,11 @@
       "line": 23,
       "column": 37,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v (variable of type any)",
+      "message": [
+        "invalid operation: cannot index v (variable of type any)",
+        "invalid operation: cannot index v (variable of interface type any)",
+        "cannot index v (variable of interface type any)"
+      ],
       "category": "error"
     },
     {
@@ -623,7 +657,10 @@
       "line": 24,
       "column": 27,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v (variable of type *Entry)",
+      "message": [
+        "invalid operation: cannot index v (variable of type *Entry)",
+        "cannot index v (variable of type *Entry)"
+      ],
       "category": "error"
     },
     {
@@ -631,7 +668,10 @@
       "line": 24,
       "column": 44,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v (variable of type *Entry)",
+      "message": [
+        "invalid operation: cannot index v (variable of type *Entry)",
+        "cannot index v (variable of type *Entry)"
+      ],
       "category": "error"
     },
     {
@@ -745,7 +785,10 @@
       "line": 20,
       "column": 33,
       "code": "typecheck",
-      "message": "invalid argument: index Tag(\"x\") (constant \"x\" of type Tag) must be integer",
+      "message": [
+        "invalid argument: index Tag(\"x\") (constant \"x\" of type Tag) must be integer",
+        "invalid argument: index Tag(\"x\") (constant \"x\" of string type Tag) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -761,7 +804,10 @@
       "line": 24,
       "column": 30,
       "code": "typecheck",
-      "message": "invalid argument: index HasM{} (value of type HasM) must be integer",
+      "message": [
+        "invalid argument: index HasM{} (value of type HasM) must be integer",
+        "invalid argument: index HasM{} (value of struct type HasM) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -833,7 +879,10 @@
       "line": 38,
       "column": 50,
       "code": "typecheck",
-      "message": "cannot use k (variable of type NoM) as Spec value in map index: NoM does not implement Spec (missing method M)",
+      "message": [
+        "cannot use k (variable of type NoM) as Spec value in map index: NoM does not implement Spec (missing method M)",
+        "cannot use k (variable of struct type NoM) as Spec value in map index: NoM does not implement Spec (missing method M)"
+      ],
       "category": "error"
     },
     {
@@ -841,7 +890,10 @@
       "line": 40,
       "column": 51,
       "code": "typecheck",
-      "message": "cannot use k (variable of type PtrM) as Spec value in map index: PtrM does not implement Spec (method M has pointer receiver)",
+      "message": [
+        "cannot use k (variable of type PtrM) as Spec value in map index: PtrM does not implement Spec (method M has pointer receiver)",
+        "cannot use k (variable of struct type PtrM) as Spec value in map index: PtrM does not implement Spec (method M has pointer receiver)"
+      ],
       "category": "error"
     },
     {
@@ -875,7 +927,10 @@
       "line": 15,
       "column": 55,
       "code": "typecheck",
-      "message": "cannot use k (variable of type foreign.Foreign) as Private value in map index: foreign.Foreign does not implement Private (unexported method match)",
+      "message": [
+        "cannot use k (variable of type foreign.Foreign) as Private value in map index: foreign.Foreign does not implement Private (unexported method match)",
+        "cannot use k (variable of struct type foreign.Foreign) as Private value in map index: foreign.Foreign does not implement Private (unexported method match)"
+      ],
       "category": "error"
     },
     {
@@ -883,7 +938,10 @@
       "line": 16,
       "column": 57,
       "code": "typecheck",
-      "message": "cannot use k (variable of type foreign.ForeignKey) as Private value in map index: foreign.ForeignKey does not implement Private (missing method match)",
+      "message": [
+        "cannot use k (variable of type foreign.ForeignKey) as Private value in map index: foreign.ForeignKey does not implement Private (missing method match)",
+        "cannot use k (variable of interface type foreign.ForeignKey) as Private value in map index: foreign.ForeignKey does not implement Private (missing method match)"
+      ],
       "category": "error"
     },
     {
@@ -1339,7 +1397,10 @@
       "line": 84,
       "column": 59,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type WordChain) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type WordChain) must be integer",
+        "invalid argument: index k (variable of string type WordChain) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1347,7 +1408,10 @@
       "line": 85,
       "column": 59,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type Flag) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type Flag) must be integer",
+        "invalid argument: index k (variable of bool type Flag) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1363,7 +1427,10 @@
       "line": 91,
       "column": 59,
       "code": "typecheck",
-      "message": "cannot use k (variable of type AnotherKey) as Key value in map index",
+      "message": [
+        "cannot use k (variable of type AnotherKey) as Key value in map index",
+        "cannot use k (variable of string type AnotherKey) as Key value in map index"
+      ],
       "category": "error"
     },
     {
@@ -1379,7 +1446,10 @@
       "line": 93,
       "column": 78,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type Word) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type Word) must be integer",
+        "invalid argument: index k (variable of string type Word) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1387,15 +1457,18 @@
       "line": 98,
       "column": 71,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type Word) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type Word) must be integer",
+        "invalid argument: index k (variable of string type Word) must be integer"
+      ],
       "category": "error"
     },
     {
       "file": "main.go",
       "line": 100,
-      "column": 5,
+      "column": 18,
       "code": "typecheck",
-      "message": "generic type alias requires GOEXPERIMENT=aliastypeparams",
+      "message": "generic type alias requires go1.23 or later",
       "category": "error"
     },
     {
@@ -1411,7 +1484,10 @@
       "line": 107,
       "column": 84,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type Word) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type Word) must be integer",
+        "invalid argument: index k (variable of string type Word) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1475,7 +1551,10 @@
       "line": 144,
       "column": 74,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type Pair) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type Pair) must be integer",
+        "invalid argument: index k (variable of struct type Pair) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1483,7 +1562,10 @@
       "line": 145,
       "column": 77,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type Values) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type Values) must be integer",
+        "invalid argument: index k (variable of slice type Values) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1491,7 +1573,10 @@
       "line": 146,
       "column": 74,
       "code": "typecheck",
-      "message": "invalid argument: index k (variable of type MethodKeyInterface) must be integer",
+      "message": [
+        "invalid argument: index k (variable of type MethodKeyInterface) must be integer",
+        "invalid argument: index k (variable of interface type MethodKeyInterface) must be integer"
+      ],
       "category": "error"
     },
     {
@@ -1537,9 +1622,9 @@
     {
       "file": "main.go",
       "line": 180,
-      "column": 5,
+      "column": 11,
       "code": "typecheck",
-      "message": "generic type alias requires GOEXPERIMENT=aliastypeparams",
+      "message": "generic type alias requires go1.23 or later",
       "category": "error"
     },
     {
@@ -1563,7 +1648,10 @@
       "line": 189,
       "column": 53,
       "code": "typecheck",
-      "message": "cannot use k (variable of type IntPointer) as Required value in map index: *int does not implement Required (missing method M)",
+      "message": [
+        "cannot use k (variable of type IntPointer) as Required value in map index: *int does not implement Required (missing method M)",
+        "cannot use k (variable of pointer type IntPointer) as Required value in map index: *int does not implement Required (missing method M)"
+      ],
       "category": "error"
     },
     {
@@ -1571,7 +1659,10 @@
       "line": 189,
       "column": 71,
       "code": "typecheck",
-      "message": "cannot use k (variable of type IntPointer) as Required value in map index: *int does not implement Required (missing method M)",
+      "message": [
+        "cannot use k (variable of type IntPointer) as Required value in map index: *int does not implement Required (missing method M)",
+        "cannot use k (variable of pointer type IntPointer) as Required value in map index: *int does not implement Required (missing method M)"
+      ],
       "category": "error"
     },
     {
@@ -1659,7 +1750,11 @@
       "line": 195,
       "column": 46,
       "code": "typecheck",
-      "message": "cannot use k (variable of type any) as Required value in map index: any does not implement Required (missing method M)",
+      "message": [
+        "cannot use k (variable of type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: interface{} does not implement Required (missing method M)"
+      ],
       "category": "error"
     },
     {
@@ -1667,7 +1762,11 @@
       "line": 195,
       "column": 64,
       "code": "typecheck",
-      "message": "cannot use k (variable of type any) as Required value in map index: any does not implement Required (missing method M)",
+      "message": [
+        "cannot use k (variable of type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: any does not implement Required (missing method M)",
+        "cannot use k (variable of interface type any) as Required value in map index: interface{} does not implement Required (missing method M)"
+      ],
       "category": "error"
     },
     {
@@ -1853,7 +1952,10 @@
       "line": 8,
       "column": 62,
       "code": "typecheck",
-      "message": "cannot use key (variable of type a.Hidden) as struct{x int} value in map index",
+      "message": [
+        "cannot use key (variable of type a.Hidden) as struct{x int} value in map index",
+        "cannot use key (variable of struct type a.Hidden) as struct{x int} value in map index"
+      ],
       "category": "error"
     },
     {
@@ -1919,7 +2021,11 @@
       "line": 12,
       "column": 28,
       "code": "typecheck",
-      "message": "invalid operation: cannot index v[0] (variable of type any)",
+      "message": [
+        "invalid operation: cannot index v[0] (variable of type any)",
+        "invalid operation: cannot index v[0] (variable of interface type any)",
+        "cannot index v[0] (variable of interface type any)"
+      ],
       "category": "error"
     }
   ],
@@ -1971,7 +2077,10 @@
       "line": 12,
       "column": 32,
       "code": "typecheck",
-      "message": "invalid operation: cannot index p (variable of type *[]User)",
+      "message": [
+        "invalid operation: cannot index p (variable of type *[]User)",
+        "cannot index p (variable of type *[]User)"
+      ],
       "category": "error"
     },
     {
@@ -1979,7 +2088,10 @@
       "line": 13,
       "column": 35,
       "code": "typecheck",
-      "message": "invalid operation: cannot index p (variable of type *map[int]User)",
+      "message": [
+        "invalid operation: cannot index p (variable of type *map[int]User)",
+        "cannot index p (variable of type *map[int]User)"
+      ],
       "category": "error"
     },
     {
@@ -1987,7 +2099,10 @@
       "line": 14,
       "column": 34,
       "code": "typecheck",
-      "message": "invalid operation: cannot index p (variable of type **[3]User)",
+      "message": [
+        "invalid operation: cannot index p (variable of type **[3]User)",
+        "cannot index p (variable of type **[3]User)"
+      ],
       "category": "error"
     }
   ],
@@ -2107,7 +2222,10 @@
       "line": 32,
       "column": 54,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2115,7 +2233,10 @@
       "line": 32,
       "column": 72,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Required value in map index: WrongArg does not implement Required (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2123,7 +2244,10 @@
       "line": 33,
       "column": 55,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2131,7 +2255,10 @@
       "line": 33,
       "column": 73,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongResult) as Required value in map index: WrongResult does not implement Required (wrong type for method M)\n\t\thave M(int, int) bool\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2139,7 +2266,10 @@
       "line": 34,
       "column": 53,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2147,7 +2277,10 @@
       "line": 34,
       "column": 71,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type WrongCount) as Required value in map index: WrongCount does not implement Required (wrong type for method M)\n\t\thave M(int) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2171,7 +2304,10 @@
       "line": 36,
       "column": 54,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2179,7 +2315,10 @@
       "line": 36,
       "column": 72,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type Distinct) as Required value in map index: Distinct does not implement Required (wrong type for method M)\n\t\thave M(int, OtherInt) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2187,7 +2326,10 @@
       "line": 37,
       "column": 54,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2195,7 +2337,10 @@
       "line": 37,
       "column": 72,
       "code": "typecheck",
-      "message": "cannot use k (variable of type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of int type WrongArg) as Embedded value in map index: WrongArg does not implement Embedded (wrong type for method M)\n\t\thave M(int, string) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2219,7 +2364,10 @@
       "line": 46,
       "column": 66,
       "code": "typecheck",
-      "message": "cannot use k (variable of type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of interface type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2227,7 +2375,10 @@
       "line": 46,
       "column": 84,
       "code": "typecheck",
-      "message": "cannot use k (variable of type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of interface type OtherRequired) as Required value in map index: OtherRequired does not implement Required (wrong type for method M)\n\t\thave M(string, string) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2235,7 +2386,10 @@
       "line": 47,
       "column": 63,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     },
     {
@@ -2243,7 +2397,10 @@
       "line": 47,
       "column": 81,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string",
+      "message": [
+        "cannot use k (variable of type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string",
+        "cannot use k (variable of struct type Direct) as Required value in map index: Direct does not implement Required (wrong type for method M)\n\t\thave M(string, int) string\n\t\twant M(int, int) string"
+      ],
       "category": "error"
     }
   ],
@@ -2439,7 +2596,10 @@
       "line": 41,
       "column": 47,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)",
+      "message": [
+        "cannot use k (variable of type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)",
+        "cannot use k (variable of struct type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)"
+      ],
       "category": "error"
     },
     {
@@ -2447,7 +2607,10 @@
       "line": 41,
       "column": 65,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)",
+      "message": [
+        "cannot use k (variable of type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)",
+        "cannot use k (variable of struct type Pair) as Need value in map index: Pair does not implement Need (ambiguous selector Pair.M)"
+      ],
       "category": "error"
     },
     {
@@ -2487,7 +2650,10 @@
       "line": 44,
       "column": 47,
       "code": "typecheck",
-      "message": "cannot use k (variable of type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)",
+      "message": [
+        "cannot use k (variable of type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)"
+      ],
       "category": "error"
     },
     {
@@ -2495,7 +2661,10 @@
       "line": 44,
       "column": 65,
       "code": "typecheck",
-      "message": "cannot use k (variable of type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)",
+      "message": [
+        "cannot use k (variable of type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type PValue) as Need value in map index: PValue does not implement Need (method M has pointer receiver)"
+      ],
       "category": "error"
     },
     {
@@ -2503,7 +2672,10 @@
       "line": 45,
       "column": 51,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)",
+      "message": [
+        "cannot use k (variable of type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)"
+      ],
       "category": "error"
     },
     {
@@ -2511,7 +2683,10 @@
       "line": 45,
       "column": 69,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)",
+      "message": [
+        "cannot use k (variable of type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)",
+        "cannot use k (variable of struct type Child) as Need value in map index: Child does not implement Need (method M has pointer receiver)"
+      ],
       "category": "error"
     }
   ],
@@ -2822,7 +2997,10 @@
       "line": 13,
       "column": 74,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index"
+      ],
       "category": "error"
     },
     {
@@ -2830,7 +3008,10 @@
       "line": 13,
       "column": 92,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Name string \"json:\\\"other\\\"\"} value in map index"
+      ],
       "category": "error"
     },
     {
@@ -2838,7 +3019,10 @@
       "line": 14,
       "column": 72,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index"
+      ],
       "category": "error"
     },
     {
@@ -2846,7 +3030,10 @@
       "line": 14,
       "column": 90,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index",
+      "message": [
+        "cannot use k (variable of type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index",
+        "cannot use k (variable of struct type Local) as struct{Alias string \"json:\\\"]\\\"\"} value in map index"
+      ],
       "category": "error"
     },
     {
@@ -2886,7 +3073,10 @@
       "line": 17,
       "column": 71,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Named) as struct{Embedded Embedded} value in map index",
+      "message": [
+        "cannot use k (variable of type Named) as struct{Embedded Embedded} value in map index",
+        "cannot use k (variable of struct type Named) as struct{Embedded Embedded} value in map index"
+      ],
       "category": "error"
     },
     {
@@ -2894,7 +3084,10 @@
       "line": 17,
       "column": 89,
       "code": "typecheck",
-      "message": "cannot use k (variable of type Named) as struct{Embedded Embedded} value in map index",
+      "message": [
+        "cannot use k (variable of type Named) as struct{Embedded Embedded} value in map index",
+        "cannot use k (variable of struct type Named) as struct{Embedded Embedded} value in map index"
+      ],
       "category": "error"
     },
     {
