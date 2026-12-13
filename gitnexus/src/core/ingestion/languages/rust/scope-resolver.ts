@@ -26,6 +26,7 @@ import {
   prepareRustQualifiedCalls,
   resolveRustQualifiedCallee,
   resolveRustQualifiedFreeCall,
+  rustTraitCallRejection,
 } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
@@ -226,6 +227,9 @@ export const rustScopeResolver: ScopeResolver = {
 
   resolveQualifiedFreeCall: (site, callerParsed, scopes, workspaceIndex, allFilePaths) =>
     resolveRustQualifiedFreeCall(site, callerParsed, scopes, workspaceIndex, allFilePaths),
+
+  invocationRejection: (_definition, site, _filePath, scopes) =>
+    rustTraitCallRejection(site, scopes),
 
   resolveQualifiedCallee: resolveRustQualifiedCallee,
 

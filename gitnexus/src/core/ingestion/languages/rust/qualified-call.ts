@@ -76,12 +76,14 @@ interface QualifiedFacts {
   readonly workspace: ImportResolutionWorkspace;
   readonly declaredModules: Map<string, RustModule | null | undefined>;
   readonly typeClaims: Set<string>;
+  readonly unresolvedTraitCalls: WeakSet<QualifiedSite>;
   implementations?: TraitImplMaps;
 }
 
 interface TraitImplMaps {
   readonly ufcsImpls: Map<string, SymbolDefinition[]>;
-  readonly traitImpls: Map<string, SymbolDefinition[]>;
+  readonly traitImpls: Set<string>;
+  readonly receiverMethods: Set<SymbolDefinition>;
 }
 
 const qualifiedFacts = new WeakMap<ScopeResolutionIndexes['defs'], QualifiedFacts>();
@@ -134,17 +136,21 @@ function traitImplementations(parsed: ParsedFile, lookup: QualifiedLookup) {
 }
 
 function indexImplMethods(
-  methods: readonly SymbolDefinition[],
+  scope: Scope,
   { structDef, traitDef }: TraitImplementation,
   facts: TraitImplMaps,
 ): void {
-  for (const method of methods) {
+  // Both kinds of impl item bind the owner type. Only a receiver method
+  // binds the value named self, as distinct from the type named Self.
+  const receiver = scope.typeBindings.get('self')?.source === 'self';
+  for (const method of scope.ownedDefs) {
     if (!method.qualifiedName || !isOverloadableCallable(method.type)) continue;
     const name = canonicalRustIdent(tailSegment(method.qualifiedName));
     if (!name) continue;
     const traitMethod = traitDef.nodeId + '\0' + name;
     addImplEntry(facts.ufcsImpls, structDef.nodeId + '\0' + traitMethod, method);
-    addImplEntry(facts.traitImpls, traitMethod, method);
+    facts.traitImpls.add(traitMethod);
+    if (receiver) facts.receiverMethods.add(method);
   }
 }
 
@@ -152,14 +158,18 @@ function populateTraitImplMaps(
   parsedFiles: readonly ParsedFile[],
   lookup: QualifiedLookup,
 ): TraitImplMaps {
-  const facts: TraitImplMaps = { ufcsImpls: new Map(), traitImpls: new Map() };
+  const facts: TraitImplMaps = {
+    ufcsImpls: new Map(),
+    traitImpls: new Set(),
+    receiverMethods: new Set(),
+  };
   for (const parsed of parsedFiles) {
     const implementations = traitImplementations(parsed, lookup);
     if (!implementations.size) continue;
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Function' || scope.parent === null) continue;
       const impl = implementations.get(scope.parent);
-      if (impl) indexImplMethods(scope.ownedDefs, impl, facts);
+      if (impl) indexImplMethods(scope, impl, facts);
     }
   }
   return facts;
@@ -178,6 +188,7 @@ export function prepareRustQualifiedCalls(
     },
     declaredModules: new Map(),
     typeClaims: new Set(),
+    unresolvedTraitCalls: new WeakSet(),
   });
 }
 
@@ -197,6 +208,15 @@ export function rustQualifiedPathClaimsType(
 
 function claimType(scopes: ScopeResolutionIndexes, site: QualifiedSite): void {
   qualifiedFacts.get(scopes.defs)?.typeClaims.add(site.inScope + '\0' + site.rawQualifiedName);
+}
+
+/** The local fallback can also see impl items by their bare name. Only
+ * reject the individual call that lacked evidence for a concrete impl. */
+export function rustTraitCallRejection(
+  site: QualifiedSite,
+  scopes: ScopeResolutionIndexes,
+): 'unknown' | undefined {
+  if (qualifiedFacts.get(scopes.defs)?.unresolvedTraitCalls.has(site)) return 'unknown';
 }
 
 /** Raw and canonical spellings address the same Rust identifier. */
@@ -378,7 +398,10 @@ function resolveUfcsOrTraitImpl(
       resolveUfcsTypeOwner(ufcs.trait, lookup),
       name,
     );
-    if (!target) claimType(scopes, site);
+    if (!target) {
+      claimType(scopes, site);
+      prepared.unresolvedTraitCalls.add(site);
+    }
     return target ?? null;
   }
 
@@ -386,19 +409,20 @@ function resolveUfcsOrTraitImpl(
   if (!owner) return undefined;
   if (owner.type !== 'Trait' && owner.type !== 'Interface')
     return associatedMember(owner, site, scopes) ?? null;
-  const impls = facts.traitImpls.get(owner.nodeId + '\0' + name);
-  if (!impls?.length) return associatedMember(owner, site, scopes) ?? null;
+  if (!facts.traitImpls.has(owner.nodeId + '\0' + name))
+    return associatedMember(owner, site, scopes) ?? null;
 
   // Method arity omits self. An associated function's first ordinary
   // parameter cannot disambiguate two implementations of the trait.
   const type = site.argumentTypes?.[0];
-  const arity = impls[0].parameterCount;
-  if (type && arity !== undefined && site.arity === arity + 1) {
+  if (type && site.arity !== undefined) {
     const target = uniqueTraitImpl(facts, resolveUfcsTypeOwner(type, lookup), owner, name);
-    if (target) return target;
+    if (target && facts.receiverMethods.has(target) && target.parameterCount === site.arity - 1)
+      return target;
   }
   // An impl count alone cannot determine Self for Trait::make() (E0790).
   claimType(scopes, site);
+  prepared.unresolvedTraitCalls.add(site);
   return null;
 }
 

@@ -596,7 +596,7 @@ function cppRejectsTypedOperand(
  * for overloads whose object qualifiers or return type cannot be proved. */
 export function cppDeclaredIndexResult(container: string, via: CppIndexRoute): string | undefined {
   const name = stripCppReferences(indexContainer(container));
-  if (!via.operand || /\bvolatile\b/u.test(container) || /[<*>\[\]]/u.test(name)) return;
+  if (!via.operand || /\bvolatile\b/u.test(container) || /[<*>[\]]/u.test(name)) return;
   const methods = cppIndexContainer(name, via)?.subscripts;
   if (!methods) return;
   const spelling = via.operand.value;

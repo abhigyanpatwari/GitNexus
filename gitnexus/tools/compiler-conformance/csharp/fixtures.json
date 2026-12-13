@@ -183,9 +183,9 @@
   {
     "project": "csharp-constructed-fields",
     "families": ["Pick"],
-    "sites": 8,
-    "edges": 6,
-    "diagnostics": ["CS1503", "CS1503"]
+    "sites": 16,
+    "edges": 11,
+    "diagnostics": ["CS1503", "CS1503", "CS1503", "CS1503", "CS1503"]
   },
   {
     "project": "csharp-real-integral-casts",

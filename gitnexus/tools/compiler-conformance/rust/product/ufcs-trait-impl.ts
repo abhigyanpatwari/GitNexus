@@ -70,6 +70,25 @@ pub fn pick_ambiguous_shared() -> i32 {
 pub fn pick_unknown_ufcs(a: &ItemA) -> i32 {
     <Missing as Alpha>::tag(a)
 }
+
+pub struct Input;
+pub struct Output;
+pub trait Build {
+    fn build(input: &Input) -> Self;
+}
+impl Build for Input {
+    fn build(_: &Input) -> Self { Input }
+}
+impl Build for Output {
+    fn build(_: &Input) -> Self { Output }
+}
+pub fn no_receiver(x: &Input) { let _ = Build::build(x); }
+pub fn extra_argument(x: &Input) -> Output { Build::build(x, x) }
+pub fn chosen_factory(x: &Input) -> Output { <Output as Build>::build(x) }
+pub fn mixed_calls(x: &ItemB) -> i32 {
+    Shared::shared(&Default::default());
+    Shared::shared(x)
+}
 `;
 
 const ITEMS_SOURCE = `pub trait Alpha {
@@ -160,6 +179,16 @@ describe.skipIf(!rustAvailable)('Rust UFCS and trait-qualified impl resolution',
   it('requires evidence for Self even when only one implementation is indexed', () => {
     expect(callTargetsFrom('unresolved_factory')).toEqual([]);
     expect(callTargetsFrom('qualified_factory')).toEqual([`Function:${ITEMS_FILE}:ItemB.make#0`]);
+  });
+
+  it('distinguishes an ordinary argument from self even with a local impl or an extra argument', () => {
+    expect(callTargetsFrom('no_receiver')).toEqual([]);
+    expect(callTargetsFrom('extra_argument')).toEqual([]);
+    expect(callTargetsFrom('chosen_factory')).toEqual([`Function:${LIB_FILE}:Output.build#1`]);
+  });
+
+  it('keeps receiver evidence local to each call in a block', () => {
+    expect(callTargetsFrom('mixed_calls')).toEqual([`Function:${ITEMS_FILE}:ItemB.shared#0`]);
   });
 
   it('uses the trait path written in both the impl and the qualified call', () => {

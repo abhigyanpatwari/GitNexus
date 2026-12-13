@@ -130,22 +130,20 @@ export const cScopeResolver: ScopeResolver = {
     // becomes visible. It cannot relax an earlier prototype.
     const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
     const call = site.atRange;
-    const conflict = candidates.some((def) => {
+    const visible = candidates.filter((def) => {
       const name = def.nameRange;
-      if (
-        name &&
-        def.filePath === file &&
-        (name.startLine > call.startLine ||
-          (name.startLine === call.startLine && name.startCol > call.startCol))
-      )
-        return false;
-      return cArityCompatibility(def, site) === 'incompatible';
+      return (
+        !name ||
+        def.filePath !== file ||
+        name.startLine < call.startLine ||
+        (name.startLine === call.startLine && name.startCol <= call.startCol)
+      );
     });
-    if (!conflict) return;
+    if (!visible.some((def) => cArityCompatibility(def, site) === 'incompatible')) return;
     return {
       kind: 'inapplicable',
       detail: 'c-prototype-arity',
-      candidateIds: candidates.map((def) => def.nodeId),
+      candidateIds: visible.map((def) => def.nodeId),
     };
   },
 

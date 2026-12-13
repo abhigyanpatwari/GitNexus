@@ -18,7 +18,8 @@ int before(void) { return legacy(); }
 int legacy(int value) { return value; }
 int after(void) { return legacy(); }
 int first(int value) { return value; }
-int last(int value) { return value; }`,
+int last(int value) { return value; }
+int near(int); int wrongNear(void) { return near(); } int near(int n) { return n; }`,
     },
     { skipGraphPhases: true },
   );
@@ -31,6 +32,23 @@ int last(int value) { return value; }`,
         ['valid', 'first'],
         ['valid', 'last'],
         ['before', 'legacy'],
+      ]),
+    );
+  });
+
+  it('attributes a rejected call only to declarations visible at its position', () => {
+    const evidence = (result().resolutionOutcomes ?? []).flatMap((outcome) =>
+      outcome.kind === 'suppressed' && outcome.detail === 'c-prototype-arity'
+        ? [[outcome.name, outcome.candidateIds]]
+        : [],
+    );
+    expect(evidence).toHaveLength(4);
+    expect(evidence).toEqual(
+      expect.arrayContaining([
+        ['first', ['def:main.c#1:0:Function:first', 'def:main.c#2:0:Function:first']],
+        ['last', ['def:main.c#3:0:Function:last', 'def:main.c#4:0:Function:last']],
+        ['legacy', ['def:main.c#5:0:Function:legacy', 'def:main.c#10:0:Function:legacy']],
+        ['near', ['def:main.c#14:0:Function:near']],
       ]),
     );
   });

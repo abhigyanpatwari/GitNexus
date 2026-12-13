@@ -206,6 +206,14 @@ function explicitInFit(
   return actual.identity === target.identity ? 'yes' : 'no';
 }
 
+function isNullableLift(actual: KnownTypeArgument | undefined, target: KnownTypeArgument): boolean {
+  return (
+    actual?.kind === 'value' &&
+    target.kind === 'nullable' &&
+    target.identity === actual.identity + '?'
+  );
+}
+
 function nominalInputFit(
   input: ExtensionArgument,
   formal: ExtensionParameter,
@@ -221,7 +229,7 @@ function nominalInputFit(
   if (input.type === 'default') return 'yes';
   if (input.type === 'null' && target.kind === 'parameter') return 'unknown';
   if (input.type === 'null') return target.kind === 'value' ? 'no' : 'yes';
-  if (actual?.identity === target.identity) return 'yes';
+  if (actual?.identity === target.identity || isNullableLift(actual, target)) return 'yes';
   return referenceInputFit(actual, target, scopes);
 }
 
