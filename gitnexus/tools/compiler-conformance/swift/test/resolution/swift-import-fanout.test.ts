@@ -758,15 +758,13 @@ const MATRIX_CALLS = [
 ];
 
 for (const variant of [
-  { name: 'alone', module: 'Kit', extra: {}, calls: MATRIX_CALLS },
+  { name: 'alone', module: 'Kit', extra: {} },
   {
     // A second type with the same name in the group must not change what the
     // extension files are reached through.
     name: 'beside same-named types',
     module: 'Kit',
     extra: SAME_NAMED_TYPES,
-    // Recorded on upstream/main: the duplicate `Holder` hides `extra()`.
-    calls: MATRIX_CALLS.filter((row) => !row.includes('extra@')),
   },
 ]) {
   describe.skipIf(!swiftAvailable)(`Swift import X: declaration kinds, ${variant.name}`, () => {
@@ -781,13 +779,13 @@ for (const variant of [
         );
       },
     );
-    it('resolves the same CALLS from the importers as before the narrowing', () => {
+    it('keeps importer calls including the extension on the qualified Holder.Util owner', () => {
       expect(
         getRelationships(result(), 'CALLS')
           .filter((e) => e.sourceFilePath.startsWith('App/'))
           .map((e) => `${e.source}@${e.sourceFilePath}->${e.target}@${e.targetFilePath}`)
           .sort(compareCodeUnits),
-      ).toEqual(variant.calls);
+      ).toEqual(MATRIX_CALLS);
     });
   });
 }

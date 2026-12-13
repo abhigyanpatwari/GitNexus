@@ -16,9 +16,8 @@
  *     `populateClassOwnedMembers` stamps them with `Foo`'s ownerId — the
  *     same mechanism C# uses for `partial class`. Cross-file extensions
  *     that mint no type def are reconciled by `populateWorkspaceOwners`.
- *   - **Labeled arguments** narrow by ARITY only (count-primary, labels
- *     soft) — see `arity.ts`. Label-precise dispatch is deferred to the
- *     type-binding layer.
+ *   - **Labeled arguments** narrow receiver overloads, bare extension calls
+ *     and free functions before applying shared arity and type rules.
  *   - **Same-module visibility**: every file in a module sees its
  *     siblings' top-level defs without an `import`. A module is a SwiftPM
  *     target (root or nested package) or an Xcode native target, found by
@@ -49,8 +48,8 @@
  *      import` is not a re-export.
  */
 
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import { makeScopeId, SupportedLanguages } from 'gitnexus-shared';
 import { bindSwiftWrapperReferences } from './wrapper-bindings.js';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
 import { swiftPackageRoots } from './declared-access.js';
@@ -68,11 +67,21 @@ import {
 import { prepareSwiftNestedTypeOrigins, swiftQualifiedTypeOrigin } from './nested-type-origins.js';
 import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import {
+  isClassLike,
+  lookupBindingsAt,
+  populateClassOwnedMembers,
+} from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import {
   canonicalizeWorkspaceBindings,
   canonicalModuleExports,
@@ -102,7 +111,13 @@ import {
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { qualifySwiftArrayBindings, prepareSwiftArrayOrigins } from './array-identity.js';
-import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
+import { swiftCallableAccess, swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
+import { resolveSwiftFreeFunctionCall } from './free-function-call.js';
+import {
+  indexSwiftOverloadLabels,
+  swiftArgumentLabels,
+  swiftLabelsMatch,
+} from './overload-labels.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
 const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const;
@@ -122,7 +137,8 @@ const swiftScopeResolver: ScopeResolver = {
   indexedTypeName: swiftIndexedTypeName,
   qualifiedTypeLookupSpelling: swiftQualifiedTypeOrigin,
   subscriptMemberName: SWIFT_SUBSCRIPT_MEMBER,
-  resolveReceiverMember: resolveSwiftSubscriptMember,
+  resolveReceiverMember: (...args) =>
+    resolveSwiftSubscriptMember(...args) ?? resolveSwiftLabeledMember(...args),
   resolveExternalReceiverMember: swiftExternalArrayMember,
   importEdgeReason: 'swift-scope: import',
 
@@ -186,6 +202,8 @@ const swiftScopeResolver: ScopeResolver = {
   // members after all files are available so extensions declared in sibling
   // files work as well as extensions beside the original type.
   populateWorkspaceOwners: populateSwiftExtensionOwners,
+  resolveUnqualifiedCall: (site, indexes, model) =>
+    resolveSwiftExtensionCall(site, indexes, model) ?? resolveSwiftFreeFunctionCall(site, indexes),
 
   // `super.method()` dispatches through the superclass chain.
   isSuperReceiver: (text) => text.trim() === 'super',
@@ -203,6 +221,7 @@ const swiftScopeResolver: ScopeResolver = {
     );
     prepareSwiftArrayExtensionMethods(parsedFiles, indexes, ctx);
     prepareSwiftSubscriptChecks(parsedFiles, indexes, ctx);
+    indexSwiftOverloadLabels(parsedFiles, indexes);
   },
 
   // Same-target File→File IMPORTS edges (no syntactic `import`). The
@@ -376,10 +395,12 @@ function stampSwiftExtensionOwnersInTarget(
       );
       if (members.length === 0) continue;
       owners ??= visibleOwners?.(parsed) ?? new Map();
+      const extension =
+        scope.kind === 'Function' && scope.parent !== null ? byId.get(scope.parent) : scope;
       const accepts = writtenOwnerFilter(
         writtenOwner,
         parsed,
-        scope,
+        extension,
         visibleOwners ? owners : undefined,
       );
       const visibleOwner = (candidate: SymbolDefinition) =>
@@ -391,16 +412,16 @@ function stampSwiftExtensionOwnersInTarget(
 }
 
 /**
- * The candidates an extension's written name can mean, for the members of
- * its own Class scope (its subscripts); undefined keeps every candidate.
+ * Methods live on child Function scopes and subscripts on the Class itself.
+ * The extension header supplies the written owner for both.
  */
 function writtenOwnerFilter(
   writtenOwner: SwiftWrittenOwner | undefined,
   parsed: ParsedFile,
-  scope: Scope,
+  scope: Scope | undefined,
   visibleTypes: OwnersByName | undefined,
 ): ((candidate: SymbolDefinition) => boolean) | undefined {
-  if (writtenOwner === undefined || scope.kind !== 'Class') return undefined;
+  if (writtenOwner === undefined || scope?.kind !== 'Class') return undefined;
   const written = writtenOwner.of(parsed, scope);
   if (written === undefined) return undefined;
   return (candidate) => writtenOwner.names(candidate, written, visibleTypes);
@@ -579,6 +600,131 @@ function defDeclaresThisClassScope(parent: Pick<Scope, 'range'>, def: SymbolDefi
   return (
     !at || (Number(at[1]) === parent.range.startLine && Number(at[2]) === parent.range.startCol)
   );
+}
+
+/** The shared walk retains precedence for calls without label evidence. */
+const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
+  owner,
+  name,
+  site,
+  indexes,
+  model,
+  exclude,
+) => {
+  if (site.kind !== 'call' || site.callForm === 'index') return;
+  const caller = indexes.scopeTree.getScope(site.inScope);
+  if (!caller) return;
+  const labels = swiftArgumentLabels(indexes, caller.filePath, site.atRange);
+  if (!labels) return;
+  const rejected: string[] = [];
+  for (const id of new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)])) {
+    const methods = model.methods.lookupAllByOwner(id, name).filter((def) => !exclude?.(def));
+    if (!methods.length) continue;
+    const matches = methods.filter(
+      (def) =>
+        swiftLabelsMatch(indexes, def, labels) &&
+        swiftCallableAccess(caller.filePath, def, indexes) !== false,
+    );
+    const candidates = narrowOverloadCandidates(matches, site.arity, site.argumentTypes, {
+      argumentTypeClasses: site.argumentTypeClasses,
+    });
+    if (candidates.length === 1) return { kind: 'resolved', definition: candidates[0] };
+    if (candidates.length > 1)
+      return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+    rejected.push(...methods.map((def) => def.nodeId));
+  }
+  if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
+};
+
+function resolveSwiftExtensionCall(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const { scopeTree } = indexes;
+  let scope = scopeTree.getScope(site.inScope);
+  while (scope !== undefined && scope.kind !== 'Class') {
+    // A local function or value can shadow the implicit receiver's member.
+    if (
+      scope.bindings.has(site.name) ||
+      scope.typeBindings.has(site.name) ||
+      scope.lexicalNames?.has(site.name)
+    )
+      return undefined;
+    const parent = scopeTree.getParent(scope.id);
+    if (scope.kind === 'Function' && parent?.kind === 'Class') {
+      // Type declarations already have an implicit owner in the shared
+      // resolver. An extension supplies it through its enclosing method.
+      if (!isExtensionClassScope(parent)) return undefined;
+      const member = scope.ownedDefs.find(
+        (def) => def.type === 'Method' || def.type === 'Constructor',
+      );
+      if (member?.ownerId === undefined) return undefined;
+
+      // A type method and an instance method can share a base name and arity.
+      // The Swift capture pass binds `self` only in instance method bodies.
+      const instanceCaller = scope.typeBindings.get('self')?.source === 'self';
+      const labels = swiftArgumentLabels(indexes, scope.filePath, site.atRange);
+      const matchingReceiver: SymbolDefinition[] = [];
+      const rejectedLabels: string[] = [];
+      const rejectedVisibility: string[] = [];
+      for (const candidate of model.methods.lookupAllByOwner(member.ownerId, site.name)) {
+        if (!swiftCallableAccess(scope.filePath, candidate, indexes)) {
+          rejectedVisibility.push(candidate.nodeId);
+          continue;
+        }
+        const range = candidate.declarationRange;
+        if (range === undefined) return undefined;
+        const targetScope = scopeTree.getScope(
+          makeScopeId({ filePath: candidate.filePath, range, kind: 'Function' }),
+        );
+        if (targetScope === undefined) return undefined;
+        const instanceTarget = targetScope.typeBindings.get('self')?.source === 'self';
+        if (instanceCaller !== instanceTarget) continue;
+        if (labels !== undefined && !swiftLabelsMatch(indexes, candidate, labels)) {
+          rejectedLabels.push(candidate.nodeId);
+          continue;
+        }
+        matchingReceiver.push(candidate);
+      }
+      const rejected = [...rejectedLabels, ...rejectedVisibility];
+      if (matchingReceiver.length === 0 && rejected.length > 0) {
+        // The ordinary namespace lookup can see these same members. Only
+        // defer to it when a file-level function could answer the call.
+        const moduleScope = indexes.moduleScopes.byFilePath.get(scope.filePath);
+        if (
+          moduleScope === undefined ||
+          !lookupBindingsAt(moduleScope, site.name, indexes).some(
+            ({ def }) =>
+              (def.type === 'Function' || def.type === 'Method') &&
+              def.ownerId === undefined &&
+              (def.qualifiedName === undefined || def.qualifiedName === site.name),
+          )
+        ) {
+          return rejectedVisibility.length > 0
+            ? {
+                kind: 'unknown',
+                candidateIds: rejected,
+                detail: 'Swift member visibility is inaccessible or could not be established',
+              }
+            : { kind: 'inapplicable', candidateIds: rejected };
+        }
+      }
+      const candidates = narrowOverloadCandidates(
+        matchingReceiver,
+        site.arity,
+        site.argumentTypes,
+        { argumentTypeClasses: site.argumentTypeClasses },
+      );
+      if (candidates.length > 1) {
+        return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+      }
+      const definition = candidates[0];
+      return definition === undefined ? undefined : { kind: 'resolved', definition };
+    }
+    scope = parent;
+  }
+  return undefined;
 }
 
 function uniqueOwnerForExtensionPrefix(

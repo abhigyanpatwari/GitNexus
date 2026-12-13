@@ -67,8 +67,8 @@ class Host {
 const METHOD_HELPER = `Function:${FILE}:Host.helper#1`;
 const LOCAL_HELPER = `Function:${FILE}:Host.run.helper@8:8#2`;
 const RUN = `Function:${FILE}:Host.run#1`;
-const SINK = `Function:${FILE}:sink`;
-const PROBE = `Function:${FILE}:probe`;
+const SINK = `Function:${FILE}:sink#1~Int`;
+const PROBE = `Function:${FILE}:probe#1~Int`;
 
 describe.skipIf(!swiftAvailable)('a function-local callable keeps its own node (#2807)', () => {
   let result: PipelineResult;

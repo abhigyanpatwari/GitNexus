@@ -7,7 +7,6 @@ import {
 import {
   CONDITION_BINDING_NODE_TYPES,
   adjacentToken,
-  binderNamed,
   conditionBinderOf,
   declaredName,
   headerBinds,
@@ -71,35 +70,73 @@ function tupleLocalType(
 }
 
 function localPropertyBinding(
-  declaration: SyntaxNode,
-  name: string,
+  pattern: SyntaxNode,
+  identifier: SyntaxNode,
   scope: SyntaxNode,
-): Binding | undefined {
-  const pattern = declaration.childForFieldName('name');
-  if (!pattern) return undefined;
-  const single = pattern.childForFieldName('bound_identifier')?.text === name;
-  const nested =
-    !single &&
-    pattern
-      .descendantsOfType('simple_identifier')
-      .find((id) => id.text === name && declaredName(id));
-  if (!single && !nested) return undefined;
-  const annotation = declaration.namedChildren
-    .find((c) => c.type === 'type_annotation')
-    ?.childForFieldName('name');
-  const type = written(annotation) ?? swiftInitializerType(declaration.childForFieldName('value'));
-  return { type: nested ? tupleLocalType(pattern, nested, type) : type, scope };
+): Binding {
+  // Each comma-separated pattern owns its own annotation and initializer.
+  const next = adjacentToken(pattern, 'nextSibling');
+  const type =
+    next?.type === 'type_annotation'
+      ? written(next.childForFieldName('name'))
+      : next?.type === '='
+        ? swiftInitializerType(adjacentToken(next, 'nextSibling'))
+        : undefined;
+  return { type: tupleLocalType(pattern, identifier, type), scope };
+}
+
+interface LocalDeclaration {
+  end: number;
+  read: () => Binding;
+  binding?: Binding;
+}
+
+// Build the declaration list once per block. Reading initializer types eagerly
+// would recurse into this same lookup for declarations like `let copy = xs`.
+const blockDeclarations = new WeakMap<
+  SyntaxNode['tree'],
+  Map<number, Map<string, LocalDeclaration[]>>
+>();
+
+function declarationsIn(scope: SyntaxNode): Map<string, LocalDeclaration[]> {
+  let blocks = blockDeclarations.get(scope.tree);
+  if (!blocks) blockDeclarations.set(scope.tree, (blocks = new Map()));
+  const cached = blocks.get(scope.id);
+  if (cached) return cached;
+  const declarations = new Map<string, LocalDeclaration[]>();
+  const add = (id: SyntaxNode, end: number, read: () => Binding) => {
+    const entries = declarations.get(id.text) ?? [];
+    entries.push({ end, read });
+    declarations.set(id.text, entries);
+  };
+  for (const statement of scope.namedChildren) {
+    if (statement.type === 'guard_statement') {
+      for (const bound of statement.childrenForFieldName('bound_identifier')) {
+        add(bound, statement.endIndex, () => ({ type: conditionBindingType(bound), scope }));
+      }
+    } else if (statement.type === 'property_declaration') {
+      const patterns = statement.childrenForFieldName('name');
+      for (const [i, pattern] of patterns.entries()) {
+        const end = patterns[i + 1]?.startIndex ?? statement.endIndex;
+        for (const id of pattern.descendantsOfType('simple_identifier')) {
+          if (declaredName(id)) add(id, end, () => localPropertyBinding(pattern, id, scope));
+        }
+      }
+    }
+  }
+  blocks.set(scope.id, declarations);
+  return declarations;
 }
 
 function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
-  if (node.parent?.type !== 'statements') return undefined;
-  for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-    // A successful guard binds through the rest of its block.
-    const guarded = prev.type === 'guard_statement' ? binderNamed(prev, name) : undefined;
-    if (guarded) return { type: conditionBindingType(guarded), scope: node.parent };
-    if (prev.type !== 'property_declaration') continue;
-    const local = localPropertyBinding(prev, name, node.parent);
-    if (local) return local;
+  const parent = node.parent;
+  const scope = parent?.type === 'property_declaration' ? parent.parent : parent;
+  if (scope?.type !== 'statements') return undefined;
+  const entries = declarationsIn(scope).get(name);
+  if (!entries) return undefined;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.end <= node.startIndex) return (entry.binding ??= entry.read());
   }
   return undefined;
 }
@@ -181,9 +218,9 @@ export function swiftElementClosureCallee(lambda: SyntaxNode): SyntaxNode | unde
 
 function literalClosureParameter(lambda: SyntaxNode): WrittenType | undefined {
   const target = swiftElementClosureCallee(lambda)?.childForFieldName('target');
-  if (target?.type !== 'array_literal') return undefined;
+  if (target?.type !== 'array_literal' && target?.type !== 'simple_identifier') return undefined;
   const array = swiftArraySpelling(swiftInitializerType(target)?.text ?? '');
-  return array ? { text: array.element } : undefined;
+  return array && !array.requiresUnwrap ? { text: array.element } : undefined;
 }
 
 function closureBinding(lambda: SyntaxNode, name: string): Binding | undefined {

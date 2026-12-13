@@ -43,6 +43,7 @@ import {
   type CppImplicitObjectFacts,
   type CppMethodObject,
 } from './implicit-object.js';
+import { captureCppCtadFacts, inferLocalCppCtadTemplateArguments } from './ctad.js';
 import { CPP_BRACED_INIT_TYPE_PREFIX } from './conversion-rank.js';
 import {
   attachCppUsingClaims,
@@ -844,6 +845,42 @@ export function emitCppScopeCaptures(
     const prototypeReturn = nodeIfType(nodeMap['@type-binding.return'], 'declaration');
     if (prototypeReturn !== null && !isCppNamespaceScopeDeclaration(prototypeReturn)) continue;
 
+    // Out-of-class qualified definitions (`User Foo::pick() {}`) belong to the
+    // detached owner, never to the enclosing Module or Namespace scope (#4562):
+    // 1. Suppress bare-name value binding in `pass2AttachDeclarations` via empty
+    //    `@declaration.binding-name` while keeping `Method` node identity,
+    //    `qualifiedName`, and `@declaration.name` intact. Inline class methods
+    //    lack `@declaration.qualified_name` and keep their Class-scope binding.
+    // 2. Drop any `@type-binding.return` attached to a qualified function
+    //    definition (defense against future pointer/reference return rules).
+    if (
+      nodeMap['@declaration.qualified-candidate'] !== undefined &&
+      grouped['@declaration.method'] !== undefined &&
+      grouped['@declaration.qualified_name'] !== undefined &&
+      grouped['@declaration.binding-name'] === undefined
+    ) {
+      const bindingNode =
+        nodeMap['@declaration.name'] ??
+        nodeMap['@declaration.method'] ??
+        nodeMap['@declaration.qualified-candidate']!;
+      grouped['@declaration.binding-name'] = syntheticCapture(
+        '@declaration.binding-name',
+        bindingNode,
+        '',
+      );
+    }
+    const returnFn = nodeIfType(nodeMap['@type-binding.return'], 'function_definition');
+    if (returnFn !== null && resolveCppDetachedOwnerName(returnFn) !== undefined) {
+      if (
+        grouped['@declaration.method'] !== undefined ||
+        grouped['@declaration.function'] !== undefined
+      ) {
+        delete grouped['@type-binding.return'];
+      } else {
+        continue;
+      }
+    }
+
     const parameterNode = nodeMap['@type-binding.parameter'];
     const parameterCapture = grouped['@type-binding.parameter'];
     if (parameterNode !== undefined && parameterCapture !== undefined) {
@@ -892,6 +929,12 @@ export function emitCppScopeCaptures(
   detectCppDependentBases(tree.rootNode, filePath);
   setCppImplicitObjects(filePath, objectFacts);
   captureCppMemberLookupFacts(tree.rootNode, filePath);
+  captureCppCtadFacts(
+    tree.rootNode,
+    filePath,
+    lookupFullTypeSpellingForIdentifier,
+    cppNumberLiteralClass,
+  );
 
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS));
   attachCppUsingClaims(out, filePath);
@@ -1996,20 +2039,26 @@ function inferCppBracedInitType(node: SyntaxNode): string {
  */
 interface CppFileLookupIndex {
   typeNames: CppTypeNames | null;
+  templateClassNames: Set<string> | null;
   scopeDecls: Map<number, Map<string, SyntaxNode>>;
+  deducedArguments: Map<number, string[] | undefined>;
   fnParams: Map<number, Map<string, SyntaxNode> | null>;
 }
 
 let fileLookupIndex: CppFileLookupIndex = {
   typeNames: null,
+  templateClassNames: null,
   scopeDecls: new Map(),
+  deducedArguments: new Map(),
   fnParams: new Map(),
 };
 
 function resetCppFileLookupIndex(): void {
   fileLookupIndex = {
     typeNames: null,
+    templateClassNames: null,
     scopeDecls: new Map(),
+    deducedArguments: new Map(),
     fnParams: new Map(),
   };
 }
@@ -2152,10 +2201,121 @@ function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterT
   }
   const typeClass = classifyCppDeclaredType(declaration, declarator);
   completeStringArrayBound(typeClass, declarator);
+  if (!typeClass.templateArguments) {
+    const deduced = localTemplateArguments(declarator);
+    if (deduced?.length) return { ...typeClass, templateArguments: deduced };
+  }
   const kind = visibleEnumKind(declaration, typeClass.base);
   if (!kind) return typeClass;
   const prefix = kind === 'unscoped' ? 'enum:unscoped:' : 'enum:';
   return { ...typeClass, base: prefix + typeClass.base };
+}
+
+// Cache by the declarator, not the spelling, so that shadowed locals stay distinct.
+// Mark a lookup in progress before following identifiers in its initializer.
+function localTemplateArguments(declarator: SyntaxNode): string[] | undefined {
+  if (declarator.type !== 'init_declarator' || !declarator.parent) return undefined;
+  const memo = fileLookupIndex.deducedArguments;
+  if (memo.has(declarator.id)) return memo.get(declarator.id);
+  memo.set(declarator.id, undefined);
+  const args = inferLocalCppCtadTemplateArguments(
+    declarator.parent,
+    () => knownTemplateClassNames(declarator),
+    lookupFullTypeSpellingForIdentifier,
+    cppNumberLiteralClass,
+  );
+  memo.set(declarator.id, args);
+  return args;
+}
+
+function lookupFullTypeSpellingForIdentifier(identNode: SyntaxNode): string {
+  const declarator = lookupCppVariableDeclarator(identNode);
+  if (!declarator?.parent) return '';
+  const spelling = formatDeclarationNodeTypeSpelling(declarator.parent, declarator);
+  if (!spelling || spelling.includes('<')) return spelling;
+  const args = localTemplateArguments(declarator);
+  return args?.length ? `${spelling}<${args.join(', ')}>` : spelling;
+}
+
+function formatDeclarationNodeTypeSpelling(
+  declOrParam: SyntaxNode,
+  declarator: SyntaxNode,
+): string {
+  const typeNode = declOrParam.childForFieldName('type');
+  if (typeNode === null || typeNode.type === 'placeholder_type_specifier') return '';
+  const quals: string[] = [];
+  for (let i = 0; i < declOrParam.childCount; i++) {
+    const c = declOrParam.child(i);
+    if (c !== null && c.type === 'type_qualifier') {
+      const q = c.text.trim();
+      if (q === 'const' || q === 'volatile') quals.push(q);
+    }
+  }
+  const nameOrWrapper =
+    declarator.type === 'init_declarator' ? declarator.childForFieldName('declarator') : declarator;
+  let suffix = '';
+  let cur = nameOrWrapper;
+  let hops = 8;
+  while (cur !== null && hops-- > 0) {
+    if (cur.type === 'identifier') break;
+    if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
+      let ptr = '*';
+      for (let i = 0; i < cur.childCount; i++) {
+        const c = cur.child(i);
+        if (c !== null && c.type === 'type_qualifier') ptr += ` ${c.text.trim()}`;
+      }
+      suffix = `${ptr}${suffix}`;
+      cur = cur.childForFieldName('declarator') ?? cur.namedChild(cur.namedChildCount - 1);
+      continue;
+    }
+    if (cur.type === 'reference_declarator' || cur.type === 'abstract_reference_declarator') {
+      const refTok = cur.text.trim().startsWith('&&') ? '&&' : '&';
+      suffix = `${refTok}${suffix}`;
+      cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
+      continue;
+    }
+    break;
+  }
+  const prefix = quals.length > 0 ? `${quals.join(' ')} ` : '';
+  return `${prefix}${typeNode.text.trim()}${suffix}`.trim();
+}
+
+function knownTemplateClassNames(node: SyntaxNode): ReadonlySet<string> {
+  if (fileLookupIndex.templateClassNames === null) {
+    let root: SyntaxNode = node;
+    while (root.parent !== null) root = root.parent;
+    const names = new Set<string>();
+    const stack: SyntaxNode[] = [root];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === undefined) continue;
+      if (cur.type === 'template_declaration') {
+        const cls = findChildOfType(cur, ['class_specifier', 'struct_specifier']);
+        if (cls !== null) {
+          const n = getTypeIdentifierName(cls);
+          const lt = n.indexOf('<');
+          const simple = (lt >= 0 ? n.slice(0, lt) : n).trim();
+          if (simple.length > 0) names.add(simple);
+        }
+      }
+      if (
+        cur.type === 'translation_unit' ||
+        cur.type === 'namespace_definition' ||
+        cur.type === 'declaration_list' ||
+        cur.type === 'template_declaration' ||
+        cur.type === 'class_specifier' ||
+        cur.type === 'struct_specifier' ||
+        cur.type === 'field_declaration_list'
+      ) {
+        for (let i = 0; i < cur.namedChildCount; i++) {
+          const c = cur.namedChild(i);
+          if (c !== null) stack.push(c);
+        }
+      }
+    }
+    fileLookupIndex.templateClassNames = names;
+  }
+  return fileLookupIndex.templateClassNames;
 }
 
 function functionDeclaratorOf(fnNode: SyntaxNode): SyntaxNode | null {

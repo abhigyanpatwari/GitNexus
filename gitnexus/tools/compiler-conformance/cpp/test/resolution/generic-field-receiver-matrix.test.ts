@@ -135,17 +135,8 @@ struct Svc {
     unpaired:
       'both rows are generic instantiations, and the property these order fixtures carry is the cross-fixture EQUALITY asserted in its own test below, not a count against a control',
   },
-  // ── Partial specialization: DETERMINISM, not deduction ────────────────────
-  // `Vec<int*>` against `template<class T> struct Vec<T*>` would need
-  // template-argument DEDUCTION to select the partial specialization, and
-  // deduction was ruled out of scope for #2833. So the answer these two rows
-  // pin is deliberately the PRIMARY template, and the point of pinning it is
-  // that it is the same in both declaration orders instead of whichever
-  // declaration the walk happened to reach first.
-  //
-  // If deduction is ever implemented, these rows SHOULD change to
-  // `Vec<T*>.save` — that is a deliberate semantics expansion, not a
-  // regression. Do not "fix" them by accident in the other direction.
+  // #4131 deduces T = int in Vec<T*> for a Vec<int*> field. Clang selects the
+  // partial specialization in both declaration orders.
   {
     name: 'cpp-partial-spec-primary-first',
     file: 'a.cpp',
@@ -161,8 +152,8 @@ struct Svc {
     rows: [
       {
         caller: 'runPtrArg',
-        targets: ['Method:a.cpp:Vec.save#0~c:16619u1'],
-        note: 'primary template — `Vec<T*>` would require deduction (out of scope)',
+        targets: ['Method:a.cpp:Vec<T*>.save#0~c:16619u1'],
+        note: 'deduces the pointee type and selects the partial specialization',
       },
     ],
     unpaired:
@@ -183,8 +174,8 @@ struct Svc {
     rows: [
       {
         caller: 'runPtrArg',
-        targets: ['Method:a.cpp:Vec.save#0~c:16619u1'],
-        note: 'same target as primary-first: the partial specialization pins `T*`, which is not the `int*` written, so it cannot win the exact match and is excluded from the base-name re-decision',
+        targets: ['Method:a.cpp:Vec<T*>.save#0~c:16619u1'],
+        note: 'selects the same partial specialization when declared first',
       },
     ],
     unpaired:

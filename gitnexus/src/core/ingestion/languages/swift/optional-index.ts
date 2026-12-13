@@ -2,6 +2,8 @@ import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftWrittenBinding } from './binding-initializer.js';
 import { swiftIndexedArraySpelling } from './array-spelling.js';
+import { declaredName } from './condition-binders.js';
+import { derivedPatternType } from './pattern-binding-type.js';
 
 function repeatedPostfix(base: SyntaxNode): number {
   const op = base.nextSibling;
@@ -165,16 +167,37 @@ function fileFunction(call: SyntaxNode, name: string): SyntaxNode | undefined {
   }
 }
 
+function switchPayload(scope: SyntaxNode, name: string): string | undefined {
+  if (scope.type !== 'switch_entry') return;
+  const cases = scope.namedChildren.filter((child) => child.type === 'switch_pattern');
+  if (cases.length !== 1) return;
+  const id = cases[0]
+    .descendantsOfType('simple_identifier')
+    .find((candidate) => candidate.text === name && declaredName(candidate));
+  if (id)
+    return derivedPatternType(
+      scope,
+      id,
+      (subject) => swiftWrittenBinding(scope, subject)?.type?.text,
+    );
+}
+
 function visibleArray(site: SyntaxNode, base: SyntaxNode) {
   const name = base.text;
   const binding = swiftWrittenBinding(site, name);
-  const declared = parameterType(site, name);
-  const local = writtenIndexType(binding?.type?.syntax) ?? binding?.type?.text;
-  const actual = binding ? local : (declared ?? propertyType(base, name));
-  const array = actual ? swiftIndexedArraySpelling(actual) : undefined;
+  if (!binding) {
+    const declared = parameterType(site, name) ?? propertyType(base, name);
+    return declared ? swiftIndexedArraySpelling(declared) : undefined;
+  }
+  const local =
+    writtenIndexType(binding.type?.syntax) ??
+    binding.type?.text ??
+    switchPayload(binding.scope, name);
+  const array = local ? swiftIndexedArraySpelling(local) : undefined;
+  if (array) return array;
   // A dictionary or untyped local can hide an array parameter.
-  if (!array && binding && declared && swiftIndexedArraySpelling(declared)) return null;
-  return array;
+  const declared = parameterType(site, name);
+  return declared && swiftIndexedArraySpelling(declared) ? null : array;
 }
 
 // The parser groups a trailing nil fallback with the right operand. Walk

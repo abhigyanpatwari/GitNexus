@@ -25,7 +25,7 @@ import type { ParsedFile, Scope, SymbolDefinition } from 'gitnexus-shared';
 import type { SwiftCaptureSideChannel } from './name-facts.js';
 import { swiftPackageDirectory } from './declared-access.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
-import { swiftExtensionOwner } from './target-siblings.js';
+import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { canonicalName } from './identifiers.js';
 import {
   DEFAULT_SWIFT_MODULE,
@@ -234,6 +234,8 @@ export function swiftWrittenOwner(
   resolutionConfig: unknown,
   placementOf: (def: SymbolDefinition) => TypePlacement,
 ): SwiftWrittenOwner {
+  const readers = new WeakMap<ParsedFile, ReturnType<typeof swiftExtensionOwnerReader>>();
+  const owners = new WeakMap<Scope, string | undefined>();
   const hasModules = swiftModuleSpecs(resolutionConfig) !== null;
   const keysOf = moduleKeysCache(resolutionConfig);
   const isModuleOf = (moduleName: string, def: SymbolDefinition): boolean => {
@@ -251,8 +253,17 @@ export function swiftWrittenOwner(
     isModuleOf(qualifier, candidate);
   return {
     of: (parsed, scope) => {
+      if (owners.has(scope)) return owners.get(scope);
       const source = fileContents?.get(parsed.filePath);
-      return source === undefined ? undefined : swiftExtensionOwner(source, scope);
+      if (source === undefined) return undefined;
+      let read = readers.get(parsed);
+      if (!read) {
+        read = swiftExtensionOwnerReader(source);
+        readers.set(parsed, read);
+      }
+      const owner = read(scope);
+      owners.set(scope, owner);
+      return owner;
     },
     names: (candidate, written, visibleTypes) => {
       const name = swiftFullTypeName(candidate, placementOf(candidate));

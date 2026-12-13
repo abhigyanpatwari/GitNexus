@@ -119,6 +119,223 @@ const CASES: readonly LanguageCase[] = [
   {
     language: SupportedLanguages.Swift,
     files: {
+      'main.swift': `struct Item { func marker() {} }
+func n3(_ xs: [Item?]) { xs[0].marker() }
+func v1(_ xs: [Item?]) { xs[0]?.marker() }
+func v2(_ ys: [Item]?) { ys?[0].marker() }
+func v3(_ xs: [Item?]) { xs[0]!.marker() }
+func n5(_ ys: [Item]?) { ys[0].marker() }
+func localOpt() {
+    let ls: [Item?] = []
+    ls[0].marker()
+}
+func localOptChained() {
+    let ls: [Item?] = []
+    ls[0]?.marker()
+}
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'n3',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:2'],
+      },
+      {
+        language: 'swift',
+        source: 'v1',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'v2',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'v3',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'n5',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:6'],
+      },
+      {
+        language: 'swift',
+        source: 'localOpt',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:9'],
+      },
+      {
+        language: 'swift',
+        source: 'localOptChained',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      // Positive review cases (all compile under Swift 6.4.3).
+      'main.swift': `struct Item {
+    func marker() {}
+    func ready() -> Bool { true }
+}
+enum Box { case some([Item]) }
+func parenOpt(_ xs: [Item?]) { (xs[0])?.marker() }
+func parenBang(_ xs: [Item?]) { (xs[0])!.marker() }
+func condList(_ xs: [Item]?) { if let xs, xs[0].ready() { xs[0].marker() } }
+func closureShadow(_ xs: [Item?], _ rows: [[Item]]) { rows.forEach { xs in xs[0].marker() } }
+func switchCase(_ xs: [Item?], _ e: Box) {
+    switch e {
+    case .some(let xs): xs[0].marker()
+    }
+}
+func pairedDecl(_ _xs: [Item?]) {
+    let xs = [Item()], decoy: [Item?] = []
+    _ = decoy.count
+    xs[0].marker()
+}
+func plainOpt(_ xs: [Item?]) { xs[0]?.marker() }
+func plainBang(_ xs: [Item?]) { xs[0]!.marker() }
+func guardOpt(_ xs: [Item]?) {
+    guard let xs else { return }
+    xs[0].marker()
+}
+func nonOptional(_ xs: [Item]) { xs[0].marker() }
+parenOpt([Item()])
+parenBang([Item()])
+condList([Item()])
+closureShadow([Item()], [[Item()]])
+switchCase([Item()], .some([Item()]))
+pairedDecl([Item()])
+plainOpt([Item()])
+plainBang([Item()])
+guardOpt([Item()])
+nonOptional([Item()])
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'parenOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'parenBang',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'condList',
+        member: 'ready',
+        targets: ['Function:main.swift:Item.ready#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'condList',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureShadow',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'switchCase',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'pairedDecl',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'plainOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'plainBang',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'nonOptional',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      // Negative review case: swiftc rejects unwrapped element inside loop despite nested helper binding.
+      'main.swift': `struct Item { func marker() {} }
+func helperInLoop(xs: Array<Item?>) {
+    for _ in [0] {
+        xs[0].marker()
+        func helper() { let xs = 1; _ = xs }
+        helper()
+    }
+}
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'helperInLoop',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:4'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
       'models.swift': SWIFT_MODELS,
       'main.swift': `func parenField(holder: Holder) {
     (holder).repo.save()
@@ -1380,9 +1597,9 @@ labeled(source: [User()], other: [Guest()])
   },
   {
     language: SupportedLanguages.Swift,
-    // Swift 6.4.3 prints address.marker five times. A loop, case or catch variable named
-    // `other` hides the `[Guest]?` parameter, so `if let xs = other` must not read it:
-    // those four calls stay unresolved rather than link `Guest.marker`.
+    // Swift 6.4.3 selects Address.marker five times. The inferred closure
+    // parameter and the annotated lambda both carry that type. The other
+    // shadows must also prevent any fallback to the [Guest]? parameter.
     files: {
       'main.swift': `struct User { func marker() { print("user.marker") } }
 struct Guest { func marker() { print("guest.marker") } }
@@ -1413,7 +1630,6 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
         ['forShadow', 6],
         ['caseShadow', 9],
         ['catchShadow', 12],
-        ['closureShadow', 15],
       ].map(([source, line]) => ({
         language: 'swift',
         source: String(source),
@@ -1421,13 +1637,13 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
         targets: [],
         drops: [`main.swift:${line}`],
       })),
-      {
+      ...['closureShadow', 'lambdaParam'].map((source) => ({
         language: 'swift',
-        source: 'lambdaParam',
+        source,
         member: 'marker',
         targets: ['Function:main.swift:Address.marker#0'],
         drops: [],
-      },
+      })),
     ],
   },
   {

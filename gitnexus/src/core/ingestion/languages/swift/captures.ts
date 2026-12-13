@@ -29,11 +29,9 @@
  * hoist onto `Foo`'s scope (`populateClassOwnedMembers` completes the
  * ownership stamp) — the same mechanism C# uses for `partial class`.
  *
- * Not pure: besides returning the captures (no I/O; they depend only on the
- * source text), it writes the module-level latest-file slot of the file's
- * name facts (`name-facts.ts`), which the provider reads back as the
- * capture side channel right after; a later call for another file
- * replaces it.
+ * Capture output is deterministic for the input source text. The provider's
+ * side-channel collector serializes this file's name facts and overload/access
+ * metadata onto ParsedFile before the next file is extracted. No I/O.
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -75,6 +73,11 @@ import {
 } from './optional-index.js';
 import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { collectSwiftWrapperFacts } from './wrapper-facts.js';
+import {
+  beginSwiftOverloadLabelCapture,
+  captureSwiftArgumentLabels,
+  captureSwiftParameterLabels,
+} from './overload-labels.js';
 
 const SWIFT_INTEGER_LITERALS = new Set([
   'integer_literal',
@@ -629,6 +632,7 @@ export function emitSwiftScopeCaptures(
   const optionalStatements = new Set<number>();
   const indexSignatures: SwiftIndexSignature[] = [];
   const nominalIndices: SwiftNamedOptionalIndex[] = [];
+  const overloadLabels = beginSwiftOverloadLabelCapture(filePath);
   // Dedup genuine field reads by span — tree-sitter-swift can match the
   // same navigation_expression twice (stacked nodes with identical spans).
   const seenReadSpans = new Set<string>();
@@ -813,6 +817,8 @@ export function emitSwiftScopeCaptures(
       const declaredName = grouped['@declaration.name']?.text;
       const declNode = ownerTag === undefined ? null : nodeMap[ownerTag];
       if (ownerTag !== undefined && declaredName !== undefined && declNode != null) {
+        // Free functions and members use the same external-label syntax.
+        captureSwiftParameterLabels(overloadLabels, declNode, grouped[ownerTag].range);
         const owner = swiftEnclosingTypeName(declNode);
         if (owner !== null) {
           grouped['@declaration.qualified_name'] = syntheticCapture(
@@ -907,6 +913,9 @@ export function emitSwiftScopeCaptures(
     if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
       const callNode = nodeIfType(nodeMap[callTag], 'call_expression');
       if (callNode !== null) {
+        if (callTag !== '@reference.call.constructor') {
+          captureSwiftArgumentLabels(overloadLabels, callNode, grouped[callTag].range);
+        }
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,

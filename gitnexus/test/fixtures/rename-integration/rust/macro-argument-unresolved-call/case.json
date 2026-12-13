@@ -1,0 +1,30 @@
+{
+  "language": "rust",
+  "description": "Rename a function that shares a macro argument list with a receiver call that has no source target, as for the same receiver call written outside a macro.",
+  "categories": ["cross-file", "call-graph", "macro-arguments"],
+  "target": {
+    "name": "compute",
+    "kind": "Function",
+    "file": "operations.rs"
+  },
+  "newName": "calculate",
+  "expect": {
+    "status": "success",
+    "edits": 3
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "printed",
+        "kind": "Function",
+        "file": "lib.rs"
+      },
+      "to": {
+        "name": "compute",
+        "kind": "Function",
+        "file": "operations.rs"
+      }
+    }
+  ]
+}

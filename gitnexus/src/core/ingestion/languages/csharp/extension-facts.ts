@@ -177,7 +177,7 @@ function scalarMember(property: SyntaxNode): ScalarMember | undefined {
   const declaration = property.namedChildren.find((c) => c.type === 'variable_declaration');
   const type = (declaration ?? property).childForFieldName('type');
   if (!type || type.text === 'dynamic') return undefined;
-  const nominal = type.type === 'identifier';
+  const nominal = type.type === 'identifier' || type.type === 'qualified_name';
   if (!nominal && type.type !== 'predefined_type' && type.type !== 'array_type') return undefined;
   let storage: ReferenceStorage | undefined;
   if (!declaration || hasModifier(property, 'const')) storage = 'invalid';
@@ -633,6 +633,12 @@ export function scalarMemberOf(
   if (!member?.nominal) return member;
   const owner = def.ownerId ? scopes.defs.get(def.ownerId) : undefined;
   if (!owner?.declarationRange) return undefined;
+  // Resolve with arity before simple-name lookup. A delegate and a generic
+  // class can share their short name in the same namespace.
+  const declarations = invocationTypeNames(scopes)?.lookup(owner, member.type);
+  if (declarations?.length)
+    return declarations.some((decl) => decl.type === 'Delegate') ? undefined : member;
+  if (member.type.includes('.')) return undefined;
   const scope = makeScopeId({
     filePath: owner.filePath,
     range: owner.declarationRange,

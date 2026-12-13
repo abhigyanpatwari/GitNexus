@@ -1,4 +1,4 @@
-/** Lexical binders inside a function that captures a collection parameter.
+/** Lexical binders inside a function that captures a parameter.
  * The loop/pattern/closure variable exists only after its initializer and
  * only inside its body. In particular it cannot change the parameter seen
  * by a sibling nested function. */
@@ -24,6 +24,7 @@ import {
 } from './condition-binders.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { derivedPatternType } from './pattern-binding-type.js';
+import { canonicalName } from './identifiers.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 interface BindingRegion {
@@ -468,39 +469,23 @@ function addLexicalBinding(
   });
 }
 
-function isIndexedReceiver(identifier: SyntaxNode): boolean {
-  const call = identifier.parent;
-  if (call?.type !== 'call_expression' || call.firstNamedChild?.id !== identifier.id) return false;
-  const argumentsNode = call.lastNamedChild?.firstNamedChild;
-  return argumentsNode?.type === 'value_arguments' && argumentsNode.firstChild?.type === '[';
-}
-
 export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
   genericNames: ReadonlySet<string>,
   regions: Set<string>,
 ): CaptureMatch[] {
-  // Named containers need these lexical bindings at subscripts. Other nominal
-  // parameters keep the ordinary binding supplied by the surrounding scope.
-  const identifiers = body.descendantsOfType('simple_identifier');
-  const indexed = new Set(identifiers.filter(isIndexedReceiver).map((id) => id.text));
+  // Each lexical redeclaration takes effect only inside its visible region.
   const parametersByName = new Map(
     parameters
-      .filter((p) => {
-        const collection = parameterCollection(p);
-        return (
-          (swiftArraySpelling(collection) || indexed.has(p.name)) &&
-          !mentionsSwiftTypeParameter(collection, genericNames)
-        );
-      })
-      .map((p) => [p.name, p]),
+      .filter((p) => !mentionsSwiftTypeParameter(parameterCollection(p), genericNames))
+      .map((p) => [canonicalName(p.name), p]),
   );
   if (!parametersByName.size) return [];
   const out: CaptureMatch[] = [];
   const scope = { body, parameters };
-  for (const identifier of identifiers) {
-    const parameter = parametersByName.get(identifier.text);
+  for (const identifier of body.descendantsOfType('simple_identifier')) {
+    const parameter = parametersByName.get(canonicalName(identifier.text));
     if (!parameter || !declaredName(identifier)) continue;
     const owner = boundRegion(identifier);
     if (!owner) continue;

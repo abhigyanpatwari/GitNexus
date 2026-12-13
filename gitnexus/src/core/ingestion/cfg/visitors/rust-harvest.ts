@@ -50,16 +50,9 @@
  * (`field_initializer` `value`, shorthand `y`, base `..rest`) walk for
  * uses/occurrences; field NAMES are not uses.
  *
- * MACROS ARE NOT HARVESTED. `println!(...)` / `vec!(...)` are `macro_invocation`
- * nodes (a `macro` ident + a `token_tree`), NOT `call_expression`s. The Rust
- * CALLS query tags them `@reference.macro` (a DISJOINT namespace resolved via the
- * MacroRegistry to Macro defs, never a fn of the same name) — NOT
- * `@reference.call.*`. So no resolved callee-id is keyed at a macro's position,
- * and opening a call site there would put a leaf (`println`) into `callees` that
- * the resolution side never produces — a spurious, unjoinable callee. We
- * therefore record NO site for a macro (its argument identifiers still walk for
- * uses via the default token-tree descent), keeping `callees` aligned with the
- * CALLS resolution.
+ * Opaque argument lists retain their source span. During graph emission the
+ * provider's resolved argument calls can then be joined to this exact statement.
+ * Argument identifiers still contribute ordinary uses.
  *
  * ANCHOR ALIGNMENT (plan KTD7 — load-bearing): a call site's `at` MUST be the
  * SAME `[line (1-based), col (0-based)]` the Rust CALLS resolution keys its
@@ -150,8 +143,14 @@
  * parsedfile-store reviver dedups objects keyed on that field name.
  */
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import type { BindingEntry, StatementFacts } from '../types.js';
-import { CallSiteFactAccumulator as FactAccumulator, finalizeChain } from './call-site-harvest.js';
+import type {
+  BindingEntry,
+  BlockWithCallRanges,
+  CallSourceRange,
+  FunctionCfg,
+  StatementFacts,
+} from '../types.js';
+import { CallSiteFactAccumulator, finalizeChain } from './call-site-harvest.js';
 
 /** Node types that own a nested CFG — their subtrees are opaque to harvesting. */
 const NESTED_FUNCTION_TYPES = new Set(['function_item', 'closure_expression']);
@@ -164,8 +163,33 @@ const PATTERN_CONTAINER_TYPES = new Set([
   'reference_pattern',
 ]);
 
+export type CallRangeOf = (node: SyntaxNode) => CallSourceRange | undefined;
+
+// Temporary worker-side associations. Only blocks containing a deferred call
+// range acquire serialized metadata; ordinary statement facts keep their shape.
+const statementCallRanges = new WeakMap<StatementFacts, readonly CallSourceRange[]>();
+
+class FactAccumulator extends CallSiteFactAccumulator {
+  readonly resolvedCallRanges: CallSourceRange[] = [];
+  override finish(): StatementFacts {
+    const facts = super.finish();
+    if (this.resolvedCallRanges.length) statementCallRanges.set(facts, this.resolvedCallRanges);
+    return facts;
+  }
+}
+
 export class RustHarvester {
   private readonly bindings: BindingEntry[] = [];
+  private hasCallRanges = false;
+
+  attachCallRanges(cfg: FunctionCfg): FunctionCfg {
+    if (!this.hasCallRanges) return cfg;
+    const blocks = cfg.blocks.map((block): BlockWithCallRanges => {
+      const ranges = block.statements?.flatMap((stmt) => statementCallRanges.get(stmt) ?? []);
+      return ranges?.length ? { ...block, resolvedCallRanges: ranges } : block;
+    });
+    return { ...cfg, blocks };
+  }
   /** Single function-scope name → binding index (v1: no block scope). */
   private readonly table = new Map<string, number>();
   private readonly synthetic = new Map<string, number>();
@@ -180,7 +204,10 @@ export class RustHarvester {
    */
   private readonly resultDefTargets = new Map<number, number[]>();
 
-  constructor(private readonly fnNode: SyntaxNode) {
+  constructor(
+    private readonly fnNode: SyntaxNode,
+    private readonly callRangeOf?: CallRangeOf,
+  ) {
     this.fnId = fnNode.id;
     this.declareParams(fnNode);
     const body = this.bodyOf(fnNode);
@@ -593,73 +620,32 @@ export class RustHarvester {
   private walkValue(node: SyntaxNode, acc: FactAccumulator): void {
     const t = node.type;
     if (NESTED_FUNCTION_TYPES.has(t) && node.id !== this.fnId) return; // opaque
+    // The range spans the whole token tree of a macro invocation, closures
+    // included, but it only collects calls that resolve at a position inside it.
+    // Those positions come from the arguments the macro evaluates, and a closure,
+    // async block or nested fn among them is not entered when its value is
+    // built, so a call in its body never joins this block.
+    const range = this.callRangeOf?.(node);
+    if (range) {
+      this.hasCallRanges = true;
+      acc.resolvedCallRanges.push(range);
+    }
 
     switch (t) {
       case 'identifier':
         this.use(node, acc);
         return;
-      case 'let_declaration': {
-        const value = node.childForFieldName('value');
-        const pat = node.childForFieldName('pattern');
-        const alt = node.childForFieldName('alternative'); // `let … else { … }`
-        // Register result-defs BEFORE the value walk so the call the walk reaches
-        // carries them — single plain-identifier pattern only (`let x = f()`); a
-        // destructuring `let (a, b) = …` attaches nothing (ambiguous mapping).
-        if (value && pat && pat.type === 'identifier') this.registerResultDefs(value, [pat]);
-        if (value) this.walkValue(value, acc);
-        if (alt) this.walkValue(alt, acc);
-        if (pat) this.defPattern(pat, acc);
+      case 'let_declaration':
+      case 'let_condition':
+        this.walkLet(node, acc);
         return;
-      }
-      case 'let_condition': {
-        const value = node.childForFieldName('value');
-        const pat = node.childForFieldName('pattern');
-        if (value) this.walkValue(value, acc);
-        if (pat) this.defPattern(pat, acc);
+      case 'assignment_expression':
+      case 'compound_assignment_expr':
+        this.walkAssignment(node, acc);
         return;
-      }
-      case 'assignment_expression': {
-        const left = node.childForFieldName('left');
-        const right = node.childForFieldName('right');
-        // A plain `x = f(a)` attaches `resultDefs: [x]`; a field/index lvalue does
-        // not (no scalar target).
-        if (right && left && left.type === 'identifier') this.registerResultDefs(right, [left]);
-        if (right) this.walkValue(right, acc);
-        if (left) {
-          if (left.type === 'identifier') {
-            this.def(left, acc);
-          } else {
-            // field / index lvalue (`obj.f = …`, `a[i] = …`) — root is a use only.
-            this.walkValue(left, acc);
-          }
-        }
+      case 'binary_expression':
+        this.walkBinary(node, acc);
         return;
-      }
-      case 'compound_assignment_expr': {
-        const left = node.childForFieldName('left');
-        const right = node.childForFieldName('right');
-        if (right) this.walkValue(right, acc);
-        if (left) {
-          if (left.type === 'identifier') {
-            this.use(left, acc);
-            this.def(left, acc);
-          } else {
-            this.walkValue(left, acc);
-          }
-        }
-        return;
-      }
-      case 'binary_expression': {
-        const left = node.childForFieldName('left');
-        const right = node.childForFieldName('right');
-        const op = node.childForFieldName('operator')?.text ?? '';
-        if (left) this.walkValue(left, acc);
-        if (right) {
-          if (op === '&&' || op === '||') this.conditional(() => this.walkValue(right, acc));
-          else this.walkValue(right, acc);
-        }
-        return;
-      }
       case 'call_expression':
         // A Rust call (`foo(a)`, `a.method(x)`, `Foo::bar(x)`, `foo::<T>(x)`).
         // Records a taint site (callee path, receiver, per-arg occurrences, result
@@ -689,6 +675,43 @@ export class RustHarvester {
           if (c) this.walkValue(c, acc);
         }
     }
+  }
+
+  private walkLet(node: SyntaxNode, acc: FactAccumulator): void {
+    const value = node.childForFieldName('value');
+    const pattern = node.childForFieldName('pattern');
+    const alternative = node.childForFieldName('alternative'); // let … else
+    // A plain let binding receives a call result. A condition or destructuring pattern does not.
+    if (node.type === 'let_declaration' && value && pattern?.type === 'identifier')
+      this.registerResultDefs(value, [pattern]);
+    if (value) this.walkValue(value, acc);
+    if (alternative) this.walkValue(alternative, acc);
+    if (pattern) this.defPattern(pattern, acc);
+  }
+
+  private walkAssignment(node: SyntaxNode, acc: FactAccumulator): void {
+    const left = node.childForFieldName('left');
+    const right = node.childForFieldName('right');
+    const compound = node.type === 'compound_assignment_expr';
+    if (!compound && right && left?.type === 'identifier') this.registerResultDefs(right, [left]);
+    if (right) this.walkValue(right, acc);
+    if (!left) return;
+    if (left.type !== 'identifier') {
+      this.walkValue(left, acc); // The root of a field or index lvalue is a use.
+      return;
+    }
+    if (compound) this.use(left, acc);
+    this.def(left, acc);
+  }
+
+  private walkBinary(node: SyntaxNode, acc: FactAccumulator): void {
+    const left = node.childForFieldName('left');
+    const right = node.childForFieldName('right');
+    const op = node.childForFieldName('operator')?.text;
+    if (left) this.walkValue(left, acc);
+    if (!right) return;
+    if (op === '&&' || op === '||') this.conditional(() => this.walkValue(right, acc));
+    else this.walkValue(right, acc);
   }
 
   // ── taint-site harvest ───────────────────────────────────────────────────

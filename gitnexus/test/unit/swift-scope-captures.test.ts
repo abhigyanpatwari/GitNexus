@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { swiftMethodConfig } from '../../src/core/ingestion/method-extractors/configs/swift.js';
 import { collectSwiftCaptureSideChannel } from '../../src/core/ingestion/languages/swift/name-facts.js';
 import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift/captures.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
@@ -551,6 +552,8 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     [29, 29],
     [30, 30],
     [34, 34],
+    // The nested function's own nominal parameter shadows the outer array.
+    [31, 31],
   ]);
   expect(patterns).toEqual([
     ['xs', 4],
@@ -563,6 +566,7 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     ['ys', 24],
     ['xs', 27],
     ['xs', 34],
+    ['xs', 31],
   ]);
 });
 
@@ -948,6 +952,116 @@ func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
       [2, '3|xs|i|~'],
       [3, '3|xs|i|~'],
     ]);
+  });
+
+  it('rejects unwrapped sugar optional elements and keeps chained/force-unwrapped forms (#4527)', () => {
+    const source = `struct Item {
+    var prop: Item? { nil }
+    func marker() {}
+}
+func n3(_ xs: [Item?]) { xs[0].marker() }
+func v1(_ xs: [Item?]) { xs[0]?.marker() }
+func v2(_ ys: [Item]?) { ys?[0].marker() }
+func v3(_ xs: [Item?]) { xs[0]!.marker() }
+func n4(_ xs: [Optional<Item>]) { xs[0].marker() }
+func n5(_ ys: [Item]?) { ys[0].marker() }
+func n6(_ xs: [Item?]) { xs[0].prop?.marker() }
+func localOpt() {
+    let ls: [Item?] = []
+    ls[0].marker()
+    ls[0]?.marker()
+}
+func shadowedLoopAndIf(_ xs: [Item?], _ other: [[Item]]) {
+    for xs in other { xs[0].marker() }
+    if let xs = other.first { xs[0].marker() }
+}
+`;
+    expect(markerChains(source)).toEqual([
+      [5, '3|xs|i|~'],
+      [6, '3|xs|i'],
+      [7, '3|ys|i'],
+      [8, '3|xs|i'],
+      [9, '3|xs|i|~'],
+      [10, '3|ys|i|~'],
+      [11, '3|xs|i|fprop|~'],
+      [14, '3|ls|i|~'],
+      [15, '3|ls|i'],
+      [18, '3|xs|i'],
+      [19, '3|xs|i'],
+    ]);
+  });
+
+  it('handles parenthesized postfix unwraps, condition-list bindings, closure/switch shadows, paired declarators, and helper-in-loop (#4535)', () => {
+    const source = `struct Item {
+    func marker() {}
+    func ready() -> Bool { true }
+}
+enum Box { case some([Item]) }
+func reviewPositive(_ xs: [Item?], _ ys: [Item]?, _ rows: [[Item]], _ e: Box) {
+    (xs[0])?.marker()
+    (xs[0])!.marker()
+    if let ys, ys[0].ready() { ys[0].marker() }
+    rows.forEach { xs in xs[0].marker() }
+    switch e {
+    case .some(let xs): xs[0].marker()
+    }
+    let xs = [Item()], decoy: [Item?] = []
+    xs[0].marker()
+    decoy[0].marker()
+    guard let ys else { return }
+    ys[0].marker()
+}
+func helperInsideLoop(_ xs: Array<Item?>) {
+    for _ in [0] {
+        xs[0].marker()
+        func helper() { let xs = 1; _ = xs }
+        helper()
+    }
+}
+func fnElementCallback(_ callbacks: [(Int) -> Item?]) -> Item? {
+    callbacks[0](1)
+}
+`;
+    const chains = emitSwiftScopeCaptures(source, 'review.swift').flatMap((match) =>
+      match['@reference.name']?.text === 'marker' || match['@reference.name']?.text === 'ready'
+        ? [
+            [
+              match['@reference.name'].range.startLine,
+              match['@reference.name'].text,
+              match['@reference.receiver-chain']?.text,
+            ],
+          ]
+        : [],
+    );
+    expect(chains).toEqual([
+      [7, 'marker', '3|xs|i'],
+      [8, 'marker', '3|xs|i'],
+      [9, 'ready', '3|ys|i'],
+      [9, 'marker', '3|ys|i'],
+      [10, 'marker', '3|xs|i'],
+      [12, 'marker', '3|xs|i'],
+      [15, 'marker', '3|xs|i'],
+      [16, 'marker', '3|decoy|i|~'],
+      [18, 'marker', '3|ys|i'],
+      [22, 'marker', '3|xs|i|~'],
+    ]);
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('caches per-scope bindings instead of rescanning statements quadratically across N calls', () => {
+    const measure = (count: number) => {
+      const bodyCalls = Array.from({ length: count }, () => '    xs[0].marker()').join('\n');
+      const source = `struct Item { func marker() {} }\nfunc lots(_ xs: [Item]) {\n${bodyCalls}\n}\n`;
+      const spy = vi.spyOn(swiftMethodConfig, 'extractParameters');
+      const chains = markerChains(source);
+      const calls = spy.mock.calls.length;
+      spy.mockRestore();
+      expect(chains).toHaveLength(count);
+      expect(chains.every(([, chain]) => chain === '3|xs|i')).toBe(true);
+      return calls;
+    };
+    expect(measure(320)).toBe(measure(80));
   });
 });
 

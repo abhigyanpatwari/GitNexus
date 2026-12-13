@@ -161,6 +161,24 @@ export function actualArguments(
     const captured = field && fieldArgument(arg, field, scopes);
     if (captured) return captured;
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
+    if (
+      arg.mode &&
+      field &&
+      field.type === 'Variable' &&
+      binding?.source !== 'parameter-annotation'
+    ) {
+      // The capture walk already checked all visible locals. A variable
+      // from a completed sibling block can still occupy the method's name
+      // table. Only a field on the current type can prove storage here.
+      const owner = scopes.scopeTree
+        .getAncestors(caller)
+        .find((id) => scopes.scopeTree.getScope(id)?.kind === 'Class');
+      const members = owner && lookupNameClaim(owner, arg.variable, scopes).bindings;
+      if (members && members.length === 1 && members[0].origin === 'local') {
+        const candidate = fieldArgument(arg, members[0].def, scopes);
+        if (candidate) return candidate;
+      }
+    }
     const type = argumentType(
       binding?.declaredSpelling ?? binding?.rawName ?? arg.type,
       caller,
@@ -339,10 +357,29 @@ function knownRefType(type: string): string | undefined {
     : array;
 }
 
+function referenceIdentity(
+  type: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): string | undefined {
+  const builtin = knownRefType(type);
+  if (builtin) return builtin;
+  if (!type || type.includes('<') || type.includes('[')) return undefined;
+  const names = invocationTypeNames(scopes);
+  const path = scopes.scopeTree.getScope(scope)?.filePath;
+  if (!names || !path || names.typeParameterAt(path, scope, type)) return undefined;
+  const declarations = names.lookupAt(path, scope, type);
+  if (declarations?.length === 1 && !declarations[0].typeParameters?.length)
+    return declarations[0].nodeId;
+  if (declarations !== undefined) return undefined;
+  return names.frameworkScalarAt(type, path, scope);
+}
+
 function referenceArgumentFit(
   arg: ExtensionArgument,
   param: ExtensionParameter,
   type: string,
+  ctx: CallContext,
 ): Fit {
   const readonlyReference = param.mode === 'in' && arg.mode === 'ref';
   if (!arg.variable || (arg.mode !== param.mode && !readonlyReference)) return 'no';
@@ -355,8 +392,8 @@ function referenceArgumentFit(
     return 'unknown';
   if (arg.type === 'var') return 'yes';
   // Equal simple names need not identify the same type in two files.
-  const actual = knownRefType(arg.type);
-  const formal = knownRefType(type);
+  const actual = referenceIdentity(arg.type, ctx.caller, ctx.scopes);
+  const formal = referenceIdentity(type, ctx.declaration, ctx.scopes);
   if (!actual || !formal) return 'unknown';
   return actual === formal ? 'yes' : 'no';
 }
@@ -419,7 +456,7 @@ function argumentFit(
   if (ctx.unresolvedNative && isCsharpNativeInteger(param.type.replace(/\?$/u, '')))
     return 'unknown';
   if (arg.mode || param.mode === 'ref' || param.mode === 'out')
-    return referenceArgumentFit(arg, param, type);
+    return referenceArgumentFit(arg, param, type, ctx);
   if (arg.evidence?.typeofOperand) return typeObjectFit(arg.evidence.typeofOperand, type, ctx);
   type = arrayTypeName(type, ctx.declaration, ctx.scopes);
   if (

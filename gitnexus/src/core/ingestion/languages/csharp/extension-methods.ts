@@ -1241,38 +1241,55 @@ interface RankedCandidate {
   scope: ScopeId;
   receiver: number;
   receiverDefinition?: SymbolDefinition;
+  inferredReceiver?: boolean;
   arrayReceiver?: ExtensionCandidate;
   types: readonly string[];
   fit: Fit;
 }
 
 function constructedReceiverFit(
-  formal: string,
+  candidate: ExtensionCandidate,
+  call: CallEvidence,
   actual?: string,
   typeArguments?: readonly string[],
 ): Fit {
+  const formal = candidate.spelling;
   if (!formal.includes('<') || typeArguments) return 'yes';
   if (!actual?.includes('<')) return 'unknown';
-  const args = (type: string) => type.slice(type.indexOf('<')).replace(/\s/gu, '');
-  // Only keywords have scope-independent identity. A substituted generic base
-  // or an alias in either scope needs more evidence.
-  const a = args(actual);
-  const b = args(formal);
-  const builtinArgs =
-    /^<(?:bool|byte|sbyte|short|ushort|int|uint|long|ulong|float|double|decimal|char|string|object)>$/u;
-  if (!builtinArgs.test(a) || !builtinArgs.test(b)) return 'unknown';
-  return a === b ? 'yes' : 'no';
+  const expected = typeApplicationArguments(formal.replace(/\?$/u, ''));
+  const supplied = typeApplicationArguments(actual.replace(/\?$/u, ''));
+  if (!expected || !supplied) return 'unknown';
+  if (expected.length !== supplied.length) return 'no';
+  // A framework name like Int32 can be hidden at either use site. Resolve
+  // each spelling in its own scope before comparing the closed receiver.
+  const declaration = { path: candidate.def.filePath, scope: candidate.scope, scopes: call.scopes };
+  let fit: Fit = 'yes';
+  for (const [i, name] of expected.entries()) {
+    if (candidate.def.typeParameters?.some((param) => param.name === name)) return 'unknown';
+    const wanted = knownReceiverArgument(name, declaration);
+    const given = knownReceiverArgument(supplied[i], call);
+    if (!wanted || !given) fit = 'unknown';
+    else if (wanted !== given) return 'no';
+  }
+  return fit;
 }
 
-function valueReceiverFit(formal: string, actual?: string, typeArguments?: readonly string[]): Fit {
+function valueReceiverFit(
+  candidate: ExtensionCandidate,
+  call: CallEvidence,
+  actual?: string,
+  typeArguments?: readonly string[],
+): Fit {
   if (!actual) return 'unknown';
-  if (formal.endsWith('?') !== actual.endsWith('?')) return 'no';
-  return constructedReceiverFit(formal, actual, typeArguments);
+  if (candidate.spelling.endsWith('?') !== actual.endsWith('?')) return 'no';
+  return constructedReceiverFit(candidate, call, actual, typeArguments);
 }
 
-/** Both the explicit arguments and the type of the receiver are written
- * at the call site. Unknown names cannot establish a substitution. */
-function knownReceiverArgument(name: string, call: CallEvidence): string | undefined {
+/** Unknown names cannot establish a substitution or a closed receiver match. */
+function knownReceiverArgument(
+  name: string,
+  call: Pick<CallEvidence, 'path' | 'scope' | 'scopes'>,
+): string | undefined {
   if (isCsharpReservedTypeKeyword(name)) return name === 'void' ? undefined : name;
   const names = invocationTypeNames(call.scopes);
   if (!names || name.includes('<')) return;
@@ -1325,8 +1342,8 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
   const actual = rank === 0 ? spelling : undefined;
   const fit =
     rank === 0 && value
-      ? valueReceiverFit(candidate.spelling, actual, typeArguments)
-      : constructedReceiverFit(candidate.spelling, actual, typeArguments);
+      ? valueReceiverFit(candidate, call, actual, typeArguments)
+      : constructedReceiverFit(candidate, call, actual, typeArguments);
   return { fit, rank, typeArguments };
 }
 
@@ -1375,6 +1392,7 @@ function checkCandidate(
     receiver: receiver.rank,
     scope: candidate.scope,
     receiverDefinition: candidate.receiverDefinition,
+    inferredReceiver: receiver.typeArguments !== undefined,
     arrayReceiver: call.owner ? undefined : candidate,
     fit: eligible ? 'yes' : 'unknown',
   };
@@ -1523,7 +1541,15 @@ function better(
     if (!betterArgument(arg, i, a, b, scopes)) return false;
     improved = true;
   }
-  return improved;
+  // Identical conversions to the same constructed type prefer the
+  // non-generic overload over one inferred from the receiver (#4492).
+  return (
+    improved ||
+    (left !== undefined &&
+      left.nodeId === right?.nodeId &&
+      !a.def.typeParameters?.length &&
+      b.inferredReceiver === true)
+  );
 }
 
 /** A possible user conversion cannot beat identity. This only decides the

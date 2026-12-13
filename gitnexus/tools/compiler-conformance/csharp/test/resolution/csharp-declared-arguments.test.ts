@@ -97,7 +97,8 @@ const rows = [
   ['cGeneric', 'Pick', undefined],
   ['cExtensionResult', 'Pick', undefined],
   ['cDynamic', 'Pick', undefined],
-  ['cShadow', 'Pick', undefined],
+  // The pattern variable hides the string member in the successful branch.
+  ['cShadow', 'Pick', 'S.Pick#1~Foo'],
   ['cLocal', 'Pick', undefined],
   ['cExtensionFallback', 'Pick', undefined],
   ['cDynamicCall', 'Pick', undefined],
