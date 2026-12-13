@@ -48,7 +48,7 @@ An execution trace of `Greeter().entry()` can record the following call to `gree
 
 Site records and edges are sets. Order and repeated identical observations have no effect. The reference needs at least one site or edge. Each producer should enumerate its own results over the same fixture and selection rule so missing and unexpected calls remain visible.
 
-The GitNexus adapter uses recorded resolution outcomes and call edges with exact source spans. A caller-to-callee pair without a span contributes to the edge comparison. The comparator reports a missing site if the reference supplies a range that the analyzer cannot establish.
+The GitNexus adapters read source bindings, resolution outcomes and published call edges. A caller-to-callee edge without a span contributes to the edge comparison. To match individual calls on that edge, the adapter must obtain their ranges independently from the analyzer.
 
 ## Add a producer
 
@@ -95,6 +95,10 @@ The standalone comparator reads `sites` and `edges`. The Java report also expose
 
 Each `methodAccess` entry identifies a source method by file, line, and column. Its `isPublic` field includes methods that Java makes implicitly public. Projects that compare method declarations check this flag against the graph's `isExported` property.
 
+## Python fixtures
+
+From a built `gitnexus/` checkout, run `npm run test:conformance:python` with CPython 3.13. The runner compares observed calls with the published graph and then checks product-specific results such as imports, value references, parser captures, and MCP tools. Drivers, trace counts, and interpreter requirements are documented in the [Python conformance guide](python/README.md).
+
 ## TypeScript fixtures
 
 After `npm run build`, run `node tools/compiler-conformance/typescript/check.mjs` from `gitnexus/`. It runs the native controls, then compares every registered project. Pass a project directory to run the controls and compare just that project. CI invokes the same command through `npm run test:conformance:typescript`. Add new source projects under `test/fixtures/compiler-conformance/typescript-<case>/`. The runner also compares existing projects listed in `typescript/projects.json`.
@@ -118,9 +122,17 @@ node tools/compiler-conformance/typescript/compiler-report.mjs path/to/project C
 node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ```
 
+## Go fixtures
+
+After `npm run build`, run `npm run test:conformance:go` from `gitnexus/` with Go 1.23+ on `PATH` (or `GO=/path/to/go`). It compares each `go-*` project under `test/fixtures/{compiler-conformance,lang-resolution,cross-file-binding}/` against Go's type checker. Add the expected number of compiler call sites to the manifest when adding or migrating a project. An extra call, missing declaration, wrong target or smaller site count fails the comparison. The [manifest](go/projects.json) and [mutation controls](go/controls.test.mjs) pin these contracts.
+
+The command also checks the built CLI's graph metadata, access edges, runtime dispatch, framework routes, workers and incremental analysis. Put those assertions in the [Go product checks](go/product). The [shared fixture ownership check](check-fixture-ownership.mjs) rejects Go compiler projects and Go file maps passed to resolver fixture helpers from Vitest. It also detects inline Go inputs in resolver integration suites. On Windows and macOS, the release workflow runs `node tools/compiler-conformance/go/check-products.mjs --platform` against the native worker and storage backends.
+
+For one fixture, pass its directory to `node tools/compiler-conformance/go/check.mjs`. The [Go conformance guide](go/README.md) describes the report fields, offline imports and diagnostic pins.
+
 ## Coverage credit and adding a provider
 
-On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.
+On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. The conformance build composes the TypeScript maps into the packaged parse-worker bundle and adjusts generated columns for rewritten shared imports. The coverage producer requires a V8 record from a thread that executed that bundle. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.
 
 To add a provider, change these places. `gitnexus/test/unit/conformance-providers.test.ts` fails with a message naming any that is missing.
 

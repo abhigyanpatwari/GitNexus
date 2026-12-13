@@ -69,9 +69,8 @@
  *      site where the enclosing class can't be statically determined
  *      is left unresolved.
  *
- * The `test/integration/resolvers/python.test.ts` resolver suite is the
- * authoritative signal for which of these matter in practice; it runs in
- * the standard CI test workflow, so a regression blocks the merge.
+ * Run `npm run test:conformance:python` to check these cases against
+ * CPython and the product graph.
  */
 
 export { emitPythonScopeCaptures } from './captures.js';

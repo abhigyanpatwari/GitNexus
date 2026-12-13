@@ -882,6 +882,102 @@ function parseBooleanCapture(cap: { readonly text: string } | undefined): boolea
   return undefined;
 }
 
+function isCvLevel(x: unknown): x is NonNullable<ParameterTypeClass['cvLevels']>[number] {
+  return x === 'none' || x === 'const' || x === 'volatile' || x === 'const volatile';
+}
+
+/** Copy a present, non-empty string sidecar field; false when it is malformed. */
+function attachNonEmptyString(
+  shape: ParameterTypeClass,
+  o: Record<string, unknown>,
+  key: 'typeIdentity' | 'sourceArrayType',
+): boolean {
+  const value = o[key];
+  if (value === undefined) return true;
+  if (typeof value !== 'string' || value === '') return false;
+  shape[key] = value;
+  return true;
+}
+
+/** Copy the reference, pointer-cv and pointee-kind fields; false when one is malformed. */
+function attachReferenceFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
+  if (o.referenceKind !== undefined) {
+    if (o.referenceKind !== 'lvalue-ref' && o.referenceKind !== 'rvalue-ref') return false;
+    shape.referenceKind = o.referenceKind;
+  }
+  if (o.pointerCv !== undefined) {
+    if (!isCvLevel(o.pointerCv)) return false;
+    shape.pointerCv = o.pointerCv;
+  }
+  if (o.pointeeKind !== undefined) {
+    if (o.pointeeKind !== 'function' && o.pointeeKind !== 'array' && o.pointeeKind !== 'member') {
+      return false;
+    }
+    shape.pointeeKind = o.pointeeKind;
+  }
+  return true;
+}
+
+/** Copy the template-argument and cv-level lists; false when one is malformed. */
+function attachListFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
+  if (o.templateArguments !== undefined) {
+    if (
+      !Array.isArray(o.templateArguments) ||
+      !o.templateArguments.every((x): x is string => typeof x === 'string')
+    )
+      return false;
+    shape.templateArguments = [...o.templateArguments];
+  }
+  if (o.cvLevels !== undefined) {
+    if (
+      !Array.isArray(o.cvLevels) ||
+      o.cvLevels.length !== shape.pointerDepth ||
+      !o.cvLevels.every(isCvLevel)
+    )
+      return false;
+    shape.cvLevels = [...o.cvLevels];
+  }
+  return true;
+}
+
+/** Copy the optional sidecar fields of a parsed shape; false when one is malformed. */
+function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
+  if (
+    !attachNonEmptyString(shape, o, 'typeIdentity') ||
+    !attachNonEmptyString(shape, o, 'sourceArrayType') ||
+    !attachReferenceFields(shape, o) ||
+    !attachListFields(shape, o)
+  ) {
+    return false;
+  }
+  if (o.valueCategory !== undefined) {
+    if (o.valueCategory !== 'lvalue' && o.valueCategory !== 'rvalue') return false;
+    shape.valueCategory = o.valueCategory;
+  }
+  return (
+    attachTrueFlag(shape, o, 'nullPointerConstant') &&
+    attachTrueFlag(shape, o, 'maybeNullPointerConstant') &&
+    attachTrueFlag(shape, o, 'forwardingReference') &&
+    attachTrueFlag(shape, o, 'singleArgumentDeduction')
+  );
+}
+
+/** Copy an optional flag that may only be `true`; false when it holds anything else. */
+function attachTrueFlag(
+  shape: ParameterTypeClass,
+  o: Record<string, unknown>,
+  key:
+    | 'nullPointerConstant'
+    | 'maybeNullPointerConstant'
+    | 'forwardingReference'
+    | 'singleArgumentDeduction',
+): boolean {
+  if (o[key] === undefined) return true;
+  if (o[key] !== true) return false;
+  shape[key] = true;
+  return true;
+}
+
 function parseJsonParameterTypeClassesCapture(
   cap: { readonly text: string } | undefined,
 ): ParameterTypeClass[] | undefined {
@@ -912,7 +1008,11 @@ function parseJsonParameterTypeClassesCapture(
       ) {
         return undefined;
       }
-      if (typeof o.pointerDepth !== 'number' || !Number.isFinite(o.pointerDepth)) {
+      if (
+        typeof o.pointerDepth !== 'number' ||
+        !Number.isSafeInteger(o.pointerDepth) ||
+        o.pointerDepth < 0
+      ) {
         return undefined;
       }
       const shape: ParameterTypeClass = {
@@ -921,12 +1021,7 @@ function parseJsonParameterTypeClassesCapture(
         indirection: o.indirection,
         pointerDepth: o.pointerDepth,
       };
-      if (Array.isArray(o.templateArguments)) {
-        if (!o.templateArguments.every((x): x is string => typeof x === 'string')) {
-          return undefined;
-        }
-        shape.templateArguments = [...o.templateArguments];
-      }
+      if (!attachOptionalShapeFields(shape, o)) return undefined;
       out.push(shape);
     }
     return out;

@@ -5,7 +5,14 @@
  * the scope-resolution pipeline reads. Runs against tree-sitter-cpp.
  */
 
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach } from 'vitest';
+import Parser from 'tree-sitter';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { getLanguageGrammar } from '../../../../src/core/tree-sitter/parser-loader.js';
+import { createMethodExtractor } from '../../../../src/core/ingestion/method-extractors/generic.js';
+import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
+import { splitIntegerLiteral } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -30,6 +37,35 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 }
 
 // ── Scopes ──────────────────────────────────────────────────────────────────
+
+describe('C++ integer literal suffixes', () => {
+  it.each(['lL', 'Ll', 'uLl', 'lLU', 'zZ', 'lz', 'zl', 'zuu', 'zz', 'uLz'])(
+    'rejects %s',
+    (suffix) => {
+      expect(splitIntegerLiteral('1' + suffix)).toBeUndefined();
+    },
+  );
+  it.each([
+    'll',
+    'LL',
+    'ull',
+    'LLU',
+    'uL',
+    'Lu',
+    'z',
+    'Z',
+    'zu',
+    'Zu',
+    'UZ',
+    'uZ',
+    'Uz',
+    'zU',
+    'ZU',
+    'uz',
+  ])('preserves %s', (suffix) => {
+    expect(splitIntegerLiteral('1' + suffix)).toEqual({ digits: '1', suffix });
+  });
+});
 
 describe('emitCppScopeCaptures — scopes', () => {
   it('captures translation_unit as @scope.module', () => {
@@ -697,5 +733,460 @@ describe('written operator positions', () => {
     for (const operator of operators) {
       expect(operator.range.endCol - operator.range.startCol).toBe(1);
     }
+  });
+});
+
+describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
+  it('captures inline, prototype, out-of-line, explicit, and deleted conversion operators', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        struct Celsius {
+          operator double() const { return 1.0; }
+          operator int() const;
+          explicit operator bool() const;
+          operator long() const = delete;
+        };
+        Celsius::operator int() const { return 1; }
+      `,
+      'ops.cpp',
+    );
+
+    const methods = matches
+      .filter((m) => m['@declaration.method'] !== undefined)
+      .map((m) => ({
+        name: m['@declaration.name']?.text,
+        qualifiedName: m['@declaration.qualified_name']?.text,
+        returnType: m['@declaration.return-type']?.text,
+        explicit: m['@declaration.is-explicit']?.text,
+        deleted: m['@declaration.is-deleted']?.text,
+        paramCount: m['@declaration.parameter-count']?.text,
+      }));
+
+    expect(methods).toContainEqual({
+      name: 'operator double() const',
+      qualifiedName: undefined,
+      returnType: 'double',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator int() const',
+      qualifiedName: undefined,
+      returnType: 'int',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator bool() const',
+      qualifiedName: undefined,
+      returnType: 'bool',
+      explicit: 'true',
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator long() const',
+      qualifiedName: undefined,
+      returnType: 'long',
+      explicit: undefined,
+      deleted: 'true',
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator int() const',
+      qualifiedName: 'Celsius.operator int() const',
+      returnType: 'int',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+  });
+
+  it('captures deeply nested out-of-line conversion operators and qualified temporaries', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        namespace a { namespace b { struct Widget { operator double() const; }; } }
+        a::b::Widget::operator double() const { return 1.0; }
+        void log(double);
+        void test() {
+          log(a::b::Widget{});
+          log(a::b::Widget());
+        }
+      `,
+      'temps.cpp',
+    );
+    const qualifiedOutOfLine = matches.find(
+      (m) =>
+        m['@declaration.method'] !== undefined &&
+        m['@declaration.qualified_name']?.text === 'a.b.Widget.operator double() const',
+    );
+    expect(qualifiedOutOfLine).toBeDefined();
+
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    expect(argTypes).toEqual([['a::b::Widget'], ['a::b::Widget']]);
+  });
+
+  it('infers constructed class temporary argument types for braced and paren temporaries', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        struct Celsius {};
+        union TempUnion {};
+        struct Widget {};
+        namespace factory { int Widget(); }
+        void log(double);
+        void test() {
+          log(Celsius{});
+          log(Celsius());
+          log(TempUnion());
+          log(factory::Widget());
+        }
+      `,
+      'temps.cpp',
+    );
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion'], ['']]);
+  });
+
+  it('distinguishes qualified temporaries from qualified free calls with the same leaf name', () => {
+    const source = `namespace types { struct Widget { Widget(); }; }
+namespace other { struct Widget { Widget(); }; }
+namespace factory { int Widget(); }
+void consume(...);
+void run() {
+  consume(types::Widget());
+  consume(factory::Widget());
+}`;
+    const calls = emitCppScopeCaptures(source, 'qualified.cpp').filter(
+      (m) =>
+        m['@reference.name']?.text === 'Widget' &&
+        (m['@reference.call.constructor'] || m['@reference.call.qualified']),
+    );
+    expect(calls[0]?.['@reference.qualified-name']?.text).toBe('types.Widget');
+    expect(
+      calls.map((m) => [
+        m['@reference.call.constructor']?.text,
+        m['@reference.call.qualified']?.text,
+      ]),
+    ).toEqual([
+      ['types::Widget()', undefined],
+      [undefined, 'factory::Widget()'],
+    ]);
+  });
+
+  it('uses the nearest visible declaration when typing a parenthesized temporary', () => {
+    const source = readFileSync(
+      new URL('../../../fixtures/cpp-temporary-lookup/names.cpp', import.meta.url),
+      'utf8',
+    );
+    const matches = emitCppScopeCaptures(source, 'names.cpp');
+    const args = matches
+      .filter((match) => match['@reference.name']?.text === 'take')
+      .map((match) => JSON.parse(match['@reference.parameter-types'].text));
+    expect(args).toEqual([['Widget'], ['Callable'], [''], ['Callable'], [''], ['Later'], ['']]);
+    const laterCalls = matches.filter((match) => match['@reference.name']?.text === 'Later');
+    expect(laterCalls.map((match) => Boolean(match['@reference.call.constructor']))).toEqual([
+      true,
+      false,
+    ]);
+    expect(laterCalls.map((match) => Boolean(match['@reference.call.free']))).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it('uses the nearest visible declaration throughout an inline member body', () => {
+    const source = readFileSync(
+      new URL('../../../fixtures/cpp-temporary-lookup/members.cpp', import.meta.url),
+      'utf8',
+    );
+    const argumentsAtCalls = emitCppScopeCaptures(source, 'members.cpp')
+      .filter((match) => match['@reference.name']?.text === 'pick')
+      .map((match) => JSON.parse(match['@reference.parameter-types'].text));
+    expect(argumentsAtCalls).toEqual([[''], ['Nested']]);
+  });
+
+  it('does not type a call to a function as a class temporary when a function hides the class', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        namespace other { struct Widget {}; }
+        int Widget();
+        struct Gadget { Gadget(); };
+        namespace factory { int Sprocket(); }
+        struct Sprocket {};
+        void log(int);
+        void test() {
+          log(Widget());
+          log(Gadget());
+          log(Sprocket());
+        }
+      `,
+      'hidden.cpp',
+    );
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    // `Widget()` calls the global function (the class is in another namespace);
+    // a constructor does not hide its class; a function in another namespace
+    // does not hide a class the call site can see.
+    expect(argTypes).toEqual([[''], ['Gadget'], ['Sprocket']]);
+  });
+});
+
+describe('C++ argument value categories and multi-level qualifiers (#4418)', () => {
+  const argClasses = (src: string, callee: string) =>
+    emitCppScopeCaptures(src, 'cat.cpp')
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === callee &&
+          m['@reference.parameter-type-classes'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-type-classes']?.text ?? '[]'));
+
+  it('preserves the distinction between ordinary unary calls and explicit template arguments', () => {
+    const classes = argClasses('void probe(int x) { forward(x); forward<long>(x); }', 'forward');
+    expect(classes[0]).toMatchObject([{ base: 'int', singleArgumentDeduction: true }]);
+    expect(classes[1]).toHaveLength(1);
+    expect(classes[1][0]).not.toHaveProperty('singleArgumentDeduction');
+  });
+
+  it('uses the outer declaration in a default argument before a later parameter', () => {
+    const classes = argClasses(
+      'long y; int target(int); int target(long); void probe(int x = target(y), int y = 0);',
+      'target',
+    );
+    expect(classes).toMatchObject([[{ base: 'int', typeIdentity: 'long' }]]);
+  });
+
+  it('keeps locals and parameters ahead of names introduced by a using-directive', () => {
+    const classes = argClasses(
+      `
+      namespace N { double x; double only; }
+      void take(int);
+      void f(int x) {
+        using namespace N;
+        take(x);
+        { char x; { using namespace N; take(x); } }
+        take(only);
+      }`,
+      'take',
+    );
+    expect(classes).toMatchObject([[{ base: 'int' }], [{ base: 'char' }], [{ base: 'unknown' }]]);
+  });
+
+  it('marks literals and class temporaries as rvalues and named variables as lvalues', () => {
+    const classes = argClasses(
+      `
+        struct Widget {};
+        Widget make();
+        void take(int&);
+        void test(int param) {
+          int x = 0;
+          const int cx = 0;
+          take(1);
+          take(2.5);
+          take(x);
+          take(cx);
+          take(param);
+          take(Widget());
+          take(Widget{});
+          take(x + 1);
+          take(make());
+          take(unknown_name);
+        }
+      `,
+      'take',
+    ).map((c) => c[0].valueCategory);
+    expect(classes).toEqual([
+      'rvalue', // 1
+      'rvalue', // 2.5
+      'lvalue', // x
+      'lvalue', // cx
+      'lvalue', // param
+      'rvalue', // Widget()
+      'rvalue', // Widget{}
+      undefined, // x + 1
+      undefined, // make()
+      undefined, // an undeclared name
+    ]);
+  });
+
+  it('types an integer literal with the first type of [lex.icon] that holds its value', () => {
+    // Expected types are what g++ -std=c++23 on LP64 reports through decltype for each literal.
+    const literals: Array<[string, string]> = [
+      ['2147483647', 'int'],
+      ['2147483648', 'long'],
+      ['4294967296', 'long'],
+      ['9223372036854775807', 'long'],
+      ['0x7fffffff', 'int'],
+      ['0x80000000', 'unsigned int'],
+      ['0xffffffff', 'unsigned int'],
+      ['0x100000000', 'long'],
+      ['0xffffffffffffffff', 'unsigned long'],
+      ['4294967295u', 'unsigned int'],
+      ['4294967296u', 'unsigned long'],
+      ['3000000000L', 'long'],
+      ['3000000000LL', 'long long'],
+      ['0x8000000000000000LL', 'unsigned long long'],
+      ['18446744073709551615ull', 'unsigned long long'],
+      ['2z', 'long'],
+      ['0x2Z', 'long'],
+      ["0b1'0uZ", 'unsigned long'],
+      ['2ZU', 'unsigned long'],
+      ['18446744073709551615uz', 'unsigned long'],
+      ["1'000'000'000'000", 'long'],
+    ];
+    const classes = argClasses(
+      `
+        void take(int);
+        void test() {
+          ${literals.map(([text]) => `take(${text});`).join('\n')}
+        }
+      `,
+      'take',
+    ).map((c) => c[0]);
+    expect(classes).toHaveLength(literals.length);
+    classes.forEach((typeClass, i) => {
+      expect(typeClass.base, literals[i][0]).toBe('int');
+      expect(typeClass.typeIdentity ?? 'int', literals[i][0]).toBe(literals[i][1]);
+      expect(typeClass.valueCategory, literals[i][0]).toBe('rvalue');
+    });
+  });
+
+  it('leaves an integer literal that no integer type holds unclassified', () => {
+    const classes = argClasses(
+      `
+        void take(int);
+        void test() { take(18446744073709551616); take(9223372036854775808z); take(18446744073709551616uz); }
+      `,
+      'take',
+    ).map((c) => c[0].cv);
+    expect(classes).toEqual(['unknown', 'unknown', 'unknown']);
+  });
+
+  it('leaves string literals, braced lists and GNU compound literals unclassified', () => {
+    const classes = argClasses(
+      `
+        struct Widget { int v; };
+        void take(const char*);
+        void test() {
+          take("text");
+          take({1, 2});
+          take((Widget){1});
+        }
+      `,
+      'take',
+    ).map((c) => c[0].valueCategory);
+    expect(classes).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('records the qualifier of each level of a declared multi-level pointer', () => {
+    const classes = argClasses(
+      `
+        void take(const int* const*);
+        void test() {
+          int* const* a = nullptr;
+          const int** b = nullptr;
+          take(a);
+          take(b);
+        }
+      `,
+      'take',
+    ).map((c) => c[0].cvLevels);
+    expect(classes).toEqual([
+      ['none', 'const'],
+      ['const', 'none'],
+    ]);
+  });
+
+  it('marks only an rvalue reference to a deduced type as a forwarding reference', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        template <class T> void fw(T&&);
+        template <class T> void cfw(const T&&);
+        template <class T> void lref(T&);
+        void plain(int&&);
+        struct Widget {};
+        void cls(Widget&&);
+        void abbreviated(auto&&);
+        template <class T> struct Box {
+          void put(T&&);
+          template<class U> void putGeneric(U&&);
+        };
+        template <class U> void other(Widget&&, U&&);
+      `,
+      'fwd.cpp',
+    );
+    const forwarding = (name: string) =>
+      matches
+        .filter(
+          (m) =>
+            m['@declaration.name']?.text === name &&
+            m['@declaration.parameter-type-classes'] !== undefined,
+        )
+        .flatMap((m) => JSON.parse(m['@declaration.parameter-type-classes']?.text ?? '[]'))
+        .map((c: { forwardingReference?: boolean }) => c.forwardingReference === true);
+    expect(forwarding('fw')).toEqual([true]);
+    expect(forwarding('cfw')).toEqual([false]);
+    expect(forwarding('lref')).toEqual([false]);
+    expect(forwarding('plain')).toEqual([false]);
+    expect(forwarding('cls')).toEqual([false]);
+    expect(forwarding('abbreviated')).toEqual([true]);
+    expect(forwarding('put')).toEqual([false]);
+    expect(forwarding('putGeneric')).toEqual([true]);
+    expect(forwarding('other')).toEqual([false, true]);
+  });
+});
+
+describe('C++ method parameter classes from the method extractor (#4418)', () => {
+  it('marks forwarding references and records pointer levels on class member parameters', () => {
+    const parser = new Parser();
+    parser.setLanguage(getLanguageGrammar(SupportedLanguages.CPlusPlus)!);
+    const tree = parser.parse(`
+      template <class T> struct Box {
+        void put(T&&);
+        template<class U> void putGeneric(U&&);
+        void plain(int&&, int* const** pp, int** qq = nullptr, auto&&... rest);
+      };
+    `);
+    const owner = tree.rootNode.descendantsOfType('struct_specifier')[0]!;
+    const { methods } = createMethodExtractor(cppMethodConfig).extract(owner, {
+      language: SupportedLanguages.CPlusPlus,
+      filePath: 'box.cpp',
+    })!;
+    const classesOf = (name: string) =>
+      methods.find((m) => m.name === name)!.parameters.map((p) => p.typeClass);
+    expect(classesOf('put')[0]).toMatchObject({ base: 'T', indirection: 'rvalue-ref' });
+    expect(classesOf('put')[0]).not.toHaveProperty('forwardingReference');
+    expect(classesOf('putGeneric')[0]).toMatchObject({ base: 'U', forwardingReference: true });
+    const plain = classesOf('plain');
+    expect(plain[0]).toMatchObject({ base: 'int', indirection: 'rvalue-ref' });
+    expect(plain[0]).not.toHaveProperty('forwardingReference');
+    expect(plain[1]).toMatchObject({ pointerDepth: 3, cvLevels: ['none', 'const', 'none'] });
+    expect(plain[2]).toMatchObject({ pointerDepth: 2, cvLevels: ['none', 'none'] });
   });
 });

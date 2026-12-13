@@ -97,7 +97,7 @@ import {
   emitReceiverBoundCalls,
   MAX_INTERFACE_DISPATCH_FANOUT,
 } from '../passes/receiver-bound-calls.js';
-import { emitFreeCallFallback } from '../passes/free-call-fallback.js';
+import { emitFreeCallFallback, type PublishedFreeCallSite } from '../passes/free-call-fallback.js';
 import {
   emitPropertyDispatchCalls,
   MAX_PROPERTY_DISPATCH_FANOUT,
@@ -390,6 +390,23 @@ function emitInheritanceEdgeDirect(
   });
 }
 
+function refineImportedReferences(
+  files: ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  provider: ScopeResolver,
+  fileContents: () => ReadonlyMap<string, string>,
+): ScopeResolutionIndexes {
+  const replacements = provider.refineImportedReferences?.(files, scopes, fileContents());
+  if (!replacements?.size) return scopes;
+  const refine = (site: ReferenceSite) => replacements.get(site) ?? site;
+  for (const [index, file] of files.entries()) {
+    if (file.referenceSites.some((site) => replacements.has(site))) {
+      files[index] = { ...file, referenceSites: file.referenceSites.map(refine) };
+    }
+  }
+  return { ...scopes, referenceSites: Object.freeze(scopes.referenceSites.map(refine)) };
+}
+
 /**
  * Whether an `inherits` site's base was written as a bare name, with no
  * qualifier (`a.b.Base`, `Ns::Base`). Captures that keep only the simple tail
@@ -618,6 +635,29 @@ function preEmitInheritanceEdges(
   return handledSites;
 }
 
+function emitStructuralMethodImplementations(
+  graph: KnowledgeGraph,
+  nodeLookup: ReturnType<typeof buildGraphNodeLookup>,
+  matches: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>> | undefined,
+): void {
+  matches?.forEach((contracts, method) => {
+    const sourceId = resolveDefGraphId(method.filePath, method, nodeLookup);
+    if (!sourceId) return;
+    for (const contract of contracts) {
+      const targetId = resolveDefGraphId(contract.filePath, contract, nodeLookup);
+      if (!targetId) continue;
+      graph.addRelationship({
+        id: generateId('METHOD_IMPLEMENTS', `${sourceId}->${targetId}`),
+        sourceId,
+        targetId,
+        type: 'METHOD_IMPLEMENTS',
+        confidence: EdgeConfidence.methodImplementationMatch,
+        reason: '',
+      });
+    }
+  });
+}
+
 /**
  * Emit language-inferred structural interface implementations before MRO and
  * interface dispatch are built. Languages such as Go do not declare
@@ -685,6 +725,8 @@ function emitDetectedInterfaceImplementations(
     }
   }
 
+  emitStructuralMethodImplementations(graph, nodeLookup, detected.methodImplementations);
+
   // The interfaces this provider could not decide. They mint no edges — they
   // exist so a query can report a lower bound instead of a confident zero
   // (#2873); see `undecided-satisfaction.ts`.
@@ -707,6 +749,7 @@ interface RunScopeResolutionInput {
     readonly indexes: ScopeResolutionIndexes;
     readonly referenceBindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
   }) => void;
+  readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
   readonly graph: KnowledgeGraph;
   /**
    * Semantic model populated by the legacy `parse` phase. Scope-
@@ -1218,7 +1261,7 @@ export function runScopeResolution(
     scopeStorePath !== undefined &&
     input.onResolved === undefined &&
     !parseTruthyEnv(process.env.INGESTION_EMIT_SCOPES);
-  const finalized = finalizeScopeModel(parsedFiles, {
+  const extracted = finalizeScopeModel(parsedFiles, {
     spillableScopeTree: forceScopeSpill || allowPressureSpill,
     moduleExports: provider.moduleExports,
     hooks: {
@@ -1283,6 +1326,7 @@ export function runScopeResolution(
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
   });
+  const finalized = refineImportedReferences(parsedFiles, extracted, provider, getFileContents);
   // Import-visible namespaces are bindings: publish them before the first pass
   // that reads one (inheritance resolution below).
   provider.populateImportNamespaces?.(parsedFiles, finalized);
@@ -1422,6 +1466,7 @@ export function runScopeResolution(
   const sourceResolverForFile = input.sourceResolverForFile;
   const indexes: ScopeResolutionIndexes = {
     ...finalized,
+    namespaceReceiverPaths: provider.namespaceReceiverPaths,
     // Keep all files available through lexical and import bindings. Name-only
     // guesses see the same file universe as the pass's own language.
     nameFallbackFiles:
@@ -1921,6 +1966,7 @@ export function runScopeResolution(
         {
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
+          invocationRejection: provider.invocationRejection,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
@@ -1952,6 +1998,7 @@ export function runScopeResolution(
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
+          onFreeCallSite: input.onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -2146,7 +2193,8 @@ export function runScopeResolution(
         answeredAfterReceiverPass,
       );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+  const nameFallbackDisabled =
+    (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
   const uniqueNameProperties = callableFlowOnly
     ? {
         emitted: 0,

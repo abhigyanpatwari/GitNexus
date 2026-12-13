@@ -1830,6 +1830,9 @@ export const CPP_QUERIES = `
 ; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
 (function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
 
+; Resolve the terminal name from the full qualified declarator, at any depth.
+(function_definition declarator: (qualified_identifier) @name.declarator) @definition.method
+
 ; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
 ; provider's detached-owner hook derives the owner; the capture names the leaf.
 (function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name)))) @definition.method
@@ -1877,6 +1880,14 @@ export const CPP_QUERIES = `
   (function_definition
     declarator: (function_declarator
       declarator: [(field_identifier) (identifier) (operator_name) (destructor_name)] @name)) @definition.method)
+
+; Inline/declared conversion operators (operator double() const { ... } / operator double() const;)
+(field_declaration_list
+  (function_definition
+    declarator: (operator_cast) @name) @definition.method)
+(field_declaration_list
+  (declaration
+    declarator: (operator_cast) @name) @definition.method)
 
 ; Inline class methods returning a pointer type (User* lookup(int id) { ... })
 (field_declaration_list

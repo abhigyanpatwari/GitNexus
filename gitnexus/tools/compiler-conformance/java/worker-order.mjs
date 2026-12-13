@@ -1,3 +1,4 @@
+import { bundledParseWorker } from '../bundled-worker.mjs';
 import { runInSequence } from '../../../test/helpers/run-in-sequence.mjs';
 import { compareCodeUnits } from '../compare.mjs';
 import assert from 'node:assert/strict';
@@ -9,8 +10,6 @@ import { processParsing } from '../../../dist/core/ingestion/parsing-processor.j
 import { createWorkerPool } from '../../../dist/core/ingestion/workers/worker-pool.js';
 import { javaScopeResolver } from '../../../dist/core/ingestion/languages/java/scope-resolver.js';
 import { runScopeResolution } from '../../../dist/core/ingestion/scope-resolution/pipeline/run.js';
-
-const worker = new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url);
 
 export async function checkWorkerOrder(dir, ref, spec) {
   const files = globSync('**/*.java', { cwd: dir })
@@ -31,7 +30,7 @@ export async function checkWorkerOrder(dir, ref, spec) {
     javaScopeResolver.loadResolutionConfig?.('');
     const graph = createKnowledgeGraph();
     const model = createSemanticModel();
-    const pool = createWorkerPool(worker, 1);
+    const pool = createWorkerPool(bundledParseWorker, 1);
     let scopeExamined = false;
     try {
       const data = await processParsing(graph, input, model.symbols, pool);

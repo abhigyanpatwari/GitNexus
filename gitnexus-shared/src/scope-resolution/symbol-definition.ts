@@ -21,8 +21,53 @@ export interface ParameterTypeClass {
   indirection: 'value' | 'lvalue-ref' | 'rvalue-ref' | 'pointer' | 'unknown';
   /** Number of pointer markers when indirection is `pointer`; otherwise 0. */
   pointerDepth: number;
+  /** The provider established that this expression can initialize a null pointer. */
+  nullPointerConstant?: true;
+  /**
+   * The provider could not establish whether this expression is a null pointer
+   * constant, because the implementations of its language disagree. Converting it
+   * to a pointer parameter is then unknown, and any other conversion is unaffected.
+   */
+  maybeNullPointerConstant?: true;
+  /** More precise type identity when the normalized base combines distinct types. */
+  typeIdentity?: string;
+  /** Outer reference on a pointer with its depth and pointee shape preserved. */
+  referenceKind?: 'lvalue-ref' | 'rvalue-ref';
+  /** Qualifier on the outer pointer object, when relevant to binding that object. */
+  pointerCv?: 'none' | 'const' | 'volatile' | 'const volatile';
+  /** Original array type of an argument before conversion to a pointer. */
+  sourceArrayType?: string;
+  /** Kind of a compound indirect type requiring its own identity. */
+  pointeeKind?: 'function' | 'array' | 'member';
   /** Normalized top-level template arguments, when a language preserves them. */
   templateArguments?: string[];
+  /**
+   * Per-level qualifiers of a multi-level pointer, innermost first: index 0 is
+   * the pointed-to base type, the last entry is the level just below the
+   * outermost pointer (the qualifier on the outermost pointer itself is not a
+   * level). A reference to a qualified pointer can preserve a single level
+   * to distinguish its pointee's qualifiers from the pointer's own qualifiers.
+   */
+  cvLevels?: readonly ('none' | 'const' | 'volatile' | 'const volatile')[];
+  /**
+   * Value category of an ARGUMENT expression, for languages that distinguish
+   * them. `rvalue` covers temporaries and expiring values alike, so it does
+   * not say that the object is a temporary. Set on argument classes only, and
+   * only when the producer is certain; absent means unknown and readers must
+   * not guess.
+   */
+  valueCategory?: 'lvalue' | 'rvalue';
+  /**
+   * Set on a PARAMETER class that is a reference to a deduced generic type
+   * (an rvalue reference to a bare generic type parameter, or to an inferred
+   * type): it binds either value category, so a language that restricts what an
+   * rvalue reference may bind must not apply that restriction to it.
+   */
+  forwardingReference?: true;
+  /** On a parameter, its single unconstrained generic type can be deduced from this slot.
+   * On an argument, the unary call supplies a typed expression without explicit type arguments.
+   * Both facts are needed to authorize deduction from this argument alone. */
+  singleArgumentDeduction?: true;
 }
 
 /**

@@ -23,6 +23,7 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 export type ConstraintExpr =
   | { readonly kind: 'atomic'; readonly name: string; readonly args: readonly string[] }
@@ -47,6 +48,102 @@ export interface CppConstraintPayload {
    *  enable_if defaults, requires clause, etc.) are present they are
    *  implicitly conjoined under a top-level `and` node. */
   readonly expr: ConstraintExpr;
+  /** A constructor call may omit a function parameter pack when the remaining
+   * template arguments and constraints do not require independent evidence. */
+  readonly emptyPackNeedsSelection?: boolean;
+  /** The sole supplied argument deduces a by-value type before a trailing pack. */
+  readonly deducedPackSource?: boolean;
+}
+
+/** Accept a qualified type name only when its scope is independent of template arguments. */
+function independentQualifiedType(type: SyntaxNode): boolean {
+  const firstScope = type.childForFieldName('scope');
+  for (let name: SyntaxNode | null = type; name?.type === 'qualified_identifier'; ) {
+    const scope = name.childForFieldName('scope');
+    if (scope && scope.type !== 'namespace_identifier') return false;
+    name = name.childForFieldName('name');
+    if (name?.type === 'type_identifier') break;
+    if (name?.type !== 'qualified_identifier') return false;
+  }
+  if (!firstScope) return true; // Explicit global qualification.
+  for (let owner = type.parent; owner; owner = owner.parent) {
+    if (owner.type !== 'template_declaration') continue;
+    const parameters = owner.childForFieldName('parameters')?.namedChildren ?? [];
+    if (
+      parameters.some((p) => {
+        const id =
+          p.childForFieldName('name') ??
+          p.childForFieldName('declarator') ??
+          p.namedChildren.find((c) => c.type === 'type_identifier');
+        return id?.text === firstScope.text;
+      })
+    )
+      return false;
+  }
+  return true;
+}
+
+function integerDefaultFits(value: SyntaxNode, unsigned: boolean): boolean {
+  let spelling = value.text;
+  if (value.type === 'unary_expression') {
+    const operand = value.childForFieldName('argument');
+    const sign = value.childForFieldName('operator')?.text;
+    if ((sign !== '-' && sign !== '+') || operand?.type !== 'number_literal') return false;
+    spelling = sign + operand.text;
+  } else if (value.type !== 'number_literal') return false;
+  const literal = splitIntegerLiteral(spelling.replace(/^[+-]/, '').replaceAll("'", ''));
+  if (!literal) return false;
+  const magnitude = integerLiteralValue(literal.digits);
+  if (magnitude === undefined) return false;
+  const negative = spelling.startsWith('-');
+  // Negating an unsigned operand can wrap before the template argument conversion.
+  if (negative && /u/i.test(literal.suffix)) return false;
+  const n = negative ? -magnitude : magnitude;
+  return unsigned ? n >= 0n && n <= 4_294_967_295n : n >= -2_147_483_648n && n <= 2_147_483_647n;
+}
+
+/** These defaults need no substitution or deduction from a call argument. */
+function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
+  if (param.type === 'comment') return true;
+  if (param.type === 'variadic_type_parameter_declaration') {
+    return param.firstChild?.type === 'class' || param.firstChild?.type === 'typename';
+  }
+  if (param.type === 'optional_type_parameter_declaration') {
+    const type = param.childForFieldName('default_type');
+    return (
+      type?.type === 'primitive_type' ||
+      type?.type === 'type_identifier' ||
+      (type?.type === 'qualified_identifier' && independentQualifiedType(type))
+    );
+  }
+  if (param.type !== 'optional_parameter_declaration') return false;
+  const type = param.childForFieldName('type')?.text;
+  const value = param.childForFieldName('default_value');
+  if (type === 'bool') return value?.type === 'true' || value?.type === 'false';
+  const unsigned = type === 'unsigned' || type === 'unsigned int';
+  if (!unsigned && type !== 'int') return false;
+  return value !== null && integerDefaultFits(value, unsigned);
+}
+
+/** In Box(T value, Ts... rest), only T is deduced from the one supplied argument.
+ * A dependent pattern such as T* or Box<T> still needs substitution and matching. */
+function deducedPackSource(
+  templateParams: SyntaxNode[],
+  parameters: SyntaxNode,
+): SyntaxNode | undefined {
+  const params = parameters.namedChildren.filter((param) => param.type !== 'comment');
+  if (params.length !== 2 || params[1].type !== 'variadic_parameter_declaration') return;
+  const first = params[0];
+  const type = first.childForFieldName('type');
+  const declarator = first.childForFieldName('declarator');
+  if (type?.type !== 'type_identifier' || (declarator && declarator.type !== 'identifier')) return;
+  return templateParams.find(
+    (param) =>
+      (param.type === 'type_parameter_declaration' ||
+        param.type === 'optional_type_parameter_declaration') &&
+      (param.firstChild?.type === 'class' || param.firstChild?.type === 'typename') &&
+      firstDescendantOfType(param, 'type_identifier')?.text === type.text,
+  );
 }
 
 /**
@@ -69,6 +166,47 @@ export function extractCppTemplateConstraints(
   const paramList = childOfType(templateDecl, 'template_parameter_list');
   if (paramList === null) return undefined;
 
+  const { templateParams, exprs } = templateParameterConstraints(paramList);
+
+  // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
+  // `requires_clause` child of `template_declaration` (sibling of the
+  // template_parameter_list).
+  const requiresClause = childOfType(templateDecl, 'requires_clause');
+  if (requiresClause !== null) {
+    const parsed = parseRequiresClause(requiresClause);
+    if (parsed !== undefined) exprs.push(parsed);
+  }
+
+  if (templateParams.length === 0 && exprs.length === 0) return undefined;
+
+  const paramArgIndex = buildParamArgIndex(templateParams, funcDeclarator);
+  const expr: ConstraintExpr =
+    exprs.length === 0
+      ? { kind: 'unknown' }
+      : exprs.length === 1
+        ? exprs[0]
+        : { kind: 'and', children: exprs };
+
+  const parameters = funcDeclarator?.childForFieldName('parameters');
+  if (parameters?.namedChildren.some((param) => param.type === 'variadic_parameter_declaration')) {
+    const params = paramList.namedChildren;
+    const deduced = deducedPackSource(params, parameters);
+    const acceptsEmptyPack = params.every((p) => p === deduced || acceptsEmptyTemplatePack(p));
+    return {
+      templateParams,
+      paramArgIndex,
+      expr,
+      ...(deduced && { deducedPackSource: true }),
+      emptyPackNeedsSelection:
+        !acceptsEmptyPack ||
+        requiresClause !== null ||
+        (funcDeclarator !== null && childOfType(funcDeclarator, 'requires_clause') !== null),
+    };
+  }
+  return { templateParams, paramArgIndex, expr };
+}
+
+function templateParameterConstraints(paramList: SyntaxNode) {
   const templateParams: string[] = [];
   const exprs: ConstraintExpr[] = [];
 
@@ -100,27 +238,7 @@ export function extractCppTemplateConstraints(
       }
     }
   }
-
-  // F4 — C++20 leading `requires` clause. Tree-sitter-cpp exposes it as a
-  // `requires_clause` child of `template_declaration` (sibling of the
-  // template_parameter_list).
-  const requiresClause = childOfType(templateDecl, 'requires_clause');
-  if (requiresClause !== null) {
-    const parsed = parseRequiresClause(requiresClause);
-    if (parsed !== undefined) exprs.push(parsed);
-  }
-
-  if (templateParams.length === 0 && exprs.length === 0) return undefined;
-
-  const paramArgIndex = buildParamArgIndex(templateParams, funcDeclarator);
-  const expr: ConstraintExpr =
-    exprs.length === 0
-      ? { kind: 'unknown' }
-      : exprs.length === 1
-        ? exprs[0]
-        : { kind: 'and', children: exprs };
-
-  return { templateParams, paramArgIndex, expr };
+  return { templateParams, exprs };
 }
 
 /**

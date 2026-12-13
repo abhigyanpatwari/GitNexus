@@ -573,6 +573,40 @@ int entry() {
     );
   }, 90_000);
 
+  it.each([
+    [
+      'a concrete rvalue-reference declaration is not defined by a forwarding template',
+      'struct T {};\nvoid run(T&&);\n',
+      'template <class T> void run(T&&) {}\n',
+      'void (*cb)(T&&) = run;',
+      'api.hpp',
+    ],
+    [
+      'a forwarding template declaration is defined by the forwarding template',
+      'struct Item {};\ntemplate <class T> void run(T&&);\n',
+      'template <class T> void run(T&&) {}\n',
+      'void (*cb)(Item&&) = run;',
+      'impl.cpp',
+    ],
+  ])(
+    '%s',
+    async (_label, header, implementation, declaration, definingFile) => {
+      // g++ -std=c++20 accepts both programs. In the first one the pointer names the
+      // header's non-template run(T&&), which has no definition in the program.
+      const result = await runSources({
+        'api.hpp': header,
+        'impl.cpp': implementation,
+        'main.cpp': `#include "api.hpp"\nvoid go() {\n  ${declaration}\n  cb({});\n}\n`,
+      });
+
+      const targets = getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'go' && edge.target === 'run')
+        .map((edge) => result.graph.getNode(edge.rel.targetId)?.properties.filePath);
+      expect(targets).toEqual([definingFile]);
+    },
+    90_000,
+  );
+
   it('dispatches C++ member pointers through object/reference and pointer receivers to the virtual override', async () => {
     const result = await runSource(
       'cpp',

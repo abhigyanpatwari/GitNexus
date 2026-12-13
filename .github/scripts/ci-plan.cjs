@@ -19,14 +19,24 @@ const checks = {
 };
 const lanes = Object.keys(checks);
 const providerIds = providers.map(({ id }) => id).join('|');
+// Native product checks live beside each compiler runner and import shared test helpers.
+// The provider pattern also covers compiler-conformance, lang-resolution and cross-file fixtures.
 const conformanceInputs = new RegExp(
-  String.raw`^(src/|tools/compiler-conformance/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
+  String.raw`^(src/|tools/compiler-conformance/|test/helpers/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
 );
 
 function cliLanes(file) {
   const selected = ['quality', 'cli'];
   const install = /^package(?:-lock)?\.json$/.test(file);
-  if (install || conformanceInputs.test(file)) selected.push('conformance');
+  if (
+    install ||
+    conformanceInputs.test(file) ||
+    file === 'test/helpers/resolution-graph.ts' ||
+    file === 'test/helpers/test-db.ts' ||
+    file.startsWith('test/fixtures/cross-file-binding/py-cross-file/')
+  ) {
+    selected.push('conformance');
+  }
   if (
     install ||
     /^(vendor\/|scripts\/|src\/core\/tree-sitter|.*(?:parser-loader|grpc-extractor))/.test(file)

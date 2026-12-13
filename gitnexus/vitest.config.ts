@@ -40,7 +40,6 @@ const LBUG_DB_TESTS = [
   'test/integration/impact-context-integrity.test.ts',
   'test/integration/incremental-worktree-context.test.ts',
   'test/integration/incremental-method-integrity.test.ts',
-  'test/integration/go-incremental-method-owners.test.ts',
   'test/integration/swift-incremental-on-demand.test.ts',
   incrementalFetchRoutesTest,
   'test/integration/fetch-url-base-incremental.test.ts',
@@ -245,6 +244,7 @@ export default defineConfig({
         test: {
           name: 'default',
           sequence: { groupOrder: 3 },
+          // Python resolver projects and their product checks run via test:conformance:python.
           include: ['test/{unit,integration}/**/*.test.ts'],
           exclude: [...LBUG_DB_TESTS, ...CLI_E2E_TESTS],
         },

@@ -51,6 +51,102 @@ for (const [name, grammar, provider] of grammars) {
   describe(`${name} fetch wrapper calls`, () => {
     const { context, extract } = harness(grammar, provider);
 
+    it('decodes platform and property identifiers and static template escapes', () => {
+      const source = 'w\\u0078.re\\u0071uest({ url: `\\x2Fapi`, method: `P\\x55T` });';
+      expect(extract(source)).toMatchObject([
+        { optionsCall: 'platform', fetchURL: '/api', httpMethod: 'PUT' },
+      ]);
+      expect(extract('function f(wx) {' + source + '}')).toMatchObject([
+        { optionsCall: 'wrapper' },
+      ]);
+    });
+
+    it('tracks function properties with the same zero-based owner rows as graph spans', () => {
+      const { context: app } = context(
+        `App({
+        refresh: function () { wx.login({ success() { wx.request({ url: '/get' }); } }); },
+        retry: () => wx.request({ url: '/retry' })
+      });`,
+        'app.js',
+        3,
+      );
+      expect(app.miniProgram()?.appMethods).toEqual([
+        { name: 'refresh', line: 4 },
+        { name: 'retry', line: 5 },
+      ]);
+      expect(app.calls().map(({ ownerLine }) => ownerLine)).toEqual([4, 5]);
+    });
+
+    it('decodes the literal parts of interpolated URLs while preserving substitutions', () => {
+      const source = 'wx.request({url: `\\x2Fapi/${id}\\x2Fdetail`})';
+      expect(extract(source)).toMatchObject([{ fetchURL: '/api/${id}/detail' }]);
+    });
+
+    it('uses the effective URL and verb when later option keys contain escapes', () => {
+      const source = String.raw`wx.request({url:'/old', u\u0072l:'/new', method:'GET', 'meth\x6fd':'POST'})`;
+      expect(extract(source)).toMatchObject([{ fetchURL: '/new', httpMethod: 'POST' }]);
+    });
+
+    it.each([
+      ["{...options, url: options.url, method: 'patch'}", 'PATCH'],
+      ["{url: options.url, method: ''}", ''],
+      ["{method: 'PATCH', ...options, url: options.url}", undefined],
+      ['{url: options.url, method: options.method}', undefined],
+      [String.raw`{url: options.u\u0072l, method: options.m\u0065thod}`, undefined],
+    ])('tracks the last proven verb in %s', (body, method) => {
+      const { root, context: ctx } = context(`function send(options) { wx.request(${body}); }`);
+      const facts = ctx.facts(root.namedChildren[0]);
+      expect(facts?.forwardsOptions).toBe(true);
+      expect(facts?.optionsMethod).toBe(method);
+    });
+
+    it('does not choose one verb for conflicting wrapper sinks', () => {
+      const { root, context: ctx } = context(`function send(options) {
+        wx.request(options);
+        wx.request({url: options.url, method: 'POST'});
+      }`);
+      expect(ctx.facts(root.namedChildren[0])?.forwardsOptions).not.toBe(true);
+    });
+
+    it('decodes escaped request literals and resolves shorthand options by binding', () => {
+      const source = String.raw`
+        const url = '/item\x73';
+        const method = 'P\u004fST';
+        wx.request({ url, method });
+        wx.request({ url: '/second', method: 'P\x55T' });
+      `;
+      expect(extract(source)).toMatchObject([
+        { fetchURL: '/items', httpMethod: 'POST' },
+        { fetchURL: '/second', httpMethod: 'PUT' },
+      ]);
+    });
+
+    it('retains the last method of an App literal and respects later value overrides', () => {
+      const { context: app } = context(
+        `App({
+        refresh() {},
+        reset() {},
+        refresh() {},
+        reset: false
+      })`,
+        'app.js',
+      );
+      expect(app.miniProgram()?.appMethods).toEqual([{ name: 'refresh', line: 3 }]);
+    });
+
+    it.each([
+      'options.url = "/other"',
+      'options["method"] = "POST"',
+      'delete options.url',
+      'Object.assign(options, {url:"/other"})',
+      'const alias = options; alias.url = "/other"',
+    ])('refuses to forward mutated options through %s', (write) => {
+      const { root, context: ctx } = context(
+        `function send(options) { ${write}; wx.request(options); }`,
+      );
+      expect(ctx.facts(root.namedChildren[0])?.forwardsOptions).not.toBe(true);
+    });
+
     it.each([
       {
         shape: 'a parameter-independent refresh alongside a URL fetch',

@@ -204,14 +204,14 @@ function filesByRouteKey(
   // Cache identical request evidence across call sites.
   const routeKeysByUrl = new Map<string, string[] | undefined>();
   for (const call of calls) {
-    const key = mounts
-      ? JSON.stringify({
-          url: call.fetchURL,
-          alias: call.hasOmittedBase,
-          actual: call.mountedFetchURL,
-          method: call.httpMethod,
-        })
-      : call.fetchURL;
+    const key = JSON.stringify({
+      url: call.fetchURL,
+      alias: call.hasOmittedBase,
+      actual: call.mountedFetchURL,
+      method: call.httpMethod,
+      implicit: call.implicitHttpMethod,
+      baseMethod: call.underBase ? call.urlBase?.method : undefined,
+    });
     if (!routeKeysByUrl.has(key)) {
       const normalized = normalizeFetchURL(call.fetchURL);
       routeKeysByUrl.set(
@@ -814,7 +814,10 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           () => sites++,
           based?.underBase ?? '',
         );
-        const httpMethod = call.httpMethod ?? wrappers.methodForCall(call);
+        const httpMethod =
+          call.optionsCall === 'wrapper'
+            ? (wrappers.methodForCall(call) ?? call.httpMethod)
+            : (call.httpMethod ?? wrappers.methodForCall(call));
         for (const { fetchURL, ...reading } of requests)
           allFetchCalls.push({ ...forwardedRequest(call, fetchURL, httpMethod), ...reading });
       }
