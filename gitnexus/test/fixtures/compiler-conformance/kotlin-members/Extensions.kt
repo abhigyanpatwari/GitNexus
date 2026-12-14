@@ -6,3 +6,8 @@ fun Client.process(value: String) = value
 fun String.label() = this
 fun describe() = -1
 fun Client.nested() { process(1); process("implicit"); describe() }
+fun String.implicitLabel() = label()
+class Formatter {
+    fun String.format() = label()
+    fun Int.format() = describe()
+}

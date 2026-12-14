@@ -31,8 +31,9 @@ function select(
   if (candidates.length === 1 && !unresolved) {
     return { kind: 'resolved', definition: candidates[0] };
   }
+  const kind = candidates.length ? 'ambiguous' : 'inapplicable';
   return {
-    kind: unresolved ? 'unknown' : candidates.length ? 'ambiguous' : 'inapplicable',
+    kind: unresolved ? 'unknown' : kind,
     candidateIds: (candidates.length ? candidates : methods).map((def) => def.nodeId),
   };
 }
@@ -63,6 +64,15 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
 
 // Kotlin built-ins often have no source declaration in the workspace.
 // A user class named String must still take the ordinary member path.
+function builtInExtension(type: string, site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  if (!BASIC_TYPES.has(type)) return;
+  const extensions = visibleExtensions(site, site.name, scopes).filter((def) => {
+    const receiver = extensionReceiver(def, scopes);
+    return receiver?.rawName === type && !extensionOwner(receiver, scopes);
+  });
+  if (extensions.length) return select(extensions, site);
+}
+
 export const resolveKotlinExternalMember: NonNullable<
   ScopeResolver['resolveExternalReceiverMember']
 > = (site, scopes) => {
@@ -77,13 +87,8 @@ export const resolveKotlinExternalMember: NonNullable<
       });
   const type = literal ?? binding?.rawName;
   if (!type || !BASIC_TYPES.has(type) || (binding && extensionOwner(binding, scopes))) return;
-  const extensions = visibleExtensions(site, site.name, scopes).filter((def) => {
-    const receiver = extensionReceiver(def, scopes);
-    return receiver?.rawName === type && !extensionOwner(receiver, scopes);
-  });
-  if (!extensions.length) return;
-  const result = select(extensions, site);
-  return result.kind === 'resolved' ? result.definition : undefined;
+  const result = builtInExtension(type, site, scopes);
+  return result?.kind === 'resolved' ? result.definition : undefined;
 };
 
 // Applicable members win over extensions. Resolve the declared receiver
@@ -112,14 +117,15 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     return;
   }
   if (model.fields.lookupAllByOwner(owner.nodeId, name).length) return;
-  for (const id of scopes.methodDispatch.mroFor(owner.nodeId)) {
-    if (id === owner.nodeId) continue;
-    if (
-      model.methods.lookupAllByOwner(id, name).length ||
-      model.fields.lookupAllByOwner(id, name).length
-    )
-      return;
-  }
+  const inherited = scopes.methodDispatch
+    .mroFor(owner.nodeId)
+    .some(
+      (id) =>
+        id !== owner.nodeId &&
+        (model.methods.lookupAllByOwner(id, name).length ||
+          model.fields.lookupAllByOwner(id, name).length),
+    );
+  if (inherited) return;
   const extensions = visibleExtensions(site, name, scopes).filter((def) => {
     if (exclude?.(def)) return false;
     const receiver = extensionReceiver(def, scopes);
@@ -147,6 +153,8 @@ const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedC
   } else if (parent?.kind !== 'Module') return;
   const owner = extensionOwner(receiver, scopes);
   if (owner) return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+  const result = builtInExtension(receiver.rawName, site, scopes);
+  if (result?.kind !== 'inapplicable') return result;
 };
 
 // All files in a package contribute to the same overload set. A mismatch

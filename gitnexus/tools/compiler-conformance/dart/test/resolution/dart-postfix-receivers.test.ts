@@ -32,6 +32,7 @@ void nested(List<List<User>> users) { users[0][1].save(); }
 void throughField(Holder h) { h.repo!.users[0].save(); }
 class Holder { Repo? repo; }
 void wrongType(List<User> users, String key) { users[key].save(); }
+void numericIndex(List<User> users, num key) { users[key].save(); }
 void noIndex(List<User> users) { users.save(); }
 void unknown(List<dynamic> users) { users[0].save(); }
 void wrongTypeArg(Repo r) { r.fetch().save(); }
@@ -75,6 +76,7 @@ describe('Dart typed postfix receivers', () => {
     'badBool',
     'badNull',
     'wrongType',
+    'numericIndex',
     'noIndex',
     'unknown',
     'wrongTypeArg',
@@ -110,6 +112,30 @@ describe('Dart typed postfix receivers', () => {
       ['Function:app.dart:run -> Method:users.dart:User.save#0'],
     );
   }, 120_000);
+});
+
+describe('a prefixed Dart List', () => {
+  const run = useFixture('dart-prefixed-list', {
+    'types.dart': 'class User { void save() {} }',
+    'other.dart': 'class List<T> { String operator [](int i) => ""; }',
+    'app.dart': `import 'dart:core' as sdk show List;
+import 'dart:core' as filtered hide List;
+import 'dart:core' as different show Map;
+import 'types.dart' as data;
+import 'other.dart' as other;
+class User { void save() {} }
+void qualified(sdk.List<data.User> users) { users[0].save(); }
+void custom(other.List<User> users) { users[0].save(); }
+void hidden(filtered.List<User> users) { users[0].save(); }
+void excluded(different.List<User> users) { users[0].save(); }
+`,
+  });
+
+  it('requires a core library import and preserves the element qualifier', () => {
+    expect(getRelationships(run(), 'CALLS').map(({ rel }) => rel.targetId)).toEqual([
+      'Method:types.dart:User.save#0',
+    ]);
+  });
 });
 
 describe('a local class named List', () => {

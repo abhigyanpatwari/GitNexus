@@ -1,3 +1,5 @@
+import 'dart:core';
+import 'dart:core' as sdk show List;
 import 'models.dart';
 
 void plain(Service svc) {
@@ -17,6 +19,10 @@ void typed(Service svc) {
 }
 
 void indexed(List<User> repos) {
+  repos[0].save();
+}
+
+void qualified(sdk.List<User> repos) {
   repos[0].save();
 }
 

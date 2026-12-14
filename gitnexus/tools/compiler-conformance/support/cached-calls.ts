@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runtimeParseIdentity } from '../bundled-worker.mjs';
+import { compareCodeUnits } from '../compare.mjs';
 import { runPipelineFromRepo, writeFixtureRepo, type PipelineResult } from './fixtures.js';
 import { loadParseCache, saveParseCache } from '../../../dist/storage/parse-cache.js';
 import {
@@ -14,7 +15,7 @@ function calls({ graph }: PipelineResult) {
   return Array.from(
     graph.iterRelationshipsByType('CALLS'),
     (edge) => edge.sourceId + ' -> ' + edge.targetId,
-  ).sort();
+  ).sort(compareCodeUnits);
 }
 
 /** Exercise worker serialization and durable scope replay on the same sources. */
@@ -32,7 +33,7 @@ export async function assertCachedCalls(files: Record<string, string>, expected:
       parseCache: cache,
     });
     assert.equal(cold.usedWorkerPool, true);
-    assert.deepEqual(calls(cold), [...expected].sort());
+    assert.deepEqual(calls(cold), [...expected].sort(compareCodeUnits));
     const keys = await saveParseCache(storage, cache);
     await pruneAndSaveDurableParsedFileStore(
       getDurableParsedFileDir(storage),

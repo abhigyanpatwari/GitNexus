@@ -22,3 +22,7 @@ fun send(sink: Sink, value: Long) {
 fun intVariable(n: Int) = choose(n)
 fun split(value: Int) = 2
 fun splitCall() { split(1L); split(1) }
+fun subject() = when (val width = 5L) {
+    5L -> choose(width)
+    else -> 0
+}

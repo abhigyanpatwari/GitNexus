@@ -16,6 +16,8 @@ import {
   persistParsedFileChunk,
 } from '../../../../../dist/storage/parsedfile-store.js';
 
+const { it } = matrixApi;
+
 const cases: readonly IndexCase[] = [
   {
     language: SupportedLanguages.Kotlin,
@@ -184,7 +186,7 @@ registerCollectionCases(
     ...matrixApi,
     register({ title, run, skip }) {
       if (skip) throw new Error('Kotlin grammar unavailable');
-      matrixApi.it(title, run);
+      it(title, run);
     },
   },
   cases,

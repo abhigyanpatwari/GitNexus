@@ -45,6 +45,34 @@ function objectiveCReport(reporter, { root, files, names }) {
     files.map((file) => [file, sourcePositions(readFileSync(path.join(root, file)))]),
   );
   const output = execFileSync(reporter, units, { cwd: root, encoding: 'utf8', timeout: 60_000 });
+  const { symbols, declarations, messages, errors } = parseClangOutput(output, positions, names);
+  const calls = [];
+  const rejected = [];
+  for (const { file, offset, start, end, finish, name, id, owner } of messages) {
+    const site = { file, start, end, name };
+    const diagnostics = errors.filter((e) => e.file === file);
+    // Recovery can supply an unrelated method even when Clang diagnoses the receiver.
+    if (diagnostics.some((e) => offset <= e.offset && e.offset < finish)) {
+      diagnosticForCall(diagnostics, offset, finish, file + ':' + start);
+      rejected.push({ ...site, status: 'rejected' });
+    } else {
+      calls.push({ ...site, id, from: symbols.get(owner)?.at });
+    }
+  }
+  assert.ok(
+    errors.every((error) => error.used),
+    'Unexpected compiler error: ' + JSON.stringify(errors),
+  );
+  const report = compilerReport('Clang', symbols, calls);
+  return {
+    ...report,
+    declarations,
+    sites: [...report.sites, ...rejected],
+    diagnostics: errors.map((e) => e.reason),
+  };
+}
+
+function parseClangOutput(output, positions, names) {
   const symbols = new Map();
   const declarations = [];
   const messages = [];
@@ -80,31 +108,7 @@ function objectiveCReport(reporter, { root, files, names }) {
         });
     }
   }
-  const calls = [];
-  const rejected = [];
-  for (const { file, offset, start, end, finish, name, id, owner } of messages) {
-    const site = { file, start, end, name };
-    const diagnostics = errors.filter((e) => e.file === file);
-    // Recovery may supply an unrelated method with the same selector even
-    // when Clang diagnoses the receiver. Never use that as a positive target.
-    if (diagnostics.some((e) => offset <= e.offset && e.offset < finish)) {
-      diagnosticForCall(diagnostics, offset, finish, file + ':' + start);
-      rejected.push({ ...site, status: 'rejected' });
-    } else {
-      calls.push({ ...site, id, from: symbols.get(owner)?.at });
-    }
-  }
-  assert.ok(
-    errors.every((error) => error.used),
-    'Unexpected compiler error: ' + JSON.stringify(errors),
-  );
-  const report = compilerReport('Clang', symbols, calls);
-  return {
-    ...report,
-    declarations,
-    sites: [...report.sites, ...rejected],
-    diagnostics: errors.map((e) => e.reason),
-  };
+  return { symbols, declarations, messages, errors };
 }
 
 const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-objc-'));

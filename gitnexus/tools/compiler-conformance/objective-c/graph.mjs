@@ -45,9 +45,7 @@ function location(def) {
   return def.filePath + '#' + startLine + ':' + startCol;
 }
 
-export async function objectiveCGraphReport(root, names, files) {
-  const { graph } = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
-  const { parsed, bindings } = await messageBindings(root, files);
+function methodLocations(graph, parsed, names) {
   const methods = parsed.flatMap((file) => file.localDefs.filter((def) => def.type === 'Method'));
   const family = new Map(methods.map((def) => [def.nodeId, def.qualifiedName]));
   const canonical = new Map();
@@ -66,6 +64,10 @@ export async function objectiveCGraphReport(root, names, files) {
       for (const def of group) declarations.push({ name, at: location(def) });
     }
   }
+  return { canonical, declarations, family };
+}
+
+function messageSites(parsed, names, bindings, family, canonical) {
   const sites = [];
   for (const file of parsed) {
     for (const [site] of objectiveCRenameEvidence(file).messages) {
@@ -92,6 +94,14 @@ export async function objectiveCGraphReport(root, names, files) {
       }
     }
   }
+  return sites;
+}
+
+export async function objectiveCGraphReport(root, names, files) {
+  const { graph } = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+  const { parsed, bindings } = await messageBindings(root, files);
+  const { canonical, declarations, family } = methodLocations(graph, parsed, names);
+  const sites = messageSites(parsed, names, bindings, family, canonical);
   const edges = [];
   for (const edge of graph.iterRelationshipsByType('CALLS')) {
     const caller = graph.getNode(edge.sourceId);

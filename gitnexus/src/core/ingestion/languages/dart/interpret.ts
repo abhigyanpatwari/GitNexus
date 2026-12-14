@@ -129,7 +129,7 @@ export function dartElementTypeOf(
   if (via.kind === 'await') return dartAwaitedType(containerType);
   if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
   if (via.hasDeclaration?.('List')) return;
-  if (via.operand && ['String', 'double', 'bool', 'Null'].includes(via.operand.value)) {
+  if (via.operand && ['String', 'num', 'double', 'bool', 'Null'].includes(via.operand.value)) {
     return via.rejectOperand?.();
   }
   const element = /^List<(.+)>\??$/.exec(containerType)?.[1]?.replace(/\?$/, '');

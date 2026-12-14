@@ -2,14 +2,14 @@
   {
     "project": "kotlin-members",
     "families": ["open", "make", "describe", "process", "label"],
-    "sites": 19,
-    "edges": 18
+    "sites": 22,
+    "edges": 21
   },
   {
     "project": "kotlin-overloads",
     "families": ["choose", "helper", "intPath", "longPath", "emit", "split"],
-    "sites": 17,
-    "edges": 13
+    "sites": 18,
+    "edges": 14
   },
   {
     "project": "kotlin-rejected",

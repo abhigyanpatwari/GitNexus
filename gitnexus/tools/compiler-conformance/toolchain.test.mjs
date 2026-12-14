@@ -44,8 +44,11 @@ test('uses only the JDK selected by JAVA_HOME', (t) => {
 });
 
 test('selects Kotlin and Dart independently from an external toolchain directory', (t) => {
-  for (const driver of ['kotlinc', 'dart']) {
-    const name = process.platform === 'win32' ? driver + '.exe' : driver;
+  for (const [driver, windows] of [
+    ['kotlinc', 'kotlinc.bat'],
+    ['dart', 'dart.exe'],
+  ]) {
+    const name = process.platform === 'win32' ? windows : driver;
     const { bin } = install(t, name);
     assert.equal(compilerPath(driver, { PATH: bin }), join(bin, name));
     assert.throws(() => compilerPath(driver, { PATH: '.' }), /No executable/);

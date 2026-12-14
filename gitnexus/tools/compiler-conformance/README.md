@@ -70,7 +70,7 @@ All twelve providers and their controls use [toolchain.mjs](toolchain.mjs). The 
 | C and C++ | `clang`, `clang++` and `g++` on `PATH` |
 | C# | `GITNEXUS_CONFORMANCE_DOTNET` or `dotnet` |
 | Swift | `GITNEXUS_CONFORMANCE_SWIFTC` or `swiftc` |
-| Kotlin | `kotlinc` 2.2.21 on `PATH`, with `JAVA_HOME` pointing to JDK 21 |
+| Kotlin | Standalone `kotlinc` 2.2.21 (`kotlinc.bat` on Windows) on `PATH`, with `JAVA_HOME` pointing to JDK 21 |
 | Dart | Dart SDK 3.10.7 on `PATH`. The reporter locks `analyzer` to 8.4.1. |
 | Objective-C | `clang` on `PATH` and the matching libclang headers and library under the same LLVM prefix |
 

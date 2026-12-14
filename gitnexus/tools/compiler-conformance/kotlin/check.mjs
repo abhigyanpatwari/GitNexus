@@ -9,24 +9,20 @@ import { checkProjects, readProjects } from '../native/projects.mjs';
 import { compilerReport } from '../native/report.mjs';
 import { compilerPath } from '../toolchain.mjs';
 
-const kotlinc = compilerPath('kotlinc');
-
 function buildReporter(cwd) {
+  // Locate the standalone distribution by its launcher. Invoke K2 directly
+  // with JDK 21 so Windows never needs a shell to execute kotlinc.bat.
+  const kotlinc = compilerPath('kotlinc');
   const home = path.resolve(path.dirname(realpathSync(kotlinc)), '..');
+  const java = compilerPath('java');
+  const jar = path.join(home, 'lib/kotlin-compiler.jar');
+  const k2 = ['-Dkotlin.home=' + home, '-cp', jar, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'];
   const plugin = path.join(cwd, 'plugin');
   const source = fileURLToPath(new URL('./Reporter.kt', import.meta.url));
-  execFileSync(
-    kotlinc,
-    [
-      '-Xcontext-parameters',
-      '-cp',
-      path.join(home, 'lib/kotlin-compiler.jar'),
-      source,
-      '-d',
-      plugin,
-    ],
-    { cwd, timeout: 120_000 },
-  );
+  execFileSync(java, [...k2, '-Xcontext-parameters', '-cp', jar, source, '-d', plugin], {
+    cwd,
+    timeout: 120_000,
+  });
   const services = path.join(plugin, 'META-INF/services');
   mkdirSync(services, { recursive: true });
   writeFileSync(
@@ -35,8 +31,9 @@ function buildReporter(cwd) {
   );
   return (project) => {
     const result = spawnSync(
-      kotlinc,
+      java,
       [
+        ...k2,
         '-Xrender-internal-diagnostic-names',
         '-Xplugin=' + plugin,
         '-d',

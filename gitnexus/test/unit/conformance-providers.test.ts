@@ -75,6 +75,7 @@ it('runs each compiler once and selects its own SDK', () => {
   expect(java?.with?.['java-version']).toBe('21');
   for (const id of ['kotlin', 'dart']) {
     const sdk = conformance.steps.find((step) => step.if === `matrix.provider == '${id}'`);
+    expect(sdk?.run).toContain('curl --proto "=https"');
     expect(sdk?.run).toMatch(/[0-9a-f]{64}/);
     expect(sdk?.run).toContain('sha256sum --check');
     expect(sdk?.run).toContain('GITHUB_PATH');

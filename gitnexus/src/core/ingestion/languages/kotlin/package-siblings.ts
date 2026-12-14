@@ -7,8 +7,10 @@ import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
 function moduleDirectory(file: string): string {
   const normalized = file.replaceAll('\\', '/');
-  const root = /^(?:(.*)\/)?src\/[^/]+\/(?:kotlin|java)\//.exec(normalized);
-  return root ? (root[1] ?? '') : normalized.slice(0, normalized.lastIndexOf('/') + 1);
+  // Treat standalone sources as one compilation. A directory below a
+  // module's src/ tree does not introduce another visibility boundary.
+  const root = normalized.lastIndexOf('/src/');
+  return root < 0 ? '' : normalized.slice(0, root);
 }
 
 const kotlinPackageSiblingVisibility = createJvmPackageSiblingVisibility({

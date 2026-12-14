@@ -67,6 +67,10 @@ const CALLERS = `package fx
 
 fun callParam(log: LogA) = S.p(log)
 
+class Secondary {
+    constructor(n: Int) { Width.t(n) }
+}
+
 fun callLocal(): Int {
     val items: ListB = ListB()
     return S.p(items)
@@ -110,6 +114,10 @@ fun callLoopComponent(n: Int, pairs: List<Pair<Long, Long>>): Int {
 }
 fun callWhenSubject(n: Int) = when (val n = 5L) {
     5L -> Width.t(n)
+    else -> 0
+}
+fun callUnknownSubject(n: Int) = when (val n = make()) {
+    is LogA -> Smart.s(n)
     else -> 0
 }
 // The subject is not in scope in its own initializer. A component
@@ -170,7 +178,9 @@ const ROWS: readonly Row[] = [
   { source: 'callIntVariable', member: 'w', targets: [] },
   { source: 'callDestructured', member: 't', targets: [] },
   { source: 'callLoopComponent', member: 't', targets: [] },
-  { source: 'callWhenSubject', member: 't', targets: [] },
+  { source: 'constructor', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'callWhenSubject', member: 't', targets: ['Method:Targets.kt:Width.t#1~Long'] },
+  { source: 'callUnknownSubject', member: 's', targets: [] },
   { source: 'callWhenInitializer', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callOuterLambda', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callVararg', member: 'size', targets: [] },

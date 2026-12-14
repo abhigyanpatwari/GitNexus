@@ -61,7 +61,7 @@ jobs:
         if: matrix.provider == 'kotlin'
         working-directory: ${{ runner.temp }}
         run: |
-          curl --fail --silent --show-error --location --retry 3 -o kotlin.zip \
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o kotlin.zip \
             https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip
           echo 'a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714  kotlin.zip' | sha256sum --check -
           unzip -q kotlin.zip
@@ -70,7 +70,7 @@ jobs:
         if: matrix.provider == 'dart'
         working-directory: ${{ runner.temp }}
         run: |
-          curl --fail --silent --show-error --location --retry 3 -o dart.zip \
+          curl --proto "=https" --fail --silent --show-error --location --retry 3 -o dart.zip \
             https://storage.googleapis.com/dart-archive/channels/stable/release/3.10.7/sdk/dartsdk-linux-x64-release.zip
           echo '8a4eeacf4d7690e03389d6328241bc69a1b61cb980f23d50f62ebacb5920ec74  dart.zip' | sha256sum --check -
           unzip -q dart.zip

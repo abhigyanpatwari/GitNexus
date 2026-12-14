@@ -18,7 +18,12 @@
  * which descend the `method_signature`/`declaration` wrapper internally.
  */
 
-import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  findChild,
+  nodeToCapture,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import type { CaptureMatch } from 'gitnexus-shared';
 import { dartUsesWildcardVariables } from './language-version.js';
 import {
@@ -108,6 +113,43 @@ export function synthesizeDartSignatureBindings(
   return out;
 }
 
+// A project class named List can have a different operator []. Check the
+// imports once per tree, and only if a qualified List parameter needs them.
+const coreLists = new WeakMap<object, ReadonlySet<string>>();
+
+function importsCoreList(owner: SyntaxNode, prefix: string): boolean {
+  const cached = coreLists.get(owner.tree);
+  if (cached) return cached.has(prefix);
+  const prefixes = new Set<string>();
+  for (const directive of owner.tree.rootNode.namedChildren) {
+    if (directive.type !== 'import_or_export') continue;
+    const library = findChild(directive, 'library_import');
+    const spec = library && findChild(library, 'import_specification');
+    if (!spec) continue;
+    const uri = findChild(spec, 'configurable_uri')?.text;
+    if (uri !== "'dart:core'" && uri !== '"dart:core"') continue;
+    const alias = findChild(spec, 'identifier');
+    if (alias && spec.namedChildren.every(exposesList)) prefixes.add(alias.text);
+  }
+  coreLists.set(owner.tree, prefixes);
+  return prefixes.has(prefix);
+}
+
+function exposesList(part: SyntaxNode): boolean {
+  if (part.type !== 'combinator') return true;
+  const listed = part.namedChildren.some((id) => id.text === 'List');
+  return part.child(0)?.type === 'show' ? listed : !listed;
+}
+
+function parameterSpelling(owner: SyntaxNode, type: string, generic: string | null | undefined) {
+  if (!generic) return type;
+  if (type === 'List') return generic;
+  if (!type.endsWith('.List')) return type;
+  const prefix = type.slice(0, type.indexOf('.'));
+  if (importsCoreList(owner, prefix)) return generic.slice(prefix.length + 1);
+  return type;
+}
+
 /**
  * Parameter-type bindings for a declaration, closure or local function (DART-11).
  *
@@ -157,7 +199,7 @@ export function synthesizeDartParameterBindings(
         bodyNode,
         '@type-binding.parameter',
         p.name,
-        p.type === 'List' ? (p.nullableHeritageType ?? p.type) : p.type,
+        parameterSpelling(paramOwner, p.type, p.nullableHeritageType),
       ),
     );
   }

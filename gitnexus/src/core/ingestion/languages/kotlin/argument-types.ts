@@ -73,7 +73,6 @@ const STOP_TYPES: ReadonlySet<string> = new Set([
   'object_declaration',
   'companion_object',
   'source_file',
-  'secondary_constructor',
   'anonymous_initializer',
 ]);
 
@@ -109,27 +108,18 @@ function declaredIn(
     case 'function_declaration':
     case 'anonymous_function':
       return parameterType(node, name);
+    case 'secondary_constructor':
+      return parameterType(node, name) ?? '';
     case 'lambda_literal':
       return lambdaParameterType(node, name);
     case 'statements': {
       const local = blockLocals(node).get(name);
       return local !== undefined && local.end <= at ? local.type : undefined;
     }
-    case 'for_statement': {
-      // The loop variable is in scope in the body, not the iterated expression.
-      if (use.type !== 'control_structure_body') return undefined;
-      const pattern = node.namedChildren.find((c) => c?.type === 'multi_variable_declaration');
-      if (pattern) return componentNames(pattern).includes(name) ? '' : undefined;
-      const variable = node.namedChildren.find((c) => c?.type === 'variable_declaration');
-      return variable !== undefined && variableName(variable) === name
-        ? variableTypeSpelling(typeChild(variable))
-        : undefined;
-    }
-    case 'when_expression': {
-      if (use.type !== 'when_entry') return undefined;
-      const subject = node.namedChildren.find((c) => c?.type === 'when_subject');
-      return subject && componentNames(subject).includes(name) ? '' : undefined;
-    }
+    case 'for_statement':
+      return use.type === 'control_structure_body' ? loopVariableType(node, name) : undefined;
+    case 'when_expression':
+      return use.type === 'when_entry' ? whenSubjectType(node, name) : undefined;
     case 'catch_block': {
       if (use.type !== 'statements') return undefined;
       const caught = node.namedChildren.find((c) => c?.type === 'simple_identifier');
@@ -138,6 +128,24 @@ function declaredIn(
     default:
       return undefined;
   }
+}
+
+function loopVariableType(loop: SyntaxNode, name: string): string | undefined {
+  const pattern = loop.namedChildren.find((c) => c?.type === 'multi_variable_declaration');
+  if (pattern) return componentNames(pattern).includes(name) ? '' : undefined;
+  const variable = loop.namedChildren.find((c) => c?.type === 'variable_declaration');
+  return variable && variableName(variable) === name
+    ? variableTypeSpelling(typeChild(variable))
+    : undefined;
+}
+
+function whenSubjectType(expression: SyntaxNode, name: string): string | undefined {
+  const subject = expression.namedChildren.find((c) => c?.type === 'when_subject');
+  const variable = subject?.namedChildren.find((c) => c?.type === 'variable_declaration');
+  if (!subject || !variable || variableName(variable) !== name) return undefined;
+  // An 'is' branch can narrow the subject below its initial type.
+  if (expression.descendantsOfType('type_test').length) return '';
+  return localType(subject, variable);
 }
 
 function parameterType(fn: SyntaxNode, name: string): string | undefined {
@@ -176,7 +184,7 @@ function variableName(variable: SyntaxNode): string | undefined {
   return variable.namedChildren.find((c) => c?.type === 'simple_identifier')?.text;
 }
 
-/** A component or when subject can shadow a typed binding without supplying a type. */
+/** A destructured component shadows an outer binding without supplying a type. */
 function componentNames(pattern: SyntaxNode): string[] {
   const names: string[] = [];
   for (const child of pattern.namedChildren) {
@@ -220,16 +228,13 @@ function blockLocals(block: SyntaxNode): ReadonlyMap<string, BlockLocal> {
         (c) => c?.type === 'variable_declaration' || c?.type === 'multi_variable_declaration',
       );
       if (!variable) continue;
-      if (variable.type === 'multi_variable_declaration') {
-        for (const name of componentNames(variable)) {
-          if (!locals.has(name)) locals.set(name, { end: statement.endIndex, type: '' });
-        }
-        continue;
+      const multi = variable.type === 'multi_variable_declaration';
+      const names = multi ? componentNames(variable) : [variableName(variable)];
+      for (const name of names) {
+        if (name === undefined || locals.has(name)) continue;
+        const type = multi ? '' : localType(statement, variable);
+        locals.set(name, { end: statement.endIndex, type });
       }
-      const name = variableName(variable);
-      // A block cannot redeclare a local, so the first declaration is the one.
-      if (name === undefined || locals.has(name)) continue;
-      locals.set(name, { end: statement.endIndex, type: localType(statement, variable) });
     }
     return locals;
   });

@@ -21,6 +21,12 @@ fun render(x: Int, y: Int) = helperTwo()
 fun render(x: String) = 3
 private fun hidden() = 4
 fun String.stringOnly() = this
+fun String.stringCaller() = stringOnly()
+fun Int.wrongCaller() = stringOnly()
+class Formatter {
+    fun String.format() = helperOne()
+    fun Int.format() = helperTwo()
+}
 class Nested {
     fun member() = 5
 }
@@ -67,6 +73,19 @@ fun shadowed(): Int {
     ]);
   });
 
+  it('uses the implicit built-in receiver only for applicable extensions', () => {
+    expect(callsFrom(targets + 'stringCaller#0~receiver:String')).toEqual([
+      targets + 'stringOnly#0~receiver:String',
+    ]);
+    expect(callsFrom(targets + 'wrongCaller#0~receiver:Int')).toEqual([]);
+  });
+
+  it('keeps member extensions distinct even with zero value parameters', () => {
+    const prefix = 'Method:src/main/kotlin/api/Targets.kt:Formatter.format#0~receiver:';
+    expect(callsFrom(prefix + 'String')).toEqual([targets + 'helperOne#0']);
+    expect(callsFrom(prefix + 'Int')).toEqual([targets + 'helperTwo#0']);
+  });
+
   it('replays typed sibling overloads and private visibility from disk', async () => {
     await assertCachedCalls(
       {
@@ -92,6 +111,21 @@ fun invalid() { 5.slug(); slug() }
 
   it('keeps a local declaration ahead of its package sibling', () => {
     expect(callsFrom(caller + 'shadowed#0')).toEqual([caller + 'shadowed.helperOne@4:4#0']);
+  });
+});
+
+describe('Kotlin custom source directories', () => {
+  const result = useFixture('kotlin-custom-layout', {
+    'library/definitions/Api.kt': 'package fx\ninternal fun shared() = 1\n',
+    'library/consumers/Use.kt': 'package fx\nfun use() = shared()\n',
+    'src/modules/one/src/custom/Api.kt': 'package fx\ninternal fun confined() = 1\n',
+    'src/modules/two/src/custom/Use.kt': 'package fx\nfun foreign() = confined()\n',
+  });
+
+  it('does not turn every source directory into a separate module', () => {
+    expect(getRelationships(result(), 'CALLS').map(({ rel }) => rel.targetId)).toEqual([
+      'Function:library/definitions/Api.kt:shared#0',
+    ]);
   });
 });
 
