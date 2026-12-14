@@ -5,6 +5,7 @@ import {
   type ParsedFile,
   type ReferenceSite,
   type SymbolDefinition,
+  type TypeRef,
 } from 'gitnexus-shared';
 import type { RenameOccurrence, RenameProvider, RenameSource } from '../../rename-provider.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
@@ -42,6 +43,13 @@ function insensitiveDefinition(definition: SymbolDefinition): boolean {
   );
 }
 
+function canonicalType(type: TypeRef): TypeRef {
+  return {
+    ...type,
+    rawName: type.rawName.startsWith('$') ? type.rawName : type.rawName.toLowerCase(),
+  };
+}
+
 function canonicalBindings(parsed: ParsedFile): ParsedFile {
   return {
     ...parsed,
@@ -56,14 +64,23 @@ function canonicalBindings(parsed: ParsedFile): ParsedFile {
         ...scope,
         bindings,
         typeBindings: new Map(
-          [...scope.typeBindings].map(([name, type]) => [
-            name,
-            {
-              ...type,
-              rawName: type.rawName.startsWith('$') ? type.rawName : type.rawName.toLowerCase(),
-            },
-          ]),
+          [...scope.typeBindings].map(([name, type]) => [name, canonicalType(type)]),
         ),
+        // A local that reuses a parameter name types its receivers here (#4483).
+        ...(scope.typeBindingTakeovers
+          ? {
+              typeBindingTakeovers: new Map(
+                [...scope.typeBindingTakeovers].map(([name, takeovers]) => [
+                  name,
+                  takeovers.map((takeover) =>
+                    takeover.type === undefined
+                      ? takeover
+                      : { ...takeover, type: canonicalType(takeover.type) },
+                  ),
+                ]),
+              ),
+            }
+          : {}),
       };
     }),
     parsedImports: parsed.parsedImports.map((entry) =>

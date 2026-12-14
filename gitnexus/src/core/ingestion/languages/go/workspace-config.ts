@@ -31,6 +31,7 @@ import path from 'node:path';
 import { walkRepositoryPaths } from '../../filesystem-walker.js';
 import { isAbsoluteZigDepPath, normalizeZigDepPath } from '../../language-config.js';
 import { getMaxFileSizeBytes } from '../../utils/max-file-size.js';
+import { captureGoPathVendors } from './gopath-vendor.js';
 
 /** One `go.mod`: the module path it declares and its repo-relative directory. */
 export interface GoModule {
@@ -53,6 +54,8 @@ export interface GoWorkspaceConfig {
   readonly modules: readonly GoModule[];
   /** Sorted by `dir`. */
   readonly workFiles: readonly GoWorkFile[];
+  /** Packages omitted from the source scan which take precedence in GOPATH. */
+  readonly omittedVendorPackages?: readonly string[];
 }
 
 /**
@@ -192,9 +195,8 @@ async function readGoManifest(absolute: string, maxBytes: number): Promise<strin
 }
 
 /**
- * Capture every `go.mod` / `go.work` among the scan's paths. Null when the
- * repository declares no module: every import then takes the GOPATH match, as
- * it did with no root `go.mod`.
+ * Capture Go manifests and any excluded GOPATH vendor packages that would
+ * shadow an indexed import target. An empty workspace needs no config.
  *
  * A manifest {@link readGoManifest} declines, or a `go.mod` that declares no
  * `module`, is treated as absent: its files fall to the enclosing module, or
@@ -237,10 +239,19 @@ export async function captureGoWorkspaceConfig(
     }
     workFiles.push({ dir, use: use.sort() });
   });
-  if (modules.length === 0) return null;
+  const omittedVendorPackages = await captureGoPathVendors(
+    repoPath,
+    filePaths,
+    modules.map((mod) => mod.dir),
+  );
+  if (modules.length === 0 && omittedVendorPackages.length === 0) return null;
   // Sorted, so the value is a function of the tree and not of listing order:
   // rename compares a refreshed config against its preview's by value.
-  return { modules: modules.sort(byDir), workFiles: workFiles.sort(byDir) };
+  return {
+    modules: modules.sort(byDir),
+    workFiles: workFiles.sort(byDir),
+    ...(omittedVendorPackages.length > 0 ? { omittedVendorPackages } : {}),
+  };
 }
 
 /** Standalone callers (rename refresh) scan with the walker the pipeline uses,

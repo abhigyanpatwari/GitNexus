@@ -16,9 +16,18 @@ public class Holder {
     public int RowRead(ReadOnlySpan<User> a) { Func<int> run = () => a[0].Marker; return run(); }
     public int RowSibling(Span<User> a) { Func<int> other = () => { User[] a = new User[1]; return 0; }; Func<int> run = () => a[0].Save(); return run(); }
     public int RowParameter(Span<User> a, User[] items) { Func<User[], int> run = a => a[0].Save(); return run(items); }
+    public int RowOther(Span<User> a, Other[] items) { Func<Other[], int> run = a => a[0].Save(); return run(items); }
+    public int RowSecond(Span<User> a, Other[] items) { System.Func<int, Other[], int> run = (i, a) => a[i].Save(); return run(0, items); }
+    public void RowAction(Span<User> a, Other[] items) { Action<Other[]> run = a => a[0].Save(); run(items); }
     public int RowDirect(Span<User> a) => a[0].Save();
     public int RowInner(User[] xs) { Func<int> run = () => { Span<User> a = xs; return a[0].Save(); }; return run(); }
     public int RowArray(User[] a) { Func<int> run = () => a[0].Save(); return run(); }
+}
+namespace CustomDelegate {
+    public delegate TResult Func<T, TResult>(Other[] rows);
+    public class Calls {
+        public int RowCustom(Span<User> a, Other[] items) { Func<User[], int> run = a => a[0].Save(); return run(items); }
+    }
 }
 `;
 const fixture = useFixture(
@@ -58,6 +67,22 @@ it('separates a captured ref-like parameter from a span created inside a closure
       getRelationships(g, 'CALLS').some((e) => e.source === name && e.target === 'Save'),
       name,
     ).toBe(true);
+});
+
+it.each(['RowParameter', 'RowOther', 'RowSecond', 'RowAction'])(
+  'binds %s to the delegate input',
+  (caller) => {
+    const owner = caller === 'RowParameter' ? 'User' : 'Other';
+    const targets = getRelationships(fixture(), 'CALLS')
+      .filter((e) => e.source === caller && e.target === 'Save')
+      .map(({ rel }) => rel.targetId);
+    expect(targets).toEqual([`Method:Capture.cs:${owner}.Save#0`]);
+  },
+);
+
+it('does not interpret a user-defined Func as the framework delegate', () => {
+  const edges = getRelationships(fixture(), 'CALLS').filter((e) => e.source === 'RowCustom');
+  expect(edges.some((e) => e.rel.targetId === 'Method:Capture.cs:User.Save#0')).toBe(false);
 });
 
 const ordinary = useFixture(

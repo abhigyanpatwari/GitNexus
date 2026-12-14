@@ -367,6 +367,9 @@ export type ReceiverMemberResolution =
   | {
       readonly kind: 'ambiguous' | 'unknown' | 'inapplicable';
       readonly candidateIds: readonly string[];
+      /** A local declaration typed by argument inference before a later
+       * applicability check failed. This does not select a callee. */
+      readonly inferredArgument?: { readonly name: string; readonly type: TypeRef };
       /** False when candidate enumeration itself could not be completed. */
       readonly candidateSetComplete?: boolean;
       readonly detail?: string;
@@ -2008,6 +2011,10 @@ export interface ScopeResolver {
     allFilePaths: ReadonlySet<string>,
     /** Written arguments when resolving an inline call; absent for stored type facts. */
     argumentsText?: string,
+    /** Where the call is read, when the site knows it, so a name bound over
+     *  only part of a scope (`Scope.typeBindingTakeovers`) is placed against
+     *  the call. Absent ⇒ the provider cannot place the call. */
+    lookupPosition?: TypeRef['lookupPosition'],
   ) => SymbolDefinition | undefined;
 
   /**
@@ -2143,14 +2150,24 @@ export interface ScopeResolver {
       }
     | undefined;
 
-  /** Resolve a member directly from a typed receiver whose declaration has
-   * no workspace owner. Decline to retain ordinary owner and namespace lookup. */
+  /** Resolve a member directly from a typed receiver. A dispatch result
+   * distinguishes a proven runtime implementation from the declared member.
+   * An anonymous contract may have no workspace declaration to publish.
+   * Decline to retain ordinary owner and namespace lookup. */
   readonly resolveDeclaredReceiverMember?: (
     receiver: TypeRef,
     memberName: string,
     site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
-  ) => ReceiverMemberResolution | undefined;
+    model: SemanticModel,
+  ) =>
+    | ReceiverMemberResolution
+    | {
+        readonly kind: 'dispatch';
+        readonly declaration?: SymbolDefinition;
+        readonly implementation: SymbolDefinition;
+      }
+    | undefined;
 
   /** Select an owner when a declared receiver describes several possible types.
    * Return null when the provider recognizes the type but cannot select a declaration. */

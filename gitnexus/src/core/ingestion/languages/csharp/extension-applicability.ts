@@ -574,7 +574,7 @@ export function isUnboxableArgument(
 
 // Map written arguments before testing conversions. Multiple positional arguments
 // may consume the expanded params element. A named argument fills the slot once.
-function argumentSlots(
+export function argumentSlots(
   args: readonly ExtensionArgument[],
   params: readonly ExtensionParameter[],
   ctx: CallContext,

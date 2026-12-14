@@ -232,6 +232,19 @@ const frameworkSpans: Compilation = {
   globals: [],
 };
 
+const funcDefinition: SymbolDefinition[] = [];
+const actionDefinition: SymbolDefinition[] = [];
+const frameworkDelegates: Compilation = {
+  owner: undefined,
+  types: new Map(),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+for (let inputs = 1; inputs <= 16; inputs++) {
+  frameworkDelegates.types.set('System.Func`' + (inputs + 1), funcDefinition);
+  frameworkDelegates.types.set('System.Action`' + inputs, actionDefinition);
+}
+
 const runtimeTypeDefinition: SymbolDefinition[] = [];
 const reflectionTypes: Compilation = {
   owner: undefined,
@@ -3133,6 +3146,24 @@ function spanInScope(
   if (!match || !isCsharpReservedTypeKeyword(match[1]) || match[1] === 'void') return undefined;
   const scope = csharpNameScopes(file).get(id);
   return scope && names.span(raw, match[1], scope);
+}
+
+/** Use the same project, import and arity lookup as other framework types.
+ * A user delegate named Func can put its parameters in a different order. */
+export function frameworkDelegateInputs(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  files: readonly ParsedFile[],
+  config: unknown,
+): readonly string[] | undefined {
+  const type = withoutTypeComments(raw).trim().replace(/\?$/u, '');
+  const args = typeApplicationArguments(type);
+  const scope = csharpNameScopes(file).get(id);
+  if (!args || !scope) return;
+  const def = namesFor(files, config).frameworkBinding(type, scope, frameworkDelegates);
+  if (def === funcDefinition) return args.slice(0, -1);
+  return def === actionDefinition ? args : undefined;
 }
 
 export function frameworkSpanType(

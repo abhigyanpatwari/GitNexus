@@ -352,8 +352,8 @@
     "digest": "60d3b4aa3564c43c4c4902187d01f09b3fa7e5c0be362dfe757aabee9e4d16a8"
   },
   "csharp-method-chain-binding/App.cs": {
-    "captureGroups": 58,
-    "digest": "222901e7c27d22f4b285b78c67d1f3110154d48ecc95126b95eddf0380c4cff6"
+    "captureGroups": 59,
+    "digest": "335a3312815e4b6b3ab7f75a72781b3b3e263f3fce56d6c0e7c4b9388faed0e5"
   },
   "csharp-method-enrichment/Animal.cs": {
     "captureGroups": 19,
@@ -432,8 +432,8 @@
     "digest": "223377ccbef173582cb4d2ee5b55a0039cc3e98f5a8696d20e9752dfcfb28ab0"
   },
   "csharp-null-conditional/App.cs": {
-    "captureGroups": 17,
-    "digest": "67354fae901915be9522029823d056d6e2b5bd6c91e476fb9d4a3008691e200d"
+    "captureGroups": 19,
+    "digest": "fea660eadafaa47b8a10925c36a35356c3e667bd166a0e948a3c8f6ae312b086"
   },
   "csharp-null-conditional/Models/Repo.cs": {
     "captureGroups": 8,

@@ -73,6 +73,7 @@ export interface ExtensionImport {
 }
 
 interface FileFacts extends ExplicitInvocationFacts {
+  lambdaInputs?: Record<string, { delegate: string; parameters: string[] }>;
   members: ArgumentFacts;
   invocations: Record<string, InvocationFacts>;
   events: string[];

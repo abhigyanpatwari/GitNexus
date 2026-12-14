@@ -19,6 +19,11 @@ import {
   swiftSequenceElement,
 } from './array-spelling.js';
 import { canonicalName } from './identifiers.js';
+import {
+  swiftForEachOverload,
+  swiftDeclaredSequenceElement,
+  type SwiftForEachSignature,
+} from './sequence-projections.js';
 import { normalizeSwiftTypeName, swiftIndexedTypeName } from './interpret.js';
 import { omissible } from './parameter-shape.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf, swiftModuleSpecs } from './target-grouping.js';
@@ -69,7 +74,9 @@ export function swiftQualifiedArrayOrigin(
 
 interface ArrayDeclaration {
   readonly name: 'Array' | 'Swift' | 'Optional' | 'Set' | 'ArraySlice' | 'ContiguousArray';
-  readonly kind: 'nominal' | 'alias' | 'subscript';
+  readonly kind: 'nominal' | 'alias' | 'subscript' | 'callback';
+  readonly callback?: SwiftForEachSignature;
+  readonly element?: string;
   readonly access: string;
   readonly scope?: Range;
   readonly privateScopes?: readonly Range[];
@@ -147,6 +154,58 @@ function privateSubscriptVisibility(root: SyntaxNode) {
   };
 }
 
+function arrayCallbacks(
+  node: SyntaxNode,
+  privateVisibility: ReturnType<typeof privateSubscriptVisibility>,
+): ArrayDeclaration[] {
+  const spelling = node.childForFieldName('name')?.text;
+  if (spelling !== 'Swift.Array' && declarationName(node) !== 'Array') return [];
+  const head = spelling === 'Swift.Array' ? 'Swift' : 'Array';
+  const declarations: ArrayDeclaration[] = [];
+  for (const method of node.childForFieldName('body')?.namedChildren ?? []) {
+    const callback = swiftForEachOverload(node, method);
+    if (!callback) continue;
+    const access = subscriptAccess(method, node);
+    declarations.push({
+      name: head,
+      kind: 'callback',
+      callback,
+      access,
+      line: method.startPosition.row + 1,
+      ...privateVisibility('Array', access, true),
+    });
+  }
+  return declarations;
+}
+
+function collectWrapperSites(
+  node: SyntaxNode,
+  extension: boolean,
+  privateVisibility: ReturnType<typeof privateSubscriptVisibility>,
+): ArrayDeclaration[] {
+  const name = declarationName(node);
+  if (!name) return [];
+  const element = !extension && name === 'Set' ? swiftDeclaredSequenceElement(node) : undefined;
+  const owner = node.parent;
+  const sites = extension
+    ? (node.childForFieldName('body')?.namedChildren.filter(hasIndexSubscript) ?? [])
+    : [node];
+  return sites.map((site) => {
+    const access = extension ? subscriptAccess(site, node) : swiftDeclaredAccess(node);
+    return {
+      name,
+      kind: declarationKind(node, extension),
+      ...(element && { element }),
+      access,
+      ...privateVisibility(name, access, extension),
+      line: site.startPosition.row + 1,
+      ...(owner !== null && owner.type !== 'source_file'
+        ? { scope: syntheticCapture('', owner, '').range }
+        : {}),
+    };
+  });
+}
+
 /** Capture declarations that can shadow standard array and optional spellings.
  * Retain the enclosing scope for local/nested declarations. */
 export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
@@ -158,25 +217,8 @@ export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
     'typealias_declaration',
   ])) {
     const extension = node.childForFieldName('declaration_kind')?.type === 'extension';
-    const name = declarationName(node);
-    if (!name) continue;
-    const owner = node.parent;
-    const sites = extension
-      ? (node.childForFieldName('body')?.namedChildren.filter(hasIndexSubscript) ?? [])
-      : [node];
-    for (const site of sites) {
-      const access = extension ? subscriptAccess(site, node) : swiftDeclaredAccess(node);
-      declarations.push({
-        name,
-        kind: declarationKind(node, extension),
-        access,
-        ...privateVisibility(name, access, extension),
-        line: site.startPosition.row + 1,
-        ...(owner !== null && owner.type !== 'source_file'
-          ? { scope: syntheticCapture('', owner, '').range }
-          : {}),
-      });
-    }
+    if (extension) declarations.push(...arrayCallbacks(node, privateVisibility));
+    declarations.push(...collectWrapperSites(node, extension, privateVisibility));
   }
   return declarations;
 }
@@ -291,6 +333,21 @@ function fileCandidates(
     }));
 }
 
+function moduleFiles(
+  filesByModule: Map<string, ParsedFile[]>,
+  keys: readonly string[],
+  resolutionConfig: unknown,
+  file: ParsedFile,
+): void {
+  for (const key of keys) {
+    const module = swiftModuleSpecOf(key, resolutionConfig)?.name;
+    if (!module) continue;
+    const files = filesByModule.get(module) ?? [];
+    files.push(file);
+    filesByModule.set(module, files);
+  }
+}
+
 function collectArrayWorkspace(
   parsedFiles: readonly ParsedFile[],
   resolutionConfig: unknown,
@@ -298,19 +355,13 @@ function collectArrayWorkspace(
   packageRoots: ReadonlySet<string>,
 ) {
   const candidates: Candidate[] = [];
+  const callbacks: Candidate[] = [];
   const incompleteModuleKeys = new Set<string>();
   let workspaceDeclaresArray = false;
   const filesByModule = new Map<string, ParsedFile[]>();
   for (const file of parsedFiles) {
     const keys = swiftModuleKeysOf(file.filePath, resolutionConfig);
-    for (const key of keys) {
-      const module = swiftModuleSpecOf(key, resolutionConfig)?.name;
-      if (module) {
-        const files = filesByModule.get(module) ?? [];
-        files.push(file);
-        filesByModule.set(module, files);
-      }
-    }
+    moduleFiles(filesByModule, keys, resolutionConfig, file);
     const payload = file.captureSideChannel as
       | { arrayDeclarations?: ArrayDeclaration[] }
       | undefined;
@@ -321,19 +372,21 @@ function collectArrayWorkspace(
       workspaceDeclaresArray ||= payload.arrayDeclarations.some(
         (d) => d.name === 'Array' && d.kind === 'nominal',
       );
-      candidates.push(
-        ...fileCandidates(
-          file,
-          keys,
-          payload.arrayDeclarations,
-          fileContents.get(file.filePath) ?? '',
-          packageRoots,
-          resolutionConfig,
-        ),
+      const declarations = fileCandidates(
+        file,
+        keys,
+        payload.arrayDeclarations,
+        fileContents.get(file.filePath) ?? '',
+        packageRoots,
+        resolutionConfig,
       );
+      for (const candidate of declarations) {
+        if (candidate.declaration.kind === 'callback') callbacks.push(candidate);
+        else candidates.push(candidate);
+      }
     }
   }
-  return { candidates, filesByModule, incompleteModuleKeys, workspaceDeclaresArray };
+  return { candidates, callbacks, filesByModule, incompleteModuleKeys, workspaceDeclaresArray };
 }
 
 /** What one file sees of the workspace while its array spellings are resolved. */
@@ -479,6 +532,7 @@ function wrapperDisplaced(
 }
 
 interface BindingLookup {
+  projectedElement(ref: TypeRef, container: string, callback: boolean): TypeRef;
   nominalOptional(
     ref: TypeRef,
     projection: boolean,
@@ -514,13 +568,11 @@ function optionalValue(ref: TypeRef, written: string, lookup: BindingLookup): Ty
 function refineBinding(ref: TypeRef, lookup: BindingLookup): TypeRef {
   const written = ref.declaredSpelling;
   if (!written) return ref;
-  if (ref.rawName === UNRESOLVED_SWIFT_INDEX && written.endsWith('.Element')) {
-    const container = written.slice(0, -'.Element'.length);
-    const array = swiftArraySpelling(container);
-    if (array) return lookup.refineArray(ref, array, true);
-    const sequence = swiftSequenceElement(container);
-    if (!sequence || !lookup.standardWrapper(ref, sequence.head)) return ref;
-    return { ...ref, rawName: sequence.element, declaredSpelling: sequence.element };
+  if (ref.rawName === UNRESOLVED_SWIFT_INDEX) {
+    if (written.endsWith('.forEach'))
+      return lookup.projectedElement(ref, written.slice(0, -'.forEach'.length), true);
+    if (written.endsWith('.Element'))
+      return lookup.projectedElement(ref, written.slice(0, -'.Element'.length), false);
   }
   const array = swiftIndexedArraySpelling(written);
   return array ? lookup.refineArray(ref, array, false) : optionalValue(ref, written, lookup);
@@ -568,12 +620,20 @@ export function swiftArrayHeadDeclaredIn(
   fileContents: ReadonlyMap<string, string>,
 ): (file: ParsedFile, head: string) => boolean {
   const packageRoots = swiftPackageRoots(fileContents.keys());
-  const { candidates, filesByModule } = collectArrayWorkspace(
+  const workspace = collectArrayWorkspace(
     parsedFiles,
     resolutionConfig,
     fileContents,
     packageRoots,
   );
+  return qualifiedArrayHeads(workspace, resolutionConfig, packageRoots);
+}
+
+function qualifiedArrayHeads(
+  { candidates, filesByModule }: ReturnType<typeof collectArrayWorkspace>,
+  resolutionConfig: unknown,
+  packageRoots: ReadonlySet<string>,
+): (file: ParsedFile, head: string) => boolean {
   const views = new Map<string, FileView>();
   return (file, head) => {
     const view =
@@ -636,8 +696,16 @@ export function qualifySwiftArrayBindings(
   fileContents: ReadonlyMap<string, string>,
 ): void {
   const packageRoots = swiftPackageRoots(fileContents.keys());
-  const { candidates, filesByModule, incompleteModuleKeys, workspaceDeclaresArray } =
-    collectArrayWorkspace(parsedFiles, resolutionConfig, fileContents, packageRoots);
+  const workspace = collectArrayWorkspace(
+    parsedFiles,
+    resolutionConfig,
+    fileContents,
+    packageRoots,
+  );
+  const { candidates, callbacks, filesByModule, incompleteModuleKeys, workspaceDeclaresArray } =
+    workspace;
+  const declaredIn = qualifiedArrayHeads(workspace, resolutionConfig, packageRoots);
+  const overloads = callbacks.filter((c) => !declaredIn(c.file, c.declaration.name));
   for (const [i, file] of parsedFiles.entries()) {
     const origins = new Map<string, ArrayOrigin>();
     const view = fileViewOf(file, filesByModule, resolutionConfig, packageRoots);
@@ -704,7 +772,49 @@ export function qualifySwiftArrayBindings(
       return updated;
     }
 
-    const lookup: BindingLookup = { standardWrapper, refineArray, nominalOptional };
+    function callbackType(ref: TypeRef, standard: TypeRef): TypeRef {
+      const visible = overloads.filter(
+        (c) =>
+          (!c.declaration.callback?.element ||
+            c.declaration.callback.element === standard.rawName) &&
+          candidateVisible(file, view, c, ref.lookupPosition),
+      );
+      if (!visible.length) return standard;
+      const input = visible[0].declaration.callback?.input;
+      if (visible.length !== 1 || uncertain(visible[0]) || !input) return ref;
+      return input === 'Element' ? standard : { ...ref, rawName: input, declaredSpelling: input };
+    }
+
+    function projectSequence(ref: TypeRef, container: string): TypeRef {
+      const sequence = swiftSequenceElement(container);
+      if (!sequence) return ref;
+      if (standardWrapper(ref, sequence.head))
+        return { ...ref, rawName: sequence.element, declaredSpelling: sequence.element };
+      const nominal = candidates.filter(
+        (c) =>
+          c.declaration.name === sequence.head &&
+          candidateVisible(file, view, c, ref.lookupPosition),
+      );
+      const element = nominal[0]?.declaration.element;
+      if (nominal.length !== 1 || !element || uncertain(nominal[0])) return ref;
+      return { ...ref, rawName: element, declaredSpelling: element };
+    }
+
+    function projectedElement(ref: TypeRef, container: string, callback: boolean): TypeRef {
+      const array = swiftArraySpelling(container);
+      if (!array) return projectSequence(ref, container);
+      const standard = array.arrayHead
+        ? refineArray(ref, array, true)
+        : { ...ref, rawName: array.element, declaredSpelling: array.element };
+      if (!callback || standard.rawName === UNRESOLVED_SWIFT_INDEX) return standard;
+      return callbackType(ref, standard);
+    }
+    const lookup: BindingLookup = {
+      standardWrapper,
+      refineArray,
+      nominalOptional,
+      projectedElement,
+    };
     const scopes = file.scopes.map((scope) => refineScope(scope, lookup));
     if (scopes.some((scope, index) => scope !== file.scopes[index])) {
       const referenceSites = resolveNominalOptionalIndices(file, scopes, nominalOptionals);
