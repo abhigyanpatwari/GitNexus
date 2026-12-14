@@ -202,11 +202,11 @@
     }
   },
   "countArm": {
-    "callDrops": 320,
-    "totalDropsAllKinds": 542,
+    "callDrops": 324,
+    "totalDropsAllKinds": 547,
     "bySiteKind": {
-      "call": 320,
-      "read": 222
+      "call": 324,
+      "read": 223
     },
     "callDropsByExtension": {
       ".go": 116,
@@ -215,27 +215,28 @@
       ".ts": 25,
       ".php": 21,
       ".R": 21,
+      ".kt": 11,
       ".zig": 10,
-      ".kt": 8,
       ".js": 7,
       ".tsx": 6,
       ".rs": 6,
       ".cs": 5,
       ".swift": 1,
-      ".dart": 1
+      ".dart": 1,
+      ".kts": 1
     },
     "callDropsByShape": {
       "chain-unwrap": 133,
-      "chain-field": 66,
-      "no-chain": 48,
+      "chain-field": 68,
+      "no-chain": 50,
       "<<unclassified>>": 37,
       "chain-call": 36
     },
     "callDropsByOrigin": {
       "in-program": 184,
-      "unknown": 88,
+      "unknown": 91,
       "<<unclassified>>": 26,
-      "external": 22
+      "external": 23
     }
   }
 }

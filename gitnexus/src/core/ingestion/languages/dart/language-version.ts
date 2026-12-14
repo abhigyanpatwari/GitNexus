@@ -1,6 +1,14 @@
 import type { ParsedFile, Range } from 'gitnexus-shared';
 import { nodeToCapture, sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 
+/** A null check on the list and a check on its selected element are independent. */
+export interface DartIndexGuards {
+  readonly container: boolean;
+  readonly element: boolean;
+  readonly key?: boolean;
+  readonly precedingContainers?: boolean;
+}
+
 /** Per-tree facts collected during capture and shared with the resolver. */
 interface DartLanguageVersionState {
   /** Answer when the file carries no leading `// @dart=` override. */
@@ -11,7 +19,8 @@ interface DartLanguageVersionState {
    * the language version supplied by the caller. */
   packageSensitive: boolean;
   indexedCalls?: Record<string, { name: string; range: Range }>;
-  guardedIndexes?: Record<string, true>;
+  /** A legacy true guarded only the element. */
+  guardedIndexes?: Record<string, DartIndexGuards | true>;
 }
 
 const stateByTree = new WeakMap<object, DartLanguageVersionState>();
@@ -29,11 +38,11 @@ export interface DartCaptureSideChannel {
   readonly guardedIndexes?: DartLanguageVersionState['guardedIndexes'];
 }
 
-export function recordDartGuardedIndex(consumer: SyntaxNode): void {
+export function recordDartGuardedIndex(consumer: SyntaxNode, facts: DartIndexGuards): void {
   const state = stateByTree.get(consumer.tree);
   if (!state) return;
   const guards = (state.guardedIndexes ??= {});
-  guards[sourceRangeKey(nodeToCapture('@reference.name', consumer).range)] = true;
+  guards[sourceRangeKey(nodeToCapture('@reference.name', consumer).range)] = facts;
 }
 
 export function recordDartIndexedCall(consumer: SyntaxNode, head: SyntaxNode): void {

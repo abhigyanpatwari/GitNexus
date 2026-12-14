@@ -1,3 +1,10 @@
+import { kotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
+import {
+  clearKotlinClassifierEntries,
+  getKotlinClassifierEntries,
+  setKotlinClassifierEntries,
+  type KotlinClassifierEntry,
+} from './classifier-factories.js';
 /**
  * Kotlin capture-time side-channel serialization (#1983).
  *
@@ -58,7 +65,12 @@ import {
   getCompanionScopesWithoutSupertypesForFile,
   markCompanionScope,
 } from './companion-scopes.js';
-import { getKotlinPackageFact, setKotlinPackageFact } from './package-facts.js';
+import type { JvmFunctionVisibility } from '../jvm/source-visibility.js';
+import {
+  declarationPosition,
+  getKotlinPackageFact,
+  setKotlinPackageFact,
+} from './package-facts.js';
 import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lookups.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
 import type { KotlinSpringAopFact } from './spring-aop.js';
@@ -68,7 +80,7 @@ import type { KotlinSpringNonHttpHandlerFact } from './spring-non-http-handlers.
 import type { KotlinSpringConfigConsumerFact } from './spring-config-bindings.js';
 
 const ordinaryGetters = new Map<string, ReadonlySet<string>>();
-export type PackageFunctions = Readonly<Record<string, 'internal' | 'public'>>;
+export type PackageFunctions = Readonly<Record<string, JvmFunctionVisibility>>;
 const packageFunctions = new Map<string, PackageFunctions>();
 const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
 const safeCalls = new Map<string, ReadonlySet<string>>();
@@ -124,6 +136,10 @@ export interface KotlinCaptureSideChannel {
   readonly springConfigConsumerFacts?: readonly KotlinSpringConfigConsumerFact[];
   /** Messaging-template publish syntax captured per callable. */
   readonly springMessageProducerFacts?: readonly SpringMessageProducerFact[];
+  /** Nominal callback declarations and required vararg tails, linked after imports. */
+  readonly lambdaTypes?: KotlinLambdaFacts;
+  /** Constructor arities for classifiers that may take precedence over a package star. */
+  readonly classifiers?: readonly KotlinClassifierEntry[];
 }
 
 export function clearKotlinClassAnnotationFacts(): void {
@@ -141,6 +157,8 @@ export function clearKotlinClassAnnotationFacts(): void {
   springNonHttpHandlerFacts.clear();
   springConfigConsumerFacts.clear();
   springMessageProducerFacts.clear();
+  clearKotlinClassifierEntries();
+  kotlinLambdaFacts.clear();
 }
 
 export function literalReceiverKey(range: Range): string {
@@ -183,7 +201,7 @@ export function setKotlinPackageFunctions(
 
 export function kotlinPackageFunctionVisibility(def: SymbolDefinition) {
   const range = def.nameRange;
-  return range && packageFunctions.get(def.filePath)?.[`${range.startLine}:${range.startCol}`];
+  return range ? packageFunctions.get(def.filePath)?.[declarationPosition(range)] : undefined;
 }
 
 export function setKotlinOrdinaryGetters(filePath: string, names: readonly string[]): void {
@@ -313,6 +331,44 @@ export function getKotlinSpringMessageProducerFacts(
   return springMessageProducerFacts.get(filePath) ?? [];
 }
 
+// Older snapshots stored positions or [position, visibility] pairs. A
+// position alone does not establish visibility outside the module.
+function restoredPackageFunctions(
+  entries: PackageFunctions | undefined,
+): PackageFunctions | undefined {
+  if (!Array.isArray(entries)) return entries;
+  const restored: Record<string, JvmFunctionVisibility> = {};
+  for (const entry of entries) {
+    if (typeof entry === 'string') restored[entry] = 'internal';
+    else if (
+      Array.isArray(entry) &&
+      typeof entry[0] === 'string' &&
+      (entry[1] === 'internal' || entry[1] === 'public')
+    )
+      restored[entry[0]] = entry[1];
+  }
+  return restored;
+}
+
+function kotlinCallableFacts(filePath: string) {
+  const functions = packageFunctions.get(filePath);
+  const literals = literalReceivers.get(filePath);
+  const safe = safeCalls.get(filePath);
+  const calls = argumentCalls.get(filePath);
+  const lambdaTypes = kotlinLambdaFacts.get(filePath);
+  const classifiers = getKotlinClassifierEntries(filePath);
+  if (!functions && !literals && !safe && !calls && !lambdaTypes && !classifiers.length)
+    return undefined;
+  return {
+    ...(functions && { packageFunctions: functions }),
+    ...(literals && { literalReceivers: literals }),
+    ...(safe && { safeCalls: [...safe] }),
+    ...(calls && { argumentCalls: calls }),
+    ...(lambdaTypes && { lambdaTypes }),
+    ...(classifiers.length ? { classifiers } : {}),
+  };
+}
+
 /**
  * `LanguageProvider.collectCaptureSideChannel` implementation for Kotlin.
  * Returns `undefined` when this file recorded no side-channel state at all, so
@@ -332,10 +388,7 @@ export function collectKotlinCaptureSideChannel(
   const configConsumerFacts = springConfigConsumerFacts.get(filePath) ?? [];
   const messageProducerFacts = springMessageProducerFacts.get(filePath) ?? [];
   const packageFact = getKotlinPackageFact(filePath);
-  const functions = packageFunctions.get(filePath);
-  const literals = literalReceivers.get(filePath);
-  const safe = safeCalls.get(filePath);
-  const calls = argumentCalls.get(filePath);
+  const callableFacts = kotlinCallableFacts(filePath);
   if (
     companionScopes.length === 0 &&
     getterFacts.ordinaryGetters === undefined &&
@@ -349,10 +402,7 @@ export function collectKotlinCaptureSideChannel(
     configConsumerFacts.length === 0 &&
     messageProducerFacts.length === 0 &&
     packageFact === undefined &&
-    !literals &&
-    !safe &&
-    !calls &&
-    !functions
+    !callableFacts
   ) {
     return undefined;
   }
@@ -363,10 +413,7 @@ export function collectKotlinCaptureSideChannel(
       ? { companionScopesWithoutSupertypes: getCompanionScopesWithoutSupertypesForFile(filePath) }
       : {}),
     packageFact: packageFact ?? UNKNOWN_JVM_PACKAGE_FACT,
-    ...(functions && { packageFunctions: functions }),
-    ...(literals && { literalReceivers: literals }),
-    ...(safe && { safeCalls: [...safe] }),
-    ...(calls && { argumentCalls: calls }),
+    ...callableFacts,
     classAnnotations: annotationFacts,
     ...getterFacts,
     ...(aopFacts.length > 0 ? { springAopFacts: aopFacts } : {}),
@@ -413,6 +460,8 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     setKotlinSpringNonHttpHandlerFacts(parsed.filePath, []);
     setKotlinSpringConfigConsumerFacts(parsed.filePath, []);
     setKotlinSpringMessageProducerFacts(parsed.filePath, []);
+    setKotlinClassifierEntries(parsed.filePath, []);
+    kotlinLambdaFacts.delete(parsed.filePath);
     setKotlinPackageFact(parsed.filePath, UNKNOWN_JVM_PACKAGE_FACT);
     return;
   }
@@ -422,7 +471,7 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
       : [],
   );
   setKotlinIndexDeclarations(parsed.filePath, data.indexDeclarations);
-  setKotlinPackageFunctions(parsed.filePath, data.packageFunctions);
+  setKotlinPackageFunctions(parsed.filePath, restoredPackageFunctions(data.packageFunctions));
   setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinSafeCalls(parsed.filePath, data.safeCalls);
   setKotlinArgumentCalls(parsed.filePath, data.argumentCalls);
@@ -462,6 +511,12 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     parsed.filePath,
     Array.isArray(data.springMessageProducerFacts) ? data.springMessageProducerFacts : [],
   );
+  setKotlinClassifierEntries(
+    parsed.filePath,
+    Array.isArray(data.classifiers) ? data.classifiers : [],
+  );
+  if (data.lambdaTypes) kotlinLambdaFacts.set(parsed.filePath, data.lambdaTypes);
+  else kotlinLambdaFacts.delete(parsed.filePath);
   setKotlinPackageFact(
     parsed.filePath,
     isJvmPackageFact(data.packageFact) ? data.packageFact : UNKNOWN_JVM_PACKAGE_FACT,

@@ -8,13 +8,13 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 23,
-    "edges": 20
+    "sites": 28,
+    "edges": 25
   },
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 9,
+    "sites": 14,
     "edges": 0,
     "diagnostics": [
       "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
@@ -25,7 +25,12 @@
       "app.dart:25:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:29:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:33:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
-      "app.dart:37:13 UNCHECKED_USE_OF_NULLABLE_VALUE"
+      "app.dart:37:13 UNCHECKED_USE_OF_NULLABLE_VALUE",
+      "app.dart:43:16 UNCHECKED_USE_OF_NULLABLE_VALUE",
+      "app.dart:47:9 UNCHECKED_USE_OF_NULLABLE_VALUE",
+      "app.dart:51:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "app.dart:56:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "app.dart:60:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"
     ]
   }
 ]

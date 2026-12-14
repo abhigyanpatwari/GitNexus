@@ -39,7 +39,16 @@ function findFunctionBody(fnNode: SyntaxNode): SyntaxNode | null {
   return fnNode;
 }
 
-function extensionReceiverType(fnNode: SyntaxNode): string | null {
+export function extensionReceiverType(fnNode: SyntaxNode): string | null {
+  const receiver = extensionReceiverNode(fnNode);
+  return receiver ? normalizeKotlinType(receiver.text) : null;
+}
+
+/** Legacy grammars expose a bare type before the function's name. A type
+ * after the name is the return type, never the receiver. */
+export function extensionReceiverNode(fnNode: SyntaxNode): SyntaxNode | null {
+  const field = fnNode.childForFieldName('receiver');
+  if (field) return field;
   for (let i = 0; i < fnNode.namedChildCount; i++) {
     const child = fnNode.namedChild(i);
     if (child === null) continue;
@@ -49,7 +58,7 @@ function extensionReceiverType(fnNode: SyntaxNode): string | null {
       child.type === 'user_type' ||
       child.type === 'nullable_type'
     ) {
-      return normalizeKotlinType(child.text);
+      return child;
     }
   }
   return null;

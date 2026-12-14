@@ -73,6 +73,14 @@ export function kotlinOverloadArguments(
   site: ReferenceSite,
 ): readonly string[] | undefined {
   const args = site.argumentTypes;
+  // Named values are not positional evidence. The arity hook binds their
+  // labels and verifies required parameters. A spread also ends the prefix
+  // whose argument and parameter indexes are known to agree.
+  if (methods[0]?.type === 'Function' && site.callForm === 'free') {
+    if (site.namedArguments?.length) return;
+    const spread = site.spreadArguments?.firstPositional;
+    if (spread !== undefined) return args?.slice(0, spread);
+  }
   if (!args?.some(isKotlinLambda)) return args;
   const choices = candidatesByArity(methods, site.arity);
   return args.map((arg, index) => {
@@ -89,4 +97,19 @@ export const kotlinConversionRank: ConversionRankFn = Object.assign(rankKotlinCo
   unknownArgumentsAreOpaque: true,
   // A sole member (including a generated setter) needs no overload choice.
   rankOverloadedReceiversOnly: true,
+  // A final vararg repeats its element type for every remaining position.
+  // The declaration's sentinel is never itself a parameter type.
+  variadicOverloads(candidates: readonly SymbolDefinition[], args: readonly string[]) {
+    if (!candidates.some((def) => def.variadicParameter)) return candidates;
+    return candidates.map((def) => {
+      const index = def.variadicParameter?.index;
+      const types = def.parameterTypes;
+      if (index === undefined || !types?.[index] || index + 1 !== def.parameterNames?.length)
+        return def;
+      if (args.length <= index + 1) return def;
+      const parameterTypes = types.slice(0, index);
+      while (parameterTypes.length < args.length) parameterTypes.push(types[index]);
+      return { ...def, parameterTypes };
+    });
+  },
 });

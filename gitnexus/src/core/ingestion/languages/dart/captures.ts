@@ -45,6 +45,7 @@ import {
   synthesizeDartReceiverBinding,
 } from './receiver-binding.js';
 import {
+  dartListSpelling,
   synthesizeDartParameterBindings,
   synthesizeDartSignatureBindings,
 } from './signature-bindings.js';
@@ -1137,7 +1138,7 @@ function emitGuardedIntegerBindings(
   out: CaptureMatch[],
 ): void {
   for (const { anchor, parent, names } of scopes.values()) {
-    if (!parent || anchor.type !== 'if_statement' || names.size) continue;
+    if (!parent || anchor.type !== 'if_statement') continue;
     const test = anchor.firstNamedChild;
     // The Dart grammar makes != a named equality_operator between the operands.
     if (test?.type !== 'equality_expression' || test.namedChild(1)?.text !== '!=') continue;
@@ -1145,7 +1146,8 @@ function emitGuardedIntegerBindings(
     if (key?.type !== 'identifier' || test.namedChild(2)?.type !== 'null_literal') continue;
     const owner = scopes.get(parent);
     const name = key.text;
-    if (owner?.declared.get(name) !== 1 || writes.get(parent)?.has(name)) continue;
+    if (names.has(name) || owner?.declared.get(name) !== 1 || writes.get(parent)?.has(name))
+      continue;
     const nullable =
       owner.nullableIntegerLocals?.has(name) ||
       owner.parameterBindings.some(
@@ -1326,7 +1328,7 @@ function extractFieldType(declNode: SyntaxNode): string | null {
     if (c?.type === 'identifier') return null;
     if (c?.type === 'type_identifier' || c?.type === 'nullable_type') {
       const next = c.nextNamedSibling;
-      if (c.text === 'List' && next?.type === 'type_arguments') return 'List' + next.text;
+      if (c.text === 'List' && next?.type === 'type_arguments') return dartListSpelling(next);
       if (
         next?.type === 'nullable_type' &&
         (c.text === 'int' || declNode.type === 'initialized_variable_definition')
@@ -1438,8 +1440,16 @@ function selectorInner(selector: SyntaxNode): SyntaxNode | null {
   return selector.type === 'selector' ? selector.namedChild(0) : selector;
 }
 
+function hasAssertedKey(index: SyntaxNode): boolean {
+  return (
+    index.namedChildCount === 2 &&
+    index.namedChild(0)?.type === 'identifier' &&
+    index.namedChild(1)?.firstChild?.type === '!'
+  );
+}
+
 function dartIndexOperand(index: SyntaxNode): IndexOperand | undefined {
-  if (index.namedChildCount !== 1) return;
+  if (index.namedChildCount !== 1 && !hasAssertedKey(index)) return;
   const key = index.namedChild(0);
   switch (key?.type) {
     case 'identifier':
@@ -1595,6 +1605,38 @@ function parenthesizedReceiver(
   return { text, chain: encodeReceiverChain(run.base.text, steps) };
 }
 
+// A postfix assertion can guard the list, the key, or the resulting element.
+// Read the selectors in pairs so the three checks cannot stand in for one another.
+function recordIndexGuards(
+  name: SyntaxNode,
+  selector: SyntaxNode,
+  conditional: boolean,
+  links: DartTreeLinks,
+): void {
+  const previous = links.get(selector.id)?.previous;
+  const asserted = previous?.firstChild?.type === '!';
+  let subscript = asserted ? links.get(previous.id)?.previous : previous;
+  const containers: boolean[] = [];
+  let key = false;
+  while (subscript) {
+    const inner = selectorInner(subscript);
+    const index = inner?.namedChild(0);
+    if (!inner || index?.type !== 'index_selector') break;
+    if (!containers.length) key = hasAssertedKey(index);
+    const before = links.get(subscript.id)?.previous;
+    const checked = before?.firstChild?.type === '!';
+    containers.push(checked || inner.type === 'conditional_assignable_selector');
+    subscript = checked ? links.get(before.id)?.previous : before;
+  }
+  const container = containers[0] ?? false;
+  // The fold identifies the final subscript. Earlier steps share a guard
+  // only when every preceding list in the run has its own check.
+  const precedingContainers = containers.length > 1 && containers.slice(1).every(Boolean);
+  const element = asserted || conditional;
+  if (container || element || key || precedingContainers)
+    recordDartGuardedIndex(name, { container, element, key, precedingContainers });
+}
+
 function emitSelectorReference(
   selector: SyntaxNode,
   out: CaptureMatch[],
@@ -1638,14 +1680,16 @@ function emitSelectorReference(
         const receiver =
           computeReceiverText(prev, links, undefined, nameId) ?? parenthesizedReceiver(prev, links);
         const receiverText = receiver?.text ?? null;
-        // An assertion on the list or the key does not guard the element.
         if (
           receiver?.chain &&
-          (prevInner.type === 'conditional_assignable_selector' ||
-            links.get(prev.id)?.previous?.firstChild?.type === '!') &&
           decodeReceiverChain(receiver.chain)?.steps.at(-1)?.kind === 'index'
         ) {
-          recordDartGuardedIndex(nameId);
+          recordIndexGuards(
+            nameId,
+            prev,
+            prevInner.type === 'conditional_assignable_selector',
+            links,
+          );
         }
         const cm: CaptureMatch = {
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),

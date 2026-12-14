@@ -1,3 +1,4 @@
+import { resolveKotlinClassifierFactory } from './classifier-factories.js';
 import { kotlinNominalType, kotlinNullableTypePattern } from './nullable-heritage.js';
 import { SupportedLanguages, type ParsedFile } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -136,6 +137,7 @@ export const kotlinScopeResolver: ScopeResolver = {
 
   mergeBindings: (existing, incoming) => [...kotlinMergeBindings([...existing, ...incoming])],
 
+  checkCrossFileFunctionArity: true,
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
 
   conversionRankFn: kotlinConversionRank,
@@ -143,7 +145,9 @@ export const kotlinScopeResolver: ScopeResolver = {
   resolveReceiverMember: resolveKotlinMember,
   resolveReceiverChainOwner: resolveKotlinNestedReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,
-  resolveUnqualifiedCall: resolveKotlinFreeCall,
+  resolveUnqualifiedCall: (site, scopes, model) =>
+    resolveKotlinClassifierFactory(site, scopes, model) ??
+    resolveKotlinFreeCall(site, scopes, model),
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildKotlinMro(graph, parsedFiles, nodeLookup),
 

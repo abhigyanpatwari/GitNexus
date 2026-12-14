@@ -225,7 +225,8 @@ function bindIndexedCalls(files: readonly ParsedFile[]) {
     for (const site of file.referenceSites) {
       if (site.kind !== 'call' || !site.receiverChain) continue;
       const key = sourceRangeKey(site.atRange);
-      if (data.guardedIndexes?.[key]) markGuardedDartIndex(site.atRange);
+      const guards = data.guardedIndexes?.[key];
+      if (guards) markGuardedDartIndex(site.atRange, guards);
       const producer = data.indexedCalls?.[key];
       if (producer) indexedCalls.set(site, producer);
     }

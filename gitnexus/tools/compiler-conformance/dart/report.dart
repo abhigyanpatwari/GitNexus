@@ -91,10 +91,16 @@ class Calls extends RecursiveAstVisitor<void> {
     if (receiver is! IndexExpression) return null;
     final index = receiver.index;
     for (final diagnostic in unit.diagnostics) {
-      if (diagnostic.offset == index.offset &&
-          diagnostic.length == index.length &&
-          diagnostic.diagnosticCode.name == 'ARGUMENT_TYPE_NOT_ASSIGNABLE') {
-        return position(index.offset);
+      final code = diagnostic.diagnosticCode.name;
+      final badKey =
+          code == 'ARGUMENT_TYPE_NOT_ASSIGNABLE' &&
+          diagnostic.offset == index.offset &&
+          diagnostic.length == index.length;
+      final uncheckedList =
+          code == 'UNCHECKED_USE_OF_NULLABLE_VALUE' &&
+          diagnostic.offset == receiver.leftBracket.offset;
+      if (badKey || uncheckedList) {
+        return '${position(diagnostic.offset)} $code';
       }
     }
     return null;

@@ -29,8 +29,8 @@
       "select",
       "consume"
     ],
-    "sites": 41,
-    "edges": 35
+    "sites": 46,
+    "edges": 40
   },
   {
     "project": "kotlin-rejected",

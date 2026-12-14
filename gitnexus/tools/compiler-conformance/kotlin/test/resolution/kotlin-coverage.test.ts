@@ -21,6 +21,7 @@ import {
   beforeAll,
   FIXTURES,
   getRelationships,
+  useFixture,
   runPipelineFromRepo,
   type PipelineResult,
 } from '../../../support/fixtures.js';
@@ -28,11 +29,35 @@ import path from 'path';
 import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../../../dist/core/tree-sitter/vendored-grammars.js';
 import { emitKotlinScopeCaptures } from '../../../../../dist/core/ingestion/languages/kotlin/captures.js';
+import { kotlinExtensionIdSuffix } from '../../../../../dist/core/ingestion/languages/kotlin/arity-metadata.js';
 
 // Vendored grammar — loaded from vendor/ by absolute path, never node_modules (#2111).
 const Kotlin = requireVendoredGrammar('tree-sitter-kotlin');
 import { KOTLIN_QUERIES } from '../../../../../dist/core/ingestion/tree-sitter-queries.js';
 import type { CaptureMatch } from 'gitnexus-shared';
+
+describe('Kotlin extension identities', () => {
+  it('preserves bare legacy receiver types and ignores ordinary return types', () => {
+    const parser = new Parser();
+    parser.setLanguage(Kotlin as Parameters<Parser['setLanguage']>[0]);
+    const tree = parser.parse(`fun Item.label(x: Int) = x
+fun Item?.label(x: Int) = x
+fun label(x: Int): Item = Item()`);
+    const suffixes = tree.rootNode.namedChildren.map((node) => {
+      // Present the same parsed types as children of the declaration, as
+      // older grammars did before adding the receiver field and wrapper.
+      const children = node.namedChildren.map((child) =>
+        child.type === 'receiver_type' ? child.namedChild(0) : child,
+      );
+      Object.defineProperties(node, {
+        childForFieldName: { value: () => null },
+        namedChild: { value: (index: number) => children[index] ?? null },
+      });
+      return kotlinExtensionIdSuffix(node, 1);
+    });
+    expect(suffixes).toEqual(['#1~Int~receiver:Item', '#1~Int~receiver:Item?', undefined]);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // F47 — callable references (scope layer)
@@ -183,5 +208,60 @@ describe('F49 — Kotlin infix call captures only the operator', () => {
   it('a normal call `foo(a, b)` still produces exactly one call to `foo`', () => {
     const names = structureCallNames(`fun f() {\n    foo(a, b)\n}`);
     expect(names).toEqual(['foo']);
+  });
+});
+
+describe('Kotlin free-call applicability across lexical scopes', () => {
+  const fixture = useFixture('kotlin-free-call-applicability', {
+    'p/Calls.kt': `package p
+fun fixedNumber(required: Int, optional: Int = 0) = required + optional
+fun fixedCallback(required: Int, done: () -> Int) = required + done()
+fun invalidScalar() = fixedNumber(1) { 2 }
+fun validScalar() = fixedNumber(1, 2)
+fun validLambda() = fixedCallback(1) { 2 }
+fun outerAvailable(): Int {
+    fun selectLocal(x: Int) = x
+    return selectLocal(y = 3)
+}
+fun innerApplicable(): Int {
+    fun selectLocal(x: Int) = x
+    return selectLocal(x = 3)
+}
+fun unrelatedScope(): Int {
+    fun selectLocal(wrong: Int) = wrong
+    return 0
+}
+fun noMatch(): Int {
+    fun selectLocal(x: Int) = x
+    return selectLocal(wrong = 3)
+}`,
+    'p/Outer.kt': `package p
+fun selectLocal(y: Int) = y`,
+  });
+
+  it('checks a same-file outside lambda against the fixed final parameter', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter(({ target }) => target === 'fixedNumber' || target === 'fixedCallback')
+      .map(({ source, target }) => [source, target]);
+    expect(calls).toHaveLength(2);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        ['validScalar', 'fixedNumber'],
+        ['validLambda', 'fixedCallback'],
+      ]),
+    );
+  });
+
+  it('uses the nearest applicable local or enclosing function and refuses incompatible calls', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter(({ target }) => target === 'selectLocal')
+      .map(({ source, rel }) => [source, rel.targetId]);
+    expect(calls).toHaveLength(2);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        ['innerApplicable', 'Function:p/Calls.kt:innerApplicable.selectLocal@11:4#1~Int'],
+        ['outerAvailable', 'Function:p/Outer.kt:selectLocal#1~Int'],
+      ]),
+    );
   });
 });

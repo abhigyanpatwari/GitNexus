@@ -59,7 +59,13 @@ function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | u
   } else if (!AWAITABLE_BASES.has(bare) && bare !== 'List') return undefined;
   const type = qualified ? next : first;
   const args = type.nextNamedSibling;
-  return args?.type === 'type_arguments' ? type.text + args.text : undefined;
+  if (args?.type !== 'type_arguments') return;
+  return type.text === 'List' ? dartListSpelling(args) : type.text + args.text;
+}
+
+/** Nullability after the closing bracket belongs to the list itself. */
+export function dartListSpelling(args: SyntaxNode): string {
+  return 'List' + args.text + (args.nextNamedSibling?.type === 'nullable_type' ? '?' : '');
 }
 
 function buildBindingMatch(

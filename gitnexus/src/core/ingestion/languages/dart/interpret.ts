@@ -23,6 +23,7 @@ import type {
 } from 'gitnexus-shared';
 import { dartNominalType } from './nullable-heritage.js';
 import { invalidDartListIndex } from './built-ins.js';
+import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 
@@ -94,17 +95,16 @@ const BARE_CONTAINER_TYPES: ReadonlySet<string> = new Set([
 
 export function normalizeDartType(text: string): string {
   let s = text.trim();
-  // Strip nullable suffix (`User?` → `User`).
-  s = s.replace(/\?+$/, '');
   // Keep the element type for the index step only. A dynamic or void
   // element gives the resolver no usable type fact at this binding.
   if (s.startsWith('List<')) {
     const list = dartNominalType(s);
-    return list && !/^List<(?:void|dynamic)\??>$/.test(list) ? list : 'List';
+    return list && !/^List<(?:void|dynamic)\??>\??$/.test(list) ? list : 'List';
   }
+  s = s.replace(/\?$/, '');
   // Unwrap a single-arg container generic once (`Future<User>` → `User`).
   const gen = SINGLE_ARG_CONTAINERS.exec(s);
-  if (gen !== null && gen[1] !== undefined) s = gen[1].trim().replace(/\?+$/, '');
+  if (gen !== null && gen[1] !== undefined) s = gen[1].trim().replace(/\?$/, '');
   // Drop a library/namespace prefix (`prefix.User` → `User`).
   const dot = s.lastIndexOf('.');
   if (dot !== -1) s = s.slice(dot + 1);
@@ -143,24 +143,31 @@ function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
   return target;
 }
 
-function invalidIndexOperand(via: IndexRoute): boolean {
+function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   const key = via.operand;
   if (!key) return false;
   if (key.kind === 'literal') return invalidDartListIndex(key.value);
-  if (key.value.endsWith('?') || key.value.startsWith('List<')) return true;
+  const type = asserted ? key.value.replace(/\?$/, '') : key.value;
+  if (type.endsWith('?') || type.startsWith('List<')) return true;
   // `typedef String = int` overrides a built-in spelling only when the
   // target itself still refers to the core integer type.
-  const target = indexAliasTarget(via, key.value);
+  const target = indexAliasTarget(via, type);
   if (target === 'int') return via.hasDeclaration?.('int') ?? false;
-  return invalidDartListIndex(key.value) || (target !== undefined && invalidDartListIndex(target));
+  return invalidDartListIndex(type) || (target !== undefined && invalidDartListIndex(target));
 }
 
 // The index fold receives the use site's original position, including on
 // cache replay. The same spelling in another file must not inherit a guard.
-const guardedDartIndexSites = new WeakSet<SourcePosition>();
+const guardedDartIndexSites = new WeakMap<SourcePosition, DartIndexGuards>();
 
-export function markGuardedDartIndex(position: SourcePosition): void {
-  guardedDartIndexSites.add(position);
+export function markGuardedDartIndex(
+  position: SourcePosition,
+  guards: DartIndexGuards | true,
+): void {
+  guardedDartIndexSites.set(
+    position,
+    guards === true ? { container: false, element: true } : guards,
+  );
 }
 
 export function dartElementTypeOf(
@@ -170,15 +177,27 @@ export function dartElementTypeOf(
   if (via.kind === 'await') return dartAwaitedType(containerType);
   if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
   if (via.hasDeclaration?.('List')) return;
-  if (invalidIndexOperand(via)) return via.rejectOperand?.();
-  let element = /^List<(.+)>\??$/.exec(containerType)?.[1];
-  if (element?.endsWith('?')) {
-    const at = via.declarationContext?.useSite.atRange;
-    // A look-ahead probe for another index has no use site. Leave the
-    // nullable spelling intact until a member access can prove the guard.
-    if (at && via.selectedMember && guardedDartIndexSites.has(at)) element = element.slice(0, -1);
-  }
+  const at = via.declarationContext?.useSite.atRange;
+  const guards = at && guardedDartIndexSites.get(at);
+  if (invalidIndexOperand(via, !!via.selectedMember && guards?.key)) return via.rejectOperand?.();
+  return listElement(containerType, via, guards);
+}
+
+function listElement(
+  containerType: string,
+  via: IndexRoute,
+  guards?: DartIndexGuards,
+): string | undefined {
+  const checkedList = via.selectedMember ? guards?.container : guards?.precedingContainers;
+  const element = /^List<(.+)>\??$/.exec(containerType)?.[1];
   if (!element || element === 'dynamic' || element === 'void') return;
+  if (containerType.endsWith('?') && !checkedList) {
+    if (via.declarationContext) return via.rejectOperand?.();
+    // A nested-list lookahead has no use site. Keep the result nullable
+    // until the actual subscript can supply its own guard.
+    return element.endsWith('?') ? element : element + '?';
+  }
+  if (via.selectedMember && guards?.element) return element.replace(/\?$/, '');
   return element;
 }
 
@@ -187,8 +206,9 @@ function bindingType(captures: CaptureMatch, text: string): string {
   // when the parameter lost its type arguments or the collection is raw.
   // A bare container name could bind a same-named user class.
   if (captures['@type-binding.parameter'] || captures['@type-binding.annotation']) {
-    if (/^(?:List|Set|Iterable)\??$/.test(text)) return text.replace(/\?$/, '') + '<dynamic>';
-    if (/^(?:Set|Iterable)</.test(text)) return text;
+    if (/^(?:List|Set|Iterable|Future|FutureOr|Stream)\??$/.test(text))
+      return text.replace(/\?$/, '') + '<dynamic>';
+    if (/^(?:Set|Iterable|Future|FutureOr|Stream)</.test(text)) return text;
   }
   // Keep qualified names, including namespace calls (#3498).
   if (

@@ -199,6 +199,53 @@ describe('Kotlin custom source directories', () => {
   });
 });
 
+describe('Kotlin package stars beside local extensions', () => {
+  const result = useFixture('kotlin-extension-star', {
+    'Factories.kt': `package factories
+fun greet() = 1
+fun greet(n: Int) = n
+fun String.onlyExtension() = 2
+`,
+    'Call.kt': `package app
+import factories.*
+fun String.greet() = 3
+fun plain() = greet()
+fun overloaded() = greet(1)
+fun qualified() = "a".greet()
+fun String.pick() = greet()
+fun invalid() = onlyExtension()
+`,
+  });
+
+  it('uses the star only for free calls and keeps explicit and implicit receivers', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ rel }) => rel.sourceId + ' -> ' + rel.targetId)
+        .sort(),
+    ).toEqual([
+      'Function:Call.kt:overloaded#0 -> Function:Factories.kt:greet#1~Int',
+      'Function:Call.kt:pick#0~receiver:String -> Function:Call.kt:greet#0~receiver:String',
+      'Function:Call.kt:plain#0 -> Function:Factories.kt:greet#0',
+      'Function:Call.kt:qualified#0 -> Function:Call.kt:greet#0~receiver:String',
+    ]);
+  });
+});
+
+describe('Kotlin files at the project root', () => {
+  const result = useFixture('kotlin-root-layout', {
+    'Foo.kt': 'package fx\ninternal fun top() = 1\nfun fromRoot() = nested()\n',
+    'nested/Caller.kt': 'package fx\ninternal fun nested() = 2\nfun fromNested() = top()\n',
+  });
+
+  it('keeps internal functions visible in both directions in a custom project', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ rel }) => rel.targetId)
+        .sort(),
+    ).toEqual(['Function:Foo.kt:top#0', 'Function:nested/Caller.kt:nested#0']);
+  });
+});
+
 describe('Kotlin module and import boundaries', () => {
   const result = useFixture('kotlin-package-boundaries', {
     'modA/src/main/kotlin/Targets.kt': `package api
@@ -235,7 +282,7 @@ fun conflict() = same(1)
   });
 });
 
-for (const limit of ['2', '3', '0']) {
+for (const limit of ['1', '2', '3', '0']) {
   describe('Kotlin package injection limit ' + limit, () => {
     beforeAll(() => stubEnv('GITNEXUS_MAX_INJECTED_SIBLINGS', limit));
     afterAll(restoreEnv);
@@ -243,9 +290,9 @@ for (const limit of ['2', '3', '0']) {
       'Targets.kt': 'package api\nclass Type\nfun choose(v: Int) = 1\nfun choose(v: Long) = 2\n',
       'Client.kt': 'package api\nfun call()=choose(5)\n',
     });
-    it('counts types and functions together without splitting an overload set', () => {
+    it('budgets functions separately from types without splitting an overload set', () => {
       expect(getRelationships(result(), 'CALLS').map(({ rel }) => rel.targetId)).toEqual(
-        limit === '2' ? [] : ['Function:Targets.kt:choose#1~Int'],
+        limit === '1' ? [] : ['Function:Targets.kt:choose#1~Int'],
       );
     });
   });

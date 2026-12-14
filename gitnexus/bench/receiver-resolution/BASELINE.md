@@ -1,5 +1,20 @@
 # Receiver-resolution baseline
 
+## Kotlin package fixtures (2026-12-14)
+
+The 22 files in `kotlin-same-package-top-level-calls` from #4197 add four
+unresolved calls and one read. Measured in isolation, the calls are
+`dependencies` in the Gradle script and `abs`, `toString` and `padStart` in
+`Money.kt`. The read is `size` on the unavailable test helper's result in
+`Ledger.kt`. These five sites account for the entire change in the count arm.
+
+The resolver on this branch and `d4324c5e1` both measured 396 call drops and
+640 total drops on that commit's corpus. Every breakdown matched. With the
+new files the counts are 400 and 645. Applying only the fixture delta to the
+checked-in expectations moves them from 320 and 542 to 324 and 547. The
+existing drift remains visible. Of 168 receiver shapes, only the three Dart
+cases below changed against `d4324c5e1`.
+
 ## Dart compiler conformance (2026-12-14)
 
 Compared with `c2c3b1433`, three of 168 shapes changed. Dart

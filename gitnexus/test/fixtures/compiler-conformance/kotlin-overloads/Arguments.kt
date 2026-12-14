@@ -33,3 +33,28 @@ fun nullableArgument(input: Refined?) {
     Nullable.consume(input)
     if (input != null) Nullable.consume(input)
 }
+
+fun reassigned(input: Input) {
+    var value: Input = input
+    if (value is Refined) {
+        select(value)
+        value = Input()
+        select(value)
+    }
+}
+
+fun reassignedAfterGuard(input: Input) {
+    var value: Input = input
+    if (value !is Refined) return
+    value = Input()
+    select(value)
+}
+
+fun reassignedNullable(input: Refined?) {
+    var value: Refined? = input
+    if (value != null) {
+        Nullable.consume(value)
+        value = null
+        Nullable.consume(value)
+    }
+}

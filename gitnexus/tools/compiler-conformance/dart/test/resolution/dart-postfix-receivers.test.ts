@@ -22,6 +22,18 @@ void nullable(List<User?>? users) { users![0]!.save(); }
 void safe(List<User?> users) { users[0]?.save(); }
 void unguarded(List<User?> users) { users[0].save(); }
 void wrongAssertion(List<User?>? users) { users![0].save(); }
+void uncheckedList(List<User>? users) { users[0].save(); }
+void guardedList(List<User>? users) { users?[0].save(); }
+void assertedList(List<User>? users) { users![0].save(); }
+void wrongGuard(List<User?>? users) { users[0]!.save(); }
+void uncheckedLocal(List<User>? value) { List<User>? users = value; users[0].save(); }
+void guardedLocal(List<User>? value) { List<User>? users = value; users?[0].save(); }
+void nestedNullable(List<List<User>?> groups) { groups[0][0].save(); }
+void nestedGuarded(List<List<User>?> groups) { groups[0]![0].save(); }
+void outerGuarded(List<List<User>>? groups) { groups![0][0].save(); }
+void bothGuarded(List<List<User>?>? groups) { groups![0]?[0].save(); }
+void missingOuter(List<List<User>?>? groups) { groups[0]![0].save(); }
+void missingInner(List<List<User>?>? groups) { groups![0][0].save(); }
 void nestedSafe(List<List<User?>> users) { users[0][1]!.save(); }
 void nestedMissing(List<List<User?>> users) { users[0][1].save(); }
 void wrapped(List<User?> users) { (users[0])!.save(); }
@@ -29,10 +41,16 @@ void byIndex(List<User> users, int i) { users[i].save(); }
 typedef Index = int;
 void aliasedIndex(List<User> users, Index key) { users[key].save(); }
 void assertedIndex(List<User> users, int? key) { users[key!].save(); }
+void assertedKeyAndElement(List<User?>? users, int? key) { users![key!]!.save(); }
+void assertedString(List<User> users, String? key) { users[key!].save(); }
+void assertedFuture(List<User> users, Future<int>? key) { users[key!].save(); }
 void nullableIndex(List<User> users, int? key) { users[key].save(); }
 void nullableLocal(List<User> users, int? i) { int? key = i; users[key].save(); }
 void objectIndex(List<User> users, Object key) { users[key].save(); }
 void promoted(List<User> users, int? key) { if (key != null) users[key].save(); }
+void localInGuard(List<User> users, int? key) {
+  if (key != null) { final size = users.length; users[key].save(); print(size); }
+}
 void unrelated(List<User> users, int? key) {
   if (key != null) {
     final size = users.length;
@@ -63,6 +81,10 @@ void typedMap(List<User> users, Map<String, int> key) { users[key].save(); }
 void typedSet(List<User> users, Set<int> key) { users[key].save(); }
 void localSet(List<User> users, Set<int> set) { Set<int> key = set; users[key].save(); }
 void iteratorKey(List<User> users, Iterable<int> key) { users[key].save(); }
+void futureKey(List<User> users, Future<User> key) { users[key].save(); }
+void futureInt(List<User> users, Future<int> key) { users[key].save(); }
+void futureLocal(List<User> users, Future<int> v) { Future<int> key = v; users[key].save(); }
+void rawFuture(List<User> users, Future key) { users[key].save(); }
 void local() { final List<User> users = []; users[0].save(); }
 void onReturn(Repo r) { r.fetch()[0].save(); }
 void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
@@ -96,6 +118,13 @@ describe('Dart typed postfix receivers', () => {
   it.each([
     'argument',
     'nullable',
+    'guardedList',
+    'assertedList',
+    'guardedLocal',
+    'nestedGuarded',
+    'outerGuarded',
+    'bothGuarded',
+    'assertedKeyAndElement',
     'safe',
     'nestedSafe',
     'wrapped',
@@ -103,6 +132,7 @@ describe('Dart typed postfix receivers', () => {
     'aliasedIndex',
     'assertedIndex',
     'promoted',
+    'localInGuard',
     'unrelated',
     'checkedLocal',
     'local',
@@ -127,6 +157,14 @@ describe('Dart typed postfix receivers', () => {
     'badNumber',
     'unguarded',
     'wrongAssertion',
+    'wrongGuard',
+    'uncheckedList',
+    'uncheckedLocal',
+    'nestedNullable',
+    'missingOuter',
+    'missingInner',
+    'assertedString',
+    'assertedFuture',
     'nestedMissing',
     'badBool',
     'badNull',
@@ -153,6 +191,10 @@ describe('Dart typed postfix receivers', () => {
     'typedSet',
     'localSet',
     'iteratorKey',
+    'futureKey',
+    'futureInt',
+    'futureLocal',
+    'rawFuture',
     'noIndex',
     'unknown',
     'rawContainer',
@@ -222,6 +264,32 @@ void excluded(different.List<User> users) { users[0].save(); }
 });
 
 describe('indexing a returned Dart List', () => {
+  it('keeps the nullable container and element guards separate on cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `class User { void save() {} }
+List<User>? fetch() => null;
+class Source { List<User>? read() => null; }
+void unchecked() { fetch()[0].save(); }
+void checked() { fetch()?[0].save(); }
+void asserted() { fetch()![0].save(); }
+void uncheckedMethod(Source src) { src.read()[0].save(); }
+void checkedMethod(Source src) { src.read()![0].save(); }
+`,
+      },
+      [
+        'Function:app.dart:unchecked -> Function:app.dart:fetch',
+        'Function:app.dart:checked -> Function:app.dart:fetch',
+        'Function:app.dart:checked -> Method:app.dart:User.save#0',
+        'Function:app.dart:asserted -> Function:app.dart:fetch',
+        'Function:app.dart:asserted -> Method:app.dart:User.save#0',
+        'Function:app.dart:uncheckedMethod -> Method:app.dart:Source.read#0',
+        'Function:app.dart:checkedMethod -> Method:app.dart:Source.read#0',
+        'Function:app.dart:checkedMethod -> Method:app.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('preserves guards on nullable elements across cache replay', async () => {
     await assertCachedCalls(
       {

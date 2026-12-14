@@ -144,6 +144,26 @@ fun callNullable(log: LogA?) = Nullable.n(log)
 fun callNonNull(log: LogA?) {
     if (log != null) Nullable.n(log)
 }
+fun callCleared(log: LogA?) {
+    var value: LogA? = log
+    if (value != null) {
+        value = null
+        Nullable.n(value)
+    }
+}
+fun callReassigned(b: Base) {
+    var value: Base = b
+    if (value is LogA) {
+        value = Base()
+        Smart.s(value)
+    }
+}
+fun callReassignedAfterGuard(b: Base) {
+    var value: Base = b
+    if (value !is LogA) return
+    value = Base()
+    Smart.s(value)
+}
 fun callBeforeCheck(b: Base) {
     Smart.s(b)
     if (b is LogA) b.toString()
@@ -239,6 +259,13 @@ const ROWS: readonly Row[] = [
   { source: 'callVararg', member: 'size', targets: [] },
   { source: 'callNullable', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~Any?'] },
   { source: 'callNonNull', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~LogA'] },
+  { source: 'callCleared', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~Any?'] },
+  { source: 'callReassigned', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  {
+    source: 'callReassignedAfterGuard',
+    member: 's',
+    targets: ['Method:Targets.kt:Smart.s#1~Base'],
+  },
   { source: 'callBeforeCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callAfterCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callAfterGuard', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },

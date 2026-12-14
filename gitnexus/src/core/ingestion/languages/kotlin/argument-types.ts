@@ -10,7 +10,7 @@
  *     constructor call;
  *   - inferred locals and unannotated loop or lambda parameters when the
  *     lexical binding supplies a simple type at the call.
- * Preserve nullability on typed parameters. An unsupported cast makes the
+ * Preserve nullability on typed variables. An unsupported cast makes the
  * affected uses opaque because a more specific overload may apply.
  */
 
@@ -19,7 +19,7 @@ import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/a
 import { simpleValue } from './index-values.js';
 
 // Only inferred variables consult the lexical binding. An explicit but
-// unusable annotation (e.g. Int?) must stay unknown, even if it hides an Int.
+// unusable annotation (e.g. List<T>) must stay unknown even if it hides an Int.
 const INFERRED_LOCAL = Symbol('inferred local');
 type ArgumentType = string | { readonly call: string } | typeof INFERRED_LOCAL;
 
@@ -113,6 +113,10 @@ function variableArgumentType(node: SyntaxNode, type: string): string {
 }
 
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
+  if (typeNode?.type === 'nullable_type') {
+    const inner = typeChild(typeNode);
+    return inner && variableTypeSpelling(inner) ? inner.text + '?' : '';
+  }
   if (typeNode?.type !== 'user_type' || typeNode.namedChildCount !== 1) return '';
   const name = typeNode.namedChild(0);
   return name?.type === 'type_identifier' ? variableArgumentType(name, name.text) : '';
@@ -225,10 +229,7 @@ function parameterType(fn: SyntaxNode, name: string): string | undefined {
       modifiers.namedChildren.some((m) => m?.text === 'vararg')
     )
       return '';
-    const type = typeChild(param);
-    if (type?.type !== 'nullable_type') return variableTypeSpelling(type);
-    const inner = typeChild(type);
-    return inner && variableTypeSpelling(inner) ? inner.text + '?' : '';
+    return variableTypeSpelling(typeChild(param));
   }
   return undefined;
 }
@@ -373,18 +374,40 @@ function recordSmartCast(
   operand: SyntaxNode | null | undefined,
   test: SyntaxNode,
   names: Map<string, SmartCast[]>,
+  writes: Map<string, number>,
 ): void {
   if (operand?.type !== 'simple_identifier') return;
   let child = operand;
   for (let node = operand.parent; node && node.id !== scope.id; child = node, node = node.parent) {
     if (declaredIn(node, child, operand.text, operand.startIndex) !== undefined) return;
   }
+  if (isWrite(test)) {
+    // The right-hand side can still read the narrowed value.
+    writes.set(operand.text, test.endIndex);
+    return;
+  }
+  const range = castRange(test, scope);
+  const end = writes.get(operand.text);
   const ranges = names.get(operand.text) ?? [];
-  ranges.push(castRange(test, scope));
+  ranges.push(end !== undefined && end < range.end ? { ...range, end } : range);
   names.set(operand.text, ranges);
 }
 
+function isWrite(node: SyntaxNode): boolean {
+  return (
+    node.type === 'assignment' ||
+    node.type === 'prefix_expression' ||
+    node.type === 'postfix_expression'
+  );
+}
+
 function castOperand(node: SyntaxNode): SyntaxNode | null | undefined {
+  if (node.type === 'assignment') {
+    const left = node.firstNamedChild;
+    // A write to obj.x or xs[i] does not replace obj or xs.
+    return left?.namedChildCount === 1 ? left.firstNamedChild : undefined;
+  }
+  if (isWrite(node) && !node.children.some((c) => c.type === '++' || c.type === '--')) return;
   if (node.type === 'when_expression') {
     if (!node.descendantsOfType('type_test').length) return;
     const subject = node.namedChildren.find((c) => c.type === 'when_subject');
@@ -401,16 +424,21 @@ function castOperand(node: SyntaxNode): SyntaxNode | null | undefined {
 function smartCastNames(scope: SyntaxNode) {
   return cached(smartCastsByTree, scope, () => {
     const names = new Map<string, SmartCast[]>();
-    for (const node of scope.descendantsOfType([
+    const writes = new Map<string, number>();
+    // Scan backwards so the next write bounds each refinement, including
+    // negative guards. More recent and nested casts are tried first.
+    const events = scope.descendantsOfType([
       'check_expression',
       'equality_expression',
       'as_expression',
       'when_expression',
-    ])) {
-      if (node) recordSmartCast(scope, castOperand(node), node, names);
+      'assignment',
+      'prefix_expression',
+      'postfix_expression',
+    ]);
+    for (const node of events.reverse()) {
+      if (node) recordSmartCast(scope, castOperand(node), node, names, writes);
     }
-    // Visit the innermost or most recent refinement first at each use.
-    for (const ranges of names.values()) ranges.reverse();
     return names;
   });
 }

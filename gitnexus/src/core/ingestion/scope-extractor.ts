@@ -757,6 +757,33 @@ function pass2AttachDeclarations(
   }
 }
 
+function parameterBindingCapture(
+  match: CaptureMatch,
+): Pick<SymbolDefinition, 'requiredParameterNames' | 'variadicParameter'> {
+  if (!match['@declaration.required-parameter-names'] && !match['@declaration.variadic-index'])
+    return {};
+  const requiredParameterNames = parseJsonStringArrayCapture(
+    match['@declaration.required-parameter-names'],
+  );
+  const labels = {
+    ...(requiredParameterNames && { requiredParameterNames }),
+  };
+  const index = parseIntCapture(match['@declaration.variadic-index']);
+  const name = match['@declaration.variadic-name']?.text;
+  if (index === undefined || !name) return labels;
+  const requiredAfter = parseJsonStringArrayCapture(match['@declaration.required-after-vararg']);
+  const trailingLambdaName = match['@declaration.trailing-lambda-name']?.text;
+  return {
+    ...labels,
+    variadicParameter: {
+      index,
+      name,
+      ...(requiredAfter && { requiredAfter }),
+      ...(trailingLambdaName && { trailingLambdaName }),
+    },
+  };
+}
+
 function buildDefFromDeclarationMatch(
   match: CaptureMatch,
   anchor: { readonly name: string; readonly range: Range; readonly text: string },
@@ -839,6 +866,7 @@ function buildDefFromDeclarationMatch(
     ...(literalMemberName !== undefined ? { literalMemberName } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
+    ...parameterBindingCapture(match),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
     ...(parameterNames !== undefined ? { parameterNames } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
@@ -1792,6 +1820,45 @@ export function referenceSitesInScope(
   return sites;
 }
 
+function argumentBindingCapture(
+  match: CaptureMatch,
+): Pick<
+  ReferenceSite,
+  | 'namedArguments'
+  | 'namedArgumentPositions'
+  | 'hasTrailingLambda'
+  | 'singleScalarLiteral'
+  | 'spreadArguments'
+> {
+  if (
+    !match['@reference.named-arguments'] &&
+    !match['@reference.trailing-lambda'] &&
+    !match['@reference.single-scalar-literal'] &&
+    !match['@reference.spread-count']
+  )
+    return {};
+  const namedArguments = parseJsonStringArrayCapture(match['@reference.named-arguments']);
+  const positions = parseJsonCapture(match['@reference.named-argument-positions']);
+  const spreadCount = parseIntCapture(match['@reference.spread-count']);
+  return {
+    ...(namedArguments && { namedArguments }),
+    ...(Array.isArray(positions) &&
+      positions.length === namedArguments?.length &&
+      positions.every(Number.isSafeInteger) && { namedArgumentPositions: positions }),
+    ...(match['@reference.trailing-lambda'] && { hasTrailingLambda: true }),
+    ...(match['@reference.single-scalar-literal'] && { singleScalarLiteral: true }),
+    ...(spreadCount
+      ? {
+          spreadArguments: {
+            count: spreadCount,
+            firstPositional: parseIntCapture(match['@reference.first-positional-spread']),
+            names: parseJsonStringArrayCapture(match['@reference.named-spreads']),
+          },
+        }
+      : {}),
+  };
+}
+
 function pass5CollectReferences(
   matches: readonly CaptureMatch[],
   positionIndex: Pick<ReturnType<typeof buildPositionIndex>, 'atPosition'>,
@@ -1927,6 +1994,7 @@ function pass5CollectReferences(
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...constructorInitializerEvidence(match),
       ...(arity !== undefined ? { arity } : {}),
+      ...argumentBindingCapture(match),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
       ...(argumentDetails !== undefined ? { argumentDetails } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
@@ -2576,6 +2644,18 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.operator',
   '@reference.arity',
   '@reference.parameter-types',
+  '@reference.spread-count',
+  '@reference.first-positional-spread',
+  '@reference.named-spreads',
+  '@declaration.required-parameter-names',
+  '@declaration.variadic-index',
+  '@declaration.variadic-name',
+  '@reference.named-arguments',
+  '@reference.named-argument-positions',
+  '@reference.trailing-lambda',
+  '@reference.single-scalar-literal',
+  '@declaration.required-after-vararg',
+  '@declaration.trailing-lambda-name',
   '@reference.parameter-type-classes',
   '@declaration.tuple-constructor-arity',
   '@declaration.value-namespace-restrictions',

@@ -132,7 +132,9 @@ Use the standalone [Kotlin 2.2.21 compiler](https://github.com/JetBrains/kotlin/
 
 The [overload fixture](../../test/fixtures/compiler-conformance/kotlin-overloads) includes a deprecated factory named `Box`. Kotlin warns on `Box()` and selects the overload for its return type. `Box(1)` constructs the class. Only compiler errors count toward rejected calls.
 
-The fixtures also check overload selection before, inside and after an `is` check, nullable arguments, nested classes and extensions on `Any`. For `internal` package functions the resolver infers a module boundary from the source set or the nearest `src` directory. Without either, it groups files by top-level directory. Custom builds can use different boundaries.
+The fixtures also check overload selection before, inside and after an `is` check, writes to a narrowed local, nullable arguments, nested classes and extensions on `Any`. The graph tests cover named and spread arguments, trailing lambdas and wildcard imports.
+
+For `internal` functions, the resolver infers a module boundary from conventional Kotlin and Java source sets or the nearest `src` directory. Without either, it groups files by top-level directory and lets root-level files share internal declarations with nested files. It follows the default Kotlin Multiplatform source-set hierarchy without evaluating Gradle scripts. Custom builds can use different boundaries. The sibling limit applies separately to types and functions, and every overload of a given function is admitted together.
 
 In `schedule(1) {}`, both overloads expect the same `() -> Unit` callback, so the integer literal decides the call. The provider checks the lambda's parameter count for simple `Unit` callbacks. Different callback signatures and explicitly typed lambda parameters stay unresolved when compatibility is uncertain. A generic parameter named `Int` supplies no evidence for the integer overload.
 
@@ -140,9 +142,9 @@ In `schedule(1) {}`, both overloads expect the same `() -> Unit` callback, so th
 
 Install the [Dart SDK](https://dart.dev/get-dart/archive) and put `dart` on `PATH`. The runner copies the [reporter](dart/report.dart) and its package lock to a temporary directory, then runs `dart pub get --enforce-lockfile`. The first run needs access to pub.dev or a populated package cache. Each [project](dart/fixtures.json) uses self-contained libraries. The analyzer supplies the declaration behind each instantiated member. The comparison uses the invoked name's span, matching the provider's reference sites. Rejected invocations require a matching diagnostic code and location.
 
-The analyzer can still identify a method after rejecting the preceding list index. The reporter checks for an argument error on that exact index expression. The fixtures also cover a non-null assertion and a guarded index.
+The analyzer can still identify a method after rejecting the preceding list index. The reporter checks for an argument error on that exact index expression. An asserted `int?` key is valid. A `String?` key with the same assertion and a `Future<int>` key both fail.
 
-For `List<User?>`, both `users[0]!.save()` and `users[0]?.save()` can reach `User.save`. An unguarded call needs an `UNCHECKED_USE_OF_NULLABLE_VALUE` diagnostic at the method name to count as rejected.
+For `List<User?>`, both `users[0]!.save()` and `users[0]?.save()` can reach `User.save`. For `List<User?>?`, `users![0]!.save()` checks both the list and the element. To count a call as rejected, the reporter requires an `UNCHECKED_USE_OF_NULLABLE_VALUE` diagnostic at the unguarded subscript or method name.
 
 The [valid alias](../../test/fixtures/compiler-conformance/dart-receivers/alias.dart) and [invalid alias](../../test/fixtures/compiler-conformance/dart-rejected/alias.dart) both declare a type named `String`. One refers to `int` and the other to `double`. Only the first can index a list.
 

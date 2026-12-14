@@ -35,6 +35,32 @@ void promotedIndex(List<User> repos, int? key) {
   if (key != null) repos[key].save();
 }
 
+void checkedWithLocal(List<User> users, int? key) {
+  if (key != null) {
+    final count = users.length;
+    users[key].save();
+    print(count);
+  }
+}
+
+List<User>? maybeUsers() => null;
+
+void assertedList() {
+  maybeUsers()![0].save();
+}
+
+void conditionalList() {
+  maybeUsers()?[0].save();
+}
+
+void guardedBoth(List<User?>? users) {
+  users![0]?.save();
+}
+
+void guardedKeyAndElement(List<User?>? users, int? key) {
+  users![key!]!.save();
+}
+
 void qualified(sdk.List<User> repos) {
   repos[0].save();
 }

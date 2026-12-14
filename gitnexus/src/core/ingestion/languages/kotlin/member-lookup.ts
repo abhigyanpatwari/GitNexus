@@ -1,6 +1,7 @@
 import {
   makeScopeId,
   type ReferenceSite,
+  type ScopeId,
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
@@ -23,6 +24,8 @@ import {
   kotlinOverloadArguments,
 } from './conversion-rank.js';
 import { kotlinFactoryOrConstructor } from './argument-calls.js';
+import { kotlinArityCompatibility } from './arity.js';
+import { excludesCall } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -33,6 +36,7 @@ function select(
 ): ReceiverMemberResolution {
   const args = kotlinOverloadArguments(methods, site);
   const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
+    providerArity: (def) => kotlinArityCompatibility(def, site),
     conversionRankFn: kotlinConversionRank,
     incompatibleConversionsAreFinal: true,
   });
@@ -46,7 +50,7 @@ function select(
   };
 }
 
-function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+export function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
   if (def.type !== 'Function' || !def.declarationRange) return;
   const id = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind: 'Function' });
   return scopes.scopeTree.getScope(id)?.typeBindings.get('this');
@@ -263,19 +267,37 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   if (claim.scope && claim.scope.kind !== 'Module') return;
   const member = resolveKotlinExtensionCall(site, scopes, model);
   if (member) return member;
-  if (
-    claim.bindings.some(({ def }) => def.type === 'Class') &&
-    claim.bindings.some(({ def }) => def.type === 'Function')
-  ) {
-    const definition = kotlinFactoryOrConstructor(claim.bindings, site);
-    if (definition) return { kind: 'resolved', definition };
-    return { kind: 'ambiguous', candidateIds: claim.bindings.map(({ def }) => def.nodeId) };
+  const functions: SymbolDefinition[] = [];
+  const file = claim.scope?.filePath;
+  let constructorPossible = false;
+  for (const { def } of claim.bindings) {
+    if (def.type === 'Function') functions.push(def);
+    else if (def.type === 'Class') constructorPossible ||= !file || !excludesCall(def, site, file);
+    else return;
   }
-  if (!claim.bindings.length || claim.bindings.some(({ def }) => def.type !== 'Function')) return;
-  const functions = claim.bindings.map(({ def }) => def);
+  if (!functions.length) return;
+  if (!constructorPossible) return selectFreeFunctions(functions, site, scopes, claim.scope?.id);
+  const definition = kotlinFactoryOrConstructor(claim.bindings, site);
+  if (definition) return { kind: 'resolved', definition };
+};
+
+function selectFreeFunctions(
+  functions: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  moduleId: ScopeId | undefined,
+): ReceiverMemberResolution | undefined {
   const free = functions.filter((def) => !extensionReceiver(def, scopes));
-  if (!free.length)
+  if (!free.length) {
+    // The lexical claim stops at a local extension. With no applicable
+    // receiver, continue to the package functions visible in this module.
+    const imports = moduleId && scopes.bindingAugmentations.get(moduleId)?.get(site.name);
+    const fallback = imports
+      ?.filter(({ def }) => def.type === 'Function' && !extensionReceiver(def, scopes))
+      .map(({ def }) => def);
+    if (fallback?.length) return select(fallback, site);
     return { kind: 'inapplicable', candidateIds: functions.map((def) => def.nodeId) };
+  }
   if (
     functions.length === 1 &&
     !site.argumentTypes?.length &&
@@ -284,4 +306,4 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
     return;
   const choice = select(free, site);
   if (functions.length > 1 || choice.kind === 'inapplicable') return choice;
-};
+}
