@@ -1420,18 +1420,26 @@ function appendKotlinLoopBindings(
   for (const name of names) declare(name.text, type ?? undefined, node.endPosition);
 }
 
+// Save the positional argument's type before a later declaration can shadow
+// the binding. Named arguments need a parameter mapping first.
+function captureKotlinArgumentType(
+  node: SyntaxNode,
+  localTypes: KotlinLocals,
+  argumentTypes: Map<number, string>,
+): void {
+  const value = node.namedChildCount === 1 ? node.namedChild(0) : null;
+  if (value?.type !== 'simple_identifier') return;
+  const type = localTypes.get(value.text);
+  if (type !== undefined) argumentTypes.set(node.id, type);
+}
+
 function captureKotlinParameters(
   node: SyntaxNode,
   { localTypes, declare }: ReturnType<typeof kotlinLocalBindings>,
   { returnTypes, binderTypes, classMembers }: KotlinLocalContext,
 ): void {
-  // Save the positional argument's type before a later shadowing declaration
-  // can replace it. Named arguments need a parameter mapping first.
   if (node.type === 'value_argument') {
-    const value = node.namedChildCount === 1 ? node.namedChild(0) : null;
-    if (value?.type !== 'simple_identifier') return;
-    const type = localTypes.get(value.text);
-    if (type !== undefined) binderTypes.argumentTypes.set(node.id, type);
+    captureKotlinArgumentType(node, localTypes, binderTypes.argumentTypes);
     return;
   }
   // A loop variable, lambda parameter or catch parameter hides an outer
