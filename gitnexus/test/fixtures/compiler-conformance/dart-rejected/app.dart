@@ -32,3 +32,7 @@ void mapKey(List<Writer> writers, Map key) {
 void setKey(List<Writer> writers, Set<int> key) {
   writers[key].write();
 }
+
+void nullableElement(List<Writer?> writers) {
+  writers[0].write();
+}

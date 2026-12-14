@@ -6,13 +6,12 @@
  * its declared type cannot make a different overload apply:
  *   - literals, and calls identified after workspace bindings are available;
  *   - identifiers naming a parameter or local declared with a plain,
- *     non-null, non-generic type, or initialized from a literal or a
+ *     non-generic type, or initialized from a literal or a
  *     constructor call;
  *   - inferred locals and unannotated loop or lambda parameters when the
  *     lexical binding supplies a simple type at the call.
- * Everything else stays unknown: nullable (`T?`) and generic types erase to a
- * spelling a different overload shares, and a variable tested with `is` or cast
- * with `as` may be smart-cast to a subtype that a more specific overload takes.
+ * Preserve nullability on typed parameters. An unsupported cast makes the
+ * affected uses opaque because a more specific overload may apply.
  */
 
 import type { Range } from 'gitnexus-shared';
@@ -153,7 +152,7 @@ function declaredIdentifierType(identifier: SyntaxNode): ArgumentType {
     if (STOP_TYPES.has(node.type)) return '';
     const declared = declaredIn(node, child, name, identifier.startIndex);
     if (declared !== undefined) {
-      return declared === '' || smartCastNames(node).has(name) ? '' : declared;
+      return argumentAtUse(node, identifier, declared);
     }
     // A member function cannot see the locals of anything around it; a local
     // function (declared in a block) and a lambda can.
@@ -226,7 +225,10 @@ function parameterType(fn: SyntaxNode, name: string): string | undefined {
       modifiers.namedChildren.some((m) => m?.text === 'vararg')
     )
       return '';
-    return variableTypeSpelling(typeChild(param));
+    const type = typeChild(param);
+    if (type?.type !== 'nullable_type') return variableTypeSpelling(type);
+    const inner = typeChild(type);
+    return inner && variableTypeSpelling(inner) ? inner.text + '?' : '';
   }
   return undefined;
 }
@@ -319,46 +321,96 @@ function localType(statement: SyntaxNode, variable: SyntaxNode): ArgumentType {
   return type === 'Int' ? 'kotlin.Int' : type;
 }
 
-/**
- * Names that a scope tests with `is` (an `if`/`when` condition, or a `when`
- * subject with an `is` branch) or casts with `as`. After either, Kotlin may
- * smart-cast the variable to a subtype, which can make a more specific
- * overload apply than the declared type would.
- */
-const smartCastsByTree: TreeCache<ReadonlySet<string>> = new WeakMap();
+interface SmartCast {
+  readonly start: number;
+  readonly end: number;
+  /** A null check removes the nullable suffix. An empty type is opaque. */
+  readonly type?: string;
+}
+
+const smartCastsByTree: TreeCache<ReadonlyMap<string, readonly SmartCast[]>> = new WeakMap();
+
+function argumentAtUse(
+  scope: SyntaxNode,
+  identifier: SyntaxNode,
+  declared: ArgumentType,
+): ArgumentType {
+  if (declared === '') return '';
+  const at = identifier.startIndex;
+  const ranges = smartCastNames(scope).get(identifier.text);
+  const cast = ranges?.find((c) => c.start <= at && at < c.end);
+  if (!cast) return declared;
+  if (cast.type !== undefined) return cast.type;
+  if (typeof declared !== 'string' || !declared.endsWith('?')) return declared;
+  return variableArgumentType(identifier, declared.slice(0, -1));
+}
+
+function castRange(test: SyntaxNode, scope: SyntaxNode): SmartCast {
+  const uncertain = { start: test.startIndex, end: scope.endIndex, type: '' };
+  const branch = test.parent;
+  if (branch?.type !== 'if_expression') return uncertain;
+  const bodies = branch.namedChildren.filter((c) => c.type === 'control_structure_body');
+  const [then, otherwise] = bodies;
+  if (!then) return uncertain;
+  const nullTest = test.type === 'equality_expression';
+  const type = nullTest ? undefined : variableTypeSpelling(typeChild(test));
+  const negative = nullTest
+    ? test.children.some((c) => c.type === '==' || c.type === '===')
+    : test.children.some((c) => c.type === '!');
+  const body = negative ? otherwise : then;
+  if (body) return { start: body.startIndex, end: body.endIndex, type };
+  // A direct negative guard leaves the rest of this block narrowed.
+  const block = branch.parent;
+  if (block?.type === 'statements' && then.firstNamedChild?.type === 'jump_expression')
+    return { start: branch.endIndex, end: block.endIndex, type };
+  return uncertain;
+}
 
 // A nested test can narrow an outer variable, unless a declaration between
 // the test and the variable's scope owns that particular use of the name.
 function recordSmartCast(
   scope: SyntaxNode,
   operand: SyntaxNode | null | undefined,
-  names: Set<string>,
+  test: SyntaxNode,
+  names: Map<string, SmartCast[]>,
 ): void {
   if (operand?.type !== 'simple_identifier') return;
   let child = operand;
   for (let node = operand.parent; node && node.id !== scope.id; child = node, node = node.parent) {
     if (declaredIn(node, child, operand.text, operand.startIndex) !== undefined) return;
   }
-  names.add(operand.text);
+  const ranges = names.get(operand.text) ?? [];
+  ranges.push(castRange(test, scope));
+  names.set(operand.text, ranges);
 }
 
-function smartCastNames(scope: SyntaxNode): ReadonlySet<string> {
+function castOperand(node: SyntaxNode): SyntaxNode | null | undefined {
+  if (node.type === 'when_expression') {
+    if (!node.descendantsOfType('type_test').length) return;
+    const subject = node.namedChildren.find((c) => c.type === 'when_subject');
+    return subject?.namedChildren.at(-1);
+  }
+  if (node.type === 'equality_expression') {
+    const [left, right] = node.namedChildren;
+    if (left?.type === 'null_literal') return right;
+    if (right?.type !== 'null_literal') return;
+  }
+  return node.namedChild(0);
+}
+
+function smartCastNames(scope: SyntaxNode) {
   return cached(smartCastsByTree, scope, () => {
-    const names = new Set<string>();
+    const names = new Map<string, SmartCast[]>();
     for (const node of scope.descendantsOfType([
       'check_expression',
+      'equality_expression',
       'as_expression',
       'when_expression',
     ])) {
-      if (node === null) continue;
-      if (node.type === 'when_expression') {
-        const subject = node.namedChildren.find((c) => c?.type === 'when_subject');
-        const tested = subject?.namedChildren.at(-1);
-        if (node.descendantsOfType('type_test').length) recordSmartCast(scope, tested, names);
-        continue;
-      }
-      recordSmartCast(scope, node.namedChild(0), names);
+      if (node) recordSmartCast(scope, castOperand(node), node, names);
     }
+    // Visit the innermost or most recent refinement first at each use.
+    for (const ranges of names.values()) ranges.reverse();
     return names;
   });
 }

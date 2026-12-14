@@ -12,6 +12,14 @@ fun asText() = 2
 fun Any.implicitText() = asText()
 fun explicitText(value: Any) = value.asText()
 fun plainText() = asText()
+fun literalText() = "abc".asText()
+fun String.receiverText() = asText()
+fun clientText(client: Client) = client.asText()
+
+class First { class Inner { fun nestedValue() = 1 } }
+class Second { class Inner { fun nestedValue() = 2 } }
+fun innerValue() = Second.Inner().nestedValue()
+
 class Formatter {
     fun String.format() = label()
     fun Int.format() = describe()

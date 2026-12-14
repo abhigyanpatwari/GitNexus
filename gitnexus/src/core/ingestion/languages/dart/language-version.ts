@@ -11,6 +11,7 @@ interface DartLanguageVersionState {
    * the language version supplied by the caller. */
   packageSensitive: boolean;
   indexedCalls?: Record<string, { name: string; range: Range }>;
+  guardedIndexes?: Record<string, true>;
 }
 
 const stateByTree = new WeakMap<object, DartLanguageVersionState>();
@@ -25,6 +26,14 @@ export interface DartCaptureSideChannel {
   readonly kind: 'dart';
   readonly packageLanguageVersionSensitive?: true;
   readonly indexedCalls?: DartLanguageVersionState['indexedCalls'];
+  readonly guardedIndexes?: DartLanguageVersionState['guardedIndexes'];
+}
+
+export function recordDartGuardedIndex(consumer: SyntaxNode): void {
+  const state = stateByTree.get(consumer.tree);
+  if (!state) return;
+  const guards = (state.guardedIndexes ??= {});
+  guards[sourceRangeKey(nodeToCapture('@reference.name', consumer).range)] = true;
 }
 
 export function recordDartIndexedCall(consumer: SyntaxNode, head: SyntaxNode): void {
@@ -96,12 +105,13 @@ export function collectDartCaptureSideChannel(
   filePath: string,
 ): DartCaptureSideChannel | undefined {
   if (latestCapture?.filePath !== filePath) return undefined;
-  const { packageSensitive, indexedCalls } = latestCapture.state;
-  if (!packageSensitive && !indexedCalls) return undefined;
+  const { packageSensitive, indexedCalls, guardedIndexes } = latestCapture.state;
+  if (!packageSensitive && !indexedCalls && !guardedIndexes) return undefined;
   return {
     kind: 'dart',
     ...(packageSensitive && { packageLanguageVersionSensitive: true }),
     ...(indexedCalls && { indexedCalls }),
+    ...(guardedIndexes && { guardedIndexes }),
   };
 }
 

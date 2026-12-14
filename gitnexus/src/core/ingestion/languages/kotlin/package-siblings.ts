@@ -11,7 +11,11 @@ function moduleDirectory(file: string): string {
   // src. For custom layouts keep the innermost src directory as the root.
   const sourceSet = normalized.search(/(?:^|\/)src\/[^/]+\/(?:kotlin|java)\//);
   const root = sourceSet < 0 ? normalized.lastIndexOf('/src/') : sourceSet;
-  return root < 0 ? '' : normalized.slice(0, root);
+  if (root >= 0) return normalized.slice(0, root);
+  // Without a source set or build model, keep sibling directories under
+  // one project together without exporting internals to another project.
+  const top = normalized.indexOf('/');
+  return top < 0 || normalized.startsWith('src/') ? '' : normalized.slice(0, top);
 }
 
 const kotlinPackageSiblingVisibility = createJvmPackageSiblingVisibility({

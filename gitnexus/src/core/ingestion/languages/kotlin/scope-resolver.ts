@@ -46,6 +46,7 @@ import {
   resolveKotlinMember,
   resolveKotlinFreeCall,
   resolveKotlinExternalMember,
+  resolveKotlinNestedReceiver,
 } from './member-lookup.js';
 
 /**
@@ -140,6 +141,7 @@ export const kotlinScopeResolver: ScopeResolver = {
   conversionRankFn: kotlinConversionRank,
   resolveDependentReferences: resolveKotlinArgumentCalls,
   resolveReceiverMember: resolveKotlinMember,
+  resolveReceiverChainOwner: resolveKotlinNestedReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,
   resolveUnqualifiedCall: resolveKotlinFreeCall,
 

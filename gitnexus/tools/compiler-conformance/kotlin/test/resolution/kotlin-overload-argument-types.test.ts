@@ -141,6 +141,21 @@ fun callOuterLambda(n: Int, pairs: List<Pair<Long, Long>>) =
 fun callVararg(vararg values: Int) = Sizes.size(values)
 // LogA? does not convert to LogA, so Kotlin picks n(Any?).
 fun callNullable(log: LogA?) = Nullable.n(log)
+fun callNonNull(log: LogA?) {
+    if (log != null) Nullable.n(log)
+}
+fun callBeforeCheck(b: Base) {
+    Smart.s(b)
+    if (b is LogA) b.toString()
+}
+fun callAfterCheck(b: Base) {
+    if (b is LogA) b.toString()
+    Smart.s(b)
+}
+fun callAfterGuard(b: Base) {
+    if (b !is LogA) return
+    Smart.s(b)
+}
 // make() is untyped: only m(Base, Long) accepts a Base, so the Int slot
 // must not decide the call.
 fun callMixedUnknown() = Mixed.m(make(), 5)
@@ -222,7 +237,11 @@ const ROWS: readonly Row[] = [
   { source: 'callWhenInitializer', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callOuterLambda', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callVararg', member: 'size', targets: [] },
-  { source: 'callNullable', member: 'n', targets: [] },
+  { source: 'callNullable', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~Any?'] },
+  { source: 'callNonNull', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~LogA'] },
+  { source: 'callBeforeCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  { source: 'callAfterCheck', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  { source: 'callAfterGuard', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
   { source: 'callMixedUnknown', member: 'm', targets: [] },
   {
     source: 'callSameCallback',
@@ -241,10 +260,10 @@ const ROWS: readonly Row[] = [
   { source: 'callImplicitIt', member: 'different', targets: [] },
   { source: 'callTypeParameter', member: 'p', targets: [] },
   { source: 'callGenericLocal', member: 't', targets: [] },
-  { source: 'callSmartCast', member: 's', targets: [] },
+  { source: 'callSmartCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
   { source: 'callShadowedCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callShadowedWhen', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
-  { source: 'callCapturedCast', member: 's', targets: [] },
+  { source: 'callCapturedCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
   { source: 'callNamed', member: 'k', targets: [] },
   { source: 'callBeforeDeclaration', member: 'p', targets: [] },
 ];

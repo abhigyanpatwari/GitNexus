@@ -300,14 +300,34 @@ describe('Kotlin arguments for overload selection', () => {
     },
   );
 
-  it('declines named, spread, smart-cast and erased arguments', () => {
+  it('keeps nullability and scopes a positive smart cast to its branch', () => {
     const source = `fun test(x: Base, xs: Array<Base>, y: Base?) {
+      pick(x)
       if (x is Item) pick(x)
+      pick(x)
       pick(xs, y)
+      if (y != null) pick(y)
+    }`;
+    expect(argumentTypes(source)).toEqual([['Base'], ['Item'], ['Base'], ['', 'Base?'], ['Base']]);
+  });
+
+  it('declines named and spread arguments', () => {
+    const source = `fun test(xs: Array<Base>) {
       pick(1, x = 2)
       pick(*xs)
     }`;
-    expect(argumentTypes(source)).toEqual([[''], ['', ''], ['', ''], ['']]);
+    expect(argumentTypes(source)).toEqual([['', ''], ['']]);
+  });
+
+  it('clears safe calls when an older parse replaces this file', () => {
+    const filePath = 'nullable.kt';
+    emitKotlinScopeCaptures('fun use(x: String?) { x?.tag(); x.tag() }', filePath);
+    const data = collectKotlinCaptureSideChannel(filePath);
+    expect(data?.safeCalls).toHaveLength(1);
+    const old = { ...data };
+    delete old.safeCalls;
+    applyKotlinCaptureSideChannel({ filePath, captureSideChannel: old } as ParsedFile);
+    expect(collectKotlinCaptureSideChannel(filePath)?.safeCalls).toBeUndefined();
   });
 });
 

@@ -19,6 +19,12 @@ class Repo {
 }
 void argument(List<User> users) { users[0].save(); }
 void nullable(List<User?>? users) { users![0]!.save(); }
+void safe(List<User?> users) { users[0]?.save(); }
+void unguarded(List<User?> users) { users[0].save(); }
+void wrongAssertion(List<User?>? users) { users![0].save(); }
+void nestedSafe(List<List<User?>> users) { users[0][1]!.save(); }
+void nestedMissing(List<List<User?>> users) { users[0][1].save(); }
+void wrapped(List<User?> users) { (users[0])!.save(); }
 void byIndex(List<User> users, int i) { users[i].save(); }
 typedef Index = int;
 void aliasedIndex(List<User> users, Index key) { users[key].save(); }
@@ -90,6 +96,9 @@ describe('Dart typed postfix receivers', () => {
   it.each([
     'argument',
     'nullable',
+    'safe',
+    'nestedSafe',
+    'wrapped',
     'byIndex',
     'aliasedIndex',
     'assertedIndex',
@@ -116,6 +125,9 @@ describe('Dart typed postfix receivers', () => {
   it.each([
     'badString',
     'badNumber',
+    'unguarded',
+    'wrongAssertion',
+    'nestedMissing',
     'badBool',
     'badNull',
     'wrongType',
@@ -210,6 +222,22 @@ void excluded(different.List<User> users) { users[0].save(); }
 });
 
 describe('indexing a returned Dart List', () => {
+  it('preserves guards on nullable elements across cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `class User { void save() {} }
+void guarded(List<User?> xs) { xs[0]?.save(); }
+void asserted(List<User?> xs) { xs[0]!.save(); }
+void invalid(List<User?> xs) { xs[0].save(); }
+`,
+      },
+      [
+        'Function:app.dart:guarded -> Method:app.dart:User.save#0',
+        'Function:app.dart:asserted -> Method:app.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('replays a prefixed core List and its selected call from the parse cache', async () => {
     await assertCachedCalls(
       {

@@ -6,8 +6,8 @@ it('replays the selected constructor or same-name factory and its consumer', asy
     {
       'Api.kt': `package fx
 class Box(val count: Int)
-class Value
-fun Box(): Value = Value()
+object Value
+fun Box(): Value = Value
 object Sink {
     fun accept(x: Box) = 1
     fun accept(x: Value) = 2

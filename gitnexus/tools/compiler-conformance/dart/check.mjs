@@ -21,19 +21,29 @@ function analyze(cwd, { root, files, names }) {
   );
   const selected = new Map(definitions);
   assert.equal(selected.size, definitions.length, 'Duplicate Dart declaration');
-  const report = compilerReport(
-    'Dart analyzer',
-    selected,
-    calls.filter((call) => call.id !== null),
-  );
-  for (const { file, start, end, name, id, indexError } of calls) {
-    if (id !== null) continue;
+  const accepted = [];
+  const rejected = [];
+  const errors = new Set(diagnostics);
+  for (const call of calls) {
+    const { file, start, end, name, id, indexError } = call;
+    // Recovery can supply a method element even when the receiver is
+    // nullable. Require the diagnostic to point at this exact method.
+    const unchecked = file + ':' + start + ' UNCHECKED_USE_OF_NULLABLE_VALUE';
+    if (id !== null && !errors.has(unchecked)) {
+      accepted.push(call);
+      continue;
+    }
     const error = indexError
       ? file + ':' + indexError + ' ARGUMENT_TYPE_NOT_ASSIGNABLE'
       : file + ':' + start + ' UNDEFINED_METHOD';
-    assert.ok(diagnostics.includes(error), 'No matching diagnostic for ' + name + ' at ' + error);
-    report.sites.push({ file, start, end, name, status: 'rejected' });
+    assert.ok(
+      errors.has(error) || errors.has(unchecked),
+      'No matching diagnostic for ' + name + ' at ' + error,
+    );
+    rejected.push({ file, start, end, name, status: 'rejected' });
   }
+  const report = compilerReport('Dart analyzer', selected, accepted);
+  report.sites.push(...rejected);
   return { ...report, diagnostics };
 }
 

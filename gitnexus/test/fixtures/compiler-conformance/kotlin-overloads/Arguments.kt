@@ -17,3 +17,19 @@ fun outerArgument(value: Input, items: List<Input>) {
     items.forEach { value -> if (value is Refined) value.toString() }
     select(value)
 }
+
+fun aroundTest(value: Input) {
+    select(value)
+    if (value is Refined) select(value)
+    select(value)
+}
+
+object Nullable {
+    fun consume(input: Refined) = 1
+    fun consume(input: Any?) = 2
+}
+
+fun nullableArgument(input: Refined?) {
+    Nullable.consume(input)
+    if (input != null) Nullable.consume(input)
+}

@@ -33,6 +33,7 @@ import {
   setKotlinArgumentCalls,
   literalReceiverKey,
   setKotlinLiteralReceivers,
+  setKotlinSafeCalls,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -178,6 +179,7 @@ export function emitKotlinScopeCaptures(
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
   const packageFunctions: Record<string, 'internal' | 'public'> = {};
   const literalReceivers: Record<string, string> = {};
+  const safeCalls: string[] = [];
   const argumentCalls: Record<string, string[]> = {};
   const springMemberCallNodeIds = new Set<number>();
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
@@ -603,8 +605,11 @@ export function emitKotlinScopeCaptures(
     // candidate at this range could bind an unrelated top-level function.
     const member = grouped['@reference.call.member'];
     if (member) {
-      const type = simpleValue(groupedNodes['@reference.receiver']);
+      const receiver = groupedNodes['@reference.receiver'];
+      const type = simpleValue(receiver);
       if (type) literalReceivers[literalReceiverKey(member.range)] = type;
+      if (receiver?.nextNamedSibling?.firstChild?.type === '?.')
+        safeCalls.push(literalReceiverKey(member.range));
     }
   }
 
@@ -612,6 +617,7 @@ export function emitKotlinScopeCaptures(
   setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
   setKotlinPackageFunctions(filePath, packageFunctions);
   setKotlinLiteralReceivers(filePath, literalReceivers);
+  setKotlinSafeCalls(filePath, safeCalls);
   setKotlinArgumentCalls(filePath, argumentCalls);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);

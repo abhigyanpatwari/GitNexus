@@ -22,6 +22,11 @@ void indexed(List<User> repos) {
   repos[0].save();
 }
 
+void guardedElement(List<User?> users) {
+  users[0]!.save();
+  users[0]?.save();
+}
+
 void assertedIndex(List<User> repos, int? key) {
   repos[key!].save();
 }

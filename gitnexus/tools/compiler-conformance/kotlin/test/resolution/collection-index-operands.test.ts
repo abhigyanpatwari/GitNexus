@@ -184,9 +184,8 @@ fun extensionReference(xs: Bag<Declared>) = xs[0].items["key"]::save
 registerCollectionCases(
   {
     ...matrixApi,
-    register({ title, run, skip }) {
-      if (skip) throw new Error('Kotlin grammar unavailable');
-      it(title, run);
+    register({ title, run, skip = false }) {
+      it.skipIf(skip)(title, run);
     },
   },
   cases,

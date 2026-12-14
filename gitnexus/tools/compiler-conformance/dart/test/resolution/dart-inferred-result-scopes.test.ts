@@ -1,7 +1,6 @@
 import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
 
-describe(// Skipped when the Dart parser cannot be initialised (probe above).
-'Dart inferred result scopes', () => {
+describe('Dart inferred result scopes', () => {
   const run = useFixture('dart-inferred-results', {
     'models.dart': 'class User { void save() {} }\nclass Address { void save() {} }\n',
     'other.dart': 'class Other {}\n',

@@ -14,7 +14,13 @@
  *     operation selects the element type.
  */
 
-import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import type {
+  CaptureMatch,
+  ParsedImport,
+  ParsedTypeBinding,
+  TypeRef,
+  SourcePosition,
+} from 'gitnexus-shared';
 import { dartNominalType } from './nullable-heritage.js';
 import { invalidDartListIndex } from './built-ins.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
@@ -149,6 +155,14 @@ function invalidIndexOperand(via: IndexRoute): boolean {
   return invalidDartListIndex(key.value) || (target !== undefined && invalidDartListIndex(target));
 }
 
+// The index fold receives the use site's original position, including on
+// cache replay. The same spelling in another file must not inherit a guard.
+const guardedDartIndexSites = new WeakSet<SourcePosition>();
+
+export function markGuardedDartIndex(position: SourcePosition): void {
+  guardedDartIndexSites.add(position);
+}
+
 export function dartElementTypeOf(
   containerType: string,
   via: ElementAccessRoute,
@@ -157,7 +171,13 @@ export function dartElementTypeOf(
   if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
   if (via.hasDeclaration?.('List')) return;
   if (invalidIndexOperand(via)) return via.rejectOperand?.();
-  const element = /^List<(.+)>\??$/.exec(containerType)?.[1]?.replace(/\?$/, '');
+  let element = /^List<(.+)>\??$/.exec(containerType)?.[1];
+  if (element?.endsWith('?')) {
+    const at = via.declarationContext?.useSite.atRange;
+    // A look-ahead probe for another index has no use site. Leave the
+    // nullable spelling intact until a member access can prove the guard.
+    if (at && via.selectedMember && guardedDartIndexSites.has(at)) element = element.slice(0, -1);
+  }
   if (!element || element === 'dynamic' || element === 'void') return;
   return element;
 }

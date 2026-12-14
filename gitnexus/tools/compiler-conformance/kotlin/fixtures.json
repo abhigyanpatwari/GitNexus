@@ -9,10 +9,11 @@
       "label",
       "render",
       "asText",
+      "nestedValue",
       "nestedSource"
     ],
-    "sites": 28,
-    "edges": 27
+    "sites": 32,
+    "edges": 31
   },
   {
     "project": "kotlin-overloads",
@@ -25,10 +26,11 @@
       "split",
       "route",
       "schedule",
-      "select"
+      "select",
+      "consume"
     ],
-    "sites": 36,
-    "edges": 31
+    "sites": 41,
+    "edges": 35
   },
   {
     "project": "kotlin-rejected",

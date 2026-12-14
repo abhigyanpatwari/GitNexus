@@ -53,7 +53,7 @@ import {
   recordDartLocalCallables,
 } from './name-fallback-visibility.js';
 import { captureDartPackageConfig, loadDartPackageConfig } from './package-config.js';
-import { dartElementTypeOf } from './interpret.js';
+import { dartElementTypeOf, markGuardedDartIndex } from './interpret.js';
 import { emitDartPackageDependencies } from './package-dependencies.js';
 import {
   dartModuleExports,
@@ -220,11 +220,13 @@ const indexedCalls = new WeakMap<ReferenceSite, { name: string; range: Range }>(
 
 function bindIndexedCalls(files: readonly ParsedFile[]) {
   for (const file of files) {
-    const calls = (file.captureSideChannel as DartCaptureSideChannel | undefined)?.indexedCalls;
-    if (!calls) continue;
+    const data = file.captureSideChannel as DartCaptureSideChannel | undefined;
+    if (!data?.indexedCalls && !data?.guardedIndexes) continue;
     for (const site of file.referenceSites) {
       if (site.kind !== 'call' || !site.receiverChain) continue;
-      const producer = calls[sourceRangeKey(site.atRange)];
+      const key = sourceRangeKey(site.atRange);
+      if (data.guardedIndexes?.[key]) markGuardedDartIndex(site.atRange);
+      const producer = data.indexedCalls?.[key];
       if (producer) indexedCalls.set(site, producer);
     }
   }

@@ -60,13 +60,14 @@ import type { PipelineResult } from '../../../../../dist/types/pipeline.js';
  */
 function edgesFrom(result: PipelineResult, type: 'CALLS' | 'ACCESSES', file: string): string[] {
   return getRelationships(result, type)
-    .filter((edge) => edge.sourceFilePath === file && edge.targetLabel !== 'Class')
+    .filter((edge) => edge.sourceFilePath === file)
     .map((edge) => {
       const suffix = edge.rel.id.slice(
         edge.rel.id.lastIndexOf(edge.rel.targetId) + edge.rel.targetId.length,
       );
       const site = /^:(\d+):(\d+)/.exec(suffix);
-      return `${edge.rel.sourceId} -> ${edge.rel.targetId} @${site === null ? '-' : `${site[1]}:${site[2]}`}`;
+      const position = site === null ? '-' : `${site[1]}:${site[2]}`;
+      return `${edge.rel.sourceId} -> ${edge.rel.targetId} @${position}`;
     })
     .sort();
 }
@@ -250,6 +251,7 @@ class Holder {
 
   it('(1) a pattern assignment in a local function and matching constants declare nothing', () => {
     expect(edgesFrom(run(), 'CALLS', 'declares_nothing.dart')).toEqual([
+      'Function:declares_nothing.dart:assignsLocal.inner@3:2 -> Class:models.dart:Address @-',
       'Function:declares_nothing.dart:assignsLocal.inner@3:2 -> Method:models.dart:Address.save#0 @6:7',
       'Function:declares_nothing.dart:ifConst -> Method:models.dart:Address.save#0 @12:7',
       'Function:declares_nothing.dart:orPattern -> Method:models.dart:Address.save#0 @21:9',
@@ -260,8 +262,10 @@ class Holder {
 
   it('(2) a closure under a setter, an operator or a `late` initializer keeps the class as `this`', () => {
     expect(edgesFrom(run(), 'CALLS', 'accessor_this.dart')).toEqual([
+      'Class:accessor_this.dart:Svc -> Class:models.dart:Address @-',
       'Class:accessor_this.dart:Svc -> Method:models.dart:Address.run#0 @7:33',
       'Class:accessor_this.dart:Svc -> Method:models.dart:Address.save#0 @10:33',
+      'Property:accessor_this.dart:Svc.lazy -> Class:models.dart:Other @-',
       'Property:accessor_this.dart:Svc.lazy -> Method:models.dart:Address.run#0 @14:33',
     ]);
     expect(edgesFrom(run(), 'ACCESSES', 'accessor_this.dart')).toContain(
@@ -303,6 +307,7 @@ class Holder {
 
   it('(6) `_` on an arrow closure, a for-in or a catch variable is no lexical name and no receiver type', () => {
     expect(edgesFrom(run(), 'CALLS', 'wildcard_closures.dart')).toEqual([
+      'Class:wildcard_closures.dart:Holder -> Class:models.dart:Address @-',
       'Method:wildcard_closures.dart:Holder.arrow#1 -> Method:models.dart:Address.save#0 @6:33',
       'Method:wildcard_closures.dart:Holder.caught#0 -> Method:models.dart:Address.run#0 @12:34',
       'Method:wildcard_closures.dart:Holder.forIn#1 -> Method:models.dart:Address.save#0 @9:37',
@@ -430,6 +435,7 @@ class Init {
     // `fs` is an `Other` inside each element; only `outer`, whose element
     // binds `gs`, reads the field `Address fs`.
     expect(edgesFrom(run(), 'CALLS', 'initializers.dart')).toEqual([
+      'Class:initializers.dart:Fld -> Class:models.dart:Address @-',
       'Class:initializers.dart:Fld -> Method:models.dart:Address.run#0 @10:50',
     ]);
     expect(outcomesIn(run(), 'initializers.dart')).toEqual([
@@ -526,8 +532,11 @@ void topParam(Other _) {
 
   it('wildcard parameters and locals do not shadow the field named `_`', () => {
     expect(edgesFrom(run(), 'CALLS', 'wildcard.dart')).toEqual([
+      'Class:wildcard.dart:Holder -> Class:models.dart:Address @-',
+      'Class:wildcard.dart:Plain -> Class:models.dart:Address @-',
       'Constructor:wildcard.dart:Holder.Holder#1 -> Method:models.dart:Address.run#0 @6:6',
       'Method:wildcard.dart:Holder.arrowParam#1 -> Method:models.dart:Address.run#0 @11:32',
+      'Method:wildcard.dart:Holder.local#0 -> Class:models.dart:Other @-',
       'Method:wildcard.dart:Holder.local#0 -> Method:models.dart:Address.save#0 @14:6',
       'Method:wildcard.dart:Holder.param#1 -> Method:models.dart:Address.save#0 @9:6',
       'Method:wildcard.dart:Plain.field#0 -> Method:models.dart:Address.run#0 @25:6',
@@ -545,9 +554,12 @@ void topParam(Other _) {
     // `Address _()` published `_ -> Address` on the Module scope, which typed
     // every untyped `_` receiver in the file as `Address`.
     expect(edgesFrom(run(), 'CALLS', 'wildcard_function.dart')).toEqual([
+      'Function:wildcard_function.dart:_ -> Class:models.dart:Address @-',
       'Function:wildcard_function.dart:chain -> Function:wildcard_function.dart:_ @-',
       'Function:wildcard_function.dart:chain -> Method:models.dart:Address.run#0 @28:6',
       'Function:wildcard_function.dart:control -> Method:models.dart:Other.save#0 @24:4',
+      'Function:wildcard_function.dart:inferredLocal -> Class:models.dart:Other @-',
+      'Function:wildcard_function.dart:typedLocal -> Class:models.dart:Other @-',
     ]);
     expect(
       outcomesIn(run(), 'wildcard_function.dart').filter((o) => !o.includes(' forEach ')),
@@ -561,6 +573,7 @@ void topParam(Other _) {
 
   it('a method named `_` on an unrelated class never answers a `_` parameter', () => {
     expect(edgesFrom(run(), 'CALLS', 'wildcard_method.dart')).toEqual([
+      'Method:wildcard_method.dart:Decoy._#0 -> Class:models.dart:Address @-',
       'Method:wildcard_method.dart:Host.control#1 -> Method:models.dart:Other.save#0 @12:6',
     ]);
     expect(outcomesIn(run(), 'wildcard_method.dart')).toEqual([

@@ -61,6 +61,7 @@ import {
   dartUsesWildcardVariables,
   setDartDefaultLanguageVersion,
   recordDartIndexedCall,
+  recordDartGuardedIndex,
 } from './language-version.js';
 import { dartMethodConfig } from '../../method-extractors/configs/dart.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
@@ -1637,6 +1638,15 @@ function emitSelectorReference(
         const receiver =
           computeReceiverText(prev, links, undefined, nameId) ?? parenthesizedReceiver(prev, links);
         const receiverText = receiver?.text ?? null;
+        // An assertion on the list or the key does not guard the element.
+        if (
+          receiver?.chain &&
+          (prevInner.type === 'conditional_assignable_selector' ||
+            links.get(prev.id)?.previous?.firstChild?.type === '!') &&
+          decodeReceiverChain(receiver.chain)?.steps.at(-1)?.kind === 'index'
+        ) {
+          recordDartGuardedIndex(nameId);
+        }
         const cm: CaptureMatch = {
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),
           '@reference.name': nodeToCapture('@reference.name', nameId),

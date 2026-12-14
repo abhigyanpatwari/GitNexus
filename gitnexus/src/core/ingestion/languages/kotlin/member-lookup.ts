@@ -23,8 +23,9 @@ import {
   kotlinOverloadArguments,
 } from './conversion-rank.js';
 import { kotlinFactoryOrConstructor } from './argument-calls.js';
-import { kotlinLiteralReceiver } from './capture-side-channel.js';
+import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 
 function select(
   methods: readonly SymbolDefinition[],
@@ -73,15 +74,42 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
 // mutually incompatible basic types. Every non-null type is a subtype of Any.
 const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any']);
 
+// An exact receiver wins when its arguments match. Only a proven mismatch
+// permits trying the less specific Any overloads.
+function selectExtension(
+  target: SymbolDefinition | string,
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  const exact: SymbolDefinition[] = [];
+  const general: SymbolDefinition[] = [];
+  for (const def of candidates) {
+    const receiver = extensionReceiver(def, scopes);
+    if (!receiver) continue;
+    const owner = extensionOwner(receiver, scopes);
+    if (!owner && receiver.rawName === 'Any') general.push(def);
+    else if (
+      typeof target === 'string'
+        ? !owner && receiver.rawName === target
+        : owner?.nodeId === target.nodeId
+    )
+      exact.push(def);
+  }
+  const best = exact.length ? select(exact, site) : undefined;
+  if (best && best.kind !== 'inapplicable') return best;
+  return general.length ? select(general, site) : best;
+}
+
 // Kotlin built-ins often have no source declaration in the workspace.
 // A user class named String must still take the ordinary member path.
-function builtInExtension(type: string, site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+function builtInExtension(
+  type: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
   if (!EXTENSION_RECEIVERS.has(type)) return;
-  const extensions = visibleExtensions(site, site.name, scopes).filter((def) => {
-    const receiver = extensionReceiver(def, scopes);
-    return receiver?.rawName === type && !extensionOwner(receiver, scopes);
-  });
-  if (extensions.length) return select(extensions, site);
+  return selectExtension(type, visibleExtensions(site, site.name, scopes), site, scopes);
 }
 
 export const resolveKotlinExternalMember: NonNullable<
@@ -99,6 +127,7 @@ export const resolveKotlinExternalMember: NonNullable<
   const type = literal ?? binding?.rawName;
   if (!type || !EXTENSION_RECEIVERS.has(type) || (binding && extensionOwner(binding, scopes)))
     return;
+  if (binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange)) return;
   const result = builtInExtension(type, site, scopes);
   return result?.kind === 'resolved' ? result.definition : undefined;
 };
@@ -148,12 +177,50 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     return false;
   });
   if (inherited) return;
-  const extensions = visibleExtensions(site, name, scopes).filter((def) => {
-    if (exclude?.(def)) return false;
-    const receiver = extensionReceiver(def, scopes);
-    return receiver && extensionOwner(receiver, scopes)?.nodeId === owner.nodeId;
+  const visible = visibleExtensions(site, name, scopes);
+  const extensions = exclude ? visible.filter((def) => !exclude(def)) : visible;
+  if (!extensions.length || requiresSafeCall(site, scopes)) return rejection;
+  return selectExtension(owner, extensions, site, scopes) ?? rejection;
+};
+
+function requiresSafeCall(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
+  if (!site.explicitReceiver || site.receiverChain) return false;
+  const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+    position: site.atRange,
   });
-  return extensions.length ? select(extensions, site) : rejection;
+  if (!binding?.declaredSpelling?.endsWith('?')) return false;
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  return !file || !isKotlinSafeCall(file, site.atRange);
+}
+
+// B.Inner().method() can name a class directly owned by B. Never look up
+// Inner by its simple name elsewhere or through a value shadowing B.
+export const resolveKotlinNestedReceiver: NonNullable<
+  ScopeResolver['resolveReceiverChainOwner']
+> = (site, scopes) => {
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (!chain || chain.truncated || chain.steps.length !== 1) return;
+  const step = chain.steps[0];
+  if (step.kind !== 'call') return;
+  const position = site.atRange;
+  if (findReceiverTypeBinding(site.inScope, chain.baseReceiverName, scopes, { position })) return;
+  const base = lookupNameClaim(site.inScope, chain.baseReceiverName, scopes, {
+    position,
+    purpose: 'value',
+  });
+  if (base.status !== 'resolved' || base.bindings.length !== 1) return;
+  const { def: owner } = base.bindings[0];
+  if (owner.type !== 'Class' || !owner.declarationRange) return;
+  const id = makeScopeId({
+    filePath: owner.filePath,
+    range: owner.declarationRange,
+    kind: 'Class',
+  });
+  const nested = scopes.scopeTree.getScope(id)?.bindings.get(step.name);
+  if (nested?.length !== 1) return;
+  const { def } = nested[0];
+  if (def.type !== 'Class' || def.ownerId !== owner.nodeId || !def.qualifiedName) return;
+  return { def, declaredSpelling: def.qualifiedName };
 };
 
 // Both class methods and top-level extensions have an implicit receiver.

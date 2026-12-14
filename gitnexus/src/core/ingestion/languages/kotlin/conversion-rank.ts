@@ -7,8 +7,8 @@
  * arguments reach this function only from literals. A variable uses
  * `kotlin.Int` to preserve the distinction through the capture format.
  *   - 0: identity
- *   - 1: an `Int` literal to `Long`
- *   - Infinity: two different basic types
+ *   - 1: an `Int` literal to `Long`, or a nullable type to `Any?`
+ *   - Infinity: disjoint basic types or a nullable value to a non-null type
  *   - undefined: anything else (class types, `Any`, `Number`, a literal to
  *     `Short` or `Byte`, which depends on its value)
  */
@@ -36,12 +36,18 @@ export const BASIC_TYPES: ReadonlySet<string> = new Set([
   'ULong',
 ]);
 
+function nullableRank(paramType: string): number | undefined {
+  if (!paramType.endsWith('?')) return Infinity;
+  return paramType === 'Any?' ? 1 : undefined;
+}
+
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
+  if (argType === paramType) return 0;
+  if (argType.endsWith('?')) return nullableRank(paramType);
   if (argType === 'kotlin.Int') {
     if (paramType === 'Int') return 0;
     return BASIC_TYPES.has(paramType) ? Infinity : undefined;
   }
-  if (argType === paramType) return 0;
   if (argType === 'Int' && paramType === 'Long') return 1;
   if (argType === 'Int' && (paramType === 'Short' || paramType === 'Byte')) return undefined;
   return BASIC_TYPES.has(argType) && BASIC_TYPES.has(paramType) ? Infinity : undefined;
@@ -79,6 +85,7 @@ export function kotlinOverloadArguments(
 
 /** An unknown argument can rule out the apparent winner in another slot. */
 export const kotlinConversionRank: ConversionRankFn = Object.assign(rankKotlinConversion, {
+  ranksDeclaredParameterTypes: true,
   unknownArgumentsAreOpaque: true,
   // A sole member (including a generated setter) needs no overload choice.
   rankOverloadedReceiversOnly: true,

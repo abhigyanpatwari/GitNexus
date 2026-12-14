@@ -115,6 +115,24 @@ fun invalid() { 5.slug(); slug() }
 });
 
 describe('Kotlin source roots and built-in extensions', () => {
+  it('distinguishes a safe call on a nullable receiver across cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'Call.kt': `class Item
+fun Any.tag() = 0
+fun item(value: Item?) = value?.tag()
+fun text(value: String?) = value?.tag()
+fun invalidItem(value: Item?) = value.tag()
+fun invalidText(value: String?) = value.tag()
+`,
+      },
+      [
+        'Function:Call.kt:item#1~Item -> Function:Call.kt:tag#0~receiver:Any',
+        'Function:Call.kt:text#1~String -> Function:Call.kt:tag#0~receiver:Any',
+      ],
+    );
+  }, 120_000);
+
   it('keeps a nested src package in the module across cache replay', async () => {
     await assertCachedCalls(
       {
@@ -135,6 +153,16 @@ fun tag() = 2
 fun Any.implicit() = tag()
 fun explicit(value: Any) = value.tag()
 fun plain() = tag()
+fun literal() = "x".tag()
+fun String.nested() = tag()
+class Item
+fun project(item: Item) = item.tag()
+fun Any.specific() = 1
+fun String.specific() = 2
+fun precise() = "x".specific()
+fun Any.other(input: Int) = input
+fun String.other(input: String) = input
+fun different() = "x".other(1)
 `,
   });
   it('prefers an Any extension only when the call has a receiver', () => {
@@ -143,9 +171,14 @@ fun plain() = tag()
         .map(({ rel }) => rel.sourceId + ' -> ' + rel.targetId)
         .sort(),
     ).toEqual([
+      'Function:Api.kt:different#0 -> Function:Api.kt:other#1~Int~receiver:Any',
       'Function:Api.kt:explicit#1~Any -> Function:Api.kt:tag#0~receiver:Any',
       'Function:Api.kt:implicit#0~receiver:Any -> Function:Api.kt:tag#0~receiver:Any',
+      'Function:Api.kt:literal#0 -> Function:Api.kt:tag#0~receiver:Any',
+      'Function:Api.kt:nested#0~receiver:String -> Function:Api.kt:tag#0~receiver:Any',
       'Function:Api.kt:plain#0 -> Function:Api.kt:tag#0',
+      'Function:Api.kt:precise#0 -> Function:Api.kt:specific#0~receiver:String',
+      'Function:Api.kt:project#1~Item -> Function:Api.kt:tag#0~receiver:Any',
     ]);
   });
 });
@@ -154,6 +187,7 @@ describe('Kotlin custom source directories', () => {
   const result = useFixture('kotlin-custom-layout', {
     'library/definitions/Api.kt': 'package fx\ninternal fun shared() = 1\n',
     'library/consumers/Use.kt': 'package fx\nfun use() = shared()\n',
+    'other/consumers/Use.kt': 'package fx\nfun outside() = shared()\n',
     'src/modules/one/src/custom/Api.kt': 'package fx\ninternal fun confined() = 1\n',
     'src/modules/two/src/custom/Use.kt': 'package fx\nfun foreign() = confined()\n',
   });

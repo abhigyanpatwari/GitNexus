@@ -1,7 +1,6 @@
 import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
 
-describe(// Skipped when the Dart parser cannot be initialised (probe above).
-'Dart branch binding visibility', () => {
+describe('Dart branch binding visibility', () => {
   const run = useFixture('dart-branch-bindings', {
     'app.dart': `class Outer { List<Inner> items() => []; void save() {} }
 class Inner { void save() {} }
