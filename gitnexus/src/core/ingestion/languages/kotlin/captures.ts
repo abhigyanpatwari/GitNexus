@@ -198,7 +198,12 @@ export function emitKotlinScopeCaptures(
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
   const typedLoopVariables = new Set<number>();
   // Emit in the usual capture order while sharing the lexical environment of each binder.
-  const binderTypes: KotlinBinderTypes = { loops: [], lambdas: [], typedLoopVariables };
+  const binderTypes: KotlinBinderTypes = {
+    loops: [],
+    lambdas: [],
+    typedLoopVariables,
+    argumentTypes: new Map(),
+  };
   const out: CaptureMatch[] = [
     ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
     ...binderTypes.loops,
@@ -499,6 +504,21 @@ export function emitKotlinScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(groupedNodes[declTag], 'function_declaration');
       if (fnNode !== null) {
+        // A private top-level overload participates only in calls from this file.
+        if (fnNode.parent?.type === 'source_file') {
+          const modifiers = fnNode.namedChildren.find((child) => child.type === 'modifiers');
+          if (
+            modifiers?.namedChildren.some(
+              (child) => child.type === 'visibility_modifier' && child.text === 'private',
+            )
+          ) {
+            grouped['@declaration.is-exported'] = syntheticCapture(
+              '@declaration.is-exported',
+              fnNode,
+              'false',
+            );
+          }
+        }
         const arity = computeKotlinArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -546,7 +566,9 @@ export function emitKotlinScopeCaptures(
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
-          JSON.stringify(args.map(inferArgType)),
+          JSON.stringify(
+            args.map((arg) => binderTypes.argumentTypes.get(arg.id) ?? inferArgType(arg)),
+          ),
         );
       }
     }
@@ -772,6 +794,7 @@ interface KotlinBinderTypes {
   readonly loops: CaptureMatch[];
   readonly lambdas: CaptureMatch[];
   readonly typedLoopVariables: Set<number>;
+  readonly argumentTypes: Map<number, string>;
 }
 
 function synthesizeKotlinLoopBindings(
@@ -1319,16 +1342,14 @@ function findEnclosingCallExpression(lambdaNode: SyntaxNode): SyntaxNode | null 
   return null;
 }
 
-/** The nodes that declare a name in a function body, for the local-assignment
- *  synthesis: a local, a loop body (its loop's variables), a lambda (its
- *  parameters), a catch block (its parameter) and a nested function (its
- *  parameters). */
+/** Visit arguments alongside the declarations that can change their bindings. */
 const KOTLIN_LOCAL_BINDERS = [
   'property_declaration',
   'control_structure_body',
   'lambda_literal',
   'catch_block',
   'function_declaration',
+  'value_argument',
 ];
 
 function kotlinLocalBindings(fnNode: SyntaxNode) {
@@ -1404,6 +1425,15 @@ function captureKotlinParameters(
   { localTypes, declare }: ReturnType<typeof kotlinLocalBindings>,
   { returnTypes, binderTypes, classMembers }: KotlinLocalContext,
 ): void {
+  // Save the positional argument's type before a later shadowing declaration
+  // can replace it. Named arguments need a parameter mapping first.
+  if (node.type === 'value_argument') {
+    const value = node.namedChildCount === 1 ? node.namedChild(0) : null;
+    if (value?.type !== 'simple_identifier') return;
+    const type = localTypes.get(value.text);
+    if (type !== undefined) binderTypes.argumentTypes.set(node.id, type);
+    return;
+  }
   // A loop variable, lambda parameter or catch parameter hides an outer
   // declaration of its name inside its body, with the type its own
   // binding has: `for (l in us) { val c = l }` types `c` as `l` does.
@@ -1838,8 +1868,6 @@ function kotlinLiteralType(
   localTypes: KotlinLocals,
 ): string | undefined {
   if (value.type === 'simple_identifier') return localTypes.get(value.text);
-  if (value.type === 'long_literal') return 'Long';
-  if (value.type === 'real_literal' && /[fF]$/.test(value.text)) return 'Float';
   if (value.type === 'call_expression') return undefined;
   return inferArgType(arg);
 }
@@ -2269,10 +2297,11 @@ function inferArgType(argNode: SyntaxNode): string {
   const value = argNode.namedChild(0) ?? argNode;
   switch (value.type) {
     case 'integer_literal':
-    case 'long_literal':
       return 'Int';
+    case 'long_literal':
+      return 'Long';
     case 'real_literal':
-      return 'Double';
+      return /[fF]$/.test(value.text) ? 'Float' : 'Double';
     case 'string_literal':
     case 'line_string_literal':
     case 'multi_line_string_literal':

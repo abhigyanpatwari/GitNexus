@@ -65,7 +65,8 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
     const targets = (caller: string) =>
       getRelationships(read(), 'CALLS')
         .filter(
-          ({ rel, target }) => rel.sourceId === 'Function:Shadow.kt:' + caller && target === 'mark',
+          ({ rel, target }) =>
+            rel.sourceId.startsWith(`Function:Shadow.kt:${caller}#`) && target === 'mark',
         )
         .map(({ rel }) => {
           const [line, col] = rel.id.split(':').slice(-4, -2).map(Number);
