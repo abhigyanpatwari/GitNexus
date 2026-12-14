@@ -10,8 +10,8 @@
  *     never produce a real IMPORTS edge (`resolveDartImportTarget` returns
  *     `null` for them).
  *   - `interpretDartTypeBinding` — `@type-binding.*` → a `ParsedTypeBinding`,
- *     normalizing the Dart type (strip nullable `?`, unwrap single-arg
- *     container generics like `Future<X>`/`List<X>`, drop library prefixes).
+ *     normalizing the Dart type while preserving `List<X>` until an index
+ *     operation selects the element type.
  */
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';

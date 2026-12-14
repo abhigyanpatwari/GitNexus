@@ -118,10 +118,17 @@ function declaredIn(
     case 'for_statement': {
       // The loop variable is in scope in the body, not the iterated expression.
       if (use.type !== 'control_structure_body') return undefined;
+      const pattern = node.namedChildren.find((c) => c?.type === 'multi_variable_declaration');
+      if (pattern) return componentNames(pattern).includes(name) ? '' : undefined;
       const variable = node.namedChildren.find((c) => c?.type === 'variable_declaration');
       return variable !== undefined && variableName(variable) === name
         ? variableTypeSpelling(typeChild(variable))
         : undefined;
+    }
+    case 'when_expression': {
+      if (use.type !== 'when_entry') return undefined;
+      const subject = node.namedChildren.find((c) => c?.type === 'when_subject');
+      return subject && componentNames(subject).includes(name) ? '' : undefined;
     }
     case 'catch_block': {
       if (use.type !== 'statements') return undefined;
@@ -137,8 +144,17 @@ function parameterType(fn: SyntaxNode, name: string): string | undefined {
   const params = fn.namedChildren.find((c) => c?.type === 'function_value_parameters');
   for (const param of params?.namedChildren ?? []) {
     if (param?.type !== 'parameter') continue;
-    const declared = param.namedChildren.find((c) => c?.type === 'simple_identifier');
-    if (declared?.text === name) return variableTypeSpelling(typeChild(param));
+    if (variableName(param) !== name) continue;
+    // The annotation on a vararg describes each element. Reading the
+    // parameter inside the function produces the entire array.
+    let modifiers = param.previousNamedSibling;
+    while (modifiers?.isExtra) modifiers = modifiers.previousNamedSibling;
+    if (
+      modifiers?.type === 'parameter_modifiers' &&
+      modifiers.namedChildren.some((m) => m?.text === 'vararg')
+    )
+      return '';
+    return variableTypeSpelling(typeChild(param));
   }
   return undefined;
 }
@@ -150,13 +166,25 @@ function lambdaParameterType(lambda: SyntaxNode, name: string): string | undefin
       return variableTypeSpelling(typeChild(param));
     }
     // A destructured `(a, b) ->` binds names whose types are not declared here.
-    if (param?.type === 'multi_variable_declaration' && param.text.includes(name)) return '';
+    if (param?.type === 'multi_variable_declaration' && componentNames(param).includes(name))
+      return '';
   }
   return undefined;
 }
 
 function variableName(variable: SyntaxNode): string | undefined {
   return variable.namedChildren.find((c) => c?.type === 'simple_identifier')?.text;
+}
+
+/** A component or when subject can shadow a typed binding without supplying a type. */
+function componentNames(pattern: SyntaxNode): string[] {
+  const names: string[] = [];
+  for (const child of pattern.namedChildren) {
+    if (child?.type !== 'variable_declaration') continue;
+    const name = variableName(child);
+    if (name && name !== '_') names.push(name);
+  }
+  return names;
 }
 
 interface BlockLocal {
@@ -188,10 +216,19 @@ function blockLocals(block: SyntaxNode): ReadonlyMap<string, BlockLocal> {
     const locals = new Map<string, BlockLocal>();
     for (const statement of block.namedChildren) {
       if (statement?.type !== 'property_declaration') continue;
-      const variable = statement.namedChildren.find((c) => c?.type === 'variable_declaration');
-      const name = variable === undefined ? undefined : variableName(variable);
+      const variable = statement.namedChildren.find(
+        (c) => c?.type === 'variable_declaration' || c?.type === 'multi_variable_declaration',
+      );
+      if (!variable) continue;
+      if (variable.type === 'multi_variable_declaration') {
+        for (const name of componentNames(variable)) {
+          if (!locals.has(name)) locals.set(name, { end: statement.endIndex, type: '' });
+        }
+        continue;
+      }
+      const name = variableName(variable);
       // A block cannot redeclare a local, so the first declaration is the one.
-      if (variable === undefined || name === undefined || locals.has(name)) continue;
+      if (name === undefined || locals.has(name)) continue;
       locals.set(name, { end: statement.endIndex, type: localType(statement, variable) });
     }
     return locals;

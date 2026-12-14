@@ -25,6 +25,11 @@ object Width {
     fun t(n: Long): Int = 1
 }
 
+object Sizes {
+    fun size(value: Int) = 1
+    fun size(values: IntArray) = values.size
+}
+
 object Widen {
     fun w(n: Long): Int = 0
     fun w(s: String): Int = 1
@@ -94,6 +99,29 @@ fun callFloatLiteral() = Real.f(1.0f)
 
 // An Int variable does not convert to Long; only a literal does.
 fun callIntVariable(n: Int) = Widen.w(n)
+// An untyped inner declaration must not inherit the outer Int.
+fun callDestructured(n: Int, pair: Pair<Long, Long>): Int {
+    val (n, _) = pair
+    return Width.t(n)
+}
+fun callLoopComponent(n: Int, pairs: List<Pair<Long, Long>>): Int {
+    for ((n, _) in pairs) return Width.t(n)
+    return -1
+}
+fun callWhenSubject(n: Int) = when (val n = 5L) {
+    5L -> Width.t(n)
+    else -> 0
+}
+// The subject is not in scope in its own initializer. A component
+// with a longer name does not hide n, either.
+fun callWhenInitializer(n: Int) = when (val n = Width.t(n)) {
+    0 -> n
+    else -> 1
+}
+fun callOuterLambda(n: Int, pairs: List<Pair<Long, Long>>) =
+    pairs.map { (number, _) -> Width.t(n) }
+// A vararg parameter holds an array inside the function.
+fun callVararg(vararg values: Int) = Sizes.size(values)
 // LogA? does not convert to LogA, so Kotlin picks n(Any?).
 fun callNullable(log: LogA?) = Nullable.n(log)
 // make() is untyped: only m(Base, Long) accepts a Base, so the Int slot
@@ -140,6 +168,12 @@ const ROWS: readonly Row[] = [
   { source: 'callLiteralToLong', member: 'w', targets: ['Method:Targets.kt:Widen.w#1~Long'] },
   { source: 'callFloatLiteral', member: 'f', targets: ['Method:Targets.kt:Real.f#1~Float'] },
   { source: 'callIntVariable', member: 'w', targets: [] },
+  { source: 'callDestructured', member: 't', targets: [] },
+  { source: 'callLoopComponent', member: 't', targets: [] },
+  { source: 'callWhenSubject', member: 't', targets: [] },
+  { source: 'callWhenInitializer', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'callOuterLambda', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'callVararg', member: 'size', targets: [] },
   { source: 'callNullable', member: 'n', targets: [] },
   { source: 'callMixedUnknown', member: 'm', targets: [] },
   { source: 'callSmartCast', member: 's', targets: [] },
