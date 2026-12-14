@@ -10,7 +10,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
-import { literalMethodName } from './typescript/identifiers.js';
+import { literalMethodName, wellKnownSymbolMethodName } from './typescript/identifiers.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
@@ -287,7 +287,8 @@ const tsExtractFunctionName = (
     node.type === 'method_signature' ||
     node.type === 'abstract_method_signature'
   ) {
-    const funcName = literalMethodName(node.childForFieldName('name'), filePath);
+    const nameNode = node.childForFieldName('name');
+    const funcName = literalMethodName(nameNode, filePath) ?? wellKnownSymbolMethodName(nameNode);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }
   if (node.type !== 'arrow_function' && node.type !== 'function_expression') return null;

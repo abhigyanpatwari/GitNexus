@@ -11,6 +11,29 @@ export { canonicalModuleExportName } from '../../utils/ecmascript-literals.js';
 export const literalPropertyKeyQuery = `[(string) (number) (template_string) (parenthesized_expression)
   (unary_expression operator: ["+" "-"] argument: [(number) (parenthesized_expression)])]`;
 
+/** Query candidate for wellKnownSymbolMethodName (`Symbol.<wellKnown>`). */
+export const wellKnownSymbolKeyQuery =
+  '(member_expression object: (identifier) property: (property_identifier))';
+
+/** ECMAScript well-known symbols (ECMA-262 §6.1.5.1 / §20.4.2 + Explicit Resource Management). */
+export const WELL_KNOWN_SYMBOLS: ReadonlySet<string> = new Set([
+  'iterator',
+  'asyncIterator',
+  'hasInstance',
+  'isConcatSpreadable',
+  'match',
+  'matchAll',
+  'replace',
+  'search',
+  'species',
+  'split',
+  'toPrimitive',
+  'toStringTag',
+  'unscopables',
+  'dispose',
+  'asyncDispose',
+]);
+
 const decimalDigits = String.raw`\d(?:_?\d)*`;
 const decimalInteger = String.raw`(?:0|[1-9](?:_?\d)*)`;
 const decimalMantissa = String.raw`(?:${decimalInteger}(?:\.(?:${decimalDigits})?)?|\.${decimalDigits})`;
@@ -89,4 +112,21 @@ export function literalMethodName(node: SyntaxNode | null, filePath?: string): s
     value = legacyNumericPropertyValue(node, filePath, spelling);
   }
   return value === undefined ? undefined : String(value);
+}
+
+/** Canonical `[Symbol.<name>]` key for ECMAScript well-known symbols, or undefined. */
+export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | undefined {
+  node = unwrapLiteral(node);
+  if (node?.type !== 'member_expression') return undefined;
+  const object = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  if (
+    object?.type !== 'identifier' ||
+    object.text !== 'Symbol' ||
+    property?.type !== 'property_identifier' ||
+    !WELL_KNOWN_SYMBOLS.has(property.text)
+  ) {
+    return undefined;
+  }
+  return `[Symbol.${property.text}]`;
 }

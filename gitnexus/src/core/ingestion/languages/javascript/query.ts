@@ -47,7 +47,7 @@
  */
 
 import Parser from 'tree-sitter';
-import { literalPropertyKeyQuery } from '../typescript/identifiers.js';
+import { literalPropertyKeyQuery, wellKnownSymbolKeyQuery } from '../typescript/identifiers.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
 import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
 import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
@@ -123,7 +123,7 @@ ${unboundCallableQuery('declaration.function')}
   name: (private_property_identifier) @declaration.name) @declaration.method
 
 (method_definition
-  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @declaration.name @literal.key) @declaration.method
+  name: [(string) (number) (computed_property_name [${literalPropertyKeyQuery} ${wellKnownSymbolKeyQuery}])] @declaration.name @literal.key) @declaration.method
 
 ;; Declarations — class fields (JS uses field_definition, not public_field_definition)
 (field_definition
@@ -795,7 +795,7 @@ ${nullTernaryQuery('javascript')}
 (call_expression
   function: (subscript_expression
     object: (_) @reference.receiver
-    index: ${literalPropertyKeyQuery} @reference.name @literal.key)) @reference.call.member
+    index: [${literalPropertyKeyQuery} ${wellKnownSymbolKeyQuery}] @reference.name @literal.key)) @reference.call.member
 
 ;; Awaited member call: await svc.m<T>(...)
 (call_expression

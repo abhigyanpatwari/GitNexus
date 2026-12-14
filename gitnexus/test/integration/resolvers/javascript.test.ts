@@ -1239,3 +1239,49 @@ console.log(localArray(new Array(new T())), templateArray([new Actual()]), array
     expect(suppressionReasonsAt(result(), site)).toEqual(['receiver-unresolved']);
   });
 });
+
+describe('JavaScript well-known Symbol.* methods (Refs #1646)', () => {
+  const result = useFixture('js-well-known-symbols', {
+    'symbols.js': `
+class Range {
+  *[Symbol.iterator]() { yield 1; }
+  get [Symbol.toStringTag]() { return 'Range'; }
+  static [Symbol.hasInstance](x) { return false; }
+  [Symbol.for('custom')]() { return 0; }
+  [Symbol.notWellKnown]() { return 0; }
+}
+
+const iterableObj = {
+  *[Symbol.asyncIterator]() { yield 2; }
+};
+
+function iterateRange() {
+  const r = new Range();
+  return r[Symbol.iterator]();
+}
+`,
+  });
+
+  it('emits Method nodes and HAS_METHOD edges for well-known Symbol.* methods', () => {
+    const methods = getNodesByLabel(result(), 'Method');
+    expect(methods).toContain('[Symbol.iterator]');
+    expect(methods).toContain('[Symbol.toStringTag]');
+    expect(methods).toContain('[Symbol.hasInstance]');
+    expect(methods).toContain('[Symbol.asyncIterator]');
+    expect(methods).not.toContain("[Symbol.for('custom')]");
+    expect(methods).not.toContain('[Symbol.notWellKnown]');
+
+    const hasMethod = getRelationships(result(), 'HAS_METHOD');
+    expect(hasMethod.some((e) => e.source === 'Range' && e.target === '[Symbol.iterator]')).toBe(
+      true,
+    );
+  });
+
+  it('resolves obj[Symbol.iterator]() calls to Range.[Symbol.iterator]', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((e) => e.source === 'iterateRange');
+    expect(calls.map((e) => ({ target: e.target, targetId: e.rel.targetId }))).toContainEqual({
+      target: '[Symbol.iterator]',
+      targetId: 'Method:symbols.js:Range.[Symbol.iterator]',
+    });
+  });
+});

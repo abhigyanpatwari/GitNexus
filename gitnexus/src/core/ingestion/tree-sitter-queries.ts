@@ -20,7 +20,10 @@ import {
   wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
-import { literalPropertyKeyQuery } from './languages/typescript/identifiers.js';
+import {
+  literalPropertyKeyQuery,
+  wellKnownSymbolKeyQuery,
+} from './languages/typescript/identifiers.js';
 
 // An anonymous default class takes its ESM export name in both grammars.
 const anonymousDefaultClassQuery = `
@@ -818,7 +821,7 @@ ${anonymousDefaultClassQuery}
   name: (property_identifier) @name) @definition.method
 
 (method_definition
-  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.method
+  name: [(string) (number) (computed_property_name [${literalPropertyKeyQuery} ${wellKnownSymbolKeyQuery}])] @name @name.literal) @definition.method
 
 ; ES2022 #private methods
 (method_definition

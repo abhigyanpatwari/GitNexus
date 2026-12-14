@@ -3,6 +3,7 @@ import {
   javascriptProvider,
   typescriptProvider,
 } from '../../src/core/ingestion/languages/typescript.js';
+import { wellKnownSymbolMethodName } from '../../src/core/ingestion/languages/typescript/identifiers.js';
 import { createMethodExtractor } from '../../src/core/ingestion/method-extractors/generic.js';
 import {
   javaMethodConfig,
@@ -4909,5 +4910,48 @@ describe('createMethodExtractor — staticOwnerTypes guard (U5)', () => {
       staticOwnerTypes: new Set(), // explicit opt-out: "yes I know, I handle static-ness elsewhere"
     });
     expect(() => createMethodExtractor(config)).not.toThrow();
+  });
+});
+
+describe('wellKnownSymbolMethodName (Refs #1646)', () => {
+  const jsParser = new Parser();
+  jsParser.setLanguage(JavaScript);
+
+  const firstMethodNameNode = (code: string) => {
+    const tree = jsParser.parse(code);
+    const method = tree.rootNode.descendantsOfType('method_definition')[0];
+    return { method, nameNode: method?.childForFieldName('name') ?? null };
+  };
+
+  it.each([
+    ['class Range { [Symbol.iterator]() {} }', '[Symbol.iterator]'],
+    ['class Range { *[Symbol.asyncIterator]() {} }', '[Symbol.asyncIterator]'],
+    ['class Range { static [Symbol.hasInstance](x) { return false; } }', '[Symbol.hasInstance]'],
+    ['class Range { get [Symbol.toStringTag]() { return "Range"; } }', '[Symbol.toStringTag]'],
+    ['class Range { [Symbol.toPrimitive](hint) { return 0; } }', '[Symbol.toPrimitive]'],
+    ['const obj = { *[Symbol.iterator]() {} };', '[Symbol.iterator]'],
+  ])('normalizes %s to %s', (code, expected) => {
+    const { method, nameNode } = firstMethodNameNode(code);
+    expect(method).toBeDefined();
+    expect(wellKnownSymbolMethodName(nameNode)).toBe(expected);
+    if (method) {
+      expect(javascriptProvider.methodExtractor?.extractFunctionName?.(method)?.funcName).toBe(
+        expected,
+      );
+    }
+  });
+
+  it.each([
+    ["class Bad { [Symbol.for('x')]() {} }"],
+    ['class Bad { [obj.prop]() {} }'],
+    ['class Bad { [Symbol.notWellKnown]() {} }'],
+    ['class Bad { [sym]() {} }'],
+  ])('returns undefined for non-well-known computed key %s', (code) => {
+    const { method, nameNode } = firstMethodNameNode(code);
+    expect(method).toBeDefined();
+    expect(wellKnownSymbolMethodName(nameNode)).toBeUndefined();
+    if (method) {
+      expect(javascriptProvider.methodExtractor?.extractFunctionName?.(method)).toBeNull();
+    }
   });
 });

@@ -64,6 +64,7 @@ import {
   canonicalTypeScriptName,
   literalMethodName,
   numericLiteralValue,
+  wellKnownSymbolMethodName,
 } from '../typescript/identifiers.js';
 import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
@@ -1314,7 +1315,7 @@ export function emitJsScopeCaptures(
     }
     const literalKey = groupedNodes['@literal.key'];
     if (literalKey) {
-      const key = literalMethodName(literalKey, filePath);
+      const key = literalMethodName(literalKey, filePath) ?? wellKnownSymbolMethodName(literalKey);
       if (key === undefined) continue;
       const tag = grouped['@declaration.method'] ? '@declaration.name' : '@reference.name';
       grouped[tag] = { ...grouped[tag], text: key };
