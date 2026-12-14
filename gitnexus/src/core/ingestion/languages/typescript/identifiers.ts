@@ -127,6 +127,7 @@ const BLOCK_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'program',
   'statement_block',
   'class_static_block',
+  'switch_body',
 ]);
 
 const VALUE_DECL_TYPES: ReadonlySet<string> = new Set([
@@ -138,6 +139,7 @@ const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
   'function_declaration',
   'generator_function_declaration',
   'class_declaration',
+  'enum_declaration',
 ]);
 
 function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
@@ -214,7 +216,19 @@ function hasHoistedVar(hoistRoot: SyntaxNode, name: string): boolean {
 }
 
 function isSymbolShadowed(node: SyntaxNode): boolean {
+  let prev: SyntaxNode = node;
   for (let scope: SyntaxNode | null = node.parent; scope !== null; scope = scope.parent) {
+    if (scope.type === 'method_definition' && prev.id === scope.childForFieldName('name')?.id) {
+      prev = scope;
+      continue;
+    }
+    if (
+      (scope.type === 'class' || scope.type === 'class_declaration') &&
+      prev.id === scope.childForFieldName('body')?.id &&
+      scope.childForFieldName('name')?.text === 'Symbol'
+    ) {
+      return true;
+    }
     if (FUNCTION_SCOPE_TYPES.has(scope.type)) {
       const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
       if (patternDeclaresName(params, 'Symbol')) return true;
@@ -237,6 +251,13 @@ function isSymbolShadowed(node: SyntaxNode): boolean {
       ) {
         return true;
       }
+    } else if (scope.type === 'switch_body') {
+      for (const clause of scope.namedChildren) {
+        if (clause.type !== 'switch_case' && clause.type !== 'switch_default') continue;
+        for (const stmt of clause.namedChildren) {
+          if (statementDeclaresName(stmt, 'Symbol')) return true;
+        }
+      }
     } else if (BLOCK_SCOPE_TYPES.has(scope.type)) {
       for (const stmt of scope.namedChildren) {
         if (statementDeclaresName(stmt, 'Symbol')) return true;
@@ -245,6 +266,7 @@ function isSymbolShadowed(node: SyntaxNode): boolean {
     if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, 'Symbol')) {
       return true;
     }
+    prev = scope;
   }
   return false;
 }
