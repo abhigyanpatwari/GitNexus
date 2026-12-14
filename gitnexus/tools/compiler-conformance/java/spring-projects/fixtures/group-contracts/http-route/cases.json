@@ -408,11 +408,11 @@
     ]
   },
   {
-    "name": "still combines distinct inherited Spring prefixes that share a leading segment",
-    "project": "still-combines-distinct-inherited-spring",
+    "name": "uses the controller prefix when the interface prefix shares a leading segment",
+    "project": "controller-prefix-replaces-the-interface-prefix",
     "expected": [
       {
-        "contractId": "http::GET::/open/open/ai/query",
+        "contractId": "http::GET::/open/query",
         "type": "http",
         "role": "provider",
         "symbolUid": "",
@@ -424,8 +424,8 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
-          "path": "/open/open/ai/query",
-          "pathSegments": ["open", "open", "ai", "query"],
+          "path": "/open/query",
+          "pathSegments": ["open", "query"],
           "extractionStrategy": "source_scan",
           "framework": "spring"
         }

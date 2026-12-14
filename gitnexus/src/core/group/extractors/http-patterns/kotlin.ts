@@ -1276,13 +1276,16 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         .filter((m): m is { name: string; routes: Array<{ method: string; path: string }> } => {
           return m.name !== null;
         });
+      const mappings = kotlinTypeMappings(typeNode);
       out.push({
         filePath,
         kind,
         name: unquoteKotlinIdentifier(nameNode.text),
         isController: kind === 'class' ? kotlinClassIsController(typeNode) : false,
         classPrefixes: prefixByClassId.get(typeNode.id) ?? [],
-        ...(!kotlinTypeMappings(typeNode).every(kotlinMappingPathsAreLiteral) && {
+        // A mapping without a path is still the type's own mapping, at the root.
+        ...(mappings.length > 0 && { emptyFoldPrefix: 'resolved' as const }),
+        ...(!mappings.every(kotlinMappingPathsAreLiteral) && {
           prefixUnreadable: true,
         }),
         implementedInterfaces: kind === 'class' ? collectKotlinSupertypes(typeNode) : [],
