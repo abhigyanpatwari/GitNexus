@@ -237,7 +237,7 @@
   },
   "python-dict-items-loop/app.py": {
     "captureGroups": 9,
-    "digest": "c96cf28c20ef23f72c824a46bf29e60215d9503298654a42d6b6354f933081da"
+    "digest": "a1226fa98abc4b4b0687bad2268859231ff1503625ab7d6101473a5c0ccd0361"
   },
   "python-dict-items-loop/repo.py": {
     "captureGroups": 18,
@@ -329,7 +329,7 @@
   },
   "python-enumerate-loop/app.py": {
     "captureGroups": 28,
-    "digest": "bd36791dfc6de1908dca33da3a1c1bf96d79f554bf6403f16cb4b3bb36c53679"
+    "digest": "9a05c83a55f0bbf6f90f661a550901ff10ceb47ed6da636a3f8ef7cbd8108a98"
   },
   "python-enumerate-loop/repo.py": {
     "captureGroups": 8,
@@ -361,7 +361,7 @@
   },
   "python-for-call-expr/main.py": {
     "captureGroups": 15,
-    "digest": "1b937e43f7daac20daa819e3e488b8af2708f988f0808dc50596cc2681e7532e"
+    "digest": "3d23e19e243a11ba7ff2ce59be1a6f99370dd3168035a22dc272ebf270c2b1e5"
   },
   "python-for-call-expr/models.py": {
     "captureGroups": 45,
@@ -525,7 +525,7 @@
   },
   "python-member-access-for-loop/app.py": {
     "captureGroups": 28,
-    "digest": "b2cf809b814421441963d9c8d37fbe756f834a0e92c6229279bdc799c4909303"
+    "digest": "dee4d26939e2c9962cf82cadca8ed30d0f3285bec2b3455894e5c7bea2036665"
   },
   "python-member-access-for-loop/models/repo.py": {
     "captureGroups": 7,
@@ -747,6 +747,18 @@
     "captureGroups": 40,
     "digest": "6ad070cc3b7b75d92a70da96ee2dfe512b74f063bb6e5ad809344c8974b02986"
   },
+  "python-parameter-delete/app.py": {
+    "captureGroups": 50,
+    "digest": "60031fe793015e251c7706f1b0d4ed851285ad56cb170829c63650fa3abf6b65"
+  },
+  "python-parameter-flow/app.py": {
+    "captureGroups": 498,
+    "digest": "0ed915281c00a7e77703cb8b858df72dd4d50bb395217149a7f5211de62840b9"
+  },
+  "python-parameter-shadowing/app.py": {
+    "captureGroups": 1265,
+    "digest": "1b44abe6e579239fa2a6cd74db43caec7722dcf3296ccf988724cd24de264ebb"
+  },
   "python-parent-resolution/models/__init__.py": {
     "captureGroups": 1,
     "digest": "c218c1a1106c1dafd85e74c3ed12292e0958fc86a245e078afd896cf190d6407"
@@ -906,6 +918,10 @@
   "python-super-resolution/models/user.py": {
     "captureGroups": 12,
     "digest": "5e2c847ee321e3837c2163429564ecbe48d7906031bcc8d811c69a7b52378701"
+  },
+  "python-takeover-field-owner/app.py": {
+    "captureGroups": 33,
+    "digest": "54785435de8338abe79f0ea425d138a2dff0aeb20a3614be78c2706f02b7ffce"
   },
   "python-union-receiver/app.py": {
     "captureGroups": 128,

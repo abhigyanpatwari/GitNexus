@@ -10,10 +10,10 @@
  *   spelling reductions would read the type argument or the generic owner as
  *   the receiver type;
  * - the parameter must belong to a scoped owner (method, constructor, local
- *   function, operator, conversion operator). Delegate, indexer,
- *   anonymous-method and lambda parameters have no scope, so their binding
- *   would land in the enclosing namespace and leak to same-named receivers in
- *   other files.
+ *   function, operator, conversion operator). A delegate declaration must
+ *   not expose its parameters to the enclosing namespace. An implicitly
+ *   typed lambda can instead receive its own scoped parameter from the
+ *   declared System.Action signature.
  *
  * The grammar places a `params T[]` type and name directly on the parameter
  * list. Its separate capture binds the element of `filerows` to Invoice in
@@ -120,6 +120,9 @@ public class Handlers {
     void UseLambda() {
         Action<Invoice[]> f = filerows => filerows[0].Ship();
     }
+    void UseOrderLambda() {
+        Action<Order[]> f = filerows => filerows[0].Ship();
+    }
 }
 `;
 
@@ -146,10 +149,11 @@ const ROWS: readonly Row[] = [
   { source: 'GenericRankElement', member: 'Save', targets: [] },
   { source: 'GenericArrayDirect', member: 'Clone', targets: [] },
   { source: 'GenericArrayElement', member: 'Save', targets: [] },
-  // The params array binds to Invoice. The delegate's Order[] parameter must
-  // not leak into either caller, including the unscoped lambda parameter.
+  // Neither the delegate's Order[] nor the params Invoice[] may leak into
+  // a sibling lambda. Only changing the Action input changes the owner.
   { source: 'UseParams', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },
-  { source: 'UseLambda', member: 'Ship', targets: [] },
+  { source: 'UseLambda', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },
+  { source: 'UseOrderLambda', member: 'Ship', targets: ['Method:Models.cs:Order.Ship#0'] },
   // A params array binds in a constructor and in a local function as well as in a method.
   { source: 'Handlers', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },
   { source: 'LocalParams', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },

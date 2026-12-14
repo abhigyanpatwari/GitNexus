@@ -15,12 +15,6 @@ import { memberCalls, declinesAt } from '../../../../../test/helpers/resolution-
  * included) as well. A stop at an untyped binder is recorded as
  * `receiver-type-unresolved` with `declineDetail: 'untyped-binder'` and the
  * binder's scope id, so the decline is auditable rather than a silent miss.
- *
- * The TypeScript and Python shapes are already correct on this tree (their
- * name claims stop the walk); they are pinned so the shared change cannot
- * regress them. Ruby now publishes parameter names (RUBY-03), so its block
- * parameter stops the walk too. PHP emits no lexical binder names: its pins
- * characterize today's edges, including known wrong ones, until it opts in.
  */
 import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
 

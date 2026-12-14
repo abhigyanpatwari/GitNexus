@@ -1,5 +1,11 @@
 [
   {
+    "project": "swift-shadowed-loop-owners",
+    "families": ["mark"],
+    "sites": 23,
+    "edges": 21
+  },
+  {
     "project": "swift-written-bindings",
     "families": ["save"],
     "sites": 4,

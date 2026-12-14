@@ -380,6 +380,19 @@ function qualifiedReceiverOwner(
   return parts?.length === 1 ? parts[0] : undefined;
 }
 
+// A visible class named dynamic is static. A class in a sibling namespace
+// cannot override a late-bound receiver or its proven straight-line store.
+function dynamicReceiverOwner(
+  rawName: string,
+  path: string | undefined,
+  scope: ScopeId,
+  names: ReturnType<typeof invocationTypeNames>,
+): SymbolDefinition | null | undefined {
+  const parts = names?.lookupAt(path, scope, 'dynamic');
+  if (parts !== undefined) return parts?.length === 1 ? parts[0] : null;
+  return rawName === 'dynamic' ? null : undefined;
+}
+
 /** A framework primitive has no source owner. Numeric widening is an argument
  * conversion, but cannot make a differently typed extension receiver applicable. */
 export const selectCsharpExtensionReceiver: NonNullable<
@@ -399,10 +412,7 @@ export const selectCsharpExtensionReceiver: NonNullable<
   if (qualified !== undefined) return qualified;
   const constructed = path ? names?.constructedPartsAt(path, scope, actual) : undefined;
   if (constructed?.length === 0) return null;
-  if (actual === 'dynamic') {
-    const owner = findEnclosingClassDef(scope, scopes);
-    if (owner && names?.predefinedKeyword(owner, actual) === 'dynamic') return null;
-  }
+  if (actual === 'dynamic') return dynamicReceiverOwner(ref.rawName, path, scope, names);
   if (!isCsharpReservedTypeKeyword(actual)) return undefined;
   const candidates = extensionTable(scopes).get(site.name);
   const mismatched = candidates?.every(

@@ -24,6 +24,7 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
+import { synthesizeCsharpLocalDeclarations } from './local-declarations.js';
 import { splitUsingDirective } from './import-decomposer.js';
 import { numericIndexOperand } from './numeric-index.js';
 import { recordPrimitiveIndexValue, recordStaticIndexMembers } from './static-index-values.js';
@@ -65,6 +66,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 const RESTRICTED_ACCESS = new Set(['private', 'protected', 'internal']);
 
@@ -444,6 +446,71 @@ function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
   }
 }
 
+function captureGetterRestriction(captures: Record<string, Capture>, property?: SyntaxNode): void {
+  const accessors = property?.childForFieldName('accessors');
+  if (!accessors) return;
+  const getter = accessors.namedChildren.find(
+    (node) => node.childForFieldName('name')?.type === 'get',
+  );
+  if (!getter) {
+    captures['@declaration.restricted-visibility'] = syntheticCapture(
+      '@declaration.restricted-visibility',
+      accessors,
+      'no getter',
+    );
+    return;
+  }
+  const modifiers = collectModifierTexts(getter);
+  if (modifiers.has('private') || (modifiers.has('internal') && !modifiers.has('protected')))
+    captures['@declaration.restricted-visibility'] = syntheticCapture(
+      '@declaration.restricted-visibility',
+      getter,
+      [...modifiers].join(' ') + ' get',
+    );
+}
+
+function groupCsharpCaptures(
+  captures: readonly { name: string; node: SyntaxNode }[],
+  declarations: ReturnType<typeof synthesizeCsharpLocalDeclarations>['declarations'],
+) {
+  const grouped: Record<string, Capture> = {};
+  const nodeMap: Record<string, SyntaxNode> = {};
+  for (const { name, node } of captures) {
+    const tag = '@' + name;
+    if (tag === '@type-binding.alias' && declarations.projectedForeach.has(node.id))
+      return undefined;
+    const source =
+      tag === '@reference.receiver' ? (declarations.qualifiedReceivers.get(node.id) ?? node) : node;
+    grouped[tag] = nodeToCapture(tag, source);
+    nodeMap[tag] = source;
+  }
+  captureGetterRestriction(grouped, nodeMap['@declaration.property']);
+  return captures.length ? { grouped, nodeMap } : undefined;
+}
+
+function appendCsharpDeclarationFacts(
+  grouped: Record<string, Capture>,
+  nodeMap: Record<string, SyntaxNode>,
+  extensionFacts: ReturnType<typeof beginExtensionFacts>,
+  indexerBases: ReturnType<typeof beginIndexerBases>,
+): void {
+  recordExtensionDeclaration(extensionFacts, nodeMap);
+  const member = nodeMap['@declaration.method'] ?? nodeMap['@declaration.property'];
+  const memberName = grouped['@declaration.name'];
+  if (member && memberName) captureMemberType(extensionFacts.members, memberName.range, member);
+  recordIndexerBase(indexerBases, nodeMap);
+  recordStaticIndexMembers(indexerBases, nodeMap['@declaration.class']);
+  const primitiveOwner = nodeMap['@declaration.variable'] ?? nodeMap['@declaration.property'];
+  if (
+    primitiveOwner &&
+    (primitiveOwner.type === 'local_declaration_statement' ||
+      primitiveOwner.type === 'field_declaration' ||
+      primitiveOwner.type === 'property_declaration')
+  )
+    recordPrimitiveIndexValue(indexerBases, primitiveOwner, nodeMap['@declaration.name']);
+  captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
+}
+
 export function emitCsharpScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -467,6 +534,8 @@ export function emitCsharpScopeCaptures(
   tree = recoverNativeTypeParameters(tree, sourceText);
   const extensionFacts = beginExtensionFacts(filePath);
   const indexerBases = beginIndexerBases(filePath);
+  const localDeclarations = synthesizeCsharpLocalDeclarations(tree.rootNode, filePath);
+  if (localDeclarations.lambdaInputs) extensionFacts.lambdaInputs = localDeclarations.lambdaInputs;
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const constructorArguments = new CsharpConstructorArguments(
@@ -477,39 +546,38 @@ export function emitCsharpScopeCaptures(
     // Group captures by their tag name. Tree-sitter strips the leading
     // `@`; we put it back so the central extractor's prefix lookups
     // (`@scope.`, `@declaration.`, …) work.
-    const grouped: Record<string, Capture> = {};
     // Parallel tag -> captured SyntaxNode map: the query hands us each matched
     // node as c.node, so anchors resolve via a type-guarded lookup (nodeIfType)
     // instead of re-deriving them with findNodeAtRange(tree.rootNode, ...) per
     // match — the O(matches x rootChildren) root-walk fixed for go #1915 /
     // python #1918, mirrored here.
-    const nodeMap: Record<string, SyntaxNode> = {};
-    for (const c of m.captures) {
-      const tag = '@' + c.name;
-      grouped[tag] = nodeToCapture(tag, c.node);
-      nodeMap[tag] = c.node;
-    }
-    recordExtensionDeclaration(extensionFacts, nodeMap);
-    const member = nodeMap['@declaration.method'] ?? nodeMap['@declaration.property'];
-    const memberName = grouped['@declaration.name'];
-    if (member && memberName) captureMemberType(extensionFacts.members, memberName.range, member);
-    if (Object.keys(grouped).length === 0) continue;
-    recordIndexerBase(indexerBases, nodeMap);
-    recordStaticIndexMembers(indexerBases, nodeMap['@declaration.class']);
-    const primitiveOwner = nodeMap['@declaration.variable'] ?? nodeMap['@declaration.property'];
-    if (
-      primitiveOwner &&
-      (primitiveOwner.type === 'local_declaration_statement' ||
-        primitiveOwner.type === 'field_declaration' ||
-        primitiveOwner.type === 'property_declaration')
-    )
-      recordPrimitiveIndexValue(indexerBases, primitiveOwner, nodeMap['@declaration.name']);
-    captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
+    const match = groupCsharpCaptures(m.captures, localDeclarations.declarations);
+    if (!match) continue;
+    const { grouped, nodeMap } = match;
+    appendCsharpDeclarationFacts(grouped, nodeMap, extensionFacts, indexerBases);
     extendFileNamespace(grouped, nodeMap, tree.rootNode);
+    const callTag = (
+      ['@reference.call.free', '@reference.call.member', '@reference.call.constructor'] as const
+    ).find((t) => grouped[t] !== undefined);
+    if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
+      const callNode = nodeIfType(
+        nodeMap[callTag],
+        'invocation_expression',
+        'object_creation_expression',
+      );
+      if (callNode !== null) {
+        localDeclarations.declarations.captureUnavailableReceiver(
+          out,
+          callNode,
+          nodeMap['@reference.receiver'],
+        );
+      }
+    }
     appendCsharpMatch(out, grouped, nodeMap, extensionFacts, constructorArguments, filePath);
   }
 
   out.push(
+    ...localDeclarations.bindings,
     ...synthesizeGenericTypeArgumentReferences(tree.rootNode, extensionFacts),
     ...synthesizeCsharpInheritanceReferences(tree.rootNode),
     ...synthesizeCsharpConstructorInitializerReferences(tree.rootNode, constructorArguments),
@@ -517,6 +585,21 @@ export function emitCsharpScopeCaptures(
   );
 
   return out;
+}
+
+function captureProjectedReturn(
+  captures: Record<string, Capture>,
+  fn: SyntaxNode,
+  parameters: readonly string[] | undefined,
+): void {
+  const type = fn.childForFieldName('returns') ?? fn.childForFieldName('type');
+  if (!type) return;
+  // A selected output needs a callable fact even when its own return type is void.
+  const output = parameters?.some((parameter) => parameter.startsWith('out '));
+  // A single constructed argument can instantiate an identity method or select a concrete-return overload.
+  const unary = parameters?.length === 1 && type.type !== 'predefined_type';
+  if (output || type.type === 'tuple_type' || unary)
+    captures['@declaration.return-type'] = nodeToCapture('@declaration.return-type', type);
 }
 
 type CaptureGroup = Record<string, Capture>;
@@ -645,6 +728,7 @@ function captureDeclarationMetadata(
   const fn = tag && nodeIfType(nodes[tag], ...FUNCTION_NODE_TYPES);
   if (!fn || constructor) return;
   const arity = computeCsharpArityMetadata(fn);
+  captureProjectedReturn(group, fn, arity.parameterTypes);
   if (arity.parameterCount !== undefined)
     group['@declaration.parameter-count'] = syntheticCapture(
       '@declaration.parameter-count',

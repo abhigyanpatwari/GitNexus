@@ -13,6 +13,7 @@ import { isNamespaceNameShadowed, lookupNameClaim } from '../../scope-resolution
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { indexGoDeclarationPackages, type GoDeclarationPackages } from './declaration-packages.js';
 import { goSimpleName, isExportedGoName } from './name-fallback-visibility.js';
+import { isGoUnnamedContainerType } from './interpret.js';
 
 type ModuleScopes = WorkspaceResolutionIndex['moduleScopeByFile'];
 interface RedeclaredTypes {
@@ -134,6 +135,13 @@ function conversionOwner(
   ctx: ConversionContext,
 ): Declaration {
   const qualifier = site.explicitReceiver?.name;
+  // Collection literals use the constructor capture too. Their type name is
+  // a reference, but only a struct literal contributes a constructor call.
+  if (site.callForm === 'constructor' && !qualifier) {
+    const owner = bareConversionOwner(site, file, ctx);
+    if (!owner || areRedeclaredTypes(owner) || !owner.declaredType) return;
+    return isGoUnnamedContainerType(owner.declaredType) ? owner : undefined;
+  }
   if (site.callForm === 'free' && qualifier === undefined) {
     return bareConversionOwner(site, file, ctx);
   }
