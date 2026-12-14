@@ -50,6 +50,15 @@ object Mixed {
     fun m(b: Base, n: Long): Int = 1
 }
 
+object Callbacks {
+    fun same(run: () -> Unit, n: Int) = 0
+    fun same(run: () -> Unit, n: Long) = 1
+    fun two(run: (Int, String) -> Unit, n: Int) = 0
+    fun two(run: (Int, String) -> Unit, n: Long) = 1
+    fun different(run: (String) -> Unit, n: Int) = 0
+    fun different(run: (Int) -> Unit, n: Long) = 1
+}
+
 object Smart {
     fun s(b: Base): Int = 0
     fun s(log: LogA): Int = 1
@@ -135,6 +144,20 @@ fun callNullable(log: LogA?) = Nullable.n(log)
 // make() is untyped: only m(Base, Long) accepts a Base, so the Int slot
 // must not decide the call.
 fun callMixedUnknown() = Mixed.m(make(), 5)
+fun callSameCallback() = Callbacks.same({}, 5)
+fun callExtraArgument() = Callbacks.same({ n: Int -> println(n) }, 5)
+fun callMissingArguments() = Callbacks.two({}, 5)
+fun callTwoArguments() = Callbacks.two({ x, y -> println(x) }, 5)
+fun callWrongParameterTypes() = Callbacks.two({ x: String, y: Int -> println(y) }, 5)
+fun callImplicitIt() = Callbacks.different({ println(it) }, 5)
+fun callDifferentCallbacks() = Callbacks.different({ n: Int -> println(n) }, 5)
+fun <LogA : Base> callTypeParameter(item: LogA) = S.p(item)
+class GenericContainer<Int> {
+    fun callGenericLocal(value: Int) {
+        val other: Int = value
+        Width.t(other)
+    }
+}
 
 // After \`is LogA\`, b is smart-cast and Kotlin picks s(LogA).
 fun callSmartCast(b: Base): Int {
@@ -186,6 +209,23 @@ const ROWS: readonly Row[] = [
   { source: 'callVararg', member: 'size', targets: [] },
   { source: 'callNullable', member: 'n', targets: [] },
   { source: 'callMixedUnknown', member: 'm', targets: [] },
+  {
+    source: 'callSameCallback',
+    member: 'same',
+    targets: ['Method:Targets.kt:Callbacks.same#2~() -> Unit,Int'],
+  },
+  { source: 'callDifferentCallbacks', member: 'different', targets: [] },
+  { source: 'callExtraArgument', member: 'same', targets: [] },
+  { source: 'callMissingArguments', member: 'two', targets: [] },
+  {
+    source: 'callTwoArguments',
+    member: 'two',
+    targets: ['Method:Targets.kt:Callbacks.two#2~(Int, String) -> Unit,Int'],
+  },
+  { source: 'callWrongParameterTypes', member: 'two', targets: [] },
+  { source: 'callImplicitIt', member: 'different', targets: [] },
+  { source: 'callTypeParameter', member: 'p', targets: [] },
+  { source: 'callGenericLocal', member: 't', targets: [] },
   { source: 'callSmartCast', member: 's', targets: [] },
   { source: 'callNamed', member: 'k', targets: [] },
   { source: 'callBeforeDeclaration', member: 'p', targets: [] },

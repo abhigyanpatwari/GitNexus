@@ -14,9 +14,10 @@
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 5,
+    "sites": 6,
     "edges": 0,
     "diagnostics": [
+      "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:8:9 UNDEFINED_METHOD",
       "app.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:17:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",

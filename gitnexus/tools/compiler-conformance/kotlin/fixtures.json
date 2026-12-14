@@ -7,14 +7,14 @@
   },
   {
     "project": "kotlin-overloads",
-    "families": ["choose", "helper", "intPath", "longPath", "emit", "split", "route"],
-    "sites": 22,
-    "edges": 18
+    "families": ["choose", "helper", "intPath", "longPath", "emit", "split", "route", "schedule"],
+    "sites": 25,
+    "edges": 21
   },
   {
     "project": "kotlin-rejected",
     "families": ["accept", "finish", "pick", "wide", "label"],
-    "sites": 6,
+    "sites": 7,
     "edges": 0,
     "diagnostics": [
       "Rejected.kt:7:38 ARGUMENT_TYPE_MISMATCH",
@@ -22,7 +22,8 @@
       "Rejected.kt:12:25 ARGUMENT_TYPE_MISMATCH",
       "Rejected.kt:13:31 ARGUMENT_TYPE_MISMATCH",
       "Rejected.kt:14:20 UNRESOLVED_REFERENCE",
-      "Rejected.kt:16:21 UNRESOLVED_REFERENCE_WRONG_RECEIVER"
+      "Rejected.kt:16:21 UNRESOLVED_REFERENCE_WRONG_RECEIVER",
+      "Rejected.kt:18:61 ARGUMENT_TYPE_MISMATCH"
     ]
   }
 ]

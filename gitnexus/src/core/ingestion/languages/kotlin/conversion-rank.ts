@@ -13,7 +13,12 @@
  *     `Short` or `Byte`, which depends on its value)
  */
 
-import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
+import type { ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import {
+  candidatesByArity,
+  type ConversionRankFn,
+} from '../../scope-resolution/passes/overload-narrowing.js';
+import { KOTLIN_LAMBDA } from './argument-types.js';
 
 export const BASIC_TYPES: ReadonlySet<string> = new Set([
   'Byte',
@@ -42,8 +47,37 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   return BASIC_TYPES.has(argType) && BASIC_TYPES.has(paramType) ? Infinity : undefined;
 }
 
-/** An untyped argument may be any type, so it cannot leave the overload
- *  choice to the arguments that are typed. */
+// A simple Unit callback needs no inference about the lambda body. Only
+// zero or one parameter (`it`) can be implicit.
+function acceptsLambda(type: string, arg: string): boolean {
+  const match = /^\(([\w,]*)\)->Unit$/.exec(type.replaceAll(/\s/g, ''));
+  if (!match) return false;
+  const arity = match[1] ? match[1].split(',').length : 0;
+  return arg === KOTLIN_LAMBDA ? arity <= 1 : arg === KOTLIN_LAMBDA + arity;
+}
+
+export function isKotlinLambda(arg: string): boolean {
+  return arg.startsWith(KOTLIN_LAMBDA);
+}
+
+/** A literal lambda has the same context for every overload expecting the
+ * same function type. Only then can another slot decide between them. */
+export function kotlinOverloadArguments(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+): readonly string[] | undefined {
+  const args = site.argumentTypes;
+  if (!args?.some(isKotlinLambda)) return args;
+  const choices = candidatesByArity(methods, site.arity);
+  return args.map((arg, index) => {
+    if (!isKotlinLambda(arg)) return arg;
+    const expected = choices[0]?.parameterTypes?.[index];
+    if (!expected || !acceptsLambda(expected, arg)) return '';
+    return choices.every((def) => def.parameterTypes?.[index] === expected) ? expected : '';
+  });
+}
+
+/** An unknown argument can rule out the apparent winner in another slot. */
 export const kotlinConversionRank: ConversionRankFn = Object.assign(rankKotlinConversion, {
   unknownArgumentsAreOpaque: true,
   // A sole member (including a generated setter) needs no overload choice.

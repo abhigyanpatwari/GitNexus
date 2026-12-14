@@ -123,17 +123,30 @@ export function dartAwaitedType(text: string): string | undefined {
   return inner === '' || inner === 'void' || inner === 'dynamic' ? undefined : inner;
 }
 
-function invalidIndexOperand(via: Extract<ElementAccessRoute, { kind: 'index' }>): boolean {
+type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+
+function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
+  let target: string | undefined;
+  via.hasDeclaration?.(name, (claim) => {
+    if (claim.status !== 'resolved' || claim.bindings.length !== 1) return false;
+    const { def } = claim.bindings[0];
+    if (def.type !== 'TypeAlias') return false;
+    target = def.declaredType;
+    return true;
+  });
+  return target;
+}
+
+function invalidIndexOperand(via: IndexRoute): boolean {
   const key = via.operand;
-  if (!key || !invalidDartListIndex(key.value)) return false;
-  // A typedef can shadow a core type, e.g. `typedef String = int`.
-  // A literal keeps its intrinsic type regardless of names in scope.
-  if (key.kind === 'literal' || key.value.endsWith('?')) return true;
-  return !via.hasDeclaration?.(
-    key.value,
-    (claim) =>
-      claim.status === 'resolved' && claim.bindings.some(({ def }) => def.type === 'TypeAlias'),
-  );
+  if (!key) return false;
+  if (key.kind === 'literal') return invalidDartListIndex(key.value);
+  if (key.value.endsWith('?') || key.value.startsWith('List<')) return true;
+  // `typedef String = int` overrides a built-in spelling only when the
+  // target itself still refers to the core integer type.
+  const target = indexAliasTarget(via, key.value);
+  if (target === 'int') return via.hasDeclaration?.('int') ?? false;
+  return invalidDartListIndex(key.value) || (target !== undefined && invalidDartListIndex(target));
 }
 
 export function dartElementTypeOf(

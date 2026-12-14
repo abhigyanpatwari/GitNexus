@@ -14,3 +14,5 @@ fun invalidLong(n: Int) { wide(n) }
 fun invalidFree() { finish() }
 fun String.label() = this
 fun badLiteral() = 5.label()
+
+fun <Int> genericWidth(sink: Sink, value: Int) { sink.accept(value) }

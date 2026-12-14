@@ -205,6 +205,31 @@ void literal(List<User> users) { users['x'].save(); }
   });
 });
 
+describe('a non-integer Dart type alias', () => {
+  const run = useFixture('dart-index-double-alias', {
+    'app.dart': `typedef String = double;
+typedef Index = double;
+class User { void save() {} }
+void parameter(List<User> users, String key) { users[key].save(); }
+void local(List<User> users, String n) { String key = n; users[key].save(); }
+void ordinary(List<User> users, Index key) { users[key].save(); }
+`,
+    'nullable.dart': `typedef String = int?;
+class User { void save() {} }
+void nullable(List<User> users, String key) { users[key].save(); }
+`,
+    'shadow.dart': `typedef int = double;
+typedef String = int;
+class User { void save() {} }
+void shadow(List<User> users, String key) { users[key].save(); }
+`,
+  });
+
+  it('rejects an alias to double even when it shadows a built-in name', () => {
+    expect(getRelationships(run(), 'CALLS')).toEqual([]);
+  });
+});
+
 describe('a local class named List', () => {
   const run = useFixture('dart-shadow-list', {
     'app.dart':

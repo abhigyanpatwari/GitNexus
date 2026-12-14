@@ -19,6 +19,22 @@ import { simpleValue } from './index-values.js';
 
 type ArgumentType = string | { readonly call: string };
 
+/** The suffix records an explicit arity. No suffix allows an implicit `it`. */
+export const KOTLIN_LAMBDA = '<lambda>';
+
+function lambdaType(lambda: SyntaxNode): string {
+  const params = lambda.namedChildren.find((node) => node.type === 'lambda_parameters');
+  if (!params)
+    return lambda.children.some((node) => node.type === '->') ? KOTLIN_LAMBDA + '0' : KOTLIN_LAMBDA;
+  // Destructuring and annotated parameters constrain the accepted type.
+  // Do not infer their compatibility from just the parameter count.
+  if (
+    params.namedChildren.some((p) => p.type !== 'variable_declaration' || p.namedChildCount !== 1)
+  )
+    return '';
+  return KOTLIN_LAMBDA + params.namedChildCount;
+}
+
 /** Argument types for a call's `value_argument` and trailing lambda nodes. */
 export function kotlinArgumentTypes(
   args: readonly SyntaxNode[],
@@ -29,7 +45,7 @@ export function kotlinArgumentTypes(
   // parameters, so no argument's slot is known.
   if (args.some(bindsOutOfSlot)) return args.map(() => '');
   return args.map((arg, index) => {
-    const type = argumentType(arg);
+    const type = argumentType(arg, args.length > 1);
     if (typeof type === 'string') return type;
     // A call may also initialize a local used here. Keep its original scope
     // and position by referencing the inner call site, never its spelling.
@@ -43,10 +59,10 @@ function bindsOutOfSlot(arg: SyntaxNode): boolean {
   return arg.children.some((child) => !child.isNamed && (child.type === '=' || child.type === '*'));
 }
 
-function argumentType(arg: SyntaxNode): ArgumentType {
-  if (arg.type !== 'value_argument') return '';
+function argumentType(arg: SyntaxNode, hasOtherSlots: boolean): ArgumentType {
   const value = arg.namedChild(0);
-  if (value === null) return '';
+  if (hasOtherSlots && value?.type === 'lambda_literal') return lambdaType(value);
+  if (arg.type !== 'value_argument' || !value) return '';
   if (value.type === 'simple_identifier') return declaredIdentifierType(value);
   return expressionType(value);
 }
@@ -62,10 +78,27 @@ export function isUppercaseName(text: string): boolean {
   return /^[A-Z]/.test(text);
 }
 
+// A type parameter can shadow a class or even a built-in like Int. Check
+// the declaration's scope, since an inner call may introduce other names.
+function isTypeParameter(name: SyntaxNode): boolean {
+  for (let scope = name.parent; scope; scope = scope.parent) {
+    if (scope.type !== 'function_declaration' && scope.type !== 'class_declaration') continue;
+    const params = scope.namedChildren.find((child) => child.type === 'type_parameters');
+    if (
+      params?.namedChildren.some(
+        (param) =>
+          param.namedChildren.find((child) => child.type === 'type_identifier')?.text === name.text,
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   if (typeNode?.type !== 'user_type' || typeNode.namedChildCount !== 1) return '';
   const name = typeNode.namedChild(0);
-  if (name?.type !== 'type_identifier') return '';
+  if (name?.type !== 'type_identifier' || isTypeParameter(name)) return '';
   // `Int` variables do not convert to `Long`; only literals do.
   return name.text === 'Int' ? 'kotlin.Int' : name.text;
 }

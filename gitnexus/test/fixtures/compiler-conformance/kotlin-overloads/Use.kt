@@ -11,6 +11,8 @@ class Sink {
     fun emit(value: Double) = 4
     fun route(value: Box) = 1
     fun route(value: Value) = 2
+    fun schedule(action: () -> Unit, delay: Int) = 1
+    fun schedule(action: () -> Unit, delay: Long) = 2
 }
 
 fun send(sink: Sink, value: Long) {
@@ -35,3 +37,9 @@ fun viaLocal(sink: Sink): Int {
     val input = Box()
     return sink.route(input)
 }
+
+fun schedule(delay: Int, action: () -> Unit) = 1
+fun schedule(delay: Long, action: () -> Unit) = 2
+fun scheduleMember(sink: Sink) = sink.schedule({}, 1)
+fun scheduleFree() = schedule(1) {}
+fun scheduleLong() = schedule(1L) { println("run") }

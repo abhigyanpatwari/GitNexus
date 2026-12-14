@@ -16,7 +16,12 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { BASIC_TYPES, kotlinConversionRank } from './conversion-rank.js';
+import {
+  BASIC_TYPES,
+  isKotlinLambda,
+  kotlinConversionRank,
+  kotlinOverloadArguments,
+} from './conversion-rank.js';
 import { kotlinFactoryOrConstructor } from './argument-calls.js';
 import { kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
@@ -25,7 +30,8 @@ function select(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
 ): ReceiverMemberResolution {
-  const { candidates, unresolved } = narrowOverloads(methods, site.arity, site.argumentTypes, {
+  const args = kotlinOverloadArguments(methods, site);
+  const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
     conversionRankFn: kotlinConversionRank,
     incompatibleConversionsAreFinal: true,
   });
@@ -109,9 +115,14 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   if (methods.length) {
     const result = select(methods, site);
     if (result.kind !== 'inapplicable') {
-      // Explicit receivers continue through the shared member dispatcher.
-      // An implicit extension receiver has no lexical class to do that for it.
-      return site.explicitReceiver || site.receiverChain ? undefined : result;
+      // An implicit extension receiver has no lexical class to dispatch
+      // through. A lambda's expected type is also local to this overload set.
+      const explicit = site.explicitReceiver || site.receiverChain;
+      const contextual =
+        methods.length > 1 &&
+        result.kind === 'resolved' &&
+        site.argumentTypes?.some(isKotlinLambda);
+      return explicit && !contextual ? undefined : result;
     }
     rejection = result;
   } else if (owned.length) {

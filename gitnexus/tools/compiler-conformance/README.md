@@ -132,11 +132,15 @@ Use the standalone [Kotlin 2.2.21 compiler](https://github.com/JetBrains/kotlin/
 
 The [overload fixture](../../test/fixtures/compiler-conformance/kotlin-overloads) includes a deprecated factory named `Box`. Kotlin warns on `Box()` and selects the overload for its return type. `Box(1)` constructs the class. Only compiler errors count toward rejected calls.
 
+In `schedule(1) {}`, both overloads expect the same `() -> Unit` callback, so the integer literal decides the call. The provider checks the lambda's parameter count for simple `Unit` callbacks. Different callback signatures and explicitly typed lambda parameters stay unresolved when compatibility is uncertain. A generic parameter named `Int` supplies no evidence for the integer overload.
+
 ### Dart
 
 Install the [Dart SDK](https://dart.dev/get-dart/archive) and put `dart` on `PATH`. The runner copies the [reporter](dart/report.dart) and its package lock to a temporary directory, then runs `dart pub get --enforce-lockfile`. The first run needs access to pub.dev or a populated package cache. Each [project](dart/fixtures.json) uses self-contained libraries. The analyzer supplies the declaration behind each instantiated member. The comparison uses the invoked name's span, matching the provider's reference sites. Rejected invocations require a matching diagnostic code and location.
 
 The analyzer can still identify a method after rejecting the preceding list index. The reporter checks for an argument error on that exact index expression. The fixtures also cover a non-null assertion and a guarded index.
+
+The [valid alias](../../test/fixtures/compiler-conformance/dart-receivers/alias.dart) and [invalid alias](../../test/fixtures/compiler-conformance/dart-rejected/alias.dart) both declare a type named `String`. One refers to `int` and the other to `double`. Only the first can index a list.
 
 ### Objective-C
 
