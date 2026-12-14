@@ -270,8 +270,7 @@ export const dartScopeResolver: ScopeResolver = {
   emitHeritageEdges: (graph, parsedFiles, nodeLookup, _scopes, recordTypeArguments) =>
     emitDartHeritageEdges(graph, parsedFiles, nodeLookup, recordTypeArguments),
 
-  // The one container route Dart answers (`await`); the same function the
-  // parse-side provider hands the extractor's chain follow. See `dartElementTypeOf`.
+  // Share await and List indexing rules with the parse-side chain walk.
   elementTypeOf: dartElementTypeOf,
 
   // Dart is statically typed — the field-fallback heuristic over-connects.

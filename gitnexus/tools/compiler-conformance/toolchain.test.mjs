@@ -43,6 +43,15 @@ test('uses only the JDK selected by JAVA_HOME', (t) => {
   assert.throws(() => compilerPath('java', { JAVA_HOME: bin, PATH: bin }), /Invalid/);
 });
 
+test('selects Kotlin and Dart independently from an external toolchain directory', (t) => {
+  for (const driver of ['kotlinc', 'dart']) {
+    const name = process.platform === 'win32' ? driver + '.exe' : driver;
+    const { bin } = install(t, name);
+    assert.equal(compilerPath(driver, { PATH: bin }), join(bin, name));
+    assert.throws(() => compilerPath(driver, { PATH: '.' }), /No executable/);
+  }
+});
+
 test('selects CPython by absolute path or name and treats a blank override as absent', (t) => {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const { bin } = install(t, 'python3' + suffix, 'python3.13' + suffix);

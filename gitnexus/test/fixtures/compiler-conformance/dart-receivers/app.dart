@@ -1,0 +1,29 @@
+import 'models.dart';
+
+void plain(Service svc) {
+  svc.getUser().save();
+}
+
+void asserted(Service svc) {
+  svc.getUser().address!.save();
+}
+
+void optional(Service svc) {
+  svc.getUser().address?.save();
+}
+
+void typed(Service svc) {
+  svc.getTyped<User>().save();
+}
+
+void indexed(List<User> repos) {
+  repos[0].save();
+}
+
+Future<void> awaited(Service svc) async {
+  (await svc.getUserAsync()).save();
+}
+
+void cascade(Service svc) {
+  svc.getUser()..save()..save();
+}

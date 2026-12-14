@@ -1,0 +1,182 @@
+import {
+  makeScopeId,
+  type ReferenceSite,
+  type SymbolDefinition,
+  type TypeRef,
+} from 'gitnexus-shared';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
+import { narrowOverloads } from '../../scope-resolution/passes/overload-narrowing.js';
+import {
+  findAllCallableBindingsInScope,
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { BASIC_TYPES, kotlinConversionRank } from './conversion-rank.js';
+import { kotlinLiteralReceiver } from './capture-side-channel.js';
+import { isKotlinStaticOnly } from './owners.js';
+
+function select(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+): ReceiverMemberResolution {
+  const { candidates, unresolved } = narrowOverloads(methods, site.arity, site.argumentTypes, {
+    conversionRankFn: kotlinConversionRank,
+    incompatibleConversionsAreFinal: true,
+  });
+  if (candidates.length === 1 && !unresolved) {
+    return { kind: 'resolved', definition: candidates[0] };
+  }
+  return {
+    kind: unresolved ? 'unknown' : candidates.length ? 'ambiguous' : 'inapplicable',
+    candidateIds: (candidates.length ? candidates : methods).map((def) => def.nodeId),
+  };
+}
+
+function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  if (def.type !== 'Function' || !def.declarationRange) return;
+  const id = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind: 'Function' });
+  return scopes.scopeTree.getScope(id)?.typeBindings.get('this');
+}
+
+function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
+  return findClassBindingInScope(receiver.declaredAtScope, receiver.rawName, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+}
+
+function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  return findAllCallableBindingsInScope(site.inScope, name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+    // The member tier already ran. A class member that does not accept
+    // these arguments cannot hide an applicable package extension.
+    skipEnclosingClasses: true,
+  });
+}
+
+// Kotlin built-ins often have no source declaration in the workspace.
+// A user class named String must still take the ordinary member path.
+export const resolveKotlinExternalMember: NonNullable<
+  ScopeResolver['resolveExternalReceiverMember']
+> = (site, scopes) => {
+  if (site.kind !== 'call' || !site.explicitReceiver || site.receiverChain) return;
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!file) return;
+  const literal = kotlinLiteralReceiver(file, site.atRange);
+  const binding = literal
+    ? undefined
+    : findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+        position: site.atRange,
+      });
+  const type = literal ?? binding?.rawName;
+  if (!type || !BASIC_TYPES.has(type) || (binding && extensionOwner(binding, scopes))) return;
+  const extensions = visibleExtensions(site, site.name, scopes).filter((def) => {
+    const receiver = extensionReceiver(def, scopes);
+    return receiver?.rawName === type && !extensionOwner(receiver, scopes);
+  });
+  if (!extensions.length) return;
+  const result = select(extensions, site);
+  return result.kind === 'resolved' ? result.definition : undefined;
+};
+
+// Applicable members win over extensions. Resolve the declared receiver
+// in its own scope to distinguish unrelated classes with the same spelling.
+export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
+  owner,
+  name,
+  site,
+  scopes,
+  model,
+  exclude,
+) => {
+  if (site.kind !== 'call') return;
+  const owned = model.methods.lookupAllByOwner(owner.nodeId, name);
+  const methods = exclude ? owned.filter((method) => !exclude(method)) : owned;
+  let rejection: ReceiverMemberResolution | undefined;
+  if (methods.length) {
+    const result = select(methods, site);
+    if (result.kind !== 'inapplicable') {
+      // Explicit receivers continue through the shared member dispatcher.
+      // An implicit extension receiver has no lexical class to do that for it.
+      return site.explicitReceiver || site.receiverChain ? undefined : result;
+    }
+    rejection = result;
+  } else if (owned.length) {
+    return;
+  }
+  if (model.fields.lookupAllByOwner(owner.nodeId, name).length) return;
+  for (const id of scopes.methodDispatch.mroFor(owner.nodeId)) {
+    if (id === owner.nodeId) continue;
+    if (
+      model.methods.lookupAllByOwner(id, name).length ||
+      model.fields.lookupAllByOwner(id, name).length
+    )
+      return;
+  }
+  const extensions = visibleExtensions(site, name, scopes).filter((def) => {
+    if (exclude?.(def)) return false;
+    const receiver = extensionReceiver(def, scopes);
+    return receiver && extensionOwner(receiver, scopes)?.nodeId === owner.nodeId;
+  });
+  return extensions.length ? select(extensions, site) : rejection;
+};
+
+// Both class methods and top-level extensions have an implicit receiver.
+// Their applicable extensions take precedence over ordinary package functions.
+const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
+  site,
+  scopes,
+  model,
+) => {
+  const scope = scopes.scopeTree.getScope(site.inScope);
+  if (scope?.kind !== 'Function') return;
+  const receiver = scope.typeBindings.get('this');
+  if (!receiver) return;
+  const parent = scopes.scopeTree.getParent(scope.id);
+  if (parent?.kind === 'Class') {
+    // Leave ordinary implicit class calls to the shared dispatch path.
+    if (!visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes)))
+      return;
+  } else if (parent?.kind !== 'Module') return;
+  const owner = extensionOwner(receiver, scopes);
+  if (owner) return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+};
+
+// All files in a package contribute to the same overload set. A mismatch
+// here must not resume the ordinary first-file shadowing fallback.
+export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
+  site,
+  scopes,
+  model,
+) => {
+  const claim = lookupNameClaim(site.inScope, site.name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+  });
+  if (claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method'))
+    return resolveKotlinExtensionCall(site, scopes, model);
+  if (claim.scope && claim.scope.kind !== 'Module') return;
+  const member = resolveKotlinExtensionCall(site, scopes, model);
+  if (member) return member;
+  if (!claim.bindings.length || claim.bindings.some(({ def }) => def.type !== 'Function')) return;
+  const functions = claim.bindings.map(({ def }) => def);
+  const free = functions.filter((def) => !extensionReceiver(def, scopes));
+  if (!free.length)
+    return { kind: 'inapplicable', candidateIds: functions.map((def) => def.nodeId) };
+  if (
+    functions.length === 1 &&
+    !site.argumentTypes?.length &&
+    site.arity === free[0]?.parameterCount
+  )
+    return;
+  const choice = select(free, site);
+  if (functions.length > 1 || choice.kind === 'inapplicable') return choice;
+};

@@ -15,6 +15,7 @@
  */
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { dartNominalType } from './nullable-heritage.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 
@@ -67,7 +68,7 @@ export function interpretDartImport(captures: CaptureMatch): ParsedImport | null
 
 /** Container generics whose single type argument is the runtime element
  *  type a receiver resolves against (`Future<User>` → `User`). */
-const SINGLE_ARG_CONTAINERS = /^(?:Future|FutureOr|List|Iterable|Set|Stream|Optional)<(.+)>$/;
+const SINGLE_ARG_CONTAINERS = /^(?:Future|FutureOr|Iterable|Set|Stream|Optional)<(.+)>$/;
 
 /** Bare container names. When a type normalizes to one of these (e.g. the
  *  generic args were stripped upstream so `Future<User>` arrived as `Future`),
@@ -88,6 +89,12 @@ export function normalizeDartType(text: string): string {
   let s = text.trim();
   // Strip nullable suffix (`User?` → `User`).
   s = s.replace(/\?+$/, '');
+  // Keep the element type for the index step only. A dynamic or void
+  // element gives the resolver no usable type fact at this binding.
+  if (s.startsWith('List<')) {
+    const list = dartNominalType(s);
+    return list && !/^List<(?:void|dynamic)\??>$/.test(list) ? list : 'List';
+  }
   // Unwrap a single-arg container generic once (`Future<User>` → `User`).
   const gen = SINGLE_ARG_CONTAINERS.exec(s);
   if (gen !== null && gen[1] !== undefined) s = gen[1].trim().replace(/\?+$/, '');
@@ -115,19 +122,19 @@ export function dartAwaitedType(text: string): string | undefined {
   return inner === '' || inner === 'void' || inner === 'dynamic' ? undefined : inner;
 }
 
-/**
- * `elementTypeOf` for Dart, handed to BOTH the `LanguageProvider` (the scope
- * extractor's chain follow, parse side) and the `ScopeResolver` (the receiver
- * fold and the post-finalize follow): the one container route Dart answers is
- * `await` (DART-04). The index route stays unanswered (DART-01), and no other
- * container is unwrapped — a container and its element can share a method
- * name, and that edge would be a guess.
- */
 export function dartElementTypeOf(
   containerType: string,
   via: ElementAccessRoute,
 ): string | undefined {
-  return via.kind === 'await' ? dartAwaitedType(containerType) : undefined;
+  if (via.kind === 'await') return dartAwaitedType(containerType);
+  if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
+  if (via.hasDeclaration?.('List')) return;
+  if (via.operand && ['String', 'double', 'bool', 'Null'].includes(via.operand.value)) {
+    return via.rejectOperand?.();
+  }
+  const element = /^List<(.+)>\??$/.exec(containerType)?.[1]?.replace(/\?$/, '');
+  if (!element || element === 'dynamic' || element === 'void') return;
+  return element;
 }
 
 export function interpretDartTypeBinding(captures: CaptureMatch): ParsedTypeBinding | null {

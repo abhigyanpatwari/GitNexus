@@ -403,6 +403,11 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['cpp', 'a.cpp', '#include "a.hpp"'],
     ['csharp', 'A.cs', 'namespace App; class A {}'],
     ['swift', 'A.swift', 'struct Box {}'],
+    ['kotlin', 'A.kt', 'fun read() = 1'],
+    ['kotlin', 'build.kts', 'val greeting = "hello"'],
+    ['dart', 'a.dart', 'void main() {}'],
+    ['objective-c', 'A.m', '@implementation A\n@end'],
+    ['objective-c', 'B.mm', '#import "B.h"'],
     ['rust', 'a.rs', 'fn main() {}'],
   ]) {
     const snippet = `const src = ${JSON.stringify(code)}; const name = '${file}';`;
@@ -423,19 +428,43 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
   }
 });
 
+test('owns worker fixtures and named projects in split resolver suites', () => {
+  const source = `
+    const { labelsFor: labels, callEdges } = createWorkerFixtures(run, worker);
+    labels('Handler.kt', 'val handler = { x: Int -> x }', 'handler');
+    callEdges('main.dart', 'void run() {}');
+    const analyze = runFixture;
+    analyze('kotlin-callable-alternatives');
+    analyze('dart-callable-alternatives');
+    analyze('objective-c-messages');
+    analyze('ruby-callable-alternatives');
+  `;
+  const paths = (provider) =>
+    fixtureUses(provider, source, 'integration/resolvers/providers.test.ts').map(
+      (issue) => issue.path,
+    );
+  assert.deepEqual(paths('kotlin'), ['Handler.kt', 'kotlin-callable-alternatives']);
+  assert.deepEqual(paths('dart'), ['main.dart', 'dart-callable-alternatives']);
+  assert.deepEqual(paths('objective-c'), ['objective-c-messages']);
+});
+
 test('reports a shared .h header under exactly one compiler owner', () => {
   for (const [suite, file, owner] of [
     ['mixed', 'value.h', 'cpp'],
     ['cpp-overloads', 'value.h', 'cpp'],
     ['c-coverage', 'value.h', 'c'],
     ['mixed', 'lang-resolution/c-macro/value.h', 'c'],
+    ['objc-overloads', 'value.h', 'objective-c'],
+    ['objective-c-provider', 'value.h', 'objective-c'],
+    ['mixed', 'compiler-conformance/objective-c-methods/value.h', 'objective-c'],
+    ['objective-c-provider', 'lang-resolution/c-macro/value.h', 'c'],
     ['c-coverage', 'lang-resolution/cpp-box/value.h', 'cpp'],
   ]) {
     const filename = 'integration/resolvers/' + suite + '.test.ts';
     const code = '#include "dep.h"\nstruct Box {};';
     for (const row of [{ file, source: code }, { path: file, content: code }, { [file]: code }]) {
       const source = 'const inputs = [' + JSON.stringify(row) + '];';
-      const owners = ['c', 'cpp'].filter(
+      const owners = ['c', 'cpp', 'objective-c'].filter(
         (candidate) => fixtureUses(candidate, source, filename).length,
       );
       assert.deepEqual(owners, [owner], filename + ' ' + file);
@@ -478,6 +507,9 @@ test('reserves provider project paths even when a suite is outside the resolver 
     ['cpp', 'cpp-overloads'],
     ['csharp', 'csharp-global-using'],
     ['swift', 'swift-extension-access'],
+    ['kotlin', 'kotlin-calls'],
+    ['dart', 'dart-coverage'],
+    ['objective-c', 'objective-c-selectors'],
   ]) {
     const source = `import path from 'node:path'; runPipelineFromRepo(path.join(FIXTURES, '${folder}'));`;
     const uses = fixtureUses(owner, source, 'integration/shared.test.ts');

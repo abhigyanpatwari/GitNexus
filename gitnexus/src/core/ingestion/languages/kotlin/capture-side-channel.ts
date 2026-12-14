@@ -43,7 +43,7 @@ import {
   setKotlinIndexDeclarations,
   type KotlinIndexDeclarations,
 } from './index-operators.js';
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Range, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   createClassAnnotationFactStore,
   type ClassAnnotationFact,
@@ -68,6 +68,9 @@ import type { KotlinSpringNonHttpHandlerFact } from './spring-non-http-handlers.
 import type { KotlinSpringConfigConsumerFact } from './spring-config-bindings.js';
 
 const ordinaryGetters = new Map<string, ReadonlySet<string>>();
+export type PackageFunctions = Readonly<Record<string, 'internal' | 'public'>>;
+const packageFunctions = new Map<string, PackageFunctions>();
+const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
 const classAnnotations = createClassAnnotationFactStore();
 const springAopFacts = new Map<string, readonly KotlinSpringAopFact[]>();
 const springConditionalFacts = new Map<string, readonly KotlinSpringConditionalFact[]>();
@@ -94,6 +97,10 @@ export interface KotlinCaptureSideChannel {
   readonly companionScopesWithoutSupertypes?: readonly ScopeId[];
   /** Package visibility captured from the existing Kotlin AST. */
   readonly packageFact: JvmPackageFact;
+  /** Package-visible top-level functions, keyed by the name's position. */
+  readonly packageFunctions?: PackageFunctions;
+  /** Literal types by call range. Never retain the source string itself. */
+  readonly literalReceivers?: Readonly<Record<string, string>>;
   /** Class annotation syntax collected by the existing scope traversal. */
   readonly classAnnotations: readonly ClassAnnotationFact[];
   /** Spring proxy/advice syntax captured per class or callable owner. */
@@ -114,6 +121,8 @@ export interface KotlinCaptureSideChannel {
 
 export function clearKotlinClassAnnotationFacts(): void {
   ordinaryGetters.clear();
+  packageFunctions.clear();
+  literalReceivers.clear();
   clearKotlinIndexDeclarations();
   classAnnotations.clear();
   springAopFacts.clear();
@@ -123,6 +132,35 @@ export function clearKotlinClassAnnotationFacts(): void {
   springNonHttpHandlerFacts.clear();
   springConfigConsumerFacts.clear();
   springMessageProducerFacts.clear();
+}
+
+export function literalReceiverKey(range: Range): string {
+  return `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}`;
+}
+
+export function setKotlinLiteralReceivers(
+  file: string,
+  entries?: Readonly<Record<string, string>>,
+) {
+  if (entries && Object.keys(entries).length) literalReceivers.set(file, entries);
+  else literalReceivers.delete(file);
+}
+
+export function kotlinLiteralReceiver(file: string, range: Range) {
+  return literalReceivers.get(file)?.[literalReceiverKey(range)];
+}
+
+export function setKotlinPackageFunctions(
+  file: string,
+  entries: PackageFunctions | undefined,
+): void {
+  if (entries && Object.keys(entries).length) packageFunctions.set(file, entries);
+  else packageFunctions.delete(file);
+}
+
+export function kotlinPackageFunctionVisibility(def: SymbolDefinition) {
+  const range = def.nameRange;
+  return range && packageFunctions.get(def.filePath)?.[`${range.startLine}:${range.startCol}`];
 }
 
 export function setKotlinOrdinaryGetters(filePath: string, names: readonly string[]): void {
@@ -271,6 +309,8 @@ export function collectKotlinCaptureSideChannel(
   const configConsumerFacts = springConfigConsumerFacts.get(filePath) ?? [];
   const messageProducerFacts = springMessageProducerFacts.get(filePath) ?? [];
   const packageFact = getKotlinPackageFact(filePath);
+  const functions = packageFunctions.get(filePath);
+  const literals = literalReceivers.get(filePath);
   if (
     companionScopes.length === 0 &&
     getterFacts.ordinaryGetters === undefined &&
@@ -283,7 +323,9 @@ export function collectKotlinCaptureSideChannel(
     nonHttpHandlerFacts.length === 0 &&
     configConsumerFacts.length === 0 &&
     messageProducerFacts.length === 0 &&
-    packageFact === undefined
+    packageFact === undefined &&
+    !literals &&
+    !functions
   ) {
     return undefined;
   }
@@ -294,6 +336,8 @@ export function collectKotlinCaptureSideChannel(
       ? { companionScopesWithoutSupertypes: getCompanionScopesWithoutSupertypesForFile(filePath) }
       : {}),
     packageFact: packageFact ?? UNKNOWN_JVM_PACKAGE_FACT,
+    ...(functions && { packageFunctions: functions }),
+    ...(literals && { literalReceivers: literals }),
     classAnnotations: annotationFacts,
     ...getterFacts,
     ...(aopFacts.length > 0 ? { springAopFacts: aopFacts } : {}),
@@ -327,6 +371,8 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     !Array.isArray(data.classAnnotations)
   ) {
     setKotlinOrdinaryGetters(parsed.filePath, []);
+    setKotlinPackageFunctions(parsed.filePath, undefined);
+    setKotlinLiteralReceivers(parsed.filePath);
     setKotlinIndexDeclarations(parsed.filePath);
     classAnnotations.set(parsed.filePath, []);
     setKotlinSpringAopFacts(parsed.filePath, []);
@@ -345,6 +391,8 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
       : [],
   );
   setKotlinIndexDeclarations(parsed.filePath, data.indexDeclarations);
+  setKotlinPackageFunctions(parsed.filePath, data.packageFunctions);
+  setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinOrdinaryGetters(
     parsed.filePath,
     Array.isArray(data.ordinaryGetters) ? data.ordinaryGetters : [],

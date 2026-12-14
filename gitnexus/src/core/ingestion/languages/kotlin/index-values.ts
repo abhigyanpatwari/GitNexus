@@ -16,7 +16,7 @@ const NUMERIC = new Set(['Byte', 'Short', 'Int', 'Long', 'Float', 'Double']);
 const named = (node: SyntaxNode, kind: string) =>
   node.namedChildren.find((child) => child.type === kind);
 
-function simpleValue(node: SyntaxNode | undefined): string | undefined {
+export function simpleValue(node: SyntaxNode | undefined): string | undefined {
   switch (node?.type) {
     case 'integer_literal':
     case 'bin_literal':
@@ -26,6 +26,7 @@ function simpleValue(node: SyntaxNode | undefined): string | undefined {
       return 'Long';
     case 'string_literal':
     case 'line_string_literal':
+    case 'multi_line_string_literal':
       return 'String';
     case 'boolean_literal':
       return 'Boolean';

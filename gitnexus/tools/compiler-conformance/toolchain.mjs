@@ -3,7 +3,7 @@ import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from '
 import { fileURLToPath } from 'node:url';
 
 const checkout = fileURLToPath(new URL('../../../', import.meta.url));
-const nativeDrivers = new Set(['clang', 'clang++', 'g++', 'dotnet', 'swiftc']);
+const nativeDrivers = new Set(['clang', 'clang++', 'g++', 'dotnet', 'swiftc', 'kotlinc', 'dart']);
 
 // Windows reports synthetic POSIX permission bits independent of the ACL.
 const writableByOthers = process.platform === 'win32' ? 0 : 0o002;

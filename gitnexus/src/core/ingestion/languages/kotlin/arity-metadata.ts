@@ -34,3 +34,12 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
     parameterTypes: parameterTypes.length > 0 ? parameterTypes : undefined,
   };
 }
+
+/** Extension receivers participate in overload identity without adding an argument. */
+export function kotlinExtensionIdSuffix(node: SyntaxNode, arity: number): string | undefined {
+  const receiver = node.childForFieldName('receiver');
+  if (!receiver || node.parent?.type !== 'source_file') return;
+  const types = computeKotlinArityMetadata(node).parameterTypes;
+  const owner = kotlinNominalType(receiver.text) ?? receiver.text.trim();
+  return `#${arity}${types?.length ? '~' + types.join(',') : ''}~receiver:${owner}`;
+}

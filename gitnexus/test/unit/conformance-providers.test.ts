@@ -21,6 +21,7 @@ type Step = {
   id?: string;
   if?: string;
   uses?: string;
+  run?: string;
   with?: Record<string, string>;
 };
 type Job = {
@@ -62,6 +63,24 @@ it('matches the compiler-conformance matrix to the provider list', () => {
   }
   expect(conformance.name).toBe('${{ matrix.label }} compiler conformance');
   expectNoProblems(problems);
+});
+
+it('runs each compiler once and selects its own SDK', () => {
+  const ids = conformance.strategy?.matrix?.include?.map(({ provider }) => provider) ?? [];
+  expect(ids).toEqual(expect.arrayContaining(['kotlin', 'dart', 'objective-c']));
+  expect(new Set(ids).size).toBe(ids.length);
+
+  const java = conformance.steps.find((step) => step.uses?.startsWith('actions/setup-java@'));
+  expect(java?.if).toBe("matrix.provider == 'java' || matrix.provider == 'kotlin'");
+  expect(java?.with?.['java-version']).toBe('21');
+  for (const id of ['kotlin', 'dart']) {
+    const sdk = conformance.steps.find((step) => step.if === `matrix.provider == '${id}'`);
+    expect(sdk?.run).toMatch(/[0-9a-f]{64}/);
+    expect(sdk?.run).toContain('sha256sum --check');
+    expect(sdk?.run).toContain('GITHUB_PATH');
+  }
+  const objc = conformance.steps.find((step) => step.if === "matrix.provider == 'objective-c'");
+  expect(objc?.run).toContain('libclang');
 });
 
 it('downloads each provider coverage artifact in the coverage job', () => {

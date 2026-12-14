@@ -40,6 +40,8 @@ export interface JvmPackageSiblingOptions {
    * either way.
    */
   readonly mergeSiblingTypeBindings?: boolean;
+  /** Opt in to same-package functions. Some JVM languages only expose types. */
+  readonly isPackageFunctionVisible?: (caller: string, def: SymbolDefinition) => boolean;
 }
 
 export interface JvmPackageSiblingVisibility {
@@ -105,6 +107,35 @@ interface SiblingTypeBindingIndex {
     typeBindings: ReadonlyMap<string, TypeRef>,
     sizeBefore: number,
   ) => void;
+}
+
+function injectPackageFunctions(
+  parsed: ParsedFile,
+  functions: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  scope: Map<string, BindingRef[]>,
+  bindings: ReadonlyMap<string, readonly BindingRef[]> | undefined,
+  visible: (caller: string, def: SymbolDefinition) => boolean,
+  remaining: number,
+): boolean {
+  const seen = new Set<string>();
+  for (const site of parsed.referenceSites) {
+    const { name } = site;
+    if (site.kind !== 'call' || seen.has(name)) continue;
+    seen.add(name);
+    const overloads = functions.get(name);
+    if (!overloads || bindings?.get(name)?.some((ref) => ref.origin === 'import')) continue;
+    const group = overloads.filter(
+      (def) => def.filePath !== parsed.filePath && visible(parsed.filePath, def),
+    );
+    if (group.length === 0) continue;
+    if (group.length > remaining) return true;
+    const refs = scope.get(name) ?? [];
+    for (const def of group)
+      refs.push({ def, origin: 'namespace', declarationRange: def.declarationRange });
+    scope.set(name, refs);
+    remaining -= group.length;
+  }
+  return false;
 }
 
 export function createJvmPackageSiblingVisibility(
@@ -232,6 +263,21 @@ export function createJvmPackageSiblingVisibility(
       // share one ranking; rank once per directory instead of once per file.
       const rankingByDirectory = new Map<string, DirectoryRanking>();
 
+      const functions = new Map<string, SymbolDefinition[]>();
+      if (options.isPackageFunctionVisible) {
+        for (const { filePath, scope } of bucket.moduleScopes) {
+          for (const [name, bindings] of scope.bindings) {
+            for (const { def, origin } of bindings) {
+              if (origin !== 'local' || def.filePath !== filePath || def.type !== 'Function')
+                continue;
+              const group = functions.get(name) ?? [];
+              group.push(def);
+              functions.set(name, group);
+            }
+          }
+        }
+      }
+
       for (const { filePath, scope } of bucket.moduleScopes) {
         let scopeAug = augmentations.get(scope.id);
         if (scopeAug === undefined) {
@@ -282,6 +328,19 @@ export function createJvmPackageSiblingVisibility(
           bindings.push({ def, origin: 'namespace' });
         }
 
+        // Only materialize names called here. Apply the budget to whole
+        // overload sets so truncation cannot select the wrong declaration.
+        const caller = functions.size ? parsedByPath.get(filePath) : undefined;
+        if (!truncated && caller && options.isPackageFunctionVisible) {
+          truncated = injectPackageFunctions(
+            caller,
+            functions,
+            scopeAug,
+            indexes.bindings.get(scope.id),
+            options.isPackageFunctionVisible,
+            maxInjectedSiblings === 0 ? Infinity : maxInjectedSiblings - injectedIds.size,
+          );
+        }
         if (truncated) {
           // Sibling visibility for this file is now partial, and downstream
           // Spring attribution treats a complete flag as "this package's names

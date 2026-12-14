@@ -3,7 +3,7 @@ import {
   setKotlinIndexDeclarations,
   type KotlinIndexDeclarations,
 } from './index-operators.js';
-import { kotlinIndexValues } from './index-values.js';
+import { kotlinIndexValues, simpleValue } from './index-values.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -18,6 +18,7 @@ import {
 import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
@@ -28,6 +29,9 @@ import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
   setKotlinOrdinaryGetters,
+  setKotlinPackageFunctions,
+  literalReceiverKey,
+  setKotlinLiteralReceivers,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -172,6 +176,8 @@ export function emitKotlinScopeCaptures(
   const springDiClassNodeIds = new Set<number>();
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
+  const packageFunctions: Record<string, 'internal' | 'public'> = {};
+  const literalReceivers: Record<string, string> = {};
   const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
   out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes));
@@ -487,6 +493,12 @@ export function emitKotlinScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(groupedNodes[declTag], 'function_declaration');
       if (fnNode !== null) {
+        const name = groupedNodes['@declaration.name'];
+        if (fnNode.parent?.type === 'source_file' && name) {
+          const visibility = packageFunctionVisibility(fnNode);
+          const range = grouped['@declaration.name'].range;
+          if (visibility) packageFunctions[`${range.startLine}:${range.startCol}`] = visibility;
+        }
         const arity = computeKotlinArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -534,7 +546,7 @@ export function emitKotlinScopeCaptures(
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
-          JSON.stringify(args.map(inferArgType)),
+          JSON.stringify(kotlinArgumentTypes(args)),
         );
       }
     }
@@ -552,12 +564,19 @@ export function emitKotlinScopeCaptures(
     );
     out.push(grouped);
 
-    const extensionFallback = extensionFreeCallFallback(grouped, groupedNodes);
-    if (extensionFallback !== null) out.push(extensionFallback);
+    // A literal extension call has one member site. A second free-call
+    // candidate at this range could bind an unrelated top-level function.
+    const member = grouped['@reference.call.member'];
+    if (member) {
+      const type = simpleValue(groupedNodes['@reference.receiver']);
+      if (type) literalReceivers[literalReceiverKey(member.range)] = type;
+    }
   }
 
   setKotlinIndexDeclarations(filePath, indexDeclarations);
   setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
+  setKotlinPackageFunctions(filePath, packageFunctions);
+  setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);
@@ -572,6 +591,14 @@ export function emitKotlinScopeCaptures(
   out.push(...synthesizeLombokAccessorCaptures(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, KOTLIN_CALLABLE_CAPTURE_OPTIONS));
   return out;
+}
+
+function packageFunctionVisibility(fn: SyntaxNode) {
+  const visibility = fn.namedChildren
+    .find((node) => node.type === 'modifiers')
+    ?.namedChildren.find((node) => node.type === 'visibility_modifier')?.text;
+  if (visibility === 'private' || visibility === 'protected') return;
+  return visibility === 'internal' ? 'internal' : 'public';
 }
 
 function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
@@ -1572,10 +1599,6 @@ function inferKotlinIterableElementType(
   return null;
 }
 
-function isUppercaseName(text: string): boolean {
-  return /^[A-Z]/.test(text);
-}
-
 function kotlinContainerElementType(rawType: string, member: string): string | null {
   const parsed = parseKotlinGeneric(rawType);
   if (parsed === null) return normalizeKotlinType(rawType);
@@ -1676,71 +1699,4 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   const args = valueArgs?.namedChildren.filter((child) => child.type === 'value_argument') ?? [];
   const trailingLambdas = suffix.namedChildren.filter((child) => child.type === 'annotated_lambda');
   return [...args, ...trailingLambdas];
-}
-
-function inferArgType(argNode: SyntaxNode): string {
-  const value = argNode.namedChild(0) ?? argNode;
-  switch (value.type) {
-    case 'integer_literal':
-    case 'long_literal':
-      return 'Int';
-    case 'real_literal':
-      return 'Double';
-    case 'string_literal':
-    case 'line_string_literal':
-    case 'multi_line_string_literal':
-      return 'String';
-    case 'character_literal':
-      return 'Char';
-    case 'boolean_literal':
-      return 'Boolean';
-    case 'call_expression': {
-      const first = value.namedChild(0);
-      return first?.type === 'simple_identifier' ? first.text : '';
-    }
-    default:
-      return '';
-  }
-}
-
-function extensionFreeCallFallback(
-  grouped: Record<string, Capture>,
-  groupedNodes: Record<string, SyntaxNode>,
-): CaptureMatch | null {
-  const member = grouped['@reference.call.member'];
-  const receiver = grouped['@reference.receiver'];
-  const name = grouped['@reference.name'];
-  if (member === undefined || receiver === undefined || name === undefined) return null;
-
-  // The `@reference.call.member` anchor IS the `call_expression`, and the
-  // `@reference.receiver` anchor IS the receiver node — both threaded from the
-  // query match (no per-match root walk).
-  const callNode = nodeIfType(groupedNodes['@reference.call.member'], 'call_expression');
-  if (callNode === null) return null;
-  const receiverNode = groupedNodes['@reference.receiver'];
-  if (receiverNode === undefined || !isLiteralReceiver(receiverNode)) return null;
-
-  const out: Record<string, Capture> = {
-    '@reference.call.free': syntheticCapture('@reference.call.free', callNode, callNode.text),
-    '@reference.name': syntheticCapture('@reference.name', callNode, name.text),
-  };
-  if (grouped['@reference.arity'] !== undefined)
-    out['@reference.arity'] = grouped['@reference.arity'];
-  if (grouped['@reference.parameter-types'] !== undefined) {
-    out['@reference.parameter-types'] = grouped['@reference.parameter-types'];
-  }
-  return out;
-}
-
-function isLiteralReceiver(node: SyntaxNode): boolean {
-  return [
-    'integer_literal',
-    'long_literal',
-    'real_literal',
-    'string_literal',
-    'line_string_literal',
-    'multi_line_string_literal',
-    'character_literal',
-    'boolean_literal',
-  ].includes(node.type);
 }

@@ -1,0 +1,21 @@
+[
+  {
+    "project": "dart-libraries",
+    "families": ["commit"],
+    "sites": 3,
+    "edges": 2
+  },
+  {
+    "project": "dart-receivers",
+    "families": ["getUser", "getTyped", "getUserAsync", "save"],
+    "sites": 14,
+    "edges": 13
+  },
+  {
+    "project": "dart-rejected",
+    "families": ["write"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["app.dart:8:9 UNDEFINED_METHOD"]
+  }
+]

@@ -1,5 +1,17 @@
 # Receiver-resolution baseline
 
+## Dart compiler conformance (2026-12-14)
+
+Compared with `c2c3b1433`, three of 168 shapes changed. Dart
+`nonNullAssert` and `explicitTypeArgs` moved from VISIBLE-GAP to RESOLVES.
+Dart `indexElement` moved from INVISIBLE-GAP to RESOLVES. All three reach
+the expected method ID. Only these three expectations changed.
+
+Both runs recorded 341 call drops and 579 total drops with identical breakdowns.
+The checked-in counts (320 and 542) already differ on the base revision, with
+additional call drops in Go, Rust, C# and Swift. C# `awaitParen` also reports
+VISIBLE-GAP on both revisions. These differences remain visible in `--check`.
+
 ## Exact-target audit (2026-10-23)
 
 The [audit receipt](../../../docs/languages/receiver-resolution-audit.md) records a

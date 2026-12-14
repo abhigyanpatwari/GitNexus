@@ -1,0 +1,105 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
+import 'package:analyzer/dart/analysis/results.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
+import 'package:analyzer/dart/element/element.dart';
+
+Future<void> main(List<String> args) async {
+  final root = Directory(args[0]).uri;
+  final names = Set<String>.from(jsonDecode(args[1]));
+  final contexts = AnalysisContextCollection(includedPaths: [args[0]]);
+  final report = Report(names);
+  try {
+    for (final file in args.skip(2)) {
+      final path = root.resolve(file).toFilePath();
+      final session = contexts.contextFor(path).currentSession;
+      final result = await session.getResolvedUnit(path);
+      if (result is! ResolvedUnitResult) {
+        throw StateError('Failed to resolve $file: $result');
+      }
+      final visitor = Calls(report, file, result);
+      result.unit.accept(visitor);
+      for (final d in result.diagnostics) {
+        report.diagnostics.add(
+          '$file:${visitor.position(d.offset)} ${d.diagnosticCode.name}',
+        );
+      }
+    }
+    stdout.writeln(
+      jsonEncode({
+        'definitions': report.definitions,
+        'calls': report.calls,
+        'diagnostics': report.diagnostics,
+      }),
+    );
+  } finally {
+    await contexts.dispose();
+  }
+}
+
+class Report {
+  Report(this.names);
+  final Set<String> names;
+  final ids = <Element, int>{};
+  final definitions = <List<Object>>[];
+  final calls = <Map<String, Object?>>[];
+  final diagnostics = <String>[];
+
+  // An instantiated or inherited member refers to its source declaration.
+  int id(Element element) =>
+      ids.putIfAbsent(element.baseElement, () => ids.length);
+}
+
+class Calls extends RecursiveAstVisitor<void> {
+  Calls(this.report, this.file, this.unit);
+  final Report report;
+  final String file;
+  final ResolvedUnitResult unit;
+  String? caller;
+
+  String position(int offset) {
+    final location = unit.lineInfo.getLocation(offset);
+    return '${location.lineNumber}:${location.columnNumber - 1}';
+  }
+
+  void declaration(AstNode node, String name, ExecutableFragment? fragment) {
+    final saved = caller;
+    caller = '$file#${position(node.offset)}';
+    if (report.names.contains(name)) {
+      report.definitions.add([
+        report.id(fragment!.element),
+        {'name': name, 'at': caller},
+      ]);
+    }
+    node.visitChildren(this);
+    caller = saved;
+  }
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) =>
+      declaration(node, node.name.lexeme, node.declaredFragment);
+
+  @override
+  void visitFunctionDeclaration(FunctionDeclaration node) =>
+      declaration(node, node.name.lexeme, node.declaredFragment);
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    final method = node.methodName;
+    if (report.names.contains(method.name)) {
+      final target = method.element;
+      report.calls.add({
+        'file': file,
+        'name': method.name,
+        'start': position(method.offset),
+        'end': position(method.end),
+        'from': caller,
+        'id': target == null ? null : report.id(target),
+      });
+    }
+    super.visitMethodInvocation(node);
+  }
+}

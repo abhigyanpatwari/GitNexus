@@ -1,0 +1,148 @@
+import {
+  describe,
+  it,
+  expect,
+  useFixture,
+  getRelationships,
+  beforeAll,
+  afterAll,
+  stubEnv,
+  restoreEnv,
+} from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+describe('Kotlin package functions', () => {
+  const result = useFixture('kotlin-package-functions', {
+    'src/main/kotlin/api/Targets.kt': `package fx
+fun helperOne() = 10
+fun helperTwo() = 20
+fun render(x: Int) = helperOne()
+fun render(x: Int, y: Int) = helperTwo()
+fun render(x: String) = 3
+private fun hidden() = 4
+fun String.stringOnly() = this
+class Nested {
+    fun member() = 5
+}
+`,
+    'src/main/kotlin/Use.kt': `package fx
+fun runAll() = render(1) + render(1, 2) + render("ok")
+fun inaccessible() { hidden(); member(); stringOnly(); testOnly(); elsewhere() }
+fun shadowed(): Int {
+    fun helperOne(): Int = 2
+    return helperOne()
+}
+`,
+    'src/main/kotlin/Other.kt': 'package other\nfun elsewhere() = 0\n',
+    'src/test/kotlin/Test.kt': 'package fx\nfun testOnly() = 0\nfun check() = helperTwo()\n',
+  });
+
+  const targets = 'Function:src/main/kotlin/api/Targets.kt:';
+  const caller = 'Function:src/main/kotlin/Use.kt:';
+
+  function callsFrom(sourceId: string): string[] {
+    const { graph } = result();
+    expect(graph.getNode(sourceId)).toBeDefined();
+    return Array.from(graph.iterRelationshipsByType('CALLS'))
+      .filter((edge) => edge.sourceId === sourceId)
+      .map((edge) => edge.targetId)
+      .sort();
+  }
+
+  it('keeps each overload as a separate caller and target across files', () => {
+    expect(callsFrom(caller + 'runAll#0')).toEqual([
+      targets + 'render#1~Int',
+      targets + 'render#1~String',
+      targets + 'render#2~Int,Int',
+    ]);
+    expect(callsFrom(targets + 'render#1~Int')).toEqual([targets + 'helperOne#0']);
+    expect(callsFrom(targets + 'render#2~Int,Int')).toEqual([targets + 'helperTwo#0']);
+    expect(callsFrom(targets + 'render#1~String')).toEqual([]);
+  });
+
+  it('keeps private, receiver-only, test and unrelated declarations out of free lookup', () => {
+    expect(callsFrom(caller + 'inaccessible#0')).toEqual([]);
+    expect(callsFrom('Function:src/test/kotlin/Test.kt:check#0')).toEqual([
+      targets + 'helperTwo#0',
+    ]);
+  });
+
+  it('replays typed sibling overloads and private visibility from disk', async () => {
+    await assertCachedCalls(
+      {
+        'Api.kt': `package api
+internal fun hit(n: Int) = 1
+fun hit(n: Long) = 2
+private fun secret() = 3
+fun String.slug() = this
+`,
+        'Use.kt': `package api
+fun use(n: Int) { hit(n); hit(5L); secret() }
+fun text() = "hello".slug()
+fun invalid() { 5.slug(); slug() }
+`,
+      },
+      [
+        'Function:Use.kt:text#0 -> Function:Api.kt:slug#0~receiver:String',
+        'Function:Use.kt:use#1~Int -> Function:Api.kt:hit#1~Int',
+        'Function:Use.kt:use#1~Int -> Function:Api.kt:hit#1~Long',
+      ],
+    );
+  }, 120_000);
+
+  it('keeps a local declaration ahead of its package sibling', () => {
+    expect(callsFrom(caller + 'shadowed#0')).toEqual([caller + 'shadowed.helperOne@4:4#0']);
+  });
+});
+
+describe('Kotlin module and import boundaries', () => {
+  const result = useFixture('kotlin-package-boundaries', {
+    'modA/src/main/kotlin/Targets.kt': `package api
+fun openHelper() = 1
+internal fun internalHelper() = 1
+private fun privateHelper() = 1
+fun choose(v: String) = 1
+fun same(v: Int) = 1
+class Some
+`,
+    'modA/src/main/kotlin/nested/Other.kt': `package api
+fun other() { openHelper(); internalHelper(); privateHelper() }
+fun same(v: Int) = 2
+`,
+    'modB/src/main/kotlin/Client.kt': `package api
+import other.choose
+fun foreign() { openHelper(); internalHelper(); privateHelper() }
+fun explicit() = choose("a")
+fun conflict() = same(1)
+`,
+    'modB/src/main/kotlin/O.kt': 'package other\nfun choose(v: String) = 42\n',
+  });
+  it('scopes internal functions to their module, honors explicit imports and refuses ties', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ rel }) => rel.sourceId + ' -> ' + rel.targetId)
+        .sort(),
+    ).toEqual([
+      'Function:modA/src/main/kotlin/nested/Other.kt:other#0 -> Function:modA/src/main/kotlin/Targets.kt:internalHelper#0',
+      'Function:modA/src/main/kotlin/nested/Other.kt:other#0 -> Function:modA/src/main/kotlin/Targets.kt:openHelper#0',
+      'Function:modB/src/main/kotlin/Client.kt:explicit#0 -> Function:modB/src/main/kotlin/O.kt:choose#1~String',
+      'Function:modB/src/main/kotlin/Client.kt:foreign#0 -> Function:modA/src/main/kotlin/Targets.kt:openHelper#0',
+    ]);
+  });
+});
+
+for (const limit of ['2', '3', '0']) {
+  describe('Kotlin package injection limit ' + limit, () => {
+    beforeAll(() => stubEnv('GITNEXUS_MAX_INJECTED_SIBLINGS', limit));
+    afterAll(restoreEnv);
+    const result = useFixture('kotlin-package-budget', {
+      'Targets.kt': 'package api\nclass Type\nfun choose(v: Int) = 1\nfun choose(v: Long) = 2\n',
+      'Client.kt': 'package api\nfun call()=choose(5)\n',
+    });
+    it('counts types and functions together without splitting an overload set', () => {
+      expect(getRelationships(result(), 'CALLS').map(({ rel }) => rel.targetId)).toEqual(
+        limit === '2' ? [] : ['Function:Targets.kt:choose#1~Int'],
+      );
+    });
+  });
+}

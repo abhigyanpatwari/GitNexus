@@ -60,12 +60,17 @@ const cDirective = /#\s*(?:include|define)\b/;
 const cProject = /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/c-[^/]+/;
 const cppProject = /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/cpp-[^/]+/;
 
-// Both compilers accept .h. An explicit project or suite identifies its
+const objectiveCProject =
+  /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:objective-c|objc)-[^/]+/;
+
+// Three providers accept .h. An explicit project or suite identifies its
 // owner. For a standalone header follow the shared language detector.
 function headerOwner(file, suite) {
   const normalized = file.replaceAll('\\', '/');
   if (cProject.test(normalized)) return 'c';
   if (cppProject.test(normalized)) return 'cpp';
+  if (objectiveCProject.test(normalized) || /^(?:objective-c|objc)[.-]/.test(suite))
+    return 'objective-c';
   return /^c[.-]/.test(suite) ? 'c' : 'cpp';
 }
 
@@ -116,6 +121,36 @@ const rules = new Map([
       ['.cs'],
       [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/csharp-[^/]+/],
       /\b(?:class|record|struct|enum|using|namespace|interface|delegate|static|void)\s+[\p{L}_@]/u,
+    ),
+  ],
+  [
+    'kotlin',
+    resolutionFixtureRule(
+      'Kotlin',
+      ['.kt', '.kts'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/kotlin-[^/]+/],
+      /\b(?:package|import|fun|class|interface|object|val|var|typealias)\s+[\p{L}_`<]/u,
+    ),
+  ],
+  [
+    'dart',
+    resolutionFixtureRule(
+      'Dart',
+      ['.dart'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/dart-[^/]+/],
+      /\b(?:class|enum|mixin|extension|typedef|library|import|export|part|void|final|var|const)\s+[\p{L}_$'"]/u,
+    ),
+  ],
+  [
+    'objective-c',
+    resolutionFixtureRule(
+      'Objective-C',
+      ['.m', '.mm', '.h'],
+      [objectiveCProject],
+      [
+        cDirective,
+        /#\s*import\b|@(?:interface|implementation|class|protocol|property)\b|\b(?:struct|typedef|int|void)\s+[\w*{]/,
+      ],
     ),
   ],
   [
@@ -339,6 +374,7 @@ function bindingFor(scope, identifier) {
   const imported = id.properties.find((property) => nameOf(property.value) === name)?.key;
   if (!imported) return {};
   if (required && !required.imported) return { module: required.module, imported };
+  if (nameOf(init?.callee) === 'createWorkerFixtures') return { writesFixture: true };
   if (nameOf(init?.callee) === 'createRenameFixtureHelpers')
     return { writesFixture: renameFixtureWriters.has(nameOf(imported)) };
   return {};
@@ -496,6 +532,10 @@ function fixtureArgument(
       if (policy.ownsProject(candidate) || (actualFs && policy.sourceFile(candidate)))
         return candidate;
     }
+  }
+  if (policy.resolutionRows && method === 'runFixture') {
+    const project = literal(node.arguments[0], bindings);
+    if (policy.ownsProject('lang-resolution/' + project)) return project;
   }
   if (isProject && (method === 'useFixture' || method === 'writeFixtureRepo'))
     return sourceMapFixture(node.arguments[1], bindings, policy.projectFile);

@@ -41,7 +41,7 @@ An execution trace of `Greeter().entry()` can record the following call to `gree
 }
 ```
 
-- **Source range.** Report the entire call expression using fixture-relative paths with forward slashes. Lines start at 1. Columns count UTF-16 code units from 0. The end is exclusive. Convert byte offsets or tab-expanded columns in the producer.
+- **Source range.** Use fixture-relative paths with forward slashes. Compare the entire call expression unless the provider documents a more specific range. Dart compares the invoked method name. Lines start at 1. Columns count UTF-16 code units from 0. The end is exclusive. Convert byte offsets or tab-expanded columns in the producer.
 - **Outcome.** A resolved record requires a target. Use a record such as `{"file":"main.py","start":"5:11","end":"5:18","status":"ambiguous"}` for an explicit ambiguity. Producers can agree on additional status strings. For multiple observed targets, emit one record per target at the same range.
 - **Declaration identity.** Both producers must use the same string for a declaration. The Java adapter uses the fixture-relative declaration file and start position. A fully qualified symbol and signature also work. Optional `description` text gives a human-readable target in diagnostics.
 - **Graph edges.** Include `edges` in both reports to compare the published caller-to-callee pairs. Use `[]` for an observed empty graph. Omit the field from both reports to compare sites alone.
@@ -58,7 +58,7 @@ The GitNexus adapters read source bindings, resolution outcomes and published ca
 
 ## Compiler selection
 
-All nine providers and their controls use [toolchain.mjs](toolchain.mjs). The `compilerPath` helper resolves only the requested driver, so each job can run with just its own SDK. Each provider owns the compiler flags, project layout and interpretation of its compiler's output.
+All twelve providers and their controls use [toolchain.mjs](toolchain.mjs). The `compilerPath` helper resolves only the requested driver, so each job can run with just its own SDK. Each provider owns the compiler flags, project layout and interpretation of its compiler's output.
 
 | Provider | What selects the compiler |
 | --- | --- |
@@ -70,15 +70,18 @@ All nine providers and their controls use [toolchain.mjs](toolchain.mjs). The `c
 | C and C++ | `clang`, `clang++` and `g++` on `PATH` |
 | C# | `GITNEXUS_CONFORMANCE_DOTNET` or `dotnet` |
 | Swift | `GITNEXUS_CONFORMANCE_SWIFTC` or `swiftc` |
+| Kotlin | `kotlinc` 2.2.21 on `PATH`, with `JAVA_HOME` pointing to JDK 21 |
+| Dart | Dart SDK 3.10.7 on `PATH`. The reporter locks `analyzer` to 8.4.1. |
+| Objective-C | `clang` on `PATH` and the matching libclang headers and library under the same LLVM prefix |
 
-Use an absolute path for a trusted installation outside the checkout. Go, Rust and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing all nine compilers.
+Use an absolute path for a trusted installation outside the checkout. Go, Rust and Python also accept an executable name on `PATH`. Automatic lookup skips relative directories, `node_modules` and, on Unix, world-writable tool directories and executables. Explicit paths allow hosted SDKs with permissive file modes. Both lookup modes check the launcher and its resolved symlink target and preserve the requested driver name, which matters for `clang++`, `swiftc` and Rustup. Run `node --test tools/compiler-conformance/toolchain.test.mjs` from `gitnexus/` to verify selection without installing every compiler.
 
 ## Resolution suites
 
 Build the CLI with `npm run build` from `gitnexus/`, then run `npm run test:conformance:<provider>`. Each command owns its compiler comparisons and its GitNexus resolution regressions. Compiler comparisons establish which declaration the compiler selects. The accompanying graph tests check evidence such as emitted edges, refusal reasons, worker parity and incremental results.
 
 - Add a compiler-comparable project to the provider's fixture manifest. Keep diagnostics and ambiguous or invalid calls explicit.
-- For C, C++, C#, Swift, Rust, Go and TypeScript, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
+- For C, C++, C#, Swift, Rust, Go, TypeScript, Kotlin, Dart and Objective-C, put graph regressions in `tools/compiler-conformance/<provider>/test/resolution/*.test.ts`. The [shared runner](check-resolution.mjs) discovers them on a full provider run and checks that every file executes tests. Use [the fixture helpers](support/fixtures.ts) to run the built CLI. Java uses [its resolution runner](java/check-resolution.mjs) and Python uses [its product checks](python/check-products.mjs).
 - For a cross-language matrix, share the assertions under `test/helpers/` and register each provider's rows once in its own job. Keep rows for languages without a compiler job in Vitest. Independent API, storage and framework integration tests can still use application files.
 
 To run one graph suite during development and then check fixture ownership, use these commands from `gitnexus/`.
@@ -88,9 +91,9 @@ node --import tsx --experimental-test-module-mocks --test tools/compiler-conform
 node tools/compiler-conformance/check-fixture-ownership.mjs --all
 ```
 
-The ownership scan also runs in CI when a Vitest change skips compiler jobs. On release builds, Windows and macOS exercise selected Swift and TypeScript worker and persistence regressions via `node tools/compiler-conformance/check-resolution.mjs --platform`.
+The ownership scan also runs in CI when a Vitest change skips compiler jobs. On release builds, Windows and macOS exercise Dart package resolution and selected Swift and TypeScript worker and persistence regressions via `node tools/compiler-conformance/check-resolution.mjs --platform`.
 
-## C, C++, C# and Swift fixtures
+## Static compiler fixtures
 
 Build the CLI with `npm run build` from `gitnexus/`. Run any provider independently. CI runs each in the compiler conformance matrix and includes its source coverage in the CLI report.
 
@@ -100,12 +103,15 @@ Build the CLI with `npm run build` from `gitnexus/`. Run any provider independen
 | `npm run test:conformance:cpp` | Clang++ and G++ with C++20 | Overload and member selections, ambiguity, and a cross-compiler check for braced zero |
 | `npm run test:conformance:csharp` | .NET SDK 8 or newer with C# 12 | Roslyn symbols for calls, reduced extension methods, explicit constructors and compiler diagnostics |
 | `npm run test:conformance:swift` | Swift 6.4.3 with JSON AST output | Declaration identities and calls after type checking, including subscripts, shadowed bindings and imports between source modules |
+| `npm run test:conformance:kotlin` | Kotlin 2.2.21 and JDK 21 | K2 front-end symbols, overload selection and diagnostics |
+| `npm run test:conformance:dart` | Dart SDK 3.10.7 | Resolved analyzer elements for method and function invocations |
+| `npm run test:conformance:objective-c` | Clang with libclang | Full selectors, referenced method identities and receiver diagnostics |
 
-These four runners compile fixture programs without running them. Clang must support JSON AST dumps. The C# runner builds the reporter in a temporary directory, using Roslyn from the installed SDK with package sources disabled. Swift compiles any listed modules in order in a temporary directory. The Swift package manifest is input to GitNexus and is never run.
+These runners analyze the fixture sources without executing them. C and C++ require Clang JSON AST dumps. The C# runner builds the reporter in a temporary directory, using Roslyn from the installed SDK with package sources disabled. Swift compiles any listed modules in order in a temporary directory. The Swift package manifest is input to GitNexus and is never run.
 
 ### Add a case
 
-1. Create a self-contained source directory under `test/fixtures/compiler-conformance/` named `<provider>-<case>`. Use `c`, `cpp`, `csharp` or `swift` for the provider.
+1. Create a self-contained source directory under `test/fixtures/compiler-conformance/` named `<provider>-<case>`. Use the provider directory name, including the hyphen in `objective-c`.
 2. Register it in the provider's `fixtures.json`. Pick callable families by source name. Include every declaration and call of a selected name in the project. Give each call an enclosing named function or method. For example, [the C++ overload fixture](../../test/fixtures/compiler-conformance/cpp-overloads) has four calls and three distinct caller-to-callee pairs.
 3. Run the provider command. Compare the compiler's selected declarations with the expected language behavior before changing counts. Counts guard against silently losing cases. Each target comes from the compiler on every run.
 4. Run `node --test tools/compiler-conformance/native/controls.test.mjs` when changing the comparison. These tests deliberately swap overloads, remove calls and change a rejection to an ambiguity.
@@ -119,6 +125,20 @@ Both tools enumerate the selected families independently. The comparison checks 
 For negative cases, `diagnostics` lists the expected diagnostics including repetitions. C and C++ use Clang's recovery expressions for too few arguments, too many arguments and ambiguous calls. C# uses Roslyn diagnostic codes. Swift uses the compiler’s diagnostic identifiers. Each negative Swift call must contain exactly one recognized error in its source range. The runner distinguishes ambiguous references from rejected calls, including argument mismatches, unwrapped optionals, inaccessible subscripts and missing subscripts. The [Swift extension fixture](../../test/fixtures/compiler-conformance/swift-extension-access) checks private access in same-file extensions and shadowed nested types. Projects without `diagnostics` must typecheck without errors. For a Swift package, list each module name in `modules` in dependency order and place its files in `Sources/<name>/`. The Swift collector currently selects parenthesized calls to source functions and methods. The C and C++ collectors use direct calls and source declarations, with function bodies in translation units and prototypes allowed in headers.
 
 In [the C++ disagreement fixture](../../test/fixtures/compiler-conformance/cpp-compiler-disagreement), GCC and Clang choose different overloads for `address(int{})`. Each compiler evaluates a separate `static_assert`. GitNexus must leave the call unresolved and publish no edge. A change in either compiler's answer requires revisiting that case.
+
+### Kotlin
+
+Use the standalone [Kotlin 2.2.21 compiler](https://github.com/JetBrains/kotlin/releases/tag/v2.2.21). The runner builds a temporary [K2 compiler plugin](kotlin/Reporter.kt) against its bundled compiler API. Each [project](kotlin/fixtures.json) is one compilation of all its `.kt` files. The reporter matches calls to declaration symbols before lowering and distinguishes overloads in both caller and callee positions. Invalid calls require a compiler diagnostic in the source range. The graph tests cover visibility across conventional JVM source sets, declaration shadowing and cache replay.
+
+### Dart
+
+Install the [Dart SDK](https://dart.dev/get-dart/archive) and put `dart` on `PATH`. The runner copies the [reporter](dart/report.dart) and its package lock to a temporary directory, then runs `dart pub get --enforce-lockfile`. The first run needs access to pub.dev or a populated package cache. Each [project](dart/fixtures.json) uses self-contained libraries. The analyzer supplies the declaration behind each instantiated member. The comparison uses the invoked name's span, matching the provider's reference sites. Rejected invocations require a matching diagnostic code and location.
+
+### Objective-C
+
+On Ubuntu, install `clang` and `libclang-dev` together and put the matching LLVM `bin` directory first on `PATH`. The [Clang visitor](objective-c/report.c) needs no Apple SDK. Each [project](objective-c/fixtures.json) has one `.m` or `.mm` translation unit plus any imported headers. List full selectors including colons. Clang supplies a unique symbol reference (USR) for each method. Each physical declaration is checked, while a declared method and its implementation share one graph endpoint.
+
+The [graph adapter](objective-c/graph.mjs) reads provider source bindings for each bracketed send and checks the pipeline's published `CALLS` pairs separately. Multiple sends can share a pair. A protocol receiver selects the protocol declaration. Dynamic dispatch, category collisions and candidate evidence are covered by the provider's resolution tests.
 
 ## Java fixtures
 

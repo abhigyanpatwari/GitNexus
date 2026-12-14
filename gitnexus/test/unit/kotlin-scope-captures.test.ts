@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import type { ParsedFile } from 'gitnexus-shared';
+import {
+  applyKotlinCaptureSideChannel,
+  collectKotlinCaptureSideChannel,
+} from '../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
 import { interpretKotlinTypeBinding } from '../../src/core/ingestion/languages/kotlin/interpret.js';
 import { kotlinNominalType } from '../../src/core/ingestion/languages/kotlin/nullable-heritage.js';
@@ -109,7 +114,7 @@ describe('Kotlin scope captures', () => {
     expect(syntheticSaveFreeCalls).toHaveLength(0);
   });
 
-  it('keeps literal-receiver extension fallback for extension-call candidates', () => {
+  it('captures a literal extension call once, with its actual receiver', () => {
     const captures = captureTexts(`
       fun String.slug(): String = this
 
@@ -118,12 +123,26 @@ describe('Kotlin scope captures', () => {
       }
     `);
 
-    const slugFreeCall = captures.find(
-      (match) =>
-        match['@reference.call.free'] === '"hello".slug()' && match['@reference.name'] === 'slug',
-    );
+    const calls = captures.filter((match) => match['@reference.name'] === 'slug');
+    expect(calls).toEqual([
+      expect.objectContaining({
+        '@reference.call.member': '"hello".slug()',
+        '@reference.receiver': '"hello"',
+      }),
+    ]);
+  });
 
-    expect(slugFreeCall).toBeDefined();
+  it('discards previous package and literal types when replay has no capture data', () => {
+    const filePath = 'replay.kt';
+    emitKotlinScopeCaptures('package fx\nfun run() = "sample".slug()', filePath);
+    const captured = collectKotlinCaptureSideChannel(filePath);
+    expect(Object.values(captured?.packageFunctions ?? {})).toEqual(['public']);
+    expect(Object.values(captured?.literalReceivers ?? {})).toEqual(['String']);
+
+    applyKotlinCaptureSideChannel({ filePath } as ParsedFile);
+    const replay = collectKotlinCaptureSideChannel(filePath);
+    expect(replay?.packageFunctions).toBeUndefined();
+    expect(replay?.literalReceivers).toBeUndefined();
   });
 
   it('does not emit a self type binding keyed by the extension function name', () => {
@@ -200,6 +219,45 @@ describe('Kotlin package-qualified call bindings (#3498 follow-up)', () => {
     ['this', 'fun f() { val x = this.make() }'],
   ])('binds nothing when the head is %s', (_label, source) => {
     expect(bindingsOfX(source)).toEqual([]);
+  });
+});
+
+describe('Kotlin arguments for overload selection', () => {
+  const argumentTypes = (source: string) =>
+    captureTexts(source)
+      .filter((match) => match['@reference.name'] === 'pick')
+      .map((match) => JSON.parse(match['@reference.parameter-types']));
+
+  it('keeps literal widths and local parameter types', () => {
+    expect(
+      argumentTypes('fun test(x: Long) { val y = 2f; pick(x, y, 5L, 3_000_000_000, 1.0, 5) }'),
+    ).toEqual([['Long', 'Float', 'Long', 'Long', 'Double', 'Int']]);
+  });
+
+  it('restores outer arguments after catch and destructuring scopes', () => {
+    const source = `fun test(e: Int, pairs: List<Pair<String, String>>) {
+      try { pick(e) } catch (e: Exception) { pick(e) }
+      pairs.forEach { (e, other) -> pick(e) }
+      pairs.forEach { pick(e) }
+    }`;
+    expect(argumentTypes(source)).toEqual([['kotlin.Int'], ['Exception'], [''], ['kotlin.Int']]);
+  });
+
+  it.each(['when (x) { is Item -> pick(x) }', 'val item = x as Item; pick(x)'])(
+    'keeps the argument unknown after a type test or cast in %s',
+    (body) => {
+      expect(argumentTypes(`fun test(x: Base) { ${body} }`)).toEqual([['']]);
+    },
+  );
+
+  it('declines named, spread, smart-cast and erased arguments', () => {
+    const source = `fun test(x: Base, xs: Array<Base>, y: Base?) {
+      if (x is Item) pick(x)
+      pick(xs, y)
+      pick(1, x = 2)
+      pick(*xs)
+    }`;
+    expect(argumentTypes(source)).toEqual([[''], ['', ''], ['', ''], ['']]);
   });
 });
 

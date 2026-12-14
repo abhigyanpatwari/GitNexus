@@ -32,6 +32,7 @@ import { createFieldExtractor } from '../field-extractors/generic.js';
 import { kotlinConfig } from '../field-extractors/configs/jvm.js';
 import { createMethodExtractor } from '../method-extractors/generic.js';
 import { kotlinMethodConfig } from '../method-extractors/configs/jvm.js';
+import { kotlinExtensionIdSuffix } from './kotlin/arity-metadata.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { kotlinVariableConfig } from '../variable-extractors/configs/jvm.js';
 import {
@@ -147,6 +148,7 @@ const isKotlinPlatformModule = (specifier: string): boolean =>
   /^(?:java|kotlin)(?:\.|$)/.test(specifier);
 
 export const kotlinProvider = defineLanguage({
+  overloadsFreeFunctions: true,
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
@@ -210,7 +212,10 @@ export const kotlinProvider = defineLanguage({
   mroStrategy: 'implements-split',
   callExtractor: createCallExtractor(kotlinCallConfig),
   fieldExtractor: createFieldExtractor(kotlinConfig),
-  methodExtractor: createMethodExtractor(kotlinMethodConfig),
+  methodExtractor: createMethodExtractor({
+    ...kotlinMethodConfig,
+    extractGraphIdSuffix: kotlinExtensionIdSuffix,
+  }),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
   classExtractor: kotlinClassIdentity.classExtractor,
   resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,

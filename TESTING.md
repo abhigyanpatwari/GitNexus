@@ -31,6 +31,9 @@ From `gitnexus/`:
 | `npm run test:conformance:csharp` | C# 12 constructor, extension and member resolution | After building the CLI (.NET SDK 8+) |
 | `npm run test:conformance:swift` | Swift calls, subscripts and imports | After building the CLI (Swift 6.4.3) |
 | `npm run test:conformance:rust` | Rust compiler and graph comparisons | After building the CLI (rustc) |
+| `npm run test:conformance:kotlin` | Kotlin package visibility, extensions and overload selection | After building the CLI (JDK 21, Kotlin 2.2.21) |
+| `npm run test:conformance:dart` | Dart analyzer bindings, imports and typed receivers | After building the CLI (Dart SDK 3.10.7) |
+| `npm run test:conformance:objective-c` | Clang message sends, selectors and call edges | After building the CLI (Clang and libclang headers) |
 | `npm run test:coverage`         | Full suite + v8 coverage with thresholds           | Checking coverage impact              |
 | `node tools/compiler-conformance/check-fixture-ownership.mjs --all` | Check Vitest fixture ownership for every provider | After moving or adding fixtures |
 | `npm run test:cross-platform`   | Platform-sensitive subset only                     | Debugging a Windows/macOS issue       |
@@ -74,6 +77,9 @@ npm run test:conformance:cpp
 npm run test:conformance:csharp
 npm run test:conformance:swift
 npm run test:conformance:rust
+npm run test:conformance:kotlin
+npm run test:conformance:dart
+npm run test:conformance:objective-c
 cd ../gitnexus-web && npx tsc -b --noEmit && npm test
 ```
 
@@ -107,7 +113,7 @@ Every run gets a temporary `GITNEXUS_HOME` and `GITNEXUS_EMBEDDING_RUNTIME_DIR` 
 
 - **Unit** — Pure logic, parsers, graph/query helpers; fast; no network.
 - **Integration** — Real combinations (filesystem, MCP wiring, larger pipelines) as already organized under `gitnexus/test/integration`.
-- **Resolver / parity** — Use the [compiler conformance guide](gitnexus/tools/compiler-conformance/README.md#resolution-suites) for Java, Go, TypeScript, Python, C, C++, C#, Swift and Rust. Keep provider-specific resolution cases in the owning conformance job, including rows of shared test matrices. Other languages continue to use `test/integration/resolvers/`.
+- **Resolver / parity** — Use the [compiler conformance guide](gitnexus/tools/compiler-conformance/README.md#resolution-suites) for Java, Go, TypeScript, Python, C, C++, C#, Swift, Rust, Kotlin, Dart and Objective-C. Keep provider-specific resolution cases in the owning conformance job, including rows of shared test matrices. Other languages continue to use `test/integration/resolvers/`.
 - **E2E (web)** — Critical user paths only; prefer `data-testid` attributes for stable selectors. Tests run against real backend (`gitnexus serve`) and Vite dev server.
 
 ## Scope-resolution tests
@@ -154,7 +160,7 @@ The subset is defined in `gitnexus/scripts/cross-platform-tests.ts` and includes
 - **Native addon loading** — tree-sitter grammar loading smoke tests
 - **Filesystem behavior** — CRLF handling, directory walking, symlinks
 
-When adding a platform-sensitive Vitest case, add it to the appropriate section in `scripts/cross-platform-tests.ts`. On releases the same two hosts run the native Go and Java product checks and the Swift and TypeScript worker and storage cases. From `gitnexus/`, use `node tools/compiler-conformance/go/check-products.mjs --platform` for Go's build variants and persisted incremental state, and `node tools/compiler-conformance/check-resolution.mjs --platform` for Swift and TypeScript.
+When adding a platform-sensitive Vitest case, add it to the appropriate section in `scripts/cross-platform-tests.ts`. On releases the same two hosts run the native Go and Java product checks, Dart package resolution and the Swift and TypeScript worker and storage cases. From `gitnexus/`, use `node tools/compiler-conformance/go/check-products.mjs --platform` for Go's build variants and persisted incremental state, and `node tools/compiler-conformance/check-resolution.mjs --platform` for Dart, Swift and TypeScript.
 
 ### Automatic shard balancing
 
@@ -206,7 +212,7 @@ PRs compare the checked-out merge commit with its first parent. The `Select CI c
 
 | Change | PR checks |
 | --- | --- |
-| CLI | CLI and test typechecks, sharded Linux Vitest coverage, all nine compiler conformance jobs for runtime source changes |
+| CLI | CLI and test typechecks, sharded Linux Vitest coverage, all [registered compiler conformance jobs](.github/scripts/conformance-providers.cjs) for runtime source changes |
 | Web | Web typecheck, unit tests with coverage, Chromium E2E |
 | Shared package | CLI, web, compiler conformance, and Chromium |
 | Eval | Locked pytest suite and workflow evidence preflight |

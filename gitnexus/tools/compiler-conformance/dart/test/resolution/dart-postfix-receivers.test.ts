@@ -1,0 +1,123 @@
+import {
+  describe,
+  it,
+  expect,
+  getRelationships,
+  getResolutionOutcomes,
+  useFixture,
+} from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { emitDartScopeCaptures } from '../../../../../dist/core/ingestion/languages/dart/captures.js';
+
+const source = `class User { void save() {} }
+class Other { void save() {} }
+class Repo {
+  List<User> users = [];
+  List<User> fetch() => users;
+  User getTyped<T>(int v) => User();
+  void inField() { this.users[0].save(); }
+}
+void argument(List<User> users) { users[0].save(); }
+void nullable(List<User?>? users) { users![0]!.save(); }
+void byIndex(List<User> users, int i) { users[i].save(); }
+void local() { final List<User> users = []; users[0].save(); }
+void onReturn(Repo r) { r.fetch()[0].save(); }
+void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
+void cascade(List<User> users) { users[0]..save()..save(); }
+void badString(List<User> users) { users["x"].save(); }
+void badNumber(List<User> users) { users[1.5].save(); }
+void badBool(List<User> users) { users[true].save(); }
+void badNull(List<User> users) { users[null].save(); }
+void nested(List<List<User>> users) { users[0][1].save(); }
+void throughField(Holder h) { h.repo!.users[0].save(); }
+class Holder { Repo? repo; }
+void wrongType(List<User> users, String key) { users[key].save(); }
+void noIndex(List<User> users) { users.save(); }
+void unknown(List<dynamic> users) { users[0].save(); }
+void wrongTypeArg(Repo r) { r.fetch().save(); }
+void untyped(dynamic xs) { xs[0].save(); }
+void custom(Box<User> box) { box[0].save(); }
+class Box<T> { Other operator [](int i) => Other(); }
+`;
+
+describe('Dart typed postfix receivers', () => {
+  const run = useFixture('dart-postfix', { 'app.dart': source });
+  function saves(fn: string) {
+    return getRelationships(run(), 'CALLS')
+      .filter((e) => e.source === fn && e.target === 'save')
+      .map((e) => e.rel.targetId);
+  }
+
+  it.each([
+    'argument',
+    'nullable',
+    'byIndex',
+    'local',
+    'inField',
+    'onReturn',
+    'onGeneric',
+    'nested',
+    'throughField',
+  ])('resolves %s to the declared User method', (fn) => {
+    expect(saves(fn)).toEqual(['Method:app.dart:User.save#0']);
+  });
+
+  it('keeps both cascade sections on the indexed element', () => {
+    expect(saves('cascade')).toEqual([
+      'Method:app.dart:User.save#0',
+      'Method:app.dart:User.save#0',
+    ]);
+  });
+
+  it.each([
+    'badString',
+    'badNumber',
+    'badBool',
+    'badNull',
+    'wrongType',
+    'noIndex',
+    'unknown',
+    'wrongTypeArg',
+    'untyped',
+    'custom',
+  ])('does not claim a save method for %s', (fn) => {
+    expect(saves(fn)).toEqual([]);
+  });
+
+  it('records a receiver diagnostic for an untyped index but none for a resolved index', () => {
+    const lines = source.split('\n');
+    const drops = getResolutionOutcomes(run()).flatMap((o) =>
+      o.kind === 'suppressed' && o.name === 'save' ? [lines[o.range.startLine - 1]] : [],
+    );
+    expect(drops).toContainEqual(expect.stringContaining('void untyped('));
+    expect(drops).not.toContainEqual(expect.stringContaining('void argument('));
+  });
+
+  it('counts value arguments separately from explicit type arguments', () => {
+    const calls = emitDartScopeCaptures(source, 'app.dart').filter(
+      (cm) => cm['@reference.name']?.text === 'getTyped',
+    );
+    expect(calls.map((cm) => cm['@reference.arity']?.text)).toEqual(['1']);
+  });
+
+  it('replays a prefixed element type without borrowing the local decoy', async () => {
+    await assertCachedCalls(
+      {
+        'users.dart': 'class User { void save() {} }',
+        'app.dart':
+          "import 'users.dart' as data;\nclass User { void save() {} }\nvoid run(List<data.User> u) { u[0].save(); }",
+      },
+      ['Function:app.dart:run -> Method:users.dart:User.save#0'],
+    );
+  }, 120_000);
+});
+
+describe('a local class named List', () => {
+  const run = useFixture('dart-shadow-list', {
+    'app.dart':
+      'class User { void save() {} }\nclass Other { void save() {} }\nclass List<T> { Other operator [](int i) => Other(); }\nvoid run(List<User> xs) { xs[0].save(); }',
+  });
+  it('never assumes the SDK index operation applies', () => {
+    expect(getRelationships(run(), 'CALLS').filter((e) => e.target === 'save')).toEqual([]);
+  });
+});

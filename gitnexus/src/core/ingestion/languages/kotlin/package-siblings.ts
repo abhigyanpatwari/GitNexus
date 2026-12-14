@@ -1,11 +1,27 @@
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
+import { isJvmSourceVisible } from '../jvm/source-visibility.js';
+import { kotlinPackageFunctionVisibility } from './capture-side-channel.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import type { BindingRef, ScopeId } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
+function moduleDirectory(file: string): string {
+  const normalized = file.replaceAll('\\', '/');
+  const root = /^(?:(.*)\/)?src\/[^/]+\/(?:kotlin|java)\//.exec(normalized);
+  return root ? (root[1] ?? '') : normalized.slice(0, normalized.lastIndexOf('/') + 1);
+}
+
 const kotlinPackageSiblingVisibility = createJvmPackageSiblingVisibility({
   languageLabel: 'kotlin',
   getPackageFact: getKotlinPackageFact,
+  isPackageFunctionVisible: (caller, def) => {
+    const visibility = kotlinPackageFunctionVisibility(def);
+    return (
+      isJvmSourceVisible(caller, def.filePath) &&
+      (visibility === 'public' ||
+        (visibility === 'internal' && moduleDirectory(caller) === moduleDirectory(def.filePath)))
+    );
+  },
 });
 
 export const populateKotlinPackageSiblings: typeof kotlinPackageSiblingVisibility.populateNamespaceSiblings =

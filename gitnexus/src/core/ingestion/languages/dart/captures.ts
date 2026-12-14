@@ -30,7 +30,7 @@
 
 import Parser from 'tree-sitter';
 import type { LanguageProvider } from '../../language-provider.js';
-import type { Capture, CaptureMatch, MixedChainStep } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, IndexOperand, MixedChainStep } from 'gitnexus-shared';
 import {
   nodeToCapture,
   syntheticCapture,
@@ -390,12 +390,6 @@ export function emitDartScopeCaptures(
         const parameterBindings = signatureBindings.filter(
           (cm) => cm['@type-binding.parameter'] !== undefined,
         );
-        // A closure bound to a name keeps its parameter list as a child, which
-        // the signature helper above cannot read, so its typed parameters
-        // were never bound at all.
-        if (declNode.type === 'function_expression') {
-          parameterBindings.push(...synthesizeDartParameterBindings(declNode, bodyNode));
-        }
         registerDartLexicalScope(lexicalScopes, bodyNode, 'member', {
           match: scopeMatch,
           providesThis: receiver.length > 0,
@@ -1271,11 +1265,17 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
   }
 }
 
-/** The declared type of a class field (`Address address = …` → `Address`). */
+/** The type annotation before a field or local's name. */
 function extractFieldType(declNode: SyntaxNode): string | null {
+  if (declNode.firstNamedChild?.type === 'inferred_type') return null;
   for (let i = 0; i < declNode.namedChildCount; i++) {
     const c = declNode.namedChild(i);
+    if (c?.type === 'identifier') return null;
     if (c !== null && (c.type === 'type_identifier' || c.type === 'nullable_type')) {
+      if (c.text === 'List') {
+        const args = c.nextNamedSibling;
+        if (args?.type === 'type_arguments') return 'List' + args.text;
+      }
       return c.text.replace(/\?+$/, '');
     }
   }
@@ -1300,7 +1300,7 @@ function selectorName(inner: SyntaxNode): SyntaxNode | null {
 
 /** Count call arguments under a `selector(argument_part(arguments(…)))`. */
 function countArgs(argPart: SyntaxNode): number {
-  const args = argPart.namedChild(0);
+  const args = findChild(argPart, 'arguments');
   if (args === null) return 0;
   let n = 0;
   for (let i = 0; i < args.namedChildCount; i++) {
@@ -1318,7 +1318,7 @@ function computeReceiverText(
   nameSelector: SyntaxNode,
   links: DartTreeLinks,
   last: SyntaxNode | null = links.get(nameSelector.id)!.previous,
-): string | null {
+): DartCascadeReceiver | null {
   const selectors: SyntaxNode[] = [];
   let cur = last;
   let head: SyntaxNode | null = null;
@@ -1335,8 +1335,22 @@ function computeReceiverText(
   if (!isNameableHead(head)) return null;
   selectors.reverse();
   let text = head.text;
-  for (const s of selectors) text += s.text;
-  return text;
+  let structural = false;
+  for (const s of selectors) {
+    text += s.text;
+    const first = selectorInner(s)?.namedChild(0);
+    if (
+      s.firstChild?.type === '!' ||
+      first?.type === 'index_selector' ||
+      first?.type === 'type_arguments'
+    )
+      structural = true;
+  }
+  if (!structural) return { text };
+  const steps = dartSelectorSteps(selectors);
+  if (steps === null) return { text };
+  if (steps.length === 0) return { text: head.text };
+  return { text, chain: encodeReceiverChain(head.text, steps) };
 }
 
 /** A postfix-chain head the receiver text can name as it stands. */
@@ -1349,21 +1363,43 @@ function selectorInner(selector: SyntaxNode): SyntaxNode | null {
   return selector.type === 'selector' ? selector.namedChild(0) : selector;
 }
 
-/**
- * Chain steps for a run of postfix selectors: `.getUser` `()` is one call
- * step, `.address` / `?.address` a field step. `null` for any selector the
- * chain cannot carry — an index `[0]`, a non-null `!`, a type-argument list, a
- * call applied to something that is not a member. The chain is refused whole
- * rather than minted short: a chain missing a hop decodes as a different,
- * shorter receiver and would type the call against the wrong owner.
- */
+function dartIndexOperand(index: SyntaxNode): IndexOperand | undefined {
+  if (index.namedChildCount !== 1) return;
+  const key = index.namedChild(0);
+  switch (key?.type) {
+    case 'identifier':
+      return { kind: 'binding', value: key.text };
+    case 'decimal_integer_literal':
+    case 'hex_integer_literal':
+      return { kind: 'literal', value: 'int' };
+    case 'string_literal':
+      return { kind: 'literal', value: 'String' };
+    case 'decimal_floating_point_literal':
+      return { kind: 'literal', value: 'double' };
+    case 'true':
+    case 'false':
+      return { kind: 'literal', value: 'bool' };
+    case 'null_literal':
+      return { kind: 'literal', value: 'Null' };
+  }
+}
+
+// A null assertion preserves the owner. Never shorten an unsupported
+// expression to its first typed prefix, which would change the receiver.
 function dartSelectorSteps(selectors: readonly SyntaxNode[]): MixedChainStep[] | null {
   const steps: MixedChainStep[] = [];
   for (let i = 0; i < selectors.length; i++) {
-    const inner = selectorInner(selectors[i]!);
+    const selector = selectors[i]!;
+    if (selector.firstChild?.type === '!') continue;
+    const inner = selectorInner(selector);
     if (inner === null || !ASSIGNABLE_SELECTORS.has(inner.type)) return null;
+    const index = inner.namedChild(0);
+    if (index?.type === 'index_selector') {
+      steps.push({ kind: 'index', operand: dartIndexOperand(index) });
+      continue;
+    }
     const nameId = selectorName(inner);
-    if (nameId === null) return null; // `[0]`: an index selector names no member
+    if (nameId === null) return null;
     const next = selectors[i + 1];
     const nextInner = next === undefined ? null : selectorInner(next);
     if (nextInner !== null && nextInner.type === 'argument_part') {
@@ -1524,11 +1560,8 @@ function emitSelectorReference(
         const nameId = selectorName(prevInner);
         if (nameId === null) return;
         if (DART_BUILT_INS.has(nameId.text)) return; // legacy suppresses built-in-named calls
-        const recv = computeReceiverText(prev, links);
-        // A parenthesized head (`(await svc.getUserAsync()).save()`) names no
-        // receiver text of its own; see `parenthesizedReceiver`.
-        const paren = recv === null ? parenthesizedReceiver(prev, links) : null;
-        const receiverText = recv ?? paren?.text ?? null;
+        const receiver = computeReceiverText(prev, links) ?? parenthesizedReceiver(prev, links);
+        const receiverText = receiver?.text ?? null;
         const cm: CaptureMatch = {
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),
           '@reference.name': nodeToCapture('@reference.name', nameId),
@@ -1538,12 +1571,12 @@ function emitSelectorReference(
             : {}),
           // Anchored on the name, like `@reference.call.member`, so the site's
           // anchor (the widest `@reference.*` capture) does not move.
-          ...(paren?.chain !== undefined
+          ...(receiver?.chain !== undefined
             ? {
                 '@reference.receiver-chain': syntheticCapture(
                   '@reference.receiver-chain',
                   nameId,
-                  paren.chain,
+                  receiver.chain,
                 ),
               }
             : {}),
@@ -1580,7 +1613,14 @@ function emitSelectorReference(
     out.push({
       [tag]: nodeToCapture(tag, nameId),
       '@reference.name': nodeToCapture('@reference.name', nameId),
-      '@reference.receiver': syntheticCapture('@reference.receiver', selector, recv),
+      '@reference.receiver': syntheticCapture('@reference.receiver', selector, recv.text),
+      ...(recv.chain && {
+        '@reference.receiver-chain': syntheticCapture(
+          '@reference.receiver-chain',
+          nameId,
+          recv.chain,
+        ),
+      }),
     });
   }
 }
@@ -1610,15 +1650,11 @@ function emitCascadeReference(
   while (previous !== null && DART_COMMENT_TYPES.has(previous.type)) {
     previous = links.get(previous.id)?.previous ?? null;
   }
-  const paren = parenthesizedReceiver(cascade, links, previous);
-  const base = (previous?.type === 'cascade_section' ? receivers.get(previous.id) : undefined) ?? {
-    text:
-      computeReceiverText(cascade, links, previous) ??
-      paren?.text ??
-      previous?.text ??
-      '<unknown cascade receiver>',
-    chain: paren?.chain,
-  };
+  const base = (previous?.type === 'cascade_section' ? receivers.get(previous.id) : undefined) ??
+    computeReceiverText(cascade, links, previous) ??
+    parenthesizedReceiver(cascade, links, previous) ?? {
+      text: previous?.text ?? '<unknown cascade receiver>',
+    };
   receivers.set(cascade.id, base);
   let text = base.text;
   const decoded = decodeReceiverChain(base.chain);
@@ -1867,6 +1903,15 @@ function emitVarTypeBinding(
   // wraps a field or a top-level variable in `initialized_identifier` or
   // `static_final_declaration`, never `initialized_variable_definition`.
   if (nameNode === null || (nameNode.text === '_' && dartUsesWildcardVariables(initVarDef))) return;
+  const annotation = extractFieldType(initVarDef);
+  if (annotation?.startsWith('List<')) {
+    out.push({
+      '@type-binding.annotation': nodeToCapture('@type-binding.annotation', initVarDef),
+      '@type-binding.name': nodeToCapture('@type-binding.name', nameNode),
+      '@type-binding.type': syntheticCapture('@type-binding.type', initVarDef, annotation),
+    });
+    return;
+  }
   const callee = findDirectCallValue(initVarDef)?.text ?? qualifiedCallValue(initVarDef);
   if (callee === null) return;
   // A name bound more than once or assigned anywhere in its outermost body is

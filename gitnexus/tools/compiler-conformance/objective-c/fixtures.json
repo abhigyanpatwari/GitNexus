@@ -1,0 +1,15 @@
+[
+  {
+    "project": "objective-c-messages",
+    "families": ["ping", "record:forKey:", "trace:", "run:"],
+    "sites": 8,
+    "edges": 7
+  },
+  {
+    "project": "objective-c-rejected",
+    "families": ["write"],
+    "sites": 1,
+    "edges": 0,
+    "diagnostics": ["Client.m:14:10 'Reader' may not respond to 'write'"]
+  }
+]

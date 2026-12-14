@@ -21,8 +21,8 @@
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import type { CaptureMatch } from 'gitnexus-shared';
 import { dartUsesWildcardVariables } from './language-version.js';
-import type { ParameterInfo } from '../../method-types.js';
 import {
+  type DartParameterInfo,
   dartMethodConfig,
   extractDartFormalParameterList,
 } from '../../method-extractors/configs/dart.js';
@@ -36,18 +36,11 @@ const INNER_SIGNATURE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `Future<User>` as written. tree-sitter-dart splits a generic return into a
- * `type_identifier` and a SIBLING `type_arguments`, and `extractReturnType`
- * reads only the former, so every generic return arrived bare and
- * `interpretDartTypeBinding` suppressed it as a container name. Only an
- * awaitable return is re-joined: the fold's await step unwraps it to what the
- * await yields (DART-04), while `List<User>` and the other containers keep
- * today's bare spelling — unwrapping those to the element would let a container
- * and its element share a method name and mint a wrong edge, and the binding
- * is for the FUNCTION's name, which a caller reads with or without an await.
+ * Dart parses the type arguments as a sibling of the return type. Keep
+ * the container intact until an await or index operation selects its value.
  */
 function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | undefined {
-  if (!AWAITABLE_BASES.has(bare)) return undefined;
+  if (!AWAITABLE_BASES.has(bare) && bare !== 'List') return undefined;
   let inner: SyntaxNode | null = INNER_SIGNATURE_TYPES.has(declNode.type) ? declNode : null;
   for (let i = 0; inner === null && i < declNode.namedChildCount; i++) {
     const child = declNode.namedChild(i);
@@ -85,23 +78,7 @@ export function synthesizeDartSignatureBindings(
   declNode: SyntaxNode,
   bodyNode: SyntaxNode | null,
 ): CaptureMatch[] {
-  const out: CaptureMatch[] = [];
-
-  if (bodyNode !== null) {
-    const params = dartMethodConfig.extractParameters?.(declNode) ?? [];
-    for (const p of params) {
-      // `_` declares nothing (Dart 3.7 wildcard variables), the same rule as
-      // `synthesizeDartParameterBindings` below, so this parameter types no
-      // `_` read. A field named `_` remains visible in wildcard language versions.
-      if (
-        p.type === null ||
-        p.name === '' ||
-        (p.name === '_' && dartUsesWildcardVariables(declNode))
-      )
-        continue;
-      out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
-    }
-  }
+  const out = bodyNode === null ? [] : synthesizeDartParameterBindings(declNode, bodyNode);
 
   const returnType = dartMethodConfig.extractReturnType?.(declNode);
   const funcName = dartMethodConfig.extractName?.(declNode);
@@ -132,14 +109,14 @@ export function synthesizeDartSignatureBindings(
 }
 
 /**
- * Parameter-type bindings ONLY, for a closure or a local function (DART-11).
+ * Parameter-type bindings for a declaration, closure or local function (DART-11).
  *
  * Anchored on `bodyNode` like the member bindings above, so each lands on the
  * closure's or local function's OWN Function scope and types only the sites
  * inside it: `(Other cs) { cs.save(); }` reads `Other` even when the
  * enclosing function declares `Address cs`.
  *
- * `paramOwner` is the `function_expression` for a closure, whose
+ * `paramOwner` is a declaration wrapper, the `function_expression` for a closure, whose
  * `formal_parameter_list` is a direct child, or the `function_signature` of a
  * local function. No return binding: a closure declares no return type, and a
  * local function's is published with its declaration
@@ -150,7 +127,7 @@ export function synthesizeDartParameterBindings(
   paramOwner: SyntaxNode,
   bodyNode: SyntaxNode,
 ): CaptureMatch[] {
-  let params: readonly ParameterInfo[] = [];
+  let params: readonly DartParameterInfo[] = [];
   if (paramOwner.type === 'function_expression') {
     for (let i = 0; i < paramOwner.namedChildCount; i++) {
       const child = paramOwner.namedChild(i);
@@ -175,7 +152,14 @@ export function synthesizeDartParameterBindings(
       (p.name === '_' && dartUsesWildcardVariables(paramOwner))
     )
       continue;
-    out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
+    out.push(
+      buildBindingMatch(
+        bodyNode,
+        '@type-binding.parameter',
+        p.name,
+        p.type === 'List' ? (p.nullableHeritageType ?? p.type) : p.type,
+      ),
+    );
   }
   return out;
 }
