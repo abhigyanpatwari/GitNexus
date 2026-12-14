@@ -491,13 +491,16 @@ describe('CLI end-to-end', () => {
       expect(second.status).toBe(1);
 
       // Re-running the same command fails the same way, so the output has to
-      // name the run that registers the repo, and that run has to work.
-      expect(`${second.stdout}${second.stderr}`).toContain('gitnexus analyze --force');
+      // name the command that registers the existing index, and it has to work.
+      expect(`${second.stdout}${second.stderr}`).toContain('Run "gitnexus index"');
       expect(`${second.stdout}${second.stderr}`).not.toMatch(/Re-run "gitnexus analyze"/);
-      const forced = runCliWithEnv(['analyze', '--force'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
-      expect(forced.status, `stdout: ${forced.stdout}\nstderr: ${forced.stderr}`).toBe(0);
+      const registered = runCliWithEnv(['index'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
+      expect(registered.status, `stdout: ${registered.stdout}\nstderr: ${registered.stderr}`).toBe(
+        0,
+      );
       const third = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
       expect(third.status, `stdout: ${third.stdout}\nstderr: ${third.stderr}`).toBe(0);
+      expect(third.stdout).toMatch(/Already up to date/);
     } finally {
       cleanupTempDirSync(gnHome);
       cleanupTempDirSync(repoParent);

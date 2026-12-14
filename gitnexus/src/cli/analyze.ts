@@ -2316,12 +2316,12 @@ const analyzeCommandImpl = async (
     // erased by a leftover bar refresh on slow terminals.
     if (err instanceof AnalysisNotFinalizedError) {
       writeFatalToStderr('Analysis did not finalize', err);
-      // A missing registry entry has one way out, which the message names: a
-      // re-run fails the same way, and there is no aborted write to look for.
-      // Keep only the step for reporting it if that way out fails too.
+      // For a missing registry entry the message names the way out: a re-run
+      // fails the same way, and there is no aborted write to look for. Keep
+      // only the step for reporting it if that way out fails too.
       realStderrWrite(
         err.missing === 'registry-entry'
-          ? `\n  If "gitnexus analyze --force" fails the same way, run it with\n` +
+          ? `\n  If that does not clear it, run with\n` +
               `  NODE_OPTIONS="--max-old-space-size=8192 --trace-exit" and attach the trace\n` +
               `  to the GitNexus issue tracker.\n\n`
           : `\n  Diagnostic checklist:\n` +
