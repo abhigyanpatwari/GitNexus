@@ -27,6 +27,18 @@ void nullableIndex(List<User> users, int? key) { users[key].save(); }
 void nullableLocal(List<User> users, int? i) { int? key = i; users[key].save(); }
 void objectIndex(List<User> users, Object key) { users[key].save(); }
 void promoted(List<User> users, int? key) { if (key != null) users[key].save(); }
+void unrelated(List<User> users, int? key) {
+  if (key != null) {
+    final size = users.length;
+    if (size > key) users[key].save();
+  }
+}
+void shadowed(List<User> users, int? key) {
+  if (key != null) {
+    final String key = "shadow";
+    users[key].save();
+  }
+}
 void checkedLocal(List<User> users, int? i) { int? key = i; if (key != null) { users[key].save(); } }
 void inElse(List<User> users, int? key) { if (key != null) {} else { users[key].save(); } }
 void afterCheck(List<User> users, int? key) { if (key != null) {} users[key].save(); }
@@ -40,6 +52,11 @@ void nullableDate(List<User> users, DateTime? key) { users[key].save(); }
 void nullableList(List<User> users, List<int>? key) { users[key].save(); }
 void rawList(List<User> users, List key) { users[key].save(); }
 void localList(List<User> users, List v) { List key = v; users[key].save(); }
+void rawMap(List<User> users, Map key) { users[key].save(); }
+void typedMap(List<User> users, Map<String, int> key) { users[key].save(); }
+void typedSet(List<User> users, Set<int> key) { users[key].save(); }
+void localSet(List<User> users, Set<int> set) { Set<int> key = set; users[key].save(); }
+void iteratorKey(List<User> users, Iterable<int> key) { users[key].save(); }
 void local() { final List<User> users = []; users[0].save(); }
 void onReturn(Repo r) { r.fetch()[0].save(); }
 void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
@@ -77,6 +94,7 @@ describe('Dart typed postfix receivers', () => {
     'aliasedIndex',
     'assertedIndex',
     'promoted',
+    'unrelated',
     'checkedLocal',
     'local',
     'inField',
@@ -108,6 +126,7 @@ describe('Dart typed postfix receivers', () => {
     'inElse',
     'afterCheck',
     'mutated',
+    'shadowed',
     'checkedString',
     'stringKey',
     'localString',
@@ -117,6 +136,11 @@ describe('Dart typed postfix receivers', () => {
     'nullableList',
     'rawList',
     'localList',
+    'rawMap',
+    'typedMap',
+    'typedSet',
+    'localSet',
+    'iteratorKey',
     'noIndex',
     'unknown',
     'rawContainer',

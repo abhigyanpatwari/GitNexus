@@ -163,13 +163,12 @@ export function dartElementTypeOf(
 }
 
 function bindingType(captures: CaptureMatch, text: string): string {
-  // An explicitly raw List cannot be an integer key. Its implicit dynamic
-  // element supplies no target, and the bare name could bind a user class.
-  if (
-    /^List\??$/.test(text) &&
-    (captures['@type-binding.parameter'] || captures['@type-binding.annotation'])
-  ) {
-    return 'List<dynamic>';
+  // Collection annotations rule out an integer key. Use a dynamic element
+  // when the parameter lost its type arguments or the collection is raw.
+  // A bare container name could bind a same-named user class.
+  if (captures['@type-binding.parameter'] || captures['@type-binding.annotation']) {
+    if (/^(?:List|Set|Iterable)\??$/.test(text)) return text.replace(/\?$/, '') + '<dynamic>';
+    if (/^(?:Set|Iterable)</.test(text)) return text;
   }
   // Keep qualified names, including namespace calls (#3498).
   if (

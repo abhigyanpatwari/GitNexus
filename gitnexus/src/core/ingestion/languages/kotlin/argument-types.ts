@@ -70,7 +70,7 @@ function argumentType(arg: SyntaxNode, hasOtherSlots: boolean): ArgumentType {
 function expressionType(value: SyntaxNode): ArgumentType {
   if (value.type !== 'call_expression') return simpleValue(value) ?? '';
   const callee = value.namedChild(0);
-  if (callee?.type !== 'simple_identifier' || !isUppercaseName(callee.text)) return '';
+  if (callee?.type !== 'simple_identifier') return '';
   return { call: sourceRangeKey(syntheticCapture('@reference.call.free', value, '').range) };
 }
 
@@ -308,6 +308,21 @@ function localType(statement: SyntaxNode, variable: SyntaxNode): ArgumentType {
  */
 const smartCastsByTree: TreeCache<ReadonlySet<string>> = new WeakMap();
 
+// A nested test can narrow an outer variable, unless a declaration between
+// the test and the variable's scope owns that particular use of the name.
+function recordSmartCast(
+  scope: SyntaxNode,
+  operand: SyntaxNode | null | undefined,
+  names: Set<string>,
+): void {
+  if (operand?.type !== 'simple_identifier') return;
+  let child = operand;
+  for (let node = operand.parent; node && node.id !== scope.id; child = node, node = node.parent) {
+    if (declaredIn(node, child, operand.text, operand.startIndex) !== undefined) return;
+  }
+  names.add(operand.text);
+}
+
 function smartCastNames(scope: SyntaxNode): ReadonlySet<string> {
   return cached(smartCastsByTree, scope, () => {
     const names = new Set<string>();
@@ -320,16 +335,10 @@ function smartCastNames(scope: SyntaxNode): ReadonlySet<string> {
       if (node.type === 'when_expression') {
         const subject = node.namedChildren.find((c) => c?.type === 'when_subject');
         const tested = subject?.namedChildren.at(-1);
-        if (
-          tested?.type === 'simple_identifier' &&
-          node.descendantsOfType('type_test').length > 0
-        ) {
-          names.add(tested.text);
-        }
+        if (node.descendantsOfType('type_test').length) recordSmartCast(scope, tested, names);
         continue;
       }
-      const operand = node.namedChild(0);
-      if (operand?.type === 'simple_identifier') names.add(operand.text);
+      recordSmartCast(scope, node.namedChild(0), names);
     }
     return names;
   });

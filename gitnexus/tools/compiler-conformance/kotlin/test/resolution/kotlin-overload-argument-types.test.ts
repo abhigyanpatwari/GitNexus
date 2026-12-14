@@ -165,6 +165,21 @@ fun callSmartCast(b: Base): Int {
     return 0
 }
 
+fun callShadowedCast(b: Base, items: List<Base>): Int {
+    items.forEach { b -> if (b is LogA) b.toString() }
+    return Smart.s(b)
+}
+
+fun callShadowedWhen(b: Base, item: Base): Int {
+    fun test(b: Base) = when (b) { is LogA -> 1; else -> 2 }
+    test(item)
+    return Smart.s(b)
+}
+
+fun callCapturedCast(b: Base, items: List<Base>) {
+    items.forEach { if (b is LogA) Smart.s(b) }
+}
+
 // \`second =\` binds by name: only k(LogA, second) applies.
 fun callNamed(log: LogA) = Named.k(log, second = 1)
 
@@ -227,6 +242,9 @@ const ROWS: readonly Row[] = [
   { source: 'callTypeParameter', member: 'p', targets: [] },
   { source: 'callGenericLocal', member: 't', targets: [] },
   { source: 'callSmartCast', member: 's', targets: [] },
+  { source: 'callShadowedCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  { source: 'callShadowedWhen', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  { source: 'callCapturedCast', member: 's', targets: [] },
   { source: 'callNamed', member: 'k', targets: [] },
   { source: 'callBeforeDeclaration', member: 'p', targets: [] },
 ];

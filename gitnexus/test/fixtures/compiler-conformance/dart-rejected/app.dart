@@ -24,3 +24,11 @@ void nullableList(List<Writer> writers, List<int>? key) {
 void rawList(List<Writer> writers, List key) {
   writers[key].write();
 }
+
+void mapKey(List<Writer> writers, Map key) {
+  writers[key].write();
+}
+
+void setKey(List<Writer> writers, Set<int> key) {
+  writers[key].write();
+}

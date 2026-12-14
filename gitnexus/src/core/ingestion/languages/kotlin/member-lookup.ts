@@ -129,14 +129,19 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     return;
   }
   if (model.fields.lookupAllByOwner(owner.nodeId, name).length) return;
-  const inherited = scopes.methodDispatch
-    .mroFor(owner.nodeId)
-    .some(
-      (id) =>
-        id !== owner.nodeId &&
-        (model.methods.lookupAllByOwner(id, name).length ||
-          model.fields.lookupAllByOwner(id, name).length),
-    );
+  // Leave applicable and uncertain inherited calls to normal dispatch.
+  // A proven mismatch, like a mismatch on the receiver, permits an extension.
+  const inherited = scopes.methodDispatch.mroFor(owner.nodeId).some((id) => {
+    if (id === owner.nodeId) return false;
+    if (model.fields.lookupAllByOwner(id, name).length) return true;
+    const members = model.methods.lookupAllByOwner(id, name);
+    const candidates = exclude ? members.filter((method) => !exclude(method)) : members;
+    if (!candidates.length) return false;
+    const result = select(candidates, site);
+    if (result.kind !== 'inapplicable') return true;
+    rejection ??= result;
+    return false;
+  });
   if (inherited) return;
   const extensions = visibleExtensions(site, name, scopes).filter((def) => {
     if (exclude?.(def)) return false;
