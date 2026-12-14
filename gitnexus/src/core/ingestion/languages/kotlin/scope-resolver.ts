@@ -21,6 +21,7 @@ import {
   type KotlinResolveContext,
 } from './index.js';
 import { clearCompanionScopes } from './companion-scopes.js';
+import { kotlinImportedOverloads } from './import-target.js';
 import {
   applyKotlinCaptureSideChannel,
   clearKotlinClassAnnotationFacts,
@@ -83,6 +84,14 @@ export const kotlinScopeResolver: ScopeResolver = {
   },
   normalizeNullableHeritageSignature: (type) => kotlinNominalType(type) ?? type,
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
+  namedItems: kotlinImportedOverloads,
+  // Visible overloads coexist under one import name until call-site narrowing.
+  // An empty namespace list excludes a file-private declaration from the import.
+  wildcardCollisionNamespaces: (def, from) => {
+    if (def.type !== 'Function') return ['default'];
+    if (def.filePath !== from && def.isExported === false) return [];
+    return [def.nodeId];
+  },
   populateWorkspaceReferences: (parsedFiles) =>
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Kotlin,

@@ -72,6 +72,35 @@ describe('Kotlin scope captures', () => {
     expect(declaration?.['@declaration.required-parameter-count']).toBe('1');
   });
 
+  it('marks only the private top-level overload as file-local', () => {
+    const captures = captureTexts(`
+      private fun pick(x: String) = 1
+      internal fun pick(x: Int) = 2
+      public fun pick(x: Any) = 3
+    `);
+    const overloads = captures.filter((match) => match['@declaration.name'] === 'pick');
+    expect(overloads.map((match) => match['@declaration.is-exported'] === 'false')).toEqual([
+      true,
+      false,
+      false,
+    ]);
+  });
+
+  it('captures positional types at each call, including numeric suffixes and shadowing', () => {
+    const captures = captureTexts(`
+      fun use(value: String) {
+        record(value, 1, 2L, 3.5, 4.5F)
+        val value: Long = 2L
+        record(value)
+      }
+    `);
+    const calls = captures.filter((match) => match['@reference.call.free'] !== undefined);
+    expect(calls.map((match) => match['@reference.parameter-types'])).toEqual([
+      '["String","Int","Long","Double","Float"]',
+      '["Long"]',
+    ]);
+  });
+
   it('counts trailing lambda call suffixes as call arguments', () => {
     const captures = captureTexts(`
       fun run(items: List<String>) {

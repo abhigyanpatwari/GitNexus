@@ -205,11 +205,16 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
   // The iterable reads the parameter; the loop variable owns only the body.
   {
     name: 'loopOverParam',
-    targets: [`Function:${FILE}:usersOf`, address('items'), user('inside'), address('after')],
+    targets: [
+      `Function:${FILE}:usersOf#1~List`,
+      address('items'),
+      user('inside'),
+      address('after'),
+    ],
   },
   {
     name: 'lambdaTypedAlias',
-    targets: [`Function:${FILE}:withUser`, user('save'), address('after')],
+    targets: [`Function:${FILE}:withUser#1~(KUser) -> Unit`, user('save'), address('after')],
   },
   { name: 'tryLeak', targets: [address('before'), user('inside'), address('after')] },
   {
@@ -241,8 +246,11 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
     name: `outerLocal.innerLocal@${SOURCE.split('\n').findIndex((line) => line.includes('fun innerLocal'))}:4`,
     targets: [user('inside'), user('save')],
   },
-  { name: 'destructuredLocal', targets: [`Function:${FILE}:pairOf`] },
-  { name: 'typedDestructuredLocal', targets: [`Function:${FILE}:pairOf`, user('save')] },
+  { name: 'destructuredLocal', targets: [`Function:${FILE}:pairOf#2~KUser,KUser`] },
+  {
+    name: 'typedDestructuredLocal',
+    targets: [`Function:${FILE}:pairOf#2~KUser,KUser`, user('save')],
+  },
 ];
 
 describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
@@ -250,11 +258,19 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
   () => {
     let dir = '';
     let result: PipelineResult | undefined;
+    const callers = new Map<string, string>();
 
     beforeAll(async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-kotlin-param-shadow-'));
       writeFixtureRepo(dir, { [FILE]: SOURCE });
       result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      // These callers have unique qualified names, including the nested functions' positions.
+      for (const node of result.graph.iterNodes()) {
+        if (node.label !== 'Function') continue;
+        const [name] = node.id.split('#');
+        expect(callers.has(name)).toBe(false);
+        callers.set(name, node.id);
+      }
     }, 120000);
 
     afterAll(() => {
@@ -266,8 +282,10 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
     // Each row checks which receiver a call on the shadowed name reaches, so
     // only method and function targets count. Constructor calls such as
     // `KUser()` are left out: whether one gets an edge is not what these rows test.
-    function callTargets(callerId: string): string[] {
+    function callTargets(name: string): string[] {
       if (result === undefined) throw new Error('pipeline did not run');
+      const callerId = callers.get(`Function:${FILE}:${name}`);
+      if (callerId === undefined) throw new Error(`Missing caller ${name}`);
       return [
         ...new Set(
           getRelationships(result, 'CALLS')
@@ -280,10 +298,7 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
 
     it('every row has a live caller node', () => {
       if (result === undefined) throw new Error('pipeline did not run');
-      const graph = result.graph;
-      expect(
-        ROWS.filter((row) => graph.getNode(`Function:${FILE}:${row.name}`) === undefined),
-      ).toEqual([]);
+      expect(ROWS.filter((row) => !callers.has(`Function:${FILE}:${row.name}`))).toEqual([]);
     });
 
     // Kotlin resolves a local of an enclosing scope before a member of an
@@ -299,7 +314,7 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
 
     for (const row of ROWS) {
       it(`${row.name}: resolves each call against the binding that owns the name there`, () => {
-        expect(callTargets(`Function:${FILE}:${row.name}`)).toEqual([...row.targets].sort());
+        expect(callTargets(row.name)).toEqual([...row.targets].sort());
       });
     }
   },
