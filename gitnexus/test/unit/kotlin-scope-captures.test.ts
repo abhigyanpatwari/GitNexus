@@ -155,10 +155,14 @@ describe('Kotlin scope captures', () => {
 });
 
 describe('Kotlin package-qualified call bindings (#3498 follow-up)', () => {
-  /** Every interpreted type binding for `x`, as `rawTypeName/source`. */
+  /** Every interpreted type binding for `x`, as `rawTypeName/source`. An
+   *  untyped binding (#4483) gives `x` no type, so it is left out. */
   function bindingsOfX(source: string): string[] {
     return emitKotlinScopeCaptures(source, 'fixture.kt')
-      .filter((match) => match['@type-binding.name']?.text === 'x')
+      .filter(
+        (match) =>
+          match['@type-binding.name']?.text === 'x' && match['@type-binding.untyped'] === undefined,
+      )
       .map((match) => interpretKotlinTypeBinding(match))
       .filter((binding) => binding !== null)
       .map((binding) => `${binding.rawTypeName}/${binding.source}`)
@@ -200,6 +204,134 @@ describe('Kotlin package-qualified call bindings (#3498 follow-up)', () => {
     ['this', 'fun f() { val x = this.make() }'],
   ])('binds nothing when the head is %s', (_label, source) => {
     expect(bindingsOfX(source)).toEqual([]);
+  });
+});
+
+describe('Kotlin locals of unknown type (#4483)', () => {
+  /** The untyped bindings of `x`, by the text of their anchor. */
+  function untypedOfX(source: string): string[] {
+    return captureTexts(source)
+      .filter(
+        (match) =>
+          match['@type-binding.name'] === 'x' && match['@type-binding.untyped'] !== undefined,
+      )
+      .map((match) => match['@type-binding.annotation'] ?? '');
+  }
+
+  it.each([
+    [
+      'an if expression of unknown branches',
+      'fun f(x: A) { val x = if (c) a else b }',
+      'val x = if (c) a else b',
+    ],
+    [
+      'an if expression whose branches differ',
+      'fun f(x: A, a: B, b: C) { val x = if (c) a else b }',
+      'val x = if (c) a else b',
+    ],
+    ['an elvis of an unknown value', 'fun f(x: A) { val x = a ?: b }', 'val x = a ?: b'],
+    [
+      'an elvis whose fallback has another type',
+      'fun f(x: A, a: B?, b: C) { val x = a ?: b }',
+      'val x = a ?: b',
+    ],
+    [
+      'a read of a local class member after the class',
+      'fun f(x: A) {\n  class H { val m = B() }\n  val x = m\n}',
+      'val x = m',
+    ],
+    ['a destructuring', 'fun f(x: A) { val (x, y) = load() }', 'val (x, y) = load()'],
+    ['a block local', 'fun f(x: A) { if (c) { val x = a!! } }', 'val x = a!!'],
+    ['a copy of a vararg parameter', 'fun f(vararg x: A) { val x = x }', 'val x = x'],
+  ])('binds %s with no type, so it hides the parameter', (_label, source, anchor) => {
+    expect(untypedOfX(source)).toEqual([anchor]);
+  });
+
+  /** The types the other bindings of `x` (not the parameter's) give it. */
+  function typedOfX(source: string): string[] {
+    return captureTexts(source)
+      .filter(
+        (match) =>
+          match['@type-binding.name'] === 'x' &&
+          match['@type-binding.untyped'] === undefined &&
+          match['@type-binding.parameter'] === undefined,
+      )
+      .map((match) => match['@type-binding.type'] ?? '');
+  }
+
+  it.each([
+    ['a written type', 'fun f(x: A) { val x: B = a }', 'B'],
+    ['a call the query types by its callee', 'fun f(x: A) { val x = load() }', 'load'],
+    ['a package-qualified call', 'fun f(x: A) { val x = kqfmod.make() }', 'kqfmod.make'],
+    ['a destructured written type', 'fun f(x: A) { val (x: B, y) = load() }', 'B'],
+  ])('leaves %s typed', (_label, source, type) => {
+    expect(untypedOfX(source)).toEqual([]);
+    expect(typedOfX(source)).toEqual([type]);
+  });
+});
+
+describe('Kotlin locals typed from the value they read (#4483)', () => {
+  /** The types the locals named `x` bind, distinct and sorted. */
+  function localTypesOfX(source: string): string[] {
+    return [
+      ...new Set(
+        captureTexts(source)
+          .filter(
+            (match) =>
+              match['@type-binding.name'] === 'x' &&
+              match['@type-binding.annotation'] !== undefined &&
+              match['@type-binding.untyped'] === undefined,
+          )
+          .map((match) => match['@type-binding.type'] ?? ''),
+      ),
+    ].sort();
+  }
+
+  it.each([
+    ['a copy of the parameter', 'fun f(x: A) { val x = x }', 'A'],
+    ['a var copy of the parameter', 'fun f(x: A) { var x = x }', 'A'],
+    ['an elvis on the parameter', 'fun f(x: A?) { val x = x ?: return }', 'A'],
+    ['a not-null assertion', 'fun f(x: A?) { val x = x!! }', 'A'],
+    ['parentheses', 'fun f(x: A) { val x = (x) }', 'A'],
+    [
+      'a when that returns otherwise',
+      'fun f(x: A?) { val x = when { x != null -> x; else -> return } }',
+      'A',
+    ],
+    [
+      'an if whose branches agree up to nullability',
+      'fun f(x: A, a: B, b: B?) { val x = if (c) a else b }',
+      'B',
+    ],
+    [
+      'an if with a null branch',
+      'fun f(x: A, a: B) { val x = if (c) { log(); a } else null }',
+      'B',
+    ],
+    ['an elvis on another parameter', 'fun f(x: A, a: B?, b: B) { val x = a ?: b }', 'B'],
+    ['an elvis with a null fallback', 'fun f(x: A, a: B?) { val x = a ?: null }', 'B'],
+    ['a block copy of the parameter', 'fun f(x: A) { if (c) { val x = x } }', 'A'],
+    ['a nested function parameter', 'fun f(x: A) { fun g(x: B) { val x = x } }', 'B'],
+  ])('types %s', (_label, source, type) => {
+    expect(localTypesOfX(source)).toEqual([type]);
+  });
+
+  it('reads the outer parameter again after a nested function', () => {
+    expect(localTypesOfX('fun f(x: A) { fun g(x: B) {}; val x = x }')).toEqual(['A']);
+  });
+
+  it.each([
+    ['a loop variable', 'fun f(xs: List<A>) { for (x in xs) {}; if (c) { val xs: List<B> = l } }'],
+    [
+      'a loop variable before a same-scope shadow',
+      'fun f(xs: List<A>) { for (x in xs) {}; val xs: List<B> = l }',
+    ],
+    [
+      'a lambda parameter',
+      'fun f(xs: List<A>) { xs.forEach { x -> }; if (c) { val xs: List<B> = l } }',
+    ],
+  ])('types %s from the declaration in scope, not a later shadow', (_label, source) => {
+    expect(localTypesOfX(source)).toEqual(['A']);
   });
 });
 

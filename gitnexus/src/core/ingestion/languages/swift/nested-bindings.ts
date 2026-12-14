@@ -14,6 +14,7 @@ import {
   conditionInitializer,
   precedingSwiftDeclaration,
   swiftInitializerType,
+  swiftElementClosureCallee,
   swiftSwitchBindingType,
   swiftWrittenBinding,
 } from './binding-initializer.js';
@@ -533,10 +534,26 @@ function addPatternBinding(
   genericNames: ReadonlySet<string>,
 ) {
   const loopOrCatch = owner.type === 'for_statement' || owner.type === 'catch_block';
-  if (!loopOrCatch && owner.type !== 'switch_entry' && !CONDITIONAL_BINDERS.has(owner.type)) return;
+  const closure =
+    owner.type === 'lambda_literal' &&
+    identifier.parent?.type === 'lambda_parameter' &&
+    swiftElementClosureCallee(owner)?.childForFieldName('suffix')?.childForFieldName('suffix')
+      ?.text === 'forEach';
+  if (
+    !loopOrCatch &&
+    !closure &&
+    owner.type !== 'switch_entry' &&
+    !CONDITIONAL_BINDERS.has(owner.type)
+  )
+    return;
   const type = CONDITIONAL_BINDERS.has(owner.type)
     ? undefined
-    : derivedPatternType(owner, identifier, (name) => swiftWrittenBinding(owner, name)?.type?.text);
+    : (lambdaAnnotation(identifier)?.text ??
+      derivedPatternType(
+        owner,
+        identifier,
+        (name) => swiftWrittenBinding(owner, name)?.type?.text,
+      ));
   const value = type
     ? patternType(type)
     : conditionalAlias(owner, identifier, conditionInitializer(identifier));

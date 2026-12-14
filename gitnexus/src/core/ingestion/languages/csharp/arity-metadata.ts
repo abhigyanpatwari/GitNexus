@@ -36,7 +36,9 @@ function declaredParameterSpelling(
   type: string,
   rawType: string | null | undefined,
 ): string | undefined {
-  if (!rawType || !/[<.?:]/u.test(rawType)) return undefined;
+  if (!rawType) return undefined;
+  const outputShape = type.startsWith('out ') && (rawType.includes('[') || rawType.includes('('));
+  if (!outputShape && !/[<.?:]/u.test(rawType)) return undefined;
   const written = withoutTypeComments(rawType);
   const prefix = csharpParameterMode.exec(written)?.[0] ?? '';
   const raw = written.slice(prefix.length);

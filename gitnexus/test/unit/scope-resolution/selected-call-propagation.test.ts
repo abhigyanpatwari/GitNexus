@@ -11,6 +11,7 @@ import {
   type ReferenceSite,
   type Scope,
   type SymbolDefinition,
+  type TypeBindingTakeover,
   type TypeRef,
 } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
@@ -28,7 +29,7 @@ import type { ResolutionOutcome } from '../../../src/core/ingestion/scope-resolu
 import { buildWorkspaceResolutionIndex } from '../../../src/core/ingestion/scope-resolution/workspace-index.js';
 import { createEagerImportVisibility } from 'gitnexus-shared';
 
-function chainFixture(reverse: boolean) {
+function chainFixture(reverse: boolean, takeovers?: TypeBindingTakeover[]) {
   const count = 24;
   const filePath = 'chain.code';
   const caller: SymbolDefinition = {
@@ -91,6 +92,7 @@ function chainFixture(reverse: boolean) {
     ownedDefs: [caller],
     imports: [],
     typeBindings,
+    typeBindingTakeovers: takeovers && new Map([['local', takeovers]]),
     bindings,
   };
   const sites: ReferenceSite[] = methods.map((method, i) => ({
@@ -237,6 +239,12 @@ function chainFixture(reverse: boolean) {
   return {
     count,
     clearCount,
+    parsed,
+    scopes,
+    workspace,
+    calleeIds,
+    nodeLookup,
+    model,
     graph,
     methods,
     outcomes,
@@ -248,7 +256,63 @@ function chainFixture(reverse: boolean) {
   };
 }
 
+// One reused name, one factory call per declaration. Count range reads instead
+// of elapsed time to catch repeated scans on both selection and write-back.
+function measureLookups(count: number) {
+  let reads = 0;
+  const takeovers: TypeBindingTakeover[] = [];
+  const assignments: CallResultAssignmentSite[] = [];
+  for (let i = 0; i < count; i++) {
+    const line = 2 + Math.floor(i / 10);
+    const col = 30 * (i % 10);
+    const declaration = {
+      get startLine() {
+        reads++;
+        return line;
+      },
+      startCol: col,
+      endLine: line,
+      endCol: col + 22,
+    };
+    takeovers.push({ declaration, from: { startLine: line, startCol: col + 22 } });
+    assignments.push({
+      callSite: { startLine: line, startCol: col + 10, endLine: line, endCol: col + 20 },
+      inScope: 'function',
+      lhs: 'local',
+    });
+  }
+  const f = chainFixture(false, takeovers);
+  const selected = new Map(
+    assignments.map(({ callSite }, i) => [
+      selectedCallKey(f.parsed.filePath, callSite),
+      f.methods[i % 2],
+    ]),
+  );
+  const changed = applyPreciseCallResultBindings(
+    [{ ...f.parsed, callResultAssignmentSites: assignments }],
+    f.scopes,
+    f.workspace,
+    f.calleeIds,
+    f.nodeLookup,
+    f.model,
+    true,
+    selected,
+  );
+  expect(changed).toBe(count);
+  expect(takeovers.map((t) => t.type?.rawName)).toEqual(
+    assignments.map((_, i) => 'Owner' + ((i % 2) + 1)),
+  );
+  expect(f.typeBindings.has('local')).toBe(false);
+  return reads;
+}
+
 describe('selected call dependency propagation', () => {
+  it('indexes factory calls that repeatedly bind the same local name', () => {
+    const small = measureLookups(50);
+    expect(small).toBeGreaterThan(0);
+    expect(measureLookups(200)).toBeLessThan(small * 6);
+  });
+
   it.each([false, true])(
     'resolves a long assignment chain in one receiver pass (reverse=%s)',
     (reverse) => {

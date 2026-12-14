@@ -1,0 +1,77 @@
+from app import (
+    A,
+    B,
+    skipped_and,
+    taken_and,
+    skipped_or,
+    taken_or,
+    zero_imaginary,
+    empty_string,
+    nonempty_string,
+    walrus_rhs,
+    skipped_ternary,
+    taken_else,
+    uncertain_and,
+    uncertain_ternary,
+    same_conditional,
+    taken_guard,
+    settled_ternary,
+    guard_captures,
+    later_case_guard,
+    guard_keeps_parameter,
+    guard_undecided,
+    Ignore,
+    manager,
+    manager_value,
+    manager_propagates,
+    Fallible,
+    manager_ctor,
+    manager_after_store,
+    terminal_if,
+    terminal_finally,
+    mixed_exits,
+    one_element,
+    splat,
+    first_iteration,
+    rebound_range,
+    repeatable,
+    mixed_handler,
+    handler_resumes,
+)
+
+cases = (
+    (skipped_and, [()], ['A']), (taken_and, [()], ['B']),
+    (skipped_or, [()], ['A']), (taken_or, [()], ['B']),
+    (zero_imaginary, [()], ['A']), (empty_string, [()], ['A']), (nonempty_string, [()], ['B']),
+    (walrus_rhs, [()], ['A']),
+    (skipped_ternary, [()], ['A']), (taken_else, [()], ['B']),
+    (uncertain_and, [(False,), (True,)], ['A', 'B']),
+    (uncertain_ternary, [(False,), (True,)], ['A', 'B']),
+    (same_conditional, [(False,), (True,)], ['A', 'A']),
+    (taken_guard, [(False,), (True,)], ['skipped', 'B']),
+    (settled_ternary, [(False,), (True,)], ['B', 'B']),
+    (guard_captures, [()], ['B']), (later_case_guard, [()], ['B']), (guard_keeps_parameter, [([],), ([B()],)], ['A', 'matched']),
+    (guard_undecided, [([], True), ([B()], False), ([B()], True)], ['A', 'B', 'matched']),
+    (manager, [(False,), (True,)], ['B', 'A']),
+    (manager_value, [(Ignore(), False), (Ignore(), True)], ['B', 'A']),
+    (manager_propagates, [(False,)], ['B']),
+    (manager_ctor, [(False,), (True,)], ['Fallible', 'A']),
+    (manager_after_store, [(False,), (True,)], ['B', 'B']),
+    (terminal_if, [(False,), (True,)], ['A', 'A']), (terminal_finally, [()], ['A']),
+    (mixed_exits, [(False,), (True,)], ['A', 'A']),
+    (one_element, [()], ['A']), (splat, [([],), ([0, 0],)], ['', 'AB']),
+    (first_iteration, [()], ['A']), (rebound_range, [(lambda _: [0, 0],)], ['AB']),
+    (repeatable, [(False,), (True,)], ['AB', 'A']),
+    (mixed_handler, [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+     ['AA', 'returned', 'caught', '']),
+    (handler_resumes, [(False, False, False), (True, True, False), (True, True, True)], ['AA', 'BB', '']),
+)
+for function, inputs, expected in cases:
+    actual = [function(A(), *args) for args in inputs]
+    assert actual == expected, (function.__name__, actual, expected)
+try:
+    manager_propagates(A(), True)
+except ValueError:
+    pass
+else:
+    raise AssertionError('manager swallowed ValueError')

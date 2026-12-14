@@ -10,10 +10,10 @@ import { resolveCsharpIndexedInvocation } from './indexed-invocations.js';
 import { reportExplicitInvocations } from './explicit-invocations.js';
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
+import { csharpStorageMro, mirrorCsharpInheritedStorage } from './inherited-storage.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
-import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import {
   populateClassOwnedMembers,
@@ -56,6 +56,8 @@ import { prepareCsharpCallTypes, resolveUtf8FreeCall, resolveUtf8MemberCall } fr
 import { csharpIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType, validateCsharpIndexElement } from './accessor-unwrap.js';
+import { csharpCallResultElementType, csharpProjectedReceiverOwner } from './call-result-types.js';
+import { populateCsharpDelegateInputs } from './delegate-inputs.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import { populateCsharpArgumentTypes } from './member-arguments.js';
 import {
@@ -138,6 +140,7 @@ const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
   populateWorkspaceReferences: (parsedFiles, context) => {
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
+    populateCsharpDelegateInputs(parsedFiles, context.resolutionConfig);
     markNativeIntegerParameters(parsedFiles, context.resolutionConfig, context.fileContents);
     populateCsharpArgumentTypes(parsedFiles, context.resolutionConfig);
     populateCsharpConversionShapes(parsedFiles, context.resolutionConfig);
@@ -191,8 +194,8 @@ const csharpScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: specializeCsharpNullableFormal,
   normalizeNullableHeritageSignature: normalizeCsharpNullableSignature,
 
-  buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
+  buildMro: csharpStorageMro,
+  mirrorNamespaceTypeBindings: mirrorCsharpInheritedStorage,
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);
@@ -242,7 +245,12 @@ const csharpScopeResolver: ScopeResolver = {
     resolveCsharpNamedCall(site, scopes, model),
   resolveDeclaredReceiverMember: resolveCsharpArrayMember,
   resolveReceiverChainOwner: resolveCsharpReceiverChain,
-  selectReceiverTypeOwner: selectCsharpExtensionReceiver,
+  selectReceiverTypeOwner: (...args) => {
+    // A null projection rules out a concrete owner. Only an unhandled
+    // receiver can fall through to aliases and extension lookup.
+    const owner = csharpProjectedReceiverOwner(...args);
+    return owner === undefined ? selectCsharpExtensionReceiver(...args) : owner;
+  },
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
   receiverMemberLookupCoversAllCalls: true,
@@ -300,6 +308,7 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
+  callResultElementType: csharpCallResultElementType,
   indexValidationElementType: validateCsharpIndexElement,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
