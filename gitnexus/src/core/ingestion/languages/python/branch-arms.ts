@@ -14,7 +14,7 @@
  * untyped after the body; a `break` skips the loop's `else`, so its
  * rebinding continues untyped after the loop. A `try` body may stop before
  * its rebinding, so its handlers and `finally` read the name untyped; so may
- * a `with contextlib.suppress(...)` body, so the name continues untyped after
+ * a potentially suppressing context manager’s body, so the name continues untyped after
  * it. An arm that ends with `return`, `raise` or `break` never reaches its
  * join; the rebinding continues only where the jump lands, in the handlers
  * and `finally` of each `try` body it leaves, and in the `finally` of each
@@ -24,6 +24,7 @@
  * through the loop's later iterations.
  */
 import type Parser from 'tree-sitter';
+import type { CaptureMatch } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
 import {
@@ -31,6 +32,12 @@ import {
   pythonValueBindingsInScope,
   pythonWrittenScope,
 } from './builtin-descriptors.js';
+import {
+  guardedBindingArm,
+  loopReentry,
+  managerCompletion,
+  walrusBranches,
+} from './branch-flow.js';
 import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
@@ -39,6 +46,10 @@ export interface BranchArm {
   readonly join: SyntaxNode;
   /** Later arms follow `arm` that never run after it: from the end of `arm` to the end of `join`. */
   readonly followed: boolean;
+  /** The operand or suite cannot run. It contributes no store. */
+  readonly skipped?: true;
+  /** Every path reaching the continuation holds this pattern capture. */
+  readonly definite?: true;
   /** When the branch always runs one of its arms and each one that reaches
    *  the join ends by assigning the name (see `settlingAssignments`): those
    *  assignments, one per such arm. */
@@ -119,10 +130,15 @@ interface Branch {
   /** For `loop`: each iteration starts after this node (the `for` iterable,
    *  the `while` keyword: its condition runs again). */
   readonly top?: SyntaxNode;
+  /** A non-throwing store at entry to an otherwise interruptible with-suite. */
+  firstWrite?: SyntaxNode;
+  readonly manager?: SyntaxNode;
+  interruptible?: boolean;
   /** For a `for` loop: its target, which every iteration binds first. */
   readonly target?: SyntaxNode;
   // Per-branch results, computed once (#4483 review: they were recomputed per rebinding).
   jumps?: readonly (Jump | undefined)[];
+  reentry?: SyntaxNode | null;
   settled?: Map<string, SyntaxNode[] | null>;
   rebound?: Map<string, boolean>;
   tryBodies?: Map<
@@ -145,7 +161,7 @@ interface Region {
   readonly arms?: readonly HeldArm[];
   /** A function: the arms around it do not hold its declarations. */
   readonly fn?: true;
-  parameterNames?: readonly string[];
+  parameterNames?: ReadonlySet<string>;
   /** Per name, the value bindings the function owns, in source order. */
   valueBindings?: Map<string, ValueBindings>;
 }
@@ -277,57 +293,121 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
   // body first: the body may run zero times.
   const ownLoop = loops.get(declaration.id);
   if (ownLoop !== undefined) arms.unshift(ownLoop);
-  if (fn === undefined || arms.length === 0) return [];
+  if (fn === undefined) return [];
   const owner = fn;
-  owner.parameterNames ??= computePythonArityMetadata(owner.node).parameterNames;
-  if (!owner.parameterNames.includes(name)) return [];
-  // A jump out of an inner arm takes the rebinding past every join up to the
-  // branch it lands in.
-  let escaping: Jump | undefined;
-  // A `suppress` lands a jump only for a raise before it: a `break` or
-  // `continue` that runs still goes on to the loop around it, whatever that
-  // loop's body ends with past the `with`.
-  let carried: Jump | undefined;
-  return arms.map(({ branch, index }): BranchArm => {
-    let jump = escaping ?? jumpsOf(branch)[index];
-    if (branch.kind === 'loop' && carried !== undefined) {
-      // A body that runs on to its end, or a `continue` (which also reaches
-      // the loop's exit through its condition), already covers both.
-      if (jump !== undefined && jump !== 'continue') jump = carried;
-      carried = undefined;
-    }
-    const landing = jump === undefined ? false : landsIn(branch, jump);
-    const lands = landing === true;
-    escaping = lands ? undefined : landing === 'break' ? 'break' : jump;
-    if (branch.kind === 'suppress' && (jump === 'break' || jump === 'continue'))
-      carried = carried === 'continue' ? carried : jump;
-    const settledBy =
-      jump === undefined && branch.exhaustive
-        ? settlingAssignments(owner, branch, name)
-        : undefined;
-    const loopsAgain =
-      branch.top !== undefined &&
-      (jump === undefined || jump === 'continue') &&
-      !bindsTarget(owner, branch, name);
-    return {
-      arm: branch.arms[index]!,
-      join: branch.join,
-      followed: index < branch.arms.length - 1,
-      ...(settledBy === undefined
-        ? {}
-        : { settledBy, rebinds: (bound: string) => bindsWithin(owner, branch, bound) }),
-      // Never settled (`settledBy` needs no jump), a `continue` joins untyped.
-      ...(lands
-        ? { landed: true }
-        : jump === undefined || jump === 'continue'
-          ? {}
-          : branch.kind === 'arms' && branch.final !== undefined
-            ? { escapes: true, final: branch.final }
-            : { escapes: true }),
-      ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
-      ...(loopsAgain ? { loopsFrom: branch.top } : {}),
-    };
-  });
+  owner.parameterNames ??= new Set(computePythonArityMetadata(owner.node).parameterNames);
+  if (!owner.parameterNames.has(name)) return [];
+  const splits = walrusBranches(
+    declaration,
+    name,
+    owner.node,
+    (expression, read) => lastBindingWithin(valueBindingsOf(owner, read), expression) !== undefined,
+  );
+  if (splits[0]?.skipped) return splits;
+  const state: JumpState = {};
+  for (const held of arms) {
+    const arm = held.branch.arms[held.index];
+    if (!arm || !interruptibleArm(held.branch)) continue;
+    const guarded = guardedBindingArm(arm, declaration);
+    if (guarded?.skipped) return [guarded];
+    splits.push(guarded ?? parameterStatementArm(owner, held, arm, declaration, name, state));
+  }
+  return splits;
+}
+
+interface JumpState {
+  escaping?: Jump;
+  carried?: Jump;
+}
+
+function jumpFromArm({ branch, index }: HeldArm, state: JumpState): Jump | undefined {
+  let jump = state.escaping ?? jumpsOf(branch)[index];
+  if (branch.kind === 'loop' && state.carried !== undefined) {
+    if (jump !== undefined && jump !== 'continue') jump = state.carried;
+    delete state.carried;
+  }
+  return jump;
+}
+
+/** A suppressed exception may precede a break/continue that would otherwise
+ * reach the loop. Retain both ways out of the with-suite. */
+function jumpContinuation(
+  branch: Branch,
+  jump: Jump | undefined,
+  state: JumpState,
+): Partial<BranchArm> {
+  if (jump === undefined) {
+    delete state.escaping;
+    return {};
+  }
+  const landing = landsIn(branch, jump);
+  state.escaping = landing === 'break' ? 'break' : jump;
+  if (
+    branch.kind === 'suppress' &&
+    (jump === 'break' || jump === 'continue') &&
+    state.carried !== 'continue'
+  )
+    state.carried = jump;
+  if (landing === true) {
+    delete state.escaping;
+    return { landed: true };
+  }
+  if (jump === 'continue') return {};
+  if (branch.kind === 'arms' && branch.final) return { escapes: true, final: branch.final };
+  return { escapes: true };
+}
+
+function parameterStatementArm(
+  owner: Region,
+  held: HeldArm,
+  arm: SyntaxNode,
+  declaration: SyntaxNode,
+  name: string,
+  state: JumpState,
+): BranchArm {
+  const { branch, index } = held;
+  const jump = jumpFromArm(held, state);
+  const settledBy =
+    jump === undefined && branch.exhaustive ? settlingAssignments(owner, branch, name) : undefined;
+  const loopsFrom = loopFrom(owner, branch, name, jump);
+  return {
+    arm,
+    join: branch.join,
+    followed: index < branch.arms.length - 1,
+    ...jumpContinuation(branch, jump, state),
+    ...(branch.firstWrite?.id === declaration.id ? { definite: true as const } : {}),
+    ...(settledBy
+      ? { settledBy, rebinds: (read: string) => bindsWithin(owner, branch, read) }
+      : {}),
+    ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
+    ...(loopsFrom ? { loopsFrom } : {}),
+  };
+}
+
+/** Compute iteration facts only for a receiver binding that can reach the
+ * backedge. All rebindings in the same loop share its re-entry boundary. */
+function loopFrom(
+  owner: Region,
+  branch: Branch,
+  name: string,
+  jump: Jump | undefined,
+): SyntaxNode | undefined {
+  if (
+    !branch.top ||
+    (jump !== undefined && jump !== 'continue') ||
+    bindsTarget(owner, branch, name)
+  )
+    return undefined;
+  if (branch.reentry === undefined) {
+    const body = branch.arms[0];
+    if (!body) return undefined;
+    const exits = terminalJumps(body);
+    const loop = body.parent;
+    const repeats = !exits || exits.has('continue');
+    const from = repeats && loop ? loopReentry(loop, branch.top, body) : undefined;
+    branch.reentry = from ?? null;
+  }
+  return branch.reentry ?? undefined;
 }
 
 /** Does the target of `branch`'s `for` loop bind `name`? Each iteration starts by binding it. */
@@ -354,7 +434,7 @@ function landsIn(branch: Branch, jump: Jump): boolean | 'break' {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
   if (branch.kind === 'suppress') return true;
   const handlers = branch.kind === 'try' ? (branch.handlers ?? []).map(armBlock) : [];
-  if (handlers.some((block) => jumpEnding(block) === undefined)) return true;
+  if (handlers.some((block) => terminalJumps(block) === undefined)) return true;
   const blocks = [...handlers, branch.final ?? null].filter(
     (block): block is SyntaxNode => block !== null,
   );
@@ -374,12 +454,71 @@ function jumpsOf(branch: Branch): readonly (Jump | undefined)[] {
 
 /** The jump a block ends with. */
 function jumpEnding(block: SyntaxNode | null): Jump | undefined {
-  const statements = block?.namedChildren ?? [];
-  for (let i = statements.length - 1; i >= 0; i--) {
-    const statement = statements[i]!;
-    if (statement.type !== 'comment') return JUMPS.get(statement.type);
+  const exits = terminalJumps(block);
+  return exits?.size === 1 ? exits.values().next().value : undefined;
+}
+
+/** An exhaustive conditional and a terminating finally may contain different
+ * jumps. A loop repeats only on a continue or ordinary fallthrough. */
+const terminalMemo = new WeakMap<object, Map<number, ReadonlySet<Jump> | undefined>>();
+function terminalJumps(block: SyntaxNode | null): ReadonlySet<Jump> | undefined {
+  if (!block) return undefined;
+  let blocks = terminalMemo.get(block.tree);
+  if (!blocks) {
+    blocks = new Map();
+    terminalMemo.set(block.tree, blocks);
   }
-  return undefined;
+  if (!blocks.has(block.id)) blocks.set(block.id, terminalExits(block));
+  return blocks.get(block.id);
+}
+
+function terminalExits(block: SyntaxNode): ReadonlySet<Jump> | undefined {
+  const pending = [block];
+  const exits = new Set<Jump>();
+  for (let suite = pending.pop(); suite !== undefined; suite = pending.pop()) {
+    const statements = suite.namedChildren.filter((node) => node.type !== 'comment');
+    const last = statements.pop();
+    if (!last) return undefined;
+    collectEarlierLoopJumps(statements, exits);
+    const jump = JUMPS.get(last.type);
+    if (jump !== undefined) exits.add(jump);
+    else {
+      const tails = terminalSuites(last);
+      if (!tails) return undefined;
+      for (const tail of tails) pending.push(tail);
+    }
+  }
+  return exits;
+}
+
+function collectEarlierLoopJumps(statements: readonly SyntaxNode[], exits: Set<Jump>): void {
+  for (const statement of statements) {
+    const jump = JUMPS.get(statement.type);
+    if (jump !== undefined) {
+      exits.add(jump);
+      continue;
+    }
+    if (!BREAK_CONTAINERS.has(statement.type)) continue;
+    if (reachesLoop(statement, BREAK)) exits.add('break');
+    if (reachesLoop(statement, CONTINUE)) exits.add('continue');
+  }
+}
+
+function terminalSuites(statement: SyntaxNode): SyntaxNode[] | undefined {
+  if (statement.type === 'try_statement') {
+    const final = statement.namedChildren.find((child) => child.type === 'finally_clause');
+    const suite = final?.namedChildren.find((child) => child.type === 'block');
+    return suite ? [suite] : undefined;
+  }
+  if (statement.type !== 'if_statement') return undefined;
+  const clauses = statement.namedChildren.filter(
+    (child) => child.type === 'elif_clause' || child.type === 'else_clause',
+  );
+  if (clauses.at(-1)?.type !== 'else_clause') return undefined;
+  const arms = [statement, ...clauses].map((node) =>
+    node.childForFieldName(node.type === 'else_clause' ? 'body' : 'consequence'),
+  );
+  return arms.every((arm): arm is SyntaxNode => arm !== null) ? arms : undefined;
 }
 
 /** The block of statements an arm runs. */
@@ -475,15 +614,28 @@ function settlingAssignments(fn: Region, branch: Branch, name: string): SyntaxNo
   return settling ?? undefined;
 }
 
-/** The plain assignment, a statement of `block`, whose target is `target`. */
+const assignmentsByTree = new WeakMap<Parser.Tree, Map<number, ReadonlyMap<number, SyntaxNode>>>();
+
+/** Index direct assignments of an arm once, keyed by their exact target node. */
 function assignmentStatement(block: SyntaxNode, target: SyntaxNode): SyntaxNode | undefined {
-  for (const statement of block.namedChildren) {
-    if (statement.type !== 'expression_statement') continue;
-    const assignment = statement.firstNamedChild;
-    if (assignment?.type === 'assignment' && assignment.childForFieldName('left')?.id === target.id)
-      return assignment;
+  let blocks = assignmentsByTree.get(block.tree);
+  if (blocks === undefined) {
+    blocks = new Map();
+    assignmentsByTree.set(block.tree, blocks);
   }
-  return undefined;
+  let assignments = blocks.get(block.id);
+  if (assignments === undefined) {
+    const targets = new Map<number, SyntaxNode>();
+    for (const statement of block.namedChildren) {
+      if (statement.type !== 'expression_statement') continue;
+      const assignment = statement.firstNamedChild;
+      const left = assignment?.type === 'assignment' ? assignment.childForFieldName('left') : null;
+      if (left !== null) targets.set(left.id, assignment);
+    }
+    blocks.set(block.id, targets);
+    assignments = targets;
+  }
+  return assignments.get(target.id);
 }
 
 /**
@@ -501,7 +653,7 @@ function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: Syntax
       (clause) => clause !== undefined && lastBindingWithin(bindings, clause) !== undefined,
     );
     // A handler that ends with a jump never reaches past the `try`.
-    const fallsThrough = handlers.some((handler) => jumpEnding(armBlock(handler)) === undefined);
+    const fallsThrough = handlers.some((handler) => terminalJumps(armBlock(handler)) === undefined);
     const last = lastBindingWithin(bindings, branch.arms[0]!);
     memo = {
       body: {
@@ -529,100 +681,141 @@ function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: Syntax
  * An `if` with an `else`, or a `match` whose last case matches anything,
  * always runs one of its arms. A loop body is an arm of its own, which may
  * run zero times, and so is the loop's `else` when the body can `break` out
- * of it; so is a `with suppress(...)` body, which may stop partway. A `try` body is not one of the `except` arms (a handler can
+ * of it; so is a potentially suppressing context manager, whose body may stop partway. A `try` body is not one of the `except` arms (a handler can
  * run after part of it) but an arm of its own, and the join of `except` arms
  * is the last of them, so a `finally` block follows every arm.
  */
+type HeldBranches = Array<readonly [SyntaxNode, HeldArm]>;
+type BranchFactory = (
+  arms: readonly SyntaxNode[],
+  join: SyntaxNode,
+  exhaustive?: boolean,
+  extra?: Partial<
+    Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target' | 'manager'>
+  >,
+) => HeldBranches;
+
 function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
   const branch = (
     arms: readonly SyntaxNode[],
     join: SyntaxNode,
     exhaustive = false,
-    extra: Partial<Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target'>> = {},
+    extra: Partial<
+      Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target' | 'manager'>
+    > = {},
   ) => {
     const held: Branch = { kind: 'arms', arms, join, exhaustive, ...extra };
     return arms.map((arm, index) => [arm, { branch: held, index }] as const);
   };
-  if (node.type === 'for_statement' || node.type === 'while_statement') {
-    const body = node.childForFieldName('body');
-    if (body === null) return [];
-    const isFor = node.type === 'for_statement';
-    const target = isFor ? node.childForFieldName('left') : null;
-    const top = isFor ? node.childForFieldName('right') : node.child(0);
-    const held = branch([body], body, false, {
-      kind: 'loop',
-      ...(top === null ? {} : { top }),
-      ...(target === null ? {} : { target }),
-    });
-    // A `break` skips the loop's `else`: an arm that the loop may not run.
-    const orElse = node.childForFieldName('alternative')?.childForFieldName('body') ?? null;
-    if (orElse !== null && breaksOutOf(body)) held.push(...branch([orElse], node));
-    return held;
+  switch (node.type) {
+    case 'for_statement':
+    case 'while_statement':
+      return loopArmsOf(node, branch);
+    case 'with_statement':
+      return withArmsOf(node, branch);
+    case 'if_statement':
+      return ifArmsOf(node, branch);
+    case 'match_statement':
+      return matchArmsOf(node, branch);
+    case 'try_statement':
+      return tryArmsOf(node, branch);
+    default:
+      return [];
   }
-  if (node.type === 'with_statement' && suppressesExceptions(node)) {
-    const body = node.childForFieldName('body');
-    return body === null ? [] : branch([body], body, false, { kind: 'suppress' });
+}
+
+function loopArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const body = node.childForFieldName('body');
+  if (body === null) return [];
+  const isFor = node.type === 'for_statement';
+  const target = isFor ? node.childForFieldName('left') : null;
+  const top = isFor ? node.childForFieldName('right') : node.child(0);
+  const held = branch([body], body, false, {
+    kind: 'loop',
+    ...(top ? { top } : {}),
+    ...(target === null ? {} : { target }),
+  });
+  // A `break` skips the loop's `else`: an arm that the loop may not run.
+  const orElse = node.childForFieldName('alternative')?.childForFieldName('body') ?? null;
+  if (orElse !== null && breaksOutOf(body)) held.push(...branch([orElse], node));
+  return held;
+}
+
+function withArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const body = node.childForFieldName('body');
+  return body ? branch([body], body, false, { kind: 'suppress', manager: node }) : [];
+}
+
+/** Resolve a manager only when the suite actually rebinds a parameter. */
+function interruptibleArm(branch: Branch): boolean {
+  if (!branch.manager) return true;
+  if (branch.interruptible !== undefined) return branch.interruptible;
+  const body = branch.arms[0];
+  if (!body) return false;
+  if (suppressesExceptions(branch.manager)) {
+    branch.interruptible = true;
+  } else {
+    const completion = managerCompletion(branch.manager, body);
+    if (completion.propagates === false) branch.firstWrite = completion.firstWrite;
+    branch.interruptible = !completion.propagates && branch.firstWrite?.endIndex !== body.endIndex;
   }
-  if (node.type === 'if_statement') {
-    const arms: SyntaxNode[] = [];
-    const consequence = node.childForFieldName('consequence');
-    if (consequence !== null) arms.push(consequence);
-    let exhaustive = false;
-    for (const clause of node.namedChildren) {
-      if (clause.type === 'else_clause') exhaustive = true;
-      const body =
-        clause.type === 'elif_clause'
-          ? clause.childForFieldName('consequence')
-          : clause.type === 'else_clause'
-            ? clause.childForFieldName('body')
-            : null;
-      if (body !== null) arms.push(body);
-    }
-    return branch(arms, node, exhaustive);
+  return branch.interruptible;
+}
+
+function ifArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const arms: SyntaxNode[] = [];
+  const consequence = node.childForFieldName('consequence');
+  if (consequence !== null) arms.push(consequence);
+  let exhaustive = false;
+  for (const clause of node.namedChildren) {
+    if (clause.type === 'else_clause') exhaustive = true;
+    if (clause.type !== 'elif_clause' && clause.type !== 'else_clause') continue;
+    const body = clause.childForFieldName(clause.type === 'else_clause' ? 'body' : 'consequence');
+    if (body !== null) arms.push(body);
   }
-  if (node.type === 'match_statement') {
-    const body = node.childForFieldName('body');
-    const arms = (body?.namedChildren ?? []).filter((clause) => clause.type === 'case_clause');
-    const last = arms[arms.length - 1];
-    return branch(arms, node, last !== undefined && matchesAnything(last));
-  }
-  if (node.type === 'try_statement') {
-    const handlers = node.namedChildren.filter((clause) => clause.type === 'except_clause');
-    const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
-    const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
-    const body = node.childForFieldName('body');
-    const held: Array<readonly [SyntaxNode, HeldArm]> =
-      body === null
-        ? []
-        : branch([body], node, false, {
-            kind: 'try',
-            handlers,
-            ...(orElse === undefined ? {} : { orElse }),
-            ...(final === undefined ? {} : { final }),
-          });
-    const finalOf = final === undefined ? {} : { final };
-    const arms = orElse === undefined ? handlers : [...handlers, orElse];
-    const last = handlers[handlers.length - 1];
-    if (last === undefined) return held;
-    if (!handlers.some(isExceptGroupHandler))
-      return [...held, ...branch(arms, arms[arms.length - 1]!, false, finalOf)];
-    // Every `except*` handler that matches part of an exception group runs,
-    // in order: each is a branch of its own, joined at its end. The `else`
-    // still never runs after any of them, so together they are one arm.
-    held.push(...handlers.flatMap((handler) => branch([handler], handler, false, finalOf)));
-    if (orElse === undefined) return held;
-    const group: Branch = {
-      kind: 'arms',
-      arms: [last, orElse],
-      join: orElse,
-      exhaustive: false,
-      ...finalOf,
-    };
-    for (const handler of handlers) held.push([handler, { branch: group, index: 0 }]);
-    held.push([orElse, { branch: group, index: 1 }]);
-    return held;
-  }
-  return [];
+  return branch(arms, node, exhaustive);
+}
+
+function matchArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const body = node.childForFieldName('body');
+  const arms = (body?.namedChildren ?? []).filter((clause) => clause.type === 'case_clause');
+  const last = arms.at(-1);
+  return branch(arms, node, last !== undefined && matchesAnything(last));
+}
+
+function tryArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const handlers = node.namedChildren.filter((clause) => clause.type === 'except_clause');
+  const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
+  const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
+  const body = node.childForFieldName('body');
+  const finalOf = final === undefined ? {} : { final };
+  const options = {
+    kind: 'try' as const,
+    handlers,
+    ...(orElse === undefined ? {} : { orElse }),
+    ...finalOf,
+  };
+  const held = body === null ? [] : branch([body], node, false, options);
+  const arms = orElse === undefined ? handlers : [...handlers, orElse];
+  const last = handlers.at(-1);
+  if (last === undefined) return held;
+  if (!handlers.some(isExceptGroupHandler))
+    return [...held, ...branch(arms, orElse ?? last, false, finalOf)];
+  // Every `except*` handler that matches part of an exception group runs,
+  // in order: each is a branch of its own, joined at its end. The `else`
+  // still never runs after any of them, so together they are one arm.
+  held.push(...handlers.flatMap((handler) => branch([handler], handler, false, finalOf)));
+  if (orElse === undefined) return held;
+  const group: Branch = {
+    kind: 'arms',
+    arms: [last, orElse],
+    join: orElse,
+    exhaustive: false,
+    ...finalOf,
+  };
+  for (const handler of handlers) held.push([handler, { branch: group, index: 0 }]);
+  held.push([orElse, { branch: group, index: 1 }]);
+  return held;
 }
 
 /** Statements a `break` that leaves the loop around them can sit in. */
@@ -670,11 +863,11 @@ function reachesLoop(body: SyntaxNode, types: ReadonlySet<string>): boolean {
 
 /**
  * `with suppress(...)` (`contextlib.suppress`): an exception it swallows
- * leaves the body partway and runs the code after the statement. Any context
- * manager may swallow one; only this one exists to. The callee must name it
+ * leaves the body partway and runs the code after the statement. Other context managers use the local
+ * completion evidence in `managerCompletion`. The callee must name it
  * through an import of `contextlib` in the file (`suppress`, `quiet` from
- * `suppress as quiet`, `contextlib.suppress`, `cl.suppress`): another
- * object's `suppress` method is an ordinary context manager.
+ * `suppress as quiet`, `contextlib.suppress`, `cl.suppress`): a method
+ * named `suppress` alone does not identify this library contract.
  */
 function suppressesExceptions(node: SyntaxNode): boolean {
   const clause = node.namedChildren.find((child) => child.type === 'with_clause');
@@ -710,97 +903,175 @@ interface ContextlibBinding {
   readonly owner: SyntaxNode | null;
 }
 
+/** Bindings by name and lexical owner. The module uses its root node's id. */
+type ContextlibBindingsByName = ReadonlyMap<
+  string,
+  ReadonlyMap<number, readonly ContextlibBinding[]>
+>;
+
+function indexContextlibBindings(
+  bindings: ContextlibBinding[],
+  moduleId: number,
+): ContextlibBindingsByName {
+  const index = new Map<string, Map<number, ContextlibBinding[]>>();
+  // Newest first for the lookup that checks which bindings may still hold.
+  for (const binding of bindings.sort((a, b) => b.start - a.start)) {
+    let owners = index.get(binding.name);
+    if (owners === undefined) {
+      owners = new Map();
+      index.set(binding.name, owners);
+    }
+    const id = binding.owner?.id ?? moduleId;
+    const entries = owners.get(id);
+    if (entries === undefined) owners.set(id, [binding]);
+    else entries.push(binding);
+  }
+  return index;
+}
+
+interface ContextlibScope {
+  readonly node: SyntaxNode | null;
+  readonly end: number;
+  readonly enclosingFunction?: ContextlibScope;
+}
+
 interface ContextlibBindings {
-  readonly bindings: readonly ContextlibBinding[];
-  /** Every `def` and `class`, read only when the file imports from `contextlib`. */
-  readonly definitions: readonly SyntaxNode[];
+  readonly byName: ContextlibBindingsByName;
+  readonly scopes: ReadonlyMap<number, ContextlibScope>;
+}
+
+/** Capture each with/import's enclosing definition in one traversal. A class
+ * namespace is visible inside its own body and skipped by its methods. */
+function contextlibScopes(root: SyntaxNode): ReadonlyMap<number, ContextlibScope> {
+  const scopes = new Map<number, ContextlibScope>();
+  const path: ContextlibScope[] = [{ node: null, end: root.endIndex }];
+  for (const node of root.descendantsOfType([
+    'function_definition',
+    'class_definition',
+    'with_statement',
+    'import_statement',
+    'import_from_statement',
+  ])) {
+    const start = node.startIndex;
+    while (path.length > 1 && path.at(-1).end <= start) path.pop();
+    const parent = path.at(-1);
+    if (node.type !== 'class_definition' && node.type !== 'function_definition') {
+      scopes.set(node.id, parent);
+      continue;
+    }
+    const enclosingFunction =
+      parent.node?.type === 'function_definition' ? parent : parent.enclosingFunction;
+    path.push({ node, end: node.endIndex, enclosingFunction });
+  }
+  return scopes;
 }
 
 const contextlibMemo = new WeakMap<Parser.Tree, ContextlibBindings>();
 
-/**
- * Every binding of a name that an import of `contextlib` binds: the imports,
- * and the other imports and other bindings (`pythonBindingScope`) that rebind
- * the name. Read once per tree.
- */
+interface ContextlibImport {
+  readonly name: string;
+  readonly binds: ContextlibBinding['binds'];
+}
+
+/** A module import binds its leading package name or its explicit alias. */
+function contextlibModuleImport(
+  name: string | undefined,
+  source: string | undefined,
+): ContextlibImport | undefined {
+  if (name === undefined) return undefined;
+  return { name, binds: source === 'contextlib' ? 'modules' : 'other' };
+}
+
+/** The local spelling introduced by one import clause. */
+function contextlibImport(imported: CaptureMatch): ContextlibImport | undefined {
+  const kind = imported['@import.kind']?.text;
+  const source = imported['@import.source']?.text;
+  const name = imported['@import.name']?.text;
+  const alias = imported['@import.alias']?.text;
+  if (kind === 'plain') {
+    const head = name?.split('.')[0];
+    return contextlibModuleImport(head, head);
+  }
+  if (kind === 'wildcard') {
+    return source === 'contextlib' ? { name: 'suppress', binds: 'suppress' } : undefined;
+  }
+  if (kind === 'aliased') return contextlibModuleImport(alias, source);
+  if (kind !== 'from' && kind !== 'from-alias') return undefined;
+  const bound = kind === 'from' ? name : alias;
+  if (bound === undefined) return undefined;
+  return {
+    name: bound,
+    binds: source === 'contextlib' && name === 'suppress' ? 'suppress' : 'other',
+  };
+}
+
+function contextlibImports(root: SyntaxNode): Array<ContextlibImport & { node: SyntaxNode }> {
+  const found: Array<ContextlibImport & { node: SyntaxNode }> = [];
+  for (const statement of root.descendantsOfType(['import_statement', 'import_from_statement'])) {
+    for (const imported of splitImportStatement(statement)) {
+      const entry = contextlibImport(imported);
+      if (entry !== undefined) found.push({ ...entry, node: statement });
+    }
+  }
+  return found;
+}
+
+/** A non-import write or deletion of a name that an import of contextlib introduced. */
+function otherContextlibBinding(
+  identifier: SyntaxNode,
+  names: ReadonlySet<string>,
+): ContextlibBinding | undefined {
+  if (!names.has(identifier.text) || inImport(identifier)) return undefined;
+  const scope = pythonBindingScope(identifier);
+  if (
+    scope === undefined ||
+    (scope !== null && scope.type !== 'function_definition' && scope.type !== 'class_definition')
+  ) {
+    return undefined;
+  }
+  // Bare annotations bind nothing outside functions.
+  const parent = identifier.parent;
+  const bare = parent?.type === 'assignment' && !parent.childForFieldName('right');
+  if (bare && scope?.type !== 'function_definition') return undefined;
+  const handler = exceptTargetHandler(identifier);
+  return {
+    name: identifier.text,
+    binds: 'other',
+    start: identifier.startIndex,
+    site: identifier,
+    ...(handler === undefined ? {} : { end: handler.endIndex }),
+    owner: scope,
+  };
+}
+
+/** All writes of names imported from contextlib, grouped once per module. */
 function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
   const memo = contextlibMemo.get(tree);
   if (memo !== undefined) return memo;
-  const found: { node: SyntaxNode; name: string; binds: ContextlibBinding['binds'] }[] = [];
-  for (const statement of tree.rootNode.descendantsOfType([
-    'import_statement',
-    'import_from_statement',
-  ])) {
-    for (const imported of splitImportStatement(statement)) {
-      const kind = imported['@import.kind']?.text;
-      const source = imported['@import.source']?.text;
-      const name = imported['@import.name']?.text;
-      const alias = imported['@import.alias']?.text;
-      const bind = (bound: string | undefined, binds: ContextlibBinding['binds']) => {
-        if (bound !== undefined) found.push({ node: statement, name: bound, binds });
-      };
-      // `import contextlib` (or `import contextlib.x`) binds `contextlib`.
-      if (kind === 'plain') {
-        const head = name?.split('.')[0];
-        bind(head, head === 'contextlib' ? 'modules' : 'other');
-        continue;
-      }
-      if (source === 'contextlib') {
-        if (kind === 'aliased') bind(alias, 'modules');
-        else if (kind === 'wildcard') bind('suppress', 'suppress');
-        else if (kind === 'from') bind(name, name === 'suppress' ? 'suppress' : 'other');
-        else if (kind === 'from-alias') bind(alias, name === 'suppress' ? 'suppress' : 'other');
-        continue;
-      }
-      if (kind === 'aliased' || kind === 'from-alias') bind(alias, 'other');
-      else if (kind === 'from') bind(name, 'other');
-    }
-  }
-  if (!found.some((entry) => entry.binds !== 'other')) {
-    const none: ContextlibBindings = { bindings: [], definitions: [] };
-    contextlibMemo.set(tree, none);
-    return none;
-  }
+  const root = tree.rootNode;
+  const found = contextlibImports(root);
   const names = new Set(
     found.filter((entry) => entry.binds !== 'other').map((entry) => entry.name),
   );
-  const definitions = tree.rootNode.descendantsOfType(['function_definition', 'class_definition']);
-  const bindings: ContextlibBinding[] = found
-    .filter((entry) => names.has(entry.name))
-    .map(({ node, name, binds }) => ({
-      name,
-      binds,
-      start: node.startIndex,
-      site: node,
-      owner: pythonWrittenScope(innermostDefinition(definitions, node), name),
-    }));
-  // Any other binding of the name rebinds it: an assignment, a `def` or
-  // `class`, a parameter, a `for`, `with ... as` or `except ... as` target,
-  // a walrus, a `match` capture, a `del`. One owned by a lambda or a
-  // comprehension binds the name only inside it, where no `with` runs.
-  for (const identifier of tree.rootNode.descendantsOfType('identifier')) {
-    if (!names.has(identifier.text) || inImport(identifier)) continue;
-    const scope = pythonBindingScope(identifier);
-    if (
-      scope === undefined ||
-      (scope !== null && scope.type !== 'function_definition' && scope.type !== 'class_definition')
-    )
-      continue;
-    // A bare annotation (`suppress: object`) binds nothing outside a function.
-    const bare =
-      identifier.parent?.type === 'assignment' && !identifier.parent.childForFieldName('right');
-    if (bare && scope?.type !== 'function_definition') continue;
-    const handler = exceptTargetHandler(identifier);
-    bindings.push({
-      name: identifier.text,
-      binds: 'other',
-      start: identifier.startIndex,
-      site: identifier,
-      ...(handler === undefined ? {} : { end: handler.endIndex }),
-      owner: scope,
-    });
+  const bindings: ContextlibBinding[] = [];
+  const scopes = names.size === 0 ? new Map<number, ContextlibScope>() : contextlibScopes(root);
+  if (names.size > 0) {
+    for (const { node, name, binds } of found) {
+      if (!names.has(name)) continue;
+      bindings.push({
+        name,
+        binds,
+        start: node.startIndex,
+        site: node,
+        owner: pythonWrittenScope(scopes.get(node.id).node, name),
+      });
+    }
+    for (const identifier of root.descendantsOfType('identifier')) {
+      const binding = otherContextlibBinding(identifier, names);
+      if (binding !== undefined) bindings.push(binding);
+    }
   }
-  const result: ContextlibBindings = { bindings, definitions };
+  const result = { scopes, byName: indexContextlibBindings(bindings, root.id) };
   contextlibMemo.set(tree, result);
   return result;
 }
@@ -829,66 +1100,73 @@ function inImport(identifier: SyntaxNode): boolean {
   );
 }
 
-/** The innermost `def` or `class` in `definitions` whose span holds `node`. */
-function innermostDefinition(
-  definitions: readonly SyntaxNode[],
-  node: SyntaxNode,
-): SyntaxNode | null {
-  let best: SyntaxNode | null = null;
-  for (const definition of definitions) {
-    if (definition.startIndex > node.startIndex || definition.endIndex < node.endIndex) continue;
-    if (definition.id === node.id) continue;
-    if (
-      best === null ||
-      definition.endIndex - definition.startIndex < best.endIndex - best.startIndex
-    )
-      best = definition;
+const lastContextlibPosition = new WeakMap<readonly ContextlibBinding[], number>();
+
+/** First binding strictly before the use in a newest-first list. Uses interleaved
+ * with imports in source order usually move to the neighboring binding. */
+function firstPriorBinding(
+  entries: readonly ContextlibBinding[],
+  start: number,
+  last: number,
+): number {
+  const end = Math.min(entries.length, last + 1);
+  for (let i = Math.max(0, last - 1); i <= end; i++) {
+    if ((entries[i - 1]?.start ?? Infinity) >= start && (entries[i]?.start ?? -Infinity) < start) {
+      return i;
+    }
   }
-  return best;
+  // Other traversal orders can skip any number of bindings.
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (entries[middle].start >= start) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
-/**
- * `name`, where `node` sits, holds what an import of `contextlib` bound it to
- * (`kind`): the scope that binds the name nearest to `node` (an enclosing
- * `def`, the `class` body directly around it, or the module; a class body's
- * names do not reach its methods) last bound it, before `node`, through
- * that import, not through another import or any other binding.
- */
+/** Walk back through conditional bindings until a certain binding replaces all earlier ones. */
+function mayHoldContextlibBinding(
+  entries: readonly ContextlibBinding[],
+  kind: 'modules' | 'suppress',
+  node: SyntaxNode,
+  before?: number,
+): boolean {
+  let first = 0;
+  if (before !== undefined) {
+    first = firstPriorBinding(
+      entries,
+      before,
+      lastContextlibPosition.get(entries) ?? entries.length,
+    );
+    lastContextlibPosition.set(entries, first);
+  }
+  for (let i = first; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.end !== undefined && (before === undefined || entry.end <= before)) continue;
+    if (entry.binds === kind) return true;
+    if (!mayBeSkipped(entry, node)) return false;
+  }
+  return false;
+}
+
+/** Look up only enclosing namespaces, skipping class bodies between a method and its module. */
 function contextlibNamesAt(node: SyntaxNode, kind: 'modules' | 'suppress', name: string): boolean {
-  const { bindings, definitions } = contextlibBindings(node.tree);
-  const innermost = innermostDefinition(definitions, node);
-  const visible = bindings.filter(({ name: bound, owner }) => {
-    if (bound !== name) return false;
-    if (owner === null) return true;
-    if (owner.startIndex > node.startIndex || owner.endIndex < node.endIndex) return false;
-    return owner.type === 'function_definition' || owner.id === innermost?.id;
-  });
-  if (visible.length === 0) return false;
-  // The nearest scope that binds the name owns it there.
-  const span = (owner: SyntaxNode | null) =>
-    owner === null ? Infinity : owner.endIndex - owner.startIndex;
-  const nearest = visible.reduce((best, entry) =>
-    span(entry.owner) < span(best.owner) ? entry : best,
+  const { byName, scopes } = contextlibBindings(node.tree);
+  const owners = byName.get(name);
+  if (owners === undefined) return false;
+  const site = scopes.get(node.id);
+  let owner: ContextlibScope | undefined = site;
+  while (owner?.node != null && !owners.has(owner.node.id)) owner = owner.enclosingFunction;
+  const entries = owners.get(owner?.node?.id ?? node.tree.rootNode.id);
+  if (entries === undefined) return false;
+  // An except target expires when its handler ends. Module imports written after a
+  // function definition may already be in effect when the function runs.
+  if (mayHoldContextlibBinding(entries, kind, node, node.startIndex)) return true;
+  return (
+    owner?.node == null && insideFunction(site) && mayHoldContextlibBinding(entries, kind, node)
   );
-  const owned = visible.filter(
-    (entry) =>
-      entry.owner?.id === nearest.owner?.id &&
-      (entry.end === undefined || entry.end > node.startIndex),
-  );
-  // Walk back from the last binding: one that may not run (a `for` target,
-  // an `if` arm, ...) leaves the binding before it possibly in effect.
-  const mayHold = (entries: readonly ContextlibBinding[]): boolean => {
-    for (const entry of [...entries].sort((a, b) => b.start - a.start)) {
-      if (entry.binds === kind) return true;
-      if (!mayBeSkipped(entry, node)) return false;
-    }
-    return false;
-  };
-  if (mayHold(owned.filter((entry) => entry.start < node.startIndex))) return true;
-  // A function reads a module global when it runs, which is usually after the
-  // whole module ran: an import written after the function is in effect too.
-  if (nearest.owner !== null || !insideFunction(node)) return false;
-  return mayHold(owned.filter((entry) => entry.end === undefined));
 }
 
 /**
@@ -960,11 +1238,9 @@ function mayRunZeroTimes(parent: SyntaxNode, child: SyntaxNode): boolean {
   }
 }
 
-/** Is `node` inside a `def`, whose body runs when it is called? */
-function insideFunction(node: SyntaxNode): boolean {
-  for (let parent = node.parent; parent !== null; parent = parent.parent)
-    if (parent.type === 'function_definition') return true;
-  return false;
+/** A function reads a module global when it runs, potentially after later imports. */
+function insideFunction(scope: ContextlibScope): boolean {
+  return scope.node?.type === 'function_definition' || scope.enclosingFunction !== undefined;
 }
 
 /** `except* E:` parses as an `except_clause` that keeps the `*` token. */

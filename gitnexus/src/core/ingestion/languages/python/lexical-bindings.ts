@@ -13,6 +13,7 @@ import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
+import { guardedCapture } from './branch-flow.js';
 import { parameterBranchArms } from './branch-arms.js';
 
 const COMPREHENSIONS = new Set([
@@ -57,6 +58,73 @@ interface Event {
   loop?: SyntaxNode;
 }
 
+/**
+ * A successful del removes the parameter's value. Its blocked lexical claim
+ * still owns the name, and its untyped span records why later dispatch stopped.
+ */
+function deletedParameterFact(
+  event: Event,
+  owner: Environment,
+  parameters: ReadonlyMap<Environment, ReadonlySet<string>>,
+): CaptureMatch | undefined {
+  if (!event.deletion || owner !== event.env || !parameters.get(owner)?.has(event.name))
+    return undefined;
+  return {
+    '@type-binding.alias': nodeToCapture('@type-binding.alias', event.node),
+    '@type-binding.name': nodeToCapture('@type-binding.name', event.node),
+    '@type-binding.type': nodeToCapture('@type-binding.type', event.node),
+    '@type-binding.untyped': nodeToCapture('@type-binding.untyped', event.node),
+  };
+}
+
+/** All local names, runtime stores, and the formal names a del can clear. */
+function environmentBindings(
+  events: readonly Event[],
+  parametersAtDeletion: ReadonlyMap<Environment, Set<string>>,
+) {
+  const localNames = new Map<Environment, Set<string>>();
+  const storedNames = new Map<Environment, Set<string>>();
+  for (const event of events) {
+    // In a function, only its formal parameters produce hoisted binding events.
+    if (event.hoisted) parametersAtDeletion.get(event.env)?.add(event.name);
+    const names = localNames.get(event.env) ?? new Set<string>();
+    names.add(event.name);
+    localNames.set(event.env, names);
+    if (!event.annotationOnly) {
+      const stores = storedNames.get(event.env) ?? new Set<string>();
+      stores.add(event.name);
+      storedNames.set(event.env, stores);
+    }
+  }
+  return { localNames, storedNames };
+}
+
+/** Return undefined when evaluation skips the write entirely. */
+function eventBindingArms(
+  event: Event,
+  owner: Environment,
+  parameters: ReadonlyMap<Environment, ReadonlySet<string>>,
+  patternFacts: CaptureMatch[],
+  deletionFacts: CaptureMatch[],
+) {
+  const deletion = deletedParameterFact(event, owner, parameters);
+  if (
+    event.hoisted ||
+    event.annotationOnly ||
+    (event.kind !== 'binding' && deletion === undefined) ||
+    owner !== event.env ||
+    owner.node.type !== 'function_definition'
+  )
+    return [];
+  const splits = parameterBranchArms(event.loop ?? event.node, event.name);
+  if (splits[0]?.skipped) return undefined;
+  const clause = splits.find((split) => split.arm.type === 'case_clause')?.arm;
+  if (deletion) deletionFacts.push(deletion);
+  const capture = clause && guardedCapture(clause, event.node);
+  if (capture) patternFacts.push(capture);
+  return splits;
+}
+
 /** Attach plain-data facts only: no syntax nodes survive worker transport. */
 export function applyPythonLexicalBindings(
   matches: readonly CaptureMatch[],
@@ -71,6 +139,9 @@ export function applyPythonLexicalBindings(
   // The outermost visited node starting at each position (the walk is pre-order).
   const byStart = new Map<string, SyntaxNode>();
   const events: Event[] = [];
+  const patternFacts: CaptureMatch[] = [];
+  const deletionFacts: CaptureMatch[] = [];
+  const parametersAtDeletion = new Map<Environment, Set<string>>();
   const annotationOnly = (node: SyntaxNode): boolean =>
     node.type === 'assignment' &&
     node.childForFieldName('type') !== null &&
@@ -154,6 +225,13 @@ export function applyPythonLexicalBindings(
         pushReversed(pending, node.namedChildren);
       }
     }
+  };
+  const recordDeletion = (node: SyntaxNode, env: Environment): void => {
+    if (env.kind === 'Function' && !parametersAtDeletion.has(env))
+      parametersAtDeletion.set(env, new Set());
+    const first = events.length;
+    for (const child of node.namedChildren) bind(env, child, 'blocked');
+    for (const event of events.slice(first)) event.deletion = true;
   };
   // A task visits a node, or runs a step that the recursive walk interleaved
   // between child visits (parameter and comprehension-target binding).
@@ -283,13 +361,16 @@ export function applyPythonLexicalBindings(
       bind(env, node.childForFieldName('left'));
       for (let i = first; i < events.length; i++) events[i]!.loop = node;
     }
-    if (node.type === 'delete_statement') {
-      const first = events.length;
-      for (const child of node.namedChildren) bind(env, child, 'blocked');
-      for (let i = first; i < events.length; i++) events[i]!.deletion = true;
-    }
+    if (node.type === 'delete_statement') recordDeletion(node, env);
     if (node.type === 'named_expression')
-      bind(outsideComprehension(env), node.childForFieldName('name'));
+      bind(
+        outsideComprehension(env),
+        node.childForFieldName('name'),
+        'binding',
+        false,
+        conditional,
+        node,
+      );
     if (node.type === 'as_pattern' && node.childForFieldName('alias'))
       bind(env, node.childForFieldName('alias'));
     if (node.type === 'case_clause')
@@ -317,19 +398,8 @@ export function applyPythonLexicalBindings(
     else visit(task.node, task.env, task.conditional);
   }
 
-  const localNames = new Map<Environment, Set<string>>();
-  const storedNames = new Map<Environment, Set<string>>();
+  const { localNames, storedNames } = environmentBindings(events, parametersAtDeletion);
   const definiteDeclarations = new Set<NameClaim>();
-  for (const event of events) {
-    const names = localNames.get(event.env) ?? new Set<string>();
-    names.add(event.name);
-    localNames.set(event.env, names);
-    if (!event.annotationOnly) {
-      const stores = storedNames.get(event.env) ?? new Set<string>();
-      stores.add(event.name);
-      storedNames.set(event.env, stores);
-    }
-  }
   const ownerFor = (env: Environment, name: string): Environment => {
     const redirect = env.directives.get(name);
     if (redirect === 'module') return module;
@@ -373,14 +443,14 @@ export function applyPythonLexicalBindings(
     // joins (#4483), unless the arm jumps past the join: then only where the
     // jump lands. A lambda's own binding never rebinds a parameter of the
     // function around it.
-    const splits =
-      event.hoisted ||
-      event.annotationOnly ||
-      event.kind !== 'binding' ||
-      owner !== event.env ||
-      owner.node.type !== 'function_definition'
-        ? []
-        : parameterBranchArms(event.loop ?? event.node, event.name);
+    const splits = eventBindingArms(
+      event,
+      owner,
+      parametersAtDeletion,
+      patternFacts,
+      deletionFacts,
+    );
+    if (splits === undefined) continue;
     const end = (node: SyntaxNode) => {
       const nodeRange = mapRange(range(node));
       return { startLine: nodeRange.endLine, startCol: nodeRange.endCol };
@@ -612,7 +682,7 @@ export function applyPythonLexicalBindings(
       JSON.stringify(policyFor(env)),
     ),
   });
-  const out = matches
+  const out = [...matches, ...patternFacts, ...deletionFacts]
     .filter((match) => {
       // Any function may have rebound a `global`-written module variable, so
       // no single assignment proves its value type. Annotations still apply.

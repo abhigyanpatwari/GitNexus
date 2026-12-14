@@ -2991,6 +2991,7 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
+      let unresolvedValue: TypeRef | undefined;
       if (typeRef !== undefined && typeRef.rawName.includes('.')) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
@@ -3306,6 +3307,7 @@ function emitReceiverBoundCallsInPass(
           handledSites.add(siteKey);
           continue;
         }
+        if (ownerDef === undefined && typeRef.lookupPurpose === 'value') unresolvedValue = typeRef;
         if (ownerDef !== undefined) {
           const languageResolution = provider.resolveReceiverMember?.(
             ownerDef,
@@ -4082,48 +4084,67 @@ function emitReceiverBoundCallsInPass(
       // keeps the member-name `ACCESSES` edge it had before this change.
       // Bare names only: a compound receiver keeps the #2744 drop above, whose
       // counts feed `unresolvedReceiverMembers`.
-      if (
-        options.recordResolutionOutcome !== undefined &&
-        !hiddenByEarlierSite &&
-        !compoundReceiverUnresolved &&
-        receiverNamespace === undefined &&
-        typeRef === undefined &&
-        site.receiverChain === undefined &&
-        BARE_TYPE_NAME_RE.test(receiverName)
-      ) {
-        const binder = findUntypedReceiverBinder(site.inScope, receiverName, scopes, {
-          position: site.atRange,
-        });
-        if (binder !== undefined) {
-          options.recordResolutionOutcome({
-            kind: 'suppressed',
-            reason: 'receiver-type-unresolved',
-            declineDetail: 'untyped-binder',
-            binderScopeId: binder.id,
-            candidateIds: [],
-            phase: 'receiver-bound-calls',
-            filePath: parsed.filePath,
-            name: site.name,
-            range: site.atRange,
-            siteKind: site.kind,
-          });
-        } else if (provider.reportedUnboundReceiverNames?.has(receiverName)) {
-          options.recordResolutionOutcome({
-            kind: 'suppressed',
-            reason: 'receiver-unresolved',
-            candidateIds: [],
-            phase: 'receiver-bound-calls',
-            filePath: parsed.filePath,
-            name: site.name,
-            range: site.atRange,
-            siteKind: site.kind,
-          });
-        }
+      if (!hiddenByEarlierSite && !compoundReceiverUnresolved && receiverNamespace === undefined) {
+        recordUntypedReceiver(
+          site,
+          parsed.filePath,
+          scopes,
+          typeRef,
+          unresolvedValue,
+          provider.reportedUnboundReceiverNames,
+          options.recordResolutionOutcome,
+        );
       }
     }
   }
 
   return { emitted, dispatchFanoutSkipped, dispatchFanoutSkippedNames };
+}
+
+/** Explain a dropped simple receiver after all member resolution routes have run. */
+function recordUntypedReceiver(
+  site: ReferenceSite,
+  filePath: string,
+  scopes: ScopeResolutionIndexes,
+  typeRef: TypeRef | undefined,
+  unresolvedValue: TypeRef | undefined,
+  reportedNames: ReadonlySet<string> | undefined,
+  record: ResolutionOutcomeRecorder | undefined,
+): void {
+  if (
+    !record ||
+    site.receiverChain !== undefined ||
+    (typeRef !== undefined && unresolvedValue === undefined)
+  )
+    return;
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return;
+  const binder = findUntypedReceiverBinder(
+    site.inScope,
+    name,
+    scopes,
+    { position: site.atRange },
+    unresolvedValue,
+  );
+  const base = {
+    kind: 'suppressed' as const,
+    candidateIds: [],
+    phase: 'receiver-bound-calls' as const,
+    filePath,
+    name: site.name,
+    range: site.atRange,
+    siteKind: site.kind,
+  };
+  if (binder !== undefined) {
+    record({
+      ...base,
+      reason: 'receiver-type-unresolved',
+      declineDetail: 'untyped-binder',
+      binderScopeId: binder.id,
+    });
+  } else if (typeRef === undefined && reportedNames?.has(name) && BARE_TYPE_NAME_RE.test(name)) {
+    record({ ...base, reason: 'receiver-unresolved' });
+  }
 }
 
 /** A receiver of the exact shape `<name>.<name>` — a head and ONE member

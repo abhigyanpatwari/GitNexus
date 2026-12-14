@@ -1727,7 +1727,7 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // A method named `suppress` is an ordinary context manager.
+        // Manager.suppress returns PUser, whose __exit__ propagates exceptions.
         name: 'method-named-suppress-keeps-rebinding-after-with',
         callerId: `Function:${PY_FILE}:with_method_suppress`,
         targets: [pyM('Manager.suppress'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
@@ -1746,7 +1746,8 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // A loop target rebinds the imported `suppress`: an ordinary context manager.
+        // The loop target replaces the import. The only store constructs PUser
+        // with its default initializer and completes as soon as the suite runs.
         name: 'loop-target-named-suppress-keeps-rebinding-after-with',
         callerId: `Function:${PY_FILE}:with_loop_target_suppress`,
         targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
@@ -1797,20 +1798,18 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // Wants HErr.save.
+        // The empty try cannot enter its handler.
         name: 'control-catch',
         callerId: `Function:${PHP_FILE}:controlCatch`,
         targets: [],
-        status: 'known-gap',
-        reason: 'catch bindings are untyped even without shadowing',
+        status: 'resolves',
       },
       {
-        // Wants HErr.save; the parameter's type leaks into the catch block.
+        // If after() throws an HErr, its catch variable replaces the parameter.
         name: 'catch-rebinding',
         callerId: `Function:${PHP_FILE}:catchRebind`,
-        targets: [phpM('Address.after'), phpM('Address.before'), phpM('Address.save')],
-        status: 'known-gap',
-        reason: 'catch bindings are untyped, so the parameter still owns the name',
+        targets: [phpM('Address.after'), phpM('Address.before'), phpM('HErr.save')],
+        status: 'resolves',
       },
       {
         // A rebinding in one arm does not reach the sibling arm.

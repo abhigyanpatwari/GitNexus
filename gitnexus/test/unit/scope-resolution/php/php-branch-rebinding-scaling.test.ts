@@ -53,3 +53,55 @@ describe('PHP branch rebinding confinement', () => {
     120_000,
   );
 });
+
+describe('PHP callable lexical names', () => {
+  it.each([24, 48, 96])('masks only the file variables used by %i pairs of functions', (n) => {
+    const ids = Array.from({ length: n }, (_, i) => i);
+    const variables = ids.map((i) => `$v${i} = new A();`);
+    const functions = ids.map(
+      (i) => `function empty_${i}() { return 1; }\nfunction reads_${i}() { return isset($v${i}); }`,
+    );
+    const source = ['<?php', 'class A {}', ...variables, ...functions].join('\n');
+    const masks = emitPhpScopeCaptures(source, 'file.php').flatMap((match) => {
+      const names = match['@scope.lexical-names'];
+      return names === undefined ? [] : [JSON.parse(names.text) as string[]];
+    });
+    expect(masks.length).toBe(n);
+    expect(masks).toEqual(ids.map((i) => [`$v${i}`]));
+  });
+});
+
+function nestedArrowSource(names: readonly string[]): string {
+  const variables = names.map((name) => `${name} = 1;`).join('\n');
+  const arrows = names.map((_, i) => `fn($unused${i} = null) => `).join('');
+  const reads = names.map((name) => `${name} ?? 0`).join(', ');
+  return `<?php\n${variables}\nfunction enclosed() { return ${arrows}[${reads}]; }\n`;
+}
+
+/** Counts actual Set insertions, including copies of file names into temporary scopes. */
+function nestedArrowWork(count: number): number {
+  const names = Array.from({ length: count }, (_, i) => `$nested_read_${i}`);
+  const add = Set.prototype.add;
+  let insertions = 0;
+  Set.prototype.add = function (value: unknown) {
+    if (typeof value === 'string' && value.startsWith('$nested_read_')) insertions++;
+    return add.call(this, value);
+  };
+  let matches: readonly CaptureMatch[];
+  try {
+    matches = emitPhpScopeCaptures(nestedArrowSource(names), 'arrows.php');
+  } finally {
+    Set.prototype.add = add;
+  }
+  const masks = matches.filter((match) => match['@scope.lexical-names'] !== undefined);
+  expect(masks.length).toBe(1);
+  expect(masks[0]['@scope.function']?.text).toMatch(/^function enclosed\(/);
+  expect(new Set(JSON.parse(masks[0]['@scope.lexical-names'].text))).toEqual(new Set(names));
+  return insertions;
+}
+
+it('forwards free names through nested arrows once to the enclosing function', () => {
+  const small = nestedArrowWork(12);
+  const large = nestedArrowWork(24);
+  expect(large).toBeLessThan(2.5 * small);
+});

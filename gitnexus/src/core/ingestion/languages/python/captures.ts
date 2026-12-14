@@ -16,6 +16,7 @@
  */
 
 import type { Capture, CaptureMatch, Range } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import {
   nodeToCapture,
   syntheticCapture,
@@ -409,6 +410,27 @@ const NON_LOCAL_BINDING_TAGS = [
   '@type-binding.instance-field',
 ] as const;
 
+/** Find the parameter write and the branches that contain it. */
+function parameterRebinding(match: CaptureMatch, root: SyntaxNode) {
+  const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
+  const name = match['@type-binding.name']?.text;
+  const anchor = tag === undefined ? undefined : match[tag];
+  if (
+    anchor === undefined ||
+    name === undefined ||
+    NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
+  )
+    return undefined;
+  const { range } = anchor;
+  const declaration = root.descendantForPosition(
+    { row: range.startLine - 1, column: range.startCol },
+    { row: range.endLine - 1, column: range.endCol },
+  );
+  const splits = parameterBranchArms(declaration, name);
+  if (splits.length === 0) return undefined;
+  return { declaration, splits, tag };
+}
+
 /**
  * Confine the type fact of a parameter's rebinding to the branch arm that
  * holds it (#4483; see `branch-arms.ts`). The fact owns the name to the end
@@ -434,23 +456,10 @@ function confineBranchRebindings(
   // What each rebinding declaration's matches bind, to compare settling arms.
   const boundTypes = new Map<number, Set<string>>();
   for (const match of matches) {
-    const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
-    const name = match['@type-binding.name']?.text;
-    const anchor = tag === undefined ? undefined : match[tag];
-    if (
-      anchor === undefined ||
-      name === undefined ||
-      NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
-    )
-      continue;
-    const { range } = anchor;
-    const declaration = root.descendantForPosition(
-      { row: range.startLine - 1, column: range.startCol },
-      { row: range.endLine - 1, column: range.endCol },
-    );
-    const splits = parameterBranchArms(declaration, name);
-    if (splits.length === 0) continue;
-    rebindings.set(match, { declaration, splits });
+    const rebinding = parameterRebinding(match, root);
+    if (rebinding === undefined) continue;
+    const { declaration, tag } = rebinding;
+    rebindings.set(match, rebinding);
     let bound = boundTypes.get(declaration.id);
     if (bound === undefined) boundTypes.set(declaration.id, (bound = new Set()));
     bound.add(`${tag}=${match['@type-binding.type']?.text ?? ''}`);
@@ -460,7 +469,7 @@ function confineBranchRebindings(
   const boundType = (declaration: SyntaxNode): string | undefined => {
     if (typeKeys.has(declaration.id)) return typeKeys.get(declaration.id);
     const bound = boundTypes.get(declaration.id);
-    const key = bound === undefined ? undefined : [...bound].sort().join('\n');
+    const key = bound === undefined ? undefined : [...bound].sort(compareCodeUnits).join('\n');
     typeKeys.set(declaration.id, key);
     return key;
   };
@@ -486,6 +495,7 @@ function confineBranchRebindings(
       continue;
     }
     const { declaration, splits } = rebinding;
+    if (splits[0]?.skipped) continue;
     out.push({
       ...match,
       '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0]!.arm),
@@ -550,10 +560,10 @@ function confineBranchRebindings(
         resume(split.join, typed, outer);
         continue;
       }
-      const settled = settles(split);
+      const settled = split.definite === true || settles(split);
       // The last arm's assignment carries the settled type past the join; it
       // is the latest declaration there, so the name's claim agrees.
-      if (settled && split.settledBy![split.settledBy!.length - 1]!.id !== declaration.id) break;
+      if (settled && split.settledBy && split.settledBy.at(-1)?.id !== declaration.id) break;
       typed = settled;
       resume(split.join, settled, outer);
     }

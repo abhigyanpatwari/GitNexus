@@ -1,8 +1,9 @@
 /**
- * Only `contextlib.suppress` makes a `with` body a branch that may stop
- * partway (#4483): a parameter's rebinding in it continues untyped after the
- * `with`. The callee must name it through an import of `contextlib`; another
- * `suppress` is an ordinary context manager.
+ * The import and shadowing rows exercise the contextlib.suppress contract.
+ * Their suite contains a single store from a local class with default
+ * construction. The store completes on entry even under an unfamiliar manager.
+ * The interpreter fixture python-parameter-flow also covers managers that
+ * suppress an exception before, during, or after a store and one that propagates it.
  */
 import { describe, expect, it } from 'vitest';
 import { emitPythonScopeCaptures } from '../../../../src/core/ingestion/languages/python/index.js';
@@ -53,7 +54,7 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
       'suppress(ValueError)',
     ],
     ['from contextlib import suppress\ncond or (suppress := make())', 'suppress(ValueError)'],
-  ])('`%s` + `with %s` may stop the body partway', (prelude, header) => {
+  ])('`%s` makes the contextlib.suppress contract applicable to `with %s`', (prelude, header) => {
     expect(untypedAfterWith(prelude, header)).toBe(true);
   });
 
@@ -163,9 +164,12 @@ suppress = make_manager()
       'from contextlib import suppress\nmatch managers:\n    case suppress:\n        pass',
       'suppress(ValueError)',
     ],
-  ])('`%s` + `with %s` is an ordinary context manager', (prelude, header) => {
-    expect(untypedAfterWith(prelude, header)).toBe(false);
-  });
+  ])(
+    '`%s` leaves the single default-construction store definite in `with %s`',
+    (prelude, header) => {
+      expect(untypedAfterWith(prelude, header)).toBe(false);
+    },
+  );
 
   it.each([
     ['a comprehension target', '[suppress for suppress in managers]'],
@@ -364,19 +368,27 @@ def f(l: A, c):
     l.m()
 `;
     const lines = source.split('\n');
-    // Resume ranges are 1-based.
-    const whileLine = lines.findIndex((line) => line.includes('while c:')) + 1;
-    const bodyLine = whileLine + 1;
+    const loopHeader = '    while c:';
+    const headerIndex = lines.indexOf(loopHeader);
+    const tailLine = `        ${tail}`;
+    const tailIndex = lines.lastIndexOf(tailLine);
+    // A resumed takeover starts at the end of its captured node. The loop
+    // keyword and the body's last statement end at distinct coordinates.
+    const top = `${headerIndex + 1}:${loopHeader.indexOf('while') + 'while'.length}`;
+    const join = `${tailIndex + 1}:${tailLine.length}`;
     const starts = emitPythonScopeCaptures(source, 'jump.py')
       .filter((match) => match['@type-binding.untyped'] !== undefined)
-      .map((match) => match['@type-binding.resume']?.range.startLine);
+      .flatMap((match) => {
+        const range = match['@type-binding.resume']?.range;
+        return range ? [`${range.endLine}:${range.endCol}`] : [];
+      });
     // After the loop body (the loop's join), and from its top after a
     // `continue` or, past a swallowed raise, a body that runs on to its end:
     // a `break` that runs leaves the loop, but one that a raise before it
     // (here from `g()`, after the rebinding) skips does not, and `suppress`
     // swallows that raise.
-    expect(starts).toContain(bodyLine);
-    expect(starts.includes(whileLine)).toBe(
+    expect(starts).toContain(join);
+    expect(starts.includes(top)).toBe(
       jump === 'continue' || (tail === 'pass' && header.startsWith('with')),
     );
   });
