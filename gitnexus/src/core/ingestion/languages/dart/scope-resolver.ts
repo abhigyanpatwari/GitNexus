@@ -27,10 +27,17 @@
  */
 
 import { dartNominalType } from './nullable-heritage.js';
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, Range } from 'gitnexus-shared';
+import type { DartCaptureSideChannel } from './language-version.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
-import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import {
+  populateClassOwnedMembers,
+  isClassLike,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -209,6 +216,20 @@ function buildDartMro(
   return mro;
 }
 
+const indexedCalls = new WeakMap<ReferenceSite, { name: string; range: Range }>();
+
+function bindIndexedCalls(files: readonly ParsedFile[]) {
+  for (const file of files) {
+    const calls = (file.captureSideChannel as DartCaptureSideChannel | undefined)?.indexedCalls;
+    if (!calls) continue;
+    for (const site of file.referenceSites) {
+      if (site.kind !== 'call' || !site.receiverChain) continue;
+      const producer = calls[sourceRangeKey(site.atRange)];
+      if (producer) indexedCalls.set(site, producer);
+    }
+  }
+}
+
 export const dartScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: (_owner, _formal, actual) => {
     const nominal = dartNominalType(actual);
@@ -217,6 +238,7 @@ export const dartScopeResolver: ScopeResolver = {
   normalizeNullableHeritageSignature: (type) => dartNominalType(type) ?? type,
   populateWorkspaceReferences: (files, ctx) => {
     applyDartPackageLanguageVersions(files, ctx);
+    bindIndexedCalls(files);
     populateDartLibraryExports(files, ctx);
     // Last: it reads the final scopes, and its spread keeps the library facts.
     recordDartLocalCallables(files);
@@ -272,6 +294,23 @@ export const dartScopeResolver: ScopeResolver = {
 
   // Share await and List indexing rules with the parse-side chain walk.
   elementTypeOf: dartElementTypeOf,
+  receiverCallSite: (site) => indexedCalls.get(site),
+  suppressReceiverLookup: (type, { site, scopes }) => {
+    if (type.source !== 'return-annotation' || !site.receiverChain) return false;
+    if (decodeReceiverChain(site.receiverChain)?.steps[0]?.kind !== 'index') return false;
+    // An indexed function value is not its result. A method hoisted from an
+    // unrelated class is not a free function, either.
+    const call = indexedCalls.get(site);
+    if (!call) return true;
+    const claim = lookupNameClaim(site.inScope, call.name, scopes, {
+      position: site.atRange,
+      purpose: 'value',
+      callee: true,
+    });
+    return (
+      claim.scope?.kind === 'Module' && claim.bindings.some(({ def }) => def.type === 'Method')
+    );
+  },
 
   // Dart is statically typed — the field-fallback heuristic over-connects.
   fieldFallbackOnMethodLookup: false,

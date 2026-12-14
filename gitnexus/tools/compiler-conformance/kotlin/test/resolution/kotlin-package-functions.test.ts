@@ -114,6 +114,42 @@ fun invalid() { 5.slug(); slug() }
   });
 });
 
+describe('Kotlin source roots and built-in extensions', () => {
+  it('keeps a nested src package in the module across cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'mod/src/main/kotlin/src/Api.kt': 'package api\ninternal fun ready() = 1\n',
+        'mod/src/main/kotlin/Use.kt': 'package api\nfun use() = ready()\n',
+        'other/src/main/kotlin/Use.kt': 'package api\nfun foreign() = ready()\n',
+      },
+      [
+        'Function:mod/src/main/kotlin/Use.kt:use#0 -> Function:mod/src/main/kotlin/src/Api.kt:ready#0',
+      ],
+    );
+  }, 120_000);
+
+  const result = useFixture('kotlin-any-extension', {
+    'Api.kt': `package api
+fun Any.tag() = 1
+fun tag() = 2
+fun Any.implicit() = tag()
+fun explicit(value: Any) = value.tag()
+fun plain() = tag()
+`,
+  });
+  it('prefers an Any extension only when the call has a receiver', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ rel }) => rel.sourceId + ' -> ' + rel.targetId)
+        .sort(),
+    ).toEqual([
+      'Function:Api.kt:explicit#1~Any -> Function:Api.kt:tag#0~receiver:Any',
+      'Function:Api.kt:implicit#0~receiver:Any -> Function:Api.kt:tag#0~receiver:Any',
+      'Function:Api.kt:plain#0 -> Function:Api.kt:tag#0',
+    ]);
+  });
+});
+
 describe('Kotlin custom source directories', () => {
   const result = useFixture('kotlin-custom-layout', {
     'library/definitions/Api.kt': 'package fx\ninternal fun shared() = 1\n',

@@ -209,6 +209,64 @@ void excluded(different.List<User> users) { users[0].save(); }
   });
 });
 
+describe('indexing a returned Dart List', () => {
+  it('replays a prefixed core List and its selected call from the parse cache', async () => {
+    await assertCachedCalls(
+      {
+        'users.dart': 'class User { void save() {} }',
+        'app.dart': `import 'dart:core' as sdk show List;
+import 'users.dart' as data;
+class User { void save() {} }
+sdk.List<data.User> fetch() => [];
+void run() { fetch()[0].save(); }
+`,
+      },
+      [
+        'Function:app.dart:run -> Function:app.dart:fetch',
+        'Function:app.dart:run -> Method:users.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
+
+  const result = useFixture('dart-indexed-returns', {
+    'other.dart': 'class List<T> { String operator [](int i) => ""; }',
+    'app.dart': `import 'dart:core';
+import 'dart:core' as sdk show List;
+import 'other.dart' as other;
+class User { void save() {} }
+class Other { void save() {} }
+class Repo {
+  sdk.List<User> find() => [];
+  void member() { find()[0].save(); }
+}
+sdk.List<User> fetch() => [];
+other.List<User> custom() => other.List<User>();
+void good(Repo repo) { repo.find()[0].save(); }
+void shadow(List<Other> fetch) { fetch()[0].save(); }
+void wrongKey() { fetch()['a'].save(); }
+void functionValue() { fetch[0].save(); }
+void notCore() { custom()[0].save(); }
+void notVisible() { find()[0].save(); }
+void local() {
+  List<Other> fetch() => [];
+  fetch()[0].save();
+}
+`,
+  });
+  it('distinguishes a selected callable from a value or unrelated method', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .filter(({ rel }) => rel.targetId.includes('.save#'))
+        .map(({ source, rel }) => source + ' -> ' + rel.targetId)
+        .sort(),
+    ).toEqual([
+      'good -> Method:app.dart:User.save#0',
+      'local -> Method:app.dart:Other.save#0',
+      'member -> Method:app.dart:User.save#0',
+    ]);
+  });
+});
+
 describe('a Dart type alias that shadows a built-in name', () => {
   const run = useFixture('dart-index-alias', {
     'app.dart': `typedef String = int;

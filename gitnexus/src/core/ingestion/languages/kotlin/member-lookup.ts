@@ -69,10 +69,14 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
   });
 }
 
+// Any supports extensions but belongs outside the conversion ranking's
+// mutually incompatible basic types. Every non-null type is a subtype of Any.
+const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any']);
+
 // Kotlin built-ins often have no source declaration in the workspace.
 // A user class named String must still take the ordinary member path.
 function builtInExtension(type: string, site: ReferenceSite, scopes: ScopeResolutionIndexes) {
-  if (!BASIC_TYPES.has(type)) return;
+  if (!EXTENSION_RECEIVERS.has(type)) return;
   const extensions = visibleExtensions(site, site.name, scopes).filter((def) => {
     const receiver = extensionReceiver(def, scopes);
     return receiver?.rawName === type && !extensionOwner(receiver, scopes);
@@ -93,7 +97,8 @@ export const resolveKotlinExternalMember: NonNullable<
         position: site.atRange,
       });
   const type = literal ?? binding?.rawName;
-  if (!type || !BASIC_TYPES.has(type) || (binding && extensionOwner(binding, scopes))) return;
+  if (!type || !EXTENSION_RECEIVERS.has(type) || (binding && extensionOwner(binding, scopes)))
+    return;
   const result = builtInExtension(type, site, scopes);
   return result?.kind === 'resolved' ? result.definition : undefined;
 };

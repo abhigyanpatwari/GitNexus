@@ -1,7 +1,7 @@
-import type { ParsedFile } from 'gitnexus-shared';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { ParsedFile, Range } from 'gitnexus-shared';
+import { nodeToCapture, sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 
-/** Wildcard-variable answer for one parsed tree during one capture. */
+/** Per-tree facts collected during capture and shared with the resolver. */
 interface DartLanguageVersionState {
   /** Answer when the file carries no leading `// @dart=` override. */
   readonly defaultWildcards: boolean;
@@ -10,6 +10,7 @@ interface DartLanguageVersionState {
   /** A `_` binder asked and no file override answered: the capture depends on
    * the language version supplied by the caller. */
   packageSensitive: boolean;
+  indexedCalls?: Record<string, { name: string; range: Range }>;
 }
 
 const stateByTree = new WeakMap<object, DartLanguageVersionState>();
@@ -19,11 +20,19 @@ const stateByTree = new WeakMap<object, DartLanguageVersionState>();
 let latestCapture: { readonly filePath: string; readonly state: DartLanguageVersionState } | null =
   null;
 
-/** Plain data carried on `ParsedFile.captureSideChannel`. Present only for a
- * file whose capture depends on its package's language version. */
+/** Plain data carried on `ParsedFile.captureSideChannel`. */
 export interface DartCaptureSideChannel {
   readonly kind: 'dart';
-  readonly packageLanguageVersionSensitive: true;
+  readonly packageLanguageVersionSensitive?: true;
+  readonly indexedCalls?: DartLanguageVersionState['indexedCalls'];
+}
+
+export function recordDartIndexedCall(consumer: SyntaxNode, head: SyntaxNode): void {
+  const state = stateByTree.get(consumer.tree);
+  if (!state) return;
+  const calls = (state.indexedCalls ??= {});
+  const key = sourceRangeKey(nodeToCapture('@reference.name', consumer).range);
+  calls[key] = { name: head.text, range: nodeToCapture('@reference.name', head).range };
 }
 
 /** `_` declares a parameter or local before Dart 3.7 and nothing from 3.7 on. */
@@ -82,16 +91,18 @@ export function dartUsesWildcardVariables(node: SyntaxNode): boolean {
 }
 
 /** Worker-side snapshot for `LanguageProvider.collectCaptureSideChannel`:
- * called immediately after the capture of `filePath`. Undefined for a file
- * with no `_` parameter/local, or with a file-level override, whose capture is
- * the same under every package language version. */
+ * called immediately after the capture of `filePath`. */
 export function collectDartCaptureSideChannel(
   filePath: string,
 ): DartCaptureSideChannel | undefined {
-  if (latestCapture === null || latestCapture.filePath !== filePath) return undefined;
-  return latestCapture.state.packageSensitive
-    ? { kind: 'dart', packageLanguageVersionSensitive: true }
-    : undefined;
+  if (latestCapture?.filePath !== filePath) return undefined;
+  const { packageSensitive, indexedCalls } = latestCapture.state;
+  if (!packageSensitive && !indexedCalls) return undefined;
+  return {
+    kind: 'dart',
+    ...(packageSensitive && { packageLanguageVersionSensitive: true }),
+    ...(indexedCalls && { indexedCalls }),
+  };
 }
 
 /** Whether a reused `ParsedFile` must be captured again when its package

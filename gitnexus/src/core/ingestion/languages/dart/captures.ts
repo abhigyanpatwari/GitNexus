@@ -57,7 +57,11 @@ import { DART_BUILT_INS, invalidDartListIndex } from './built-ins.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { dartUsesWildcardVariables, setDartDefaultLanguageVersion } from './language-version.js';
+import {
+  dartUsesWildcardVariables,
+  setDartDefaultLanguageVersion,
+  recordDartIndexedCall,
+} from './language-version.js';
 import { dartMethodConfig } from '../../method-extractors/configs/dart.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 
@@ -400,6 +404,16 @@ export function emitDartScopeCaptures(
         // Emitted with the scope, above; a bodiless declaration has none.
         if (cm['@type-binding.parameter'] !== undefined) continue;
         if (withholdsReturnBinding && cm['@type-binding.return'] !== undefined) continue;
+        // Indexed calls read the selected declaration's result. A binding by
+        // name alone would confuse a local function with an outer one.
+        const type = cm['@type-binding.type']?.text;
+        if (cm['@type-binding.return'] && type?.startsWith('List<')) {
+          grouped['@declaration.return-type'] = syntheticCapture(
+            '@declaration.return-type',
+            declNode,
+            type,
+          );
+        }
         out.push(cm);
       }
       continue;
@@ -1124,6 +1138,7 @@ function emitGuardedIntegerBindings(
   for (const { anchor, parent, names } of scopes.values()) {
     if (!parent || anchor.type !== 'if_statement' || names.size) continue;
     const test = anchor.firstNamedChild;
+    // The Dart grammar makes != a named equality_operator between the operands.
     if (test?.type !== 'equality_expression' || test.namedChild(1)?.text !== '!=') continue;
     const key = test.namedChild(0);
     if (key?.type !== 'identifier' || test.namedChild(2)?.type !== 'null_literal') continue;
@@ -1358,6 +1373,7 @@ function computeReceiverText(
   nameSelector: SyntaxNode,
   links: DartTreeLinks,
   last: SyntaxNode | null = links.get(nameSelector.id)!.previous,
+  consumer?: SyntaxNode,
 ): DartCascadeReceiver | null {
   const selectors: SyntaxNode[] = [];
   let cur = last;
@@ -1387,10 +1403,28 @@ function computeReceiverText(
       structural = true;
   }
   if (!structural) return { text };
+  if (consumer && selectors[0]?.namedChild(0)?.type === 'argument_part') {
+    return { text, chain: indexedCallChain(consumer, head, selectors) };
+  }
   const steps = dartSelectorSteps(selectors);
   if (steps === null) return { text };
   if (steps.length === 0) return { text: head.text };
   return { text, chain: encodeReceiverChain(head.text, steps) };
+}
+
+// For fetch()[i].save(), retain the exact call producing the list. Only
+// trailing subscripts can be applied directly to the selected result.
+function indexedCallChain(
+  consumer: SyntaxNode,
+  head: SyntaxNode,
+  selectors: readonly SyntaxNode[],
+) {
+  if (head.type !== 'identifier') return;
+  const steps = dartSelectorSteps(selectors.slice(1));
+  if (!steps?.length || !steps.every((step) => step.kind === 'index')) return;
+  const chain = encodeReceiverChain(head.text, steps);
+  if (chain) recordDartIndexedCall(consumer, head);
+  return chain;
 }
 
 /** A postfix-chain head the receiver text can name as it stands. */
@@ -1600,7 +1634,8 @@ function emitSelectorReference(
         const nameId = selectorName(prevInner);
         if (nameId === null) return;
         if (DART_BUILT_INS.has(nameId.text)) return; // legacy suppresses built-in-named calls
-        const receiver = computeReceiverText(prev, links) ?? parenthesizedReceiver(prev, links);
+        const receiver =
+          computeReceiverText(prev, links, undefined, nameId) ?? parenthesizedReceiver(prev, links);
         const receiverText = receiver?.text ?? null;
         const cm: CaptureMatch = {
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),

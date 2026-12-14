@@ -34,6 +34,17 @@ void qualified(sdk.List<User> repos) {
   repos[0].save();
 }
 
+sdk.List<User> fetch() => <User>[];
+
+class Directory {
+  sdk.List<User> entries() => <User>[];
+}
+
+void results(Directory directory) {
+  fetch()[0].save();
+  directory.entries()[0].save();
+}
+
 Future<void> awaited(Service svc) async {
   (await svc.getUserAsync()).save();
 }

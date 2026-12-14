@@ -1,9 +1,18 @@
 [
   {
     "project": "kotlin-members",
-    "families": ["open", "make", "describe", "process", "label", "render"],
-    "sites": 24,
-    "edges": 23
+    "families": [
+      "open",
+      "make",
+      "describe",
+      "process",
+      "label",
+      "render",
+      "asText",
+      "nestedSource"
+    ],
+    "sites": 28,
+    "edges": 27
   },
   {
     "project": "kotlin-overloads",

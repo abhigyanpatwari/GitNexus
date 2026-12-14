@@ -45,20 +45,21 @@ const INNER_SIGNATURE_TYPES: ReadonlySet<string> = new Set([
  * the container intact until an await or index operation selects its value.
  */
 function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | undefined {
-  if (!AWAITABLE_BASES.has(bare) && bare !== 'List') return undefined;
-  let inner: SyntaxNode | null = INNER_SIGNATURE_TYPES.has(declNode.type) ? declNode : null;
-  for (let i = 0; inner === null && i < declNode.namedChildCount; i++) {
-    const child = declNode.namedChild(i);
-    if (child !== null && INNER_SIGNATURE_TYPES.has(child.type)) inner = child;
-  }
-  if (inner === null) return undefined;
-  for (let i = 0; i < inner.namedChildCount; i++) {
-    const child = inner.namedChild(i);
-    if (child === null || child.type !== 'type_identifier' || child.text !== bare) continue;
-    const args = child.nextNamedSibling;
-    return args !== null && args.type === 'type_arguments' ? `${bare}${args.text}` : undefined;
-  }
-  return undefined;
+  const inner = INNER_SIGNATURE_TYPES.has(declNode.type)
+    ? declNode
+    : declNode.namedChildren.find((node) => INNER_SIGNATURE_TYPES.has(node.type));
+  const first = inner && findChild(inner, 'type_identifier');
+  if (first?.text !== bare) return undefined;
+  // A prefixed type has two sibling identifiers. Strip the prefix only
+  // when that import exposes dart:core List.
+  const next = first.nextNamedSibling;
+  const qualified = next?.type === 'type_identifier';
+  if (qualified) {
+    if (next.text !== 'List' || !importsCoreList(declNode, bare)) return undefined;
+  } else if (!AWAITABLE_BASES.has(bare) && bare !== 'List') return undefined;
+  const type = qualified ? next : first;
+  const args = type.nextNamedSibling;
+  return args?.type === 'type_arguments' ? type.text + args.text : undefined;
 }
 
 function buildBindingMatch(
@@ -114,7 +115,7 @@ export function synthesizeDartSignatureBindings(
 }
 
 // A project class named List can have a different operator []. Check the
-// imports once per tree, and only if a qualified List parameter needs them.
+// imports once per tree, and only if a qualified List needs them.
 const coreLists = new WeakMap<object, ReadonlySet<string>>();
 
 function importsCoreList(owner: SyntaxNode, prefix: string): boolean {

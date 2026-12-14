@@ -7,9 +7,10 @@ import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
 function moduleDirectory(file: string): string {
   const normalized = file.replaceAll('\\', '/');
-  // Treat standalone sources as one compilation. A directory below a
-  // module's src/ tree does not introduce another visibility boundary.
-  const root = normalized.lastIndexOf('/src/');
+  // Prefer the source set boundary even if a package below it is named
+  // src. For custom layouts keep the innermost src directory as the root.
+  const sourceSet = normalized.search(/(?:^|\/)src\/[^/]+\/(?:kotlin|java)\//);
+  const root = sourceSet < 0 ? normalized.lastIndexOf('/src/') : sourceSet;
   return root < 0 ? '' : normalized.slice(0, root);
 }
 
