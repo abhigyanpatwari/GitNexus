@@ -60,6 +60,7 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -887,6 +888,50 @@ function indexBoundedOwner(
     indexAssignmentHistory(group);
 }
 
+export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  /** Global objects supplied by the host. */
+  readonly externalReceiverNames?: ReadonlySet<string>;
+  /**
+   * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`. Absent means every
+   * file's top-level declarations count as global.
+   */
+  readonly topLevelDeclarationsAreProgramGlobal?: (
+    file: ParsedFile,
+    resolutionConfig: unknown,
+  ) => boolean;
+  /** The resolver's `loadResolutionConfig` result, handed to the hook above. */
+  readonly resolutionConfig?: unknown;
+}
+
+/**
+ * A local binding or a declaration in a global script can replace a host
+ * object. Check local bindings per call and cache only declarations that
+ * are visible across files.
+ */
+function isUnshadowedGlobalReceiver(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
+  options: PropertyDispatchOptions | undefined,
+  fileScopeDeclared: Map<string, boolean>,
+): boolean {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return false;
+  if (options?.externalReceiverNames?.has(name) !== true) return false;
+  if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  let declared = fileScopeDeclared.get(name);
+  if (declared === undefined) {
+    const isGlobal = options?.topLevelDeclarationsAreProgramGlobal;
+    declared = parsedFiles.some(
+      (file) =>
+        lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent' &&
+        (isGlobal?.(file, options?.resolutionConfig) ?? true),
+    );
+    fileScopeDeclared.set(name, declared);
+  }
+  return !declared;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -901,7 +946,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
   recordHandledCall?: (filePath: string, site: ReferenceSite) => void,
 ): {
@@ -911,6 +956,7 @@ export function emitPropertyDispatchCalls(
   skippedKeyNames: readonly string[];
 } {
   const seen = new Set<string>();
+  const fileScopeDeclared = new Map<string, boolean>();
   let usesEmitted = 0;
   const executionScope = makeExecutionScopeLookup(scopes);
 
@@ -1017,6 +1063,11 @@ export function emitPropertyDispatchCalls(
         const generic = registrations.get(site.name);
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;
+        if (
+          isUnshadowedGlobalReceiver(site, scopes, parsedFiles, namespaceOptions, fileScopeDeclared)
+        ) {
+          continue;
+        }
         const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
         let owned: OwnerAssignments | undefined;
         if (byOwner !== undefined && receiverName) {

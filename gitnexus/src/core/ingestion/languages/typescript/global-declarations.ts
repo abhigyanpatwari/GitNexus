@@ -18,17 +18,12 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
 import { namespaceExportsForBindings } from '../../scope-resolution/scope/published-namespace-member.js';
-import { tsconfigFor, type TsconfigIndex, type TsconfigScope } from './tsconfig.js';
-import {
-  nodePackageIsEsm,
-  owningPackage,
-  type NodeWorkspacePackages,
-} from './workspace-packages.js';
+import { tsconfigFor, type TsconfigScope } from './tsconfig.js';
+import { isProjectModule, type ModuleConfig } from './module-exports.js';
+import { owningPackage, type NodeWorkspacePackages } from './workspace-packages.js';
 
-type Projects = {
-  tsconfigs: TsconfigIndex | null;
-  nodeWorkspacePackages: NodeWorkspacePackages | null;
-};
+// Declaration binding receives both indexes. Either can be null outside a configured project.
+type Projects = Required<ModuleConfig>;
 const projectsByFiles = new WeakMap<readonly ParsedFile[], Projects | undefined>();
 // TypeScript 7 enables strict checking by default. Keep only files for which
 // resolution can differ, using the same program membership as global names.
@@ -224,24 +219,6 @@ export function rememberDeclarationProjects(
   } else {
     projectsByFiles.delete(files);
   }
-}
-
-function isProjectModule(
-  file: string,
-  jsx: boolean,
-  config: TsconfigScope | null,
-  packages?: NodeWorkspacePackages | null,
-) {
-  const nodeModule = /^node(?:16|18|20|next)$/.test(config?.module ?? '');
-  const detection = config?.moduleDetection ?? (nodeModule ? 'force' : 'auto');
-  if (detection === 'force') return true;
-  if (detection === 'legacy') return false;
-  if (/\.[cm]ts$/.test(file)) return true;
-  if (jsx && (config?.jsx === 'react-jsx' || config?.jsx === 'react-jsxdev')) return true;
-  const nodeResolution = config?.moduleResolution
-    ? ['node16', 'nodenext'].includes(config.moduleResolution)
-    : nodeModule;
-  return nodeResolution && nodePackageIsEsm(file, packages);
 }
 
 function fileSelection(scope: TsconfigScope) {

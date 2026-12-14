@@ -1145,27 +1145,16 @@ interface LanguageProviderConfig {
    *  Default: undefined (no language-specific filtering). */
   readonly builtInNames?: ReadonlySet<string>;
 
-  // ── Program boundary (receiver-origin classification only) ───────────
+  // ── Program boundary ────────────────────────────────────────────────
   /**
-   * Values, namespaces and types the language's RUNTIME or STANDARD LIBRARY
-   * supplies without the program declaring them — `document`, `process`,
-   * `System`, `Dictionary` — matched against a bare identifier: a dropped
-   * receiver's chain base, or the head of the type a receiver chain ends at.
+   * Objects the runtime or standard library supplies as globals.
+   * `classifyReceiverOrigin` uses these names to identify external calls.
+   * `emitPropertyDispatchCalls` skips a matching receiver unless a local
+   * binding or a program-global declaration can replace the host object.
    *
-   * Read ONLY by `classifyReceiverOrigin`, which labels a call it could not
-   * resolve `external` (nothing in the program could have been the target)
-   * instead of `unknown`. Kept apart from `builtInNames` on purpose: that set
-   * also filters CALLEE names out of the call graph (`parse-worker.ts`,
-   * `type-env.ts`, the free-call fallback), so `process` there would drop every
-   * call to an in-program function named `process`. Nothing here can change an
-   * edge.
-   *
-   * A name only counts where the program binds nothing by it at the site and
-   * declares no type or value by it, so a local `document` parameter or an
-   * in-program `class System` still wins. The failure is asymmetric — a wrong
-   * entry hides a real resolver gap behind `epistemic: 'exact'`, a missing one
-   * only costs a hedge — so a set should under-include. Default: undefined (no
-   * name is evidence).
+   * Keep this set conservative. A false positive can hide a resolution gap
+   * or a real call. `builtInNames` also filters callee names, so using it
+   * here would suppress dispatch on ordinary user-defined receivers.
    */
   readonly externalReceiverNames?: ReadonlySet<string>;
   /**

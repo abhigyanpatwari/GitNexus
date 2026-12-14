@@ -52,6 +52,7 @@ import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
+  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { isCommonJsExportAssignment } from '../typescript/cjs-export-receiver.js';
@@ -168,6 +169,7 @@ const javascriptScopeResolver: ScopeResolver = {
   // recovers these edges.
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: isJsSelfBoundCallableFallbackPlausible,
+  topLevelDeclarationsAreProgramGlobal,
 
   // Same ECMAScript `export *` exclusivity as TypeScript: a name declared by
   // two wildcard sources is refused, not guessed.

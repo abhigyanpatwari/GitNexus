@@ -1389,6 +1389,18 @@ export interface ScopeResolver {
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
+   * Can a top-level declaration in this file replace a global object in
+   * another file? Property dispatch checks locally visible bindings first.
+   * Use captured facts and the result of `loadResolutionConfig` so the same
+   * decision works for disk-backed copies. Without a hook, any top-level
+   * declaration conservatively keeps the receiver eligible for dispatch.
+   */
+  readonly topLevelDeclarationsAreProgramGlobal?: (
+    file: ParsedFile,
+    resolutionConfig: unknown,
+  ) => boolean;
+
+  /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
    *
    * The fallback picks a callable because its SIMPLE NAME is unique in the

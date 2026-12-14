@@ -67,6 +67,7 @@ import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
+  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { loadNodeWorkspacePackages } from '../typescript/workspace-packages.js';
@@ -132,6 +133,10 @@ const vueScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => typescriptArityCompatibility(def, callsite),
 
   buildMro: typescriptScopeResolver.buildMro,
+
+  // The TS/JS files of this pass and an SFC `<script>` (always a module) go
+  // through the same classification, with this pass's tsconfigs and packages.
+  topLevelDeclarationsAreProgramGlobal,
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
