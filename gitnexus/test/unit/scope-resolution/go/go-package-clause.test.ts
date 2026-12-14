@@ -161,7 +161,11 @@ describe('Go type capture anchoring (#2837)', () => {
     expect(defs.map((d) => d.startIndex)).toEqual(classScopes(src).map((s) => s.startIndex));
   });
 
-  it('emits no class scope for an alias or a named non-struct type', () => {
-    expect(classScopes('package p\ntype Alias = Other\ntype Named int\n')).toHaveLength(0);
+  it('gives defined types their own method scope and keeps aliases on their target', () => {
+    const src = 'package p\ntype Named int\ntype Alias = Named\ntype Values []Named\n';
+    const scopes = classScopes(src);
+    expect(scopes.map((s) => s.childForFieldName('name')?.text)).toEqual(['Named', 'Values']);
+    const definitions = nodesNamed(src, getGoScopeQuery(), 'declaration.class');
+    expect(definitions.map((d) => d.startIndex)).toEqual(scopes.map((s) => s.startIndex));
   });
 });

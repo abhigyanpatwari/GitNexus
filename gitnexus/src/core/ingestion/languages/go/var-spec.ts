@@ -11,6 +11,8 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { goCallResultType, type GoExpressionTypeContext } from './expression-types.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
+import { goInitializerValues } from './initializer-values.js';
+import type { GoNamedRangeTypes } from './named-range-types.js';
 import { canonicalGoTypeSpelling, normalizeGoTypeName } from './interpret.js';
 import { goMultiResultCall, goVarInitializers } from './type-binding.js';
 
@@ -75,18 +77,32 @@ function bindResultSlot(
 /** Install lexically known results in source order so a subsequent range can
  * use them. A function-valued parameter can supply the signature even when its
  * target is chosen by its caller. Other call sites use the selected-call join. */
-export function bindGoVarResults(spec: SyntaxNode, context: GoExpressionTypeContext): void {
+export function bindGoVarResults(
+  spec: SyntaxNode,
+  context: GoExpressionTypeContext,
+  namedTypes: GoNamedRangeTypes,
+): void {
   const initializers = goVarInitializers(spec);
-  const call = goMultiResultCall(spec, initializers);
-  if (call === undefined) return;
   const scope = context.scopeOf(spec);
   if (scope === undefined) return;
+  const position = { startLine: spec.endPosition.row + 1, startCol: spec.endPosition.column };
+  const call = spec.type === 'var_spec' ? goMultiResultCall(spec, initializers) : undefined;
+  if (call === undefined) {
+    for (const [name, binding] of goInitializerValues(
+      spec,
+      initializers,
+      scope,
+      context,
+      namedTypes,
+    ))
+      bindResultSlot(scope, name, position, binding);
+    return;
+  }
   const returned = goCallResultType(call, scope.id, context);
   if (returned === undefined) return;
   const slots = resultSlots(returned.declaredSpelling ?? returned.rawName);
   if (slots.length !== initializers.names.length) return;
   const bindingRange = syntheticCapture('', call, '').range;
-  const position = { startLine: spec.endPosition.row + 1, startCol: spec.endPosition.column };
   for (const [index, name] of initializers.names.entries()) {
     const spelling = slots[index];
     if (name.text === '_' || spelling === undefined) continue;

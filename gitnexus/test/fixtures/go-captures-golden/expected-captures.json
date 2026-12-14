@@ -319,6 +319,10 @@
     "captureGroups": 74,
     "digest": "e5014e9e96e4aa73ccd8196900d6379566ed605876df715ee091fa773c1bf11a"
   },
+  "go-named-range/namesake/main.go": {
+    "captureGroups": 31,
+    "digest": "622c12dd23d173defb8646e420351ff8751398f254f02c8943398b9708bd1733"
+  },
   "go-named-range/valid/main.go": {
     "captureGroups": 155,
     "digest": "5ec31e1a2edb35228cf848055ee5ca1892aff4a09266fc6865f43b1dc728a3a8"
@@ -451,6 +455,30 @@
     "captureGroups": 11,
     "digest": "1cfdf63e480498cb6f79bf7450a8744ef446d50b69155d7b613040b764c5a995"
   },
+  "go-range-assignment/invalid/main.go": {
+    "captureGroups": 40,
+    "digest": "f08e36cad312f8af4428d5d9a240852e3ca5280dab1500060e95165aab6a444a"
+  },
+  "go-range-assignment/main.go": {
+    "captureGroups": 145,
+    "digest": "d028465c8c717008e6e29e74e23c77fc6713c7b6f40364b705f478cfa0d74b23"
+  },
+  "go-range-iterator/invalid/main.go": {
+    "captureGroups": 59,
+    "digest": "5b4bbd9026052063deb29693557baec3e690774244e887caa4abb8d51107a1b1"
+  },
+  "go-range-iterator/namesake/main.go": {
+    "captureGroups": 28,
+    "digest": "62d51ac6c108a90b3c49e1ffa2a30724ca16380fe7cc10122a36c98a3d07f94a"
+  },
+  "go-range-iterator/scalar/main.go": {
+    "captureGroups": 23,
+    "digest": "8f32eb9b070642d5f778b69f37d5de978a5b294bad12ba64cd8cca5a238c9e4d"
+  },
+  "go-range-iterator/valid/main.go": {
+    "captureGroups": 80,
+    "digest": "281e0ec8ea54e60da52e9b42b19a3d97f513ef915f9308a3a02861ba64f4e6fe"
+  },
   "go-range-producer/main.go": {
     "captureGroups": 205,
     "digest": "9de41a9c1dbed40fab7d0124570758775f738c86a9c9f165f88b0d338c272406"
@@ -518,6 +546,18 @@
   "go-same-package-factory/user.go": {
     "captureGroups": 8,
     "digest": "96208d52047f9e72853919baa3ba1aa9a9efa79e53b8aeca1085fe1d27dc48eb"
+  },
+  "go-select-receive/invalid/main.go": {
+    "captureGroups": 63,
+    "digest": "1417dec45de9f1dfbe0e696bc84439e653d1a50942097dd37cacaaae4412c7b3"
+  },
+  "go-select-receive/main.go": {
+    "captureGroups": 209,
+    "digest": "06cf4a80c59df2ef026c517695ae47648da46e7a188590e772b83ff9d6283618"
+  },
+  "go-select-receive/namesake/main.go": {
+    "captureGroups": 45,
+    "digest": "de8c7c687e6cc46f76c179d27a690cf5679bc2377cb340640209324e2f3664b0"
   },
   "go-split-method-owner/main.go": {
     "captureGroups": 9,

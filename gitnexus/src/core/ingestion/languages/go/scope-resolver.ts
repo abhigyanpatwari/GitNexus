@@ -13,6 +13,7 @@ import {
 } from './index.js';
 import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
+import { goRangeAssignmentOwner } from './range-assignment.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
 import { goCallResultElementType, goVarResultNeedsSelection } from './var-spec.js';
 import { goMapValueType, goQualifiedTypeLookupSpelling } from './interpret.js';
@@ -69,6 +70,7 @@ export const goScopeResolver: ScopeResolver = {
   // return type, so `models.User` and `api.User` both arrive as `User`. This
   // recovers `models.User` from the written spelling for receiver typing.
   qualifiedTypeLookupSpelling: goQualifiedTypeLookupSpelling,
+  selectReceiverTypeOwner: goRangeAssignmentOwner,
 
   // The subscript counterpart of the stripper above, and the reason the two are
   // separate hooks: `*` is safe to strip at any class lookup, `[]` / `map[K]`

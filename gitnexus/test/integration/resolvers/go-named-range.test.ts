@@ -11,17 +11,18 @@ describe('Go ranges over declared collection types', () => {
   }, 60_000);
 
   it.each([
-    ['badSlice', 13],
-    ['badArray', 18],
-    ['badString', 23],
-    ['badRune', 28],
-  ])('refuses the compiler-rejected Count selector in %s', (caller, line) => {
+    ['badSlice', 13, 'Count'],
+    ['badArray', 18, 'Count'],
+    ['badString', 23, 'Count'],
+    ['badRune', 28, 'Count'],
+    ['badInteger', 38, 'Tick'],
+  ] as const)('refuses the compiler-rejected selector in %s', (caller, line, member) => {
     const id = `Function:invalid/main.go:${caller}`;
     expect(result.graph.getNode(id)).toBeDefined();
     for (const kind of ['CALLS', 'ACCESSES']) {
       expect(
         getRelationships(result, kind).filter(
-          (edge) => edge.rel.sourceId === id && edge.target === 'Count',
+          (edge) => edge.rel.sourceId === id && edge.target === member,
         ),
       ).toEqual([]);
     }
@@ -33,7 +34,8 @@ describe('Go ranges over declared collection types', () => {
           reason: 'receiver-type-unresolved',
           declineDetail: 'untyped-binder',
           filePath: 'invalid/main.go',
-          name: 'Count',
+          name: member,
+          candidateIds: [],
           range: expect.objectContaining({ startLine: line }),
         }),
       );
@@ -57,13 +59,13 @@ describe('Go ranges over declared collection types', () => {
     );
   });
 
-  it('keeps the built-in integer separate from a named integer method receiver', () => {
-    for (const kind of ['CALLS', 'ACCESSES']) {
-      expect(
-        getRelationships(result, kind).filter(
-          (edge) => edge.source === 'badInteger' && edge.target === 'Tick',
-        ),
-      ).toEqual([]);
-    }
-  });
+  it.each(['namesake', 'aliasOfNamesake'])(
+    'retains a user-defined integer and its Tick method in %s',
+    (caller) => {
+      const targets = getRelationships(result, 'CALLS').filter((edge) => edge.source === caller);
+      expect(targets.map((edge) => edge.rel.targetId)).toEqual([
+        'Method:namesake/main.go:int.Tick#0',
+      ]);
+    },
+  );
 });

@@ -160,23 +160,26 @@ func main() {
     expect(selves[0]!['@type-binding.type']?.text).toBe('*User');
   });
 
-  it('does not drop a var-form type assertion binding', () => {
-    // `var x int = e.(T)` anchors on a var_declaration, not a short_var_declaration,
-    // so isRawMultiAssignTypeBinding must NOT filter it (old findNodeAtRange path
-    // returned null -> false; the new anchor.type guard reproduces that).
+  it('infers a var binding from a type assertion only when the type is omitted', () => {
     const src = `
 package main
 
 func main() {
-  var x int = any(1).(int)
-  _ = x
+  var x = any(1).(int)
+  var y any = any(1).(int)
+  _, _ = x, y
 }
 `;
-    const assertion = emitGoScopeCaptures(src, 'main.go').find(
-      (m) => m['@type-binding.assertion'] !== undefined,
+    const bindings = emitGoScopeCaptures(src, 'main.go').filter(
+      (m) => m['@type-binding.name'] !== undefined,
     );
-    expect(assertion).toBeDefined();
-    expect(assertion!['@type-binding.name']?.text).toBe('x');
+    expect(bindings).toHaveLength(2);
+    const inferred = bindings.find((m) => m['@type-binding.name']?.text === 'x');
+    expect(inferred?.['@type-binding.assertion']).toBeDefined();
+    expect(inferred?.['@type-binding.type']?.text).toBe('int');
+    const declared = bindings.find((m) => m['@type-binding.name']?.text === 'y');
+    expect(declared?.['@type-binding.assignment']).toBeDefined();
+    expect(declared?.['@type-binding.type']?.text).toBe('any');
   });
 
   it('does not drop a var-form call-return binding', () => {

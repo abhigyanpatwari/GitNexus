@@ -4,6 +4,7 @@ import { hasExplicitNameClaim, lookupNameClaim } from '../../scope-resolution/sc
 import { goSelectedCallForResult, type GoExpressionTypeContext } from './expression-types.js';
 import { goIteratorSignatureAt, goIteratorYieldTypes } from './range-iterator.js';
 import { GoGenericRangeResults } from './generic-range-result.js';
+import type { GoInitializerType } from './initializer-values.js';
 import { GO_RANGE_INTEGERS, isGoPredeclaredScalar } from './basic-types.js';
 import { canonicalGoTypeSpelling, normalizeGoReturnType } from './interpret.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -250,6 +251,21 @@ export class GoNamedRangeTypes {
     };
   }
 
+  /** Apply the selected callable's type arguments before any element projection.
+   * A variable declaration needs the result itself, including its method set. */
+  instantiateCallResult(
+    binding: GoInitializerType,
+    current: GoExpressionTypeContext,
+  ): GoRangeType | undefined {
+    if (binding.openGoResult) return undefined;
+    const call = goSelectedCallForResult(binding);
+    return call
+      ? this.callResults.resolve(call, binding, current, this.contextFor, (argument) =>
+          this.concreteArgument(argument, current),
+        )
+      : binding;
+  }
+
   /** The structural type of the range expression. A missing declaration
    * supplies no evidence for the types of its iteration variables. */
   resolve(
@@ -257,12 +273,7 @@ export class GoNamedRangeTypes {
     spelling: string,
     current: GoExpressionTypeContext,
   ): GoRangeType | undefined {
-    const call = goSelectedCallForResult(binding);
-    const ref: GoRangeType | undefined = call
-      ? this.callResults.resolve(call, binding, current, this.contextFor, (argument) =>
-          this.concreteArgument(argument, current),
-        )
-      : binding;
+    const ref = this.instantiateCallResult(binding, current);
     if (!ref) return undefined;
     if (ref !== binding) spelling = ref.declaredSpelling ?? ref.rawName;
     if (RANGE_CONTAINER.test(spelling)) return ref;

@@ -1,4 +1,11 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  moduleScopeIdOf,
+  resolveClassBindingForName,
+} from '../../scope-resolution/scope/walkers.js';
+import { goIsNamespaceMemberVisible } from './namespace-member-visibility.js';
+import type { GoInitializerType } from './initializer-values.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goLiteralEnd, isGoLiteralDelimiter } from './type-literals.js';
 
@@ -60,9 +67,6 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     normalizedType = normalizeGoTypeName(type);
   } else if (captures['@type-binding.field'] !== undefined) {
     source = 'assignment-inferred';
-    normalizedType = normalizeGoTypeName(type);
-  } else if (captures['@type-binding.range'] !== undefined) {
-    source = 'constructor-inferred';
     normalizedType = normalizeGoTypeName(type);
   } else if (captures['@type-binding.index'] !== undefined) {
     source = 'constructor-inferred';
@@ -346,25 +350,49 @@ export function isGoUnnamedContainerType(spelling: string): boolean {
   return GO_UNNAMED_CONTAINER_TYPE.test(spelling);
 }
 
+function qualifiedStructPointer(
+  ref: TypeRef,
+  spelling: string,
+  scopes: ScopeResolutionIndexes,
+): string | null {
+  const declaration = moduleScopeIdOf(ref.declaredAtScope, scopes) ?? ref.declaredAtScope;
+  const owner = resolveClassBindingForName(declaration, spelling, scopes, undefined, {
+    position: ref.lookupPosition,
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+    namespaceMemberVisible: (member) => goIsNamespaceMemberVisible({ member }),
+  });
+  // A single pointer to a struct shares its methods. A pointer to an interface
+  // has an empty method set and the projected expression must stay unresolved.
+  return owner?.type === 'Struct' ? spelling : null;
+}
+
 /** Refuse an unnamed container as a method owner, or recover the qualified
  * name that capture normalization removed from a named receiver type. */
-export function goQualifiedTypeLookupSpelling(typeRef: TypeRef): string | null | undefined {
+export function goQualifiedTypeLookupSpelling(
+  typeRef: GoInitializerType,
+  scopes?: ScopeResolutionIndexes,
+): string | null | undefined {
   const written = typeRef.declaredSpelling;
+  if (typeRef.openGoResult) return null;
   if (isGoUnnamedContainerType(written ?? typeRef.rawName)) return null;
   // No `.` in the written type means no qualifier to recover; most bindings
   // take this exit before any wrapper stripping.
-  if (written === undefined || !written.includes('.') || typeRef.rawName.includes('.')) {
-    return undefined;
-  }
+  if (written === undefined || !written.includes('.')) return undefined;
   // `func() *models.User` leaves `*models.User` after the return is unwrapped.
   const qualified = stripGoOuterTypePrefixes(normalizeGoReturnType(written));
   // The spelling must name `rawName` itself, only qualified: that is the cut
   // `normalizeGoTypeName` made. A binding whose type a chain step replaced
   // (`u *models.User` landing on a package-level `User *auth.Principal`) keeps
   // its own spelling but not its own `rawName`, and must not borrow either.
-  return GO_QUALIFIED_TYPE_NAME_RE.test(qualified) && qualified.endsWith(`.${typeRef.rawName}`)
-    ? qualified
-    : undefined;
+  if (!GO_QUALIFIED_TYPE_NAME_RE.test(qualified)) return undefined;
+  // A subscript keeps its element's written pointer spelling as the raw name.
+  // Removing that pointer still requires lookup in the declared import.
+  if (written === typeRef.rawName && written.startsWith('*')) {
+    if (written !== `*${qualified}` || !scopes) return null;
+    return qualifiedStructPointer(typeRef, qualified, scopes);
+  }
+  return qualified.endsWith(`.${typeRef.rawName}`) ? qualified : undefined;
 }
 
 function stripGoOuterTypePrefixes(text: string): string {

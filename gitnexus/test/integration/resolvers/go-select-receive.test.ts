@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../../tools/compiler-conformance/compare.mjs';
 import { FIXTURES, getRelationships, type PipelineResult, runPipelineFromRepo } from './helpers.js';
 
 describe('Go select receive declarations', () => {
@@ -16,7 +17,7 @@ describe('Go select receive declarations', () => {
     return getRelationships(result, 'CALLS')
       .filter((edge) => edge.rel.sourceId === source && edge.target === member)
       .map((edge) => edge.rel.targetId)
-      .sort();
+      .sort(compareCodeUnits);
   }
 
   it.each([
@@ -60,7 +61,7 @@ describe('Go select receive declarations', () => {
             (edge) =>
               edge.rel.sourceId === `Function:${file}:${caller}` &&
               edge.target === member &&
-              edge.rel.id.includes(`:${line}:`),
+              edge.rel.id.split(':').at(-4) === String(line),
           ),
         ).toBe(false);
       }

@@ -13,11 +13,12 @@ export interface GoVarInitializers {
 }
 
 export function goVarInitializers(spec: SyntaxNode): GoVarInitializers {
+  const short = spec.type === 'short_var_declaration';
+  const expressions = (field: string) =>
+    spec.childForFieldName(field)?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
   return {
-    names: spec.childrenForFieldName('name'),
-    values:
-      spec.childForFieldName('value')?.namedChildren.filter((child) => child.type !== 'comment') ??
-      [],
+    names: short ? expressions('left') : spec.childrenForFieldName('name'),
+    values: expressions(short ? 'right' : 'value'),
   };
 }
 
@@ -314,7 +315,8 @@ function synthesizeVariadicParameterBindings(rootNode: SyntaxNode, out: CaptureM
 }
 
 function synthesizeElementAccessBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
-  // Build a map of variable → element type from make/new/range.
+  // Index expressions on values from make/new. Range iteration uses the
+  // selected collection and the loop body's own scope in range-binding.ts.
   const varElementType = new Map<string, string>();
 
   for (const node of rootNode.descendantsOfType('short_var_declaration')) {
@@ -356,50 +358,6 @@ function synthesizeElementAccessBindings(rootNode: SyntaxNode, out: CaptureMatch
       }
       if (typeName !== undefined && lhsIds.length > 0) {
         varElementType.set(lhsIds[0]!.text, typeName);
-      }
-    }
-  }
-
-  // Handle for-range: for _, user = range GetUsers() / range slice / range map
-  for (const rangeClause of rootNode.descendantsOfType('range_clause')) {
-    // `for k, v := range xs` declares its variables for the loop body only.
-    // `populateGoRangeBindings` types them there; a fact from here would land
-    // on the loop's own scope, which also covers the range expression,
-    // evaluated before the variables exist (#4483).
-    if (rangeClause.children.some((c) => c.type === ':=')) continue;
-    const right = rangeClause.childForFieldName('right');
-    if (right === null || right.namedChildren.length === 0) continue;
-    const left = rangeClause.childForFieldName('left');
-    if (left === null) continue;
-
-    // The right side IS the range expression (call_expression, identifier, etc.)
-    const rangeExpr = right;
-
-    let elemType: string | undefined;
-    // Call expression: range GetUsers()
-    if (rangeExpr.type === 'call_expression') {
-      const fn = rangeExpr.childForFieldName('function');
-      if (fn !== null) {
-        elemType = fn.text;
-      }
-    }
-    // Identifier: range userMap / range users
-    if (rangeExpr.type === 'identifier' || rangeExpr.type === 'selector_expression') {
-      const existing = varElementType.get(rangeExpr.text);
-      if (existing !== undefined) elemType = existing;
-    }
-
-    if (elemType === undefined) continue;
-
-    // Capture the loop variable (skip blank_identifier like _)
-    for (const child of left.namedChildren) {
-      if (child.type === 'identifier') {
-        // Create a typeBinding: loopVar → elemType
-        out.push({
-          '@type-binding.range': syntheticCapture('@type-binding.range', rangeClause, child.text),
-          '@type-binding.name': syntheticCapture('@type-binding.name', child, child.text),
-          '@type-binding.type': syntheticCapture('@type-binding.type', rangeExpr, elemType),
-        });
       }
     }
   }

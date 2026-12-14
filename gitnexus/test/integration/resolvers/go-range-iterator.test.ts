@@ -24,7 +24,7 @@ describe('Go iteration over a yield function', () => {
       (edge) =>
         edge.type === 'CALLS' &&
         edge.sourceId === `Function:${pkg}/main.go:${caller}` &&
-        edge.id.includes(`:${line}:`),
+        edge.id.split(':').at(-4) === String(line),
     );
     expect(calls.map((edge) => edge.targetId)).toEqual([`Method:${pkg}/main.go:${owner}.Visit#0`]);
   });
@@ -39,7 +39,7 @@ describe('Go iteration over a yield function', () => {
     const edges = [...result.graph.iterRelationships()].filter(
       (edge) =>
         edge.sourceId.startsWith(`Function:${pkg}/main.go:`) &&
-        edge.id.includes(`:${line}:`) &&
+        edge.id.split(':').at(-4) === String(line) &&
         edge.targetId.endsWith('.Visit#0'),
     );
     expect(edges).toEqual([]);

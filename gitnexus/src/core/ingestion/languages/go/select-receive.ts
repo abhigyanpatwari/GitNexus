@@ -15,14 +15,12 @@ export function goSelectReceiveStatement(body: SyntaxNode): SyntaxNode | undefin
   return receive;
 }
 
-function receivedElement(
-  receive: SyntaxNode,
+export function receivedElement(
+  right: SyntaxNode,
   header: Scope,
   context: GoExpressionTypeContext,
   namedTypes: GoNamedRangeTypes,
 ): TypeRef | undefined {
-  const right = receive.childForFieldName('right');
-  if (!right) return undefined;
   const unary = unwrapTransparentReceiver(right);
   if (unary.childForFieldName('operator')?.type !== '<-') return undefined;
   const operand = unary.childForFieldName('operand');
@@ -54,6 +52,7 @@ export function bindGoSelectReceive(
   (scope as { lexicalNames?: ReadonlySet<string> }).lexicalNames = claims;
   const first = names[0];
   if (first?.type !== 'identifier' || first.text === '_') return;
-  const element = receivedElement(receive, header, context, namedTypes);
+  const right = receive.childForFieldName('right');
+  const element = right && receivedElement(right, header, context, namedTypes);
   if (element) (scope.typeBindings as Map<string, TypeRef>).set(first.text, element);
 }

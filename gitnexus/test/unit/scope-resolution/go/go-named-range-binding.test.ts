@@ -43,13 +43,13 @@ function rangeFacts(fixture: string) {
 }
 
 describe('Go named range collection type facts', () => {
-  it('keeps index and rune binders separate from methods on the named collection', () => {
+  it('keeps predeclared integer, index and rune binders separate from named method owners', () => {
     expect(rangeFacts('invalid')).toEqual([
       [undefined],
       [undefined],
       [undefined],
       [undefined],
-      ['int'],
+      [undefined],
     ]);
   });
 

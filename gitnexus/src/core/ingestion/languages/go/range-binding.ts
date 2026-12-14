@@ -11,6 +11,8 @@ import {
 } from './expression-types.js';
 import { bindGoVarResults } from './var-spec.js';
 import { bindGoSelectReceive } from './select-receive.js';
+import { bindGoRangeAssignment } from './range-assignment.js';
+import { isGoPredeclaredScalar } from './basic-types.js';
 import { GO_RANGE_INTEGERS, GoNamedRangeTypes } from './named-range-types.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goMapTypeParts, normalizeGoTypeName } from './interpret.js';
@@ -98,9 +100,11 @@ export function populateGoRangeBindings(
     for (const node of file.context.root.descendantsOfType([
       'for_statement',
       'var_spec',
+      'short_var_declaration',
       'communication_case',
     ])) {
-      if (node.type === 'var_spec') bindGoVarResults(node, file.context);
+      if (node.type === 'var_spec' || node.type === 'short_var_declaration')
+        bindGoVarResults(node, file.context, namedTypes);
       else if (node.type === 'communication_case')
         bindGoSelectReceive(node, file.context, namedTypes);
       else bindRange(node, file, namedTypes);
@@ -112,8 +116,8 @@ export function populateGoRangeBindings(
 function bindRange(loop: SyntaxNode, file: RangeFile, namedTypes: GoNamedRangeTypes): void {
   const { scopes, module, context } = file;
   const clause = loop.namedChildren.find((node) => node.type === 'range_clause');
-  // Assignment reuses variables whose declared types already determine their methods.
-  if (!clause?.children.some((child) => child.type === ':=')) return;
+  if (!clause) return;
+  const declares = clause.children.some((child) => child.type === ':=');
   const left = clause.childForFieldName('left');
   const right = clause.childForFieldName('right');
   if (!left || !right) return;
@@ -135,7 +139,28 @@ function bindRange(loop: SyntaxNode, file: RangeFile, namedTypes: GoNamedRangeTy
   const names = left.namedChildren.filter((child) => child.type === 'identifier');
   const types =
     collection?.rangeVariables ??
-    (collection && original && rangeVariableTypes(collection, original));
+    (collection && original && rangeVariableTypes(collection, original, context.indexes));
+  if (!declares) {
+    if (!body || !bodyScope || !collection || !types) return;
+    const targets = left.namedChildren.filter((child) => child.type !== 'comment');
+    for (const [index, target] of targets.entries()) {
+      const type = types[index];
+      if (!type || target.type !== 'identifier' || target.text === '_') continue;
+      bindGoRangeAssignment(
+        target,
+        {
+          declaredAtScope: collection.declaredAtScope,
+          ...type,
+          source: 'assignment-inferred',
+        },
+        enclosing,
+        body,
+        bodyScope,
+        context,
+      );
+    }
+    return;
+  }
   const typed = new Set<string>();
   for (const [index, { text }] of names.entries()) {
     if (text === '_') continue;
@@ -173,7 +198,11 @@ type RangeVariableType = { readonly rawName: string; readonly declaredSpelling?:
  * `[]map[Key]Val`, `inner` is `map[Key]Val`, and `for k := range inner` binds
  * `Key`. Any other element keeps only its name, as before.
  */
-function rangeVariableTypes(collection: TypeRef, original: TypeRef): readonly RangeVariableType[] {
+function rangeVariableTypes(
+  collection: TypeRef,
+  original: TypeRef,
+  indexes: ScopeResolutionIndexes,
+): readonly RangeVariableType[] {
   const spelling = firstResultSpelling((collection.declaredSpelling ?? collection.rawName).trim());
   const value = rangeValueType(collection, spelling);
   const key = goMapTypeParts(spelling)?.key;
@@ -189,7 +218,9 @@ function rangeVariableTypes(collection: TypeRef, original: TypeRef): readonly Ra
   }
   if (spelling === 'string') return [null, null];
   if (/^(?:<-\s*)?chan\b/.test(spelling)) return [value];
-  return GO_RANGE_INTEGERS.has(spelling) ? [original] : [];
+  return GO_RANGE_INTEGERS.has(spelling) && !isGoPredeclaredScalar(original, indexes)
+    ? [original]
+    : [];
 }
 
 function rangeValueType(collection: TypeRef, spelling: string): RangeVariableType {
