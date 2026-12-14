@@ -39,7 +39,10 @@ describe('Go import decomposition', () => {
     ['"example.com/app/v2beta"', 'v2beta'],
     ['"gopkg.in/yaml.v3"', 'yaml'],
     ['yamlv3 "gopkg.in/yaml.v3"', 'yamlv3'],
-    ['"gopkg.in/yaml.v3beta"', 'yaml.v3beta'],
+    ['"gopkg.in/yaml.v3beta"', 'yaml'],
+    ['"github.com/nats-io/nats.go"', 'nats'],
+    ['"github.com/mattn/go-sqlite3"', 'sqlite3'],
+    ['"example.com/go-yaml/v2"', 'yaml'],
   ])('uses the same package qualifier for %s as route extraction', (spec, expected) => {
     const matches = parseThenSplit(`import ${spec}`);
     expect(matches[0]['@import.name']?.text).toBe(expected);
