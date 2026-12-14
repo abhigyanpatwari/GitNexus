@@ -26,9 +26,11 @@ function analyze(cwd, { root, files, names }) {
     selected,
     calls.filter((call) => call.id !== null),
   );
-  for (const { file, start, end, name, id } of calls) {
+  for (const { file, start, end, name, id, indexError } of calls) {
     if (id !== null) continue;
-    const error = file + ':' + start + ' UNDEFINED_METHOD';
+    const error = indexError
+      ? file + ':' + indexError + ' ARGUMENT_TYPE_NOT_ASSIGNABLE'
+      : file + ':' + start + ' UNDEFINED_METHOD';
     assert.ok(diagnostics.includes(error), 'No matching diagnostic for ' + name + ' at ' + error);
     report.sites.push({ file, start, end, name, status: 'rejected' });
   }

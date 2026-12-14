@@ -130,15 +130,19 @@ In [the C++ disagreement fixture](../../test/fixtures/compiler-conformance/cpp-c
 
 Use the standalone [Kotlin 2.2.21 compiler](https://github.com/JetBrains/kotlin/releases/tag/v2.2.21). The runner builds a temporary [K2 compiler plugin](kotlin/Reporter.kt) against its bundled compiler API. Each [project](kotlin/fixtures.json) is one compilation of all its `.kt` files. The reporter matches calls to declaration symbols before lowering and distinguishes overloads in both caller and callee positions. Invalid calls require a compiler diagnostic in the source range. The graph tests cover visibility across conventional JVM source sets, declaration shadowing and cache replay.
 
+The [overload fixture](../../test/fixtures/compiler-conformance/kotlin-overloads) includes a deprecated factory named `Box`. Kotlin warns on `Box()` and selects the overload for its return type. `Box(1)` constructs the class. Only compiler errors count toward rejected calls.
+
 ### Dart
 
 Install the [Dart SDK](https://dart.dev/get-dart/archive) and put `dart` on `PATH`. The runner copies the [reporter](dart/report.dart) and its package lock to a temporary directory, then runs `dart pub get --enforce-lockfile`. The first run needs access to pub.dev or a populated package cache. Each [project](dart/fixtures.json) uses self-contained libraries. The analyzer supplies the declaration behind each instantiated member. The comparison uses the invoked name's span, matching the provider's reference sites. Rejected invocations require a matching diagnostic code and location.
+
+The analyzer can still identify a method after rejecting the preceding list index. The reporter checks for an argument error on that exact index expression. The fixtures also cover a non-null assertion and a guarded index.
 
 ### Objective-C
 
 On Ubuntu, install `clang` and `libclang-dev` together and put the matching LLVM `bin` directory first on `PATH`. The [Clang visitor](objective-c/report.c) needs no Apple SDK. Each [project](objective-c/fixtures.json) has one `.m` or `.mm` translation unit plus any imported headers. List full selectors including colons. Clang supplies a unique symbol reference (USR) for each method. Each physical declaration is checked, while a declared method and its implementation share one graph endpoint.
 
-The [graph adapter](objective-c/graph.mjs) reads provider source bindings for each bracketed send and checks the pipeline's published `CALLS` pairs separately. Multiple sends can share a pair. A protocol receiver selects the protocol declaration. Dynamic dispatch, category collisions and candidate evidence are covered by the provider's resolution tests.
+The [graph adapter](objective-c/graph.mjs) reads provider source bindings for each bracketed send and checks the pipeline's published `CALLS` pairs separately. A named C function can send a message just as a method can. Multiple sends can share a pair. A protocol receiver selects the protocol declaration. Dynamic dispatch, category collisions and candidate evidence are covered by the provider's resolution tests.
 
 ## Java fixtures
 

@@ -20,6 +20,16 @@ class Repo {
 void argument(List<User> users) { users[0].save(); }
 void nullable(List<User?>? users) { users![0]!.save(); }
 void byIndex(List<User> users, int i) { users[i].save(); }
+void assertedIndex(List<User> users, int? key) { users[key!].save(); }
+void nullableIndex(List<User> users, int? key) { users[key].save(); }
+void nullableLocal(List<User> users, int? i) { int? key = i; users[key].save(); }
+void objectIndex(List<User> users, Object key) { users[key].save(); }
+void promoted(List<User> users, int? key) { if (key != null) users[key].save(); }
+void checkedLocal(List<User> users, int? i) { int? key = i; if (key != null) { users[key].save(); } }
+void inElse(List<User> users, int? key) { if (key != null) {} else { users[key].save(); } }
+void afterCheck(List<User> users, int? key) { if (key != null) {} users[key].save(); }
+void mutated(List<User> users, int? key) { if (key != null) { key = null; users[key].save(); } }
+void checkedString(List<User> users, String? key) { if (key != null) users[key].save(); }
 void local() { final List<User> users = []; users[0].save(); }
 void onReturn(Repo r) { r.fetch()[0].save(); }
 void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
@@ -53,6 +63,9 @@ describe('Dart typed postfix receivers', () => {
     'argument',
     'nullable',
     'byIndex',
+    'assertedIndex',
+    'promoted',
+    'checkedLocal',
     'local',
     'inField',
     'onReturn',
@@ -77,6 +90,13 @@ describe('Dart typed postfix receivers', () => {
     'badNull',
     'wrongType',
     'numericIndex',
+    'nullableIndex',
+    'nullableLocal',
+    'objectIndex',
+    'inElse',
+    'afterCheck',
+    'mutated',
+    'checkedString',
     'noIndex',
     'unknown',
     'wrongTypeArg',

@@ -30,6 +30,7 @@ import { markCompanionScope } from './companion-scopes.js';
 import {
   setKotlinOrdinaryGetters,
   setKotlinPackageFunctions,
+  setKotlinArgumentCalls,
   literalReceiverKey,
   setKotlinLiteralReceivers,
   setKotlinClassAnnotationFacts,
@@ -177,6 +178,7 @@ export function emitKotlinScopeCaptures(
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
   const packageFunctions: Record<string, 'internal' | 'public'> = {};
   const literalReceivers: Record<string, string> = {};
+  const argumentCalls: Record<string, string[]> = {};
   const springMemberCallNodeIds = new Set<number>();
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
@@ -558,7 +560,7 @@ export function emitKotlinScopeCaptures(
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
-          JSON.stringify(kotlinArgumentTypes(args)),
+          JSON.stringify(kotlinArgumentTypes(args, grouped[callTag]!.range, argumentCalls)),
         );
       }
     }
@@ -589,6 +591,7 @@ export function emitKotlinScopeCaptures(
   setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
   setKotlinPackageFunctions(filePath, packageFunctions);
   setKotlinLiteralReceivers(filePath, literalReceivers);
+  setKotlinArgumentCalls(filePath, argumentCalls);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);

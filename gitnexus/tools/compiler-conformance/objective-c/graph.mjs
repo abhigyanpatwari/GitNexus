@@ -46,21 +46,23 @@ function location(def) {
 }
 
 function methodLocations(graph, parsed, names) {
-  const methods = parsed.flatMap((file) => file.localDefs.filter((def) => def.type === 'Method'));
+  const methods = parsed.flatMap((file) =>
+    file.localDefs.filter((def) => def.type === 'Method' || def.type === 'Function'),
+  );
   const family = new Map(methods.map((def) => [def.nodeId, def.qualifiedName]));
   const canonical = new Map();
   const declarations = [];
   for (const node of graph.nodes) {
-    if (node.label !== 'Method') continue;
+    if (node.label !== 'Method' && node.label !== 'Function') continue;
     const { qualifiedName, name, filePath, startLine } = node.properties;
     const group = methods.filter((def) => def.qualifiedName === qualifiedName);
     const primary = group.filter(
       (def) => def.filePath === filePath && def.declarationRange.startLine === startLine + 1,
     );
     assert.equal(primary.length, 1, 'Missing or ambiguous source for ' + node.id);
-    assert.ok(!canonical.has(qualifiedName), 'Duplicate method ' + qualifiedName);
+    assert.ok(!canonical.has(qualifiedName), 'Duplicate callable ' + qualifiedName);
     canonical.set(qualifiedName, location(primary[0]));
-    if (names.has(name)) {
+    if (node.label === 'Method' && names.has(name)) {
       for (const def of group) declarations.push({ name, at: location(def) });
     }
   }
@@ -106,7 +108,7 @@ export async function objectiveCGraphReport(root, names, files) {
   for (const edge of graph.iterRelationshipsByType('CALLS')) {
     const caller = graph.getNode(edge.sourceId);
     const callee = graph.getNode(edge.targetId);
-    if (!names.has(callee.properties.name)) continue;
+    if (callee.label !== 'Method' || !names.has(callee.properties.name)) continue;
     edges.push({
       from: canonical.get(caller.properties.qualifiedName),
       to: canonical.get(callee.properties.qualifiedName),

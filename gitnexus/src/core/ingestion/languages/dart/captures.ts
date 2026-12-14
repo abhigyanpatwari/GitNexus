@@ -567,8 +567,9 @@ export function emitDartScopeCaptures(
         binders: scope.declared,
         assigned: assignedByScope.get(key!) ?? noWrites,
       });
-    emitVarTypeBinding(node, out, memo, treeLinks);
+    emitVarTypeBinding(node, out, memo, treeLinks, scope);
   }
+  emitGuardedIntegerBindings(lexicalScopes, assignedByScope, out);
   attachDartLexicalNames(lexicalScopes, out, treeLinks, staticBefore);
 
   out.push(
@@ -757,6 +758,7 @@ interface DartLexicalScope {
   readonly declared: Map<string, number>;
   /** A member's parameter bindings, published once `declared` is complete. */
   readonly parameterBindings: readonly CaptureMatch[];
+  nullableIntegerLocals?: Set<string>;
   /**
    * `member`: a declared function's scope, always emitted (Pass A).
    * `nested`: a closure or local function, and `block`: a statement that opens
@@ -1111,6 +1113,41 @@ function dartParameterRedeclared(cm: CaptureMatch, scope: DartLexicalScope): boo
   return name !== undefined && (scope.declared.get(name) ?? 0) > 1;
 }
 
+/** Narrow a single, unwritten int? only inside its non-null branch.
+ * dartBlockScopeCapture stops before the else, and nested declarations
+ * still shadow this binding. */
+function emitGuardedIntegerBindings(
+  scopes: DartLexicalScopes,
+  writes: ReadonlyMap<string, ReadonlySet<string>>,
+  out: CaptureMatch[],
+): void {
+  for (const { anchor, parent, names } of scopes.values()) {
+    if (!parent || anchor.type !== 'if_statement' || names.size) continue;
+    const test = anchor.firstNamedChild;
+    if (test?.type !== 'equality_expression' || test.namedChild(1)?.text !== '!=') continue;
+    const key = test.namedChild(0);
+    if (key?.type !== 'identifier' || test.namedChild(2)?.type !== 'null_literal') continue;
+    const owner = scopes.get(parent);
+    const name = key.text;
+    if (owner?.declared.get(name) !== 1 || writes.get(parent)?.has(name)) continue;
+    const nullable =
+      owner.nullableIntegerLocals?.has(name) ||
+      owner.parameterBindings.some(
+        (cm) =>
+          cm['@type-binding.name']?.text === name && cm['@type-binding.type']?.text === 'int?',
+      );
+    if (!nullable) continue;
+    out.push(
+      { '@scope.block': dartBlockScopeCapture(anchor) },
+      {
+        '@type-binding.annotation': nodeToCapture('@type-binding.annotation', key),
+        '@type-binding.name': nodeToCapture('@type-binding.name', key),
+        '@type-binding.type': syntheticCapture('@type-binding.type', key, 'int'),
+      },
+    );
+  }
+}
+
 /** Every node type `visitDartDeclaredName` reads a declared name from. */
 const DART_DECLARED_NAME_TYPES: ReadonlySet<string> = new Set([
   'initialized_variable_definition',
@@ -1276,6 +1313,7 @@ function extractFieldType(declNode: SyntaxNode): string | null {
         const args = c.nextNamedSibling;
         if (args?.type === 'type_arguments') return 'List' + args.text;
       }
+      if (c.text === 'int' && c.nextNamedSibling?.type === 'nullable_type') return 'int?';
       return c.text.replace(/\?+$/, '');
     }
   }
@@ -1896,6 +1934,7 @@ function emitVarTypeBinding(
   out: CaptureMatch[],
   memo: DartClassMemo,
   links: DartTreeLinks,
+  scope: DartLexicalScope | undefined,
 ): void {
   const nameNode = initVarDef.childForFieldName('name');
   // A local named `_` declares nothing (Dart 3.7 wildcard variables), so its
@@ -1904,7 +1943,11 @@ function emitVarTypeBinding(
   // `static_final_declaration`, never `initialized_variable_definition`.
   if (nameNode === null || (nameNode.text === '_' && dartUsesWildcardVariables(initVarDef))) return;
   const annotation = extractFieldType(initVarDef);
-  if (annotation?.startsWith('List<')) {
+  if (annotation?.startsWith('List<') || annotation === 'int?') {
+    if (annotation === 'int?' && scope) {
+      scope.nullableIntegerLocals ??= new Set();
+      scope.nullableIntegerLocals.add(nameNode.text);
+    }
     out.push({
       '@type-binding.annotation': nodeToCapture('@type-binding.annotation', initVarDef),
       '@type-binding.name': nodeToCapture('@type-binding.name', nameNode),

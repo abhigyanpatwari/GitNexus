@@ -7,9 +7,9 @@
   },
   {
     "project": "kotlin-overloads",
-    "families": ["choose", "helper", "intPath", "longPath", "emit", "split"],
-    "sites": 18,
-    "edges": 14
+    "families": ["choose", "helper", "intPath", "longPath", "emit", "split", "route"],
+    "sites": 22,
+    "edges": 18
   },
   {
     "project": "kotlin-rejected",

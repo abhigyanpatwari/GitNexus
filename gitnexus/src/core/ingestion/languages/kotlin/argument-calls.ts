@@ -1,0 +1,83 @@
+import type { BindingRef, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
+import { kotlinArityCompatibility } from './arity.js';
+import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
+
+// Box() and Box(1) may select a factory and a constructor respectively.
+// The package's functions are visible only after sibling and import binding.
+export function kotlinFactoryOrConstructor(
+  bindings: readonly BindingRef[],
+  call: ReferenceSite,
+): SymbolDefinition | undefined {
+  const classes = bindings.filter(({ def }) => def.type === 'Class');
+  const functions = bindings.filter(
+    ({ def }) =>
+      (def.type === 'Function' || def.type === 'Method') &&
+      kotlinArityCompatibility(def, call) !== 'incompatible',
+  );
+  if (!functions.length) return classes.length === 1 ? classes[0].def : undefined;
+  if (functions.length !== 1) return;
+  const fn = functions[0].def;
+  // Without constructor signatures, an argument-taking factory can compete
+  // with a same-arity constructor. Do not guess which overload won.
+  if (classes.length && fn.parameterCount !== 0) return;
+  return fn;
+}
+
+function argumentCallType(call: ReferenceSite, scopes: ScopeResolutionIndexes): string {
+  const claim = lookupNameClaim(call.inScope, call.name, scopes, {
+    position: call.atRange,
+    purpose: 'value',
+    callee: true,
+  });
+  if (claim.status !== 'resolved') return '';
+  const def = kotlinFactoryOrConstructor(claim.bindings, call);
+  if (!def) return '';
+  if (def.type === 'Class') return call.name;
+  return factoryReturnType(def, scopes);
+}
+
+function factoryReturnType(def: SymbolDefinition, scopes: ScopeResolutionIndexes): string {
+  const module = scopes.moduleScopes.get(def.filePath);
+  const name = def.qualifiedName;
+  const result = module && name && scopes.scopeTree.getScope(module)?.typeBindings.get(name);
+  if (!result || result.source !== 'return-annotation' || result.declaredSpelling) return '';
+  // An overload with the same name can own the binding in this scope.
+  if (
+    result.bindingRange.startLine !== def.declarationRange?.startLine ||
+    result.bindingRange.startCol !== def.declarationRange.startCol
+  )
+    return '';
+  return result.rawName === 'Int' ? 'kotlin.Int' : result.rawName;
+}
+
+export const resolveKotlinArgumentCalls: NonNullable<
+  ScopeResolver['resolveDependentReferences']
+> = (files, scopes) => {
+  const replacements = new Map<string, readonly ReferenceSite[]>();
+  for (const file of files) {
+    const data = file.captureSideChannel as KotlinCaptureSideChannel | undefined;
+    const sources = data?.argumentCalls;
+    if (!sources) continue;
+    const calls = new Map<string, ReferenceSite>();
+    for (const site of file.referenceSites) {
+      if (site.kind === 'call' && site.callForm === 'free')
+        calls.set(sourceRangeKey(site.atRange), site);
+    }
+    const sites = file.referenceSites.map((site) => {
+      if (!site.argumentTypes?.length) return site;
+      const inputs = sources[sourceRangeKey(site.atRange)];
+      if (!inputs) return site;
+      const argumentTypes = site.argumentTypes.map((type, index) => {
+        const inner = calls.get(inputs[index]);
+        return inner ? argumentCallType(inner, scopes) : type;
+      });
+      return { ...site, argumentTypes };
+    });
+    replacements.set(file.filePath, sites);
+  }
+  return replacements;
+};

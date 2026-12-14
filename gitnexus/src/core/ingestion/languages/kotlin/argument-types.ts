@@ -4,7 +4,7 @@
  * Spellings match the parameter side (`extractSimpleTypeName` of the declared
  * type), and `''` marks a type that is unknown. An argument is typed only when
  * its declared type cannot make a different overload apply:
- *   - literals, and `Name(...)` constructor calls;
+ *   - literals, and calls identified after workspace bindings are available;
  *   - identifiers naming a parameter or local declared with a plain,
  *     non-null, non-generic type, or initialized from a literal or a
  *     constructor call.
@@ -13,22 +13,37 @@
  * with `as` may be smart-cast to a subtype that a more specific overload takes.
  */
 
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { Range } from 'gitnexus-shared';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { simpleValue } from './index-values.js';
 
+type ArgumentType = string | { readonly call: string };
+
 /** Argument types for a call's `value_argument` and trailing lambda nodes. */
-export function kotlinArgumentTypes(args: readonly SyntaxNode[]): string[] {
+export function kotlinArgumentTypes(
+  args: readonly SyntaxNode[],
+  range: Range,
+  calls: Record<string, string[]>,
+): string[] {
   // A named argument binds by name and a spread (`*xs`) fills several
   // parameters, so no argument's slot is known.
   if (args.some(bindsOutOfSlot)) return args.map(() => '');
-  return args.map(argumentType);
+  return args.map((arg, index) => {
+    const type = argumentType(arg);
+    if (typeof type === 'string') return type;
+    // A call may also initialize a local used here. Keep its original scope
+    // and position by referencing the inner call site, never its spelling.
+    const sources = (calls[sourceRangeKey(range)] ??= args.map(() => ''));
+    sources[index] = type.call;
+    return '';
+  });
 }
 
 function bindsOutOfSlot(arg: SyntaxNode): boolean {
   return arg.children.some((child) => !child.isNamed && (child.type === '=' || child.type === '*'));
 }
 
-function argumentType(arg: SyntaxNode): string {
+function argumentType(arg: SyntaxNode): ArgumentType {
   if (arg.type !== 'value_argument') return '';
   const value = arg.namedChild(0);
   if (value === null) return '';
@@ -36,10 +51,11 @@ function argumentType(arg: SyntaxNode): string {
   return expressionType(value);
 }
 
-function expressionType(value: SyntaxNode): string {
+function expressionType(value: SyntaxNode): ArgumentType {
   if (value.type !== 'call_expression') return simpleValue(value) ?? '';
   const callee = value.namedChild(0);
-  return callee?.type === 'simple_identifier' && isUppercaseName(callee.text) ? callee.text : '';
+  if (callee?.type !== 'simple_identifier' || !isUppercaseName(callee.text)) return '';
+  return { call: sourceRangeKey(syntheticCapture('@reference.call.free', value, '').range) };
 }
 
 export function isUppercaseName(text: string): boolean {
@@ -81,7 +97,7 @@ const STOP_TYPES: ReadonlySet<string> = new Set([
  * names, walking outward through enclosing scopes. Stops at the enclosing
  * class or file: properties can be overridden or reassigned from elsewhere.
  */
-function declaredIdentifierType(identifier: SyntaxNode): string {
+function declaredIdentifierType(identifier: SyntaxNode): ArgumentType {
   const name = identifier.text;
   if (name === 'it') return '';
   let child: SyntaxNode = identifier;
@@ -103,7 +119,7 @@ function declaredIn(
   use: SyntaxNode,
   name: string,
   at: number,
-): string | undefined {
+): ArgumentType | undefined {
   switch (node.type) {
     case 'function_declaration':
     case 'anonymous_function':
@@ -139,7 +155,7 @@ function loopVariableType(loop: SyntaxNode, name: string): string | undefined {
     : undefined;
 }
 
-function whenSubjectType(expression: SyntaxNode, name: string): string | undefined {
+function whenSubjectType(expression: SyntaxNode, name: string): ArgumentType | undefined {
   const subject = expression.namedChildren.find((c) => c?.type === 'when_subject');
   const variable = subject?.namedChildren.find((c) => c?.type === 'variable_declaration');
   if (!subject || !variable || variableName(variable) !== name) return undefined;
@@ -198,7 +214,7 @@ function componentNames(pattern: SyntaxNode): string[] {
 interface BlockLocal {
   /** Offset where the declaration ends; the local is visible after it. */
   readonly end: number;
-  readonly type: string;
+  readonly type: ArgumentType;
 }
 
 type TreeCache<T> = WeakMap<object, Map<number, T>>;
@@ -240,7 +256,7 @@ function blockLocals(block: SyntaxNode): ReadonlyMap<string, BlockLocal> {
   });
 }
 
-function localType(statement: SyntaxNode, variable: SyntaxNode): string {
+function localType(statement: SyntaxNode, variable: SyntaxNode): ArgumentType {
   const declared = typeChild(variable);
   if (declared !== undefined) return variableTypeSpelling(declared);
   // `val b = ListB()` / `val s = "x"`; anything else needs inference.

@@ -238,6 +238,23 @@ describe('Kotlin arguments for overload selection', () => {
     ).toEqual([['Long', 'Float', 'Long', 'Long', 'Double', 'Int']]);
   });
 
+  it('defers uppercase calls and their inferred locals until package functions are visible', () => {
+    expect(argumentTypes('fun test() { val x = Box(); pick(Box(1), x, 2) }')).toEqual([
+      ['', '', 'Int'],
+    ]);
+  });
+
+  it('clears deferred argument calls when replaying an older Kotlin capture', () => {
+    const filePath = 'factory.kt';
+    emitKotlinScopeCaptures('fun use() = sink.take(Box())', filePath);
+    const captured = collectKotlinCaptureSideChannel(filePath);
+    expect(Object.values(captured?.argumentCalls ?? {})).toHaveLength(1);
+    const old = { ...captured };
+    delete old.argumentCalls;
+    applyKotlinCaptureSideChannel({ filePath, captureSideChannel: old } as ParsedFile);
+    expect(collectKotlinCaptureSideChannel(filePath)?.argumentCalls).toBeUndefined();
+  });
+
   it('restores outer arguments after catch and destructuring scopes', () => {
     const source = `fun test(e: Int, pairs: List<Pair<String, String>>) {
       try { pick(e) } catch (e: Exception) { pick(e) }

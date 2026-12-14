@@ -22,6 +22,14 @@ void indexed(List<User> repos) {
   repos[0].save();
 }
 
+void assertedIndex(List<User> repos, int? key) {
+  repos[key!].save();
+}
+
+void promotedIndex(List<User> repos, int? key) {
+  if (key != null) repos[key].save();
+}
+
 void qualified(sdk.List<User> repos) {
   repos[0].save();
 }

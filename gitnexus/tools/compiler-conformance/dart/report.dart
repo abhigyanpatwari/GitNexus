@@ -86,17 +86,33 @@ class Calls extends RecursiveAstVisitor<void> {
   void visitFunctionDeclaration(FunctionDeclaration node) =>
       declaration(node, node.name.lexeme, node.declaredFragment);
 
+  // Analyzer recovery can resolve a method on the element of an invalid index.
+  String? invalidIndex(Expression? receiver) {
+    if (receiver is! IndexExpression) return null;
+    final index = receiver.index;
+    for (final diagnostic in unit.diagnostics) {
+      if (diagnostic.offset == index.offset &&
+          diagnostic.length == index.length &&
+          diagnostic.diagnosticCode.name == 'ARGUMENT_TYPE_NOT_ASSIGNABLE') {
+        return position(index.offset);
+      }
+    }
+    return null;
+  }
+
   @override
   void visitMethodInvocation(MethodInvocation node) {
     final method = node.methodName;
     if (report.names.contains(method.name)) {
-      final target = method.element;
+      final indexError = invalidIndex(node.realTarget);
+      final target = indexError == null ? method.element : null;
       report.calls.add({
         'file': file,
         'name': method.name,
         'start': position(method.offset),
         'end': position(method.end),
         'from': caller,
+        if (indexError != null) 'indexError': indexError,
         'id': target == null ? null : report.id(target),
       });
     }

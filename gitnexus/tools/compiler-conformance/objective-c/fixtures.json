@@ -2,8 +2,8 @@
   {
     "project": "objective-c-messages",
     "families": ["ping", "record:forKey:", "trace:", "run:"],
-    "sites": 8,
-    "edges": 7
+    "sites": 10,
+    "edges": 9
   },
   {
     "project": "objective-c-rejected",

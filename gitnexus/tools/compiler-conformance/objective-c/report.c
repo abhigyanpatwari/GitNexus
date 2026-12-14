@@ -25,18 +25,20 @@ static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientD
   (void)parent;
   enum CXCursorKind kind = clang_getCursorKind(cursor);
   int method = kind == CXCursor_ObjCInstanceMethodDecl || kind == CXCursor_ObjCClassMethodDecl;
-  if (!method && kind != CXCursor_ObjCMessageExpr) return CXChildVisit_Recurse;
+  int function = kind == CXCursor_FunctionDecl && clang_isCursorDefinition(cursor);
+  int callable = method || function;
+  if (!callable && kind != CXCursor_ObjCMessageExpr) return CXChildVisit_Recurse;
 
   CXSourceRange range = clang_getCursorExtent(cursor);
   CXString selector = clang_getCursorSpelling(cursor);
-  CXCursor target = method ? cursor : clang_getCursorReferenced(cursor);
+  CXCursor target = callable ? cursor : clang_getCursorReferenced(cursor);
   CXString usr = clang_getCursorUSR(target);
-  printf("%s\t", method ? "method" : "message");
+  printf("%s\t", method ? "method" : function ? "function" : "message");
   location(clang_getRangeStart(range));
   printf("\t%u\t%s\t%s\t", offset(clang_getRangeEnd(range)), clang_getCString(selector),
          clang_Cursor_isNull(target) ? "" : clang_getCString(usr));
 
-  if (method) {
+  if (callable) {
     printf("%u\n", clang_isCursorDefinition(cursor));
     clang_visitChildren(cursor, visit, &usr);
   } else {
@@ -44,7 +46,7 @@ static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientD
   }
   clang_disposeString(usr);
   clang_disposeString(selector);
-  return method ? CXChildVisit_Continue : CXChildVisit_Recurse;
+  return callable ? CXChildVisit_Continue : CXChildVisit_Recurse;
 }
 
 int main(int argc, char **argv) {

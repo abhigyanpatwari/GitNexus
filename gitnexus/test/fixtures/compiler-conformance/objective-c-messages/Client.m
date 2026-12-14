@@ -22,3 +22,6 @@
   [runner run:5];
 }
 @end
+
+void sendPing(Base *base) { [base ping]; }
+static void pingFromFunction(void) { [Base ping]; }

@@ -86,6 +86,10 @@ function parseClangOutput(output, positions, names) {
     const start = position(offset);
     if (kind === 'diagnostic') {
       errors.push({ file, offset, reason: file + ':' + start + ' ' + finish });
+    } else if (kind === 'function') {
+      // A function definition can enclose a send but cannot be its target.
+      assert.ok(id, 'Expected a function USR for ' + name);
+      symbols.set(id, { name, at: file + '#' + start });
     } else if (kind === 'method') {
       // Clang gives a declaration and its implementation the same USR.
       // Compare every physical declaration and prefer the interface for edges.

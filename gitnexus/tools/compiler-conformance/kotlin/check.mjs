@@ -59,7 +59,7 @@ function kotlinReport({ root, files, names }, cwd, { stdout, stderr }) {
     return file;
   };
   for (const line of stderr.split(/\r?\n/)) {
-    if (!line.includes('error:') && !line.includes('warning:')) continue;
+    if (!/^(?:.+:\d+:\d+: )?error:/.test(line)) continue;
     const match = /^(.+):(\d+):(\d+): error: \[([A-Z_0-9]+)\]/.exec(line);
     assert.ok(match, line);
     const [, source, row, col, reason] = match;

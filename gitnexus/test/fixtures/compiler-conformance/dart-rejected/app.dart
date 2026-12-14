@@ -7,3 +7,7 @@ class Writer {
 void invalid(Reader reader) {
   reader.write();
 }
+
+void nullableIndex(List<Writer> writers, int? key) {
+  writers[key].write();
+}

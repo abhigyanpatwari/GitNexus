@@ -17,6 +17,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { BASIC_TYPES, kotlinConversionRank } from './conversion-rank.js';
+import { kotlinFactoryOrConstructor } from './argument-calls.js';
 import { kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
 
@@ -174,6 +175,14 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   if (claim.scope && claim.scope.kind !== 'Module') return;
   const member = resolveKotlinExtensionCall(site, scopes, model);
   if (member) return member;
+  if (
+    claim.bindings.some(({ def }) => def.type === 'Class') &&
+    claim.bindings.some(({ def }) => def.type === 'Function')
+  ) {
+    const definition = kotlinFactoryOrConstructor(claim.bindings, site);
+    if (definition) return { kind: 'resolved', definition };
+    return { kind: 'ambiguous', candidateIds: claim.bindings.map(({ def }) => def.nodeId) };
+  }
   if (!claim.bindings.length || claim.bindings.some(({ def }) => def.type !== 'Function')) return;
   const functions = claim.bindings.map(({ def }) => def);
   const free = functions.filter((def) => !extensionReceiver(def, scopes));

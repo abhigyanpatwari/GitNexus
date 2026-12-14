@@ -40,6 +40,7 @@ import { attachKotlinSpringNonHttpHandlerMetadata } from './spring-non-http-hand
 import { attachKotlinSpringConfigBindings } from './spring-config-bindings.js';
 import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
 import { kotlinConversionRank } from './conversion-rank.js';
+import { resolveKotlinArgumentCalls } from './argument-calls.js';
 import {
   resolveKotlinMember,
   resolveKotlinFreeCall,
@@ -128,6 +129,7 @@ export const kotlinScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
 
   conversionRankFn: kotlinConversionRank,
+  resolveDependentReferences: resolveKotlinArgumentCalls,
   resolveReceiverMember: resolveKotlinMember,
   resolveExternalReceiverMember: resolveKotlinExternalMember,
   resolveUnqualifiedCall: resolveKotlinFreeCall,

@@ -10,7 +10,7 @@ import type {
 } from '../../language-provider.js';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 
-export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.10';
+export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.11';
 export const OBJECTIVE_C_GRAMMAR_PACKAGE = 'tree-sitter-objc';
 export const OBJECTIVE_C_GRAMMAR_VERSION = '3.0.2';
 
@@ -131,9 +131,10 @@ export interface ObjCMessageFact {
   readonly receiverMemberPath?: readonly string[];
   readonly sourceMethodQualifiedName: string;
   readonly sourceMethodId: string;
-  readonly sourceOwnerQualifiedName: string;
-  readonly sourceOwnerName: string;
-  readonly sourceMethodKind: ObjCMethodKind;
+  /** C functions can send messages but have no implicit Objective-C receiver. */
+  readonly sourceOwnerQualifiedName?: string;
+  readonly sourceOwnerName?: string;
+  readonly sourceMethodKind?: ObjCMethodKind;
   readonly filePath: string;
   readonly startLine: number;
   readonly startCol: number;
@@ -598,10 +599,12 @@ function functionInfos(node: SyntaxNode): Array<{
   linkage: 'external' | 'internal';
   returnType?: string;
   parameterTypes: string[];
+  typeBindings: Map<string, ObjCTypeInfo>;
 }> {
   const declarators: SyntaxNode[] = [];
   const collect = (current: SyntaxNode): void => {
     for (const child of directNamedChildren(current)) {
+      if (child.type === 'compound_statement') continue;
       if (child.type === 'function_declarator') {
         declarators.push(child);
         continue;
@@ -634,18 +637,18 @@ function functionInfos(node: SyntaxNode): Array<{
     const name = declaratorName(declarator);
     if (name === undefined) return [];
     const parameterTypes: string[] = [];
-    walkNamedTree(declarator, (child) => {
-      if (child.type !== 'parameter_declaration') return;
-      const typeNode = directNamedChildren(child).find(
-        (n) =>
-          n.type === 'type_identifier' ||
-          n.type === 'primitive_type' ||
-          n.type === 'typedefed_specifier',
-      );
-      const typeText = cleanType(typeNode?.text);
+    const typeBindings = new Map<string, ObjCTypeInfo>();
+    // A nested callback prototype does not introduce names in this body.
+    const parameters = declarator.childForFieldName('parameters');
+    for (const child of parameters?.namedChildren ?? []) {
+      if (child?.type !== 'parameter_declaration') continue;
+      const typeText = cleanType(child.childForFieldName('type')?.text);
       if (typeText !== undefined) parameterTypes.push(typeText);
-    });
-    return [{ name, linkage, returnType, parameterTypes }];
+      const parameter = objectiveCDeclaratorName(child);
+      const type = parseObjCType(typeText);
+      if (parameter && type) typeBindings.set(parameter.text, type);
+    }
+    return [{ name, linkage, returnType, parameterTypes, typeBindings }];
   });
 }
 
@@ -851,7 +854,7 @@ function macroName(node: SyntaxNode): string | undefined {
 function classifyReceiver(
   receiver: SyntaxNode,
   selector: string,
-  method: ObjCMethodFact,
+  method: ObjCMethodFact | undefined,
   methodBindings: readonly ObjCBinding[],
   membersByOwner: ReadonlyMap<string, Map<string, ObjCTypeInfo>>,
   macroNames: ReadonlySet<string>,
@@ -884,8 +887,8 @@ function classifyReceiver(
     };
   }
   if (receiver.type === 'identifier') {
-    if (text === 'self') return { kind: 'self' };
-    if (text === 'super') return { kind: 'super' };
+    if (method && text === 'self') return { kind: 'self' };
+    if (method && text === 'super') return { kind: 'super' };
     const bound = bindingAt(methodBindings, text, receiver.startIndex);
     if (bound !== undefined) {
       if (bound.kind === 'dynamic' || bound.kind === 'class-object') {
@@ -897,12 +900,13 @@ function classifyReceiver(
       }
       return { kind: 'local', type: bound };
     }
-    const hostOwner =
-      method.hostClass !== undefined
+    if (method) {
+      const hostOwner = method.hostClass
         ? objcClassQualifiedName(method.hostClass)
         : method.ownerQualifiedName;
-    const memberType = membersByOwner.get(hostOwner)?.get(text);
-    if (memberType !== undefined) return { kind: 'ivar', type: memberType };
+      const memberType = membersByOwner.get(hostOwner)?.get(text);
+      if (memberType !== undefined) return { kind: 'ivar', type: memberType };
+    }
     if (classNames.has(text) || isPascalCaseLike(text)) {
       return { kind: 'class', type: { kind: 'class', name: text, raw: text } };
     }
@@ -912,7 +916,7 @@ function classifyReceiver(
   if (receiver.type === 'field_expression') {
     const base = receiver.childForFieldName('argument');
     const field = receiver.childForFieldName('field');
-    if (base?.text === 'self' && field) {
+    if (method && base?.text === 'self' && field) {
       const hostOwner = method.hostClass
         ? objcClassQualifiedName(method.hostClass)
         : method.ownerQualifiedName;
@@ -940,7 +944,7 @@ function classifyReceiver(
 
 function collectMethodMessages(
   methodNode: SyntaxNode,
-  method: ObjCMethodFact,
+  method: ObjCMethodFact | ObjCFunctionFact,
   parameterTypes: ReadonlyMap<string, ObjCTypeInfo>,
   membersByOwner: ReadonlyMap<string, Map<string, ObjCTypeInfo>>,
   macroNames: ReadonlySet<string>,
@@ -949,17 +953,18 @@ function collectMethodMessages(
   unresolvedMessages: ObjCUnresolvedMessageFact[],
   memberAccesses: ObjCMemberAccessFact[],
 ): void {
+  const owner = 'methodKind' in method ? method : undefined;
   const methodBindings = collectMethodBindings(methodNode, parameterTypes);
   const methodBody = directNamedChildren(methodNode).find(
     (node) => node.type === 'compound_statement',
   );
-  if (methodBody)
+  if (methodBody && owner)
     walkNamedTree(methodBody, (node) => {
       const field = node.type === 'field_expression' ? node.childForFieldName('field') : undefined;
       // Only instance methods have an implicit instance receiver. A class
       // method's bare C names cannot refer to an instance ivar.
       const bare =
-        method.methodKind === '-' &&
+        owner.methodKind === '-' &&
         node.type === 'identifier' &&
         !['self', 'super'].includes(node.text);
       if (!field && !bare) return;
@@ -976,7 +981,7 @@ function collectMethodMessages(
         ? classifyReceiver(
             receiver,
             token.text,
-            method,
+            owner,
             methodBindings,
             membersByOwner,
             macroNames,
@@ -996,9 +1001,9 @@ function collectMethodMessages(
           : {}),
         sourceMethodQualifiedName: method.qualifiedName,
         sourceMethodId: method.nodeId,
-        sourceOwnerQualifiedName: method.ownerQualifiedName,
-        sourceOwnerName: method.ownerName,
-        sourceMethodKind: method.methodKind,
+        sourceOwnerQualifiedName: owner.ownerQualifiedName,
+        sourceOwnerName: owner.ownerName,
+        sourceMethodKind: owner.methodKind,
         filePath: method.filePath,
         startLine: token.startPosition.row,
         startCol: token.startPosition.column,
@@ -1015,7 +1020,7 @@ function collectMethodMessages(
     const classified = classifyReceiver(
       receiver,
       selector,
-      method,
+      owner,
       methodBindings,
       membersByOwner,
       macroNames,
@@ -1030,9 +1035,11 @@ function collectMethodMessages(
       ...(classified.memberPath !== undefined ? { receiverMemberPath: classified.memberPath } : {}),
       sourceMethodQualifiedName: method.qualifiedName,
       sourceMethodId: method.nodeId,
-      sourceOwnerQualifiedName: method.ownerQualifiedName,
-      sourceOwnerName: method.ownerName,
-      sourceMethodKind: method.methodKind,
+      ...(owner && {
+        sourceOwnerQualifiedName: owner.ownerQualifiedName,
+        sourceOwnerName: owner.ownerName,
+        sourceMethodKind: owner.methodKind,
+      }),
       filePath: method.filePath,
       startLine: messageNode.startPosition.row,
       startCol: messageNode.startPosition.column,
@@ -1071,7 +1078,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
     for (const info of functionInfos(node)) {
       const qualifiedName = objcFunctionQualifiedName(info.name, info.linkage, filePath);
       const { startLine, endLine } = range(node);
-      functions.push({
+      const fn: ObjCFunctionFact = {
         name: info.name,
         linkage: info.linkage,
         qualifiedName,
@@ -1081,7 +1088,21 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
         endLine,
         ...(info.returnType !== undefined ? { returnType: info.returnType } : {}),
         parameterTypes: info.parameterTypes,
-      });
+      };
+      functions.push(fn);
+      if (node.type === 'function_definition') {
+        collectMethodMessages(
+          node,
+          fn,
+          info.typeBindings,
+          membersByOwner,
+          macroNames,
+          classNames,
+          messages,
+          unresolvedMessages,
+          memberAccesses,
+        );
+      }
     }
   };
 
