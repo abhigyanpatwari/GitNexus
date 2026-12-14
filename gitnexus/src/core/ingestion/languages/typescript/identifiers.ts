@@ -188,6 +188,31 @@ function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
   return false;
 }
 
+const VAR_HOIST_BOUNDARIES: ReadonlySet<string> = new Set([
+  ...FUNCTION_SCOPE_TYPES,
+  'class_static_block',
+  'program',
+]);
+
+function hasHoistedVar(hoistRoot: SyntaxNode, name: string): boolean {
+  const stack: SyntaxNode[] = [...hoistRoot.namedChildren];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.type === 'variable_declaration' && patternDeclaresName(cur, name)) return true;
+    if (
+      cur.type === 'for_in_statement' &&
+      cur.children.some((c) => c.type === 'var') &&
+      patternDeclaresName(cur.childForFieldName('left'), name)
+    ) {
+      return true;
+    }
+    if (VAR_HOIST_BOUNDARIES.has(cur.type)) continue;
+    for (const child of cur.namedChildren) stack.push(child);
+  }
+  return false;
+}
+
 function isSymbolShadowed(node: SyntaxNode): boolean {
   for (let scope: SyntaxNode | null = node.parent; scope !== null; scope = scope.parent) {
     if (FUNCTION_SCOPE_TYPES.has(scope.type)) {
@@ -195,18 +220,30 @@ function isSymbolShadowed(node: SyntaxNode): boolean {
       if (patternDeclaresName(params, 'Symbol')) return true;
     } else if (scope.type === 'catch_clause') {
       if (patternDeclaresName(scope.childForFieldName('parameter'), 'Symbol')) return true;
-    } else if (scope.type === 'for_statement' || scope.type === 'for_in_statement') {
-      const init =
-        scope.type === 'for_statement'
-          ? scope.childForFieldName('initializer')
-          : scope.childForFieldName('left');
+    } else if (scope.type === 'for_statement') {
+      const init = scope.childForFieldName('initializer');
       if (init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, 'Symbol')) {
+        return true;
+      }
+    } else if (scope.type === 'for_in_statement') {
+      const left = scope.childForFieldName('left');
+      const hasDeclKind = scope.children.some(
+        (c) => c.type === 'var' || c.type === 'let' || c.type === 'const',
+      );
+      if (
+        left &&
+        (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) &&
+        patternDeclaresName(left, 'Symbol')
+      ) {
         return true;
       }
     } else if (BLOCK_SCOPE_TYPES.has(scope.type)) {
       for (const stmt of scope.namedChildren) {
         if (statementDeclaresName(stmt, 'Symbol')) return true;
       }
+    }
+    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, 'Symbol')) {
+      return true;
     }
   }
   return false;

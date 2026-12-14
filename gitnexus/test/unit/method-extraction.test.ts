@@ -4930,6 +4930,10 @@ describe('wellKnownSymbolMethodName (Refs #1646)', () => {
     ['class Range { get [Symbol.toStringTag]() { return "Range"; } }', '[Symbol.toStringTag]'],
     ['class Range { [Symbol.toPrimitive](hint) { return 0; } }', '[Symbol.toPrimitive]'],
     ['const obj = { *[Symbol.iterator]() {} };', '[Symbol.iterator]'],
+    [
+      'function inner() { var Symbol = {}; } class Good { [Symbol.iterator]() {} }',
+      '[Symbol.iterator]',
+    ],
   ])('normalizes %s to %s', (code, expected) => {
     const { method, nameNode } = firstMethodNameNode(code);
     expect(method).toBeDefined();
@@ -4949,6 +4953,8 @@ describe('wellKnownSymbolMethodName (Refs #1646)', () => {
     ["const Symbol = { iterator: 'custom' }; class Bad { [Symbol.iterator]() {} }"],
     ['function f(Symbol) { class Bad { [Symbol.iterator]() {} } }'],
     ["import { Symbol } from './fake'; class Bad { [Symbol.iterator]() {} }"],
+    ['for (var Symbol of values) {} class Bad { [Symbol.iterator]() {} }'],
+    ['if (cond) { var Symbol = {}; } class Bad { [Symbol.iterator]() {} }'],
   ])('returns undefined for non-well-known or shadowed computed key %s', (code) => {
     const { method, nameNode } = firstMethodNameNode(code);
     expect(method).toBeDefined();
