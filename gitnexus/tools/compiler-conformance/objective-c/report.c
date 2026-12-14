@@ -33,7 +33,13 @@ static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientD
   CXString selector = clang_getCursorSpelling(cursor);
   CXCursor target = callable ? cursor : clang_getCursorReferenced(cursor);
   CXString usr = clang_getCursorUSR(target);
-  printf("%s\t", method ? "method" : function ? "function" : "message");
+  const char *record = "message";
+  if (method) {
+    record = "method";
+  } else if (function) {
+    record = "function";
+  }
+  printf("%s\t", record);
   location(clang_getRangeStart(range));
   printf("\t%u\t%s\t%s\t", offset(clang_getRangeEnd(range)), clang_getCString(selector),
          clang_Cursor_isNull(target) ? "" : clang_getCString(usr));

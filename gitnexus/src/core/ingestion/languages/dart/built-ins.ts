@@ -33,3 +33,11 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
   'whenComplete',
   'listen',
 ]);
+
+const nonIntegerIndexTypes = new Set(['String', 'num', 'double', 'bool', 'Null', 'Object']);
+
+/** A promoted int? arrives as int in its branch. Leave unknown names alone
+ * because a type alias or a type parameter can denote int. */
+export function invalidDartListIndex(type: string): boolean {
+  return type.endsWith('?') || type.startsWith('List<') || nonIntegerIndexTypes.has(type);
+}

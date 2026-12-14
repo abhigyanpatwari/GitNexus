@@ -14,8 +14,13 @@
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 2,
+    "sites": 4,
     "edges": 0,
-    "diagnostics": ["app.dart:8:9 UNDEFINED_METHOD", "app.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"]
+    "diagnostics": [
+      "app.dart:8:9 UNDEFINED_METHOD",
+      "app.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "app.dart:17:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "app.dart:21:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"
+    ]
   }
 ]

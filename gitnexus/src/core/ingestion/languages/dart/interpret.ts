@@ -16,6 +16,7 @@
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 import { dartNominalType } from './nullable-heritage.js';
+import { invalidDartListIndex } from './built-ins.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 
@@ -129,12 +130,7 @@ export function dartElementTypeOf(
   if (via.kind === 'await') return dartAwaitedType(containerType);
   if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
   if (via.hasDeclaration?.('List')) return;
-  if (
-    via.operand &&
-    ['String', 'num', 'double', 'bool', 'Null', 'Object', 'int?'].includes(via.operand.value)
-  ) {
-    return via.rejectOperand?.();
-  }
+  if (via.operand && invalidDartListIndex(via.operand.value)) return via.rejectOperand?.();
   const element = /^List<(.+)>\??$/.exec(containerType)?.[1]?.replace(/\?$/, '');
   if (!element || element === 'dynamic' || element === 'void') return;
   return element;

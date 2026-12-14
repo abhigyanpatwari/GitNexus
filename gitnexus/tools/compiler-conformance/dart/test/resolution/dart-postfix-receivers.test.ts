@@ -20,6 +20,8 @@ class Repo {
 void argument(List<User> users) { users[0].save(); }
 void nullable(List<User?>? users) { users![0]!.save(); }
 void byIndex(List<User> users, int i) { users[i].save(); }
+typedef Index = int;
+void aliasedIndex(List<User> users, Index key) { users[key].save(); }
 void assertedIndex(List<User> users, int? key) { users[key!].save(); }
 void nullableIndex(List<User> users, int? key) { users[key].save(); }
 void nullableLocal(List<User> users, int? i) { int? key = i; users[key].save(); }
@@ -30,6 +32,12 @@ void inElse(List<User> users, int? key) { if (key != null) {} else { users[key].
 void afterCheck(List<User> users, int? key) { if (key != null) {} users[key].save(); }
 void mutated(List<User> users, int? key) { if (key != null) { key = null; users[key].save(); } }
 void checkedString(List<User> users, String? key) { if (key != null) users[key].save(); }
+void stringKey(List<User> users, String? key) { users[key].save(); }
+void localString(List<User> users, String? v) { String? key = v; users[key].save(); }
+void localBool(List<User> users, bool v) { bool key = v; users[key].save(); }
+void nullableDouble(List<User> users, double? key) { users[key].save(); }
+void nullableDate(List<User> users, DateTime? key) { users[key].save(); }
+void nullableList(List<User> users, List<int>? key) { users[key].save(); }
 void local() { final List<User> users = []; users[0].save(); }
 void onReturn(Repo r) { r.fetch()[0].save(); }
 void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
@@ -63,6 +71,7 @@ describe('Dart typed postfix receivers', () => {
     'argument',
     'nullable',
     'byIndex',
+    'aliasedIndex',
     'assertedIndex',
     'promoted',
     'checkedLocal',
@@ -97,6 +106,12 @@ describe('Dart typed postfix receivers', () => {
     'afterCheck',
     'mutated',
     'checkedString',
+    'stringKey',
+    'localString',
+    'localBool',
+    'nullableDouble',
+    'nullableDate',
+    'nullableList',
     'noIndex',
     'unknown',
     'wrongTypeArg',
@@ -138,13 +153,15 @@ describe('a prefixed Dart List', () => {
   const run = useFixture('dart-prefixed-list', {
     'types.dart': 'class User { void save() {} }',
     'other.dart': 'class List<T> { String operator [](int i) => ""; }',
-    'app.dart': `import 'dart:core' as sdk show List;
+    'app.dart': `import 'dart:core' as sdk show List, int, String;
 import 'dart:core' as filtered hide List;
 import 'dart:core' as different show Map;
 import 'types.dart' as data;
 import 'other.dart' as other;
 class User { void save() {} }
 void qualified(sdk.List<data.User> users) { users[0].save(); }
+void integerKey(sdk.List<data.User> users, sdk.int key) { users[key].save(); }
+void badKey(sdk.List<data.User> users, sdk.String? key) { users[key].save(); }
 void custom(other.List<User> users) { users[0].save(); }
 void hidden(filtered.List<User> users) { users[0].save(); }
 void excluded(different.List<User> users) { users[0].save(); }
@@ -152,7 +169,10 @@ void excluded(different.List<User> users) { users[0].save(); }
   });
 
   it('requires a core library import and preserves the element qualifier', () => {
-    expect(getRelationships(run(), 'CALLS').map(({ rel }) => rel.targetId)).toEqual([
+    const calls = getRelationships(run(), 'CALLS');
+    expect(calls.map(({ source }) => source).sort()).toEqual(['integerKey', 'qualified']);
+    expect(calls.map(({ rel }) => rel.targetId)).toEqual([
+      'Method:types.dart:User.save#0',
       'Method:types.dart:User.save#0',
     ]);
   });

@@ -53,7 +53,7 @@ import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { encodeMarker } from '../../utils/heritage-marker.js';
-import { DART_BUILT_INS } from './built-ins.js';
+import { DART_BUILT_INS, invalidDartListIndex } from './built-ins.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -1308,12 +1308,14 @@ function extractFieldType(declNode: SyntaxNode): string | null {
   for (let i = 0; i < declNode.namedChildCount; i++) {
     const c = declNode.namedChild(i);
     if (c?.type === 'identifier') return null;
-    if (c !== null && (c.type === 'type_identifier' || c.type === 'nullable_type')) {
-      if (c.text === 'List') {
-        const args = c.nextNamedSibling;
-        if (args?.type === 'type_arguments') return 'List' + args.text;
-      }
-      if (c.text === 'int' && c.nextNamedSibling?.type === 'nullable_type') return 'int?';
+    if (c?.type === 'type_identifier' || c?.type === 'nullable_type') {
+      const next = c.nextNamedSibling;
+      if (c.text === 'List' && next?.type === 'type_arguments') return 'List' + next.text;
+      if (
+        next?.type === 'nullable_type' &&
+        (c.text === 'int' || declNode.type === 'initialized_variable_definition')
+      )
+        return c.text + '?';
       return c.text.replace(/\?+$/, '');
     }
   }
@@ -1943,7 +1945,9 @@ function emitVarTypeBinding(
   // `static_final_declaration`, never `initialized_variable_definition`.
   if (nameNode === null || (nameNode.text === '_' && dartUsesWildcardVariables(initVarDef))) return;
   const annotation = extractFieldType(initVarDef);
-  if (annotation?.startsWith('List<') || annotation === 'int?') {
+  // A declaration can prove an invalid key even when the initializer has
+  // no type. A List<T> can itself be the key or the indexed container.
+  if (annotation && invalidDartListIndex(annotation)) {
     if (annotation === 'int?' && scope) {
       scope.nullableIntegerLocals ??= new Set();
       scope.nullableIntegerLocals.add(nameNode.text);

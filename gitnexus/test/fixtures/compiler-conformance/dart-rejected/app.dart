@@ -11,3 +11,12 @@ void invalid(Reader reader) {
 void nullableIndex(List<Writer> writers, int? key) {
   writers[key].write();
 }
+
+void nullableString(List<Writer> writers, String? value) {
+  String? key = value;
+  writers[key].write();
+}
+
+void nullableList(List<Writer> writers, List<int>? key) {
+  writers[key].write();
+}

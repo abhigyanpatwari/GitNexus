@@ -43,8 +43,9 @@ function argumentCallType(call: ReferenceSite, scopes: ScopeResolutionIndexes): 
 function factoryReturnType(def: SymbolDefinition, scopes: ScopeResolutionIndexes): string {
   const module = scopes.moduleScopes.get(def.filePath);
   const name = def.qualifiedName;
-  const result = module && name && scopes.scopeTree.getScope(module)?.typeBindings.get(name);
-  if (!result || result.source !== 'return-annotation' || result.declaredSpelling) return '';
+  if (!module || !name) return '';
+  const result = scopes.scopeTree.getScope(module)?.typeBindings.get(name);
+  if (result?.source !== 'return-annotation' || result.declaredSpelling) return '';
   // An overload with the same name can own the binding in this scope.
   if (
     result.bindingRange.startLine !== def.declarationRange?.startLine ||
