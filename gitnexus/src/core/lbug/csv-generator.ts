@@ -33,6 +33,7 @@ import {
   NODE_TABLE_LAYOUTS,
   type LayoutTableName,
 } from './node-table-layout.js';
+import { decodeFileBytes } from '../ingestion/filesystem-walker.js';
 
 /** Computed once — `RELATION_SCHEMA` is a static template literal. Exported so
  *  the streamed sinks (`GraphEmitSink`, `PdgEmitSink`) share this parse
@@ -172,8 +173,8 @@ const UNICODE_REPLACEMENT_CHAR = 0xfffd;
  *
  * U+FFFD counts, and it is the character that matters most here (#2889). Every
  * source file enters the pipeline through a `utf-8` decode — the content cache
- * below reads with `fs.readFile(path, 'utf-8')`, and the parse worker decodes
- * the same way. That decode is lossy and total: an invalid byte sequence never
+ * below reads through `decodeFileBytes` (UTF-8, with a Shift-JIS fallback), and
+ * the parse worker decodes UTF-8. That decode is lossy and total: an invalid byte sequence never
  * survives as invalid bytes, it is REPLACED with U+FFFD. So the embedded-binary
  * payloads #2889 describes (webpack bundles, class-file constant pools,
  * serialized objects inside .js/.vue sources) arrive here as long runs of
@@ -237,7 +238,7 @@ class FileContentCache {
     }
     try {
       const fullPath = path.join(this.repoPath, relativePath);
-      const content = await fs.readFile(fullPath, 'utf-8');
+      const content = decodeFileBytes(await fs.readFile(fullPath));
       const prepared: PreparedFileContent = {
         content,
         lines: content.split('\n'),
