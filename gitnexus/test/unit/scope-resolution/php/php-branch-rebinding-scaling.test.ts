@@ -66,7 +66,7 @@ describe('PHP callable lexical names', () => {
       const names = match['@scope.lexical-names'];
       return names === undefined ? [] : [JSON.parse(names.text) as string[]];
     });
-    expect(masks.length).toBe(n);
+    expect(masks).toHaveLength(n);
     expect(masks).toEqual(ids.map((i) => [`$v${i}`]));
   });
 });
@@ -94,7 +94,7 @@ function nestedArrowWork(count: number): number {
     Set.prototype.add = add;
   }
   const masks = matches.filter((match) => match['@scope.lexical-names'] !== undefined);
-  expect(masks.length).toBe(1);
+  expect(masks).toHaveLength(1);
   expect(masks[0]['@scope.function']?.text).toMatch(/^function enclosed\(/);
   expect(new Set(JSON.parse(masks[0]['@scope.lexical-names'].text))).toEqual(new Set(names));
   return insertions;

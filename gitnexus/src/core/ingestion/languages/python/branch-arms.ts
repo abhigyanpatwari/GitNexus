@@ -663,9 +663,10 @@ function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: Syntax
     // A handler that ends with a jump never reaches past the `try`.
     const fallsThrough = handlers.some((handler) => terminalJumps(armBlock(handler)) === undefined);
     const last = lastBindingWithin(bindings, branch.arms[0]);
+    const lastHandler = handlers.at(-1);
     memo = {
       body: {
-        ...(handlers.length === 0 ? {} : { handlers: handlers[handlers.length - 1] }),
+        ...(lastHandler === undefined ? {} : { handlers: lastHandler }),
         ...(orElse === undefined ? {} : { orElse }),
         ...(final === undefined ? {} : { final }),
         ...(decidedLater

@@ -161,7 +161,6 @@ export function emitKotlinScopeCaptures(
   }
   captureKotlinPackageFact(filePath, tree.rootNode);
 
-  const out: CaptureMatch[] = [];
   const classAnnotations = new Map<ScopeId, Set<string>>();
   const springAopFacts: KotlinSpringAopFact[] = [];
   const springAopTypeNodeIds = new Set<number>();
@@ -200,15 +199,15 @@ export function emitKotlinScopeCaptures(
   const typedLoopVariables = new Set<number>();
   // Emit in the usual capture order while sharing the lexical environment of each binder.
   const binderTypes: KotlinBinderTypes = { loops: [], lambdas: [], typedLoopVariables };
-  out.push(
+  const out: CaptureMatch[] = [
     ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
     ...binderTypes.loops,
     ...synthesizeKotlinSmartCastBindings(tree.rootNode),
     ...binderTypes.lambdas,
-  );
-  out.push(...synthesizeKotlinCatchParameterBindings(tree.rootNode));
-  out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
+    ...synthesizeKotlinCatchParameterBindings(tree.rootNode),
+    ...synthesizeKotlinInheritanceReferences(tree.rootNode),
+    ...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode),
+  ];
 
   const nameClaims = collectKotlinNameClaims(tree.rootNode, scopeNodes, typedLoopVariables);
   for (const match of matches) {
@@ -1364,7 +1363,7 @@ function kotlinLocalBindings(fnNode: SyntaxNode) {
     // `val copy = l` after `if (c) { val l = KUser() }` does not read the
     // block's `l`; the outer declaration it hid is in effect again.
     while (expiring.length > 0) {
-      const top = expiring[expiring.length - 1];
+      const top = expiring.at(-1);
       if (!top || comparePoints(top.end, position) > 0) break;
       expiring.pop();
       if (top.hidden === undefined) localTypes.delete(top.name);
@@ -2011,7 +2010,7 @@ function kotlinBranchValue(
   let values = namedNonComments(body);
   const [block] = values;
   if (values.length === 1 && block?.type === 'statements') values = namedNonComments(block);
-  const result = values[values.length - 1];
+  const result = values.at(-1);
   if (result === undefined) return null;
   if (result.type === 'jump_expression') return 'jump';
   if (result.type === 'null_literal') return 'null';

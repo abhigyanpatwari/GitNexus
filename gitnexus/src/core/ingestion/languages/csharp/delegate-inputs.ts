@@ -13,7 +13,7 @@ export function populateCsharpDelegateInputs(files: ParsedFile[], config: unknow
       const target = inputs[scope.id];
       if (!target) return scope;
       const types = frameworkDelegateInputs(target.delegate, file, scope.id, files, config);
-      if (!types || types.length !== target.parameters.length) return scope;
+      if (types?.length !== target.parameters.length) return scope;
       const typeBindings = new Map(scope.typeBindings);
       for (const [i, name] of target.parameters.entries()) {
         if (!typeBindings.has(name))

@@ -247,9 +247,11 @@ export async function captureGoWorkspaceConfig(
   if (modules.length === 0 && omittedVendorPackages.length === 0) return null;
   // Sorted, so the value is a function of the tree and not of listing order:
   // rename compares a refreshed config against its preview's by value.
+  modules.sort(byDir);
+  workFiles.sort(byDir);
   return {
-    modules: modules.sort(byDir),
-    workFiles: workFiles.sort(byDir),
+    modules,
+    workFiles,
     ...(omittedVendorPackages.length > 0 ? { omittedVendorPackages } : {}),
   };
 }

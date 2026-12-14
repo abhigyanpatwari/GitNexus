@@ -800,20 +800,19 @@ export function qualifySwiftArrayBindings(
       return { ...ref, rawName: element, declaredSpelling: element };
     }
 
-    function projectedElement(ref: TypeRef, container: string, callback: boolean): TypeRef {
-      const array = swiftArraySpelling(container);
-      if (!array) return projectSequence(ref, container);
-      const standard = array.arrayHead
-        ? refineArray(ref, array, true)
-        : { ...ref, rawName: array.element, declaredSpelling: array.element };
-      if (!callback || standard.rawName === UNRESOLVED_SWIFT_INDEX) return standard;
-      return callbackType(ref, standard);
-    }
     const lookup: BindingLookup = {
       standardWrapper,
       refineArray,
       nominalOptional,
-      projectedElement,
+      projectedElement(ref, container, callback) {
+        const array = swiftArraySpelling(container);
+        if (!array) return projectSequence(ref, container);
+        const standard = array.arrayHead
+          ? refineArray(ref, array, true)
+          : { ...ref, rawName: array.element, declaredSpelling: array.element };
+        if (!callback || standard.rawName === UNRESOLVED_SWIFT_INDEX) return standard;
+        return callbackType(ref, standard);
+      },
     };
     const scopes = file.scopes.map((scope) => refineScope(scope, lookup));
     if (scopes.some((scope, index) => scope !== file.scopes[index])) {

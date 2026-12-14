@@ -126,9 +126,9 @@ function gofmtKeepsSpace(
   depth: number,
   endsWithTypeArguments: (index: number) => boolean,
 ): boolean {
-  const last = before.charAt(before.length - 1);
+  const last = before.at(-1);
   const next = text.charAt(at);
-  if (last === '' || next === '') return false;
+  if (last === undefined || next === '') return false;
   if (next === '}') return !'[({'.includes(last);
   if ('[(*.]'.includes(last) || ']),;{'.includes(next)) return false;
   if (next === '.') return text.startsWith('...', at);

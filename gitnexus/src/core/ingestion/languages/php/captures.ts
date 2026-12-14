@@ -2456,7 +2456,7 @@ function phpBranchLevel(
       if (holds(body)) return level('try', body);
       const handlers = phpCatchClauses(node);
       const arm = handlers.find(holds);
-      return arm === undefined ? null : level('catch', arm, handlers[handlers.length - 1]);
+      return arm === undefined ? null : level('catch', arm, handlers.at(-1));
     }
     case 'do_statement':
     case 'switch_statement':

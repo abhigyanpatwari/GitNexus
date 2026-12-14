@@ -31,9 +31,13 @@ function stringTruth(node: SyntaxNode): boolean | undefined {
 
 function stringsTruth(node: SyntaxNode): boolean | undefined {
   if (node.type === 'string') return stringTruth(node);
-  const parts = operands(node).map(stringTruth);
-  if (parts.includes(true)) return true;
-  return parts.includes(undefined) ? undefined : false;
+  let result: boolean | undefined = false;
+  for (const part of operands(node)) {
+    const truth = stringTruth(part);
+    if (truth) return true;
+    if (truth === undefined) result = undefined;
+  }
+  return result;
 }
 
 /** A truth value established without invoking a Python object's conversion hooks. */
@@ -201,7 +205,7 @@ function matchedItems(clause: SyntaxNode): Map<number, SyntaxNode> | undefined {
   if (first?.id !== clause.id || !subject || !SEQUENCES.has(subject.type)) return undefined;
   const parts = sequencePattern(clause);
   const items = operands(subject);
-  if (!parts || items.length !== parts.length || items.some((item) => SPLATS.has(item.type)))
+  if (items.length !== parts?.length || items.some((item) => SPLATS.has(item.type)))
     return undefined;
   return captureItems(items, parts);
 }
@@ -447,8 +451,7 @@ export function loopReentry(
 
 function isFirstRangeGuard(first: SyntaxNode, target: SyntaxNode | null, initial: number): boolean {
   const condition = ungroup(first.childForFieldName('condition'));
-  if (!condition || condition.type !== 'comparison_operator' || condition.childCount !== 3)
-    return false;
+  if (condition?.type !== 'comparison_operator' || condition.childCount !== 3) return false;
   const [left, operator, right] = condition.children;
   if (operator?.type !== '==' || target?.type !== 'identifier') return false;
   const value = left?.type === 'identifier' && left.text === target.text ? right : left;

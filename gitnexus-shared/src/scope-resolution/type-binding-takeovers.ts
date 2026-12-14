@@ -126,7 +126,7 @@ const ownerIndexes = new WeakMap<readonly TypeBindingTakeover[], OwnerIndex | nu
 function ownerIndexOf(takeovers: readonly TypeBindingTakeover[]): OwnerIndex | undefined {
   const cached = ownerIndexes.get(takeovers);
   if (cached === null) return undefined;
-  if (cached !== undefined && cached.length === takeovers.length) return cached;
+  if (cached?.length === takeovers.length) return cached;
   const built = buildOwnerIndex(takeovers);
   ownerIndexes.set(takeovers, built ?? null);
   return built;
@@ -145,7 +145,7 @@ function bindingBoundaries(takeovers: readonly TypeBindingTakeover[]): SourcePos
   points.sort(comparePositions);
   const boundaries: SourcePosition[] = [];
   for (const point of points) {
-    const last = boundaries[boundaries.length - 1];
+    const last = boundaries.at(-1);
     if (last === undefined || comparePositions(last, point) !== 0) boundaries.push(point);
   }
   return boundaries;
@@ -166,12 +166,14 @@ function buildOwnerIndex(takeovers: readonly TypeBindingTakeover[]): OwnerIndex 
     while (next < takeovers.length && comparePositions(takeovers[next].from, boundary) <= 0) {
       active.push(next++);
     }
-    while (active.length > 0) {
-      const until = takeovers[active[active.length - 1]].until;
+    let owner = active.at(-1);
+    while (owner !== undefined) {
+      const until = takeovers[owner].until;
       if (until === undefined || comparePositions(boundary, until) < 0) break;
       active.pop();
+      owner = active.at(-1);
     }
-    owners.push(active.at(-1) ?? -1);
+    owners.push(owner ?? -1);
   }
   return {
     length: takeovers.length,

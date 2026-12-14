@@ -66,6 +66,7 @@ import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   CallResultAssignmentSite,
   ParsedFile,
+  Range,
   ReferenceSite,
   ScopeId,
   SymbolDefinition,
@@ -1019,6 +1020,29 @@ function isReceiverSite(site: ReferenceSite): site is ReferenceSite & {
   return (
     site.explicitReceiver !== undefined &&
     (site.kind === 'call' || site.kind === 'read' || site.kind === 'write')
+  );
+}
+
+/** An assignment cannot replace the value read by its own initializer.
+ * A callback parameter, however, belongs to a scope inside the call and
+ * depends on that call's selection throughout the callback body. */
+function callBindingVisibleAt(
+  assignment: CallResultAssignmentSite,
+  scope: Range,
+  use: Range,
+): boolean {
+  const call = assignment.callSite;
+  if (
+    call.endLine < use.startLine ||
+    (call.endLine === use.startLine && call.endCol <= use.startCol)
+  )
+    return true;
+  if (assignment.element === undefined) return false;
+  return (
+    (call.startLine < scope.startLine ||
+      (call.startLine === scope.startLine && call.startCol <= scope.startCol)) &&
+    (scope.endLine < call.endLine ||
+      (scope.endLine === call.endLine && scope.endCol <= call.endCol))
   );
 }
 
@@ -2363,13 +2387,7 @@ function emitReceiverBoundCallsInPass(
           const assignment = options.callResultProducers.get(
             callResultBindingKey(currentScopeId, baseName),
           );
-          // Arguments still read the previous binding while the producer is evaluating.
-          if (
-            assignment !== undefined &&
-            (assignment.callSite.endLine < site.atRange.startLine ||
-              (assignment.callSite.endLine === site.atRange.startLine &&
-                assignment.callSite.endCol <= site.atRange.startCol))
-          ) {
+          if (assignment && callBindingVisibleAt(assignment, currentScope.range, site.atRange)) {
             producerKey = selectedCallKey(parsed.filePath, assignment.callSite);
             selectedProducer = options.selectedCalls?.get(producerKey);
             unresolvedAssignment =
