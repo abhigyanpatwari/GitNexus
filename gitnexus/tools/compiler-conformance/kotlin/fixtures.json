@@ -18,13 +18,13 @@
       "schedule",
       "select"
     ],
-    "sites": 28,
-    "edges": 24
+    "sites": 36,
+    "edges": 31
   },
   {
     "project": "kotlin-rejected",
     "families": ["accept", "finish", "pick", "wide", "label"],
-    "sites": 7,
+    "sites": 9,
     "edges": 0,
     "diagnostics": [
       "Rejected.kt:7:38 ARGUMENT_TYPE_MISMATCH",
@@ -33,7 +33,9 @@
       "Rejected.kt:13:31 ARGUMENT_TYPE_MISMATCH",
       "Rejected.kt:14:20 UNRESOLVED_REFERENCE",
       "Rejected.kt:16:21 UNRESOLVED_REFERENCE_WRONG_RECEIVER",
-      "Rejected.kt:18:61 ARGUMENT_TYPE_MISMATCH"
+      "Rejected.kt:18:61 ARGUMENT_TYPE_MISMATCH",
+      "Rejected.kt:20:36 ARGUMENT_TYPE_MISMATCH",
+      "Rejected.kt:23:32 ARGUMENT_TYPE_MISMATCH"
     ]
   }
 ]

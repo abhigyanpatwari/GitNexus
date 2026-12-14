@@ -206,7 +206,12 @@ export function emitKotlinScopeCaptures(
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
   const typedLoopVariables = new Set<number>();
   // Emit in the usual capture order while sharing the lexical environment of each binder.
-  const binderTypes: KotlinBinderTypes = { loops: [], lambdas: [], typedLoopVariables };
+  const binderTypes: KotlinBinderTypes = {
+    loops: [],
+    lambdas: [],
+    typedLoopVariables,
+    argumentTypes: new Map(),
+  };
   const out: CaptureMatch[] = [
     ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
     ...binderTypes.loops,
@@ -510,8 +515,17 @@ export function emitKotlinScopeCaptures(
         const name = groupedNodes['@declaration.name'];
         if (fnNode.parent?.type === 'source_file' && name) {
           const visibility = packageFunctionVisibility(fnNode);
-          const range = grouped['@declaration.name'].range;
-          if (visibility) packageFunctions[`${range.startLine}:${range.startCol}`] = visibility;
+          if (visibility) {
+            const range = grouped['@declaration.name'].range;
+            packageFunctions[`${range.startLine}:${range.startCol}`] = visibility;
+          } else {
+            // Keep file-private overloads available locally and out of imports.
+            grouped['@declaration.is-exported'] = syntheticCapture(
+              '@declaration.is-exported',
+              fnNode,
+              'false',
+            );
+          }
         }
         const arity = computeKotlinArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
@@ -560,7 +574,14 @@ export function emitKotlinScopeCaptures(
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
-          JSON.stringify(kotlinArgumentTypes(args, grouped[callTag]!.range, argumentCalls)),
+          JSON.stringify(
+            kotlinArgumentTypes(
+              args,
+              grouped[callTag]!.range,
+              argumentCalls,
+              binderTypes.argumentTypes,
+            ),
+          ),
         );
       }
     }
@@ -802,6 +823,7 @@ interface KotlinBinderTypes {
   readonly loops: CaptureMatch[];
   readonly lambdas: CaptureMatch[];
   readonly typedLoopVariables: Set<number>;
+  readonly argumentTypes: Map<number, string>;
 }
 
 function synthesizeKotlinLoopBindings(
@@ -1349,16 +1371,14 @@ function findEnclosingCallExpression(lambdaNode: SyntaxNode): SyntaxNode | null 
   return null;
 }
 
-/** The nodes that declare a name in a function body, for the local-assignment
- *  synthesis: a local, a loop body (its loop's variables), a lambda (its
- *  parameters), a catch block (its parameter) and a nested function (its
- *  parameters). */
+/** Visit arguments alongside the declarations that can change their bindings. */
 const KOTLIN_LOCAL_BINDERS = [
   'property_declaration',
   'control_structure_body',
   'lambda_literal',
   'catch_block',
   'function_declaration',
+  'value_argument',
 ];
 
 function kotlinLocalBindings(fnNode: SyntaxNode) {
@@ -1429,11 +1449,28 @@ function appendKotlinLoopBindings(
   for (const name of names) declare(name.text, type ?? undefined, node.endPosition);
 }
 
+// Save the positional argument's type before a later declaration can shadow
+// the binding. Named arguments need a parameter mapping first.
+function captureKotlinArgumentType(
+  node: SyntaxNode,
+  localTypes: KotlinLocals,
+  argumentTypes: Map<number, string>,
+): void {
+  const value = node.namedChildCount === 1 ? node.namedChild(0) : null;
+  if (value?.type !== 'simple_identifier') return;
+  const type = localTypes.get(value.text);
+  if (type !== undefined) argumentTypes.set(node.id, type);
+}
+
 function captureKotlinParameters(
   node: SyntaxNode,
   { localTypes, declare }: ReturnType<typeof kotlinLocalBindings>,
   { returnTypes, binderTypes, classMembers }: KotlinLocalContext,
 ): void {
+  if (node.type === 'value_argument') {
+    captureKotlinArgumentType(node, localTypes, binderTypes.argumentTypes);
+    return;
+  }
   // A loop variable, lambda parameter or catch parameter hides an outer
   // declaration of its name inside its body, with the type its own
   // binding has: `for (l in us) { val c = l }` types `c` as `l` does.

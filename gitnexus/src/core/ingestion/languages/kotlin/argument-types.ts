@@ -7,7 +7,9 @@
  *   - literals, and calls identified after workspace bindings are available;
  *   - identifiers naming a parameter or local declared with a plain,
  *     non-null, non-generic type, or initialized from a literal or a
- *     constructor call.
+ *     constructor call;
+ *   - inferred locals and unannotated loop or lambda parameters when the
+ *     lexical binding supplies a simple type at the call.
  * Everything else stays unknown: nullable (`T?`) and generic types erase to a
  * spelling a different overload shares, and a variable tested with `is` or cast
  * with `as` may be smart-cast to a subtype that a more specific overload takes.
@@ -17,7 +19,10 @@ import type { Range } from 'gitnexus-shared';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { simpleValue } from './index-values.js';
 
-type ArgumentType = string | { readonly call: string };
+// Only inferred variables consult the lexical binding. An explicit but
+// unusable annotation (e.g. Int?) must stay unknown, even if it hides an Int.
+const INFERRED_LOCAL = Symbol('inferred local');
+type ArgumentType = string | { readonly call: string } | typeof INFERRED_LOCAL;
 
 /** The suffix records an explicit arity. No suffix allows an implicit `it`. */
 export const KOTLIN_LAMBDA = '<lambda>';
@@ -40,12 +45,14 @@ export function kotlinArgumentTypes(
   args: readonly SyntaxNode[],
   range: Range,
   calls: Record<string, string[]>,
+  bindings: ReadonlyMap<number, string>,
 ): string[] {
   // A named argument binds by name and a spread (`*xs`) fills several
   // parameters, so no argument's slot is known.
   if (args.some(bindsOutOfSlot)) return args.map(() => '');
   return args.map((arg, index) => {
     const type = argumentType(arg, args.length > 1);
+    if (type === INFERRED_LOCAL) return inferredVariableType(arg, bindings.get(arg.id));
     if (typeof type === 'string') return type;
     // A call may also initialize a local used here. Keep its original scope
     // and position by referencing the inner call site, never its spelling.
@@ -80,14 +87,14 @@ export function isUppercaseName(text: string): boolean {
 
 // A type parameter can shadow a class or even a built-in like Int. Check
 // the declaration's scope, since an inner call may introduce other names.
-function isTypeParameter(name: SyntaxNode): boolean {
+function isTypeParameter(name: SyntaxNode, spelling: string): boolean {
   for (let scope = name.parent; scope; scope = scope.parent) {
     if (scope.type !== 'function_declaration' && scope.type !== 'class_declaration') continue;
     const params = scope.namedChildren.find((child) => child.type === 'type_parameters');
     if (
       params?.namedChildren.some(
         (param) =>
-          param.namedChildren.find((child) => child.type === 'type_identifier')?.text === name.text,
+          param.namedChildren.find((child) => child.type === 'type_identifier')?.text === spelling,
       )
     )
       return true;
@@ -95,12 +102,21 @@ function isTypeParameter(name: SyntaxNode): boolean {
   return false;
 }
 
+function inferredVariableType(arg: SyntaxNode, type: string | undefined): string {
+  if (!type || !/^[\p{L}_][\p{L}\p{N}_]*$/u.test(type)) return '';
+  return variableArgumentType(arg, type);
+}
+
+function variableArgumentType(node: SyntaxNode, type: string): string {
+  if (isTypeParameter(node, type)) return '';
+  // `Int` variables do not convert to `Long`; only literals do.
+  return type === 'Int' ? 'kotlin.Int' : type;
+}
+
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   if (typeNode?.type !== 'user_type' || typeNode.namedChildCount !== 1) return '';
   const name = typeNode.namedChild(0);
-  if (name?.type !== 'type_identifier' || isTypeParameter(name)) return '';
-  // `Int` variables do not convert to `Long`; only literals do.
-  return name.text === 'Int' ? 'kotlin.Int' : name.text;
+  return name?.type === 'type_identifier' ? variableArgumentType(name, name.text) : '';
 }
 
 const TYPE_NODES: ReadonlySet<string> = new Set([
@@ -132,7 +148,6 @@ const STOP_TYPES: ReadonlySet<string> = new Set([
  */
 function declaredIdentifierType(identifier: SyntaxNode): ArgumentType {
   const name = identifier.text;
-  if (name === 'it') return '';
   let child: SyntaxNode = identifier;
   for (let node = identifier.parent; node !== null; child = node, node = node.parent) {
     if (STOP_TYPES.has(node.type)) return '';
@@ -179,13 +194,13 @@ function declaredIn(
   }
 }
 
-function loopVariableType(loop: SyntaxNode, name: string): string | undefined {
+function loopVariableType(loop: SyntaxNode, name: string): ArgumentType | undefined {
   const pattern = loop.namedChildren.find((c) => c?.type === 'multi_variable_declaration');
   if (pattern) return componentNames(pattern).includes(name) ? '' : undefined;
   const variable = loop.namedChildren.find((c) => c?.type === 'variable_declaration');
-  return variable && variableName(variable) === name
-    ? variableTypeSpelling(typeChild(variable))
-    : undefined;
+  if (!variable || variableName(variable) !== name) return undefined;
+  const type = typeChild(variable);
+  return type ? variableTypeSpelling(type) : INFERRED_LOCAL;
 }
 
 function whenSubjectType(expression: SyntaxNode, name: string): ArgumentType | undefined {
@@ -216,11 +231,14 @@ function parameterType(fn: SyntaxNode, name: string): string | undefined {
   return undefined;
 }
 
-function lambdaParameterType(lambda: SyntaxNode, name: string): string | undefined {
+function lambdaParameterType(lambda: SyntaxNode, name: string): ArgumentType | undefined {
   const params = lambda.namedChildren.find((c) => c?.type === 'lambda_parameters');
+  if (!params && name === 'it') return INFERRED_LOCAL;
   for (const param of params?.namedChildren ?? []) {
     if (param?.type === 'variable_declaration' && variableName(param) === name) {
-      return variableTypeSpelling(typeChild(param));
+      const type = typeChild(param);
+      if (!type && params?.namedChildCount === 1) return INFERRED_LOCAL;
+      return variableTypeSpelling(type);
     }
     // A destructured `(a, b) ->` binds names whose types are not declared here.
     if (param?.type === 'multi_variable_declaration' && componentNames(param).includes(name))
@@ -297,6 +315,7 @@ function localType(statement: SyntaxNode, variable: SyntaxNode): ArgumentType {
     (c) => c !== null && c.id !== variable.id && c.type !== 'binding_pattern_kind',
   );
   const type = value === undefined ? '' : expressionType(value);
+  if (type === '' && statement.type === 'property_declaration') return INFERRED_LOCAL;
   return type === 'Int' ? 'kotlin.Int' : type;
 }
 

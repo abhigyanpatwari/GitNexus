@@ -16,3 +16,9 @@ fun String.label() = this
 fun badLiteral() = 5.label()
 
 fun <Int> genericWidth(sink: Sink, value: Int) { sink.accept(value) }
+fun <Int> genericLoop(sink: Sink, items: List<Int>) {
+    for (item in items) sink.accept(item)
+}
+fun nullableItem(sink: Sink, items: List<Int?>) {
+    items.forEach { sink.accept(it) }
+}
