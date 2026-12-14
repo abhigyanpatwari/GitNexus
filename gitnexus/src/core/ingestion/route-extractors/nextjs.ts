@@ -105,7 +105,9 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
  * is not checked against the literal.
  */
 function isPathParam(segment: string): boolean {
-  if (segment.startsWith('{')) return /^\{[A-Za-z_]\w*(?::[^{}]*)?\}$/.test(segment);
+  // Starlette's `{name:path}` spans segments: a catch-all, not one parameter.
+  if (segment.startsWith('{'))
+    return /^\{[A-Za-z_]\w*(?::[^{}]*)?\}$/.test(segment) && !segment.endsWith(':path}');
   const name = /^:[A-Za-z_]\w*/.exec(segment)?.[0];
   if (name === undefined) return false;
   const rest = segment.slice(name.length);
@@ -116,11 +118,10 @@ function isPathParam(segment: string): boolean {
 /**
  * Segments of equal count match pairwise: a dynamic segment on either side
  * (`[param]`, `[slug]`) matches any segment, and a literal fills a `:id` or
- * `{id}` route parameter only when the route does not open with such a
- * parameter and the request spells every static segment of the route (a
- * request's `[param]` spells none): `/users/42` reaches
- * `/users/:id`, while `/42/sessions` does not reach `/:projectId/sessions`,
- * which a router mounted at an unknown prefix serves.
+ * `{id}` route parameter only when the request spells every static segment of
+ * the route (a request's `[param]` spells none): `/users/42` reaches
+ * `/users/:id`, while `/[param]/42` does not, since its `[param]` would stand
+ * for `users`.
  */
 function segmentsMatch(fetchParts: string[], routeParts: string[]): boolean {
   let fillsParam = false;
@@ -135,5 +136,5 @@ function segmentsMatch(fetchParts: string[], routeParts: string[]): boolean {
     if (!isPathParam(route)) return false;
     fillsParam = true;
   }
-  return !fillsParam || (!staticUnspelled && !isPathParam(routeParts[0]));
+  return !fillsParam || !staticUnspelled;
 }

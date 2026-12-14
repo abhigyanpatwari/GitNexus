@@ -242,13 +242,13 @@ describe('routeMatches', () => {
     ['/users/42', '/users/:id(\\d+)'],
     ['/users/42', '/users/:id(\\d+)?'],
     ['/users/42', '/users/{id:int}'],
+    ['/42', '/:id'],
+    ['/42/sessions', '/:projectId/sessions'],
   ])('the literal %s fills a param of %s', (fetchURL, routeURL) => {
     expect(routeMatches(fetchURL, routeURL)).toBe(true);
   });
 
   it.each([
-    ['/42/sessions', '/:projectId/sessions'],
-    ['/42', '/:id'],
     ['/[param]/42', '/users/:id'],
     ['/users/42/posts', '/users/:id/comments'],
     ['/users/42', '/users/:id.json'],
@@ -257,15 +257,17 @@ describe('routeMatches', () => {
     ['/users/42', '/users/v:id'],
     ['/users/42', '/users/v{id}'],
     ['/items/42', '/items/{$}'],
+    ['/vite.svg', '/{full_path:path}'],
     ['/items/42', '/items/:$id'],
     ['/users/42', '/users/*'],
   ])('the literal %s leaves alone %s', (fetchURL, routeURL) => {
     expect(routeMatches(fetchURL, routeURL)).toBe(false);
   });
 
-  it('keeps a request param matching a route param anywhere', () => {
+  it('keeps a request param matching any segment when no literal fills a param', () => {
     expect(routeMatches('/[param]/sessions', '/:projectId/sessions')).toBe(true);
     expect(routeMatches('/users/[param]', '/users/{id}')).toBe(true);
+    expect(routeMatches('/api/[param]/grants', '/api/orgs/grants')).toBe(true);
   });
 });
 

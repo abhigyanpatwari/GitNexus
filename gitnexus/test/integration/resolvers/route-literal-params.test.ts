@@ -1,23 +1,20 @@
 import { describe, it, expect } from 'vitest';
-import { getNodesByLabel, getRelationships, useFixture } from './helpers.js';
+import { getRelationships, useFixture } from './helpers.js';
 
 // A request written with a literal id reaches the route that declares the id as a
 // parameter (`/users/:id`, `/items/{item_id}`); a static route of the same shape
-// wins, and a route that opens with a parameter (a router mounted at a prefix the
-// index does not know) takes no literal.
+// wins, and a request whose `[param]` would stand for a static segment of the
+// route takes no literal there.
 describe('a literal request path reaches a parameterized route', () => {
   const result = useFixture('route-literal-params', {
     'server.ts': `
       import express from 'express';
       const app = express();
-      const sessions = express.Router();
       function getMe() {}
       function getUser() {}
-      function listSessions() {}
       app.get('/users/me', getMe);
       app.get('/users/:id', getUser);
-      sessions.get('/:projectId/sessions', listSessions);
-      export { app, sessions };
+      export { app };
     `,
     'main.py': `
 from fastapi import FastAPI
@@ -32,7 +29,7 @@ def read_item(item_id: str):
     'client-user.ts': `export const loadUser = () => fetch('/users/42');`,
     'client-me.ts': `export const loadMe = () => fetch('/users/me');`,
     'client-item.ts': `export const loadItem = () => fetch('/items/abc');`,
-    'client-sessions.ts': `export const loadSessions = () => fetch('/42/sessions');`,
+    'client-section.ts': 'export const loadSection = (section: string) => fetch(`/${section}/42`);',
   });
 
   const fetched = (file: string) =>
@@ -50,8 +47,7 @@ def read_item(item_id: str):
     expect(fetched('client-me.ts')).toEqual(['/users/me']);
   });
 
-  it('gives a route opening with a parameter no literal', () => {
-    expect(getNodesByLabel(result(), 'Route')).toContain('/:projectId/sessions');
-    expect(fetched('client-sessions.ts')).toEqual([]);
+  it('does not let a [param] stand for a static segment while a literal fills the id', () => {
+    expect(fetched('client-section.ts')).toEqual([]);
   });
 });
