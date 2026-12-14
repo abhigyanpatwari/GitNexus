@@ -98,9 +98,20 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
   return segmentsMatch(fetchParts, routeParts);
 }
 
-/** A whole route segment that names one path parameter: `:id` or `{id}`. */
-const isPathParam = (segment: string): boolean =>
-  /^:[A-Za-z_]\w*$/.test(segment) || /^\{[A-Za-z_]\w*\}$/.test(segment);
+/**
+ * A whole route segment that names one path parameter: `:id`, Express 4's
+ * optional `:id?` and a constrained `:id(\d+)` (Express 4, NestJS), `{id}` and
+ * a constrained `{id:int}` (FastAPI, Spring, ASP.NET). The constraint itself
+ * is not checked against the literal.
+ */
+function isPathParam(segment: string): boolean {
+  if (segment.startsWith('{')) return /^\{[A-Za-z_]\w*(?::[^{}]*)?\}$/.test(segment);
+  const name = /^:[A-Za-z_]\w*/.exec(segment)?.[0];
+  if (name === undefined) return false;
+  const rest = segment.slice(name.length);
+  const constraint = rest.endsWith('?') ? rest.slice(0, -1) : rest;
+  return constraint === '' || (constraint.startsWith('(') && constraint.endsWith(')'));
+}
 
 /**
  * Segments of equal count match pairwise: a dynamic segment on either side

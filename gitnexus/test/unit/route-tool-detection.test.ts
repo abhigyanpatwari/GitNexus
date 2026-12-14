@@ -238,6 +238,10 @@ describe('routeMatches', () => {
     ['/api/a/b', '/api/:first/:second'],
     ['/api/[param]/files/7', '/api/:repo/files/:file'],
     ['/v2/items/x', '/v2/items/{item_id}'],
+    ['/users/42', '/users/:id?'],
+    ['/users/42', '/users/:id(\\d+)'],
+    ['/users/42', '/users/:id(\\d+)?'],
+    ['/users/42', '/users/{id:int}'],
   ])('the literal %s fills a param of %s', (fetchURL, routeURL) => {
     expect(routeMatches(fetchURL, routeURL)).toBe(true);
   });
@@ -247,9 +251,8 @@ describe('routeMatches', () => {
     ['/42', '/:id'],
     ['/[param]/42', '/users/:id'],
     ['/users/42/posts', '/users/:id/comments'],
-    ['/users/42', '/users/:id?'],
-    ['/users/42', '/users/{id:\\d+}'],
     ['/users/42', '/users/:id.json'],
+    ['/files/a', '/files/:name(\\w+).json'],
     ['/users/42', '/users/{id}.json'],
     ['/users/42', '/users/v:id'],
     ['/users/42', '/users/v{id}'],
