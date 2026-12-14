@@ -292,6 +292,26 @@ async function withExclusiveSlotLock<T>(
   }
 }
 
+/**
+ * A portable bundle claims to represent a committed tree. A pristine checkout
+ * whose HEAD equals `meta.lastCommit` is not enough: analyze records that
+ * commit even when the graph was built from a dirty snapshot. Require the
+ * coverage receipt that shared publication already uses (`dirtyPaths: []`).
+ */
+function assertCleanIndexedSnapshot(meta: RepoMeta): void {
+  const dirtyPaths = meta.indexCoverage?.dirtyPaths;
+  if (!Array.isArray(dirtyPaths)) {
+    throw new IndexTransferError(
+      'Refusing to export without a clean indexCoverage receipt; re-analyze on a pristine checkout first',
+    );
+  }
+  if (dirtyPaths.length > 0) {
+    throw new IndexTransferError(
+      'Refusing to export an index built from a dirty working tree; re-analyze on a pristine checkout first',
+    );
+  }
+}
+
 function assertExportableCheckout(repoPath: string, meta: RepoMeta): string {
   if (meta.incrementalInProgress || meta.graphWriteCollapsed) {
     throw new IndexTransferError(
@@ -309,6 +329,7 @@ function assertExportableCheckout(repoPath: string, meta: RepoMeta): string {
       `HEAD (${head || 'unknown'}) does not match indexed commit ${meta.lastCommit}`,
     );
   }
+  assertCleanIndexedSnapshot(meta);
   if (schemaFingerprintMismatch(meta.schemaFingerprint)) {
     throw new IndexTransferError(
       'Index schemaFingerprint does not match this CLI; re-analyze before exporting',
