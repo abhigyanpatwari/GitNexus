@@ -38,6 +38,20 @@ function buildReporter(temp) {
   return reporter;
 }
 
+// A diagnostic belongs to the innermost send, even if the outer selector
+// is also under test. Include unselected sends so their errors cannot be
+// attributed to a selected parent.
+function messageDiagnostics(messages, errors) {
+  const size = (message) => message.finish - message.offset;
+  const innerFirst = messages.toSorted((a, b) => size(a) - size(b));
+  return Map.groupBy(errors, (error) =>
+    innerFirst.find(
+      (send) =>
+        send.file === error.file && send.offset <= error.offset && error.offset < send.finish,
+    ),
+  );
+}
+
 function objectiveCReport(reporter, { root, files, names }) {
   const units = files.filter((file) => !file.endsWith('.h'));
   assert.equal(units.length, 1, 'Expected one translation unit per project');
@@ -48,11 +62,14 @@ function objectiveCReport(reporter, { root, files, names }) {
   const { symbols, declarations, messages, errors } = parseClangOutput(output, positions, names);
   const calls = [];
   const rejected = [];
-  for (const { file, offset, start, end, finish, name, id, owner } of messages) {
+  const byMessage = messageDiagnostics(messages, errors);
+  for (const message of messages) {
+    const { file, offset, start, end, finish, name, id, owner } = message;
+    if (!names.has(name)) continue;
     const site = { file, start, end, name };
-    const diagnostics = errors.filter((e) => e.file === file);
+    const diagnostics = byMessage.get(message);
     // Recovery can supply an unrelated method even when Clang diagnoses the receiver.
-    if (diagnostics.some((e) => offset <= e.offset && e.offset < finish)) {
+    if (diagnostics) {
       diagnosticForCall(diagnostics, offset, finish, file + ':' + start);
       rejected.push({ ...site, status: 'rejected' });
     } else {
@@ -99,17 +116,16 @@ function parseClangOutput(output, positions, names) {
       if (!symbols.has(id) || owner === '0') symbols.set(id, method);
     } else {
       assert.equal(kind, 'message');
-      if (names.has(name))
-        messages.push({
-          file,
-          offset,
-          start,
-          end: position(Number(finish)),
-          finish: Number(finish),
-          name,
-          id,
-          owner,
-        });
+      messages.push({
+        file,
+        offset,
+        start,
+        end: position(Number(finish)),
+        finish: Number(finish),
+        name,
+        id,
+        owner,
+      });
     }
   }
   return { symbols, declarations, messages, errors };

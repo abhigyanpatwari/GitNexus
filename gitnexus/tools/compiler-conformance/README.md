@@ -142,7 +142,9 @@ The analyzer can still identify a method after rejecting the preceding list inde
 
 On Ubuntu, install `clang` and `libclang-dev` together and put the matching LLVM `bin` directory first on `PATH`. The [Clang visitor](objective-c/report.c) needs no Apple SDK. Each [project](objective-c/fixtures.json) has one `.m` or `.mm` translation unit plus any imported headers. List full selectors including colons. Clang supplies a unique symbol reference (USR) for each method. Each physical declaration is checked, while a declared method and its implementation share one graph endpoint.
 
-The [graph adapter](objective-c/graph.mjs) reads provider source bindings for each bracketed send and checks the pipeline's published `CALLS` pairs separately. A named C function can send a message just as a method can. Multiple sends can share a pair. A protocol receiver selects the protocol declaration. Dynamic dispatch, category collisions and candidate evidence are covered by the provider's resolution tests.
+The [graph adapter](objective-c/graph.mjs) compares bracketed sends inside methods and functions. It checks the pipeline's published `CALLS` pairs separately. Multiple sends can share a pair. A protocol receiver selects the protocol declaration. Dynamic dispatch, category collisions and candidate evidence are covered by the provider's resolution tests.
+
+The [nested-send fixture](../../test/fixtures/compiler-conformance/objective-c-nested/Client.mm) checks that the diagnostic for `[reader read]` belongs to that send alone. The enclosing `consume:` still resolves. Both reports exclude the file-scope initializer because it has no caller. The `ping` inside `exercise` still contributes a call site and an edge.
 
 ## Java fixtures
 

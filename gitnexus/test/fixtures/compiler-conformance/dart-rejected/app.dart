@@ -20,3 +20,7 @@ void nullableString(List<Writer> writers, String? value) {
 void nullableList(List<Writer> writers, List<int>? key) {
   writers[key].write();
 }
+
+void rawList(List<Writer> writers, List key) {
+  writers[key].write();
+}

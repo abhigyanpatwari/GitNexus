@@ -73,7 +73,8 @@ function messageSites(parsed, names, bindings, family, canonical) {
   const sites = [];
   for (const file of parsed) {
     for (const [site] of objectiveCRenameEvidence(file).messages) {
-      if (!names.has(site.name)) continue;
+      // File-scope initializers have no callable in the published graph.
+      if (site.inScope === file.moduleScope || !names.has(site.name)) continue;
       const { startLine, startCol, endLine, endCol } = site.atRange;
       const row = {
         file: file.filePath,

@@ -6,6 +6,13 @@
     "edges": 9
   },
   {
+    "project": "objective-c-nested",
+    "families": ["ping", "consume:", "read"],
+    "sites": 3,
+    "edges": 2,
+    "diagnostics": ["Client.mm:16:27 'Reader' may not respond to 'read'"]
+  },
+  {
     "project": "objective-c-rejected",
     "families": ["write"],
     "sites": 1,

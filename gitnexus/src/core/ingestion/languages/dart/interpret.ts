@@ -123,6 +123,19 @@ export function dartAwaitedType(text: string): string | undefined {
   return inner === '' || inner === 'void' || inner === 'dynamic' ? undefined : inner;
 }
 
+function invalidIndexOperand(via: Extract<ElementAccessRoute, { kind: 'index' }>): boolean {
+  const key = via.operand;
+  if (!key || !invalidDartListIndex(key.value)) return false;
+  // A typedef can shadow a core type, e.g. `typedef String = int`.
+  // A literal keeps its intrinsic type regardless of names in scope.
+  if (key.kind === 'literal' || key.value.endsWith('?')) return true;
+  return !via.hasDeclaration?.(
+    key.value,
+    (claim) =>
+      claim.status === 'resolved' && claim.bindings.some(({ def }) => def.type === 'TypeAlias'),
+  );
+}
+
 export function dartElementTypeOf(
   containerType: string,
   via: ElementAccessRoute,
@@ -130,33 +143,40 @@ export function dartElementTypeOf(
   if (via.kind === 'await') return dartAwaitedType(containerType);
   if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
   if (via.hasDeclaration?.('List')) return;
-  if (via.operand && invalidDartListIndex(via.operand.value)) return via.rejectOperand?.();
+  if (invalidIndexOperand(via)) return via.rejectOperand?.();
   const element = /^List<(.+)>\??$/.exec(containerType)?.[1]?.replace(/\?$/, '');
   if (!element || element === 'dynamic' || element === 'void') return;
   return element;
+}
+
+function bindingType(captures: CaptureMatch, text: string): string {
+  // An explicitly raw List cannot be an integer key. Its implicit dynamic
+  // element supplies no target, and the bare name could bind a user class.
+  if (
+    /^List\??$/.test(text) &&
+    (captures['@type-binding.parameter'] || captures['@type-binding.annotation'])
+  ) {
+    return 'List<dynamic>';
+  }
+  // Keep qualified names, including namespace calls (#3498).
+  if (
+    (captures['@type-binding.constructor'] && text.includes('.')) ||
+    /^[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\??$/.test(text)
+  ) {
+    return text.replace(/\?$/, '');
+  }
+  // Only the await step can unwrap a Future returned by a call (DART-04).
+  if (captures['@type-binding.return'] && dartAwaitedType(text) !== undefined) {
+    return text.trim().replace(/\?$/, '');
+  }
+  return normalizeDartType(text);
 }
 
 export function interpretDartTypeBinding(captures: CaptureMatch): ParsedTypeBinding | null {
   const nameCap = captures['@type-binding.name'];
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
-
-  // A call-derived `prefix.member` names a namespace function or a member
-  // call, not a library-prefixed type, so it keeps its prefix (#3498).
-  //
-  // An awaitable RETURN (`Future<User>`, carried whole by
-  // `awaitableReturnSpelling`) is kept whole rather than unwrapped: the
-  // binding is read for the function's name with or without an await, and
-  // `svc.getUserAsync().save()` must not type the Future as a `User`. The
-  // fold's await step unwraps it through `dartAwaitedType` (DART-04).
-  const rawType =
-    (captures['@type-binding.constructor'] !== undefined && typeCap.text.includes('.')) ||
-    /^[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\??$/.test(typeCap.text)
-      ? typeCap.text.replace(/\?$/, '')
-      : captures['@type-binding.return'] !== undefined &&
-          dartAwaitedType(typeCap.text) !== undefined
-        ? typeCap.text.trim().replace(/\?+$/, '')
-        : normalizeDartType(typeCap.text);
+  const rawType = bindingType(captures, typeCap.text);
   if (
     rawType === '' ||
     rawType === 'void' ||

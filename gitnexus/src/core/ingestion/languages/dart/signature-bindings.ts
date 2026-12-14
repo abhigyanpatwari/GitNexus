@@ -142,12 +142,11 @@ function exposesList(part: SyntaxNode): boolean {
 }
 
 function parameterSpelling(owner: SyntaxNode, type: string, generic: string | null | undefined) {
-  if (!generic) return type;
-  if (type === 'List' || generic === type + '?') return generic;
-  if (!type.endsWith('.List')) return type;
-  const prefix = type.slice(0, type.indexOf('.'));
-  if (importsCoreList(owner, prefix)) return generic.slice(prefix.length + 1);
-  return type;
+  if (type.endsWith('.List')) {
+    const prefix = type.slice(0, type.indexOf('.'));
+    if (importsCoreList(owner, prefix)) return (generic ?? type).slice(prefix.length + 1);
+  }
+  return generic && (type === 'List' || generic === type + '?') ? generic : type;
 }
 
 /**

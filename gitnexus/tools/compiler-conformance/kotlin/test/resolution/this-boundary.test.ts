@@ -3,9 +3,8 @@ import { callEdges as callEdgesFor } from '../../../support/worker.js';
 
 describe('Kotlin receiver ownership', () => {
   it('leaves other languages untouched: a Kotlin lambda still sees the receiver', async () => {
-    // `ownsReceivers` is unset for every language but JS/TS, so a Kotlin lambda
-    // — which DOES capture the enclosing `this` — must keep resolving. This is
-    // the guard against the boundary leaking into shared code.
+    // A Kotlin lambda can use the enclosing receiver even when the lambda
+    // itself is the caller recorded for this.m().
     expect(
       await callEdgesFor(
         'K.kt',
@@ -13,13 +12,7 @@ describe('Kotlin receiver ownership', () => {
           '\n',
         ),
       ),
-      // Attributed to `f` since #2699 S2. Kotlin still scopes `lambda_literal`
-      // as a BLOCK (#1757 — that has NOT changed), but a Block-kind scope is now
-      // accepted as a caller anchor when the scope IS the callable's body, so
-      // the lambda is its own anchor. The property this test exists for is
-      // unchanged and is what the assertion still checks: `this` inside a Kotlin
-      // lambda resolves to the enclosing receiver, so the `this.m()` edge exists.
-      // Only its SOURCE moved, from `run` to `run.f`.
+      // The lambda body is a block (#1757) and supplies the caller run.f (#2699).
     ).toContain('Method:K.kt:K.run.f@2:16 -> Method:K.kt:K.m#0');
   });
 });

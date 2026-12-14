@@ -27,7 +27,8 @@ static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientD
   int method = kind == CXCursor_ObjCInstanceMethodDecl || kind == CXCursor_ObjCClassMethodDecl;
   int function = kind == CXCursor_FunctionDecl && clang_isCursorDefinition(cursor);
   int callable = method || function;
-  if (!callable && kind != CXCursor_ObjCMessageExpr) return CXChildVisit_Recurse;
+  // A global initializer has no method or function to own a CALLS edge.
+  if (!callable && (kind != CXCursor_ObjCMessageExpr || !data)) return CXChildVisit_Recurse;
 
   CXSourceRange range = clang_getCursorExtent(cursor);
   CXString selector = clang_getCursorSpelling(cursor);
@@ -48,7 +49,7 @@ static enum CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientD
     printf("%u\n", clang_isCursorDefinition(cursor));
     clang_visitChildren(cursor, visit, &usr);
   } else {
-    printf("%s\n", data ? clang_getCString(*(CXString *)data) : "");
+    printf("%s\n", clang_getCString(*(CXString *)data));
   }
   clang_disposeString(usr);
   clang_disposeString(selector);

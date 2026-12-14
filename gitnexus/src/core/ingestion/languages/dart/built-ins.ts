@@ -34,7 +34,7 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
   'listen',
 ]);
 
-const nonIntegerIndexTypes = new Set(['String', 'num', 'double', 'bool', 'Null', 'Object']);
+const nonIntegerIndexTypes = new Set(['String', 'num', 'double', 'bool', 'Null', 'Object', 'List']);
 
 /** A promoted int? arrives as int in its branch. Leave unknown names alone
  * because a type alias or a type parameter can denote int. */

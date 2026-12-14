@@ -8,19 +8,20 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 17,
-    "edges": 16
+    "sites": 18,
+    "edges": 17
   },
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 4,
+    "sites": 5,
     "edges": 0,
     "diagnostics": [
       "app.dart:8:9 UNDEFINED_METHOD",
       "app.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:17:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
-      "app.dart:21:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"
+      "app.dart:21:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "app.dart:25:10 ARGUMENT_TYPE_NOT_ASSIGNABLE"
     ]
   }
 ]

@@ -38,6 +38,8 @@ void localBool(List<User> users, bool v) { bool key = v; users[key].save(); }
 void nullableDouble(List<User> users, double? key) { users[key].save(); }
 void nullableDate(List<User> users, DateTime? key) { users[key].save(); }
 void nullableList(List<User> users, List<int>? key) { users[key].save(); }
+void rawList(List<User> users, List key) { users[key].save(); }
+void localList(List<User> users, List v) { List key = v; users[key].save(); }
 void local() { final List<User> users = []; users[0].save(); }
 void onReturn(Repo r) { r.fetch()[0].save(); }
 void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
@@ -53,6 +55,7 @@ void wrongType(List<User> users, String key) { users[key].save(); }
 void numericIndex(List<User> users, num key) { users[key].save(); }
 void noIndex(List<User> users) { users.save(); }
 void unknown(List<dynamic> users) { users[0].save(); }
+void rawContainer(List users) { users[0].save(); }
 void wrongTypeArg(Repo r) { r.fetch().save(); }
 void untyped(dynamic xs) { xs[0].save(); }
 void custom(Box<User> box) { box[0].save(); }
@@ -112,8 +115,11 @@ describe('Dart typed postfix receivers', () => {
     'nullableDouble',
     'nullableDate',
     'nullableList',
+    'rawList',
+    'localList',
     'noIndex',
     'unknown',
+    'rawContainer',
     'wrongTypeArg',
     'untyped',
     'custom',
@@ -162,6 +168,7 @@ class User { void save() {} }
 void qualified(sdk.List<data.User> users) { users[0].save(); }
 void integerKey(sdk.List<data.User> users, sdk.int key) { users[key].save(); }
 void badKey(sdk.List<data.User> users, sdk.String? key) { users[key].save(); }
+void rawListKey(sdk.List<data.User> users, sdk.List key) { users[key].save(); }
 void custom(other.List<User> users) { users[0].save(); }
 void hidden(filtered.List<User> users) { users[0].save(); }
 void excluded(different.List<User> users) { users[0].save(); }
@@ -175,6 +182,26 @@ void excluded(different.List<User> users) { users[0].save(); }
       'Method:types.dart:User.save#0',
       'Method:types.dart:User.save#0',
     ]);
+  });
+});
+
+describe('a Dart type alias that shadows a built-in name', () => {
+  const run = useFixture('dart-index-alias', {
+    'app.dart': `typedef String = int;
+class User { void save() {} }
+void parameter(List<User> users, String key) { users[key].save(); }
+void local(List<User> users, String n) { String key = n; users[key].save(); }
+void nullable(List<User> users, String? key) { users[key].save(); }
+void literal(List<User> users) { users['x'].save(); }
+`,
+  });
+
+  it('respects the alias on declarations without retyping literals or nullable keys', () => {
+    expect(
+      getRelationships(run(), 'CALLS')
+        .map(({ source, rel }) => source + ' -> ' + rel.targetId)
+        .sort(),
+    ).toEqual(['local -> Method:app.dart:User.save#0', 'parameter -> Method:app.dart:User.save#0']);
   });
 });
 
