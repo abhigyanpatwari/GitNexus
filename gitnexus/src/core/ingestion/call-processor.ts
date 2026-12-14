@@ -24,7 +24,11 @@ import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
-import { normalizeFetchURL, routeMatches } from './route-extractors/nextjs.js';
+import {
+  normalizeFetchURL,
+  omitsOptionalRouteParam,
+  routeMatches,
+} from './route-extractors/nextjs.js';
 import {
   isTestRouteFile,
   normalizeExtractedRoutePath,
@@ -917,7 +921,10 @@ export const matchFetchRouteKeys = (
       ? routeKeys.filter((key) => key.startsWith('/') || key.startsWith(httpMethod + ' '))
       : routeKeys;
     if (!candidates.length) continue;
-    const score = matchSpecificity(normalized, routeURL);
+    // Half a segment below a route of the request's own length: `/users` keeps `/users` over `/users/:id?`.
+    const score =
+      matchSpecificity(normalized, routeURL) -
+      (omitsOptionalRouteParam(normalized, routeURL) ? 0.5 : 0);
     tied = score === bestScore || (tied && score < bestScore);
     if (score > bestScore) [best, bestScore] = [candidates, score];
   }

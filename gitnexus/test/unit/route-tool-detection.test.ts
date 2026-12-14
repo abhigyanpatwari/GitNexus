@@ -244,6 +244,8 @@ describe('routeMatches', () => {
     ['/users/42', '/users/{id:int}'],
     ['/42', '/:id'],
     ['/42/sessions', '/:projectId/sessions'],
+    ['/users', '/users/:id?'],
+    ['/users', '/users/:id(\\d+)?'],
   ])('the literal %s fills a param of %s', (fetchURL, routeURL) => {
     expect(routeMatches(fetchURL, routeURL)).toBe(true);
   });
@@ -260,6 +262,9 @@ describe('routeMatches', () => {
     ['/vite.svg', '/{full_path:path}'],
     ['/items/42', '/items/:$id'],
     ['/users/42', '/users/*'],
+    ['/users', '/users/:id'],
+    ['/users', '/users/{id}'],
+    ['/users', '/users/:id?/posts'],
   ])('the literal %s leaves alone %s', (fetchURL, routeURL) => {
     expect(routeMatches(fetchURL, routeURL)).toBe(false);
   });

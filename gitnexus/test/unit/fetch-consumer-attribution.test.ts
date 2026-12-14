@@ -142,6 +142,32 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ]);
   });
 
+  it('ranks a request without the optional last param below the route it names exactly', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/teams', ['GET /teams']],
+      ['/teams/:id?', ['GET /teams/:id?']],
+      ['/orders/:id?', ['GET /orders/:id?']],
+    ]);
+    processNextjsFetchRoutes(
+      graph,
+      [
+        site(3, 'src/team.ts', '/teams'),
+        site(3, 'src/order.ts', '/orders'),
+        site(3, 'src/one.ts', '/teams/7'),
+      ],
+      routes,
+    );
+
+    expect(
+      [...graph.iterRelationshipsByType('FETCHES')].map((edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([
+      ['File:src/team.ts', 'Route:GET /teams'],
+      ['File:src/order.ts', 'Route:GET /orders/:id?'],
+      ['File:src/one.ts', 'Route:GET /teams/:id?'],
+    ]);
+  });
+
   it('names the callable whose span contains the request site', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 6);

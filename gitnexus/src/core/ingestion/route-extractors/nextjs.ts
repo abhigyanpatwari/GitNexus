@@ -93,9 +93,35 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
     });
   }
 
+  if (omitsOptionalParam(fetchParts, routeParts)) {
+    return segmentsMatch(fetchParts, routeParts.slice(0, -1));
+  }
   if (fetchParts.length !== routeParts.length) return false;
 
   return segmentsMatch(fetchParts, routeParts);
+}
+
+/**
+ * The request leaves out the route's optional last parameter: Express 4 serves
+ * `/users` from `/users/:id?`. `matchFetchRouteKeys` ranks such a match below a
+ * route of the request's own length, so `/users` keeps an exact `/users`.
+ */
+export function omitsOptionalRouteParam(fetchURL: string, routeURL: string): boolean {
+  return omitsOptionalParam(
+    fetchURL.split('/').filter(Boolean),
+    routeURL.split('/').filter(Boolean),
+  );
+}
+
+function omitsOptionalParam(fetchParts: string[], routeParts: string[]): boolean {
+  const last = routeParts.at(-1);
+  return (
+    fetchParts.length === routeParts.length - 1 &&
+    last !== undefined &&
+    last.startsWith(':') &&
+    last.endsWith('?') &&
+    isPathParam(last)
+  );
 }
 
 /**
