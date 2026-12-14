@@ -88,6 +88,8 @@ function sampleMeta(repoPath: string, storagePath: string, commit: string): Repo
     },
     embeddingDims: 384,
     fileHashes: { 'README.md': 'd'.repeat(64) },
+    // Clean coverage receipt: export refuses dirty or legacy indexes without it.
+    indexCoverage: { maxFileSizeBytes: 1024 * 1024, dirtyPaths: [] },
     stats: { files: 1, nodes: 2, edges: 1, embeddings: 9 },
     capabilities: {
       graph: { provider: 'ladybug', status: 'available' },
@@ -233,6 +235,42 @@ describe('exportIndexBundle / importIndexBundle', () => {
         verifyGraph: async () => undefined,
       }),
     ).rejects.toThrow(/pristine/i);
+  });
+
+  it('refuses export when the index was built from a dirty snapshot', async () => {
+    const source = await initRepo(
+      path.join(root, 'indexed-dirty'),
+      'https://example.com/org/indexed-dirty',
+    );
+    const storagePath = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.writeFile(path.join(storagePath, LBUG_DIRECTORY), 'graph');
+    const meta = sampleMeta(source.repo, storagePath, source.commit);
+    meta.indexCoverage = { maxFileSizeBytes: 1024 * 1024, dirtyPaths: ['README.md'] };
+    await saveMeta(storagePath, meta);
+    await expect(
+      exportIndexBundle(source.repo, path.join(root, 'out-indexed-dirty'), {
+        verifyGraph: async () => undefined,
+      }),
+    ).rejects.toThrow(/dirty working tree/i);
+  });
+
+  it('refuses export when indexCoverage has no dirtyPaths receipt', async () => {
+    const source = await initRepo(
+      path.join(root, 'no-coverage'),
+      'https://example.com/org/no-coverage',
+    );
+    const storagePath = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.writeFile(path.join(storagePath, LBUG_DIRECTORY), 'graph');
+    const meta = sampleMeta(source.repo, storagePath, source.commit);
+    delete meta.indexCoverage;
+    await saveMeta(storagePath, meta);
+    await expect(
+      exportIndexBundle(source.repo, path.join(root, 'out-no-coverage'), {
+        verifyGraph: async () => undefined,
+      }),
+    ).rejects.toThrow(/indexCoverage receipt/i);
   });
 
   it('leaves the live graph byte-identical when rename fails', async () => {
