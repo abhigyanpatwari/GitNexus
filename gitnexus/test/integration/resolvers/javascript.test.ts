@@ -1260,6 +1260,12 @@ function iterateRange() {
   return r[Symbol.iterator]();
 }
 `,
+    'shadowed.js': `
+const Symbol = { iterator: 'custom' };
+class Shadowed {
+  [Symbol.iterator]() { return 0; }
+}
+`,
   });
 
   it('emits Method nodes and HAS_METHOD edges for well-known Symbol.* methods', () => {
@@ -1274,6 +1280,9 @@ function iterateRange() {
     const hasMethod = getRelationships(result(), 'HAS_METHOD');
     expect(hasMethod.some((e) => e.source === 'Range' && e.target === '[Symbol.iterator]')).toBe(
       true,
+    );
+    expect(hasMethod.some((e) => e.source === 'Shadowed' && e.target === '[Symbol.iterator]')).toBe(
+      false,
     );
   });
 

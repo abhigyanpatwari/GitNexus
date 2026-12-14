@@ -114,6 +114,104 @@ export function literalMethodName(node: SyntaxNode | null, filePath?: string): s
   return value === undefined ? undefined : String(value);
 }
 
+const FUNCTION_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'function_expression',
+  'generator_function',
+  'arrow_function',
+  'method_definition',
+]);
+
+const BLOCK_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'program',
+  'statement_block',
+  'class_static_block',
+]);
+
+const VALUE_DECL_TYPES: ReadonlySet<string> = new Set([
+  'lexical_declaration',
+  'variable_declaration',
+]);
+
+const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'class_declaration',
+]);
+
+function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case 'identifier':
+    case 'shorthand_property_identifier_pattern':
+      return node.text === name;
+    case 'variable_declarator':
+      return patternDeclaresName(node.childForFieldName('name'), name);
+    case 'pair_pattern':
+      return patternDeclaresName(node.childForFieldName('value'), name);
+    case 'assignment_pattern':
+      return patternDeclaresName(node.childForFieldName('left'), name);
+    case 'import_specifier':
+      return patternDeclaresName(
+        node.childForFieldName('alias') ?? node.childForFieldName('name'),
+        name,
+      );
+    case 'object_pattern':
+    case 'array_pattern':
+    case 'rest_pattern':
+    case 'lexical_declaration':
+    case 'variable_declaration':
+    case 'formal_parameters':
+    case 'required_parameter':
+    case 'optional_parameter':
+    case 'import_clause':
+    case 'named_imports':
+    case 'namespace_import':
+      return node.namedChildren.some((child) => patternDeclaresName(child, name));
+    default:
+      return false;
+  }
+}
+
+function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
+  const target = stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
+  if (!target) return false;
+  if (VALUE_DECL_TYPES.has(target.type)) return patternDeclaresName(target, name);
+  if (NAMED_DECL_TYPES.has(target.type)) {
+    return target.childForFieldName('name')?.text === name;
+  }
+  if (target.type === 'import_statement') {
+    const clause = target.namedChildren.find((child) => child.type === 'import_clause') ?? null;
+    return patternDeclaresName(clause, name);
+  }
+  return false;
+}
+
+function isSymbolShadowed(node: SyntaxNode): boolean {
+  for (let scope: SyntaxNode | null = node.parent; scope !== null; scope = scope.parent) {
+    if (FUNCTION_SCOPE_TYPES.has(scope.type)) {
+      const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
+      if (patternDeclaresName(params, 'Symbol')) return true;
+    } else if (scope.type === 'catch_clause') {
+      if (patternDeclaresName(scope.childForFieldName('parameter'), 'Symbol')) return true;
+    } else if (scope.type === 'for_statement' || scope.type === 'for_in_statement') {
+      const init =
+        scope.type === 'for_statement'
+          ? scope.childForFieldName('initializer')
+          : scope.childForFieldName('left');
+      if (init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, 'Symbol')) {
+        return true;
+      }
+    } else if (BLOCK_SCOPE_TYPES.has(scope.type)) {
+      for (const stmt of scope.namedChildren) {
+        if (statementDeclaresName(stmt, 'Symbol')) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Canonical `[Symbol.<name>]` key for ECMAScript well-known symbols, or undefined. */
 export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | undefined {
   node = unwrapLiteral(node);
@@ -124,7 +222,8 @@ export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | und
     object?.type !== 'identifier' ||
     object.text !== 'Symbol' ||
     property?.type !== 'property_identifier' ||
-    !WELL_KNOWN_SYMBOLS.has(property.text)
+    !WELL_KNOWN_SYMBOLS.has(property.text) ||
+    isSymbolShadowed(object)
   ) {
     return undefined;
   }
