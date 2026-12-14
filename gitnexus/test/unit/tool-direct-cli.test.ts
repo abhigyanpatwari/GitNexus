@@ -195,6 +195,51 @@ describe('direct CLI tool commands', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // callTool throws, rather than returning an error payload, when it cannot
+  // select an index: an unknown --repo, or a --branch that was never indexed.
+  it.each([
+    [
+      'query',
+      (m: typeof import('../../src/cli/tool.js')) => m.queryCommand('auth', { repo: 'nope' }),
+    ],
+    [
+      'context',
+      (m: typeof import('../../src/cli/tool.js')) => m.contextCommand('auth', { repo: 'nope' }),
+    ],
+    [
+      'cypher',
+      (m: typeof import('../../src/cli/tool.js')) =>
+        m.cypherCommand('MATCH (n) RETURN n', { repo: 'nope' }),
+    ],
+    [
+      'detect-changes',
+      (m: typeof import('../../src/cli/tool.js')) => m.detectChangesCommand({ repo: 'nope' }),
+    ],
+  ])('%s prints a repository it cannot select as an error and fails', async (_name, run) => {
+    callToolMock.mockRejectedValue(new Error('Repository "nope" not found. Available: gitnexus'));
+
+    await run(await import('../../src/cli/tool.js'));
+
+    expect(writeSyncMock).toHaveBeenCalledWith(
+      1,
+      expect.stringContaining('not found. Available: gitnexus'),
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each(['', ' \n'])(
+    'still fails when the thrown error has a blank message: %j',
+    async (message) => {
+      callToolMock.mockRejectedValue(new Error(message));
+      const { cypherCommand } = await import('../../src/cli/tool.js');
+
+      await cypherCommand('MATCH (n) RETURN n');
+
+      expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('cypher failed'));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
   it('fails closed when cypher returns a backend error payload', async () => {
     callToolMock.mockResolvedValue({ error: 'Binder exception: missing relationship property' });
     const { cypherCommand } = await import('../../src/cli/tool.js');
@@ -243,8 +288,10 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockRejectedValue(new Error('embedding failed'));
     const { queryCommand } = await import('../../src/cli/tool.js');
 
-    await expect(queryCommand('auth flow')).rejects.toThrow('embedding failed');
+    await queryCommand('auth flow');
 
+    expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('embedding failed'));
+    expect(process.exitCode).toBe(1);
     expect(disconnectMock).toHaveBeenCalledOnce();
   });
 
