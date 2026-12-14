@@ -2316,12 +2316,19 @@ const analyzeCommandImpl = async (
     // erased by a leftover bar refresh on slow terminals.
     if (err instanceof AnalysisNotFinalizedError) {
       writeFatalToStderr('Analysis did not finalize', err);
+      // A missing registry entry has one way out, which the message names: a
+      // re-run fails the same way, and there is no aborted write to look for.
+      // Keep only the step for reporting it if that way out fails too.
       realStderrWrite(
-        `\n  Diagnostic checklist:\n` +
-          `    1. Re-run "gitnexus analyze" - transient native errors often clear on retry.\n` +
-          `    2. Inspect ${err.storagePath} - a leftover lbug.wal indicates an aborted write.\n` +
-          `    3. If the failure persists, run with NODE_OPTIONS="--max-old-space-size=8192 --trace-exit"\n` +
-          `       and attach the trace to the GitNexus issue tracker.\n\n`,
+        err.missing === 'registry-entry'
+          ? `\n  If "gitnexus analyze --force" fails the same way, run it with\n` +
+              `  NODE_OPTIONS="--max-old-space-size=8192 --trace-exit" and attach the trace\n` +
+              `  to the GitNexus issue tracker.\n\n`
+          : `\n  Diagnostic checklist:\n` +
+              `    1. Re-run "gitnexus analyze" - transient native errors often clear on retry.\n` +
+              `    2. Inspect ${err.storagePath} - a leftover lbug.wal indicates an aborted write.\n` +
+              `    3. If the failure persists, run with NODE_OPTIONS="--max-old-space-size=8192 --trace-exit"\n` +
+              `       and attach the trace to the GitNexus issue tracker.\n\n`,
       );
       process.exitCode = 1;
       return;

@@ -131,6 +131,10 @@ describe('assertAnalysisFinalized (#1169)', () => {
       expect(err.missing).toBe('registry-entry');
       expect(err.message).toContain('registry entry');
       expect(err.message).toContain(path.resolve(tmpRepo.dbPath));
+      // The metadata is on disk, so a plain re-run of the same checkout takes
+      // the up-to-date fast path, which does not register, and fails here again.
+      expect(err.message).toContain('gitnexus analyze --force');
+      expect(err.message).not.toContain('lbug.wal');
     }
   });
 
