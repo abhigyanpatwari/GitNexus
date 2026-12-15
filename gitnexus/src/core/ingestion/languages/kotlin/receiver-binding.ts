@@ -42,9 +42,9 @@ function findFunctionBody(fnNode: SyntaxNode): SyntaxNode | null {
 export function extensionReceiverType(fnNode: SyntaxNode): string | null {
   const receiver = extensionReceiverNode(fnNode);
   if (!receiver) return null;
-  // Preserve the written nullable type for the binding's declaredSpelling.
-  // The interpreter still supplies the normalized owner for member lookup.
-  return receiver.text.endsWith('?') ? receiver.text : normalizeKotlinType(receiver.text);
+  // Keep the written arguments and nullability for extension applicability.
+  // The type interpreter supplies the outer classifier for member lookup.
+  return receiver.text;
 }
 
 function receiverTypeNode(receiver: SyntaxNode): SyntaxNode | null {

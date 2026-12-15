@@ -27,16 +27,13 @@ async function messageBindings(root, files) {
     return result.parsed;
   });
   const bindings = new Map();
-  resolver.emitPostResolutionEdges(
-    createKnowledgeGraph(),
-    parsed,
-    new Map(),
-    finalizeScopeModel(parsed),
-    {
-      fileContents,
-      recordSourceBinding: (site, binding) => bindings.set(site, binding),
-    },
-  );
+  const indexes = finalizeScopeModel(parsed);
+  // This pass records source bindings before any graph nodes are published.
+  const nodeLookup = new Map();
+  resolver.emitPostResolutionEdges(createKnowledgeGraph(), parsed, nodeLookup, indexes, {
+    fileContents,
+    recordSourceBinding: (site, binding) => bindings.set(site, binding),
+  });
   return { parsed, bindings };
 }
 

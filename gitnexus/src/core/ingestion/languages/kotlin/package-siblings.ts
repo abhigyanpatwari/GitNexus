@@ -3,7 +3,7 @@ import { startKotlinClassifierFactories } from './classifier-factories.js';
 import { extensionReceiver } from './member-lookup.js';
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
 import { getKotlinPackageFact } from './package-facts.js';
-import { kotlinPackageFunctionVisibility } from './capture-side-channel.js';
+import { kotlinGradleProjects, kotlinPackageFunctionVisibility } from './capture-side-channel.js';
 import { jvmWorkspaceVisibility, type isJvmSourceVisible } from '../jvm/source-visibility.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { BindingRef, ParsedFile, ScopeId } from 'gitnexus-shared';
@@ -17,7 +17,7 @@ const kotlinPackageSiblingVisibility = createJvmPackageSiblingVisibility({
 
 export const populateKotlinPackageSiblings: typeof kotlinPackageSiblingVisibility.populateNamespaceSiblings =
   (parsedFiles, indexes, ctx) => {
-    const sourceVisible = jvmWorkspaceVisibility(ctx.fileContents.keys());
+    const sourceVisible = jvmWorkspaceVisibility(ctx.fileContents.keys(), kotlinGradleProjects);
     kotlinPackageSiblingVisibility.populateNamespaceSiblings(parsedFiles, indexes, {
       ...ctx,
       sourceVisible,

@@ -22,3 +22,13 @@ fun <Int> genericLoop(sink: Sink, items: List<Int>) {
 fun nullableItem(sink: Sink, items: List<Int?>) {
     items.forEach { sink.accept(it) }
 }
+
+fun List<Sink>.flush() = 1
+fun Map<String, Sink>.flush() = 2
+fun invalidBatch(sink: Sink, entries: List<Sink>, others: List<Other>, flags: Map<Int, Sink>) {
+    sink.flush()
+    entries.finish()
+    entries[0].flush()
+    others.flush()
+    flags.flush()
+}

@@ -1,6 +1,112 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('uses the collection as an extension receiver and the element only after indexing', async () => {
+  await assertCachedCalls(
+    {
+      'Batch.kt': `package fx
+class User { fun record() = 1 }
+class Peer
+fun List<User>.save() = 1
+fun Map<String, User>.mapSave() = 2
+fun List<User>?.maybeSave() = 3
+fun User.asUser() = 4
+fun User.report() = 5
+fun List<User>.report() = 6
+fun valid(users: List<User>, map: Map<String, User>) {
+    users.report()
+    users[0].report()
+    map.mapSave()
+    map["first"]?.record()
+}
+fun nullable(users: List<User>?) { users.maybeSave(); users?.save() }
+fun qualified(users: kotlin.collections.List<fx.User>) = users.save()
+fun mutable(users: MutableList<User>) = users.save()
+fun invalidUser(user: User) { user.save(); user.mapSave(); user.maybeSave() }
+fun invalidList(xs: List<User>) { xs.asUser(); xs.record(); xs.mapSave(); xs[0].save() }
+fun invalidMap(xs: Map<String, User>) { xs.asUser(); xs.record(); xs.save() }
+fun invalidPeer(xs: List<Peer>) = xs.save()
+fun invalidKey(xs: Map<Int, User>) = xs.mapSave()
+fun invalidNull(xs: List<User>?) = xs.save()
+`,
+    },
+    [
+      'Function:Batch.kt:valid#2~List,Map -> Function:Batch.kt:report#0~receiver:List<User>',
+      'Function:Batch.kt:valid#2~List,Map -> Function:Batch.kt:report#0~receiver:User',
+      'Function:Batch.kt:valid#2~List,Map -> Function:Batch.kt:mapSave#0~receiver:Map<String,User>',
+      'Function:Batch.kt:valid#2~List,Map -> Method:Batch.kt:User.record#0',
+      'Function:Batch.kt:nullable#1~List -> Function:Batch.kt:maybeSave#0~receiver:List<User>?',
+      'Function:Batch.kt:nullable#1~List -> Function:Batch.kt:save#0~receiver:List<User>',
+      'Function:Batch.kt:qualified#1~kotlin -> Function:Batch.kt:save#0~receiver:List<User>',
+      'Function:Batch.kt:mutable#1~MutableList -> Function:Batch.kt:save#0~receiver:List<User>',
+    ],
+  );
+}, 120_000);
+
+it('unwraps an imported return type only in the loop body on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Source.kt': `package data
+class User { fun record() = 1 }
+fun users(): List<User> = emptyList()
+`,
+      'Use.kt': `package fx
+import data.users
+import data.User
+fun List<User>.save() = 2
+fun iterate() {
+    for (user in users()) {
+        user.record()
+        user.save()
+    }
+}
+fun batch() {
+    val source = users()
+    source.save()
+    source.record()
+}
+`,
+    },
+    [
+      'Function:Use.kt:iterate#0 -> Function:Source.kt:users#0',
+      'Function:Use.kt:iterate#0 -> Method:Source.kt:User.record#0',
+      'Function:Use.kt:batch#0 -> Function:Source.kt:users#0',
+      'Function:Use.kt:batch#0 -> Function:Use.kt:save#0~receiver:List<User>',
+    ],
+  );
+}, 120_000);
+
+it('distinguishes element imports and chooses the closest standard collection receiver', async () => {
+  await assertCachedCalls(
+    {
+      'User.kt': 'package domain\nclass User\n',
+      'Other.kt': 'package other\nclass User\n',
+      'Ext.kt': `package fx
+import domain.*
+fun List<User>.save() = 1
+fun List<*>.report() = 2
+fun Collection<User>.kind() = 3
+fun Iterable<User>.kind() = 4
+fun Any.kind() = 5
+fun present(xs: List<domain.User>) { xs.save(); xs.kind() }
+fun absent(xs: List<other.User>) { xs.save(); xs.report(); xs.kind() }
+fun nested(groups: List<List<User>>) {
+    for (group in groups) group.save()
+    groups.forEach { it.save() }
+}
+`,
+    },
+    [
+      'Function:Ext.kt:present#1~List -> Function:Ext.kt:save#0~receiver:List<User>',
+      'Function:Ext.kt:present#1~List -> Function:Ext.kt:kind#0~receiver:Collection<User>',
+      'Function:Ext.kt:absent#1~List -> Function:Ext.kt:report#0~receiver:List<*>',
+      'Function:Ext.kt:absent#1~List -> Function:Ext.kt:kind#0~receiver:Any',
+      'Function:Ext.kt:nested#1~List -> Function:Ext.kt:save#0~receiver:List<User>',
+      'Function:Ext.kt:nested#1~List -> Function:Ext.kt:save#0~receiver:List<User>',
+    ],
+  );
+}, 120_000);
+
 it('checks declared members before nullable extensions on safe calls', async () => {
   await assertCachedCalls(
     {

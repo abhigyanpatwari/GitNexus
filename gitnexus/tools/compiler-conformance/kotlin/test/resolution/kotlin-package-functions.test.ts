@@ -297,6 +297,43 @@ fun invalid() = onlyExtension()
 });
 
 describe('Kotlin files at the project root', () => {
+  it('honors literal settings includes without splitting plain source folders on replay', async () => {
+    await assertCachedCalls(
+      {
+        'settings.gradle.kts': `rootProject.name = "example"
+// include(":plain")
+val sample = "include(\\"plain\\")"
+include(
+    ":nested",
+    "libs:storage",
+)
+`,
+        'Root.kt': `package api
+internal fun rootOnly() = 1
+fun crossProject() = nestedOnly()
+fun sameProject() = shared()
+fun fromStorage() = stored()
+fun callPublic() = exported()
+`,
+        'plain/Helper.kt': 'package api\ninternal fun shared() = rootOnly()\n',
+        'nested/Library.kt': `package api
+internal fun nestedOnly() = 2
+fun exported() = 3
+fun otherProject() = rootOnly()
+`,
+        'libs/storage/Store.kt': 'package api\ninternal fun stored() = rootOnly()\n',
+        'nested/Inside.kt': 'package api\nfun inside() = nestedOnly()\n',
+        'Stars.kt': 'package consumer\nimport api.*\nfun hidden() = nestedOnly()\n',
+      },
+      [
+        'Function:Root.kt:sameProject#0 -> Function:plain/Helper.kt:shared#0',
+        'Function:plain/Helper.kt:shared#0 -> Function:Root.kt:rootOnly#0',
+        'Function:Root.kt:callPublic#0 -> Function:nested/Library.kt:exported#0',
+        'Function:nested/Inside.kt:inside#0 -> Function:nested/Library.kt:nestedOnly#0',
+      ],
+    );
+  }, 120_000);
+
   it('respects a nested build for same-package and star-imported internal functions', async () => {
     await assertCachedCalls(
       {

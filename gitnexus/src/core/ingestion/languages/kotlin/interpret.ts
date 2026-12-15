@@ -73,21 +73,11 @@ export function interpretKotlinTypeBinding(captures: CaptureMatch): ParsedTypeBi
 }
 
 export function normalizeKotlinType(text: string): string {
-  let out = text.trim();
-  while (out.endsWith('?')) out = out.slice(0, -1).trim();
-  const lastDot = out.lastIndexOf('.');
-  if (lastDot >= 0) out = out.slice(lastDot + 1);
-
-  const collection = out.match(
-    /^(?:List|MutableList|ArrayList|Set|MutableSet|Collection|Iterable|Sequence|Array)<([^,<>]+)>$/,
-  );
-  if (collection !== null) return normalizeKotlinType(collection[1]!);
-
-  const map = out.match(/^(?:Map|MutableMap|HashMap|LinkedHashMap)<[^,<>]+,\s*([^,<>]+)>$/);
-  if (map !== null) return normalizeKotlinType(map[1]!);
-
-  const erased = out.match(/^([A-Za-z_][A-Za-z0-9_]*)<.+>$/s);
-  if (erased !== null) return erased[1]!;
-
-  return out;
+  // A binding names the container. Index and iteration routes select its
+  // element separately from the written generic arguments.
+  let type = text.trim();
+  while (type.endsWith('?')) type = type.slice(0, -1).trim();
+  const open = type.indexOf('<');
+  if (open > 0 && type.endsWith('>')) type = type.slice(0, open).trim();
+  return type.slice(type.lastIndexOf('.') + 1);
 }

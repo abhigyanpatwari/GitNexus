@@ -125,3 +125,12 @@ object Width {
 
 fun nullableWidth(value: Long?) = Width.pickWidth(value)
 fun matchingWidth(value: Int?) = Width.pickWidth(value)
+
+fun localWidths(): String {
+    fun earlier(value: Int) = "int"
+    fun earlier(value: Long) = "long"
+    class Int
+    fun later(value: Int) = "local"
+    fun later(value: Long) = "long"
+    return earlier(1) + later(1)
+}

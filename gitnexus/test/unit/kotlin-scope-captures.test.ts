@@ -372,6 +372,24 @@ describe('Kotlin scope captures', () => {
     expect(spuriousSelfBinding).toBeUndefined();
   });
 
+  it('retains collection arguments on inferred locals and lambda receivers', () => {
+    const matches = captureTexts(`
+      fun f(groups: List<List<User>>, users: List<User>?) {
+        val copy = groups
+        for (group in groups) group.save()
+        users?.let { it.save() }
+        users.let { it?.save() }
+      }
+    `);
+    const types = (name: string) =>
+      matches
+        .filter((match) => match['@type-binding.name'] === name)
+        .map((match) => match['@type-binding.type']);
+    expect(types('copy')).toContain('List<List<User>>');
+    expect(types('group')).toContain('List<User>');
+    expect(types('it')).toEqual(['List<User>', 'List<User>?']);
+  });
+
   it('retains the receiver of an extension function as this', () => {
     const captures = captureTexts('fun Ctx.run() { work() }');
     expect(

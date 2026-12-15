@@ -82,6 +82,8 @@ import type { KotlinSpringConfigConsumerFact } from './spring-config-bindings.js
 const ordinaryGetters = new Map<string, ReadonlySet<string>>();
 export type PackageFunctions = Readonly<Record<string, JvmFunctionVisibility>>;
 const packageFunctions = new Map<string, PackageFunctions>();
+export const kotlinLoopReturns = new Map<string, readonly string[]>();
+export const kotlinGradleProjects = new Map<string, readonly string[]>();
 const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
 const safeCalls = new Map<string, ReadonlySet<string>>();
 type ArgumentCalls = Readonly<Record<string, readonly string[]>>;
@@ -114,6 +116,10 @@ export interface KotlinCaptureSideChannel {
   readonly packageFact: JvmPackageFact;
   /** Package-visible top-level functions, keyed by the name's position. */
   readonly packageFunctions?: PackageFunctions;
+  /** Loop headers whose iterable return type is known only after imports link. */
+  readonly loopReturns?: readonly string[];
+  /** Literal project paths from top-level Gradle Kotlin settings. */
+  readonly gradleProjects?: readonly string[];
   /** Literal types by call range. Never retain the source string itself. */
   readonly literalReceivers?: Readonly<Record<string, string>>;
   /** The member sees a non-null receiver through ?. or a local smart cast. */
@@ -145,6 +151,8 @@ export interface KotlinCaptureSideChannel {
 export function clearKotlinClassAnnotationFacts(): void {
   ordinaryGetters.clear();
   packageFunctions.clear();
+  kotlinLoopReturns.clear();
+  kotlinGradleProjects.clear();
   literalReceivers.clear();
   safeCalls.clear();
   argumentCalls.clear();
@@ -189,6 +197,17 @@ export function isKotlinSafeCall(file: string, range: Range): boolean {
 export function setKotlinArgumentCalls(file: string, calls?: ArgumentCalls): void {
   if (calls && Object.keys(calls).length) argumentCalls.set(file, calls);
   else argumentCalls.delete(file);
+}
+
+export function setKotlinWorkspaceFacts(
+  file: string,
+  loops?: readonly string[],
+  projects?: readonly string[],
+) {
+  if (Array.isArray(loops) && loops.length) kotlinLoopReturns.set(file, loops);
+  else kotlinLoopReturns.delete(file);
+  if (Array.isArray(projects) && projects.length) kotlinGradleProjects.set(file, projects);
+  else kotlinGradleProjects.delete(file);
 }
 
 export function setKotlinPackageFunctions(
@@ -388,6 +407,8 @@ export function collectKotlinCaptureSideChannel(
   const configConsumerFacts = springConfigConsumerFacts.get(filePath) ?? [];
   const messageProducerFacts = springMessageProducerFacts.get(filePath) ?? [];
   const packageFact = getKotlinPackageFact(filePath);
+  const loopReturns = kotlinLoopReturns.get(filePath);
+  const gradleProjects = kotlinGradleProjects.get(filePath);
   const callableFacts = kotlinCallableFacts(filePath);
   if (
     companionScopes.length === 0 &&
@@ -413,6 +434,8 @@ export function collectKotlinCaptureSideChannel(
       ? { companionScopesWithoutSupertypes: getCompanionScopesWithoutSupertypesForFile(filePath) }
       : {}),
     packageFact: packageFact ?? UNKNOWN_JVM_PACKAGE_FACT,
+    ...(loopReturns && { loopReturns }),
+    ...(gradleProjects && { gradleProjects }),
     ...callableFacts,
     classAnnotations: annotationFacts,
     ...getterFacts,
@@ -448,6 +471,7 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
   ) {
     setKotlinOrdinaryGetters(parsed.filePath, []);
     setKotlinPackageFunctions(parsed.filePath, undefined);
+    setKotlinWorkspaceFacts(parsed.filePath);
     setKotlinLiteralReceivers(parsed.filePath);
     setKotlinSafeCalls(parsed.filePath);
     setKotlinArgumentCalls(parsed.filePath);
@@ -472,6 +496,7 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
   );
   setKotlinIndexDeclarations(parsed.filePath, data.indexDeclarations);
   setKotlinPackageFunctions(parsed.filePath, restoredPackageFunctions(data.packageFunctions));
+  setKotlinWorkspaceFacts(parsed.filePath, data.loopReturns, data.gradleProjects);
   setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinSafeCalls(parsed.filePath, data.safeCalls);
   setKotlinArgumentCalls(parsed.filePath, data.argumentCalls);

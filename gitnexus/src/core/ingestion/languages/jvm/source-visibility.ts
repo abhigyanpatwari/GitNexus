@@ -80,15 +80,23 @@ function sourceLayout(file: string) {
   return { custom: true, moduleDirectory: top < 0 ? '' : normalized.slice(0, top) };
 }
 
-/** A nested build marks a separate project even when both source layouts are
- * custom. Use only paths already supplied by the workspace, without running
- * build scripts or retaining project state across indexing runs. */
-export function jvmWorkspaceVisibility(paths: Iterable<string>): typeof isJvmSourceVisible {
+/** A nested build or a literal Gradle include marks a separate project even
+ * when both source layouts are custom. A root marker alone leaves ordinary
+ * subdirectories in the same project. */
+export function jvmWorkspaceVisibility(
+  paths: Iterable<string>,
+  includedProjects?: ReadonlyMap<string, readonly string[]>,
+): typeof isJvmSourceVisible {
   const roots = new Set<string>();
   for (const file of paths) {
     const path = file.replaceAll('\\', '/');
-    const match = /\/(?:build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|pom\.xml)$/.exec(path);
-    if (match) roots.add(path.slice(0, match.index));
+    const match = /(?:^|\/)(?:(?:build|settings)\.gradle(?:\.kts)?|pom\.xml)$/.exec(path);
+    if (!match) continue;
+    const root = path.slice(0, match.index);
+    roots.add(root);
+    for (const child of includedProjects?.get(file) ?? []) {
+      roots.add(root ? root + '/' + child : child);
+    }
   }
   if (!roots.size) return isJvmSourceVisible;
 

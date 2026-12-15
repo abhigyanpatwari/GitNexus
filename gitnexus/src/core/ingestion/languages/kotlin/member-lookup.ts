@@ -31,6 +31,8 @@ import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.
 import { isKotlinStaticOnly } from './owners.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { extractTemplateArguments } from '../../utils/template-arguments.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 function select(
   methods: readonly SymbolDefinition[],
@@ -76,9 +78,97 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
   });
 }
 
+// Standard library classes rarely have source declarations. Their generic
+// arguments keep the same order along these inheritance paths.
+const collectionParents = new Map<string, readonly string[]>([
+  ['Iterable', []],
+  ['Collection', ['Iterable']],
+  ['List', ['Collection', 'Iterable']],
+  ['MutableList', ['List', 'Collection', 'Iterable']],
+  ['ArrayList', ['MutableList', 'List', 'Collection', 'Iterable']],
+  ['Set', ['Collection', 'Iterable']],
+  ['MutableSet', ['Set', 'Collection', 'Iterable']],
+  ['Map', []],
+  ['MutableMap', ['Map']],
+  ['HashMap', ['MutableMap', 'Map']],
+  ['LinkedHashMap', ['HashMap', 'MutableMap', 'Map']],
+  ['Array', []],
+  ['Sequence', []],
+]);
+
+type ReceiverType = Pick<TypeRef, 'rawName' | 'declaredSpelling' | 'declaredAtScope'>;
+type ExtensionTarget = SymbolDefinition | ReceiverType;
+
+function collectionArguments(type: ReceiverType) {
+  if (!type.declaredSpelling) return;
+  const written = kotlinNominalType(type.declaredSpelling);
+  if (!written) return;
+  const name = written.split('<', 1)[0];
+  const prefix = collectionPackages.get(type.rawName) ?? 'kotlin.collections.';
+  if (name !== type.rawName && name !== prefix + type.rawName) return;
+  return extractTemplateArguments(written);
+}
+
+const collectionPackages = new Map([
+  ['Array', 'kotlin.'],
+  ['Sequence', 'kotlin.sequences.'],
+]);
+
+// A wildcard can import the element class without introducing a lexical
+// binding. Only a single visible declaration can supply its identity.
+function wildcardArgument(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const file = scopes.scopeTree.getScope(scope)?.filePath;
+  const moduleId = file && scopes.moduleScopes.get(file);
+  if (!moduleId) return;
+  let match: string | undefined;
+  for (const edge of scopes.imports.edgesAt(moduleId) ?? []) {
+    if (edge.kind !== 'wildcard-expanded' || !edge.targetFile) continue;
+    const pkg = getKotlinPackageFact(edge.targetFile);
+    if (pkg?.status !== 'known') continue;
+    const refs = scopes.workspaceFqnBindings?.get(pkg.packageName + '.' + name);
+    const def = refs?.find((ref) => ref.def.filePath === edge.targetFile)?.def;
+    if (!def || def.isExported === false) continue;
+    if (match && match !== def.nodeId) return;
+    match = def.nodeId;
+  }
+  return match;
+}
+
+// Compare each argument in its own declaration scope. Two imports can
+// both spell User while denoting different classes.
+function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const base = name.replace(/\?$/, '');
+  const owner = findClassBindingInScope(scope, base, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: base.includes('.'),
+  });
+  const simple = base.replace(/^kotlin\./, '');
+  const known = BASIC_TYPES.has(simple) || simple === 'Any';
+  const fallback = known ? simple : scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
+  const identity = owner?.nodeId ?? wildcardArgument(base, scope, scopes) ?? fallback;
+  return name.endsWith('?') ? identity + '?' : identity;
+}
+
+function matchesCollection(
+  actual: ReceiverType,
+  receiver: TypeRef,
+  scopes: ScopeResolutionIndexes,
+) {
+  const wanted = collectionArguments(receiver);
+  if (!wanted) return false;
+  const supplied = collectionArguments(actual);
+  if (wanted.length !== supplied?.length) return false;
+  return wanted.every(
+    (name, i) =>
+      name === '*' ||
+      argumentIdentity(name, receiver.declaredAtScope, scopes) ===
+        argumentIdentity(supplied[i], actual.declaredAtScope, scopes),
+  );
+}
+
 // Any supports extensions but belongs outside the conversion ranking's
 // mutually incompatible basic types. Every non-null type is a subtype of Any.
-const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any']);
+const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any', ...collectionParents.keys()]);
 
 function acceptsNullReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
   return extensionReceiver(def, scopes)?.declaredSpelling?.endsWith('?') === true;
@@ -103,27 +193,39 @@ function selectReceiverOverloads(
     : best;
 }
 
+function receiverHierarchy(target: ExtensionTarget, scopes: ScopeResolutionIndexes) {
+  if ('rawName' in target) {
+    const parents = collectionParents.get(target.rawName);
+    return { key: target.rawName, ancestors: new Set(parents), collection: parents && target };
+  }
+  const ancestors = new Set(scopes.methodDispatch.mroFor(target.nodeId));
+  return { key: target.nodeId, ancestors, collection: undefined };
+}
+
 function groupExtensions(
-  target: SymbolDefinition | string,
+  target: ExtensionTarget,
   candidates: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
 ) {
   const exact: SymbolDefinition[] = [];
   const general: SymbolDefinition[] = [];
   const inherited = new Map<string, SymbolDefinition[]>();
-  const key = typeof target === 'string' ? target : target.nodeId;
-  const ancestors =
-    typeof target === 'string' ? undefined : new Set(scopes.methodDispatch.mroFor(target.nodeId));
+  const { key, ancestors, collection } = receiverHierarchy(target, scopes);
   for (const def of candidates) {
     const receiver = extensionReceiver(def, scopes);
     if (!receiver) continue;
     const owner = extensionOwner(receiver, scopes)?.nodeId ?? receiver.rawName;
+    if (owner === 'Any') {
+      general.push(def);
+      continue;
+    }
+    if (owner !== key && !ancestors.has(owner)) continue;
+    if (collection && !matchesCollection(collection, receiver, scopes)) continue;
     if (owner === key) exact.push(def);
-    else if (owner === 'Any') general.push(def);
-    else if (ancestors?.has(owner)) {
-      const group = inherited.get(owner);
-      if (group) group.push(def);
-      else inherited.set(owner, [def]);
+    else {
+      const group = inherited.get(owner) ?? [];
+      group.push(def);
+      inherited.set(owner, group);
     }
   }
   return { exact, inherited, general };
@@ -146,7 +248,7 @@ function selectInheritedExtension(
       continue;
     }
     choices.set(id, choice);
-    for (const parent of scopes.methodDispatch.mroFor(id)) {
+    for (const parent of collectionParents.get(id) ?? scopes.methodDispatch.mroFor(id)) {
       if (parent !== id) shadowed.add(parent);
     }
   }
@@ -162,7 +264,7 @@ function selectInheritedExtension(
 }
 
 function selectExtension(
-  target: SymbolDefinition | string,
+  target: ExtensionTarget,
   name: string,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
@@ -188,9 +290,11 @@ function builtInExtension(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   nullableOnly = false,
+  binding?: TypeRef,
 ): ReceiverMemberResolution | undefined {
   if (!EXTENSION_RECEIVERS.has(type)) return;
-  return selectExtension(type, site.name, site, scopes, nullableOnly);
+  const receiver = binding ?? { rawName: type, declaredAtScope: site.inScope };
+  return selectExtension(receiver, site.name, site, scopes, nullableOnly);
 }
 
 export const resolveKotlinExternalMember: NonNullable<
@@ -210,7 +314,7 @@ export const resolveKotlinExternalMember: NonNullable<
     return;
   const nullableOnly =
     binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange);
-  const result = builtInExtension(type, site, scopes, nullableOnly);
+  const result = builtInExtension(type, site, scopes, nullableOnly, binding);
   return result?.kind === 'resolved' ? result.definition : undefined;
 };
 
@@ -331,7 +435,7 @@ const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedC
   if (owner && nullableOnly)
     return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
   if (owner) return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
-  const result = builtInExtension(receiver.rawName, site, scopes, nullableOnly);
+  const result = builtInExtension(receiver.rawName, site, scopes, nullableOnly, receiver);
   if (result?.kind !== 'inapplicable') return result;
 };
 

@@ -34,6 +34,19 @@ it('uses the nearest available JVM build marker without sharing state between wo
   expect(jvmWorkspaceVisibility([])('Root.kt', 'app/App.kt', 'internal')).toBe(true);
 });
 
+it('resolves included project paths relative to the settings file', () => {
+  const included = new Map([
+    ['settings.gradle.kts', ['app']],
+    ['app/settings.gradle.kts', ['libs/core']],
+  ]);
+  const visible = jvmWorkspaceVisibility(included.keys(), included);
+  expect(visible('Root.kt', 'app/App.kt', 'internal')).toBe(false);
+  expect(visible('app/App.kt', 'app/libs/core/Api.kt', 'internal')).toBe(false);
+  expect(visible('app/App.kt', 'app/libs/misc/Local.kt', 'internal')).toBe(true);
+  expect(visible('Root.kt', 'other/File.kt', 'internal')).toBe(true);
+  expect(visible('Root.kt', 'app/App.kt', 'public')).toBe(true);
+});
+
 it('retains two-argument JVM visibility for nonstandard and multiplatform production roots', () => {
   const tests = 'src/test/java/a/B.java';
   expect(isJvmSourceVisible('src/customMain/java/a/A.java', tests)).toBe(true);

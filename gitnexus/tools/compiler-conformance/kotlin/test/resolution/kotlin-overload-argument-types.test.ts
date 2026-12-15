@@ -508,6 +508,27 @@ fun number() = choose(1)
     );
   }, 120_000);
 
+  it('resolves local overload signatures at the declaration of each function', async () => {
+    await assertCachedCalls(
+      {
+        'Local.kt': `package sequence
+fun bothArgs(): String {
+    fun before(value: Int) = "numbers"
+    fun before(value: Long) = "wide"
+    class Int
+    fun after(value: Int) = "custom"
+    fun after(value: Long) = "wide"
+    return before(1) + after(1)
+}
+`,
+      },
+      [
+        'Function:Local.kt:bothArgs#0 -> Function:Local.kt:bothArgs.before@2:4#1~Int',
+        'Function:Local.kt:bothArgs#0 -> Function:Local.kt:bothArgs.after@6:4#1~Long',
+      ],
+    );
+  }, 120_000);
+
   it('binds the final callback after a positional spread, including on replay', async () => {
     await assertCachedCalls(
       {

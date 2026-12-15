@@ -1,4 +1,4 @@
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Range, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { declarationPosition } from './package-facts.js';
@@ -74,13 +74,22 @@ export function nullableIntegerType(name: string): string {
   return !name || name.endsWith('?') ? name : name + '?';
 }
 
-function bindParameters(scope: Scope, resolve: (id: ScopeId) => string): void {
-  // A declaration inside the function body cannot change its signature.
-  const declaration = scope.kind === 'Function' && scope.parent ? scope.parent : scope.id;
+// Local classifiers come into scope in declaration order. Class and module
+// members are visible throughout their declaration scope.
+function precedesParameter(def: SymbolDefinition, at: Range): boolean {
+  const name = def.nameRange;
+  if (!name || def.type !== 'Class') return false;
+  return (
+    name.startLine < at.startLine ||
+    (name.startLine === at.startLine && name.startCol < at.startCol)
+  );
+}
+
+function bindParameters(scope: Scope, resolve: (id: ScopeId, position?: Range) => string): void {
   for (const def of scope.ownedDefs) {
     const types = def.declaredParameterTypes ?? def.parameterTypes;
     if (!types?.some((type) => type === 'Int' || type === 'Int?')) continue;
-    const name = resolve(declaration);
+    const name = resolve(scope.id, def.nameRange);
     if (name === 'kotlin.Int') {
       parameterViews.delete(def);
       continue;
@@ -102,11 +111,17 @@ export function kotlinIntegerTypes(files: readonly ParsedFile[], scopes: ScopeRe
     targets: new Map(),
   };
   const names = new Map<ScopeId, string>();
-  function resolve(scope: ScopeId, outsideLocals = false): string {
+  function resolve(scope: ScopeId, outsideLocals = false, signature?: Range): string {
     if (outsideLocals) {
       let current = scopes.scopeTree.getScope(scope);
-      while (current?.parent && current.kind !== 'Class' && current.kind !== 'Module')
+      while (current?.parent && current.kind !== 'Class' && current.kind !== 'Module') {
+        if (
+          signature &&
+          current.bindings.get('Int')?.some(({ def }) => precedesParameter(def, signature))
+        )
+          break;
         current = scopes.scopeTree.getParent(current.id);
+      }
       if (!current) return '';
       scope = current.id;
     }
@@ -116,8 +131,9 @@ export function kotlinIntegerTypes(files: readonly ParsedFile[], scopes: ScopeRe
     names.set(scope, name);
     return name;
   }
+  const parameterType = (scope: ScopeId, at?: Range) => resolve(scope, true, at);
   for (const file of files) {
-    for (const scope of file.scopes) bindParameters(scope, resolve);
+    for (const scope of file.scopes) bindParameters(scope, parameterType);
   }
   return resolve;
 }

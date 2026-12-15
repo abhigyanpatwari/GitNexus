@@ -37,6 +37,7 @@ import { markCompanionScope } from './companion-scopes.js';
 import {
   setKotlinOrdinaryGetters,
   setKotlinPackageFunctions,
+  setKotlinWorkspaceFacts,
   setKotlinArgumentCalls,
   literalReceiverKey,
   setKotlinLiteralReceivers,
@@ -224,6 +225,7 @@ export function emitKotlinScopeCaptures(
   // Emit in the usual capture order while sharing the lexical environment of each binder.
   const binderTypes: KotlinBinderTypes = {
     loops: [],
+    loopReturns: [],
     lambdas: [],
     typedLoopVariables,
     argumentTypes: new Map(),
@@ -648,6 +650,11 @@ export function emitKotlinScopeCaptures(
   setKotlinIndexDeclarations(filePath, indexDeclarations);
   setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
   setKotlinPackageFunctions(filePath, packageFunctions);
+  setKotlinWorkspaceFacts(
+    filePath,
+    binderTypes.loopReturns,
+    gradleProjects(filePath, tree.rootNode),
+  );
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
   setKotlinArgumentCalls(filePath, argumentCalls);
@@ -860,8 +867,35 @@ function kotlinUserTypeNameNode(userType: SyntaxNode): SyntaxNode | null {
   return nameNode;
 }
 
+function includedProjectPath(arg: SyntaxNode): string | undefined {
+  if (arg.type !== 'value_argument' || arg.firstNamedChild?.type !== 'string_literal') return;
+  const name = /^":?([\w.:-]+)"$/.exec(arg.text)?.[1];
+  if (!name) return;
+  const parts = name.split(':');
+  if (parts.some((part) => !part || part === '.' || part === '..')) return;
+  return parts.join('/');
+}
+
+// Only direct, literal include calls are evidence of a project directory.
+// Comments, interpolation and conditional or computed includes are not.
+function gradleProjects(file: string, root: SyntaxNode): string[] | undefined {
+  if (!/(?:^|[/\\])settings\.gradle\.kts$/.test(file)) return;
+  const projects = new Set<string>();
+  for (const call of root.namedChildren) {
+    if (call.type !== 'call_expression' || call.firstNamedChild?.text !== 'include') continue;
+    const args = call.lastNamedChild?.firstNamedChild;
+    if (args?.type !== 'value_arguments') continue;
+    for (const arg of args.namedChildren) {
+      const path = includedProjectPath(arg);
+      if (path) projects.add(path);
+    }
+  }
+  return [...projects];
+}
+
 interface KotlinBinderTypes {
   readonly loops: CaptureMatch[];
+  readonly loopReturns: string[];
   readonly lambdas: CaptureMatch[];
   readonly typedLoopVariables: Set<number>;
   readonly argumentTypes: Map<number, string>;
@@ -892,13 +926,15 @@ function synthesizeKotlinLoopBindings(
   binders.typedLoopVariables.add(variable.id);
 
   const body = forNode.namedChildren.find((child) => child.type === 'control_structure_body');
+  const header = kotlinLoopHeaderCapture(forNode, body);
+  if (knownType === null) binders.loopReturns.push(declarationPosition(header.range));
   binders.loops.push({
-    '@type-binding.annotation': kotlinLoopHeaderCapture(forNode, body),
+    '@type-binding.annotation': header,
     '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
     '@type-binding.type': syntheticCapture(
       '@type-binding.type',
       explicitType ?? iterable ?? name,
-      normalizeKotlinType(rawType),
+      rawType,
     ),
     // The loop body is not a scope: confine the variable to it so a
     // same-named parameter keeps its type outside the loop (#4483).
@@ -1074,11 +1110,7 @@ function buildNarrowedTypeBindingCapture(
   return {
     '@type-binding.annotation': nodeToCapture('@type-binding.annotation', bodyAnchor),
     '@type-binding.name': syntheticCapture('@type-binding.name', subject, subject.text),
-    '@type-binding.type': syntheticCapture(
-      '@type-binding.type',
-      typeNode,
-      normalizeKotlinType(typeNode.text),
-    ),
+    '@type-binding.type': nodeToCapture('@type-binding.type', typeNode),
     // Marker consumed by `kotlinBindingScopeFor` in simple-hooks.ts to
     // override the scope-extractor's auto-hoist. Unbraced arm bodies
     // (`is User -> obj.save()`) make the body anchor coincide with the
@@ -1212,11 +1244,7 @@ function buildLambdaTypeBindingCapture(
   return {
     '@type-binding.annotation': nodeToCapture('@type-binding.annotation', anchor),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchor, name),
-    '@type-binding.type': syntheticCapture(
-      '@type-binding.type',
-      typeNode,
-      typeText === '' ? '' : normalizeKotlinType(typeText),
-    ),
+    '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeText),
     // Marker consumed by `kotlinBindingScopeFor` (simple-hooks.ts) to
     // pin this binding inside the lambda Block scope — without it the
     // scope-extractor would auto-hoist the binding to the enclosing
@@ -1333,10 +1361,10 @@ function inferKotlinLambdaReceiverType(
     KOTLIN_SCOPE_FUNCTION_LAMBDAS.has(memberName) ||
     KOTLIN_THIS_RECEIVER_LAMBDAS.has(memberName)
   ) {
-    // Strip nullable suffix for `?.let { ... }` semantics — inside the
-    // body, the receiver is non-null per Kotlin smart-cast.
-    const stripped = normalizeKotlinType(receiverType);
-    return { typeText: stripped, typeNode: lambdaNode };
+    // Only a safe call narrows the receiver. A plain let can receive null.
+    const safe = receiver.nextNamedSibling?.firstChild?.text === '?.';
+    const typeText = safe ? receiverType.replace(/\?$/, '') : receiverType;
+    return { typeText, typeNode: lambdaNode };
   }
 
   return null;
@@ -1604,10 +1632,12 @@ function captureKotlinLocalProperty(
         inferred.name,
         inferred.name.text,
       ),
+      // Keep the arguments of an inferred collection. For other locals
+      // preserve the existing normalized classifier for joined branches.
       '@type-binding.type': syntheticCapture(
         '@type-binding.type',
         inferred.source,
-        normalizeKotlinType(inferred.rawType),
+        inferred.rawType.includes('<') ? inferred.rawType : normalizeKotlinType(inferred.rawType),
       ),
       // Same extent as the query's match for this declaration (#4483).
       ...(extent === null ? {} : { '@type-binding.extent': extent }),
@@ -2247,16 +2277,12 @@ function inferKotlinIterableElementType(
   if (!crossFile) return null;
   // Cross-file fallback (#1759): the callee's return type is unknown
   // locally because the function lives in another file. Emit the
-  // callee name itself as the binding's rawName; `propagateImported
-  // ReturnTypes` will chain-follow `loopvar → callee → <ElementType>`
-  // once the imported module's `callee → ElementType` mirror lands at
-  // module scope. If `callee` isn't actually an imported callable
-  // (e.g. a local lambda or unrelated symbol), chain-follow fails
-  // safely and no edge is emitted.
+  // callee name so import propagation can supply the return annotation.
+  // Only this loop variable takes the element of that return type.
   return callee.text;
 }
 
-function kotlinContainerElementType(rawType: string, member: string): string | null {
+export function kotlinContainerElementType(rawType: string, member: string): string | null {
   const parsed = parseKotlinGeneric(rawType);
   if (parsed === null) return normalizeKotlinType(rawType);
 
