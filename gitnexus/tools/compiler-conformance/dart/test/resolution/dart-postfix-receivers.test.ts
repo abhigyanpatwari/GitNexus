@@ -540,6 +540,25 @@ void outside(sdk.List<User>? users) {
   );
 }, 120_000);
 
+it('requires an integer interface on a List extension type, including after replay', async () => {
+  await assertCachedCalls(
+    {
+      'valid.dart': `import 'dart:core' as core;
+extension type List<T>(core.int value) implements core.int {}
+`,
+      'opaque.dart': 'extension type List<T>(int value) {}',
+      'use.dart': `import 'valid.dart' as valid;
+import 'opaque.dart' as opaque;
+class User { void save() {} }
+void key(List<User> users, valid.List<User> index) { users[index].save(); }
+void opaqueKey(List<User> users, opaque.List<User> index) { users[index].save(); }
+void sdkKey(List<User> users, List<int> index) { users[index].save(); }
+`,
+    },
+    ['Function:use.dart:key -> Method:use.dart:User.save#0'],
+  );
+}, 120_000);
+
 it('checks a generic List key in the library that defines the alias on cold and warm runs', async () => {
   await assertCachedCalls(
     {

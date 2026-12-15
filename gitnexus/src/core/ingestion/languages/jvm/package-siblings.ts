@@ -54,6 +54,7 @@ export interface JvmPackageSiblingVisibility {
     indexes: ScopeResolutionIndexes,
     ctx: {
       readonly fileContents: ReadonlyMap<string, string>;
+      readonly sourceVisible?: typeof isJvmSourceVisible;
     },
   ) => void;
   readonly isVisibilityIncomplete: (filePath: string) => boolean;
@@ -127,8 +128,10 @@ export function createJvmPackageSiblingVisibility(
     indexes: ScopeResolutionIndexes,
     ctx: {
       readonly fileContents: ReadonlyMap<string, string>;
+      readonly sourceVisible?: typeof isJvmSourceVisible;
     },
   ): void {
+    const sourceVisible = ctx.sourceVisible ?? isJvmSourceVisible;
     incompleteFiles.clear();
     packageOfFile.clear();
     typeNamesByPackage.clear();
@@ -327,7 +330,7 @@ export function createJvmPackageSiblingVisibility(
             const name = candidate.def.qualifiedName;
             if (candidate.filePath === filePath || name === undefined) continue;
             if (imports?.get(name)?.some((ref) => ref.origin === 'import')) continue;
-            if (!isJvmSourceVisible(filePath, candidate.filePath, candidate.functionVisibility))
+            if (!sourceVisible(filePath, candidate.filePath, candidate.functionVisibility))
               continue;
             const group = overloads.get(name);
             if (group === undefined) overloads.set(name, [candidate]);

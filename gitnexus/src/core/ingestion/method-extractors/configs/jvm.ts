@@ -235,7 +235,11 @@ function extractKotlinParameters(node: SyntaxNode): ParameterInfo[] {
             part.type === 'function_type'
           ) {
             paramRawType = part.text?.trim() ?? null;
-            paramType = extractSimpleTypeName(part) ?? paramRawType;
+            // A class named Int can overload an explicitly qualified kotlin.Int.
+            paramType =
+              paramRawType === 'kotlin.Int'
+                ? paramRawType
+                : (extractSimpleTypeName(part) ?? paramRawType);
           }
         }
 

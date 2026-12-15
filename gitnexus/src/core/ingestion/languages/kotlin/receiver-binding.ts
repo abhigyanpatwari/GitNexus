@@ -48,17 +48,18 @@ export function extensionReceiverType(fnNode: SyntaxNode): string | null {
 }
 
 function receiverTypeNode(receiver: SyntaxNode): SyntaxNode | null {
-  if (receiver.type !== 'receiver_type') return receiver;
-  // Annotations and other type modifiers can precede the actual type.
-  return (
-    receiver.namedChildren.find(
+  // Skip modifiers and grouping while retaining the nullable node itself.
+  let type: SyntaxNode | undefined = receiver;
+  while (type?.type === 'receiver_type' || type?.type === 'parenthesized_type') {
+    type = type.namedChildren.find(
       (child) =>
         child.type === 'user_type' ||
         child.type === 'nullable_type' ||
         child.type === 'parenthesized_type' ||
         child.type === 'function_type',
-    ) ?? null
-  );
+    );
+  }
+  return type ?? null;
 }
 
 /** Legacy grammars expose a bare type before the function's name. A type
@@ -72,6 +73,7 @@ export function extensionReceiverNode(fnNode: SyntaxNode): SyntaxNode | null {
     if (child.type === 'simple_identifier') return null;
     if (
       child.type === 'receiver_type' ||
+      child.type === 'parenthesized_type' ||
       child.type === 'user_type' ||
       child.type === 'nullable_type'
     ) {

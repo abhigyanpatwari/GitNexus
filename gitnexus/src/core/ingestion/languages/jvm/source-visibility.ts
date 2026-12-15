@@ -80,6 +80,36 @@ function sourceLayout(file: string) {
   return { custom: true, moduleDirectory: top < 0 ? '' : normalized.slice(0, top) };
 }
 
+/** A nested build marks a separate project even when both source layouts are
+ * custom. Use only paths already supplied by the workspace, without running
+ * build scripts or retaining project state across indexing runs. */
+export function jvmWorkspaceVisibility(paths: Iterable<string>): typeof isJvmSourceVisible {
+  const roots = new Set<string>();
+  for (const file of paths) {
+    const path = file.replaceAll('\\', '/');
+    const match = /\/(?:build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|pom\.xml)$/.exec(path);
+    if (match) roots.add(path.slice(0, match.index));
+  }
+  if (!roots.size) return isJvmSourceVisible;
+
+  const projects = new Map<string, string>();
+  const project = (file: string) => {
+    const cached = projects.get(file);
+    if (cached !== undefined) return cached;
+    let path = file.replaceAll('\\', '/');
+    while (path.includes('/')) {
+      path = path.slice(0, path.lastIndexOf('/'));
+      if (roots.has(path)) break;
+    }
+    const root = roots.has(path) ? path : '';
+    projects.set(file, root);
+    return root;
+  };
+  return (from, candidate, visibility) =>
+    (visibility !== 'internal' || project(from) === project(candidate)) &&
+    isJvmSourceVisible(from, candidate, visibility);
+}
+
 /** Use conventional JVM/Kotlin source roots to rule out inaccessible candidates.
  * For paths with no source root, infer the project from top-level directories. */
 export function isJvmSourceVisible(

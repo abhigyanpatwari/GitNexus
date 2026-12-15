@@ -110,6 +110,8 @@ describe('F28 — Dart typedef capture (scope layer)', () => {
   it('keeps function aliases and records only a complete simple target', () => {
     const source = `typedef Callback = void Function();
 typedef Index<T> = int;
+typedef Count = /* integer */ int;
+typedef Pair = (int, int);
 typedef Nullable<T> = int?;
 typedef Generic = Map<int, int>;
 typedef Qualified = sdk.int;
@@ -120,6 +122,8 @@ typedef Convert<T> = int Function(T);`;
     expect(aliases).toEqual([
       ['Callback', undefined],
       ['Index', 'int'],
+      ['Count', 'int'],
+      ['Pair', undefined],
       ['Nullable', undefined],
       ['Generic', undefined],
       ['Qualified', undefined],

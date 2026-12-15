@@ -4,7 +4,7 @@ import { extensionReceiver } from './member-lookup.js';
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { kotlinPackageFunctionVisibility } from './capture-side-channel.js';
-import { isJvmSourceVisible } from '../jvm/source-visibility.js';
+import { jvmWorkspaceVisibility, type isJvmSourceVisible } from '../jvm/source-visibility.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { BindingRef, ParsedFile, ScopeId } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
@@ -16,14 +16,17 @@ const kotlinPackageSiblingVisibility = createJvmPackageSiblingVisibility({
 });
 
 export const populateKotlinPackageSiblings: typeof kotlinPackageSiblingVisibility.populateNamespaceSiblings =
-  (...args) => {
-    kotlinPackageSiblingVisibility.populateNamespaceSiblings(...args);
-    const [parsedFiles, indexes] = args;
+  (parsedFiles, indexes, ctx) => {
+    const sourceVisible = jvmWorkspaceVisibility(ctx.fileContents.keys());
+    kotlinPackageSiblingVisibility.populateNamespaceSiblings(parsedFiles, indexes, {
+      ...ctx,
+      sourceVisible,
+    });
     const qualified = new Map<string, BindingRef[]>(
       [...(indexes.workspaceFqnBindings ?? [])].map(([name, refs]) => [name, [...refs]]),
     );
     const augmented = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
-    populateWildcardFunctions(parsedFiles, indexes, augmented);
+    populateWildcardFunctions(parsedFiles, indexes, augmented, sourceVisible);
     for (const parsed of parsedFiles) {
       indexQualifiedClasses(parsed, qualified, augmented);
     }
@@ -36,7 +39,7 @@ export const populateKotlinPackageSiblings: typeof kotlinPackageSiblingVisibilit
       if (owners.size > 1) qualified.delete(name);
     }
     Object.assign(indexes, { workspaceFqnBindings: qualified });
-    linkKotlinLambdaTypes(parsedFiles, indexes);
+    linkKotlinLambdaTypes(parsedFiles, indexes, sourceVisible);
   };
 
 function indexQualifiedClasses(
@@ -103,6 +106,8 @@ function collectVisibleFunctions(bindings: readonly BindingRef[], file: string) 
 /** A target's declarations are stable for one population pass. Preserve the
  * original order of overloads when internal and public declarations interleave. */
 class WildcardFunctionCatalog {
+  constructor(readonly sourceVisible: typeof isJvmSourceVisible) {}
+
   private readonly targets = new Map<ScopeId, Map<string, TargetGroups>>();
   index(scope: ScopeId, file: string, indexes: ScopeResolutionIndexes): TargetGroups {
     const files = getOrCreate(this.targets, scope, () => new Map());
@@ -301,8 +306,9 @@ function populateWildcardFunctions(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   augmented: Map<ScopeId, Map<string, BindingRef[]>>,
+  sourceVisible: typeof isJvmSourceVisible,
 ): void {
-  const catalog = new WildcardFunctionCatalog();
+  const catalog = new WildcardFunctionCatalog(sourceVisible);
   const requests: WildcardRequest[] = [];
   for (const parsed of parsedFiles) {
     const request = wildcardRequest(parsed, indexes, augmented, catalog);
@@ -355,7 +361,13 @@ function wildcardRequest(
       own
         ?.get(name)
         ?.filter((ref) => ref.origin !== 'wildcard' && !extensionReceiver(ref.def, indexes)) ?? [];
-    if (!declared.length && !visible.length) continue;
+    // Ordinary functions can reject a particular call. Keep the star as a
+    // lower-priority candidate until the arguments at that site are known.
+    if (
+      declared.every((ref) => ref.def.type === 'Function') &&
+      visible.every((ref) => ref.def.type === 'Function')
+    )
+      continue;
     if (
       declared.every((ref) => isClassLike(ref.def.type)) &&
       visible.every((ref) => isClassLike(ref.def.type))
@@ -382,9 +394,9 @@ function visibleWildcardGroups(
     const fact = getKotlinPackageFact(file);
     // A star from an object or class does not import its file's top-level functions.
     if (fact?.status !== 'known' || !packages.has(fact.packageName)) continue;
-    if (!isJvmSourceVisible(parsed.filePath, file, 'public')) continue;
+    if (!catalog.sourceVisible(parsed.filePath, file, 'public')) continue;
     const groups = catalog.index(edge.targetModuleScope, file, indexes);
-    const group = isJvmSourceVisible(parsed.filePath, file, 'internal')
+    const group = catalog.sourceVisible(parsed.filePath, file, 'internal')
       ? groups.all
       : groups.public;
     if (group.size && !targets.has(group)) targets.set(group, targets.size);

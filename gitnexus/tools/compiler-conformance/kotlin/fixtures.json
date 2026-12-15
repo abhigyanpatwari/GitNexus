@@ -12,12 +12,13 @@
       "nullableText",
       "nullableLength",
       "stamp",
+      "groupLabel",
       "description",
       "nestedValue",
       "nestedSource"
     ],
-    "sites": 44,
-    "edges": 43
+    "sites": 47,
+    "edges": 46
   },
   {
     "project": "kotlin-overloads",
@@ -36,6 +37,9 @@
       "acceptCrate",
       "Gadget",
       "callbackKind",
+      "wildcardPick",
+      "customPick",
+      "aliasPick",
       "takeGadget",
       "Make",
       "Marker",
@@ -43,6 +47,7 @@
       "consumeItem",
       "collectValues",
       "finishBatch",
+      "returnBatch",
       "withOptions",
       "onItem",
       "onBatch",
@@ -50,8 +55,8 @@
       "enqueueAfter",
       "pickWidth"
     ],
-    "sites": 93,
-    "edges": 87
+    "sites": 111,
+    "edges": 105
   },
   {
     "project": "kotlin-rejected",

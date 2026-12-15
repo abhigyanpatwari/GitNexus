@@ -199,6 +199,46 @@ describe('Kotlin custom source directories', () => {
   });
 });
 
+describe('Kotlin package-star call priority', () => {
+  it('uses stars only after the nearer functions reject the call, including on replay', async () => {
+    await assertCachedCalls(
+      {
+        'Call.kt': `package app
+import makers.*
+import rivals.*
+fun choose() = 0
+fun local() = choose()
+fun imported() = choose(1)
+fun block() {
+  fun choose(a: Int, b: Int) = a + b
+  choose(1)
+}
+fun preferPackage() = sibling(1)
+fun fromStar() = sibling()
+fun conflict() = tied(1)
+fun tied() = 0
+`,
+        'Same.kt': 'package app\nfun sibling(value: Int) = value\n',
+        'Factories.kt': `package makers
+fun choose() = 1
+fun choose(value: Int) = value
+fun sibling() = 0
+fun sibling(value: Int) = value
+fun tied(value: Int) = value
+`,
+        'Rivals.kt': 'package rivals\nfun tied(value: Int) = value\n',
+      },
+      [
+        'Function:Call.kt:local#0 -> Function:Call.kt:choose#0',
+        'Function:Call.kt:imported#0 -> Function:Factories.kt:choose#1~Int',
+        'Function:Call.kt:block#0 -> Function:Factories.kt:choose#1~Int',
+        'Function:Call.kt:preferPackage#0 -> Function:Same.kt:sibling#1~Int',
+        'Function:Call.kt:fromStar#0 -> Function:Factories.kt:sibling#0',
+      ],
+    );
+  }, 120_000);
+});
+
 describe('Kotlin package stars beside local extensions', () => {
   const result = useFixture('kotlin-extension-star', {
     'Factories.kt': `package factories
@@ -232,6 +272,39 @@ fun invalid() = onlyExtension()
 });
 
 describe('Kotlin files at the project root', () => {
+  it('respects a nested build for same-package and star-imported internal functions', async () => {
+    await assertCachedCalls(
+      {
+        'Root.kt': `package api
+internal fun rootOnly() = 1
+fun crossProject() = nestedOnly()
+fun sameProject() = shared()
+fun callPublic() = exported()
+`,
+        'plain/Helper.kt': 'package api\ninternal fun shared() = rootOnly()\n',
+        'nested/build.gradle.kts': 'plugins { kotlin("jvm") }\n',
+        'nested/Library.kt': `package api
+internal fun nestedOnly() = 2
+fun exported() = 3
+fun otherProject() = rootOnly()
+`,
+        'nested/Sibling.kt': 'package api\nfun inside() = nestedOnly()\n',
+        'Stars.kt': `package consumer
+import api.*
+fun hidden() = nestedOnly()
+fun available() = exported()
+`,
+      },
+      [
+        'Function:Root.kt:sameProject#0 -> Function:plain/Helper.kt:shared#0',
+        'Function:plain/Helper.kt:shared#0 -> Function:Root.kt:rootOnly#0',
+        'Function:Root.kt:callPublic#0 -> Function:nested/Library.kt:exported#0',
+        'Function:nested/Sibling.kt:inside#0 -> Function:nested/Library.kt:nestedOnly#0',
+        'Function:Stars.kt:available#0 -> Function:nested/Library.kt:exported#0',
+      ],
+    );
+  }, 120_000);
+
   const result = useFixture('kotlin-root-layout', {
     'Foo.kt': 'package fx\ninternal fun top() = 1\nfun fromRoot() = nested()\n',
     'nested/Caller.kt': 'package fx\ninternal fun nested() = 2\nfun fromNested() = top()\n',

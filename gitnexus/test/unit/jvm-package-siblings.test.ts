@@ -14,7 +14,25 @@ import {
 import { setKotlinPackageFact } from '../../src/core/ingestion/languages/kotlin/package-facts.js';
 import type { JvmPackageFact } from '../../src/core/ingestion/languages/jvm/package-facts.js';
 import { createJvmPackageSiblingVisibility } from '../../src/core/ingestion/languages/jvm/package-siblings.js';
-import { isJvmSourceVisible } from '../../src/core/ingestion/languages/jvm/source-visibility.js';
+import {
+  isJvmSourceVisible,
+  jvmWorkspaceVisibility,
+} from '../../src/core/ingestion/languages/jvm/source-visibility.js';
+
+it('uses the nearest available JVM build marker without sharing state between workspaces', () => {
+  const visible = jvmWorkspaceVisibility([
+    'build.gradle.kts',
+    'app\\settings.gradle.kts',
+    'app/lib/build.gradle',
+    'app/other/pom.xml',
+  ]);
+  expect(visible('Root.kt', 'app\\App.kt', 'internal')).toBe(false);
+  expect(visible('app/App.kt', 'app/lib/Custom.kt', 'internal')).toBe(false);
+  expect(visible('app/other/API.kt', 'app/App.kt', 'internal')).toBe(false);
+  expect(visible('app/App.kt', 'app/lib/Custom.kt', 'public')).toBe(true);
+  expect(visible('app/App.kt', 'app/sub/File.kt', 'internal')).toBe(true);
+  expect(jvmWorkspaceVisibility([])('Root.kt', 'app/App.kt', 'internal')).toBe(true);
+});
 
 it('retains two-argument JVM visibility for nonstandard and multiplatform production roots', () => {
   const tests = 'src/test/java/a/B.java';

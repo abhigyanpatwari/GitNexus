@@ -38,6 +38,17 @@ import { KOTLIN_QUERIES } from '../../../../../dist/core/ingestion/tree-sitter-q
 import type { CaptureMatch } from 'gitnexus-shared';
 
 describe('Kotlin extension identities', () => {
+  it('preserves receiver nullability through nested parentheses', () => {
+    const parser = new Parser();
+    parser.setLanguage(Kotlin as Parameters<Parser['setLanguage']>[0]);
+    const tree = parser.parse('fun ((Item?)).label() = 1\nfun (Item).label() = 2');
+    expect(tree.rootNode.hasError).toBe(false);
+    expect(tree.rootNode.namedChildren.map((node) => kotlinExtensionIdSuffix(node, 0))).toEqual([
+      '#0~receiver:Item?',
+      '#0~receiver:Item',
+    ]);
+  });
+
   it('preserves bare legacy receiver types and ignores ordinary return types', () => {
     const parser = new Parser();
     parser.setLanguage(Kotlin as Parameters<Parser['setLanguage']>[0]);

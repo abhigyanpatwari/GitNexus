@@ -1,5 +1,6 @@
 import {
   makeScopeId,
+  type BindingRef,
   type ReferenceSite,
   type ScopeId,
   type SymbolDefinition,
@@ -328,60 +329,100 @@ const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedC
   if (result?.kind !== 'inapplicable') return result;
 };
 
-// All files in a package contribute to the same overload set. A mismatch
-// here must not resume the ordinary first-file shadowing fallback.
+// Stop at an applicable or uncertain lexical claim. A local function with
+// the wrong arity cannot hide a callable in the next enclosing scope.
+function kotlinCallClaim(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
+  const options = { position: site.atRange, purpose: 'value', callee: true } as const;
+  let claim = lookupNameClaim(site.inScope, site.name, scopes, options);
+  const visited = new Set<ScopeId>();
+  while (
+    claim.scope?.parent &&
+    claim.scope.kind !== 'Class' &&
+    claim.scope.kind !== 'Module' &&
+    !visited.has(claim.scope.id) &&
+    claim.bindings.length &&
+    claim.bindings.every(
+      ({ def }) =>
+        def.type === 'Function' && kotlinArityCompatibility(def, site) === 'incompatible',
+    )
+  ) {
+    visited.add(claim.scope.id);
+    claim = lookupNameClaim(claim.scope.parent, site.name, scopes, options);
+  }
+  return { claim, skippedLocal: visited.size > 0 };
+}
+
+function isFreeWildcard(ref: BindingRef, scopes: ScopeResolutionIndexes): boolean {
+  return (
+    ref.origin === 'wildcard' && ref.def.type === 'Function' && !extensionReceiver(ref.def, scopes)
+  );
+}
+
 export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
   site,
   scopes,
   model,
 ) => {
-  const claim = lookupNameClaim(site.inScope, site.name, scopes, {
-    position: site.atRange,
-    purpose: 'value',
-    callee: true,
-  });
+  const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
   if (claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method'))
     return resolveKotlinExtensionCall(site, scopes, model);
-  if (claim.scope && claim.scope.kind !== 'Module') return;
-  const member = resolveKotlinExtensionCall(site, scopes, model);
+  const lexical = claim.scope && claim.scope.kind !== 'Module';
+  if (lexical && !skippedLocal) return;
+  const member = lexical ? undefined : resolveKotlinExtensionCall(site, scopes, model);
   if (member) return member;
+  return selectKotlinBinding(claim, site, scopes, skippedLocal);
+};
+
+function selectKotlinBinding(
+  claim: ReturnType<typeof lookupNameClaim>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  skippedLocal: boolean,
+): ReceiverMemberResolution | undefined {
   const functions: SymbolDefinition[] = [];
   const file = claim.scope?.filePath;
   let constructorPossible = false;
-  for (const { def } of claim.bindings) {
+  for (const ref of claim.bindings) {
+    if (isFreeWildcard(ref, scopes)) continue;
+    const { def } = ref;
     if (def.type === 'Function') functions.push(def);
     else if (def.type === 'Class') constructorPossible ||= !file || !excludesCall(def, site, file);
     else return;
   }
+  if (!constructorPossible)
+    return selectFreeFunctions(functions, site, scopes, claim.scope?.id, skippedLocal);
   if (!functions.length) return;
-  if (!constructorPossible) return selectFreeFunctions(functions, site, scopes, claim.scope?.id);
   const definition = kotlinFactoryOrConstructor(claim.bindings, site);
   if (definition) return { kind: 'resolved', definition };
-};
+}
 
 function selectFreeFunctions(
   functions: readonly SymbolDefinition[],
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   moduleId: ScopeId | undefined,
+  skippedLocal: boolean,
 ): ReceiverMemberResolution | undefined {
   const free = functions.filter((def) => !extensionReceiver(def, scopes));
-  if (!free.length) {
-    // The lexical claim stops at a local extension. With no applicable
-    // receiver, continue to the package functions visible in this module.
-    const imports = moduleId && scopes.bindingAugmentations.get(moduleId)?.get(site.name);
-    const fallback = imports
-      ?.filter(({ def }) => def.type === 'Function' && !extensionReceiver(def, scopes))
-      .map(({ def }) => def);
-    if (fallback?.length) return select(fallback, site);
-    return { kind: 'inapplicable', candidateIds: functions.map((def) => def.nodeId) };
-  }
+  const imports = moduleId ? scopes.bindingAugmentations.get(moduleId)?.get(site.name) : undefined;
+  const stars = imports?.filter((ref) => isFreeWildcard(ref, scopes));
+  if (!free.length && !stars?.length && !functions.length) return;
   if (
+    !skippedLocal &&
+    !stars?.length &&
     functions.length === 1 &&
     !site.argumentTypes?.length &&
     site.arity === free[0]?.parameterCount
   )
     return;
-  const choice = select(free, site);
-  if (functions.length > 1 || choice.kind === 'inapplicable') return choice;
+  const choice: ReceiverMemberResolution = free.length
+    ? select(free, site)
+    : { kind: 'inapplicable', candidateIds: functions.map((def) => def.nodeId) };
+  if (stars?.length && choice.kind === 'inapplicable')
+    return select(
+      stars.map(({ def }) => def),
+      site,
+    );
+  if (skippedLocal || stars?.length || functions.length > 1 || choice.kind === 'inapplicable')
+    return choice;
 }

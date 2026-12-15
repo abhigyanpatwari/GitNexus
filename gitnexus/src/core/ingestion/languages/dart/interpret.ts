@@ -181,8 +181,11 @@ function indexAliasTarget(via: IndexRoute, name: string): string | typeof shadow
     const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
     const def = claimedIndexType(claim, root, member, scopes);
     if (typeof def === 'string') return def;
-    if (def?.type === 'Class' && (member ?? root) === 'int') return shadowedInt;
-    if (def?.type !== 'TypeAlias' || !def.declaredType || seen.has(def.nodeId)) return;
+    if (def?.type === 'Class' && !def.declaredType && (member ?? root) === 'int')
+      return shadowedInt;
+    // Dart also exposes an extension type's explicit integer interface.
+    if (def?.type !== 'TypeAlias' && def?.type !== 'Class') return;
+    if (!def.declaredType || seen.has(def.nodeId)) return;
     seen.add(def.nodeId);
     target = def.declaredType;
     scope = scopes.moduleScopes.get(def.filePath);

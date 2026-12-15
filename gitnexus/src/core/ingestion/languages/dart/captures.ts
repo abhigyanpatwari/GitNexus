@@ -302,6 +302,7 @@ export function emitDartScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
+    captureDartIndexType(grouped, nodeMap);
     const importNode = nodeMap['@import.statement'];
     if (importNode !== undefined) {
       if (findChild(importNode, 'library_export') !== null) {
@@ -1372,6 +1373,39 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
       JSON.stringify(meta.parameterTypes),
     );
   }
+}
+
+/** An alias can have a function, nullable or generic right-hand side.
+ * Record only a whole name, never a return type or part of a qualified name. */
+function simpleAliasTarget(alias: SyntaxNode): Capture | undefined {
+  const equals = alias.children.find((child) => child.type === '=');
+  if (!equals) return;
+  const target = nextDartNonCommentSibling(equals);
+  if (target?.type === 'type_identifier' && !nextDartNonCommentSibling(target))
+    return nodeToCapture('@declaration.field-type', target);
+}
+
+// A representation of type int alone grants no integer operations. Only an
+// extension type that explicitly implements int can supply an SDK list key.
+function implementedInteger(extension: SyntaxNode): Capture | undefined {
+  const interfaces = extension.childForFieldName('interfaces');
+  if (!interfaces) return;
+  for (const name of interfaces.namedChildren) {
+    if (name.type !== 'type_identifier' || name.text !== 'int') continue;
+    const prefix = name.previousSibling?.type === '.' ? name.previousNamedSibling : null;
+    const spelling = prefix ? prefix.text + '.int' : 'int';
+    if (isDartIntegerSpelling(name, spelling))
+      return syntheticCapture('@declaration.field-type', name, spelling);
+  }
+}
+
+function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<string, SyntaxNode>) {
+  const alias = nodes['@declaration.type_alias'];
+  const extension = nodes['@declaration.class'];
+  let target: Capture | undefined;
+  if (alias) target = simpleAliasTarget(alias);
+  else if (extension?.type === 'extension_type_declaration') target = implementedInteger(extension);
+  if (target) grouped['@declaration.field-type'] = target;
 }
 
 /** Stop at the declared name so an initializer cannot supply the annotation. */

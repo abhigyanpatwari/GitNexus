@@ -473,7 +473,7 @@ describe('Kotlin arguments for overload selection', () => {
       pairs.forEach { (e, other) -> pick(e) }
       pairs.forEach { pick(e) }
     }`;
-    expect(argumentTypes(source)).toEqual([['kotlin.Int'], ['Exception'], [''], ['kotlin.Int']]);
+    expect(argumentTypes(source)).toEqual([['<Int>'], ['Exception'], [''], ['<Int>']]);
   });
 
   it('limits an opaque when subject to the entries that may narrow it', () => {
@@ -532,12 +532,26 @@ describe('Kotlin arguments for overload selection', () => {
     expect(argumentTypes(source)).toEqual([['Item'], ['Base']]);
   });
 
-  it('declines named and spread arguments', () => {
-    const source = `fun test(xs: Array<Base>) {
+  it('preserves spread elements without assigning positional types to named arguments', () => {
+    const source = `fun test(xs: Array<Base>, ns: IntArray, vararg vs: String) {
       pick(1, x = 2)
       pick(*xs)
+      pick(*ns)
+      pick(*vs)
+      pick(vs)
+      val local: Array<String> = vs
+      pick(*local)
+      pick(*unknown)
     }`;
-    expect(argumentTypes(source)).toEqual([['', ''], ['']]);
+    expect(argumentTypes(source)).toEqual([
+      ['', ''],
+      ['Base'],
+      ['kotlin.Int'],
+      ['String'],
+      [''],
+      ['String'],
+      [''],
+    ]);
   });
 
   it('clears safe calls when an older parse replaces this file', () => {

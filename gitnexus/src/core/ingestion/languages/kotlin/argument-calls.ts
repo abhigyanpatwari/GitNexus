@@ -6,6 +6,8 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import { excludesCall, resolveKotlinClassifierFactory } from './classifier-factories.js';
+import { KOTLIN_INT_REFERENCE } from './argument-types.js';
+import { kotlinIntegerTypes } from './integer-types.js';
 
 // Box() and Box(1) may select a factory and a constructor respectively.
 // The package's functions are visible only after sibling and import binding.
@@ -67,10 +69,16 @@ export const resolveKotlinArgumentCalls: NonNullable<
   ScopeResolver['resolveDependentReferences']
 > = (files, scopes) => {
   const replacements = new Map<string, readonly ReferenceSite[]>();
+  const integerTypes = kotlinIntegerTypes(files, scopes);
   for (const file of files) {
     const data = file.captureSideChannel as KotlinCaptureSideChannel | undefined;
     const sources = data?.argumentCalls;
-    if (!sources) continue;
+    if (
+      !sources &&
+      !file.referenceSites.some((site) => site.argumentTypes?.includes(KOTLIN_INT_REFERENCE))
+    )
+      continue;
+    const integer = integerTypes.get(file.filePath) ?? 'kotlin.Int';
     const calls = new Map<string, ReferenceSite>();
     for (const site of file.referenceSites) {
       if (site.kind === 'call' && site.callForm === 'free')
@@ -78,10 +86,11 @@ export const resolveKotlinArgumentCalls: NonNullable<
     }
     const sites = file.referenceSites.map((site) => {
       if (!site.argumentTypes?.length) return site;
-      const inputs = sources[sourceRangeKey(site.atRange)];
-      if (!inputs) return site;
+      const inputs = sources?.[sourceRangeKey(site.atRange)];
+      if (!inputs && !site.argumentTypes.includes(KOTLIN_INT_REFERENCE)) return site;
       const argumentTypes = site.argumentTypes.map((type, index) => {
-        const inner = calls.get(inputs[index]);
+        if (type === KOTLIN_INT_REFERENCE) return integer;
+        const inner = inputs && calls.get(inputs[index]);
         return inner ? argumentCallType(inner, scopes) : type;
       });
       return { ...site, argumentTypes };

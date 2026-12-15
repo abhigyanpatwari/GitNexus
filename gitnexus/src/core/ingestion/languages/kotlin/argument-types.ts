@@ -21,10 +21,16 @@ import { simpleValue } from './index-values.js';
 // Only inferred variables consult the lexical binding. An explicit but
 // unusable annotation (e.g. List<T>) must stay unknown even if it hides an Int.
 const INFERRED_LOCAL = Symbol('inferred local');
-type ArgumentType = string | { readonly call: string } | typeof INFERRED_LOCAL;
+type ArgumentType =
+  | string
+  | { readonly call: string }
+  | { readonly element: string }
+  | typeof INFERRED_LOCAL;
 
 /** The suffix records an explicit arity. No suffix allows an implicit `it`. */
 export const KOTLIN_LAMBDA = '<lambda>';
+// Unqualified Int needs the declaring file's imports and package siblings.
+export const KOTLIN_INT_REFERENCE = '<Int>';
 
 function lambdaType(lambda: SyntaxNode): string {
   const params = lambda.namedChildren.find((node) => node.type === 'lambda_parameters');
@@ -46,13 +52,14 @@ export function kotlinArgumentTypes(
   calls: Record<string, string[]>,
   bindings: ReadonlyMap<number, string>,
 ): string[] {
-  // A named argument binds by name and a spread (`*xs`) fills several
-  // parameters, so no argument's slot is known.
+  // A named argument binds by name. A positional spread contributes
+  // evidence about the vararg element type, never the array itself.
   if (args.some(bindsOutOfSlot)) return args.map(() => '');
   return args.map((arg, index) => {
     const type = argumentType(arg);
     if (type === INFERRED_LOCAL) return inferredVariableType(arg, bindings.get(arg.id));
     if (typeof type === 'string') return type;
+    if ('element' in type) return '';
     // A call may also initialize a local used here. Keep its original scope
     // and position by referencing the inner call site, never its spelling.
     const sources = (calls[sourceRangeKey(range)] ??= args.map(() => ''));
@@ -72,7 +79,29 @@ function argumentType(arg: SyntaxNode): ArgumentType {
   }
   const value = arg.namedChild(0);
   if (arg.type !== 'value_argument' || !value) return '';
+  if (value.type === 'spread_expression') return spreadElementType(value);
   return expressionType(value, declaredIdentifierType);
+}
+
+const primitiveArray = /^(U?Byte|U?Short|U?Int|U?Long|Float|Double|Char|Boolean)Array$/;
+
+function spreadElementType(spread: SyntaxNode): string {
+  const value = spread.namedChildren.find((child) => !child.isExtra);
+  if (value?.type !== 'simple_identifier') return '';
+  const type = declaredIdentifierType(value);
+  if (typeof type === 'object' && 'element' in type) return type.element;
+  if (typeof type !== 'string') return '';
+  const element = primitiveArray.exec(type)?.[1];
+  return element === 'Int' ? 'kotlin.Int' : (element ?? '');
+}
+
+function variableAnnotation(node: SyntaxNode | undefined): ArgumentType {
+  if (node?.type === 'user_type' && node.namedChild(0)?.text === 'Array') {
+    const argument = /^Array\s*<\s*(?:out\s+)?(\w+)\s*>$/.exec(node.text)?.[1];
+    if (argument && !isTypeParameter(node, 'Array'))
+      return { element: variableArgumentType(node, argument) };
+  }
+  return variableTypeSpelling(node);
 }
 
 // Initializers get no resolver: looking up a local while inferring that
@@ -105,6 +134,7 @@ function integerExpressionType(
   const pending = [expression];
   let hasLong = false;
   let hasVariable = false;
+  let hasReference = false;
   while (pending.length) {
     const value = pending.pop()!;
     if (value.isExtra) continue;
@@ -118,11 +148,24 @@ function integerExpressionType(
     }
     const type =
       value.type === 'simple_identifier' ? resolveIdentifier?.(value) : simpleValue(value);
-    if (type === 'Long') hasLong = true;
-    else if (type === 'kotlin.Int') hasVariable = true;
-    else if (type !== 'Int') return '';
+    switch (type) {
+      case 'Int':
+        break;
+      case 'Long':
+        hasLong = true;
+        break;
+      case 'kotlin.Int':
+        hasVariable = true;
+        break;
+      case KOTLIN_INT_REFERENCE:
+        hasReference = true;
+        break;
+      default:
+        return '';
+    }
   }
   if (hasLong) return 'Long';
+  if (hasReference) return KOTLIN_INT_REFERENCE;
   return hasVariable ? 'kotlin.Int' : 'Int';
 }
 
@@ -154,8 +197,7 @@ function inferredVariableType(arg: SyntaxNode, type: string | undefined): string
 
 function variableArgumentType(node: SyntaxNode, type: string): string {
   if (isTypeParameter(node, type)) return '';
-  // `Int` variables do not convert to `Long`; only literals do.
-  return type === 'Int' ? 'kotlin.Int' : type;
+  return type === 'Int' ? KOTLIN_INT_REFERENCE : type;
 }
 
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
@@ -163,7 +205,8 @@ function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
     const inner = typeChild(typeNode);
     return inner && variableTypeSpelling(inner) ? inner.text + '?' : '';
   }
-  if (typeNode?.type !== 'user_type' || typeNode.namedChildCount !== 1) return '';
+  if (typeNode?.type !== 'user_type') return '';
+  if (typeNode.namedChildCount !== 1) return typeNode.text === 'kotlin.Int' ? 'kotlin.Int' : '';
   const name = typeNode.namedChild(0);
   return name?.type === 'type_identifier' ? variableArgumentType(name, name.text) : '';
 }
@@ -261,7 +304,7 @@ function whenSubjectType(expression: SyntaxNode, name: string): ArgumentType | u
   return localType(subject, variable);
 }
 
-function parameterType(fn: SyntaxNode, name: string): string | undefined {
+function parameterType(fn: SyntaxNode, name: string): ArgumentType | undefined {
   const params = fn.namedChildren.find((c) => c?.type === 'function_value_parameters');
   for (const param of params?.namedChildren ?? []) {
     if (param?.type !== 'parameter') continue;
@@ -274,8 +317,8 @@ function parameterType(fn: SyntaxNode, name: string): string | undefined {
       modifiers?.type === 'parameter_modifiers' &&
       modifiers.namedChildren.some((m) => m?.text === 'vararg')
     )
-      return '';
-    return variableTypeSpelling(typeChild(param));
+      return { element: variableTypeSpelling(typeChild(param)) };
+    return variableAnnotation(typeChild(param));
   }
   return undefined;
 }
@@ -358,7 +401,7 @@ function blockLocals(block: SyntaxNode): ReadonlyMap<string, BlockLocal> {
 
 function localType(statement: SyntaxNode, variable: SyntaxNode): ArgumentType {
   const declared = typeChild(variable);
-  if (declared !== undefined) return variableTypeSpelling(declared);
+  if (declared !== undefined) return variableAnnotation(declared);
   // `val b = ListB()` / `val s = "x"`; anything else needs inference.
   const value = statement.namedChildren.find(
     (c) => c !== null && c.id !== variable.id && c.type !== 'binding_pattern_kind',

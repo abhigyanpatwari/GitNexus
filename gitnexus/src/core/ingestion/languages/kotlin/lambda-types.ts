@@ -66,7 +66,7 @@ type Aliases = Map<string, SymbolDefinition[]>;
 
 /** The package-sibling index holds classes, while top-level aliases are owned
  * by module scopes. Index them once by their exact package-qualified name. */
-function indexAliases(files: readonly ParsedFile[]): Aliases {
+export function indexAliases(files: readonly ParsedFile[]): Aliases {
   const aliases: Aliases = new Map();
   for (const file of files) {
     const module = file.scopes.find((scope) => scope.id === file.moduleScope);
@@ -82,7 +82,11 @@ function indexAliases(files: readonly ParsedFile[]): Aliases {
   return aliases;
 }
 
-function visibleAliases(file: ParsedFile, name: string, aliases: Aliases): SymbolDefinition[] {
+export function visibleAliases(
+  file: ParsedFile,
+  name: string,
+  aliases: Aliases,
+): SymbolDefinition[] {
   if (name.includes('.')) return aliases.get(name) ?? [];
   const imports = file.parsedImports.filter(
     (entry) => 'localName' in entry && entry.localName === name,
@@ -132,12 +136,12 @@ function isVisibleLambdaType(
   let visible: boolean | undefined;
   if (visibility === 'protected') {
     visible =
-      isJvmSourceVisible(from.filePath, def.filePath, 'public') &&
+      index.sourceVisible(from.filePath, def.filePath, 'public') &&
       protectedTypeVisible(def, from, index.scopes);
   } else {
     visible =
       from.filePath === def.filePath ||
-      (visibility !== 'private' && isJvmSourceVisible(from.filePath, def.filePath, visibility));
+      (visibility !== 'private' && index.sourceVisible(from.filePath, def.filePath, visibility));
   }
   if (visible !== true || !alias) return visible;
   if (visiting.has(def.nodeId)) return undefined;
@@ -152,6 +156,7 @@ function isVisibleLambdaType(
 
 interface LambdaTypeIndex {
   readonly scopes: ScopeResolutionIndexes;
+  readonly sourceVisible: typeof isJvmSourceVisible;
   readonly aliases: Aliases;
   readonly files: ReadonlyMap<string, ParsedFile>;
   readonly declarations: ReadonlyMap<string, Map<string, Visibility>>;
@@ -258,6 +263,7 @@ function linkFileTails(
 export function linkKotlinLambdaTypes(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
+  sourceVisible = isJvmSourceVisible,
 ): void {
   const pending = files.filter((file) => factsOf(file)?.tails.length);
   if (
@@ -281,6 +287,13 @@ export function linkKotlinLambdaTypes(
       ),
     ]),
   );
-  const index = { scopes: indexes, aliases, files: fileIndex, declarations, aliasTargets };
+  const index = {
+    scopes: indexes,
+    sourceVisible,
+    aliases,
+    files: fileIndex,
+    declarations,
+    aliasTargets,
+  };
   for (const file of pending) linkFileTails(file, new Map(factsOf(file)?.tails), index);
 }

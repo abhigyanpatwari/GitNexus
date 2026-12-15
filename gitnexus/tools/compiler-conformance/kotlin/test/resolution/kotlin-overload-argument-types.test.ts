@@ -416,6 +416,63 @@ fun unsupported() = choose { x: String -> }
   );
 }, 120_000);
 
+describe('Kotlin argument types after import and package linking', () => {
+  it('distinguishes Int declarations and aliases from literals and kotlin.Int on replay', async () => {
+    await assertCachedCalls(
+      {
+        'Types.kt': `package typed
+class Int
+fun pick(value: Int) = "custom"
+fun pick(value: kotlin.Int) = "primitive"
+fun literal() = pick(1)
+`,
+        'Caller.kt': `package typed
+fun custom(value: Int) = pick(value)
+fun primitive(value: kotlin.Int) = pick(value)
+fun local(value: Int): String {
+    val copy: Int = value
+    return pick(copy)
+}
+`,
+        'Alias.kt': `package aliases
+typealias Int = String
+fun choose(value: Int) = "alias"
+fun choose(value: kotlin.Int) = "primitive"
+fun number() = choose(1)
+`,
+        'AliasCaller.kt': 'package aliases\nfun alias(value: Int) = choose(value)\n',
+      },
+      [
+        'Function:Types.kt:literal#0 -> Function:Types.kt:pick#1~kotlin.Int',
+        'Function:Caller.kt:custom#1~Int -> Function:Types.kt:pick#1~Int',
+        'Function:Caller.kt:primitive#1~kotlin.Int -> Function:Types.kt:pick#1~kotlin.Int',
+        'Function:Caller.kt:local#1~Int -> Function:Types.kt:pick#1~Int',
+        'Function:Alias.kt:number#0 -> Function:Alias.kt:choose#1~kotlin.Int',
+        'Function:AliasCaller.kt:alias#1~Int -> Function:Alias.kt:choose#1~Int',
+      ],
+    );
+  }, 120_000);
+
+  it('binds the final callback after a positional spread, including on replay', async () => {
+    await assertCachedCalls(
+      {
+        'Batch.kt': `fun batch(vararg values: Int, done: () -> Unit) = 1
+fun batch(vararg values: Int, done: (Int) -> Unit) = 2
+fun batch(vararg values: String, done: () -> Unit) = 3
+fun empty(values: IntArray) = batch(*values) { -> }
+fun count(values: IntArray) = batch(1, *values) { n -> }
+fun texts(values: Array<String>) = batch(*values) {}
+`,
+      },
+      [
+        'Function:Batch.kt:empty#1~IntArray -> Function:Batch.kt:batch~Int,() -> Unit',
+        'Function:Batch.kt:count#1~IntArray -> Function:Batch.kt:batch~Int,(Int) -> Unit',
+        'Function:Batch.kt:texts#1~Array -> Function:Batch.kt:batch~String,() -> Unit',
+      ],
+    );
+  }, 120_000);
+});
+
 describe('Kotlin overload selection from argument types (#4349)', () => {
   const result = useFixture('kotlin-overload-argument-types', {
     'Targets.kt': TARGETS,

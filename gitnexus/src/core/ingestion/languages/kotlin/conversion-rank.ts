@@ -20,6 +20,7 @@ import {
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { KOTLIN_LAMBDA } from './argument-types.js';
+import { integerParameterTypes } from './integer-types.js';
 import { kotlinArityCompatibility } from './arity.js';
 
 export const BASIC_TYPES: ReadonlySet<string> = new Set([
@@ -48,9 +49,18 @@ function nullableRank(argument: string, paramType: string): number | undefined {
     : undefined;
 }
 
+function differentIntegerTypes(argument: string, paramType: string): boolean {
+  return (
+    (argument.startsWith('<Int:') && BASIC_TYPES.has(paramType)) ||
+    (paramType.startsWith('<Int:') && BASIC_TYPES.has(argument))
+  );
+}
+
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
   const argument = argType === 'kotlin.Int' ? 'Int' : argType;
+  if (paramType === 'kotlin.Int') paramType = 'Int';
   if (argument === paramType) return 0;
+  if (differentIntegerTypes(argument, paramType)) return Infinity;
   if (argument.startsWith('(')) return callbackConversion(argument, paramType);
   if (argument.endsWith('?')) return nullableRank(argument, paramType);
   const parameter = paramType.replace(/\?$/, '');
@@ -61,10 +71,10 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
 }
 
-// A simple Unit callback needs no inference about the lambda body. Only
-// zero or one parameter (`it`) can be implicit.
+// Check the arity of simple callback types without inferring a result
+// from the body. Only zero or one parameter (`it`) can be implicit.
 function callbackArity(type: string): number | undefined {
-  const match = /^\(([\w,]*)\)->Unit$/.exec(type.replaceAll(/\s/g, ''));
+  const match = /^\(([\w,]*)\)->\w+\??$/.exec(type.replaceAll(/\s/g, ''));
   if (!match) return;
   return match[1] ? match[1].split(',').length : 0;
 }
@@ -106,24 +116,38 @@ function commonLambdaType(
   return expected ?? '';
 }
 
+// An incompatible value (including a spread element) cannot supply a
+// competing callback context. Retain every uncertain conversion.
+function acceptsValues(def: SymbolDefinition, args: readonly string[]): boolean {
+  const types = def.declaredParameterTypes ?? def.parameterTypes;
+  return args.every((arg, index) => {
+    const parameter = types?.[index];
+    return (
+      !arg || !parameter || isKotlinLambda(arg) || rankKotlinConversion(arg, parameter) !== Infinity
+    );
+  });
+}
+
 export function kotlinOverloadArguments(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
 ): readonly string[] | undefined {
   const args = site.argumentTypes;
   // Named values are not positional evidence. The arity hook binds their
-  // labels and verifies required parameters. A spread also ends the prefix
-  // whose argument and parameter indexes are known to agree.
+  // labels and verifies required parameters. The argument view below
+  // binds a trailing lambda independently of the vararg it follows.
   if (methods[0]?.type === 'Function' && site.callForm === 'free') {
     if (site.namedArguments?.length) return;
     const spread = site.spreadArguments?.firstPositional;
-    if (spread !== undefined) return args?.slice(0, spread);
+    if (spread !== undefined && !site.hasTrailingLambda) return args?.slice(0, spread);
   }
   if (!args?.some(isKotlinLambda)) return args;
   const choices = candidatesByArity(methods, site.arity, (def) =>
     kotlinArityCompatibility(def, site),
   );
-  const views = argumentViews(choices, args.length, site.hasTrailingLambda === true);
+  const views = argumentViews(choices, args.length, site.hasTrailingLambda === true).filter((def) =>
+    acceptsValues(def, args),
+  );
   return args.map((arg, i) => (isKotlinLambda(arg) ? commonLambdaType(views, arg, i) : arg));
 }
 
@@ -134,9 +158,15 @@ function argumentViews(
   count: number,
   trailingLambda: boolean,
 ): readonly SymbolDefinition[] {
-  if (!trailingLambda && !candidates.some((def) => def.variadicParameter)) return candidates;
+  if (
+    !trailingLambda &&
+    !candidates.some((def) => def.variadicParameter || integerParameterTypes(def))
+  )
+    return candidates;
   const positional = count - Number(trailingLambda);
-  return candidates.map((def) => {
+  return candidates.map((candidate) => {
+    const linked = integerParameterTypes(candidate);
+    const def = linked ? { ...candidate, declaredParameterTypes: [...linked] } : candidate;
     const index = def.variadicParameter?.index;
     const types = def.declaredParameterTypes ?? def.parameterTypes;
     const size = def.parameterNames?.length;
@@ -168,7 +198,5 @@ export const kotlinConversionRank = conversionRank(false);
 const trailingLambdaRank = conversionRank(true);
 
 export function kotlinCallRank(site: ReferenceSite): ConversionRankFn {
-  return site.hasTrailingLambda && !site.spreadArguments
-    ? trailingLambdaRank
-    : kotlinConversionRank;
+  return site.hasTrailingLambda ? trailingLambdaRank : kotlinConversionRank;
 }

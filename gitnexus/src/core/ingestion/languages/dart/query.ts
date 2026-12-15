@@ -88,18 +88,14 @@ const DART_SCOPE_QUERY = `
   (type_parameters)
   .
   (formal_parameter_list)) @declaration.type_alias
-; Keep a complete, simple target for aliases with or without type parameters.
-; The optional capture leaves function aliases intact. The final anchor
-; prevents taking just the first identifier of a more complex type.
+; Match the name independently of the right-hand side. Function, record and
+; generic aliases all declare a name. Capture simple targets in the emitter.
 (type_alias
   (type_identifier) @declaration.name
   .
   (type_parameters)?
   .
-  "="
-  .
-  (type_identifier)? @declaration.field-type
-  .) @declaration.type_alias
+  "=") @declaration.type_alias
 
 ; ── Declarations — top-level functions (parent is program, not method) ───────
 (program
