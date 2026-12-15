@@ -50,6 +50,7 @@ import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
+import { resolveCallerGraphId } from '../graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
@@ -665,6 +666,44 @@ function collectHandledMemberCells(
   for (const cell of indirect) handled.delete(cell);
 }
 
+/**
+ * `<caller><position suffix>` of every CALLS edge a precise pass emitted. The
+ * edge id is `rel:CALLS:<caller>-><target><position>` (see `referenceEdgeKey`),
+ * so stripping the known prefix leaves the site position without parsing ids.
+ */
+function preciseCallSiteKeys(graph: KnowledgeGraph): Set<string> {
+  const keys = new Set<string>();
+  for (const rel of graph.iterRelationshipsByType('CALLS')) {
+    if (rel.reason === 'property-dispatch') continue;
+    const prefix = `rel:CALLS:${rel.sourceId}->${rel.targetId}`;
+    if (!rel.id.startsWith(prefix)) continue;
+    // A call that landed on a stored property (`registry.helper()` → the `helper`
+    // Property) is not an answer — dispatch still has to find the registered function.
+    const target = graph.getNode(rel.targetId);
+    if (target === undefined || !CALL_TARGET_TYPES.has(target.label)) continue;
+    keys.add(rel.sourceId + rel.id.slice(prefix.length));
+  }
+  return keys;
+}
+
+function hasPreciseCallEdge(
+  preciseSites: ReadonlySet<string>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  nodeLookup: GraphNodeLookup,
+): boolean {
+  const caller = resolveCallerGraphId(
+    site.callerScope ?? site.inScope,
+    scopes,
+    nodeLookup,
+    site.atRange,
+  );
+  if (caller === undefined) return false;
+  const { startLine, startCol, endLine, endCol } = site.atRange;
+  const end = endLine === undefined && endCol === undefined ? '' : `:${endLine}:${endCol}`;
+  return preciseSites.has(`${caller}:${startLine}:${startCol}${end}`);
+}
+
 function memberCell(scope: ScopeId, name: string): string {
   return scope + '\0' + name;
 }
@@ -1045,6 +1084,7 @@ export function emitPropertyDispatchCalls(
   // Sweep 2 — synthesize CALLS from member-call sites through registered keys.
   let callsEmitted = 0;
   if (registrations.size > 0 || ownedRegistrations.size > 0) {
+    const preciseSites = preciseCallSiteKeys(graph);
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
@@ -1053,6 +1093,12 @@ export function emitPropertyDispatchCalls(
         const generic = registrations.get(site.name);
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;
+        // Field-based dispatch is the fallback for receivers the precise passes
+        // could not resolve. A site they already resolved (`this.helper()` inside a
+        // class that defines `helper`) runs that target, not every function that
+        // happens to be registered under the same key elsewhere.
+        if (preciseSites.size > 0 && hasPreciseCallEdge(preciseSites, site, scopes, nodeLookup))
+          continue;
         if (
           isUnshadowedGlobalReceiver(
             site,

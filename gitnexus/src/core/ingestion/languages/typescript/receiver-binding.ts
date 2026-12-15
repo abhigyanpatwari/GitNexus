@@ -78,6 +78,14 @@ const CLASS_FIELD_FUNCTION_TYPES = new Set(['arrow_function', 'function_expressi
  */
 export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
   // Classify the function's role.
+  // Object-literal method: `this` is the literal, which a variable declarator
+  // names — type it under that name so `this.m()` resolves to `m` on the same
+  // literal instead of falling through to field-based dispatch.
+  const literalName = objectLiteralOwnerName(fnNode);
+  if (literalName !== null) {
+    return buildThisBinding(fnNode.childForFieldName('body') ?? fnNode, literalName);
+  }
+
   const role = classifyFunctionRole(fnNode);
   if (role === null) return null;
 
@@ -105,6 +113,33 @@ export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | 
   const anchorNode = fnNode.childForFieldName('body') ?? fnNode;
 
   return buildThisBinding(anchorNode, typeName);
+}
+
+/**
+ * Name of the variable an object-literal method's `this` denotes, or `null`.
+ *
+ * Only `const o = { m() {} }` and `const o = { m: function () {} }` qualify —
+ * the literal must be the direct initializer of an identifier declarator.
+ * Arrows are excluded: they inherit `this` lexically instead of binding it.
+ */
+function objectLiteralOwnerName(fnNode: SyntaxNode): string | null {
+  let obj: SyntaxNode | null = null;
+  if (fnNode.type === 'method_definition') {
+    obj = fnNode.parent;
+  } else if (fnNode.type === 'function_expression') {
+    const pair = fnNode.parent;
+    if (pair?.type !== 'pair') return null;
+    const value = pair.childForFieldName('value');
+    if (value === null || value.startIndex !== fnNode.startIndex) return null;
+    obj = pair.parent;
+  }
+  if (obj?.type !== 'object') return null;
+  const declarator = obj.parent;
+  if (declarator?.type !== 'variable_declarator') return null;
+  const init = declarator.childForFieldName('value');
+  if (init === null || init.startIndex !== obj.startIndex) return null;
+  const name = declarator.childForFieldName('name');
+  return name?.type === 'identifier' ? name.text : null;
 }
 
 interface FunctionRole {

@@ -4035,7 +4035,14 @@ function emitReceiverBoundCallsInPass(
       // directly — same dedup-key shape, collapse-flag honoring, and
       // caller resolution as `tryEmitEdge`.
       sourceBindingGrounded = true;
-      const valueDef = findValueBindingInScope(site.inScope, receiverName, scopes);
+      // `this` inside an object-literal method is typed under the variable that
+      // holds the literal (`const svc = { run() { this.go(); } }` → `svc`), so the
+      // value to dispatch on is that variable, not the keyword.
+      const valueName =
+        receiverName === 'this' && typeRef !== undefined && !typeRef.rawName.includes('.')
+          ? typeRef.rawName
+          : receiverName;
+      const valueDef = findValueBindingInScope(site.inScope, valueName, scopes);
       if (valueDef !== undefined) {
         const ownerGraphId =
           resolveDefGraphId(valueDef.filePath, valueDef, nodeLookup) ?? valueDef.nodeId;
