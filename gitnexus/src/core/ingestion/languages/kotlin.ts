@@ -32,7 +32,7 @@ import { createFieldExtractor } from '../field-extractors/generic.js';
 import { kotlinConfig } from '../field-extractors/configs/jvm.js';
 import { createMethodExtractor } from '../method-extractors/generic.js';
 import { kotlinMethodConfig } from '../method-extractors/configs/jvm.js';
-import { kotlinExtensionIdSuffix } from './kotlin/arity-metadata.js';
+import { kotlinMethodIdSuffix } from './kotlin/arity-metadata.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { kotlinVariableConfig } from '../variable-extractors/configs/jvm.js';
 import {
@@ -214,7 +214,7 @@ export const kotlinProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(kotlinConfig),
   methodExtractor: createMethodExtractor({
     ...kotlinMethodConfig,
-    extractGraphIdSuffix: kotlinExtensionIdSuffix,
+    extractGraphIdSuffix: kotlinMethodIdSuffix,
   }),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
   classExtractor: kotlinClassIdentity.classExtractor,

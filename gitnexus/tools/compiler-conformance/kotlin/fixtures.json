@@ -11,11 +11,12 @@
       "asText",
       "nullableText",
       "nullableLength",
+      "description",
       "nestedValue",
       "nestedSource"
     ],
-    "sites": 37,
-    "edges": 36
+    "sites": 41,
+    "edges": 40
   },
   {
     "project": "kotlin-overloads",
@@ -35,10 +36,20 @@
       "Gadget",
       "takeGadget",
       "Make",
+      "Marker",
+      "visit",
+      "consumeItem",
+      "collectValues",
+      "finishBatch",
+      "withOptions",
+      "onItem",
+      "onBatch",
+      "enqueue",
+      "enqueueAfter",
       "pickWidth"
     ],
-    "sites": 70,
-    "edges": 64
+    "sites": 90,
+    "edges": 84
   },
   {
     "project": "kotlin-rejected",

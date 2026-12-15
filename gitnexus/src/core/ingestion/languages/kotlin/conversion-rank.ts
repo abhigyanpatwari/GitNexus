@@ -20,6 +20,7 @@ import {
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { KOTLIN_LAMBDA } from './argument-types.js';
+import { kotlinArityCompatibility } from './arity.js';
 
 export const BASIC_TYPES: ReadonlySet<string> = new Set([
   'Byte',
@@ -50,6 +51,7 @@ function nullableRank(argument: string, paramType: string): number | undefined {
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
   const argument = argType === 'kotlin.Int' ? 'Int' : argType;
   if (argument === paramType) return 0;
+  if (argument.startsWith('(')) return callbackConversion(argument, paramType);
   if (argument.endsWith('?')) return nullableRank(argument, paramType);
   const parameter = paramType.replace(/\?$/, '');
   if (argument === parameter) return 1;
@@ -61,19 +63,49 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
 
 // A simple Unit callback needs no inference about the lambda body. Only
 // zero or one parameter (`it`) can be implicit.
-function acceptsLambda(type: string, arg: string): boolean {
+function callbackArity(type: string): number | undefined {
   const match = /^\(([\w,]*)\)->Unit$/.exec(type.replaceAll(/\s/g, ''));
-  if (!match) return false;
-  const arity = match[1] ? match[1].split(',').length : 0;
+  if (!match) return;
+  return match[1] ? match[1].split(',').length : 0;
+}
+
+function acceptsLambda(type: string, arg: string): boolean | undefined {
+  const arity = callbackArity(type);
+  if (arity === undefined) return BASIC_TYPES.has(type.replace(/\?$/, '')) ? false : undefined;
   return arg === KOTLIN_LAMBDA ? arity <= 1 : arg === KOTLIN_LAMBDA + arity;
+}
+
+// A numeric conversion in another slot can move a matching lambda into
+// conversion ranking. A callback with the wrong arity is still impossible.
+function callbackConversion(argument: string, parameter: string): number | undefined {
+  const arity = callbackArity(argument);
+  if (arity !== undefined && acceptsLambda(parameter, KOTLIN_LAMBDA + arity) === false)
+    return Infinity;
 }
 
 export function isKotlinLambda(arg: string): boolean {
   return arg.startsWith(KOTLIN_LAMBDA);
 }
 
-/** A literal lambda has the same context for every overload expecting the
- * same function type. Only then can another slot decide between them. */
+// A lambda can exclude a scalar or a callback with the wrong arity. Keep
+// its type opaque if the remaining overloads give it different contexts.
+function commonLambdaType(
+  methods: readonly SymbolDefinition[],
+  arg: string,
+  index: number,
+): string {
+  let expected: string | undefined;
+  for (const method of methods) {
+    const type = method.parameterTypes?.[index];
+    if (!type) return '';
+    const accepts = acceptsLambda(type, arg);
+    if (accepts === false) continue;
+    if (accepts === undefined || (expected !== undefined && type !== expected)) return '';
+    expected = type;
+  }
+  return expected ?? '';
+}
+
 export function kotlinOverloadArguments(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
@@ -88,34 +120,55 @@ export function kotlinOverloadArguments(
     if (spread !== undefined) return args?.slice(0, spread);
   }
   if (!args?.some(isKotlinLambda)) return args;
-  const choices = candidatesByArity(methods, site.arity);
-  return args.map((arg, index) => {
-    if (!isKotlinLambda(arg)) return arg;
-    const expected = choices[0]?.parameterTypes?.[index];
-    if (!expected || !acceptsLambda(expected, arg)) return '';
-    return choices.every((def) => def.parameterTypes?.[index] === expected) ? expected : '';
+  const choices = candidatesByArity(methods, site.arity, (def) =>
+    kotlinArityCompatibility(def, site),
+  );
+  const views = argumentViews(choices, args.length, site.hasTrailingLambda === true);
+  return args.map((arg, i) => (isKotlinLambda(arg) ? commonLambdaType(views, arg, i) : arg));
+}
+
+// Positional arguments stop advancing at a vararg. A lambda outside
+// parentheses always binds the final parameter, skipping omitted defaults.
+function argumentViews(
+  candidates: readonly SymbolDefinition[],
+  count: number,
+  trailingLambda: boolean,
+): readonly SymbolDefinition[] {
+  if (!trailingLambda && !candidates.some((def) => def.variadicParameter)) return candidates;
+  const positional = count - Number(trailingLambda);
+  return candidates.map((def) => {
+    const index = def.variadicParameter?.index;
+    const types = def.declaredParameterTypes ?? def.parameterTypes;
+    const size = def.parameterNames?.length;
+    if (!size || !types || types.length < size) return def;
+    if (index === undefined && (!trailingLambda || size === count)) return def;
+    const parameterTypes = types.slice(0, Math.min(index ?? positional, positional));
+    if (index !== undefined) {
+      if (!types[index] || types[size - 1] === 'vararg') return def;
+      while (parameterTypes.length < positional) parameterTypes.push(types[index]);
+    }
+    if (trailingLambda) parameterTypes.push(types[size - 1]);
+    return { ...def, parameterTypes, declaredParameterTypes: undefined };
   });
 }
 
-/** An unknown argument can rule out the apparent winner in another slot. */
-export const kotlinConversionRank: ConversionRankFn = Object.assign(rankKotlinConversion, {
-  ranksDeclaredParameterTypes: true,
-  unknownArgumentsAreOpaque: true,
-  // A sole member (including a generated setter) needs no overload choice.
-  rankOverloadedReceiversOnly: true,
-  // A final vararg repeats its element type for every remaining position.
-  // The declaration's sentinel is never itself a parameter type.
-  variadicOverloads(candidates: readonly SymbolDefinition[], args: readonly string[]) {
-    if (!candidates.some((def) => def.variadicParameter)) return candidates;
-    return candidates.map((def) => {
-      const index = def.variadicParameter?.index;
-      const types = def.parameterTypes;
-      if (index === undefined || !types?.[index] || index + 1 !== def.parameterNames?.length)
-        return def;
-      if (args.length <= index + 1) return def;
-      const parameterTypes = types.slice(0, index);
-      while (parameterTypes.length < args.length) parameterTypes.push(types[index]);
-      return { ...def, parameterTypes };
-    });
-  },
-});
+function conversionRank(trailingLambda: boolean): ConversionRankFn {
+  return Object.assign((arg: string, param: string) => rankKotlinConversion(arg, param), {
+    ranksDeclaredParameterTypes: true,
+    unknownArgumentsAreOpaque: true,
+    // A sole member (including a generated setter) needs no overload choice.
+    rankOverloadedReceiversOnly: true,
+    variadicOverloads(candidates: readonly SymbolDefinition[], args: readonly string[]) {
+      return argumentViews(candidates, args.length, trailingLambda);
+    },
+  });
+}
+
+export const kotlinConversionRank = conversionRank(false);
+const trailingLambdaRank = conversionRank(true);
+
+export function kotlinCallRank(site: ReferenceSite): ConversionRankFn {
+  return site.hasTrailingLambda && !site.spreadArguments
+    ? trailingLambdaRank
+    : kotlinConversionRank;
+}

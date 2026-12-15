@@ -24,3 +24,6 @@ class Formatter {
     fun String.format() = label()
     fun Int.format() = describe()
 }
+
+fun String.description() = "text"
+fun Item.description() = "item"

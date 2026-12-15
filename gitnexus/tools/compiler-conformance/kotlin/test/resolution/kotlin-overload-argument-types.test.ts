@@ -8,6 +8,7 @@
  * apply; calls whose winner cannot be proven stay unresolved.
  */
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 const TARGETS = `package fx
 
@@ -377,6 +378,43 @@ const ROWS: readonly Row[] = [
   { source: 'callNamed', member: 'k', targets: [] },
   { source: 'callBeforeDeclaration', member: 'p', targets: [] },
 ];
+
+it('binds a trailing lambda after each variadic overload and preserves the selected member', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package fx
+class Sink {
+    fun collect(vararg values: Int, done: (Int) -> Unit) = 1
+    fun collect(vararg values: String, done: (Int) -> Unit) = 2
+    fun only(vararg xs: Int) = 3
+}
+fun choose(run: () -> Unit) = 0
+fun choose(run: (Int) -> Unit) = 1
+fun choose(run: (Int, Int) -> Unit) = 2
+`,
+      'Use.kt': `package fx
+fun ints(sink: Sink) = sink.collect(1, 2, 3) { x -> }
+fun strings(sink: Sink) = sink.collect("a", "b") { x -> }
+fun keepId(sink: Sink) = sink.only(1, 2)
+fun noMatch(sink: Sink) = sink.collect(1, "b") { x -> }
+fun noValues(sink: Sink) = sink.collect { x -> }
+fun zero() = choose { -> }
+fun one() = choose { x -> }
+fun two() = choose({ x, y -> })
+fun ambiguous() = choose {}
+fun unsupported() = choose { x: String -> }
+`,
+    },
+    [
+      'Function:Use.kt:ints#1~Sink -> Method:Api.kt:Sink.collect#2~Int...,(Int) -> Unit',
+      'Function:Use.kt:strings#1~Sink -> Method:Api.kt:Sink.collect#2~String...,(Int) -> Unit',
+      'Function:Use.kt:keepId#1~Sink -> Method:Api.kt:Sink.only',
+      'Function:Use.kt:zero#0 -> Function:Api.kt:choose#1~() -> Unit',
+      'Function:Use.kt:one#0 -> Function:Api.kt:choose#1~(Int) -> Unit',
+      'Function:Use.kt:two#0 -> Function:Api.kt:choose#1~(Int, Int) -> Unit',
+    ],
+  );
+}, 120_000);
 
 describe('Kotlin overload selection from argument types (#4349)', () => {
   const result = useFixture('kotlin-overload-argument-types', {

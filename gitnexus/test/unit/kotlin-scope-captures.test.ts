@@ -263,6 +263,22 @@ describe('Kotlin scope captures', () => {
     expect(forEach?.['@reference.arity']).toBe('1');
   });
 
+  it('records a sole lambda with its explicit arity or implicit parameter', () => {
+    const captures = captureTexts(`
+      fun run() {
+        consume { it }
+        consume { -> }
+        consume { value -> }
+        consume({ left, right -> })
+        consume { typed: Int -> }
+      }
+    `);
+    const args = captures
+      .filter((m) => m['@reference.name'] === 'consume')
+      .map((m) => JSON.parse(m['@reference.parameter-types']));
+    expect(args).toEqual([['<lambda>'], ['<lambda>0'], ['<lambda>1'], ['<lambda>2'], ['']]);
+  });
+
   it('does not synthesize extension free-call fallback for chained regular member calls', () => {
     const captures = captureTexts(`
       class Service {

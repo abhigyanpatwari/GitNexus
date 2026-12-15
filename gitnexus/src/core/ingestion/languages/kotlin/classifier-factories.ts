@@ -12,7 +12,7 @@ import {
   type KotlinParameter,
 } from './arity-metadata.js';
 import { canonicalName } from './identifiers.js';
-import { BASIC_TYPES, kotlinConversionRank, kotlinOverloadArguments } from './conversion-rank.js';
+import { BASIC_TYPES, kotlinCallRank, kotlinOverloadArguments } from './conversion-rank.js';
 import { extensionReceiverNode } from './receiver-binding.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import {
@@ -144,13 +144,16 @@ export function excludesCall(def: SymbolDefinition, site: ReferenceSite, file: s
   const arity = site.arity;
   if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return false;
   const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
+  // Missing metadata leaves construction possible. An ordinary interface
+  // with no companion invoke has zero callable shapes, so an imported
+  // factory of the same name can still be called.
+  if (shapes === undefined) return false;
+  if (shapes.length === 0) return true;
   const outsideClass =
     file !== def.filePath ||
     (def.declarationRange !== undefined && !containsRange(def.declarationRange, site.atRange));
-  return (
-    shapes?.every(
-      (shape) => (shape.isPrivate && outsideClass) || excludesConstructorShape(shape, site, arity),
-    ) ?? false
+  return shapes.every(
+    (shape) => (shape.isPrivate && outsideClass) || excludesConstructorShape(shape, site, arity),
   );
 }
 
@@ -216,7 +219,7 @@ export function resolveKotlinClassifierFactory(
   const args = kotlinOverloadArguments(eligible, site);
   const { candidates: narrowed, unresolved } = narrowOverloads(eligible, site.arity, args, {
     providerArity: arity,
-    conversionRankFn: kotlinConversionRank,
+    conversionRankFn: kotlinCallRank(site),
     incompatibleConversionsAreFinal: true,
   });
   // An opaque slot cannot decide an overload. Arity alone may already

@@ -50,7 +50,7 @@ export function kotlinArgumentTypes(
   // parameters, so no argument's slot is known.
   if (args.some(bindsOutOfSlot)) return args.map(() => '');
   return args.map((arg, index) => {
-    const type = argumentType(arg, args.length > 1);
+    const type = argumentType(arg);
     if (type === INFERRED_LOCAL) return inferredVariableType(arg, bindings.get(arg.id));
     if (typeof type === 'string') return type;
     // A call may also initialize a local used here. Keep its original scope
@@ -65,9 +65,12 @@ function bindsOutOfSlot(arg: SyntaxNode): boolean {
   return arg.children.some((child) => !child.isNamed && (child.type === '=' || child.type === '*'));
 }
 
-function argumentType(arg: SyntaxNode, hasOtherSlots: boolean): ArgumentType {
+function argumentType(arg: SyntaxNode): ArgumentType {
+  if (arg.type === 'annotated_lambda') {
+    const lambda = arg.namedChildren.find((node) => node.type === 'lambda_literal');
+    return lambda ? lambdaType(lambda) : '';
+  }
   const value = arg.namedChild(0);
-  if (hasOtherSlots && value?.type === 'lambda_literal') return lambdaType(value);
   if (arg.type !== 'value_argument' || !value) return '';
   return expressionType(value, declaredIdentifierType);
 }
@@ -83,6 +86,7 @@ function expressionType(
     if (!inner) return '';
     value = inner;
   }
+  if (value.type === 'lambda_literal' && resolveIdentifier) return lambdaType(value);
   if (value.type === 'simple_identifier') return resolveIdentifier?.(value) ?? '';
   if (value.type === 'additive_expression' || value.type === 'multiplicative_expression')
     return integerExpressionType(value, resolveIdentifier);

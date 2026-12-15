@@ -61,6 +61,7 @@ fun String?.width() = 4
 `,
       'Strict.kt': `package fx
 fun Item.text() = 5
+fun String.width() = 6
 `,
       'Use.kt': `package fx
 fun maybe(x: Item?) = x.text()
@@ -69,6 +70,10 @@ fun safe(x: Item?) = x?.text()
 fun onParent(x: Item?) = x.parentText()
 fun absent(x: Item?) = x.strict()
 fun onString(x: String?) = x.width()
+fun String?.implicitString() = width()
+fun Item?.implicitItem() = text()
+fun String.presentString() = width()
+fun Item.presentItem() = text()
 `,
     },
     [
@@ -77,6 +82,10 @@ fun onString(x: String?) = x.width()
       'Function:Use.kt:safe#1~Item -> Function:Strict.kt:text#0~receiver:Item',
       'Function:Use.kt:onParent#1~Item -> Function:Api.kt:parentText#0~receiver:Root?',
       'Function:Use.kt:onString#1~String -> Function:Api.kt:width#0~receiver:String?',
+      'Function:Use.kt:implicitString#0~receiver:String? -> Function:Api.kt:width#0~receiver:String?',
+      'Function:Use.kt:implicitItem#0~receiver:Item? -> Function:Api.kt:text#0~receiver:Item?',
+      'Function:Use.kt:presentString#0~receiver:String -> Function:Strict.kt:width#0~receiver:String',
+      'Function:Use.kt:presentItem#0~receiver:Item -> Function:Strict.kt:text#0~receiver:Item',
     ],
   );
 }, 120_000);

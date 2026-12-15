@@ -127,3 +127,42 @@ export function kotlinExtensionIdSuffix(node: SyntaxNode, arity: number): string
   const owner = kotlinNominalType(receiver.text) ?? receiver.text.trim();
   return `#${arity}${types?.length ? '~' + types.join(',') : ''}~receiver:${owner}`;
 }
+
+// Open arity normally leaves a variadic member unsuffixed. Split only
+// same-name variadic members of one class, preserving existing unique IDs.
+const variadicNames = new WeakMap<SyntaxNode['tree'], Map<number, ReadonlySet<string>>>();
+
+function overloadedVariadicNames(body: SyntaxNode): ReadonlySet<string> {
+  let classes = variadicNames.get(body.tree);
+  if (!classes) {
+    classes = new Map();
+    variadicNames.set(body.tree, classes);
+  }
+  const cached = classes.get(body.id);
+  if (cached) return cached;
+  const seen = new Set<string>();
+  const overloaded = new Set<string>();
+  for (const member of body.namedChildren) {
+    if (member.type !== 'function_declaration' || extensionReceiverNode(member)) continue;
+    const params = kotlinMethodConfig.extractParameters?.(member);
+    if (!params?.some((p) => p.isVariadic)) continue;
+    const name = kotlinMethodConfig.extractName?.(member);
+    if (!name) continue;
+    if (seen.has(name)) overloaded.add(name);
+    seen.add(name);
+  }
+  classes.set(body.id, overloaded);
+  return overloaded;
+}
+
+export function kotlinMethodIdSuffix(node: SyntaxNode, arity: number): string | undefined {
+  const extension = kotlinExtensionIdSuffix(node, arity);
+  if (extension || node.parent?.type !== 'class_body' || node.type !== 'function_declaration')
+    return extension;
+  const params = kotlinMethodConfig.extractParameters?.(node);
+  if (!params?.some((p) => p.isVariadic)) return;
+  const name = kotlinMethodConfig.extractName?.(node);
+  if (!name || !overloadedVariadicNames(node.parent).has(name)) return;
+  const types = params.map((p) => (p.rawType ?? p.type ?? '?') + (p.isVariadic ? '...' : ''));
+  return `#${arity}~${types.join(',')}`;
+}

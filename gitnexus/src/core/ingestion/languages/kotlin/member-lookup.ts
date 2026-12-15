@@ -20,7 +20,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import {
   BASIC_TYPES,
   isKotlinLambda,
-  kotlinConversionRank,
+  kotlinCallRank,
   kotlinOverloadArguments,
 } from './conversion-rank.js';
 import { kotlinFactoryOrConstructor } from './argument-calls.js';
@@ -37,7 +37,7 @@ function select(
   const args = kotlinOverloadArguments(methods, site);
   const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
     providerArity: (def) => kotlinArityCompatibility(def, site),
-    conversionRankFn: kotlinConversionRank,
+    conversionRankFn: kotlinCallRank(site),
     incompatibleConversionsAreFinal: true,
   });
   if (candidates.length === 1 && !unresolved) {
@@ -320,8 +320,11 @@ const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedC
       return;
   } else if (parent?.kind !== 'Module') return;
   const owner = extensionOwner(receiver, scopes);
+  const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
+  if (owner && nullableOnly)
+    return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
   if (owner) return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
-  const result = builtInExtension(receiver.rawName, site, scopes);
+  const result = builtInExtension(receiver.rawName, site, scopes, nullableOnly);
   if (result?.kind !== 'inapplicable') return result;
 };
 
