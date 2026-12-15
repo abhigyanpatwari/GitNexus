@@ -3,7 +3,7 @@ import { declarationPosition } from './package-facts.js';
 import type { BindingRef, Range, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { UnqualifiedCallResolution } from '../../scope-resolution/contract/scope-resolver.js';
-import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
+import { narrowOverloads } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -12,6 +12,7 @@ import {
   type KotlinParameter,
 } from './arity-metadata.js';
 import { canonicalName } from './identifiers.js';
+import { BASIC_TYPES, kotlinConversionRank, kotlinOverloadArguments } from './conversion-rank.js';
 import { extensionReceiverNode } from './receiver-binding.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import {
@@ -153,6 +154,12 @@ export function excludesCall(def: SymbolDefinition, site: ReferenceSite, file: s
   );
 }
 
+function hasScalarArgument(site: ReferenceSite): boolean {
+  if (site.singleScalarLiteral) return true;
+  const type = site.argumentTypes?.[0];
+  return type === 'kotlin.Int' || (!!type && BASIC_TYPES.has(type.replace(/\?$/, '')));
+}
+
 function excludesConstructorShape(
   shape: ConstructorArity,
   site: ReferenceSite,
@@ -161,7 +168,7 @@ function excludesConstructorShape(
   const { min, max, names, sam, variadic } = shape;
   return (
     !acceptsArgumentNames(names, site.namedArguments) ||
-    (sam === true && site.singleScalarLiteral === true) ||
+    (sam === true && hasScalarArgument(site)) ||
     arity - (site.spreadArguments?.count ?? 0) < min ||
     (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
     (variadic !== undefined &&
@@ -206,9 +213,16 @@ export function resolveKotlinClassifierFactory(
     return;
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
   const eligible = candidates.map((ref) => ref.def).filter((def) => arity(def) !== 'incompatible');
-  const narrowed = narrowOverloadCandidates(eligible, site.arity, site.argumentTypes, {
+  const args = kotlinOverloadArguments(eligible, site);
+  const { candidates: narrowed, unresolved } = narrowOverloads(eligible, site.arity, args, {
     providerArity: arity,
+    conversionRankFn: kotlinConversionRank,
+    incompatibleConversionsAreFinal: true,
   });
+  // An opaque slot cannot decide an overload. Arity alone may already
+  // identify a single factory, unless a known conversion rules it out.
+  if (unresolved && eligible.length > 1)
+    return { kind: 'unknown', candidateIds: narrowed.map((def) => def.nodeId) };
   if (narrowed.length === 1) return { kind: 'resolved', definition: narrowed[0] };
   return {
     kind: narrowed.length ? 'ambiguous' : 'inapplicable',

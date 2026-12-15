@@ -13,13 +13,10 @@
  *   2. Exact-required-match wins over variadic. Variadic is detected
  *      via a `parameterTypes` entry equal to `'params'` or starting
  *      with `'params '` (C# `params` / variadic marker).
- *   3. If the arity filter empties the set AND any candidate had
- *      unknown bounds (both `parameterCount` and `requiredParameterCount`
- *      undefined), retain only candidates the provider did not reject.
- *      Missing metadata alone cannot disprove applicability.
- *      If EVERY rejected candidate had definite arity bounds, trust the
- *      filter and return empty — the call is genuinely arity-incompatible
- *      (e.g., PHP `f(int $req, ...$rest)` called with zero args).
+ *   3. If no candidate matches, exclude explicit provider rejections from
+ *      the fallback. Keep the remaining candidates if at least one of them
+ *      lacks both `parameterCount` and `requiredParameterCount`. Otherwise
+ *      the result is empty, even if a provider-rejected candidate lacked bounds.
  *   4. If `argTypes` is present, filter further by per-slot type
  *      equality. An empty string in `argTypes[i]` means "unknown" and
  *      counts as a match. Mismatches disqualify. A non-empty typed

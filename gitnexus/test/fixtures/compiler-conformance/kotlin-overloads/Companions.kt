@@ -7,3 +7,9 @@ class Gadget(val count: Int) {
 }
 
 fun importedGadget(): String = Gadget(label = "new")
+
+object GadgetSink {
+    fun takeGadget(input: String) = 1
+    fun takeGadget(input: Gadget) = 2
+}
+fun importedArgument() = GadgetSink.takeGadget(Gadget(label = "new"))

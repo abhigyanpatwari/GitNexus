@@ -162,22 +162,18 @@ function exposesCoreName(part: SyntaxNode, name: string): boolean {
 }
 
 function parameterSpelling(owner: SyntaxNode, type: string, generic: string | null | undefined) {
+  if (generic && (type === 'List' || type.endsWith('.List'))) return generic;
   if (type.includes('.') && importedIndexTypes(owner).has(type)) {
-    if (generic && type.endsWith('.List')) return generic;
     return (generic ?? type).slice(type.indexOf('.') + 1);
   }
-  return generic && (type === 'List' || generic === type + '?') ? generic : type;
+  return generic === type + '?' ? generic : type;
 }
 
 /** Local and field annotations split a qualified type into two siblings. */
 export function dartQualifiedAnnotation(prefix: SyntaxNode, name: SyntaxNode): string {
   const type = prefix.text + '.' + name.text;
   const next = name.nextNamedSibling;
-  if (
-    name.text === 'List' &&
-    next?.type === 'type_arguments' &&
-    importsCoreList(prefix, prefix.text)
-  )
+  if (name.text === 'List' && next?.type === 'type_arguments')
     return prefix.text + '.' + dartListSpelling(next);
   const bare = importedIndexTypes(prefix).has(type) ? name.text : type;
   return next?.type === 'nullable_type' ? bare + '?' : bare;

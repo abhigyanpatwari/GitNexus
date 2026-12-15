@@ -69,15 +69,57 @@ function argumentType(arg: SyntaxNode, hasOtherSlots: boolean): ArgumentType {
   const value = arg.namedChild(0);
   if (hasOtherSlots && value?.type === 'lambda_literal') return lambdaType(value);
   if (arg.type !== 'value_argument' || !value) return '';
-  if (value.type === 'simple_identifier') return declaredIdentifierType(value);
-  return expressionType(value);
+  return expressionType(value, declaredIdentifierType);
 }
 
-function expressionType(value: SyntaxNode): ArgumentType {
+// Initializers get no resolver: looking up a local while inferring that
+// local's type could walk back into the same declaration.
+function expressionType(
+  value: SyntaxNode,
+  resolveIdentifier?: typeof declaredIdentifierType,
+): ArgumentType {
+  while (value.type === 'parenthesized_expression') {
+    const inner = value.namedChildren.find((child) => !child.isExtra);
+    if (!inner) return '';
+    value = inner;
+  }
+  if (value.type === 'simple_identifier') return resolveIdentifier?.(value) ?? '';
+  if (value.type === 'additive_expression' || value.type === 'multiplicative_expression')
+    return integerExpressionType(value, resolveIdentifier);
   if (value.type !== 'call_expression') return simpleValue(value) ?? '';
   const callee = value.namedChild(0);
   if (callee?.type !== 'simple_identifier') return '';
   return { call: sourceRangeKey(syntheticCapture('@reference.call.free', value, '').range) };
+}
+
+// Built-in integer arithmetic cannot produce a function value. Do not
+// infer from the operator alone because user-defined operators can.
+function integerExpressionType(
+  expression: SyntaxNode,
+  resolveIdentifier?: typeof declaredIdentifierType,
+): string {
+  const pending = [expression];
+  let hasLong = false;
+  let hasVariable = false;
+  while (pending.length) {
+    const value = pending.pop()!;
+    if (value.isExtra) continue;
+    if (
+      value.type === 'additive_expression' ||
+      value.type === 'multiplicative_expression' ||
+      value.type === 'parenthesized_expression'
+    ) {
+      pending.push(...value.namedChildren);
+      continue;
+    }
+    const type =
+      value.type === 'simple_identifier' ? resolveIdentifier?.(value) : simpleValue(value);
+    if (type === 'Long') hasLong = true;
+    else if (type === 'kotlin.Int') hasVariable = true;
+    else if (type !== 'Int') return '';
+  }
+  if (hasLong) return 'Long';
+  return hasVariable ? 'kotlin.Int' : 'Int';
 }
 
 export function isUppercaseName(text: string): boolean {

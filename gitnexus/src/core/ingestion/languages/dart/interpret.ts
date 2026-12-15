@@ -14,10 +14,13 @@
  *     operation selects the element type.
  */
 
+import { importNameFiltersAllow } from 'gitnexus-shared';
 import type {
   CaptureMatch,
+  ImportEdge,
   ParsedImport,
   ParsedTypeBinding,
+  SymbolDefinition,
   TypeRef,
   SourcePosition,
 } from 'gitnexus-shared';
@@ -133,6 +136,19 @@ export function dartAwaitedType(text: string): string | undefined {
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 
+function prefixedIndexType(
+  imports: readonly ImportEdge[],
+  name: string,
+  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+): string | SymbolDefinition | undefined {
+  if (imports.length !== 1) return;
+  const [entry] = imports;
+  if (entry.kind !== 'namespace' || !importNameFiltersAllow(entry.nameFilters, name)) return;
+  if (entry.targetExportedName === 'dart:core' || entry.targetExportedName === 'dart:async')
+    return name;
+  if (entry.targetFile) return scopes.namespaceExportsByFile?.get(entry.targetFile)?.get(name);
+}
+
 function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
   const context = via.declarationContext;
   const binding = context?.operandBinding;
@@ -145,11 +161,18 @@ function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
   // Resolve each spelling in the library that wrote it. A user's int alias
   // can shadow the core type, and an imported alias can hide its own helpers.
   while (scope) {
-    const claim = lookupNameClaim(scope, target, scopes, { purpose: 'type', position });
-    if (claim.status === 'absent') return target;
-    if (claim.status !== 'resolved' || claim.bindings.length !== 1) return;
-    const { def } = claim.bindings[0];
-    if (def.type !== 'TypeAlias' || !def.declaredType || seen.has(def.nodeId)) return;
+    const [root, member] = target.split('.', 2);
+    const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
+    if (!member && claim.status === 'absent') return root;
+    let def: SymbolDefinition | undefined;
+    if (member) {
+      const exported = prefixedIndexType(claim.imports, member, scopes);
+      if (typeof exported === 'string') return exported;
+      def = exported;
+    } else if (claim.status === 'resolved' && claim.bindings.length === 1) {
+      def = claim.bindings[0].def;
+    }
+    if (def?.type !== 'TypeAlias' || !def.declaredType || seen.has(def.nodeId)) return;
     seen.add(def.nodeId);
     target = def.declaredType;
     scope = scopes.moduleScopes.get(def.filePath);
@@ -162,26 +185,17 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   if (!key) return false;
   if (key.kind === 'literal') return invalidDartListIndex(key.value);
   const type = asserted ? key.value.replace(/\?$/, '') : key.value;
-  if (type.endsWith('?') || listType.test(type)) return true;
-  // A project library could export a type alias such as String = int.
-  // Only a prefix imported from the SDK proves the built-in's identity.
-  const dot = type.indexOf('.');
-  if (dot !== -1 && !type.slice(0, dot).includes('<')) {
-    return (
-      invalidDartListIndex(type) &&
-      !!via.hasDeclaration?.(type.slice(0, dot), (claim) =>
-        claim.imports.some(
-          (entry) =>
-            entry.targetExportedName === 'dart:core' || entry.targetExportedName === 'dart:async',
-        ),
-      )
-    );
-  }
-  // `typedef String = int` overrides a built-in spelling only when the
-  // target itself still refers to the core integer type.
-  const target = indexAliasTarget(via, type);
+  if (type.endsWith('?')) return true;
+  // Resolve the declared name before treating a spelling such as List<T>
+  // as an SDK collection. Its type arguments do not belong to the name.
+  const name = type.split('<', 1)[0];
+  const target = indexAliasTarget(via, name);
   if (target === 'int') return false;
-  return invalidDartListIndex(type) || (target !== undefined && invalidDartListIndex(target));
+  return (
+    listType.test(type) ||
+    (!name.includes('.') && invalidDartListIndex(name)) ||
+    (target !== undefined && invalidDartListIndex(target))
+  );
 }
 
 // The index fold receives the use site's original position, including on
@@ -220,7 +234,11 @@ function coreListType(type: string, via: IndexRoute): string | undefined {
   // A qualified List is looked up through its prefix alone. Its element
   // may have its own, unrelated namespace qualifier.
   const core = via.hasDeclaration?.(prefix, (claim) =>
-    claim.imports.some((entry) => entry.targetExportedName === 'dart:core'),
+    claim.imports.some(
+      (entry) =>
+        entry.targetExportedName === 'dart:core' &&
+        importNameFiltersAllow(entry.nameFilters, 'List'),
+    ),
   );
   return core ? type.slice(prefix.length + 1) : undefined;
 }

@@ -498,6 +498,44 @@ void shadow(List<User> users, String key) { users[key].save(); }
   });
 });
 
+it('checks a generic List key in the library that defines the alias on cold and warm runs', async () => {
+  await assertCachedCalls(
+    {
+      'keys.dart': `typedef _Key = int;
+typedef List<T> = _Key;
+`,
+      'bad.dart': 'typedef List<T> = double;',
+      'use.dart': `import 'dart:core' hide List;
+import 'dart:core' as sdk;
+import 'keys.dart' as keys;
+import 'bad.dart' as bad;
+typedef List<T> = int;
+typedef _Key = double;
+class User { void save() {} }
+void local(sdk.List<User> users, List<String> key) { users[key].save(); }
+void imported(sdk.List<User> users, keys.List<String> key) { users[key].save(); }
+void importedLocal(sdk.List<User> users) {
+  keys.List<String> index = 0;
+  users[index].save();
+}
+void importedNullable(sdk.List<User> users, keys.List<String>? key) { users[key].save(); }
+void importedNullableLocal(sdk.List<User> users) {
+  keys.List<String>? index;
+  users[index].save();
+}
+void nonInteger(sdk.List<User> users, bad.List<int> key) { users[key].save(); }
+void realList(sdk.List<User> users, sdk.List<int> key) { users[key].save(); }
+void nullable(sdk.List<User> users, List<int>? key) { users[key].save(); }
+`,
+    },
+    [
+      'Function:use.dart:local -> Method:use.dart:User.save#0',
+      'Function:use.dart:imported -> Method:use.dart:User.save#0',
+      'Function:use.dart:importedLocal -> Method:use.dart:User.save#0',
+    ],
+  );
+}, 120_000);
+
 it('follows private alias targets in the defining library on cold and warm runs', async () => {
   await assertCachedCalls(
     {

@@ -41,7 +41,10 @@ function findFunctionBody(fnNode: SyntaxNode): SyntaxNode | null {
 
 export function extensionReceiverType(fnNode: SyntaxNode): string | null {
   const receiver = extensionReceiverNode(fnNode);
-  return receiver ? normalizeKotlinType(receiver.text) : null;
+  if (!receiver) return null;
+  // Preserve the written nullable type for the binding's declaredSpelling.
+  // The interpreter still supplies the normalized owner for member lookup.
+  return receiver.text.endsWith('?') ? receiver.text : normalizeKotlinType(receiver.text);
 }
 
 /** Legacy grammars expose a bare type before the function's name. A type

@@ -107,6 +107,26 @@ describe('F28 — Dart typedef capture (scope layer)', () => {
     expect(names).toContain('Pred');
   });
 
+  it('keeps function aliases and records only a complete simple target', () => {
+    const source = `typedef Callback = void Function();
+typedef Index<T> = int;
+typedef Nullable<T> = int?;
+typedef Generic = Map<int, int>;
+typedef Qualified = sdk.int;
+typedef Convert<T> = int Function(T);`;
+    const aliases = emitDartScopeCaptures(source, 'aliases.dart')
+      .filter((m) => m['@declaration.type_alias'])
+      .map((m) => [m['@declaration.name']?.text, m['@declaration.field-type']?.text]);
+    expect(aliases).toEqual([
+      ['Callback', undefined],
+      ['Index', 'int'],
+      ['Nullable', undefined],
+      ['Generic', undefined],
+      ['Qualified', undefined],
+      ['Convert', undefined],
+    ]);
+  });
+
   it('captures a private old-style typedef', () => {
     const names = typeAliasNames(TYPEDEFS);
     expect(names).toContain('_Internal');

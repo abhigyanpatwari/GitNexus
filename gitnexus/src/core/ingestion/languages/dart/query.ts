@@ -88,21 +88,18 @@ const DART_SCOPE_QUERY = `
   (type_parameters)
   .
   (formal_parameter_list)) @declaration.type_alias
-; Keep a simple alias target on the declaration. The final anchor prevents
-; taking the first identifier of a qualified, generic or nullable type.
+; Keep a complete, simple target for aliases with or without type parameters.
+; The optional capture leaves function aliases intact. The final anchor
+; prevents taking just the first identifier of a more complex type.
 (type_alias
   (type_identifier) @declaration.name
+  .
+  (type_parameters)?
   .
   "="
   .
   (type_identifier)? @declaration.field-type
   .) @declaration.type_alias
-(type_alias
-  (type_identifier) @declaration.name
-  .
-  (type_parameters)
-  .
-  "=") @declaration.type_alias
 
 ; ── Declarations — top-level functions (parent is program, not method) ───────
 (program

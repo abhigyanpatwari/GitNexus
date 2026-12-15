@@ -37,15 +37,20 @@ export const BASIC_TYPES: ReadonlySet<string> = new Set([
   'ULong',
 ]);
 
-function nullableRank(paramType: string): number | undefined {
+function nullableRank(argument: string, paramType: string): number | undefined {
   if (!paramType.endsWith('?')) return Infinity;
-  return paramType === 'Any?' ? 1 : undefined;
+  if (paramType === 'Any?') return 1;
+  // Identity was checked first. Sharing null does not make two distinct
+  // basic types substitutable, even when both parameters accept null.
+  return BASIC_TYPES.has(argument.slice(0, -1)) && BASIC_TYPES.has(paramType.slice(0, -1))
+    ? Infinity
+    : undefined;
 }
 
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
   const argument = argType === 'kotlin.Int' ? 'Int' : argType;
   if (argument === paramType) return 0;
-  if (argType.endsWith('?')) return nullableRank(paramType);
+  if (argument.endsWith('?')) return nullableRank(argument, paramType);
   const parameter = paramType.replace(/\?$/, '');
   if (argument === parameter) return 1;
   // Only a literal can take another integer type from its expected type.

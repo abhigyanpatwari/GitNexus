@@ -117,3 +117,11 @@ fun safeAssignment(x: Any) {
     val converted = x as? String
     CastResult.consume(x)
 }
+
+object Width {
+    fun pickWidth(value: Int?) = 1
+    fun pickWidth(value: Any?) = 2
+}
+
+fun nullableWidth(value: Long?) = Width.pickWidth(value)
+fun matchingWidth(value: Int?) = Width.pickWidth(value)

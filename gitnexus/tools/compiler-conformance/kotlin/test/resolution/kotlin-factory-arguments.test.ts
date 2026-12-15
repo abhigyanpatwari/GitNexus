@@ -33,6 +33,34 @@ fun constructorCall() = Sink.accept(Box(count = 1))
   );
 }, 120_000);
 
+it('carries the return type of a wildcard factory through the enclosing call', async () => {
+  await assertCachedCalls(
+    {
+      'Library.kt': `package makers
+fun Gadget(label: String): String = label
+`,
+      'Use.kt': `package example
+import makers.*
+class Gadget(val count: Int) {
+    companion object { const val DEFAULT_COUNT = 0 }
+}
+object Sink {
+    fun consume(x: String) = 1
+    fun consume(x: Gadget) = 2
+}
+fun factory() = Sink.consume(Gadget(label = "new"))
+fun construct() = Sink.consume(Gadget(count = 3))
+`,
+    },
+    [
+      'Function:Use.kt:factory#0 -> Function:Library.kt:Gadget#1~String',
+      'Function:Use.kt:factory#0 -> Method:Use.kt:Sink.consume#1~String',
+      'Function:Use.kt:construct#0 -> Class:Use.kt:Gadget',
+      'Function:Use.kt:construct#0 -> Method:Use.kt:Sink.consume#1~Gadget',
+    ],
+  );
+}, 120_000);
+
 it('uses a named argument to rule out the constructor before typing a factory result', async () => {
   await assertCachedCalls(
     {

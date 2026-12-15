@@ -27,6 +27,8 @@ object Width {
     fun boxed(n: Long) = 1
     fun exact(n: Int?) = 0
     fun exact(n: Int) = 1
+    fun nullable(n: Int?) = 0
+    fun nullable(n: Any?) = 1
     fun lifted(n: Long?) = 0
     fun lifted(s: String) = 1
 }
@@ -122,6 +124,9 @@ fun boxedInt(n: Int) = Width.boxed(n)
 fun boxedLiteral() = Width.boxed(1)
 fun exactInt(n: Int) = Width.exact(n)
 fun exactNullable(n: Int?) = Width.exact(n)
+fun nullableLong(n: Long?) = Width.nullable(n)
+fun nullableInt(n: Int?) = Width.nullable(n)
+fun nullableText(n: String?) = Width.nullable(n)
 fun liftedLiteral() = Width.lifted(1)
 fun liftedVariable(n: Int) = Width.lifted(n)
 // An untyped inner declaration must not inherit the outer Int.
@@ -298,6 +303,21 @@ const ROWS: readonly Row[] = [
   { source: 'boxedLiteral', member: 'boxed', targets: ['Method:Targets.kt:Width.boxed#1~Int?'] },
   { source: 'exactInt', member: 'exact', targets: ['Method:Targets.kt:Width.exact#1~Int'] },
   { source: 'exactNullable', member: 'exact', targets: ['Method:Targets.kt:Width.exact#1~Int?'] },
+  {
+    source: 'nullableLong',
+    member: 'nullable',
+    targets: ['Method:Targets.kt:Width.nullable#1~Any?'],
+  },
+  {
+    source: 'nullableInt',
+    member: 'nullable',
+    targets: ['Method:Targets.kt:Width.nullable#1~Int?'],
+  },
+  {
+    source: 'nullableText',
+    member: 'nullable',
+    targets: ['Method:Targets.kt:Width.nullable#1~Any?'],
+  },
   {
     source: 'liftedLiteral',
     member: 'lifted',

@@ -21,6 +21,18 @@ function captureTexts(source: string): Array<Record<string, string>> {
 }
 
 describe('Kotlin scope captures', () => {
+  it('indexes every overload under the package sibling lookup name', () => {
+    const parsed = extractParsedFile(
+      kotlinProvider,
+      'package api\nfun choose(x: Int) = 1\nfun choose(x: Long) = 2\n',
+      'Api.kt',
+    )!;
+    const module = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
+    const overloads = module?.bindings.get('choose');
+    expect(overloads?.map(({ def }) => def.qualifiedName)).toEqual(['choose', 'choose']);
+    expect(new Set(overloads?.map(({ def }) => def.nodeId)).size).toBe(2);
+  });
+
   it('uses an explicit function type to constrain a free callable reference', () => {
     const captures = captureTexts('fun use() { val callback: () -> String = ::encode }');
     const reference = captures.find((match) => match['@reference.call.free'] === '::encode');

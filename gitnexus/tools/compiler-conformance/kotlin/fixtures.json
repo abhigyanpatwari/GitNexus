@@ -9,11 +9,13 @@
       "label",
       "render",
       "asText",
+      "nullableText",
+      "nullableLength",
       "nestedValue",
       "nestedSource"
     ],
-    "sites": 34,
-    "edges": 33
+    "sites": 37,
+    "edges": 36
   },
   {
     "project": "kotlin-overloads",
@@ -30,10 +32,13 @@
       "consume",
       "boxed",
       "acceptCrate",
-      "Gadget"
+      "Gadget",
+      "takeGadget",
+      "Make",
+      "pickWidth"
     ],
-    "sites": 64,
-    "edges": 58
+    "sites": 70,
+    "edges": 64
   },
   {
     "project": "kotlin-rejected",

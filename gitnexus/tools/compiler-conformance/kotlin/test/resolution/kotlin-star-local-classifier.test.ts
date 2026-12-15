@@ -108,6 +108,12 @@ fun namedConstructor() = Named(size = 7)
 fun secondaryNamedFactory(): String = Secondary(label = "ok")
 fun secondaryNamedConstructor() = Secondary(size = 8)
 fun samFactory(): String = Make(1)
+fun samComputed(): String = Make(1 + 1)
+fun samAdjusted(size: Int): String = Make((size + 1))
+fun samGrouped(): String = Make((1 + 1))
+fun invalidSam(size: Long) = Make(size)
+fun samNested(): String = Make((3 + 4) * 2)
+fun samVariable(size: Int): String = Make(size)
 fun samSigned(): String = Make((-2))
 fun samNamedFactory(): String = Make(size = 2)
 fun samValue(fn: (Int) -> Int) = Make(fn)
@@ -161,9 +167,14 @@ interface Other
       ['nestedMemberDoesNotShadow', 'NestedOnly'],
       ['primaryOptional', 'Build'],
       ['reboundFactory', 'Rebind'],
+      ['samAdjusted', 'Make'],
+      ['samComputed', 'Make'],
       ['samFactory', 'Make'],
+      ['samGrouped', 'Make'],
       ['samNamedFactory', 'Make'],
+      ['samNested', 'Make'],
       ['samSigned', 'Make'],
+      ['samVariable', 'Make'],
       ['secondaryFactory', 'Secondary'],
       ['secondaryNamedFactory', 'Secondary'],
       ['secondaryOptional', 'BuildSecond'],

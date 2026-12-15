@@ -5,7 +5,7 @@ import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
-import { excludesCall } from './classifier-factories.js';
+import { excludesCall, resolveKotlinClassifierFactory } from './classifier-factories.js';
 
 // Box() and Box(1) may select a factory and a constructor respectively.
 // The package's functions are visible only after sibling and import binding.
@@ -29,6 +29,11 @@ export function kotlinFactoryOrConstructor(
 }
 
 function argumentCallType(call: ReferenceSite, scopes: ScopeResolutionIndexes): string {
+  // A star-imported factory hidden by a classifier lives outside the ordinary
+  // binding table. Use the same winner as the call itself.
+  const factory = resolveKotlinClassifierFactory(call, scopes);
+  if (factory)
+    return factory.kind === 'resolved' ? factoryReturnType(factory.definition, scopes) : '';
   const file = scopes.scopeTree.getScope(call.inScope)?.filePath;
   const claim = lookupNameClaim(call.inScope, call.name, scopes, {
     position: call.atRange,

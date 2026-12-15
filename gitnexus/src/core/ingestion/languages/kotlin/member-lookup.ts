@@ -78,6 +78,29 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
 // mutually incompatible basic types. Every non-null type is a subtype of Any.
 const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any']);
 
+function acceptsNullReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
+  return extensionReceiver(def, scopes)?.declaredSpelling?.endsWith('?') === true;
+}
+
+// Among extensions on the same type, a non-null receiver is more specific
+// when it is applicable. A safe call also enters with a non-null receiver.
+function selectReceiverOverloads(
+  overloads: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution {
+  if (overloads.length < 2) return select(overloads, site);
+  const strict = overloads.filter((def) => !acceptsNullReceiver(def, scopes));
+  if (!strict.length || strict.length === overloads.length) return select(overloads, site);
+  const best = select(strict, site);
+  return best.kind === 'inapplicable'
+    ? select(
+        overloads.filter((def) => acceptsNullReceiver(def, scopes)),
+        site,
+      )
+    : best;
+}
+
 function groupExtensions(
   target: SymbolDefinition | string,
   candidates: readonly SymbolDefinition[],
@@ -115,7 +138,7 @@ function selectInheritedExtension(
   const shadowed = new Set<string>();
   let rejected: ReceiverMemberResolution | undefined;
   for (const [id, overloads] of groups) {
-    const choice = select(overloads, site);
+    const choice = selectReceiverOverloads(overloads, site, scopes);
     if (choice.kind === 'inapplicable') {
       rejected ??= choice;
       continue;
@@ -138,16 +161,22 @@ function selectInheritedExtension(
 
 function selectExtension(
   target: SymbolDefinition | string,
-  candidates: readonly SymbolDefinition[],
+  name: string,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  nullableOnly: boolean,
+  exclude?: (def: SymbolDefinition) => boolean,
 ) {
+  const candidates = visibleExtensions(site, name, scopes).filter(
+    (def) => !exclude?.(def) && (!nullableOnly || acceptsNullReceiver(def, scopes)),
+  );
+  if (!candidates.length) return;
   const { exact, inherited, general } = groupExtensions(target, candidates, scopes);
-  const best = exact.length ? select(exact, site) : undefined;
+  const best = exact.length ? selectReceiverOverloads(exact, site, scopes) : undefined;
   if (best && best.kind !== 'inapplicable') return best;
   const base = inherited.size ? selectInheritedExtension(inherited, site, scopes) : undefined;
   if (base && base.kind !== 'inapplicable') return base;
-  return general.length ? select(general, site) : (base ?? best);
+  return general.length ? selectReceiverOverloads(general, site, scopes) : (base ?? best);
 }
 
 // Kotlin built-ins often have no source declaration in the workspace.
@@ -156,9 +185,10 @@ function builtInExtension(
   type: string,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  nullableOnly = false,
 ): ReceiverMemberResolution | undefined {
   if (!EXTENSION_RECEIVERS.has(type)) return;
-  return selectExtension(type, visibleExtensions(site, site.name, scopes), site, scopes);
+  return selectExtension(type, site.name, site, scopes, nullableOnly);
 }
 
 export const resolveKotlinExternalMember: NonNullable<
@@ -176,8 +206,9 @@ export const resolveKotlinExternalMember: NonNullable<
   const type = literal ?? binding?.rawName;
   if (!type || !EXTENSION_RECEIVERS.has(type) || (binding && extensionOwner(binding, scopes)))
     return;
-  if (binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange)) return;
-  const result = builtInExtension(type, site, scopes);
+  const nullableOnly =
+    binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange);
+  const result = builtInExtension(type, site, scopes, nullableOnly);
   return result?.kind === 'resolved' ? result.definition : undefined;
 };
 
@@ -192,6 +223,8 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   exclude,
 ) => {
   if (site.kind !== 'call') return;
+  if (requiresSafeCall(site, scopes))
+    return selectExtension(owner, name, site, scopes, true, exclude);
   const owned = model.methods.lookupAllByOwner(owner.nodeId, name);
   const methods = exclude ? owned.filter((method) => !exclude(method)) : owned;
   let rejection: ReceiverMemberResolution | undefined;
@@ -226,10 +259,7 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     return false;
   });
   if (inherited) return;
-  const visible = visibleExtensions(site, name, scopes);
-  const extensions = exclude ? visible.filter((def) => !exclude(def)) : visible;
-  if (!extensions.length || requiresSafeCall(site, scopes)) return rejection;
-  return selectExtension(owner, extensions, site, scopes) ?? rejection;
+  return selectExtension(owner, name, site, scopes, false, exclude) ?? rejection;
 };
 
 function requiresSafeCall(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {

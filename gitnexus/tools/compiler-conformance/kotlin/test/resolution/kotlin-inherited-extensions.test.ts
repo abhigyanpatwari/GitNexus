@@ -47,3 +47,36 @@ fun noMatch(x: Child) = x.pick(1, 2)
     ],
   );
 }, 120_000);
+
+it('uses nullable extensions for an ordinary call and the closer type after a safe call', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package fx
+open class Root
+class Item : Root()
+fun Item?.text() = 1
+fun Root?.parentText() = 2
+fun Item.strict() = 3
+fun String?.width() = 4
+`,
+      'Strict.kt': `package fx
+fun Item.text() = 5
+`,
+      'Use.kt': `package fx
+fun maybe(x: Item?) = x.text()
+fun plain(x: Item) = x.text()
+fun safe(x: Item?) = x?.text()
+fun onParent(x: Item?) = x.parentText()
+fun absent(x: Item?) = x.strict()
+fun onString(x: String?) = x.width()
+`,
+    },
+    [
+      'Function:Use.kt:maybe#1~Item -> Function:Api.kt:text#0~receiver:Item?',
+      'Function:Use.kt:plain#1~Item -> Function:Strict.kt:text#0~receiver:Item',
+      'Function:Use.kt:safe#1~Item -> Function:Strict.kt:text#0~receiver:Item',
+      'Function:Use.kt:onParent#1~Item -> Function:Api.kt:parentText#0~receiver:Root?',
+      'Function:Use.kt:onString#1~String -> Function:Api.kt:width#0~receiver:String?',
+    ],
+  );
+}, 120_000);
