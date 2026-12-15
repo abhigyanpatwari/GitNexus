@@ -101,6 +101,62 @@ describe('Symfony container boundaries', () => {
   });
 });
 
+describe('Symfony service registration', () => {
+  const result = useFixture(
+    'php-symfony-registration',
+    {
+      'config/services.yaml': String.raw`imports:
+  - { resource: services/logging.yaml }
+services:
+  _defaults: { autowire: true }
+  App\:
+    resource: '../src/'
+    exclude: ['../src/Entity/', '../src/Legacy/']
+  App\Manual: { autowire: false }
+`,
+      'config/services/logging.yaml': String.raw`services:
+  App\Logger: '@App\Audit'
+`,
+      'config/services/unused.yaml': String.raw`services:
+  App\Logger: '@App\Debug'
+`,
+      'src/Logger.php': '<?php namespace App; interface Logger {}',
+      'src/Audit.php': '<?php namespace App; class Audit implements Logger {}',
+      'src/Debug.php': '<?php namespace App; class Debug implements Logger {}',
+      'src/Report.php':
+        '<?php namespace App; class Report { public function __construct(Logger $log) {} }',
+      'src/Manual.php':
+        '<?php namespace App; class Manual { public function __construct(Audit $log) {} }',
+      'src/Entity/Order.php':
+        '<?php namespace App\\Entity; class Order { public function __construct(\\App\\Audit $log) {} }',
+      'tests/Helper.php':
+        '<?php namespace App; class Helper { public function __construct(Audit $log) {} }',
+      'src/Sink.php': '<?php namespace App; interface Sink {}',
+      'src/Legacy/OldSink.php':
+        '<?php namespace App\\Legacy; class OldSink implements \\App\\Sink {}',
+      'src/Writer.php':
+        '<?php namespace App; class Writer { public function __construct(?Sink $sink = null) {} }',
+    },
+    { workerPoolSize: 1, parseWorkerUrl: bundledParseWorker },
+  );
+
+  it('uses the imported alias without loading a sibling configuration', () => {
+    const { graph } = result();
+    const targets = [...graph.iterRelationshipsByType('INJECTS')]
+      .filter((edge) => graph.getNode(edge.sourceId)?.properties.name === 'Report')
+      .map((edge) => graph.getNode(edge.targetId)?.properties.name);
+    expect(targets).toEqual(['Audit']);
+  });
+
+  it('skips excluded, unregistered and manually wired consumers and excluded subtypes', () => {
+    const { graph } = result();
+    const sources = [...graph.iterRelationshipsByType('INJECTS')].map(
+      (edge) => graph.getNode(edge.sourceId)?.properties.name,
+    );
+    expect(sources).toEqual(['Report']);
+  });
+});
+
 describe('Symfony packages in nested manifests', () => {
   const result = useFixture(
     'php-symfony-composer',

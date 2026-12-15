@@ -226,11 +226,13 @@ function routeControllerMethodId(
     .lookupExactAll(controllerDef.filePath, methodName)
     .filter((def) => def.type === 'Method' && def.ownerId === controllerDef.nodeId);
   if (exact.length === 1) return exact[0].nodeId;
-  if (!getProviderForFile(routeFile)?.caseInsensitiveRouteMethods) return;
+  const fold = getProviderForFile(routeFile)?.normalizeRouteMethodName;
+  if (!fold) return;
   return symbols.lookupExactUniqueCaseInsensitive(
     controllerDef.filePath,
     methodName,
     controllerDef.nodeId,
+    fold,
   )?.nodeId;
 }
 
@@ -476,14 +478,6 @@ export function resolveRouteHandlerSymbols(
     admittedDecoratorRoutes,
     mountedCollisions,
   );
-
-  // Resolve a single same-file symbol by name. Exactly one match → its nodeId.
-  // Zero or many matches → undefined (fail-open). tRPC same-name handlers
-  // use pickSameFileHandler at the controller-less call site instead.
-  const uniqueSymbolId = (filePath: string, name: string): string | undefined => {
-    const defs = model.symbols.lookupExactAll(filePath, name);
-    return defs.length === 1 ? defs[0]?.nodeId : undefined;
-  };
 
   const uniqueById = (defs: readonly SymbolDefinition[]): SymbolDefinition | undefined => {
     const byId = new Map(defs.map((def) => [def.nodeId, def]));

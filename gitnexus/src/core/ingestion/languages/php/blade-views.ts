@@ -83,22 +83,6 @@ const CLOSERS = ')]}';
 const FRAMEWORK_COMPONENTS = new Set(['dynamic-component']);
 /** Directives Blade compiles into the template's footer, so a broken argument list still lands there. */
 const FOOTER_DIRECTIVES = new Set(['extends', 'extendsFirst']);
-/** `{{-- … --}}` comments are never rendered, so references inside them are not dependencies. */
-const BLADE_COMMENT_RE = /\{\{--[\s\S]*?--\}\}/g;
-/**
- * `@verbatim … @endverbatim` is output as literal text, so directives and
- * component tags inside it are not dependencies. Blade stores these blocks
- * before it strips comments, and they are removed here in the same order,
- * with Laravel's own pattern (`storeVerbatimBlocks`).
- */
-const BLADE_VERBATIM_RE = /(?<!@)@verbatim[\s\S]*?@endverbatim/g;
-/**
- * `@php … @endphp` blocks hold PHP, not Blade. Laravel's `storePhpBlocks`
- * stores everything from `@php` to the next `@endphp`, so an inline `@php(…)`
- * followed later by a block takes the markup between them along; this is its
- * pattern.
- */
-const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 export const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
 
@@ -279,26 +263,48 @@ const arrayElementValue = (element: string): string => {
   return element;
 };
 
-/** The string literals among the elements of an array literal (`'k' => 'v'` counts as `'v'`). */
-const elementStrings = (elements: readonly string[]): string[] => {
-  const strings: string[] = [];
-  for (const element of elements) {
-    const literal = STRING_LITERAL_RE.exec(arrayElementValue(element));
-    if (literal) strings.push(literal[2]);
-  }
-  return strings;
-};
+/** Keep an unknown value in its original position. It may win the lookup. */
+const elementStrings = (elements: readonly string[]): ViewCandidates =>
+  elements.map((element) => STRING_LITERAL_RE.exec(arrayElementValue(element))?.[2]);
 
 /**
  * The string-literal values of an array literal (`[…]` or `array(…)`), for the
  * `…First` directives, whose candidate views are the array's values. Anything
  * else (a variable, a function call) yields nothing.
  */
-const arrayLiteralStrings = (arg: string): string[] => {
+const arrayLiteralStrings = (arg: string): ViewCandidates => {
   const open = arg.startsWith('[') ? 1 : /^array[ \t\n\r]*\(/i.exec(arg)?.[0].length;
   if (open === undefined) return [];
   // An array cut short (see `segmentViews`) still yields the elements completed before the cut.
   return elementStrings(scanArgumentList(arg, open).args);
+};
+
+/** Blade consumes through the first closing marker, even for inline `@php(…)`.
+ * When there is no closing marker, leave the entire remaining text intact
+ * without scanning it again for each subsequent opening. */
+const replaceBlocks = (
+  text: string,
+  open: string,
+  close: string,
+  replacement: () => string,
+): string => {
+  const parts: string[] = [];
+  let from = 0;
+  let start = text.indexOf(open);
+  while (start !== -1) {
+    if (open[0] === '@' && text[start - 1] === '@') {
+      start = text.indexOf(open, start + open.length);
+      continue;
+    }
+    const end = text.indexOf(close, start + open.length);
+    if (end === -1) break;
+    parts.push(text.slice(from, start), replacement());
+    from = end + close.length;
+    start = text.indexOf(open, from);
+  }
+  if (from === 0) return text;
+  parts.push(text.slice(from));
+  return parts.join('');
 };
 
 /**
@@ -309,20 +315,17 @@ const arrayLiteralStrings = (arg: string): string[] => {
 const precompile = (content: string): { text: string; components: string[] } => {
   let block = 0;
   const store = () => `@__raw_block_${block++}__@`;
-  return compileComponentTags(
-    content
-      .replace(BLADE_VERBATIM_RE, store)
-      .replace(BLADE_PHP_BLOCK_RE, store)
-      .replace(BLADE_COMMENT_RE, ''),
-  );
+  const verbatim = replaceBlocks(content, '@verbatim', '@endverbatim', store);
+  const php = replaceBlocks(verbatim, '@php', '@endphp', store);
+  return compileComponentTags(replaceBlocks(php, '{{--', '--}}', () => ''));
 };
 
 /**
  * Views a template renders, each as its candidates in Laravel's order: one
- * name for `@include('x')`, the static names of a `…First` array, of which
+ * name for `@include('x')`, the candidates of a `…First` array, of which
  * only the first that exists is rendered.
  */
-type ViewCandidates = string[];
+type ViewCandidates = (string | undefined)[];
 
 /** The static view names in one directive's arguments. */
 const directiveViews = (directive: string, args: readonly string[]): ViewCandidates[] => {
@@ -383,7 +386,7 @@ const cutShortString = (text: string, first: number, index: ArgumentIndex): stri
   return after === text.length || text[after] === ',' ? text.slice(first, end) : '';
 };
 
-const cutShortArray = (text: string, start: number, index: ArgumentIndex): string[] => {
+const cutShortArray = (text: string, start: number, index: ArgumentIndex): ViewCandidates => {
   const first = skipTrivia(text, start, index);
   const arrayEnd = text[first] === '[' ? index.closeEnd[first + 1] : -1;
   if (text[first] === '[' && arrayEnd === -1 && index.lastCommentChar < first) {
@@ -447,16 +450,13 @@ const segmentViews = (segment: string): ViewCandidates[] => {
 
 /**
  * The view lookups and component tags the template compiles to, as Laravel's
- * BladeCompiler compiles it: each lookup's static candidates in order, so a
+ * BladeCompiler compiles it: each lookup's candidates in order, so a
  * `…First` directive resolves to its first existing view only.
  */
 const bladeLookups = (content: string): { views: ViewCandidates[]; components: string[] } => {
   const { text, components } = precompile(content);
   return {
-    views: inlineHtmlSegments(text)
-      .flatMap(segmentViews)
-      .map((names) => names.filter((name) => STATIC_VIEW_NAME_RE.test(name)))
-      .filter((names) => names.length > 0),
+    views: inlineHtmlSegments(text).flatMap(segmentViews),
     // `package::name` resolves through a registered namespace, never a project file.
     components: components.filter((tag) => !FRAMEWORK_COMPONENTS.has(tag) && !tag.includes('::')),
   };
@@ -470,7 +470,10 @@ export const extractBladeViewReferences = (
   content: string,
 ): { views: string[]; components: string[] } => {
   const { views, components } = bladeLookups(content);
-  return { views: views.flat(), components };
+  const names = views
+    .flat()
+    .filter((name): name is string => name !== undefined && STATIC_VIEW_NAME_RE.test(name));
+  return { views: names, components };
 };
 
 /**
@@ -579,6 +582,8 @@ const bladeReferences = (
   const { views, components } = bladeLookups(content);
   const firstExisting = (names: ViewCandidates): string | null => {
     for (const name of names) {
+      // Only a known, absent project view justifies trying the next candidate.
+      if (name === undefined || !STATIC_VIEW_NAME_RE.test(name)) return null;
       const file = resolveView(name, roots, allPathSet);
       if (file !== null) return file;
     }

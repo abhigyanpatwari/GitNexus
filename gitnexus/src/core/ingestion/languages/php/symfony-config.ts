@@ -13,6 +13,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { Minimatch } from 'minimatch';
 import { SupportedLanguages, type GraphNode } from 'gitnexus-shared';
 import { isProviderMatch } from '../../di-extractors/types.js';
 import { directoryOf } from '../../scope-resolution/utils/name-fallback-visibility.js';
@@ -82,7 +83,7 @@ export interface SymfonyServiceAlias {
 }
 
 const SERVICES_BASE_YAML_RE = /(?:^|\/)config\/services\.ya?ml$/i;
-const SERVICES_DIR_YAML_RE = /(?:^|\/)config\/services\/[^/]+\.ya?ml$/i;
+const SERVICES_DIR_YAML_RE = /(?:^|\/)config\/services\/.+\.ya?ml$/i;
 const SERVICES_ENV_YAML_RE = /(?:^|\/)config\/services_([a-zA-Z0-9]+)\.ya?ml$/i;
 const SERVICES_BASE_PHP_RE = /(?:^|\/)config\/services\.php$/i;
 const SERVICES_BASE_XML_RE = /(?:^|\/)config\/services\.xml$/i;
@@ -227,19 +228,27 @@ export function parseSymfonyServicesDocument(
   content: string,
   filePath: string,
 ): SymfonyServicesParseResult {
-  let doc: unknown;
+  return serviceDefinitions(loadDocument(content).services, filePath);
+}
+
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function loadDocument(content: string): Record<string, unknown> {
   try {
-    doc = yaml.load(content, { schema: SYMFONY_YAML_SCHEMA });
+    const doc: unknown = yaml.load(content, { schema: SYMFONY_YAML_SCHEMA });
+    if (isMapping(doc)) return doc;
   } catch {
-    return { aliases: [], serviceIdToClass: new Map() };
+    // A malformed document contributes no services or imports.
   }
-  if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
-    return { aliases: [], serviceIdToClass: new Map() };
-  }
-  const root = doc as Record<string, unknown>;
+  return {};
+}
+
+function serviceDefinitions(services: unknown, filePath: string): SymfonyServicesParseResult {
   return {
-    aliases: extractSymfonyServiceAliases(root.services, filePath),
-    serviceIdToClass: extractSymfonyServiceIdClasses(root.services),
+    aliases: extractSymfonyServiceAliases(services, filePath),
+    serviceIdToClass: extractSymfonyServiceIdClasses(services),
   };
 }
 
@@ -264,8 +273,8 @@ export function classMatchesName(
 
 function servicesYamlLoadRank(filePath: string): number {
   const normalized = filePath.replace(/\\/g, '/');
-  if (SERVICES_ENV_YAML_RE.test(normalized)) return 2;
-  if (SERVICES_DIR_YAML_RE.test(normalized)) return 1;
+  if (SERVICES_DIR_YAML_RE.test(normalized)) return 2;
+  if (SERVICES_ENV_YAML_RE.test(normalized)) return 1;
   return 0;
 }
 
@@ -315,9 +324,94 @@ async function composerRequiresSymfony(repoPath: string): Promise<boolean> {
   }
 }
 
+interface ServiceDocument extends SymfonyServicesParseResult {
+  filePath: string;
+  services: Record<string, unknown>;
+}
+
+/** Match paths already admitted by the scan. A resource is relative to its
+ * declaring document and can name a directory, a file, or a glob. */
+function resourceMatcher(filePath: string, resource: unknown, exclude: unknown) {
+  const matchesResource = (value: unknown) => {
+    if (typeof value !== 'string' || !value || value.includes('%') || value.startsWith('/')) {
+      return undefined;
+    }
+    const pattern = path.posix.join(directoryOf(filePath), value).replace(/\/$/, '');
+    if (pattern === '.') return () => true;
+    if (!/[*?[{]/.test(pattern)) {
+      return (file: string) => file === pattern || file.startsWith(pattern + '/');
+    }
+    try {
+      const glob = new Minimatch(pattern, {
+        platform: 'linux',
+        nonegate: true,
+        noext: true,
+        nocomment: true,
+        braceExpandMax: 256,
+      });
+      return (file: string) => {
+        for (let part = file; part; part = directoryOf(part)) {
+          if (glob.match(part)) return true;
+        }
+        return false;
+      };
+    } catch {
+      return undefined;
+    }
+  };
+  const include = matchesResource(resource);
+  const excluded = exclude === undefined ? [] : Array.isArray(exclude) ? exclude : [exclude];
+  const skip = excluded.map(matchesResource);
+  return (file: string) => !!include?.(file) && !skip.some((matches) => !matches || matches(file));
+}
+
+/** Symfony loads imports in declaration order before the importing file.
+ * Never use an import as a filesystem path or load an unreferenced sibling. */
+async function readServiceConfigurations(
+  repoPath: string,
+  yamlPaths: readonly string[],
+): Promise<ServiceDocument[]> {
+  const documents: ServiceDocument[] = [];
+  const visited = new Set<string>();
+  async function load(filePath: string): Promise<void> {
+    if (visited.has(filePath)) return;
+    visited.add(filePath);
+    let content: string;
+    try {
+      content = await fs.readFile(path.join(repoPath, filePath), 'utf8');
+    } catch {
+      return;
+    }
+    if (Buffer.byteLength(content, 'utf8') > MAX_CONFIG_FILE_BYTES) return;
+    const doc = loadDocument(content);
+    if (Array.isArray(doc.imports)) {
+      for (const entry of doc.imports) {
+        const matches = isMapping(entry)
+          ? resourceMatcher(filePath, entry.resource, entry.exclude)
+          : resourceMatcher(filePath, entry, undefined);
+        for (const candidate of yamlPaths) {
+          if (SERVICES_DIR_YAML_RE.test(candidate) && matches(candidate)) await load(candidate);
+        }
+      }
+    }
+    if (isMapping(doc.services)) {
+      documents.push({
+        filePath,
+        services: doc.services,
+        ...serviceDefinitions(doc.services, filePath),
+      });
+    }
+  }
+  for (const filePath of yamlPaths) {
+    if (!SERVICES_DIR_YAML_RE.test(filePath)) await load(filePath);
+  }
+  return documents;
+}
+
 interface SymfonyProject {
   enabled: boolean;
   yamlPaths: string[];
+  documents: ServiceDocument[];
   classes: Map<string, GraphNode[]>;
 }
 
@@ -332,7 +426,7 @@ async function collectSymfonyProjects(
   function projectAt(root: string): SymfonyProject {
     let project = projects.get(root);
     if (!project) {
-      project = { enabled: false, yamlPaths: [], classes: new Map() };
+      project = { enabled: false, yamlPaths: [], documents: [], classes: new Map() };
       projects.set(root, project);
     }
     return project;
@@ -343,9 +437,12 @@ async function collectSymfonyProjects(
   }
   for (const filePath of await collectServiceYamlPaths(repoPath, allPaths, env)) {
     const relative = path.relative(repoPath, filePath).replaceAll('\\', '/');
-    const project = projectAt(servicesRoot(relative));
+    const root = servicesRoot(relative);
+    // Entry files are sorted first. A potential import alone is no container.
+    if (SERVICES_DIR_YAML_RE.test(relative) && !projects.has(root)) continue;
+    const project = projectAt(root);
     project.enabled = true;
-    project.yamlPaths.push(filePath);
+    project.yamlPaths.push(relative);
   }
   for (const filePath of allPaths) {
     const relative = (
@@ -359,7 +456,66 @@ async function collectSymfonyProjects(
       project.enabled ||= await composerRequiresSymfony(path.join(repoPath, root));
     }
   }
+  for (const project of projects.values()) {
+    project.documents = await readServiceConfigurations(repoPath, project.yamlPaths);
+  }
   return projects;
+}
+
+/** A registered class can supply a dependency even when its own constructor
+ * is not autowired. Keep project-level inference for Composer and alias-only
+ * configurations that supply no service discovery rules. */
+function serviceRegistrations({ yamlPaths, documents }: SymfonyProject) {
+  interface ServiceRegistration {
+    order: number;
+    autowire: boolean;
+  }
+  const explicit = new Map<string, ServiceRegistration>();
+  const resources: (ServiceRegistration & {
+    namespace: string;
+    matches: (file: string) => boolean;
+  })[] = [];
+  const aliasTargets = new Set(
+    documents.flatMap((doc) => doc.aliases.map((a) => a.implementationName)),
+  );
+  let infer = yamlPaths.length === 0 || aliasTargets.size > 0;
+  let order = 0;
+  for (const { filePath, services } of documents) {
+    const defaults = isMapping(services._defaults) ? services._defaults : {};
+    if ('autowire' in defaults) infer = false;
+    for (const [id, value] of Object.entries(services)) {
+      if (id.startsWith('_') || typeof value === 'string') continue;
+      const service = isMapping(value) ? value : {};
+      if ('alias' in service) continue;
+      // A custom ID with only a class mapping can be part of an alias table.
+      // Any other definition gives us a registration list to use instead.
+      if (!aliasTargets.has(id) || !('class' in service) || 'autowire' in service) infer = false;
+      const autowire = (service.autowire ?? defaults.autowire) === true && !service.factory;
+      if ('resource' in service) {
+        const prefix = typeof service.namespace === 'string' ? service.namespace : id;
+        resources.push({
+          namespace: asciiLowerCase(typeKey(prefix)) + '.',
+          matches: resourceMatcher(filePath, service.resource, service.exclude),
+          order: ++order,
+          autowire,
+        });
+      } else {
+        const name = typeof service.class === 'string' ? service.class : id;
+        explicit.set(asciiLowerCase(typeKey(name)), { order: ++order, autowire });
+      }
+    }
+  }
+  return (node: GraphNode): boolean | undefined => {
+    if (infer) return true;
+    const { name, qualifiedName, filePath } = node.properties;
+    const key = asciiLowerCase(typeKey(typeof qualifiedName === 'string' ? qualifiedName : name));
+    let definition = explicit.get(key);
+    for (const rule of resources) {
+      if (definition && rule.order < definition.order) continue;
+      if (key.startsWith(rule.namespace) && rule.matches(filePath)) definition = rule;
+    }
+    return definition?.autowire;
+  };
 }
 
 function stampPhpDiMetadata(
@@ -367,18 +523,26 @@ function stampPhpDiMetadata(
   projects: ReadonlyMap<string, SymfonyProject>,
 ): void {
   const rootOf = applicationRootResolver((dir) => projects.has(dir));
+  const registrations = new Map(
+    [...projects].map(([root, project]) => [root, serviceRegistrations(project)]),
+  );
+  const autowired = new Map<string, string>();
   ctx.graph.forEachNode((node) => {
     if (node.properties.language !== SupportedLanguages.PHP) return;
-    const constructor =
-      node.label === 'Method' && node.properties.name.toLowerCase() === '__construct';
-    if (!constructor && node.label !== 'Class' && node.label !== 'Interface') return;
+    if (node.label !== 'Class' && node.label !== 'Interface') return;
     const root = rootOf(node.properties.filePath);
     if (root === null) return;
     const project = projects.get(root);
     if (!project?.enabled) return;
+    if (node.label === 'Interface' || node.properties.isAbstract === true) {
+      node.properties.diScope = root;
+      return;
+    }
+    const autowire = registrations.get(root)?.(node);
+    // Keep unregistered classes out of the container's structural subtype lookup too.
+    if (autowire === undefined) return;
     node.properties.diScope = root;
-    if (constructor) node.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY] = true;
-    if (node.label !== 'Class') return;
+    if (autowire) autowired.set(node.id, root);
     const base = defaultSymfonyProvider(node);
     if (!base) return;
     node.properties[SYMFONY_DI_PROVIDER_PROPERTY] = base;
@@ -387,31 +551,31 @@ function stampPhpDiMetadata(
     bucket.push(node);
     project.classes.set(key, bucket);
   });
+  for (const { sourceId, targetId } of ctx.graph.iterRelationshipsByType('HAS_METHOD')) {
+    const root = autowired.get(sourceId);
+    if (root === undefined) continue;
+    const method = ctx.graph.getNode(targetId);
+    if (method?.properties.name.toLowerCase() !== '__construct') continue;
+    method.properties.diScope = root;
+    method.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY] = true;
+  }
 }
 
-async function applyServiceAliases(
-  repoPath: string,
-  { yamlPaths, classes }: SymfonyProject,
-): Promise<SymfonyConfigOutput> {
+function applyServiceAliases({ documents, classes }: SymfonyProject): SymfonyConfigOutput {
   // Later files (env-suffixed) override earlier aliases for the same interface.
   const aliasesByInterface = new Map<string, SymfonyServiceAlias>();
   const serviceIdToClass = new Map<string, string>();
-  for (const yamlPath of yamlPaths) {
-    try {
-      const content = await fs.readFile(yamlPath, 'utf8');
-      if (Buffer.byteLength(content, 'utf8') > MAX_CONFIG_FILE_BYTES) continue;
-      const rel = path.relative(repoPath, yamlPath) || yamlPath;
-      const parsed = parseSymfonyServicesDocument(content, rel);
-      for (const alias of parsed.aliases) {
-        const key = asciiLowerCase(typeKey(alias.interfaceName));
-        if (!key) continue;
-        aliasesByInterface.set(key, alias);
-      }
-      for (const [serviceId, className] of parsed.serviceIdToClass) {
-        serviceIdToClass.set(serviceId, className);
-      }
-    } catch {
-      // unreadable
+  for (const parsed of documents) {
+    for (const id of Object.keys(parsed.services)) {
+      aliasesByInterface.delete(asciiLowerCase(typeKey(id)));
+      serviceIdToClass.delete(stripServiceId(id));
+    }
+    for (const alias of parsed.aliases) {
+      const key = asciiLowerCase(typeKey(alias.interfaceName));
+      if (key) aliasesByInterface.set(key, alias);
+    }
+    for (const [serviceId, className] of parsed.serviceIdToClass) {
+      serviceIdToClass.set(serviceId, className);
     }
   }
   const aliases = [...aliasesByInterface.values()];
@@ -466,8 +630,8 @@ export const symfonyConfigPhase: PipelinePhase<SymfonyConfigOutput> = {
     if (![...projects.values()].some((project) => project.enabled)) return output;
     stampPhpDiMetadata(ctx, projects);
     for (const project of projects.values()) {
-      if (!project.yamlPaths.length) continue;
-      const counts = await applyServiceAliases(ctx.repoPath, project);
+      if (!project.documents.length) continue;
+      const counts = applyServiceAliases(project);
       output.aliasesFound += counts.aliasesFound;
       output.aliasesApplied += counts.aliasesApplied;
     }

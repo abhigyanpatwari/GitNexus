@@ -812,12 +812,11 @@ interface LanguageProviderConfig {
   readonly extractTextRoutes?: (filePath: string, content: string) => ExtractedRoute[];
 
   /**
-   * Whether same-file controller method resolution may fall back to a unique
-   * ASCII case-insensitive `Method` when there is no unique exact owned match
-   * (0 or >1 exact definitions). Route CALLS edges use the same policy as
-   * handler-symbol stamping.
+   * Optional case folding for controller methods. When no unique owned method
+   * matches exactly, both route CALLS and handler symbols require one unique
+   * match under this provider's identifier rules.
    */
-  readonly caseInsensitiveRouteMethods?: boolean;
+  readonly normalizeRouteMethodName?: (name: string) => string;
 
   /**
    * Extract cross-file router group/require bindings from a parsed file

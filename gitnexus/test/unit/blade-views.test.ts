@@ -202,6 +202,17 @@ $x = 1; ?>
     expect(result).toEqual({ views: ['partials.nav'], components: ['badge'] });
   });
 
+  it('keeps escaped block openings and still stores the next unescaped block', () => {
+    const { views } = extractBladeViewReferences(`
+@@verbatim @include('a.one') @endverbatim
+@verbatim @include('a.hidden') @endverbatim
+@@php @include('a.two') @endphp
+@php @include('a.hidden') @endphp
+@include('a.three')
+`);
+    expect(views).toEqual(['a.one', 'a.two', 'a.three']);
+  });
+
   it('ends a @verbatim block at the first @endverbatim, as Blade does', () => {
     // Laravel's storeVerbatimBlocks matches /@verbatim(\s*)(.*?)@endverbatim/s, no word boundary.
     const { views } = extractBladeViewReferences(`
@@ -454,16 +465,32 @@ describe('processBlade', () => {
     ];
     const content = `@extendsFirst(['layouts.app', 'layouts.fallback'])
 @includeFirst(['custom.header', 'partials.header'])
-@includeFirst(['custom.missing', 'partials.footer', 'partials.header'])
-@includeFirst([$theme, 'partials.header'])`;
+@includeFirst(['custom.missing', 'partials.footer', 'partials.header'])`;
     expect(linksOf(paths, home, content)).toEqual([
       // Both exist: only the first is rendered, never layouts.fallback.
       'resources/views/custom/header.blade.php',
       'resources/views/layouts/app.blade.php',
       // custom.missing has no file, so partials.footer is the first that exists.
       'resources/views/partials/footer.blade.php',
-      // A dynamic candidate is unknown here, so the first static one that exists.
-      'resources/views/partials/header.blade.php',
+    ]);
+  });
+
+  it.each([
+    "@includeFirst([$theme, 'fallback'])",
+    "@extendsFirst(['vendor::layout', 'fallback'])",
+    "@componentFirst(array('missing', resolveView(), 'fallback'))",
+    "@includeFirst(['theme' => \"$name.header\", 'fallback'])",
+  ])('does not select a fallback past an unresolved candidate in %s', (content) => {
+    const home = 'resources/views/home.blade.php';
+    expect(extractBladeViewReferences(content).views).toContain('fallback');
+    expect(linksOf([home, 'resources/views/fallback.blade.php'], home, content)).toEqual([]);
+  });
+
+  it('can select a view before a dynamic candidate', () => {
+    const home = 'resources/views/home.blade.php';
+    const target = 'resources/views/first.blade.php';
+    expect(linksOf([home, target], home, "@includeFirst(['missing', 'first', $other])")).toEqual([
+      target,
     ]);
   });
 
@@ -1143,6 +1170,9 @@ describe('extractBladeViewReferences on adversarial templates', () => {
 
   it.each([
     ['unclosed @class(', '@class(', 8_000],
+    ['unclosed @php blocks', '@php ', 20_000],
+    ['unclosed @verbatim blocks', '@verbatim ', 20_000],
+    ['unclosed comments', '{{-- ', 20_000],
     ['@a(( ) pairs that never close', '@a(( ) ', 8_000],
     ['@include( with an open string', "@include('a.b' ", 8_000],
     ['@extends( footers whose list never closes', '@extends(( ) ', 4_000],

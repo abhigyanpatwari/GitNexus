@@ -714,6 +714,105 @@ services:
     await fs.rm(repoPath, { recursive: true, force: true });
   });
 
+  it.each([
+    ['no entry file', undefined, []],
+    ['no import', 'services: {}', []],
+    ['a nested relative import', 'imports: [{ resource: services/list.yaml }]', ['FileLogger']],
+    [
+      'a directory glob with an exclusion',
+      'imports: [{ resource: services/nested/*.yaml, exclude: services/nested/unused.yaml }]',
+      ['FileLogger'],
+    ],
+    [
+      'an override in the importing file',
+      "imports: [{ resource: services/list.yaml }]\nservices:\n  App\\Log\\Logger: '@App\\Log\\SyslogLogger'",
+      ['SyslogLogger'],
+    ],
+  ] as const)('loads only active aliases for %s', async (_, entry, expected) => {
+    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-imports-'));
+    try {
+      const files: Record<string, string> = {
+        'config/services/list.yaml': 'imports: [{ resource: nested/log.yaml }]',
+        'config/services/nested/log.yaml': "services:\n  App\\Log\\Logger: '@App\\Log\\FileLogger'",
+        'config/services/nested/unused.yaml':
+          "services:\n  App\\Log\\Logger: '@App\\Log\\SyslogLogger'",
+      };
+      if (entry !== undefined) files['config/services.yaml'] = entry;
+      await fs.mkdir(path.join(repoPath, 'config/services/nested'), { recursive: true });
+      for (const [file, content] of Object.entries(files)) {
+        await fs.writeFile(path.join(repoPath, file), content);
+      }
+      const graph = createKnowledgeGraph();
+      const names = ['FileLogger', 'SyslogLogger'];
+      const ids = names.map((name) =>
+        addNode(graph, 'Class', name, { qualifiedName: 'App.Log.' + name }),
+      );
+      const parse = { phaseName: 'parse', output: { allPaths: Object.keys(files) }, durationMs: 0 };
+      const counts = await symfonyConfigPhase.execute(
+        makeCtx(graph, repoPath),
+        new Map([['parse', parse]]),
+      );
+      expect(counts.aliasesApplied).toBe(expected.length);
+      const selected = names.filter((_, i) => {
+        const provider = graph.getNode(ids[i])?.properties[SYMFONY_DI_PROVIDER_PROPERTY] as
+          | { preferenceByType?: Record<string, string> }
+          | undefined;
+        if (entry === undefined) expect(provider).toBeUndefined();
+        return provider?.preferenceByType?.['App.Log.Logger'];
+      });
+      expect(selected).toEqual(expected);
+    } finally {
+      await fs.rm(repoPath, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['an empty service list', 'services: {}', false, false],
+    ['a different service', 'services:\n  app.other: { class: App\\Other }', false, false],
+    ['a manual service', 'services:\n  App\\Worker: ~', true, false],
+    [
+      'an explicit override',
+      'services:\n  _defaults: { autowire: false }\n  App\\Worker: { autowire: true }',
+      true,
+      true,
+    ],
+    [
+      'a directory exclusion',
+      "services:\n  _defaults: { autowire: true }\n  App\\:\n    resource: '../src/'\n    exclude: '../src/{Worker.php,Entity}'",
+      false,
+      false,
+    ],
+  ] as const)(
+    'respects %s when marking a PHP constructor',
+    async (_, yaml, registered, autowired) => {
+      const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-registration-'));
+      try {
+        await fs.mkdir(path.join(repoPath, 'config'));
+        await fs.writeFile(path.join(repoPath, 'config/services.yaml'), yaml);
+        const graph = createKnowledgeGraph();
+        const worker = addNode(graph, 'Class', 'Worker', { qualifiedName: 'App.Worker' });
+        const ctor = addNode(graph, 'Method', 'Worker.__construct', {
+          name: '__construct',
+          filePath: 'src/Worker.php',
+          parameterTypes: ['Logger'],
+        });
+        addHasMethod(graph, worker, ctor);
+        const parse = {
+          phaseName: 'parse',
+          output: { allPaths: ['config/services.yaml'] },
+          durationMs: 0,
+        };
+        await symfonyConfigPhase.execute(makeCtx(graph, repoPath), new Map([['parse', parse]]));
+        expect(!!graph.getNode(worker)?.properties[SYMFONY_DI_PROVIDER_PROPERTY]).toBe(registered);
+        expect(!!graph.getNode(ctor)?.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY]).toBe(
+          autowired,
+        );
+      } finally {
+        await fs.rm(repoPath, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('ignores services_dev.yaml unless symfonyEnv=dev', async () => {
     const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-env-'));
     await fs.mkdir(path.join(repoPath, 'config'), { recursive: true });

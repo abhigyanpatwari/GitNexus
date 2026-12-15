@@ -25,6 +25,7 @@ import { extractLaravelViewCalls } from './php/laravel-view-calls.js';
 import { bladeTemplateLinker } from './php/blade-views.js';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { phpNamespaceOf } from './php/captures.js';
+import { asciiLowerCase } from './php/qualified-function.js';
 import { normalizeSymfonyInjectionType } from './php/symfony.js';
 import { normalizeQualifiedName } from '../utils/qualified-name.js';
 import type { ClassExtractor } from '../class-types.js';
@@ -357,7 +358,7 @@ export const phpProvider = defineLanguage({
   },
   descriptionExtractor: phpDescriptionExtractor,
   isRouteFile: isPhpRouteFile,
-  caseInsensitiveRouteMethods: true,
+  normalizeRouteMethodName: asciiLowerCase,
   extractRouteRequireBindings: (tree, filePath, content) =>
     shouldExtractPhpRouterRequireBindings(content)
       ? extractPhpRouterRequireBindings(tree, filePath)
