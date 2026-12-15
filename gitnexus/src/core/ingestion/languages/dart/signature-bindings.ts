@@ -26,6 +26,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import type { CaptureMatch } from 'gitnexus-shared';
 import { dartUsesWildcardVariables } from './language-version.js';
+import { stripQuotes } from './interpret.js';
 import {
   type DartParameterInfo,
   dartMethodConfig,
@@ -136,7 +137,7 @@ function coreImportSpecification(directive: SyntaxNode): SyntaxNode | undefined 
   const spec = library && findChild(library, 'import_specification');
   if (!spec) return;
   const uri = findChild(spec, 'configurable_uri')?.text;
-  if (uri === "'dart:core'" || uri === '"dart:core"') return spec;
+  if (uri && stripQuotes(uri) === 'dart:core') return spec;
 }
 
 function importedIndexTypes(owner: SyntaxNode): ReadonlySet<string> {

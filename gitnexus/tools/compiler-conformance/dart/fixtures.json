@@ -8,13 +8,13 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 52,
-    "edges": 49
+    "sites": 53,
+    "edges": 50
   },
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 42,
+    "sites": 45,
     "edges": 0,
     "diagnostics": [
       "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
@@ -39,6 +39,9 @@
       "arguments.dart:20:22 EXTRA_POSITIONAL_ARGUMENTS",
       "arguments.dart:24:19 NOT_ENOUGH_POSITIONAL_ARGUMENTS",
       "arguments.dart:28:22 UNDEFINED_NAMED_PARAMETER",
+      "arguments.dart:32:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "arguments.dart:36:9 UNCHECKED_USE_OF_NULLABLE_VALUE",
+      "arguments.dart:40:11 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:7:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:16:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",

@@ -388,6 +388,28 @@ void invalid(List<User?> xs) { xs[0].save(); }
     );
   }, 120_000);
 
+  it('recognizes raw core imports for indexed results and promoted keys on replay', async () => {
+    await assertCachedCalls(
+      {
+        'users.dart': 'class User { void save() {} }',
+        'app.dart': `import r'dart:core' as sdk;
+import r"users.dart" as data;
+sdk.List<data.User> fetch() => [];
+void run() { fetch()[0].save(); }
+void guarded(sdk.List<data.User> users, sdk.int? key) {
+  if (key != null) users[key].save();
+}
+void unchecked(sdk.List<data.User> users, sdk.int? key) { users[key].save(); }
+`,
+      },
+      [
+        'Function:app.dart:run -> Function:app.dart:fetch',
+        'Function:app.dart:run -> Method:users.dart:User.save#0',
+        'Function:app.dart:guarded -> Method:users.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('replays a prefixed core List and its selected call from the parse cache', async () => {
     await assertCachedCalls(
       {
@@ -646,6 +668,7 @@ void concrete(List<Counted<String>> items) { items[0].save('bad'); }
       'Function:arguments.dart:doubleContext -> Method:arguments.dart:Ratio.save#1',
       'Function:arguments.dart:generalType -> Method:arguments.dart:Payload.save#1',
       'Function:arguments.dart:implementedAlias -> Method:arguments.dart:Total.save#1',
+      'Function:arguments.dart:groupedNested -> Method:arguments.dart:Total.save#1',
       'Function:formal_alias.dart:aliasArgument -> Method:formal_alias.dart:Tag.save#1',
       'Function:shadow.dart:owner -> Method:shadow.dart:Box.save#1',
       'Function:shadow.dart:checked -> Method:shadow.dart:Box.save#1',

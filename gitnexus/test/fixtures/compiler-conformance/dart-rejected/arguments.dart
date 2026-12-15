@@ -27,3 +27,15 @@ void missingValue(List<IntWriter> writers) {
 void unknownLabel(List<IntWriter> writers) {
   writers[0].write(1, label: true);
 }
+
+void assertedWrongKey(List<IntWriter?> writers, String? key) {
+  writers[key!]!.write(1);
+}
+
+void uncheckedContainer(List<IntWriter?>? writers) {
+  writers[0]!.write(1);
+}
+
+void wrongOuterKey(List<List<IntWriter?>> writers, String key) {
+  (writers[key][0])!.write(1);
+}

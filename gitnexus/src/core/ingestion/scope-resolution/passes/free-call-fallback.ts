@@ -779,18 +779,12 @@ export function emitFreeCallFallback(
             }
           }
           const arityCompatibility = options.crossFileFunctionArity;
-          // Local declarations retain lexical precedence when their arguments
-          // can bind. Labels and outside lambdas can rule out a fixed-arity candidate.
+          // A local function takes precedence over imports only when the
+          // provider can bind the call or has insufficient arity evidence.
           const functionArity =
             arityCompatibility &&
             ((definition: SymbolDefinition) =>
-              definition.type === 'Function' &&
-              (definition.filePath !== parsed.filePath ||
-                definition.variadicParameter !== undefined ||
-                site.hasTrailingLambda === true ||
-                (site.namedArguments !== undefined && definition.parameterNames !== undefined))
-                ? arityCompatibility(site, definition)
-                : undefined);
+              definition.type === 'Function' ? arityCompatibility(site, definition) : undefined);
           fnDef = sourceCandidates[0];
           if (
             fnDef !== undefined &&

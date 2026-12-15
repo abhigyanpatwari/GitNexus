@@ -407,6 +407,8 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['kotlin', 'build.kts', 'val greeting = "hello"'],
     ['dart', 'a.dart', 'void main() {}'],
     ['dart', 'count.dart', 'int count() { return 1; }'],
+    ['dart', 'answer.dart', 'int get answer => 42;'],
+    ['dart', 'block.dart', 'String? get title { return null; }'],
     ['dart', 'model.dart', 'User? find() => null;'],
     ['dart', 'async.dart', 'Future<List<data.User>> fetch<T>() async => [];'],
     ['dart', 'library.dart', 'data.User read(int id) => data.User(id);'],

@@ -37,3 +37,7 @@ void generalType(List<Payload> items) {
 void implementedAlias(List<Total> items, RowOffset key) {
   items[key].save(1);
 }
+
+void groupedNested(List<List<Total?>> items, int key) {
+  (items[key][0])!.save(1);
+}

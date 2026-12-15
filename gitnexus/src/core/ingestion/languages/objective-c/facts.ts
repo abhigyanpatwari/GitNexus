@@ -954,17 +954,27 @@ function collectMethodMessages(
   memberAccesses: ObjCMemberAccessFact[],
 ): void {
   const owner = 'methodKind' in method ? method : undefined;
+  const source = {
+    sourceMethodQualifiedName: method.qualifiedName,
+    sourceMethodId: method.nodeId,
+    ...(owner && {
+      sourceOwnerQualifiedName: owner.ownerQualifiedName,
+      sourceOwnerName: owner.ownerName,
+      sourceMethodKind: owner.methodKind,
+    }),
+    filePath: method.filePath,
+  };
   const methodBindings = collectMethodBindings(methodNode, parameterTypes);
   const methodBody = directNamedChildren(methodNode).find(
     (node) => node.type === 'compound_statement',
   );
-  if (methodBody && owner)
+  if (methodBody)
     walkNamedTree(methodBody, (node) => {
       const field = node.type === 'field_expression' ? node.childForFieldName('field') : undefined;
       // Only instance methods have an implicit instance receiver. A class
       // method's bare C names cannot refer to an instance ivar.
       const bare =
-        owner.methodKind === '-' &&
+        owner?.methodKind === '-' &&
         node.type === 'identifier' &&
         !['self', 'super'].includes(node.text);
       if (!field && !bare) return;
@@ -999,12 +1009,7 @@ function collectMethodMessages(
         ...('memberPath' in classified && classified.memberPath
           ? { receiverMemberPath: classified.memberPath }
           : {}),
-        sourceMethodQualifiedName: method.qualifiedName,
-        sourceMethodId: method.nodeId,
-        sourceOwnerQualifiedName: owner.ownerQualifiedName,
-        sourceOwnerName: owner.ownerName,
-        sourceMethodKind: owner.methodKind,
-        filePath: method.filePath,
+        ...source,
         startLine: token.startPosition.row,
         startCol: token.startPosition.column,
         accessKind:
@@ -1033,14 +1038,7 @@ function collectMethodMessages(
       ...(classified.type !== undefined ? { receiverType: classified.type } : {}),
       ...(classified.memberName !== undefined ? { receiverMemberName: classified.memberName } : {}),
       ...(classified.memberPath !== undefined ? { receiverMemberPath: classified.memberPath } : {}),
-      sourceMethodQualifiedName: method.qualifiedName,
-      sourceMethodId: method.nodeId,
-      ...(owner && {
-        sourceOwnerQualifiedName: owner.ownerQualifiedName,
-        sourceOwnerName: owner.ownerName,
-        sourceMethodKind: owner.methodKind,
-      }),
-      filePath: method.filePath,
+      ...source,
       startLine: messageNode.startPosition.row,
       startCol: messageNode.startPosition.column,
     };

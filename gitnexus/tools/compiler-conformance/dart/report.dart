@@ -88,7 +88,21 @@ class Calls extends RecursiveAstVisitor<void> {
 
   // Analyzer recovery can resolve a method on the element of an invalid index.
   String? invalidIndex(Expression? receiver) {
-    if (receiver is! IndexExpression) return null;
+    var target = receiver?.unParenthesized;
+    while (target != null) {
+      if (target is PostfixExpression && target.operator.lexeme == '!') {
+        target = target.operand.unParenthesized;
+        continue;
+      }
+      if (target is! IndexExpression) break;
+      final error = indexDiagnostic(target);
+      if (error != null) return error;
+      target = target.realTarget.unParenthesized;
+    }
+    return null;
+  }
+
+  String? indexDiagnostic(IndexExpression receiver) {
     final index = receiver.index;
     for (final diagnostic in unit.diagnostics) {
       final code = diagnostic.diagnosticCode.name;

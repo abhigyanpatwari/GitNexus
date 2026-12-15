@@ -140,8 +140,8 @@ const rules = new Map([
       [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/dart-[^/]+/],
       [
         /\b(?:class|enum|mixin|extension|typedef|library|import|export|part|void|final|var|const|external)\s+[\p{L}_$'"]/u,
-        // A function can return any type. Recognize its body after the parameter list.
-        /\)\s*(?:(?:async|sync)\*?\s*)?(?:=>|\{)/,
+        // Return types vary. Recognize a body after a parameter list or getter name.
+        /(?:\)|\bget\s+[$_\p{ID_Start}][$\p{ID_Continue}]*)\s*(?:(?:async|sync)\*?\s*)?(?:=>|\{)/u,
       ],
     ),
   ],

@@ -38,8 +38,9 @@ import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
  *  truth and cannot desync from `encodeMarker`/`decodeMarker`. */
 export const DART_HERITAGE_PREFIX = HERITAGE_MARKER_PREFIX;
 
-function stripQuotes(s: string): string {
-  return s.replace(/^['"]|['"]$/g, '');
+/** Dart import URIs may prefix the opening quote with the raw string marker. */
+export function stripQuotes(s: string): string {
+  return s.replace(/^r?['"]|['"]$/g, '');
 }
 
 export function interpretDartImport(captures: CaptureMatch): ParsedImport | null {

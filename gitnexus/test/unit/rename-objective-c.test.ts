@@ -124,6 +124,30 @@ describe('Objective-C semantic rename from the production parsing pipeline', () 
     );
   }, 60000);
 
+  it('binds explicit property receivers in C functions to their declaring class', async () => {
+    const content = `@interface Worker
+@property int value;
+@end
+@interface Other
+@property int value;
+@end
+int readValue(Worker *worker, Other *other) {
+  Worker *local = worker;
+  return worker.value + local.value + other.value;
+}
+`;
+    const { root, nodes, symbol } = await fixture(
+      { 'Names.m': content },
+      'objc:property:objc:class:Worker:value',
+    );
+    const preview = await planGraphRename(root, symbol, { new_name: 'count' }, nodes);
+    expect(preview.edits.map((edit) => edit.start).sort((a, b) => a - b)).toEqual([
+      content.indexOf('value;'),
+      content.indexOf('worker.value') + 'worker.'.length,
+      content.indexOf('local.value') + 'local.'.length,
+    ]);
+  }, 60000);
+
   it('renames an ivar and its accesses while preserving a local shadow', async () => {
     const content =
       '@interface Worker { int _value; }\n@end\n@implementation Worker\n- (int)read { return _value; }\n- (int)shadow:(int)_value { return _value; }\n- (int)multiple { int first = 1, _value = 2; return _value; }\n- (void)block { void (^block)(int) = ^(int _value) { (void)_value; }; }\n@end\n';

@@ -263,12 +263,12 @@ const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> 
   if (decodeReceiverChain(site.receiverChain)?.steps.at(-1)?.kind !== 'index') return;
   const module = scopes.moduleScopes.get(def.filePath);
   if (!module) return;
-  const owner = def.ownerId && scopes.defs.byId.get(def.ownerId);
+  const owner = def.ownerId ? scopes.defs.byId.get(def.ownerId) : undefined;
   const rejected = site.argumentTypes.some((actual, i) => {
     const expected = formals[i];
     if (!expected || !incompatibleLiteral(actual, expected)) return false;
     if (def.typeParameters?.some((p) => p.name === expected)) return false;
-    if (owner && owner.typeParameters?.some((p) => p.name === expected)) return false;
+    if (owner?.typeParameters?.some((p) => p.name === expected)) return false;
     return lookupNameClaim(module, expected, scopes, { purpose: 'type' }).status === 'absent';
   });
   return rejected ? 'inapplicable' : undefined;

@@ -200,6 +200,31 @@ describe('Kotlin custom source directories', () => {
 });
 
 describe('Kotlin package-star call priority', () => {
+  it('checks positional arity on a local function and keeps an unshadowed star on replay', async () => {
+    await assertCachedCalls(
+      {
+        'Call.kt': `package app
+import makers.*
+fun pick(a: Int, b: Int) = a + b
+fun outer(): Int {
+  fun pick(a: Int) = a
+  return pick(1, 2)
+}
+fun rejected() {
+  fun only(n: Int) = n
+  only(1, 2)
+}
+fun fromStar() = remote(4)
+`,
+        'Factories.kt': 'package makers\nfun remote(n: Int) = n\n',
+      },
+      [
+        'Function:Call.kt:outer#0 -> Function:Call.kt:pick#2~Int,Int',
+        'Function:Call.kt:fromStar#0 -> Function:Factories.kt:remote#1~Int',
+      ],
+    );
+  }, 120_000);
+
   it('uses stars only after the nearer functions reject the call, including on replay', async () => {
     await assertCachedCalls(
       {
