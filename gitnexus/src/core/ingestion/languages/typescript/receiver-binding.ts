@@ -77,7 +77,6 @@ const CLASS_FIELD_FUNCTION_TYPES = new Set(['arrow_function', 'function_expressi
  * of the scope function nodes the scope query emits.
  */
 export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | null {
-  // Classify the function's role.
   // Object-literal method: `this` is the literal, which a variable declarator
   // names — type it under that name so `this.m()` resolves to `m` on the same
   // literal instead of falling through to field-based dispatch.
@@ -86,6 +85,7 @@ export function synthesizeTsReceiverBinding(fnNode: SyntaxNode): CaptureMatch | 
     return buildThisBinding(fnNode.childForFieldName('body') ?? fnNode, literalName);
   }
 
+  // Classify the function's role.
   const role = classifyFunctionRole(fnNode);
   if (role === null) return null;
 
