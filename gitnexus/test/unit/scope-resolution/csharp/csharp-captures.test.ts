@@ -411,6 +411,10 @@ it.each([
   ['this.Call((-200));', { type: 'int', integer: '-200' }],
   ['this.Call(-(200));', { type: 'int', integer: '-200' }],
   ['this.Call(-0xC8);', { type: 'int', integer: '-200' }],
+  // Direct MinValue spelling is int; parenthesized operand must stay uint→long.
+  ['this.Call(-2147483648);', { type: 'int', integer: '-2147483648' }],
+  ['this.Call(-(2147483648));', { type: 'long', integer: '-2147483648' }],
+  ['this.Call((-2147483648));', { type: 'int', integer: '-2147483648' }],
 ])('records integer argument %s for constant-range ranking (#4465)', (code, expected) => {
   emitCsharpScopeCaptures(wrap(code), 'C.cs');
   const recorded = Object.values(collectExtensionFacts('C.cs')?.calls ?? {});

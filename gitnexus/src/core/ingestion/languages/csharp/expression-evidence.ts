@@ -118,9 +118,12 @@ function unwrapParentheses(node: SyntaxNode | null | undefined): SyntaxNode | un
 
 function negativeInteger(expr: SyntaxNode): ExpressionEvidence | undefined {
   if (expr.firstChild?.type !== '-') return undefined;
-  const operand = unwrapParentheses(expr.lastNamedChild);
+  const rawOperand = expr.lastNamedChild;
+  const operand = unwrapParentheses(rawOperand);
   if (operand?.type !== 'integer_literal') return undefined;
-  const { type, constantValue } = integerLiteralType(operand.text, '-');
+  const { type, constantValue } = integerLiteralType(operand.text, '-', {
+    directNegation: rawOperand?.type === 'integer_literal',
+  });
   return constantValue === undefined ? undefined : { type, integer: constantValue };
 }
 
@@ -128,7 +131,8 @@ function negativeInteger(expr: SyntaxNode): ExpressionEvidence | undefined {
  * Constant integer text for call-argument ranking. Accepts a bare literal,
  * unary `+`/`-` on a literal, and either form wrapped in parentheses
  * (`(-200)`, `-(200)`, `(+5)`), so out-of-range checks see the same value
- * Roslyn does for implicit constant conversions.
+ * Roslyn does for implicit constant conversions. Parenthesized MinValue
+ * forms (`-(2147483648)`) keep ordinary unary-minus typing (uint → long).
  */
 export function integerArgumentConstant(
   expr: SyntaxNode | undefined,
@@ -142,9 +146,12 @@ export function integerArgumentConstant(
   if (node.type !== 'prefix_unary_expression') return undefined;
   const sign = node.firstChild?.type;
   if (sign !== '-' && sign !== '+') return undefined;
-  const operand = unwrapParentheses(node.lastNamedChild);
+  const rawOperand = node.lastNamedChild;
+  const operand = unwrapParentheses(rawOperand);
   if (operand?.type !== 'integer_literal') return undefined;
-  const { type, constantValue } = integerLiteralType(operand.text, sign);
+  const { type, constantValue } = integerLiteralType(operand.text, sign, {
+    directNegation: sign === '-' && rawOperand?.type === 'integer_literal',
+  });
   return constantValue === undefined || !type ? undefined : { type, integer: constantValue };
 }
 
