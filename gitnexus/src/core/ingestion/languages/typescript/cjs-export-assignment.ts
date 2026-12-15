@@ -262,19 +262,21 @@ function isExportsObject(node: SyntaxNode | null): boolean {
   return isCompilerPropertyKey(key) && literalMethodName(key) === 'exports';
 }
 
+/** The binder recognizes writes to `module.exports` or a literal property on an exports object. */
+function isCompilerCommonJsExportAssignment(node: SyntaxNode): boolean {
+  const left = node.childForFieldName('left');
+  if (left?.type !== 'member_expression' && left?.type !== 'subscript_expression') return false;
+  if (
+    left.type === 'subscript_expression' &&
+    !isCompilerPropertyKey(left.childForFieldName('index'))
+  )
+    return false;
+  return isExportsObject(left) || isExportsObject(left.childForFieldName('object'));
+}
+
 /** Is `node` one of the forms TypeScript's binder reads as CommonJS export or import? */
 function isCompilerCommonJsIndicator(node: SyntaxNode): boolean {
-  if (node.type === 'assignment_expression') {
-    // `exports.x = v`, `exports['x'] = v`, `module.exports = v`, `module.exports.x = v`
-    const left = node.childForFieldName('left');
-    if (left?.type !== 'member_expression' && left?.type !== 'subscript_expression') return false;
-    if (
-      left.type === 'subscript_expression' &&
-      !isCompilerPropertyKey(left.childForFieldName('index'))
-    )
-      return false;
-    return isExportsObject(left) || isExportsObject(left.childForFieldName('object'));
-  }
+  if (node.type === 'assignment_expression') return isCompilerCommonJsExportAssignment(node);
   if (node.type !== 'call_expression') return false;
   const callee = node.childForFieldName('function');
   const requireCall =
