@@ -161,11 +161,9 @@ function claimedIndexType(
   if (claim.status === 'resolved' && claim.bindings.length === 1) return claim.bindings[0].def;
 }
 
-// A declaration of class int rules out the SDK type. An unknown name
-// carries no such evidence and may still denote an integer alias.
-const shadowedInt = Symbol('shadowed int');
-
-function indexAliasTarget(via: IndexRoute, name: string): string | typeof shadowedInt | undefined {
+// A concrete class cannot implement the SDK's final int. An unknown name
+// may still denote an integer alias, so keep it distinct from a known mismatch.
+function indexAliasTarget(via: IndexRoute, name: string): string | false | undefined {
   const context = via.declarationContext;
   const binding = context?.operandBinding;
   if (!context || !binding) return;
@@ -181,9 +179,8 @@ function indexAliasTarget(via: IndexRoute, name: string): string | typeof shadow
     const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
     const def = claimedIndexType(claim, root, member, scopes);
     if (typeof def === 'string') return def;
-    if (def?.type === 'Class' && !def.declaredType && (member ?? root) === 'int')
-      return shadowedInt;
-    // Dart also exposes an extension type's explicit integer interface.
+    // Extension types share the Class label and expose their integer interface.
+    if (def?.type === 'Class' && !def.declaredType) return false;
     if (def?.type !== 'TypeAlias' && def?.type !== 'Class') return;
     if (!def.declaredType || seen.has(def.nodeId)) return;
     seen.add(def.nodeId);
@@ -204,7 +201,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
   const target = indexAliasTarget(via, name);
-  if (target === shadowedInt) return true;
+  if (target === false) return true;
   if (target === 'int') return false;
   return (
     listType.test(type) ||
@@ -272,8 +269,11 @@ function listElement(
     // until the actual subscript can supply its own guard.
     return element.endsWith('?') ? element : element + '?';
   }
-  if (via.selectedMember && guards?.element) return element.replace(/\?$/, '');
-  return element;
+  if (!via.selectedMember) return element;
+  // Resolve the member on the declaration (Box for Box<String>). Earlier
+  // subscripts still need all type arguments to compute the next element.
+  const owner = element.split('<', 1)[0].replace(/\?$/, '');
+  return element.endsWith('?') && !guards?.element ? owner + '?' : owner;
 }
 
 function bindingType(captures: CaptureMatch, text: string): string {

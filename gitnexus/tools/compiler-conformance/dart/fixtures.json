@@ -8,13 +8,13 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 46,
-    "edges": 43
+    "sites": 52,
+    "edges": 49
   },
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 36,
+    "sites": 42,
     "edges": 0,
     "diagnostics": [
       "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
@@ -33,6 +33,12 @@
       "app.dart:60:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:64:10 USE_OF_VOID_RESULT",
       "app.dart:69:10 USE_OF_VOID_RESULT",
+      "arguments.dart:8:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "arguments.dart:12:19 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "arguments.dart:16:19 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "arguments.dart:20:22 EXTRA_POSITIONAL_ARGUMENTS",
+      "arguments.dart:24:19 NOT_ENOUGH_POSITIONAL_ARGUMENTS",
+      "arguments.dart:28:22 UNDEFINED_NAMED_PARAMETER",
       "callbacks.dart:7:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:16:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",

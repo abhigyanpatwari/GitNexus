@@ -147,12 +147,14 @@ const DART_SCOPE_QUERY = `
 ; ── Declarations — methods (inside class/mixin/extension bodies) ─────────────
 (method_signature
   (function_signature
-    name: (identifier) @declaration.name)) @declaration.method
+    name: (identifier) @declaration.name
+    (type_parameters)? @declaration.type-parameters)) @declaration.method
 
 ; ── Declarations — abstract methods (bodyless) ───────────────────────────────
 (declaration
   (function_signature
-    name: (identifier) @declaration.name)) @declaration.method
+    name: (identifier) @declaration.name
+    (type_parameters)? @declaration.type-parameters)) @declaration.method
 
 ; ── Declarations — constructors ──────────────────────────────────────────────
 (constructor_signature

@@ -1398,10 +1398,13 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
   const interfaces = extension.childForFieldName('interfaces');
   if (!interfaces) return;
   for (const name of interfaces.namedChildren) {
-    if (name.type !== 'type_identifier' || name.text !== 'int') continue;
+    if (name.type !== 'type_identifier' || name.nextSibling?.type === '.') continue;
     const prefix = name.previousSibling?.type === '.' ? name.previousNamedSibling : null;
-    const spelling = prefix ? prefix.text + '.int' : 'int';
-    if (isDartIntegerSpelling(name, spelling))
+    const spelling = prefix ? prefix.text + '.' + name.text : name.text;
+    // A single interface can be a typedef for int. Resolve its spelling
+    // in the declaration's library, just like an alias used directly as a key.
+    const single = interfaces.namedChildCount === (prefix ? 2 : 1);
+    if (single || isDartIntegerSpelling(name, spelling))
       return syntheticCapture('@declaration.field-type', name, spelling);
   }
 }
@@ -1559,22 +1562,41 @@ function hasAssertedKey(index: SyntaxNode): boolean {
 function dartIndexOperand(index: SyntaxNode): IndexOperand | undefined {
   if (index.namedChildCount !== 1 && !hasAssertedKey(index)) return;
   const key = index.namedChild(0);
-  switch (key?.type) {
-    case 'identifier':
-      return { kind: 'binding', value: key.text };
+  if (key?.type === 'identifier') return { kind: 'binding', value: key.text };
+  const value = dartLiteralType(key);
+  return value && { kind: 'literal', value };
+}
+
+function dartLiteralType(node: SyntaxNode | null) {
+  switch (node?.type) {
     case 'decimal_integer_literal':
     case 'hex_integer_literal':
-      return { kind: 'literal', value: 'int' };
+      return 'int';
     case 'string_literal':
-      return { kind: 'literal', value: 'String' };
+      return 'String';
     case 'decimal_floating_point_literal':
-      return { kind: 'literal', value: 'double' };
+      return 'double';
     case 'true':
     case 'false':
-      return { kind: 'literal', value: 'bool' };
+      return 'bool';
     case 'null_literal':
-      return { kind: 'literal', value: 'Null' };
+      return 'Null';
   }
+}
+
+/** Preserve positional alignment. A named argument needs its label to select a formal. */
+function indexedArgumentTypes(part: SyntaxNode, name: SyntaxNode): Capture | undefined {
+  const args = findChild(part, 'arguments');
+  if (!args) return;
+  const types = args.namedChildren
+    .filter((arg) => arg.type === 'argument' || arg.type === 'named_argument')
+    .map((arg) =>
+      arg.type === 'argument' && arg.namedChildCount === 1
+        ? (dartLiteralType(arg.firstNamedChild) ?? '')
+        : '',
+    );
+  if (types.some(Boolean))
+    return syntheticCapture('@reference.parameter-types', name, JSON.stringify(types));
 }
 
 // A null assertion preserves the owner. Never shorten an unsupported
@@ -1788,10 +1810,12 @@ function emitSelectorReference(
         const receiver =
           computeReceiverText(prev, links, undefined, nameId) ?? parenthesizedReceiver(prev, links);
         const receiverText = receiver?.text ?? null;
+        let argumentTypes: Capture | undefined;
         if (
           receiver?.chain &&
           decodeReceiverChain(receiver.chain)?.steps.at(-1)?.kind === 'index'
         ) {
+          argumentTypes = indexedArgumentTypes(inner, nameId);
           recordIndexGuards(
             nameId,
             prev,
@@ -1803,6 +1827,7 @@ function emitSelectorReference(
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),
           '@reference.name': nodeToCapture('@reference.name', nameId),
           '@reference.arity': syntheticCapture('@reference.arity', nameId, String(arity)),
+          ...(argumentTypes && { '@reference.parameter-types': argumentTypes }),
           ...(receiverText !== null
             ? { '@reference.receiver': syntheticCapture('@reference.receiver', prev, receiverText) }
             : {}),

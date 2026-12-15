@@ -33,7 +33,8 @@ function analyze(cwd, { root, files, names }) {
       accepted.push(call);
       continue;
     }
-    const error = indexError ? file + ':' + indexError : file + ':' + start + ' UNDEFINED_METHOD';
+    const diagnostic = indexError ?? call.argumentError ?? start + ' UNDEFINED_METHOD';
+    const error = file + ':' + diagnostic;
     assert.ok(
       errors.has(error) || errors.has(unchecked),
       'No matching diagnostic for ' + name + ' at ' + error,

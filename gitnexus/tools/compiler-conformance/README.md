@@ -146,7 +146,7 @@ In `schedule(1) {}`, both overloads expect the same `() -> Unit` callback, so th
 
 Install the [Dart SDK](https://dart.dev/get-dart/archive) and put `dart` on `PATH`. The runner copies the [reporter](dart/report.dart) and its package lock to a temporary directory, then runs `dart pub get --enforce-lockfile`. The first run needs access to pub.dev or a populated package cache. Each [project](dart/fixtures.json) uses self-contained libraries. The analyzer supplies the declaration behind each instantiated member. The comparison uses the invoked name's span, matching the provider's reference sites. Rejected invocations require a matching diagnostic code and location.
 
-The analyzer can still identify a method after rejecting the preceding list index. The reporter checks for an argument error on that exact index expression. An asserted `int?` key is valid. A `String?` key with the same assertion and a `Future<int>` key both fail.
+The analyzer can still identify a method after rejecting the preceding list index or the [call arguments](../../test/fixtures/compiler-conformance/dart-rejected/arguments.dart). The reporter matches diagnostics to the index, argument, label or missing argument location for that invocation. An asserted `int?` key is valid. A `String?` key with the same assertion and a `Future<int>` key both fail.
 
 The analyzer [rejects a callback](../../test/fixtures/compiler-conformance/dart-rejected/callbacks.dart) as an index even when the callback returns an integer. In [list_alias.dart](../../test/fixtures/compiler-conformance/dart-receivers/list_alias.dart), the local alias `List<T>` means `int` for every `T`, including `int Function()`. That key is valid.
 

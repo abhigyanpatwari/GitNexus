@@ -107,12 +107,42 @@ class Calls extends RecursiveAstVisitor<void> {
     return null;
   }
 
+  // An error in a nested expression does not by itself reject the outer call.
+  // Match the analyzer's span for this argument, label or missing argument.
+  String? invalidArgument(MethodInvocation call) {
+    final list = call.argumentList;
+    for (final diagnostic in unit.diagnostics) {
+      final code = diagnostic.diagnosticCode.name;
+      final offset = diagnostic.offset;
+      final invalid = switch (code) {
+        'NOT_ENOUGH_POSITIONAL_ARGUMENTS' =>
+          offset == list.rightParenthesis.offset,
+        'MISSING_REQUIRED_ARGUMENT' => offset == call.methodName.offset,
+        'UNDEFINED_NAMED_PARAMETER' => list.arguments.any(
+          (arg) => arg is NamedExpression && arg.name.offset == offset,
+        ),
+        'ARGUMENT_TYPE_NOT_ASSIGNABLE' ||
+        'USE_OF_VOID_RESULT' ||
+        'EXTRA_POSITIONAL_ARGUMENTS' => list.arguments.any((arg) {
+          final value = arg is NamedExpression ? arg.expression : arg;
+          return value.offset == offset && value.length == diagnostic.length;
+        }),
+        _ => false,
+      };
+      if (invalid) return '${position(offset)} $code';
+    }
+    return null;
+  }
+
   @override
   void visitMethodInvocation(MethodInvocation node) {
     final method = node.methodName;
     if (report.names.contains(method.name)) {
       final indexError = invalidIndex(node.realTarget);
-      final target = indexError == null ? method.element : null;
+      final argumentError = invalidArgument(node);
+      final target = indexError == null && argumentError == null
+          ? method.element
+          : null;
       report.calls.add({
         'file': file,
         'name': method.name,
@@ -120,6 +150,7 @@ class Calls extends RecursiveAstVisitor<void> {
         'end': position(method.end),
         'from': caller,
         if (indexError != null) 'indexError': indexError,
+        if (argumentError != null) 'argumentError': argumentError,
         'id': target == null ? null : report.id(target),
       });
     }

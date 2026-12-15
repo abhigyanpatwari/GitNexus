@@ -234,6 +234,46 @@ function bindIndexedCalls(files: readonly ParsedFile[]) {
   }
 }
 
+// Dart gives integer literals a double context. Other primitive mismatches
+// are conclusive only for SDK types in the method's declaring library.
+function incompatibleLiteral(actual: string, formal: string): boolean {
+  if (!actual || actual === 'Null' || actual === formal) return false;
+  switch (formal) {
+    case 'num':
+      return actual !== 'int' && actual !== 'double';
+    case 'double':
+      return actual !== 'int';
+    case 'int':
+    case 'bool':
+    case 'String':
+      return true;
+    default:
+      return false;
+  }
+}
+
+const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> = (
+  def,
+  site,
+  _callerFile,
+  scopes,
+) => {
+  const formals = def.parameterTypes;
+  if (!site.argumentTypes || !formals || !site.receiverChain) return;
+  if (decodeReceiverChain(site.receiverChain)?.steps.at(-1)?.kind !== 'index') return;
+  const module = scopes.moduleScopes.get(def.filePath);
+  if (!module) return;
+  const owner = def.ownerId && scopes.defs.byId.get(def.ownerId);
+  const rejected = site.argumentTypes.some((actual, i) => {
+    const expected = formals[i];
+    if (!expected || !incompatibleLiteral(actual, expected)) return false;
+    if (def.typeParameters?.some((p) => p.name === expected)) return false;
+    if (owner && owner.typeParameters?.some((p) => p.name === expected)) return false;
+    return lookupNameClaim(module, expected, scopes, { purpose: 'type' }).status === 'absent';
+  });
+  return rejected ? 'inapplicable' : undefined;
+};
+
 export const dartScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: (_owner, _formal, actual) => {
     const nominal = dartNominalType(actual);
@@ -282,6 +322,7 @@ export const dartScopeResolver: ScopeResolver = {
 
   // Adapter: dartArityCompatibility uses (def, callsite); contract is (callsite, def).
   arityCompatibility: (callsite, def) => dartArityCompatibility(def, callsite),
+  invocationRejection: rejectIndexedArguments,
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildDartMro(graph, parsedFiles, nodeLookup),
 

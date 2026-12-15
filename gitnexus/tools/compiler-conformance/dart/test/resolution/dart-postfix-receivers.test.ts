@@ -616,6 +616,67 @@ void rejected(List<User> users, Invalid key) { users[key].save(); }
   );
 }, 120_000);
 
+it('checks the list index and the selected method arguments independently on replay', async () => {
+  const root = new URL('../../../../../test/fixtures/compiler-conformance/', import.meta.url);
+  await assertCachedCalls(
+    {
+      'arguments.dart': readFileSync(new URL('dart-receivers/arguments.dart', root), 'utf8'),
+      'formal_alias.dart': readFileSync(new URL('dart-receivers/formal_alias.dart', root), 'utf8'),
+      'invalid.dart': readFileSync(new URL('dart-rejected/arguments.dart', root), 'utf8'),
+      'shadow.dart': `
+import 'arguments.dart' as keys;
+class Box<int> { void save(int value) {} }
+class Generic { void save<int>(int value) {} }
+class Counted<T> { void save(int value) {} }
+extension type Offset(int value) implements keys.IntegerKey {}
+class Identifier {}
+extension type TokenId(Identifier value) implements Identifier {}
+void offset(List<Generic> items, Offset key) { items[key].save(1); }
+void token(List<Generic> items, TokenId key) { items[key].save(1); }
+void owner(List<Box<String>> items) { items[0].save('ok'); }
+void method(List<Generic> items) { items[0].save('ok'); }
+void unchecked(List<Box<String>?> items) { items[0].save('bad'); }
+void checked(List<Box<String>?> items) { items[0]?.save('ok'); }
+void concrete(List<Counted<String>> items) { items[0].save('bad'); }
+`,
+    },
+    [
+      'Function:arguments.dart:numberValue -> Method:arguments.dart:Total.save#1',
+      'Function:arguments.dart:textValue -> Method:arguments.dart:Caption.save#1',
+      'Function:arguments.dart:doubleContext -> Method:arguments.dart:Ratio.save#1',
+      'Function:arguments.dart:generalType -> Method:arguments.dart:Payload.save#1',
+      'Function:arguments.dart:implementedAlias -> Method:arguments.dart:Total.save#1',
+      'Function:formal_alias.dart:aliasArgument -> Method:formal_alias.dart:Tag.save#1',
+      'Function:shadow.dart:owner -> Method:shadow.dart:Box.save#1',
+      'Function:shadow.dart:checked -> Method:shadow.dart:Box.save#1',
+      'Function:shadow.dart:method -> Method:shadow.dart:Generic.save#1',
+      'Function:shadow.dart:offset -> Method:shadow.dart:Generic.save#1',
+    ],
+  );
+}, 120_000);
+
+it('checks literal arguments by position and keeps unknown arguments on indexed calls', async () => {
+  await assertCachedCalls(
+    {
+      'mixed.dart': `
+class Log {
+  void save(num id, String label, bool ready, double ratio) {}
+}
+void allowed(List<Log> xs, String s) { xs[0].save(1.5, s, true, 2); }
+void mixed(List<Log> xs) { xs[0].save(1, 'x', false, 0.5); }
+void badNumber(List<Log> xs) { xs[0].save('one', 'x', true, 2); }
+void badLabel(List<Log> xs, int n) { xs[0].save(n, 2, true, 0.5); }
+void badFlag(List<Log> xs) { xs[0].save(1, 'x', 1, 0.5); }
+void badRatio(List<Log> xs) { xs[0].save(1, 'x', true, 'two'); }
+`,
+    },
+    [
+      'Function:mixed.dart:allowed -> Method:mixed.dart:Log.save#4',
+      'Function:mixed.dart:mixed -> Method:mixed.dart:Log.save#4',
+    ],
+  );
+}, 120_000);
+
 it('rejects function keys on replay without rejecting an integer alias with a callback type argument', async () => {
   const callbacks = new URL(
     '../../../../../test/fixtures/compiler-conformance/dart-rejected/callbacks.dart',
