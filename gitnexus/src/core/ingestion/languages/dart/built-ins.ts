@@ -34,6 +34,9 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
   'listen',
 ]);
 
+/** Keep the optional library prefix until the index step can check its import. */
+export const listType = /^(?:([$_\p{ID_Start}][$\p{ID_Continue}]*)\.)?List</u;
+
 const nonIntegerIndexTypes = new Set([
   'String',
   'num',

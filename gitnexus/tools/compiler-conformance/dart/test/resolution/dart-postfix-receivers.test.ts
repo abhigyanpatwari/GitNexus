@@ -49,6 +49,14 @@ void nullableIndex(List<User> users, int? key) { users[key].save(); }
 void nullableLocal(List<User> users, int? i) { int? key = i; users[key].save(); }
 void objectIndex(List<User> users, Object key) { users[key].save(); }
 void promoted(List<User> users, int? key) { if (key != null) users[key].save(); }
+void promotedNum(List<User> users, num key) { if (key is int) users[key].save(); }
+void promotedLocal(List<User> users, num i) { num key = i; if (key is int) users[key].save(); }
+void bounded(List<User> users, Object key) { if (key is int && key >= 0) users[key].save(); }
+void nonInt(List<User> users, num key) { if (key is! int) users[key].save(); }
+void disjunct(List<User> users, num key, bool ok) { if (key is int || ok) users[key].save(); }
+void maybeInt(List<User> users, num? key) { if (key is int?) users[key].save(); }
+void afterIs(List<User> users, num key) { if (key is int) {} users[key].save(); }
+void replaced(List<User> users, num key) { if (key is int) { key = 1.5; users[key].save(); } }
 void localInGuard(List<User> users, int? key) {
   if (key != null) { final size = users.length; users[key].save(); print(size); }
 }
@@ -133,6 +141,9 @@ describe('Dart typed postfix receivers', () => {
     'aliasedIndex',
     'assertedIndex',
     'promoted',
+    'promotedNum',
+    'promotedLocal',
+    'bounded',
     'localInGuard',
     'unrelated',
     'checkedLocal',
@@ -171,6 +182,11 @@ describe('Dart typed postfix receivers', () => {
     'badNull',
     'wrongType',
     'numericIndex',
+    'nonInt',
+    'disjunct',
+    'maybeInt',
+    'afterIs',
+    'replaced',
     'nullableIndex',
     'nullableLocal',
     'objectIndex',
@@ -236,8 +252,8 @@ describe('Dart typed postfix receivers', () => {
 
 describe('a prefixed Dart List', () => {
   it('preserves a nullable container and a qualified element when normalizing', () => {
-    expect(normalizeDartType('core.List<User>?')).toBe('List<User>?');
-    expect(normalizeDartType('core.List<data.User?>?')).toBe('List<data.User?>?');
+    expect(normalizeDartType('core.List<User>?')).toBe('core.List<User>?');
+    expect(normalizeDartType('core.List<data.User?>?')).toBe('core.List<data.User?>?');
   });
 
   const run = useFixture('dart-prefixed-list', {
@@ -444,4 +460,18 @@ describe('a local class named List', () => {
   it('never assumes the SDK index operation applies', () => {
     expect(getRelationships(run(), 'CALLS').filter((e) => e.target === 'save')).toEqual([]);
   });
+
+  it('keeps the SDK prefix through a cache replay beside a shadowing class', async () => {
+    await assertCachedCalls(
+      {
+        'types.dart': 'class User { void save() {} }',
+        'app.dart': `import 'dart:core' as sdk show List;
+import 'types.dart' as data;
+class List<T> {}
+void local(List<data.User> users) { users[0].save(); }
+void qualified(sdk.List<data.User> users) { users[0].save(); }`,
+      },
+      ['Function:app.dart:qualified -> Method:types.dart:User.save#0'],
+    );
+  }, 120_000);
 });

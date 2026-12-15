@@ -30,8 +30,8 @@
       "consume",
       "boxed"
     ],
-    "sites": 49,
-    "edges": 43
+    "sites": 58,
+    "edges": 52
   },
   {
     "project": "kotlin-rejected",

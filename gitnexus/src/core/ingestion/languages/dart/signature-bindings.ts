@@ -50,8 +50,7 @@ function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | u
     : declNode.namedChildren.find((node) => INNER_SIGNATURE_TYPES.has(node.type));
   const first = inner && findChild(inner, 'type_identifier');
   if (first?.text !== bare) return undefined;
-  // A prefixed type has two sibling identifiers. Strip the prefix only
-  // when that import exposes dart:core List.
+  // The prefix distinguishes an SDK List from a local class named List.
   const next = first.nextNamedSibling;
   const qualified = next?.type === 'type_identifier';
   if (qualified) {
@@ -60,6 +59,7 @@ function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | u
   const type = qualified ? next : first;
   const args = type.nextNamedSibling;
   if (args?.type !== 'type_arguments') return;
+  if (qualified) return bare + '.' + dartListSpelling(args);
   return type.text === 'List' ? dartListSpelling(args) : type.text + args.text;
 }
 
@@ -162,8 +162,10 @@ function exposesCoreName(part: SyntaxNode, name: string): boolean {
 }
 
 function parameterSpelling(owner: SyntaxNode, type: string, generic: string | null | undefined) {
-  if (type.includes('.') && importedIndexTypes(owner).has(type))
+  if (type.includes('.') && importedIndexTypes(owner).has(type)) {
+    if (generic && type.endsWith('.List')) return generic;
     return (generic ?? type).slice(type.indexOf('.') + 1);
+  }
   return generic && (type === 'List' || generic === type + '?') ? generic : type;
 }
 
@@ -176,7 +178,7 @@ export function dartQualifiedAnnotation(prefix: SyntaxNode, name: SyntaxNode): s
     next?.type === 'type_arguments' &&
     importsCoreList(prefix, prefix.text)
   )
-    return dartListSpelling(next);
+    return prefix.text + '.' + dartListSpelling(next);
   const bare = importedIndexTypes(prefix).has(type) ? name.text : type;
   return next?.type === 'nullable_type' ? bare + '?' : bare;
 }

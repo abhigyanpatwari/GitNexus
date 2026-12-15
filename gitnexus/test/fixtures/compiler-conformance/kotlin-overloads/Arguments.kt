@@ -64,3 +64,36 @@ fun reassignedNullable(input: Refined?) {
         Nullable.consume(value)
     }
 }
+
+fun compoundNullable(input: Refined?, ok: Boolean) {
+    if ((input != null) && ok) Nullable.consume(input) else Nullable.consume(input)
+}
+
+fun compoundType(input: Input, ok: Boolean) {
+    if (ok && input is Refined) select(input)
+    if (input is Refined || ok) select(input)
+}
+
+fun compoundExit(input: Input, ok: Boolean) {
+    if (input !is Refined || !ok) return
+    select(input)
+}
+
+fun checkedCast(input: Input) {
+    input as Refined
+    select(input)
+}
+
+fun safeCast(input: Input) {
+    val candidate = input as? Refined
+    select(input)
+    candidate?.toString()
+}
+
+fun branchCast(input: Input, ok: Boolean) {
+    if (ok) {
+        input as Refined
+        select(input)
+    }
+    select(input)
+}

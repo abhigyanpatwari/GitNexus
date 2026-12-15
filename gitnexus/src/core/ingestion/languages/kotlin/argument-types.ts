@@ -346,25 +346,62 @@ function argumentAtUse(
   return variableArgumentType(identifier, declared.slice(0, -1));
 }
 
-function castRange(test: SyntaxNode, scope: SyntaxNode): SmartCast {
-  const uncertain = { start: test.startIndex, end: scope.endIndex, type: '' };
-  const branch = test.parent;
-  if (branch?.type !== 'if_expression') return uncertain;
-  const bodies = branch.namedChildren.filter((c) => c.type === 'control_structure_body');
-  const [then, otherwise] = bodies;
-  if (!then) return uncertain;
+// A checked cast that completes in this block refines the operand. A safe
+// cast can yield null and leaves the operand's declared type in force.
+function checkedCast(test: SyntaxNode): SmartCast | undefined {
+  if (!test.children.some((child) => child.type === 'as')) return;
+  const statement = test.parent?.type === 'property_declaration' ? test.parent : test;
+  const block = statement.parent;
+  if (block?.type !== 'statements') return;
+  return {
+    start: statement.endIndex,
+    end: block.endIndex,
+    type: variableTypeSpelling(typeChild(test)),
+  };
+}
+
+function castRange(branch: SyntaxNode, negative: boolean, type?: string): SmartCast | undefined {
+  const [then, otherwise] = branch.namedChildren.filter((c) => c.type === 'control_structure_body');
+  const body = negative ? otherwise : then;
+  if (body) return { start: body.startIndex, end: body.endIndex, type };
+  // A direct negative guard leaves the rest of this block narrowed.
+  const block = branch.parent;
+  if (block?.type === 'statements' && then?.firstNamedChild?.type === 'jump_expression')
+    return { start: branch.endIndex, end: block.endIndex, type };
+}
+
+function conditionalCasts(test: SyntaxNode): SmartCast[] {
   const nullTest = test.type === 'equality_expression';
   const type = nullTest ? undefined : variableTypeSpelling(typeChild(test));
   const negative = nullTest
     ? test.children.some((c) => c.type === '==' || c.type === '===')
     : test.children.some((c) => c.type === '!');
-  const body = negative ? otherwise : then;
-  if (body) return { start: body.startIndex, end: body.endIndex, type };
-  // A direct negative guard leaves the rest of this block narrowed.
-  const block = branch.parent;
-  if (block?.type === 'statements' && then.firstNamedChild?.type === 'jump_expression')
-    return { start: branch.endIndex, end: block.endIndex, type };
-  return uncertain;
+  // Only a true conjunction or a false disjunction guarantees the test.
+  // The same fact holds on the right side of each short-circuit operator.
+  const operator = negative ? 'disjunction_expression' : 'conjunction_expression';
+  let parent = test.parent;
+  let end = test.endIndex;
+  while (parent?.type === 'parenthesized_expression' || parent?.type === operator) {
+    end = parent.endIndex;
+    parent = parent.parent;
+  }
+  const ranges: SmartCast[] = [];
+  if (parent?.type === 'if_expression') {
+    const range = castRange(parent, negative, type);
+    if (range) ranges.push(range);
+  }
+  if (end > test.endIndex) ranges.push({ start: test.endIndex, end, type });
+  return ranges;
+}
+
+function smartCastRanges(test: SyntaxNode, scope: SyntaxNode): readonly SmartCast[] {
+  if (test.type === 'when_expression') {
+    // The subject can have a different type in each entry.
+    return [{ start: test.startIndex, end: scope.endIndex, type: '' }];
+  }
+  if (test.type !== 'as_expression') return conditionalCasts(test);
+  const cast = checkedCast(test);
+  return cast ? [cast] : [];
 }
 
 // A nested test can narrow an outer variable, unless a declaration between
@@ -386,10 +423,11 @@ function recordSmartCast(
     writes.set(operand.text, test.endIndex);
     return;
   }
-  const range = castRange(test, scope);
   const end = writes.get(operand.text);
   const ranges = names.get(operand.text) ?? [];
-  ranges.push(end !== undefined && end < range.end ? { ...range, end } : range);
+  for (const range of smartCastRanges(test, scope)) {
+    ranges.push(end !== undefined && end < range.end ? { ...range, end } : range);
+  }
   names.set(operand.text, ranges);
 }
 

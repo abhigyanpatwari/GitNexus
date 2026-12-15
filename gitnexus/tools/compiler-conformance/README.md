@@ -134,6 +134,8 @@ The [overload fixture](../../test/fixtures/compiler-conformance/kotlin-overloads
 
 The fixtures also check overload selection before, inside and after an `is` check, writes to a narrowed local, nullable arguments, nested classes and extensions on `Any`. The graph tests cover named and spread arguments, trailing lambdas and wildcard imports.
 
+In [Arguments.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/Arguments.kt), a successful `input as Refined` makes the next `select(input)` choose `select(Refined)`. With `input as? Refined` the same call chooses `select(Input)`. The compound conditions check which branch guarantees a refinement and whether it survives an early return.
+
 For `internal` functions, the resolver infers a module boundary from conventional Kotlin and Java source sets or the nearest `src` directory. Without either, it groups files by top-level directory and lets root-level files share internal declarations with nested files. It follows the default Kotlin Multiplatform source-set hierarchy without evaluating Gradle scripts. Custom builds can use different boundaries. The sibling limit applies separately to types and functions, and every overload of a given function is admitted together.
 
 In `schedule(1) {}`, both overloads expect the same `() -> Unit` callback, so the integer literal decides the call. The provider checks the lambda's parameter count for simple `Unit` callbacks. Different callback signatures and explicitly typed lambda parameters stay unresolved when compatibility is uncertain. A generic parameter named `Int` supplies no evidence for the integer overload.
@@ -143,6 +145,8 @@ In `schedule(1) {}`, both overloads expect the same `() -> Unit` callback, so th
 Install the [Dart SDK](https://dart.dev/get-dart/archive) and put `dart` on `PATH`. The runner copies the [reporter](dart/report.dart) and its package lock to a temporary directory, then runs `dart pub get --enforce-lockfile`. The first run needs access to pub.dev or a populated package cache. Each [project](dart/fixtures.json) uses self-contained libraries. The analyzer supplies the declaration behind each instantiated member. The comparison uses the invoked name's span, matching the provider's reference sites. Rejected invocations require a matching diagnostic code and location.
 
 The analyzer can still identify a method after rejecting the preceding list index. The reporter checks for an argument error on that exact index expression. An asserted `int?` key is valid. A `String?` key with the same assertion and a `Future<int>` key both fail.
+
+In [guard.dart](../../test/fixtures/compiler-conformance/dart-receivers/guard.dart), `key is int` promotes a `num` or `Object` key inside the branch. In [shadow.dart](../../test/fixtures/compiler-conformance/dart-receivers/shadow.dart), a local class named `List` leaves the SDK's `sdk.List<User>` accessible through its import prefix.
 
 For `List<User?>`, both `users[0]!.save()` and `users[0]?.save()` can reach `User.save`. For `List<User?>?`, `users![0]!.save()` checks both the list and the element. To count a call as rejected, the reporter requires an `UNCHECKED_USE_OF_NULLABLE_VALUE` diagnostic at the unguarded subscript or method name.
 

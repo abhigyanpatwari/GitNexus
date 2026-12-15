@@ -55,7 +55,7 @@ import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { encodeMarker } from '../../utils/heritage-marker.js';
-import { DART_BUILT_INS, invalidDartListIndex } from './built-ins.js';
+import { DART_BUILT_INS, invalidDartListIndex, listType } from './built-ins.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -410,7 +410,7 @@ export function emitDartScopeCaptures(
         // Indexed calls read the selected declaration's result. A binding by
         // name alone would confuse a local function with an outer one.
         const type = cm['@type-binding.type']?.text;
-        if (cm['@type-binding.return'] && type?.startsWith('List<')) {
+        if (cm['@type-binding.return'] && type && listType.test(type)) {
           grouped['@declaration.return-type'] = syntheticCapture(
             '@declaration.return-type',
             declNode,
@@ -1130,7 +1130,53 @@ function dartParameterRedeclared(cm: CaptureMatch, scope: DartLexicalScope): boo
   return name !== undefined && (scope.declared.get(name) ?? 0) > 1;
 }
 
-/** Narrow a single, unwritten int? only inside its non-null branch.
+/** Only the conjuncts of a true condition are guaranteed in the then branch. */
+function* branchTests(test: SyntaxNode | null): Generator<SyntaxNode> {
+  if (!test) return;
+  if (test.type === 'logical_and_expression') {
+    yield* branchTests(test.firstNamedChild);
+    yield* branchTests(test.lastNamedChild);
+  } else if (test.type === 'parenthesized_expression') {
+    yield* branchTests(test.firstNamedChild);
+  } else {
+    yield test;
+  }
+}
+
+function testsForInteger(test: SyntaxNode): boolean {
+  const type = test.lastNamedChild;
+  if (type?.type !== 'type_test' || type.firstNamedChild?.text !== 'is') return false;
+  const first = type.namedChild(1);
+  if (first?.type !== 'type_identifier') return false;
+  if (type.namedChildCount === 2) return first.text === 'int';
+  const name = type.namedChild(2);
+  return (
+    type.namedChildCount === 3 &&
+    name?.type === 'type_identifier' &&
+    dartQualifiedAnnotation(first, name) === 'int'
+  );
+}
+
+function guardedInteger(test: SyntaxNode, owner: DartLexicalScope): SyntaxNode | undefined {
+  const key = test.firstNamedChild;
+  if (key?.type !== 'identifier') return;
+  if (test.type === 'type_test_expression') return testsForInteger(test) ? key : undefined;
+  // A null check alone is sufficient only on a known int?.
+  if (
+    test.type !== 'equality_expression' ||
+    test.namedChild(1)?.text !== '!=' ||
+    test.namedChild(2)?.type !== 'null_literal'
+  )
+    return;
+  if (owner.nullableIntegerLocals?.has(key.text)) return key;
+  const nullable = owner.parameterBindings.some(
+    (cm) =>
+      cm['@type-binding.name']?.text === key.text && cm['@type-binding.type']?.text === 'int?',
+  );
+  return nullable ? key : undefined;
+}
+
+/** Narrow a single, unwritten binding only inside the then branch.
  * dartBlockScopeCapture stops before the else, and nested declarations
  * still shadow this binding. */
 function emitGuardedIntegerBindings(
@@ -1140,30 +1186,29 @@ function emitGuardedIntegerBindings(
 ): void {
   for (const { anchor, parent, names } of scopes.values()) {
     if (!parent || anchor.type !== 'if_statement') continue;
-    const test = anchor.firstNamedChild;
-    // The Dart grammar makes != a named equality_operator between the operands.
-    if (test?.type !== 'equality_expression' || test.namedChild(1)?.text !== '!=') continue;
-    const key = test.namedChild(0);
-    if (key?.type !== 'identifier' || test.namedChild(2)?.type !== 'null_literal') continue;
     const owner = scopes.get(parent);
-    const name = key.text;
-    if (names.has(name) || owner?.declared.get(name) !== 1 || writes.get(parent)?.has(name))
-      continue;
-    const nullable =
-      owner.nullableIntegerLocals?.has(name) ||
-      owner.parameterBindings.some(
-        (cm) =>
-          cm['@type-binding.name']?.text === name && cm['@type-binding.type']?.text === 'int?',
-      );
-    if (!nullable) continue;
-    out.push(
-      { '@scope.block': dartBlockScopeCapture(anchor) },
-      {
+    if (!owner) continue;
+    const promoted = new Map<string, SyntaxNode>();
+    for (const test of branchTests(anchor.firstNamedChild)) {
+      const key = guardedInteger(test, owner);
+      if (
+        !key ||
+        names.has(key.text) ||
+        owner.declared.get(key.text) !== 1 ||
+        writes.get(parent)?.has(key.text)
+      )
+        continue;
+      promoted.set(key.text, key);
+    }
+    if (!promoted.size) continue;
+    out.push({ '@scope.block': dartBlockScopeCapture(anchor) });
+    for (const key of promoted.values()) {
+      out.push({
         '@type-binding.annotation': nodeToCapture('@type-binding.annotation', key),
         '@type-binding.name': nodeToCapture('@type-binding.name', key),
         '@type-binding.type': syntheticCapture('@type-binding.type', key, 'int'),
-      },
-    );
+      });
+    }
   }
 }
 
@@ -1321,25 +1366,29 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
   }
 }
 
-/** The type annotation before a field or local's name. */
-function extractFieldType(declNode: SyntaxNode): string | null {
+/** Stop at the declared name so an initializer cannot supply the annotation. */
+function fieldTypeNode(declNode: SyntaxNode): SyntaxNode | null {
   if (declNode.firstNamedChild?.type === 'inferred_type') return null;
   for (let i = 0; i < declNode.namedChildCount; i++) {
-    const c = declNode.namedChild(i);
-    if (c?.type === 'identifier') return null;
-    if (c?.type === 'type_identifier' || c?.type === 'nullable_type') {
-      const next = c.nextNamedSibling;
-      if (next?.type === 'type_identifier') return dartQualifiedAnnotation(c, next);
-      if (c.text === 'List' && next?.type === 'type_arguments') return dartListSpelling(next);
-      if (
-        next?.type === 'nullable_type' &&
-        (c.text === 'int' || declNode.type === 'initialized_variable_definition')
-      )
-        return c.text + '?';
-      return c.text.replace(/\?+$/, '');
-    }
+    const child = declNode.namedChild(i);
+    if (child?.type === 'identifier') return null;
+    if (child?.type === 'type_identifier' || child?.type === 'nullable_type') return child;
   }
   return null;
+}
+
+function extractFieldType(declNode: SyntaxNode): string | null {
+  const type = fieldTypeNode(declNode);
+  if (!type) return null;
+  const next = type.nextNamedSibling;
+  if (next?.type === 'type_identifier') return dartQualifiedAnnotation(type, next);
+  if (type.text === 'List' && next?.type === 'type_arguments') return dartListSpelling(next);
+  if (
+    next?.type === 'nullable_type' &&
+    (type.text === 'int' || declNode.type === 'initialized_variable_definition')
+  )
+    return type.text + '?';
+  return type.text.replace(/\?$/, '');
 }
 
 // ─── References: calls + member reads (postfix chains) ──────────────────────

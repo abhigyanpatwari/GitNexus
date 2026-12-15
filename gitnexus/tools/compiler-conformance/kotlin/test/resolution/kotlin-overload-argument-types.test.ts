@@ -156,6 +156,35 @@ fun callNullable(log: LogA?) = Nullable.n(log)
 fun callNonNull(log: LogA?) {
     if (log != null) Nullable.n(log)
 }
+fun callCompound(log: LogA?, ok: Boolean) {
+    if ((log != null) && ok) Nullable.n(log)
+}
+fun callDisjunction(log: LogA?, ok: Boolean) {
+    if (log != null || ok) Nullable.n(log)
+}
+fun callCompoundExit(b: Base, ok: Boolean) {
+    if (!ok || b !is LogA) return
+    Smart.s(b)
+}
+fun callAfterCast(b: Base) {
+    b as LogA
+    Smart.s(b)
+}
+fun callAfterSafeCast(b: Base) {
+    val candidate = b as? LogA
+    Smart.s(b)
+    candidate?.toString()
+}
+fun callAfterBranchCast(b: Base, ok: Boolean) {
+    if (ok) { b as LogA }
+    Smart.s(b)
+}
+fun callAfterCastWrite(b: Base) {
+    var value: Base = b
+    value as LogA
+    value = Base()
+    Smart.s(value)
+}
 fun callCleared(log: LogA?) {
     var value: LogA? = log
     if (value != null) {
@@ -281,6 +310,13 @@ const ROWS: readonly Row[] = [
   { source: 'callVararg', member: 'size', targets: [] },
   { source: 'callNullable', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~Any?'] },
   { source: 'callNonNull', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~LogA'] },
+  { source: 'callCompound', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~LogA'] },
+  { source: 'callDisjunction', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~Any?'] },
+  { source: 'callCompoundExit', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
+  { source: 'callAfterCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
+  { source: 'callAfterSafeCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  { source: 'callAfterBranchCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
+  { source: 'callAfterCastWrite', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callCleared', member: 'n', targets: ['Method:Targets.kt:Nullable.n#1~Any?'] },
   { source: 'callReassigned', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   {

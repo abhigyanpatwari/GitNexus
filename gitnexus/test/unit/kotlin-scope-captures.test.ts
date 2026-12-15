@@ -438,12 +438,24 @@ describe('Kotlin arguments for overload selection', () => {
     expect(argumentTypes(source)).toEqual([['kotlin.Int'], ['Exception'], [''], ['kotlin.Int']]);
   });
 
-  it.each(['when (x) { is Item -> pick(x) }', 'val item = x as Item; pick(x)'])(
-    'keeps the argument unknown after a type test or cast in %s',
-    (body) => {
-      expect(argumentTypes(`fun test(x: Base) { ${body} }`)).toEqual([['']]);
-    },
-  );
+  it('leaves the subject of a when type test opaque', () => {
+    expect(argumentTypes('fun test(x: Base) { when (x) { is Item -> pick(x) } }')).toEqual([['']]);
+  });
+
+  it.each([
+    ['as', 'Item'],
+    ['as?', 'Base'],
+  ])('uses the type guaranteed after an assigned %s cast', (operator, expected) => {
+    const body = `val item = x ${operator} Item; pick(x)`;
+    expect(argumentTypes(`fun test(x: Base) { ${body} }`)).toEqual([[expected]]);
+  });
+
+  it.each([
+    'if (x is Item && pick(x) == "item") pick(x)',
+    'if (x !is Item || pick(x) != "item") return; pick(x)',
+  ])('narrows the right operand and the guarded call in %s', (body) => {
+    expect(argumentTypes(`fun test(x: Base) { ${body} }`)).toEqual([['Item'], ['Item']]);
+  });
 
   it('keeps nullability and scopes a positive smart cast to its branch', () => {
     const source = `fun test(x: Base, xs: Array<Base>, y: Base?) {

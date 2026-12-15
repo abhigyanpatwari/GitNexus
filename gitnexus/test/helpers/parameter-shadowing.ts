@@ -22,16 +22,13 @@ import { compareCodeUnits } from '../../tools/compiler-conformance/compare.mjs';
 import { getRelationships } from './resolution-graph.js';
 import type { ResolutionTests } from './resolution-matrix.js';
 
-interface Row {
+type Row = {
   readonly name: string;
   /** Exact node id of the function holding the calls. */
   readonly callerId: string;
   /** Every distinct CALLS target id, sorted. */
   readonly targets: readonly string[];
-  readonly status: 'resolves' | 'known-gap';
-  /** Why a `known-gap` row does not resolve yet. */
-  readonly reason?: string;
-}
+} & ({ readonly status: 'resolves' } | { readonly status: 'known-gap'; readonly reason: string });
 
 export interface LanguageCase {
   readonly language: `${SupportedLanguages}`;

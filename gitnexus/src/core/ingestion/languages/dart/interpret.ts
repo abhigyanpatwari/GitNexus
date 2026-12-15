@@ -22,7 +22,7 @@ import type {
   SourcePosition,
 } from 'gitnexus-shared';
 import { dartNominalType } from './nullable-heritage.js';
-import { invalidDartListIndex } from './built-ins.js';
+import { invalidDartListIndex, listType } from './built-ins.js';
 import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -97,11 +97,10 @@ export function normalizeDartType(text: string): string {
   let s = text.trim();
   // Keep the element type for the index step only. A dynamic or void
   // element gives the resolver no usable type fact at this binding.
-  if (/^(?:[$_\p{ID_Start}][$\p{ID_Continue}]*\.)?List</u.test(s)) {
-    // Drop only the container prefix. A dot inside the arguments belongs
-    // to the element, and the final '?' still belongs to the container.
-    const list = dartNominalType(s.slice(s.indexOf('List<')));
-    return list && !/^List<(?:void|dynamic)\??>\??$/.test(list) ? list : 'List';
+  if (listType.test(s)) {
+    const list = dartNominalType(s);
+    if (!list || /<(?:void|dynamic)\??>\??$/.test(list)) return 'List';
+    return list;
   }
   s = s.replace(/\?$/, '');
   // Unwrap a single-arg container generic once (`Future<User>` → `User`).
@@ -150,7 +149,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   if (!key) return false;
   if (key.kind === 'literal') return invalidDartListIndex(key.value);
   const type = asserted ? key.value.replace(/\?$/, '') : key.value;
-  if (type.endsWith('?') || type.startsWith('List<')) return true;
+  if (type.endsWith('?') || listType.test(type)) return true;
   // A project library could export a type alias such as String = int.
   // Only a prefix imported from the SDK proves the built-in's identity.
   const dot = type.indexOf('.');
@@ -191,12 +190,26 @@ export function dartElementTypeOf(
   via: ElementAccessRoute,
 ): string | undefined {
   if (via.kind === 'await') return dartAwaitedType(containerType);
-  if (via.kind !== 'index' || !containerType.startsWith('List<')) return;
-  if (via.hasDeclaration?.('List')) return;
+  if (via.kind !== 'index') return;
+  const list = coreListType(containerType, via);
+  if (!list) return;
   const at = via.declarationContext?.useSite.atRange;
   const guards = at && guardedDartIndexSites.get(at);
   if (invalidIndexOperand(via, !!via.selectedMember && guards?.key)) return via.rejectOperand?.();
-  return listElement(containerType, via, guards);
+  return listElement(list, via, guards);
+}
+
+function coreListType(type: string, via: IndexRoute): string | undefined {
+  const match = listType.exec(type);
+  if (!match) return;
+  const prefix = match[1];
+  if (!prefix) return via.hasDeclaration?.('List') ? undefined : type;
+  // A qualified List is looked up through its prefix alone. Its element
+  // may have its own, unrelated namespace qualifier.
+  const core = via.hasDeclaration?.(prefix, (claim) =>
+    claim.imports.some((entry) => entry.targetExportedName === 'dart:core'),
+  );
+  return core ? type.slice(prefix.length + 1) : undefined;
 }
 
 function listElement(

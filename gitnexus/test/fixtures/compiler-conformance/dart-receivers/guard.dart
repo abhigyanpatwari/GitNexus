@@ -6,3 +6,11 @@ void checked(List<User> users, int? key) {
     if (size > key) users[key].save();
   }
 }
+
+void promoted(List<User> users, num key) {
+  if (key is int) users[key].save();
+}
+
+void bounded(List<User> users, Object key) {
+  if (key is int && key >= 0) users[key].save();
+}
