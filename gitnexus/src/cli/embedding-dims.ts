@@ -10,11 +10,10 @@
  *   2. `analyzeCommandImpl` (direct / programmatic-call path, which bypasses
  *      the commander hook).
  *
- * Keep this module dependency-free. `index.ts` imports it eagerly, so pulling
- * in anything that transitively loads `schema.ts` (e.g. `analyze.ts`) — or
- * even `cli-message.ts`, which drags in the logger + i18n — would defeat the
- * lazy `import('./analyze.js')` the hook exists to enable. Callers print the
- * error themselves (the hook to stderr, the impl via `cliError`).
+ * Only import dependency-free helpers here. `index.ts` imports this module
+ * eagerly; loading `schema.ts` (e.g. through `analyze.ts`) or the logger and
+ * i18n (through `cli-message.ts`) would defeat lazy CLI startup. Callers print
+ * the error themselves (the hook to stderr, the impl via `cliError`).
  *
  * The dependency-free parser is shared with the schema and both model
  * providers so every consumer agrees on the same positive integer.
