@@ -47,6 +47,7 @@ import {
 import {
   dartListSpelling,
   dartQualifiedAnnotation,
+  isDartIntegerSpelling,
   synthesizeDartParameterBindings,
   synthesizeDartSignatureBindings,
 } from './signature-bindings.js';
@@ -586,7 +587,7 @@ export function emitDartScopeCaptures(
       });
     emitVarTypeBinding(node, out, memo, treeLinks, scope);
   }
-  emitGuardedIntegerBindings(lexicalScopes, assignedByScope, out);
+  emitGuardedIndexBindings(lexicalScopes, assignedByScope, out);
   attachDartLexicalNames(lexicalScopes, out, treeLinks, staticBefore);
 
   out.push(
@@ -775,7 +776,8 @@ interface DartLexicalScope {
   readonly declared: Map<string, number>;
   /** A member's parameter bindings, published once `declared` is complete. */
   readonly parameterBindings: readonly CaptureMatch[];
-  nullableIntegerLocals?: Set<string>;
+  /** Reuse the original annotation when a null check promotes an index or list. */
+  nullableAnnotations?: Map<string, CaptureMatch>;
   /**
    * `member`: a declared function's scope, always emitted (Pass A).
    * `nested`: a closure or local function, and `block`: a statement that opens
@@ -1143,43 +1145,53 @@ function* branchTests(test: SyntaxNode | null): Generator<SyntaxNode> {
   }
 }
 
-function testsForInteger(test: SyntaxNode): boolean {
+function testedIntegerSpelling(test: SyntaxNode): string | undefined {
   const type = test.lastNamedChild;
-  if (type?.type !== 'type_test' || type.firstNamedChild?.text !== 'is') return false;
+  if (type?.type !== 'type_test' || type.firstNamedChild?.text !== 'is') return;
   const first = type.namedChild(1);
-  if (first?.type !== 'type_identifier') return false;
-  if (type.namedChildCount === 2) return first.text === 'int';
+  if (first?.type !== 'type_identifier') return;
+  if (type.namedChildCount === 2) return first.text === 'int' ? 'int' : undefined;
   const name = type.namedChild(2);
-  return (
-    type.namedChildCount === 3 &&
-    name?.type === 'type_identifier' &&
-    dartQualifiedAnnotation(first, name) === 'int'
-  );
+  if (type.namedChildCount !== 3 || name?.type !== 'type_identifier') return;
+  const spelling = dartQualifiedAnnotation(first, name);
+  if (isDartIntegerSpelling(first, spelling)) return spelling;
 }
 
-function guardedInteger(test: SyntaxNode, owner: DartLexicalScope): SyntaxNode | undefined {
-  const key = test.firstNamedChild;
-  if (key?.type !== 'identifier') return;
-  if (test.type === 'type_test_expression') return testsForInteger(test) ? key : undefined;
-  // A null check alone is sufficient only on a known int?.
+function nonNullIndexSpelling(test: SyntaxNode, name: SyntaxNode, owner: DartLexicalScope) {
   if (
     test.type !== 'equality_expression' ||
     test.namedChild(1)?.text !== '!=' ||
     test.namedChild(2)?.type !== 'null_literal'
   )
     return;
-  if (owner.nullableIntegerLocals?.has(key.text)) return key;
-  const nullable = owner.parameterBindings.some(
-    (cm) =>
-      cm['@type-binding.name']?.text === key.text && cm['@type-binding.type']?.text === 'int?',
-  );
-  return nullable ? key : undefined;
+  const binding =
+    owner.nullableAnnotations?.get(name.text) ??
+    owner.parameterBindings.find((cm) => cm['@type-binding.name']?.text === name.text);
+  const nullable = binding?.['@type-binding.type']?.text;
+  if (!nullable?.endsWith('?')) return;
+  const spelling = nullable.slice(0, -1);
+  if (listType.test(spelling) || isDartIntegerSpelling(name, spelling)) return spelling;
+}
+
+function guardedIndexBinding(test: SyntaxNode, owner: DartLexicalScope) {
+  const name = test.firstNamedChild;
+  if (name?.type !== 'identifier') return;
+  const spelling =
+    test.type === 'type_test_expression'
+      ? testedIntegerSpelling(test)
+      : nonNullIndexSpelling(test, name, owner);
+  if (!spelling) return;
+  return {
+    '@type-binding.annotation': nodeToCapture('@type-binding.annotation', name),
+    '@type-binding.name': nodeToCapture('@type-binding.name', name),
+    '@type-binding.type': syntheticCapture('@type-binding.type', name, spelling),
+  };
 }
 
 /** Narrow a single, unwritten binding only inside the then branch.
  * dartBlockScopeCapture stops before the else, and nested declarations
  * still shadow this binding. */
-function emitGuardedIntegerBindings(
+function emitGuardedIndexBindings(
   scopes: DartLexicalScopes,
   writes: ReadonlyMap<string, ReadonlySet<string>>,
   out: CaptureMatch[],
@@ -1188,27 +1200,23 @@ function emitGuardedIntegerBindings(
     if (!parent || anchor.type !== 'if_statement') continue;
     const owner = scopes.get(parent);
     if (!owner) continue;
-    const promoted = new Map<string, SyntaxNode>();
+    const promoted = new Map<string, CaptureMatch>();
     for (const test of branchTests(anchor.firstNamedChild)) {
-      const key = guardedInteger(test, owner);
+      const guarded = guardedIndexBinding(test, owner);
+      const name = guarded?.['@type-binding.name'].text;
       if (
-        !key ||
-        names.has(key.text) ||
-        owner.declared.get(key.text) !== 1 ||
-        writes.get(parent)?.has(key.text)
+        !guarded ||
+        !name ||
+        names.has(name) ||
+        owner.declared.get(name) !== 1 ||
+        writes.get(parent)?.has(name)
       )
         continue;
-      promoted.set(key.text, key);
+      promoted.set(name, guarded);
     }
     if (!promoted.size) continue;
     out.push({ '@scope.block': dartBlockScopeCapture(anchor) });
-    for (const key of promoted.values()) {
-      out.push({
-        '@type-binding.annotation': nodeToCapture('@type-binding.annotation', key),
-        '@type-binding.name': nodeToCapture('@type-binding.name', key),
-        '@type-binding.type': syntheticCapture('@type-binding.type', key, 'int'),
-      });
-    }
+    for (const binding of promoted.values()) out.push(binding);
   }
 }
 
@@ -1385,7 +1393,7 @@ function fieldTypeNode(declNode: SyntaxNode): SyntaxNode | null {
 function extractFieldType(declNode: SyntaxNode): string | null {
   const type = fieldTypeNode(declNode);
   if (!type) return null;
-  const next = type.nextNamedSibling;
+  const next = nextDartNonCommentSibling(type);
   if (next?.type === 'type_identifier') return dartQualifiedAnnotation(type, next);
   if (type.text === 'List' && next?.type === 'type_arguments') return dartListSpelling(next);
   if (
@@ -1393,6 +1401,8 @@ function extractFieldType(declNode: SyntaxNode): string | null {
     (type.text === 'int' || declNode.type === 'initialized_variable_definition')
   )
     return type.text + '?';
+  // Some grammar shapes include the suffix in the local's type node.
+  if (declNode.type === 'initialized_variable_definition') return type.text;
   return type.text.replace(/\?$/, '');
 }
 
@@ -2092,16 +2102,20 @@ function emitVarTypeBinding(
   const annotation = extractFieldType(initVarDef);
   // A declaration can prove an invalid key even when the initializer has
   // no type. A List<T> can itself be the key or the indexed container.
-  if (annotation && invalidDartListIndex(annotation)) {
-    if (annotation === 'int?' && scope) {
-      scope.nullableIntegerLocals ??= new Set();
-      scope.nullableIntegerLocals.add(nameNode.text);
-    }
-    out.push({
+  if (
+    annotation &&
+    (invalidDartListIndex(annotation) || isDartIntegerSpelling(initVarDef, annotation))
+  ) {
+    const binding = {
       '@type-binding.annotation': nodeToCapture('@type-binding.annotation', initVarDef),
       '@type-binding.name': nodeToCapture('@type-binding.name', nameNode),
       '@type-binding.type': syntheticCapture('@type-binding.type', initVarDef, annotation),
-    });
+    };
+    if (scope && annotation.endsWith('?')) {
+      scope.nullableAnnotations ??= new Map();
+      scope.nullableAnnotations.set(nameNode.text, binding);
+    }
+    out.push(binding);
     return;
   }
   const callee = findDirectCallValue(initVarDef)?.text ?? qualifiedCallValue(initVarDef);

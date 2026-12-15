@@ -30,6 +30,7 @@ import {
   type DartParameterInfo,
   dartMethodConfig,
   extractDartFormalParameterList,
+  skipTypeComments,
 } from '../../method-extractors/configs/dart.js';
 
 const AWAITABLE_BASES: ReadonlySet<string> = new Set(['Future', 'FutureOr']);
@@ -51,13 +52,13 @@ function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | u
   const first = inner && findChild(inner, 'type_identifier');
   if (first?.text !== bare) return undefined;
   // The prefix distinguishes an SDK List from a local class named List.
-  const next = first.nextNamedSibling;
+  const next = skipTypeComments(first.nextNamedSibling);
   const qualified = next?.type === 'type_identifier';
   if (qualified) {
     if (next.text !== 'List' || !importsCoreList(declNode, bare)) return undefined;
   } else if (!AWAITABLE_BASES.has(bare) && bare !== 'List') return undefined;
   const type = qualified ? next : first;
-  const args = type.nextNamedSibling;
+  const args = skipTypeComments(type.nextNamedSibling);
   if (args?.type !== 'type_arguments') return;
   if (qualified) return bare + '.' + dartListSpelling(args);
   return type.text === 'List' ? dartListSpelling(args) : type.text + args.text;
@@ -65,7 +66,8 @@ function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | u
 
 /** Nullability after the closing bracket belongs to the list itself. */
 export function dartListSpelling(args: SyntaxNode): string {
-  return 'List' + args.text + (args.nextNamedSibling?.type === 'nullable_type' ? '?' : '');
+  const suffix = skipTypeComments(args.nextNamedSibling);
+  return 'List' + args.text + (suffix?.type === 'nullable_type' ? '?' : '');
 }
 
 function buildBindingMatch(
@@ -161,22 +163,22 @@ function exposesCoreName(part: SyntaxNode, name: string): boolean {
   return part.child(0)?.type === 'show' ? listed : !listed;
 }
 
-function parameterSpelling(owner: SyntaxNode, type: string, generic: string | null | undefined) {
+export function isDartIntegerSpelling(owner: SyntaxNode, type: string): boolean {
+  return type === 'int' || (type.endsWith('.int') && importedIndexTypes(owner).has(type));
+}
+
+function parameterSpelling(type: string, generic: string | null | undefined) {
   if (generic && (type === 'List' || type.endsWith('.List'))) return generic;
-  if (type.includes('.') && importedIndexTypes(owner).has(type)) {
-    return (generic ?? type).slice(type.indexOf('.') + 1);
-  }
   return generic === type + '?' ? generic : type;
 }
 
 /** Local and field annotations split a qualified type into two siblings. */
 export function dartQualifiedAnnotation(prefix: SyntaxNode, name: SyntaxNode): string {
   const type = prefix.text + '.' + name.text;
-  const next = name.nextNamedSibling;
+  const next = skipTypeComments(name.nextNamedSibling);
   if (name.text === 'List' && next?.type === 'type_arguments')
     return prefix.text + '.' + dartListSpelling(next);
-  const bare = importedIndexTypes(prefix).has(type) ? name.text : type;
-  return next?.type === 'nullable_type' ? bare + '?' : bare;
+  return next?.type === 'nullable_type' ? type + '?' : type;
 }
 
 /**
@@ -228,7 +230,7 @@ export function synthesizeDartParameterBindings(
         bodyNode,
         '@type-binding.parameter',
         p.name,
-        parameterSpelling(paramOwner, p.type, p.nullableHeritageType),
+        parameterSpelling(p.type, p.nullableHeritageType),
       ),
     );
   }

@@ -9,6 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { GraphNode, RelationshipType } from 'gitnexus-shared';
+import { objectiveCGraphReport } from '../../graph.mjs';
 
 describe('Objective-C provider integration', () => {
   const result = useProject(
@@ -517,6 +518,18 @@ describe('Objective-C provider integration', () => {
       );
       expect(categoryOnlyCalls).toHaveLength(1);
       expect(categoryOnlyCalls[0]?.confidence).toBe(0.9);
+
+      const report = await objectiveCGraphReport(
+        collisionRepo,
+        new Set(['refresh', 'categoryOnly']),
+        ['Collision.m'],
+      );
+      expect(report.sites.map(({ name, status, target }) => [name, status, target])).toEqual([
+        ['refresh', 'ambiguous', undefined],
+        ['refresh', 'ambiguous', undefined],
+        ['categoryOnly', 'resolved', 'Collision.m#8:0'],
+      ]);
+      expect(report.edges).toEqual([{ from: 'Collision.m#2:0', to: 'Collision.m#8:0' }]);
     } finally {
       fs.rmSync(collisionRepo, { recursive: true, force: true });
     }

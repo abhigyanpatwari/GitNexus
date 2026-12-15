@@ -11,12 +11,13 @@
       "asText",
       "nullableText",
       "nullableLength",
+      "stamp",
       "description",
       "nestedValue",
       "nestedSource"
     ],
-    "sites": 41,
-    "edges": 40
+    "sites": 44,
+    "edges": 43
   },
   {
     "project": "kotlin-overloads",
@@ -34,6 +35,7 @@
       "boxed",
       "acceptCrate",
       "Gadget",
+      "callbackKind",
       "takeGadget",
       "Make",
       "Marker",
@@ -48,8 +50,8 @@
       "enqueueAfter",
       "pickWidth"
     ],
-    "sites": 90,
-    "edges": 84
+    "sites": 93,
+    "edges": 87
   },
   {
     "project": "kotlin-rejected",

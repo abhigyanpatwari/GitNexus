@@ -87,6 +87,12 @@ function messageSites(parsed, names, bindings, family, canonical) {
       if (binding.status === 'unresolved') {
         assert.deepEqual(binding.targetDefIds, []);
         sites.push({ ...row, status: 'rejected' });
+      } else if (
+        binding.status === 'ambiguous' ||
+        binding.basis === 'objective-c-message:category-collision'
+      ) {
+        // One rename family can contain several runtime dispatch candidates.
+        sites.push({ ...row, status: 'ambiguous' });
       } else {
         assert.equal(binding.status, 'resolved', JSON.stringify(row));
         const groups = new Set(binding.targetDefIds.map((id) => family.get(id)));

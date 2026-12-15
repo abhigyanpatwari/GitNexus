@@ -498,6 +498,48 @@ void shadow(List<User> users, String key) { users[key].save(); }
   });
 });
 
+it('keeps SDK integer keys distinct from a local class across cache replay', async () => {
+  await assertCachedCalls(
+    {
+      'keys.dart': `import 'dart:core' as sdk;
+class User { void save() {} }
+class int {}
+typedef Alias = int;
+void shadow(sdk.List<User> users, int key) { users[key].save(); }
+void indirect(sdk.List<User> users, Alias key) { users[key].save(); }
+void core(sdk.List<User> users, sdk.int key) { users[key].save(); }
+void guarded(sdk.List<User> users, sdk.int? input) {
+  sdk.int /* optional */ ? key = input;
+  if (key != null) users[key].save();
+}
+void unguarded(sdk.List<User> users, sdk.int? input) {
+  sdk.int /* optional */ ? key = input;
+  users[key].save();
+}
+void unchecked(sdk.List<User>? input) {
+  sdk.List<User> /* optional */ ? users = input;
+  users[0].save();
+}
+void checked(sdk.List<User> /* optional */ ? users) {
+  if (users != null) users[0].save();
+}
+void nullableElement(sdk.List<User?>? users) {
+  if (users != null) users[0].save();
+}
+void outside(sdk.List<User>? users) {
+  if (users != null) { return; }
+  users[0].save();
+}
+`,
+    },
+    [
+      'Function:keys.dart:checked -> Method:keys.dart:User.save#0',
+      'Function:keys.dart:core -> Method:keys.dart:User.save#0',
+      'Function:keys.dart:guarded -> Method:keys.dart:User.save#0',
+    ],
+  );
+}, 120_000);
+
 it('checks a generic List key in the library that defines the alias on cold and warm runs', async () => {
   await assertCachedCalls(
     {

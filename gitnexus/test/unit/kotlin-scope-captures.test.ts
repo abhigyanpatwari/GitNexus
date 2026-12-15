@@ -251,6 +251,8 @@ describe('Kotlin scope captures', () => {
     const captures = captureTexts(`
       fun run(items: List<String>) {
         items.forEach { println(it) }
+        CallbackBuild { 1 }
+        CallbackBuild(2) { 1 }
       }
     `);
 
@@ -261,6 +263,14 @@ describe('Kotlin scope captures', () => {
     );
 
     expect(forEach?.['@reference.arity']).toBe('1');
+    expect(
+      captures
+        .filter((match) => match['@reference.name'] === 'CallbackBuild')
+        .map((match) => [match['@reference.arity'], match['@reference.trailing-lambda']]),
+    ).toEqual([
+      ['1', 'true'],
+      ['2', 'true'],
+    ]);
   });
 
   it('records a sole lambda with its explicit arity or implicit parameter', () => {

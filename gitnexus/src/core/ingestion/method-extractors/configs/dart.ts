@@ -237,7 +237,7 @@ function extractParamsFromList(
   return params;
 }
 
-function skipTypeComments(node: SyntaxNode | null): SyntaxNode | null {
+export function skipTypeComments(node: SyntaxNode | null): SyntaxNode | null {
   while (node?.type === 'comment' || node?.type === 'documentation_comment')
     node = node.nextNamedSibling;
   return node;

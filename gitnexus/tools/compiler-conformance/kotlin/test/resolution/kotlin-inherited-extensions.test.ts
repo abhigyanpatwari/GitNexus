@@ -1,6 +1,25 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('checks declared members before nullable extensions on safe calls', async () => {
+  await assertCachedCalls(
+    {
+      'Ticket.kt': `package fx
+class Ticket { fun stamp() = 1 }
+fun Ticket?.stamp() = 2
+fun safe(t: Ticket?) = t?.stamp()
+fun nullable(t: Ticket?) = t.stamp()
+fun present(t: Ticket) = t.stamp()
+`,
+    },
+    [
+      'Function:Ticket.kt:nullable#1~Ticket -> Function:Ticket.kt:stamp#0~receiver:Ticket?',
+      'Function:Ticket.kt:present#1~Ticket -> Method:Ticket.kt:Ticket.stamp#0',
+      'Function:Ticket.kt:safe#1~Ticket -> Method:Ticket.kt:Ticket.stamp#0',
+    ],
+  );
+}, 120_000);
+
 it('selects the most specific applicable extension after checking inherited members', async () => {
   await assertCachedCalls(
     {

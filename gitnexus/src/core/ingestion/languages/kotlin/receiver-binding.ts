@@ -47,11 +47,25 @@ export function extensionReceiverType(fnNode: SyntaxNode): string | null {
   return receiver.text.endsWith('?') ? receiver.text : normalizeKotlinType(receiver.text);
 }
 
+function receiverTypeNode(receiver: SyntaxNode): SyntaxNode | null {
+  if (receiver.type !== 'receiver_type') return receiver;
+  // Annotations and other type modifiers can precede the actual type.
+  return (
+    receiver.namedChildren.find(
+      (child) =>
+        child.type === 'user_type' ||
+        child.type === 'nullable_type' ||
+        child.type === 'parenthesized_type' ||
+        child.type === 'function_type',
+    ) ?? null
+  );
+}
+
 /** Legacy grammars expose a bare type before the function's name. A type
  * after the name is the return type, never the receiver. */
 export function extensionReceiverNode(fnNode: SyntaxNode): SyntaxNode | null {
   const field = fnNode.childForFieldName('receiver');
-  if (field) return field;
+  if (field) return receiverTypeNode(field);
   for (let i = 0; i < fnNode.namedChildCount; i++) {
     const child = fnNode.namedChild(i);
     if (child === null) continue;
@@ -61,7 +75,7 @@ export function extensionReceiverNode(fnNode: SyntaxNode): SyntaxNode | null {
       child.type === 'user_type' ||
       child.type === 'nullable_type'
     ) {
-      return child;
+      return receiverTypeNode(child);
     }
   }
   return null;

@@ -30,6 +30,7 @@ import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../../../dist/core/tree-sitter/vendored-grammars.js';
 import { emitKotlinScopeCaptures } from '../../../../../dist/core/ingestion/languages/kotlin/captures.js';
 import { kotlinExtensionIdSuffix } from '../../../../../dist/core/ingestion/languages/kotlin/arity-metadata.js';
+import { extensionReceiverNode } from '../../../../../dist/core/ingestion/languages/kotlin/receiver-binding.js';
 
 // Vendored grammar — loaded from vendor/ by absolute path, never node_modules (#2111).
 const Kotlin = requireVendoredGrammar('tree-sitter-kotlin');
@@ -43,7 +44,15 @@ describe('Kotlin extension identities', () => {
     const tree = parser.parse(`fun Item.label(x: Int) = x
 fun Item?.label(x: Int) = x
 fun label(x: Int): Item = Item()`);
-    const suffixes = tree.rootNode.namedChildren.map((node) => {
+    const expected = ['#1~Int~receiver:Item', '#1~Int~receiver:Item?', undefined];
+    const declarations = tree.rootNode.namedChildren;
+    expect(declarations.map((node) => extensionReceiverNode(node)?.type)).toEqual([
+      'user_type',
+      'nullable_type',
+      undefined,
+    ]);
+    expect(declarations.map((node) => kotlinExtensionIdSuffix(node, 1))).toEqual(expected);
+    const suffixes = declarations.map((node) => {
       // Present the same parsed types as children of the declaration, as
       // older grammars did before adding the receiver field and wrapper.
       const children = node.namedChildren.map((child) =>
@@ -55,7 +64,7 @@ fun label(x: Int): Item = Item()`);
       });
       return kotlinExtensionIdSuffix(node, 1);
     });
-    expect(suffixes).toEqual(['#1~Int~receiver:Item', '#1~Int~receiver:Item?', undefined]);
+    expect(suffixes).toEqual(expected);
   });
 });
 

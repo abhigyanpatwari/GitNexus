@@ -18,6 +18,7 @@ import { importNameFiltersAllow } from 'gitnexus-shared';
 import type {
   CaptureMatch,
   ImportEdge,
+  NameClaimResult,
   ParsedImport,
   ParsedTypeBinding,
   SymbolDefinition,
@@ -149,7 +150,22 @@ function prefixedIndexType(
   if (entry.targetFile) return scopes.namespaceExportsByFile?.get(entry.targetFile)?.get(name);
 }
 
-function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
+function claimedIndexType(
+  claim: NameClaimResult,
+  root: string,
+  member: string | undefined,
+  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+): string | SymbolDefinition | undefined {
+  if (member) return prefixedIndexType(claim.imports, member, scopes);
+  if (claim.status === 'absent') return root;
+  if (claim.status === 'resolved' && claim.bindings.length === 1) return claim.bindings[0].def;
+}
+
+// A declaration of class int rules out the SDK type. An unknown name
+// carries no such evidence and may still denote an integer alias.
+const shadowedInt = Symbol('shadowed int');
+
+function indexAliasTarget(via: IndexRoute, name: string): string | typeof shadowedInt | undefined {
   const context = via.declarationContext;
   const binding = context?.operandBinding;
   if (!context || !binding) return;
@@ -163,15 +179,9 @@ function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
   while (scope) {
     const [root, member] = target.split('.', 2);
     const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
-    if (!member && claim.status === 'absent') return root;
-    let def: SymbolDefinition | undefined;
-    if (member) {
-      const exported = prefixedIndexType(claim.imports, member, scopes);
-      if (typeof exported === 'string') return exported;
-      def = exported;
-    } else if (claim.status === 'resolved' && claim.bindings.length === 1) {
-      def = claim.bindings[0].def;
-    }
+    const def = claimedIndexType(claim, root, member, scopes);
+    if (typeof def === 'string') return def;
+    if (def?.type === 'Class' && (member ?? root) === 'int') return shadowedInt;
     if (def?.type !== 'TypeAlias' || !def.declaredType || seen.has(def.nodeId)) return;
     seen.add(def.nodeId);
     target = def.declaredType;
@@ -190,6 +200,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
   const target = indexAliasTarget(via, name);
+  if (target === shadowedInt) return true;
   if (target === 'int') return false;
   return (
     listType.test(type) ||
