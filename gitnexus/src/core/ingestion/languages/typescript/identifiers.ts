@@ -140,6 +140,7 @@ const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
   'generator_function_declaration',
   'class_declaration',
   'enum_declaration',
+  'internal_module',
 ]);
 
 function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
@@ -230,6 +231,12 @@ function isSymbolShadowed(node: SyntaxNode): boolean {
       return true;
     }
     if (FUNCTION_SCOPE_TYPES.has(scope.type)) {
+      if (
+        (scope.type === 'function_expression' || scope.type === 'generator_function') &&
+        scope.childForFieldName('name')?.text === 'Symbol'
+      ) {
+        return true;
+      }
       const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
       if (patternDeclaresName(params, 'Symbol')) return true;
     } else if (scope.type === 'catch_clause') {

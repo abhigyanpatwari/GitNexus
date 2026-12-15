@@ -4959,6 +4959,8 @@ describe('wellKnownSymbolMethodName (Refs #1646)', () => {
     ['if (cond) { var Symbol = {}; } class Bad { [Symbol.iterator]() {} }'],
     ['switch (x) { case 0: let Symbol = fake; class Bad { [Symbol.iterator]() {} } }'],
     ['const C = class Symbol { [Symbol.iterator]() {} };'],
+    ['const f = function Symbol() { class Bad { [Symbol.iterator]() {} } };'],
+    ['const g = function* Symbol() { class Bad { [Symbol.iterator]() {} } };'],
   ])('returns undefined for non-well-known or shadowed computed key %s', (code) => {
     const { method, nameNode } = firstMethodNameNode(code);
     expect(method).toBeDefined();
