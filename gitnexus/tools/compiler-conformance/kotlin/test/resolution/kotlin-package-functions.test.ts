@@ -316,6 +316,7 @@ fun fromStorage() = stored()
 fun callPublic() = exported()
 `,
         'plain/Helper.kt': 'package api\ninternal fun shared() = rootOnly()\n',
+        'other/Peer.kt': 'package api\nfun peer() = shared()\nfun blocked() = nestedOnly()\n',
         'nested/Library.kt': `package api
 internal fun nestedOnly() = 2
 fun exported() = 3
@@ -328,6 +329,7 @@ fun otherProject() = rootOnly()
       [
         'Function:Root.kt:sameProject#0 -> Function:plain/Helper.kt:shared#0',
         'Function:plain/Helper.kt:shared#0 -> Function:Root.kt:rootOnly#0',
+        'Function:other/Peer.kt:peer#0 -> Function:plain/Helper.kt:shared#0',
         'Function:Root.kt:callPublic#0 -> Function:nested/Library.kt:exported#0',
         'Function:nested/Inside.kt:inside#0 -> Function:nested/Library.kt:nestedOnly#0',
       ],

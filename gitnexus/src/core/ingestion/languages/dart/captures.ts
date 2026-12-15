@@ -1159,10 +1159,12 @@ function testedIntegerSpelling(test: SyntaxNode): string | undefined {
 }
 
 function nonNullIndexSpelling(test: SyntaxNode, name: SyntaxNode, owner: DartLexicalScope) {
+  if (test.type !== 'equality_expression') return;
+  const operator = nextDartNonCommentSibling(name);
   if (
-    test.type !== 'equality_expression' ||
-    test.namedChild(1)?.text !== '!=' ||
-    test.namedChild(2)?.type !== 'null_literal'
+    operator?.type !== 'equality_operator' ||
+    operator.text !== '!=' ||
+    nextDartNonCommentSibling(operator)?.type !== 'null_literal'
   )
     return;
   const binding =

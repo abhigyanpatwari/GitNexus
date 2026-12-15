@@ -18,6 +18,9 @@ import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrarAdapter
 import org.jetbrains.kotlin.fir.references.FirResolvedErrorReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
+import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
+import org.jetbrains.kotlin.fir.unwrapSubstitutionOverrides
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 
 @OptIn(ExperimentalCompilerApi::class)
@@ -43,8 +46,14 @@ private class Checks(session: FirSession) : FirAdditionalCheckersExtension(sessi
 // Assign an ID to the actual FIR symbol, including forward and cross-file references.
 // Checking before lowering retains erroneous calls as well as source overloads.
 private class ReportFile : FirFileChecker(MppCheckerKind.Common) {
-    private val symbols = IdentityHashMap<Any, Int>()
-    private fun id(symbol: Any) = symbols.getOrPut(symbol) { symbols.size }
+    private val symbols = IdentityHashMap<FirBasedSymbol<*>, Int>()
+
+    private fun id(symbol: FirBasedSymbol<*>): Int {
+        // A call on a generic receiver can select a substituted symbol.
+        // Link it to its source declaration while keeping real overrides distinct.
+        val source = if (symbol is FirCallableSymbol<*>) symbol.unwrapSubstitutionOverrides() else symbol
+        return symbols.getOrPut(source) { symbols.size }
+    }
 
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(declaration: FirFile) {

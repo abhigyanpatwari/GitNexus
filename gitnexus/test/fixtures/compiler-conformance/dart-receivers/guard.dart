@@ -19,3 +19,9 @@ void conditionalIndex(List<User?>? users) {
   users?[0]?.save();
   users?[0]!.save();
 }
+
+void commented(List<User>? users, int? key) {
+  if (users /* list */ != null && key != /* index */ null) {
+    users[key].save();
+  }
+}

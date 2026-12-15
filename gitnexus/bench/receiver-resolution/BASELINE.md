@@ -1,19 +1,33 @@
 # Receiver-resolution baseline
 
-## Kotlin package fixtures (2026-12-14)
+## Kotlin collection receivers and package fixtures (2026-12-15)
 
-The 22 files in `kotlin-same-package-top-level-calls` from #4197 add four
-unresolved calls and one read. Measured in isolation, the calls are
-`dependencies` in the Gradle script and `abs`, `toString` and `padStart` in
-`Money.kt`. The read is `size` on the unavailable test helper's result in
-`Ledger.kt`. These five sites account for the entire change in the count arm.
+The receiver keeps its collection type until indexing or iteration. For
+example, `users.forEach` is a call on a list. The `user.save()` inside the
+lambda belongs to the element. The list operations below have no declaration
+in these fixtures, so the resolver now records why they have no edge.
 
-The resolver on this branch and `d4324c5e1` both measured 396 call drops and
-640 total drops on that commit's corpus. Every breakdown matched. With the
-new files the counts are 400 and 645. Applying only the fixture delta to the
-checked-in expectations moves them from 320 and 542 to 324 and 547. The
-existing drift remains visible. Of 168 receiver shapes, only the three Dart
-cases below changed against `d4324c5e1`.
+| Files and resolver | Unresolved calls | All unresolved references |
+| --- | ---: | ---: |
+| Original corpus, `96ba9a46f` (main) | 396 | 640 |
+| Original corpus, `c93987d75` | 396 | 640 |
+| Original corpus, `71f6d72f7` | 402 | 649 |
+| Including the 22 files from #4197, `71f6d72f7` | 407 | 655 |
+
+On the original corpus, all 196 Kotlin call edges match `c93987d75`.
+Of these, 194 have a named caller and two have a file as the caller.
+Six calls gained a diagnostic (`first`, `map` and four `forEach` calls), as
+did three reads (`keys` and two uses of `values`). The outer `forEach` after
+`users.map` was already unresolved. Its receiver origin changed from
+`in-program` to `unknown`. Running the affected projects separately confirmed
+that the calls to the elements' methods still resolve.
+
+The new files add five calls (`dependencies`, `sum`, `abs`, `toString` and
+`padStart`) and one read (`size`). Measured against main, the combined
+difference is 11 calls and four reads. Applying just that difference to
+the checked-in counts moves them from 320 and 542 to 331 and 557. This
+preserves the existing discrepancy on main. The only changes among the
+168 receiver cases are the three Dart improvements below.
 
 ## Dart compiler conformance (2026-12-14)
 

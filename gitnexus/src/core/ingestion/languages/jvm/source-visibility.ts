@@ -113,9 +113,17 @@ export function jvmWorkspaceVisibility(
     projects.set(file, root);
     return root;
   };
-  return (from, candidate, visibility) =>
-    (visibility !== 'internal' || project(from) === project(candidate)) &&
-    isJvmSourceVisible(from, candidate, visibility);
+  return (from, candidate, visibility) => {
+    if (visibility === 'internal') {
+      const root = project(from);
+      if (root !== project(candidate)) return false;
+      // A known build root supersedes the top-level folder heuristic only
+      // for custom layouts. Conventional source sets have their own rules.
+      if (roots.has(root) && sourceLayout(from).custom && sourceLayout(candidate).custom)
+        return true;
+    }
+    return isJvmSourceVisible(from, candidate, visibility);
+  };
 }
 
 /** Use conventional JVM/Kotlin source roots to rule out inaccessible candidates.

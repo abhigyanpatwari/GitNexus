@@ -9,6 +9,7 @@ import type { ParsedFile } from 'gitnexus-shared';
 import {
   applyKotlinCaptureSideChannel,
   collectKotlinCaptureSideChannel,
+  setKotlinWorkspaceFacts,
 } from '../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
 import { interpretKotlinTypeBinding } from '../../src/core/ingestion/languages/kotlin/interpret.js';
@@ -326,6 +327,26 @@ describe('Kotlin scope captures', () => {
         '@reference.receiver': '"hello"',
       }),
     ]);
+  });
+
+  it('retains loop positions when they are the only facts in a file', () => {
+    const filePath = 'workspace-only/Loop.kt';
+    setKotlinWorkspaceFacts(filePath, ['3:5']);
+    try {
+      expect(collectKotlinCaptureSideChannel(filePath)?.loopReturns).toEqual(['3:5']);
+    } finally {
+      setKotlinWorkspaceFacts(filePath);
+    }
+  });
+
+  it('retains included projects when they are the only facts in a settings file', () => {
+    const filePath = 'workspace-only/settings.gradle.kts';
+    setKotlinWorkspaceFacts(filePath, undefined, ['lib']);
+    try {
+      expect(collectKotlinCaptureSideChannel(filePath)?.gradleProjects).toEqual(['lib']);
+    } finally {
+      setKotlinWorkspaceFacts(filePath);
+    }
   });
 
   it('discards previous package and literal types when replay has no capture data', () => {

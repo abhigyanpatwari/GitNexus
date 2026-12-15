@@ -8,6 +8,32 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('uses the inner class for qualified generic receivers on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package conformance
+
+class Shelf<T> {
+    fun shelfKind() = "outer"
+
+    inner class Book<U> {
+        fun shelfKind() = "inner"
+    }
+
+    fun direct(book: Shelf<String>.Book<Int>) = book.shelfKind()
+    fun optional(book: Shelf<String>.Book<Map<String, kotlin.Int>>?) = book?.shelfKind()
+}
+fun outside(book: Shelf<String>.Book<Int>) = book.shelfKind()
+`,
+    },
+    [
+      'Function:Types.kt:outside#1~Shelf -> Method:Types.kt:Book.shelfKind#0',
+      'Method:Types.kt:Shelf.direct#1 -> Method:Types.kt:Book.shelfKind#0',
+      'Method:Types.kt:Shelf.optional#1 -> Method:Types.kt:Book.shelfKind#0',
+    ],
+  );
+}, 120_000);
+
 it('distinguishes a nested constructor from a companion result on the same line', async () => {
   await assertCachedCalls(
     {

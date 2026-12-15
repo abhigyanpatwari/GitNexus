@@ -44,7 +44,17 @@ it('resolves included project paths relative to the settings file', () => {
   expect(visible('app/App.kt', 'app/libs/core/Api.kt', 'internal')).toBe(false);
   expect(visible('app/App.kt', 'app/libs/misc/Local.kt', 'internal')).toBe(true);
   expect(visible('Root.kt', 'other/File.kt', 'internal')).toBe(true);
+  expect(visible('first/A.kt', 'second/B.kt', 'internal')).toBe(true);
+  expect(visible('first/A.kt', 'app/B.kt', 'internal')).toBe(false);
+  expect(visible('first/src/main/kotlin/A.kt', 'second/src/main/kotlin/B.kt', 'internal')).toBe(
+    false,
+  );
   expect(visible('Root.kt', 'app/App.kt', 'public')).toBe(true);
+});
+
+it('does not infer a shared root from an unrelated build marker', () => {
+  const visible = jvmWorkspaceVisibility(['other/build.gradle.kts']);
+  expect(visible('first/A.kt', 'second/B.kt', 'internal')).toBe(false);
 });
 
 it('retains two-argument JVM visibility for nonstandard and multiplatform production roots', () => {

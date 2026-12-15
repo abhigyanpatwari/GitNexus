@@ -38,3 +38,16 @@ class Envelope {
 
 fun parts() = Envelope.Part().kindOfPart() + Envelope.Part(1).kindOfPart()
 fun labeledPart() = Envelope.Part("blue").kindOfPart()
+
+class Shelf<T> {
+    fun shelfKind() = "outer"
+
+    inner class Book<U> {
+        fun shelfKind() = "inner"
+    }
+
+    fun direct(book: Shelf<String>.Book<Int>) = book.shelfKind()
+    fun optional(book: Shelf<String>.Book<Int>?) = book?.shelfKind()
+}
+
+fun outside(book: Shelf<String>.Book<Int>) = book.shelfKind()

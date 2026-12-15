@@ -1,4 +1,5 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 
 export function interpretKotlinImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -77,7 +78,17 @@ export function normalizeKotlinType(text: string): string {
   // element separately from the written generic arguments.
   let type = text.trim();
   while (type.endsWith('?')) type = type.slice(0, -1).trim();
-  const open = type.indexOf('<');
-  if (open > 0 && type.endsWith('>')) type = type.slice(0, open).trim();
-  return type.slice(type.lastIndexOf('.') + 1);
+  // Only the final classifier's arguments are a suffix. In
+  // Outer<A>.Inner<pkg.B> the first '<' still precedes the owner we need.
+  let end = type.length;
+  if (type.endsWith('>')) {
+    let depth = 0;
+    for (const i of syntaxOffsets(type)) {
+      if (type[i] === '<') {
+        if (depth === 0) end = i;
+        depth++;
+      } else if (type[i] === '>') depth--;
+    }
+  }
+  return type.slice(type.lastIndexOf('.', end) + 1, end).trim();
 }

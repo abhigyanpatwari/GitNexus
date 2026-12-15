@@ -17,10 +17,11 @@
       "batchTag",
       "nestedValue",
       "nestedSource",
-      "kindOfPart"
+      "kindOfPart",
+      "shelfKind"
     ],
-    "sites": 60,
-    "edges": 59
+    "sites": 63,
+    "edges": 62
   },
   {
     "project": "kotlin-overloads",

@@ -8,8 +8,8 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 55,
-    "edges": 51
+    "sites": 56,
+    "edges": 52
   },
   {
     "project": "dart-rejected",

@@ -423,6 +423,8 @@ export function collectKotlinCaptureSideChannel(
     configConsumerFacts.length === 0 &&
     messageProducerFacts.length === 0 &&
     packageFact === undefined &&
+    loopReturns === undefined &&
+    gradleProjects === undefined &&
     !callableFacts
   ) {
     return undefined;

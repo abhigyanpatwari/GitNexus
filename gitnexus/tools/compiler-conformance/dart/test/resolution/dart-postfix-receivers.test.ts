@@ -393,6 +393,30 @@ void assertedAfterIndex(List<User?>? xs) { xs?[0]!.save(); }
     );
   }, 120_000);
 
+  it('skips comments on both sides of a non-null guard and still checks the operator', async () => {
+    await assertCachedCalls(
+      {
+        'guard.dart': `class User { void save() {} }
+void commented(List<User>? users, int? key) {
+  if (users /* list */ != null && key != /* index */ null) {
+    users[key].save();
+  }
+}
+void plain(List<User>? users, int? key) {
+  if (users != null && key != null) users[key].save();
+}
+void wrong(List<User> users, int? key) {
+  if (key /* no */ == null) users[key].save();
+}
+`,
+      },
+      [
+        'Function:guard.dart:commented -> Method:guard.dart:User.save#0',
+        'Function:guard.dart:plain -> Method:guard.dart:User.save#0',
+      ],
+    );
+  }, 120_000);
+
   it('recognizes raw core imports for indexed results and promoted keys on replay', async () => {
     await assertCachedCalls(
       {

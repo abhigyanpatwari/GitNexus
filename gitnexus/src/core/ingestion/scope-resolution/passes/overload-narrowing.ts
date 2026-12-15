@@ -113,12 +113,10 @@ export interface ConversionRankFn {
 }
 
 /**
- * Optional hook bundle for narrowing extension points. Threaded in
- * from `pickOverload` / `pickImplicitThisOverload` so per-language
- * narrowing can layer in conversion-rank scoring (#1606) and
- * constraint filtering (#1579) without changing the call signature
- * at every site. Each hook is independently optional — leaving both
- * undefined preserves the legacy arity + exact-type behavior.
+ * Providers can independently refine argument binding with `providerArity`,
+ * score conversions (#1606) and filter constraints (#1579). Without hooks,
+ * `pickOverload` and `pickImplicitThisOverload` use the default arity and
+ * exact-type checks.
  */
 export interface OverloadNarrowingHookCtx {
   /** A language can resolve argument binding that a count alone cannot express. */
