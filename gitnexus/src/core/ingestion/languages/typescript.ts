@@ -514,20 +514,13 @@ export const BUILT_INS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Host objects a JavaScript runtime supplies as globals, for
- * `LanguageProvider.externalReceiverNames`: a dropped receiver rooted at one
- * (`document.body.appendChild`, `process.env.API_BASE`,
- * `Buffer.from(raw).toString()`) reached code no index contains.
+ * Runtime globals used to classify receiver chains and guard property
+ * dispatch. An unshadowed `Promise.all` belongs to the runtime even when
+ * a program function is registered under `all`.
  *
- * Separate from `BUILT_INS`, which also filters CALLEE names out of the call
- * graph — `process` there would drop every call to a program function named
- * `process`. Here a name counts only when the program binds nothing by it at
- * the site and declares nothing by it anywhere, so a `document` parameter or a
- * module-level `function process()` keeps the receiver hedged.
- *
- * Host objects only, and only ones an application does not name its own
- * values after: `location`, `history`, `self` and `crypto` are ordinary local
- * names, and reaching them through `window` is already covered.
+ * Keep callee names such as `useState`, `memo` and `forEach` in `BUILT_INS`
+ * alone. Common application names like `location` and `history` are covered
+ * when reached through `window`.
  */
 export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // Browser host.
@@ -539,6 +532,28 @@ export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // Node host.
   'process',
   'Buffer',
+  // ECMAScript. `Reflect` is a receiver only: kept out of `BUILT_INS` so a
+  // program callable named `Reflect` still gets its call-result type.
+  'Reflect',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Symbol',
+  'BigInt',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Promise',
+  'Math',
+  'Date',
+  'RegExp',
+  'Error',
+  'JSON',
+  // The console every browser and Node supplies.
+  'console',
 ]);
 
 /**

@@ -1,7 +1,7 @@
 import { Minimatch } from 'minimatch';
 import path from 'node:path';
 import { compareCodeUnits } from '../../../../lib/utils.js';
-import { makeScopeId } from 'gitnexus-shared';
+import { lookupLexicalName, makeScopeId } from 'gitnexus-shared';
 import type {
   BindingRef,
   ParsedFile,
@@ -18,17 +18,16 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { declarationScope } from './module-kind.js';
 import { namespaceExportsForBindings } from '../../scope-resolution/scope/published-namespace-member.js';
-import { tsconfigFor, type TsconfigIndex, type TsconfigScope } from './tsconfig.js';
+import { tsconfigFor, type TsconfigScope } from './tsconfig.js';
 import {
-  nodePackageIsEsm,
-  owningPackage,
-  type NodeWorkspacePackages,
-} from './workspace-packages.js';
+  isProjectModule,
+  topLevelDeclarationsAreProgramGlobal,
+  type ModuleConfig,
+} from './module-exports.js';
+import { owningPackage, type NodeWorkspacePackages } from './workspace-packages.js';
 
-type Projects = {
-  tsconfigs: TsconfigIndex | null;
-  nodeWorkspacePackages: NodeWorkspacePackages | null;
-};
+// Declaration binding receives both indexes. Either can be null outside a configured project.
+type Projects = Required<ModuleConfig>;
 const projectsByFiles = new WeakMap<readonly ParsedFile[], Projects | undefined>();
 // TypeScript 7 enables strict checking by default. Keep only files for which
 // resolution can differ, using the same program membership as global names.
@@ -224,24 +223,6 @@ export function rememberDeclarationProjects(
   } else {
     projectsByFiles.delete(files);
   }
-}
-
-function isProjectModule(
-  file: string,
-  jsx: boolean,
-  config: TsconfigScope | null,
-  packages?: NodeWorkspacePackages | null,
-) {
-  const nodeModule = /^node(?:16|18|20|next)$/.test(config?.module ?? '');
-  const detection = config?.moduleDetection ?? (nodeModule ? 'force' : 'auto');
-  if (detection === 'force') return true;
-  if (detection === 'legacy') return false;
-  if (/\.[cm]ts$/.test(file)) return true;
-  if (jsx && (config?.jsx === 'react-jsx' || config?.jsx === 'react-jsxdev')) return true;
-  const nodeResolution = config?.moduleResolution
-    ? ['node16', 'nodenext'].includes(config.moduleResolution)
-    : nodeModule;
-  return nodeResolution && nodePackageIsEsm(file, packages);
 }
 
 function fileSelection(scope: TsconfigScope) {
@@ -608,6 +589,56 @@ function declarationPrograms(
   const standalone = new Set(config?.tsconfigs?.standalonePrograms);
   return { projectOf, membership, standalone };
 }
+
+/** A script can be included in several programs with different module settings. */
+export const createGlobalReceiverLookup: ScopeResolver['createGlobalReceiverLookup'] = (
+  files,
+  indexes,
+  resolutionConfig,
+) => {
+  const config = resolutionConfig as Projects | undefined;
+  const byName = new Map<string, Set<GlobalProject>>();
+  let programs: ReturnType<typeof declarationPrograms> | undefined;
+  let scripts: ParsedFile[] | undefined;
+
+  function declaringProjects(name: string) {
+    const declared = new Set<GlobalProject>();
+    scripts ??= files.filter(
+      (file) => declarationScope(file.captureSideChannel)?.scriptUnlessConfigured,
+    );
+    for (const file of scripts) {
+      // Only the file's own declarations count. An augmented lookup could
+      // republish a different script's globals into every including program.
+      const claim = lookupLexicalName(file.moduleScope, name, { scopes: indexes.scopeTree });
+      if (claim.status === 'absent') continue;
+      programs ??= declarationPrograms(files, indexes, config);
+      const { membership, projectOf } = programs;
+      const members = membership ? membership.get(file) : [projectOf(file)];
+      for (const project of members ?? []) {
+        const scope = typeof project === 'string' ? null : project;
+        if (topLevelDeclarationsAreProgramGlobal(file, config, scope)) declared.add(project);
+      }
+    }
+    return declared;
+  }
+
+  return (caller, name) => {
+    let declared = byName.get(name);
+    if (!declared) {
+      declared = declaringProjects(name);
+      byName.set(name, declared);
+    }
+    if (!programs || !declared.size) return false;
+    const members = programs.membership?.get(caller);
+    if (programs.membership && !members) return false;
+    // Match global binding publication. Use the caller's own program when
+    // available, otherwise its including programs must agree.
+    const owner = programs.projectOf(caller);
+    const visible = visiblePrograms(owner, members, programs.standalone);
+    if (visible.includes(owner)) return declared.has(owner);
+    return visible.every((project) => declared.has(project));
+  };
+};
 
 function arrayDeclarationPositions(file: ParsedFile): Set<string> {
   const positions = new Set<string>();

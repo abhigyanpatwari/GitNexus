@@ -17,6 +17,7 @@ import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
+  createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
 } from './global-declarations.js';
@@ -133,6 +134,7 @@ const typescriptScopeResolver: ScopeResolver = {
     indexTsSignatures(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
+  createGlobalReceiverLookup,
   selectReceiverTypeOwner: representativeUnionOwner,
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: suppressDestructuredReceiver,
