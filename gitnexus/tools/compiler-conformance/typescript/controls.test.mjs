@@ -299,10 +299,16 @@ test('TypeScript module-kind evidence survives serialization and is consumed onc
     );
     assert.ok(parsed);
     const captureSideChannel = typescriptProvider.collectCaptureSideChannel(file);
-    assert.equal(captureSideChannel, commonJs);
-    assert.equal(
+    if (prefix) {
+      assert.equal(captureSideChannel, commonJs);
+    } else {
+      assert.equal(captureSideChannel.kind, 'typescript-declarations');
+      assert.equal(captureSideChannel.scriptUnlessConfigured, true);
+      assert.equal(captureSideChannel.commonJs, commonJs);
+    }
+    assert.deepEqual(
       JSON.parse(JSON.stringify({ ...parsed, captureSideChannel })).captureSideChannel,
-      commonJs,
+      captureSideChannel,
     );
     assert.equal(typescriptProvider.collectCaptureSideChannel(file), undefined);
   }

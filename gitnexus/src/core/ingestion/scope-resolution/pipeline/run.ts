@@ -2367,6 +2367,12 @@ export function runScopeResolution(
           bindingIdentity: provider.namespaceBindingIdentity,
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
+          externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          hasGlobalReceiver: provider.createGlobalReceiverLookup?.(
+            emitParsedFiles,
+            indexes,
+            resolutionConfig,
+          ),
         },
         recordSourceBinding,
         recordHandledPropertyCall,
