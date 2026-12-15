@@ -379,11 +379,16 @@ void checkedMethod(Source src) { src.read()![0].save(); }
 void guarded(List<User?> xs) { xs[0]?.save(); }
 void asserted(List<User?> xs) { xs[0]!.save(); }
 void invalid(List<User?> xs) { xs[0].save(); }
+void onlyList(List<User?>? xs) { xs?[0].save(); }
+void both(List<User?>? xs) { xs?[0]?.save(); }
+void assertedAfterIndex(List<User?>? xs) { xs?[0]!.save(); }
 `,
       },
       [
         'Function:app.dart:guarded -> Method:app.dart:User.save#0',
         'Function:app.dart:asserted -> Method:app.dart:User.save#0',
+        'Function:app.dart:both -> Method:app.dart:User.save#0',
+        'Function:app.dart:assertedAfterIndex -> Method:app.dart:User.save#0',
       ],
     );
   }, 120_000);

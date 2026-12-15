@@ -1,4 +1,4 @@
-import 'models.dart';
+import r'models.dart';
 
 void checked(List<User> users, int? key) {
   if (key != null) {
@@ -13,4 +13,9 @@ void promoted(List<User> users, num key) {
 
 void bounded(List<User> users, Object key) {
   if (key is int && key >= 0) users[key].save();
+}
+
+void conditionalIndex(List<User?>? users) {
+  users?[0]?.save();
+  users?[0]!.save();
 }

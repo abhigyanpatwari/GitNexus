@@ -118,6 +118,20 @@ export function visibleAliases(
   );
 }
 
+function privateTypeVisible(
+  def: SymbolDefinition,
+  from: Scope,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (def.filePath !== from.filePath) return false;
+  if (!def.ownerId) return true;
+  // A nested classifier belongs to its lexical owner, even in the same file.
+  for (let scope: Scope | undefined = from; scope; scope = scopes.scopeTree.getParent(scope.id)) {
+    if (scope.ownedDefs.some((owner) => owner.nodeId === def.ownerId)) return true;
+  }
+  return false;
+}
+
 function protectedTypeVisible(
   def: SymbolDefinition,
   from: Scope,
@@ -153,14 +167,16 @@ function isVisibleLambdaType(
     (position && index.declarations.get(def.filePath)?.get(position)) ?? alias?.visibility;
   if (!visibility) return false;
   let visible: boolean | undefined;
-  if (visibility === 'protected') {
+  if (visibility === 'private') {
+    visible = privateTypeVisible(def, from, index.scopes);
+  } else if (visibility === 'protected') {
     visible =
       index.sourceVisible(from.filePath, def.filePath, 'public') &&
       protectedTypeVisible(def, from, index.scopes);
   } else {
     visible =
       from.filePath === def.filePath ||
-      (visibility !== 'private' && index.sourceVisible(from.filePath, def.filePath, visibility));
+      index.sourceVisible(from.filePath, def.filePath, visibility);
   }
   if (visible !== true || !alias) return visible;
   if (visiting.has(def.nodeId)) return undefined;
@@ -223,6 +239,56 @@ export const nonCallableTypes: ReadonlySet<string> = new Set(
   ].flatMap((type) => [type, type.slice(type.lastIndexOf('.') + 1)]),
 );
 
+// The name index stores Owner.Action without its package. A package prefix
+// is valid only when the declaration belongs to that exact package.
+function packageQualifiedMember(
+  parts: string[],
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const matches: SymbolDefinition[] = [];
+  for (let i = 1; i < parts.length - 1; i++) {
+    const packageName = parts.slice(0, i).join('.');
+    const qualifiedName = parts.slice(i).join('.');
+    for (const id of scopes.qualifiedNames.get(qualifiedName)) {
+      const type = scopes.defs.get(id);
+      if (!type?.ownerId || !isClassLike(type.type)) continue;
+      const pkg = getKotlinPackageFact(type.filePath);
+      if (pkg?.status === 'known' && pkg.packageName === packageName) matches.push(type);
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+// An import can bind Action directly. For Owner.Action, require every member
+// to belong to the owner selected in the parameter's declaration scope.
+function nestedLambdaType(
+  name: string,
+  scope: Scope,
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  if (!name.includes('.')) return;
+  const parts = name.split('.');
+  const [root, ...members] = parts;
+  const claim = lookupNameClaim(scope.id, root, scopes, {
+    purpose: 'type',
+    position: def.nameRange,
+  });
+  if (claim.status === 'absent') return packageQualifiedMember(parts, scopes);
+  if (claim.status !== 'resolved' || claim.bindings.length !== 1) return;
+  let owner = claim.bindings[0].def;
+  for (const member of members) {
+    if (!owner.qualifiedName || !isClassLike(owner.type)) return;
+    const nested = scopes.qualifiedNames
+      .get(owner.qualifiedName + '.' + member)
+      .map((id) => scopes.defs.get(id))
+      .filter((type) => type?.ownerId === owner.nodeId && isClassLike(type.type));
+    if (nested.length !== 1 || !nested[0]) return;
+    owner = nested[0];
+  }
+  return owner;
+}
+
 function acceptsNominalType(
   name: string,
   scope: Scope,
@@ -243,6 +309,8 @@ function acceptsNominalType(
     : visibleAliases(file, name, index.aliases);
   if (!candidates.length) {
     if (claim.status !== 'absent') return undefined;
+    const nested = nestedLambdaType(name, scope, def, index.scopes);
+    if (nested) return isVisibleLambdaType(nested, scope, index, visiting);
     // Kotlin accepts a lambda wherever Any is expected, but keep the verdict
     // unknown so a more specific callable overload can still outrank Any.
     if (name === 'Any' || name === 'kotlin.Any') return undefined;

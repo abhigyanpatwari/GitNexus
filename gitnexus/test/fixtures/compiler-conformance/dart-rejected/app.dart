@@ -68,3 +68,7 @@ void voidLocal(List<Writer> writers) {
   void key = 0;
   writers[key].write();
 }
+
+void uncheckedElement(List<Writer?>? writers) {
+  writers?[0].write();
+}

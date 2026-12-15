@@ -3398,6 +3398,62 @@ class WrongProjection : Mid<String>() {
   });
 });
 
+describe('Kotlin private nested SAM visibility', () => {
+  const fixture = useFixture('kotlin-private-sam', {
+    'Owners.kt': `package sample
+import sample.Owner.Action
+import sample.Owner.Action as ImportedAction
+
+private fun interface Local { fun run(): Int }
+open class Owner {
+    private fun interface Action { fun run(): Int }
+    fun fromOwner(): Int {
+        fun accept(vararg xs: Int, action: Action) = xs.size
+        return accept(1) { 2 }
+    }
+    class Nested {
+        fun fromNested(): Int {
+            fun accept(vararg xs: Int, action: Owner.Action) = xs.size
+            return accept(1) { 3 }
+        }
+    }
+}
+class Child : Owner() {
+    fun fromSubclass(): Int {
+        fun accept(vararg xs: Int, action: Action) = xs.size
+        return accept(1) { 4 }
+    }
+}
+class Other {
+    fun fromImport(): Int {
+        fun accept(vararg xs: Int, action: ImportedAction) = xs.size
+        return accept(1) { 5 }
+    }
+    fun fromQualified(): Int {
+        fun accept(vararg xs: Int, action: Owner.Action) = xs.size
+        return accept(1) { 6 }
+    }
+    fun fromPackage(): Int {
+        fun accept(vararg xs: Int, action: sample.Owner.Action) = xs.size
+        return accept(1) { 8 }
+    }
+    fun fromFile(): Int {
+        fun accept(vararg xs: Int, action: Local) = xs.size
+        return accept(1) { 7 }
+    }
+}`,
+  });
+
+  it('limits a private member to its owner and keeps a private top-level type visible file-wide', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter((edge) => edge.target === 'accept');
+    expect(calls.map((edge) => edge.source).sort()).toEqual([
+      'fromFile',
+      'fromNested',
+      'fromOwner',
+    ]);
+  });
+});
+
 describe('Kotlin protected nested SAM visibility', () => {
   const fixture = useFixture('kotlin-protected-sam', {
     'Base.kt': `package api

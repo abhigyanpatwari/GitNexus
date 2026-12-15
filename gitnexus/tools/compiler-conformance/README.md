@@ -158,7 +158,7 @@ The analyzer [rejects a callback](../../test/fixtures/compiler-conformance/dart-
 
 In [guard.dart](../../test/fixtures/compiler-conformance/dart-receivers/guard.dart), `key is int` promotes a `num` or `Object` key inside the branch. In [shadow.dart](../../test/fixtures/compiler-conformance/dart-receivers/shadow.dart), a local class named `List` leaves the SDK's `sdk.List<User>` accessible through its import prefix.
 
-For `List<User?>`, both `users[0]!.save()` and `users[0]?.save()` can reach `User.save`. For `List<User?>?`, `users![0]!.save()` checks both the list and the element. To count a call as rejected, the reporter requires an `UNCHECKED_USE_OF_NULLABLE_VALUE` diagnostic at the unguarded subscript or method name.
+For `List<User?>`, both `users[0]!.save()` and `users[0]?.save()` can reach `User.save`. For `List<User?>?`, `users?[0]` checks the list. The element needs its own check, as in `users?[0]?.save()` or `users?[0]!.save()`. The [rejected fixture](../../test/fixtures/compiler-conformance/dart-rejected/app.dart) requires an `UNCHECKED_USE_OF_NULLABLE_VALUE` diagnostic on the unguarded method call in `writers?[0].write()`.
 
 The [valid alias](../../test/fixtures/compiler-conformance/dart-receivers/alias.dart) and [invalid alias](../../test/fixtures/compiler-conformance/dart-rejected/alias.dart) both declare a type named `String`. One refers to `int` and the other to `double`. Only the first can index a list.
 
