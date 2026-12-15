@@ -290,7 +290,22 @@ function extractSingleParam(param: SyntaxNode, isOptionalBlock: boolean): DartPa
     isOptional: isOptionalBlock && !hasRequiredModifier(param),
     isVariadic: false, // Dart has no variadic params
   };
-  for (let i = 0; i < param.namedChildCount; i++) {
+  // In a shorthand callback such as int key(), the identifier has no
+  // 'name' field. The type before it belongs to the callback's result.
+  const count = param.namedChildCount;
+  if (info.name === '<unknown>' && count > 1) {
+    const parts = param.namedChildren;
+    const name = parts.find((child) => child.type === 'identifier');
+    if (name && parts.some((child) => child.type === 'formal_parameter_list'))
+      return {
+        ...info,
+        name: name.text,
+        type: 'Function',
+        rawType: 'Function',
+        nullableHeritageType: null,
+      };
+  }
+  for (let i = 0; i < count; i++) {
     const child = param.namedChild(i);
     if (child && TYPE_NODE_TYPES.has(child.type)) {
       setParameterType(info, child, param.namedChild(i + 1));

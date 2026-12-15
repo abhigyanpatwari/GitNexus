@@ -7,6 +7,7 @@
  * parameter or local it names when that type cannot let another overload
  * apply; calls whose winner cannot be proven stay unresolved.
  */
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
@@ -449,6 +450,31 @@ fun number() = choose(1)
         'Function:Caller.kt:local#1~Int -> Function:Types.kt:pick#1~Int',
         'Function:Alias.kt:number#0 -> Function:Alias.kt:choose#1~kotlin.Int',
         'Function:AliasCaller.kt:alias#1~Int -> Function:Alias.kt:choose#1~Int',
+      ],
+    );
+  }, 120_000);
+
+  it('keeps nullability on an alias target and on each use of a shadowed Int during replay', async () => {
+    const root = new URL(
+      '../../../../../test/fixtures/compiler-conformance/kotlin-overloads/',
+      import.meta.url,
+    );
+    const files = ['NullableAlias.kt', 'NullableWidth.kt', 'NullableCustom.kt'];
+    await assertCachedCalls(
+      Object.fromEntries(files.map((file) => [file, readFileSync(new URL(file, root), 'utf8')])),
+      [
+        // Top-level graph IDs keep normalized formals. FIR checks the declaration site of Any?.
+        'Function:NullableAlias.kt:aliasAsArgument#1~Int -> Function:NullableAlias.kt:nullableAliasPick#1~Any',
+        'Function:NullableAlias.kt:aliasAsParameter#1~String -> Function:NullableAlias.kt:nullableAliasTarget#1~Int',
+        'Function:NullableWidth.kt:literalWidth#0 -> Method:NullableWidth.kt:Width.chooseWidth#1~Long',
+        'Function:NullableWidth.kt:nullableWidth#1~Int -> Method:NullableWidth.kt:Width.chooseWidth#1~Int?',
+        'Function:NullableWidth.kt:knownWidth#1~Int -> Method:NullableWidth.kt:Width.chooseWidth#1~Long',
+        'Function:NullableCustom.kt:literalChoice#0 -> Method:NullableCustom.kt:Custom.chooseCustom#1~Long',
+        'Function:NullableCustom.kt:nullableChoice#1~Int -> Method:NullableCustom.kt:Custom.chooseCustom#1~Int?',
+        'Function:NullableCustom.kt:knownChoice#1~Int -> Method:NullableCustom.kt:Custom.chooseCustom#1~Int?',
+        'Function:NullableCustom.kt:boxedCustom#1~Int -> Method:NullableCustom.kt:Custom.chooseBoxed#1~Int?',
+        'Function:NullableCustom.kt:boxedPrimitive#1~kotlin.Int? -> Method:NullableCustom.kt:Custom.chooseBoxed#1~kotlin.Int?',
+        'Function:NullableCustom.kt:boxedLiteral#0 -> Method:NullableCustom.kt:Custom.chooseBoxed#1~kotlin.Int?',
       ],
     );
   }, 120_000);

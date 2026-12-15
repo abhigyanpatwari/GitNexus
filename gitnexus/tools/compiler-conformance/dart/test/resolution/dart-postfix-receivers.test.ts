@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
   describe,
   it,
@@ -612,6 +613,30 @@ void rejected(List<User> users, Invalid key) { users[key].save(); }
 `,
     },
     ['Function:use.dart:allowed -> Method:use.dart:User.save#0'],
+  );
+}, 120_000);
+
+it('rejects function keys on replay without rejecting an integer alias with a callback type argument', async () => {
+  const callbacks = new URL(
+    '../../../../../test/fixtures/compiler-conformance/dart-rejected/callbacks.dart',
+    import.meta.url,
+  );
+  await assertCachedCalls(
+    {
+      'callbacks.dart': readFileSync(callbacks, 'utf8'),
+      'aliases.dart': `import 'dart:core' hide List;
+import 'dart:core' as sdk show List;
+import 'app.dart';
+typedef List<T> = int;
+void nested(sdk.List<Writer> writers, List<int Function()> key) { writers[key].write(); }`,
+      'app.dart': `class Writer { void write() {} }
+typedef Index<T> = int;
+void valid(List<Writer> writers, Index<int Function()> key) { writers[key].write(); }`,
+    },
+    [
+      'Function:app.dart:valid -> Method:app.dart:Writer.write#0',
+      'Function:aliases.dart:nested -> Method:app.dart:Writer.write#0',
+    ],
   );
 }, 120_000);
 

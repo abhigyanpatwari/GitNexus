@@ -64,10 +64,16 @@ const nonIntegerIndexTypes = new Set([
   'Function',
 ]);
 
+// A complete function or record type ends in its parameter or field list.
+// The same syntax inside an integer alias's type arguments ends in '>'.
+export function nonIntegerIndexShape(type: string): boolean {
+  return type.endsWith('?') || type.endsWith(')');
+}
+
 /** A promoted int? arrives as int in its branch. Leave unknown names alone
  * because a type alias or a type parameter can denote int. */
 export function invalidDartListIndex(type: string): boolean {
-  if (type.endsWith('?')) return true;
+  if (nonIntegerIndexShape(type)) return true;
   const args = type.indexOf('<');
   const base = args < 0 ? type : type.slice(0, args);
   return nonIntegerIndexTypes.has(base.slice(base.lastIndexOf('.') + 1));

@@ -40,6 +40,11 @@
       "wildcardPick",
       "customPick",
       "aliasPick",
+      "nullableAliasPick",
+      "nullableAliasTarget",
+      "chooseWidth",
+      "chooseCustom",
+      "chooseBoxed",
       "takeGadget",
       "Make",
       "Marker",
@@ -55,8 +60,8 @@
       "enqueueAfter",
       "pickWidth"
     ],
-    "sites": 111,
-    "edges": 105
+    "sites": 122,
+    "edges": 116
   },
   {
     "project": "kotlin-rejected",

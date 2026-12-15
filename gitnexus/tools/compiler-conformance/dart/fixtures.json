@@ -8,13 +8,13 @@
   {
     "project": "dart-receivers",
     "families": ["getUser", "getTyped", "getUserAsync", "save"],
-    "sites": 45,
-    "edges": 42
+    "sites": 46,
+    "edges": 43
   },
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 28,
+    "sites": 36,
     "edges": 0,
     "diagnostics": [
       "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
@@ -33,6 +33,14 @@
       "app.dart:60:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "app.dart:64:10 USE_OF_VOID_RESULT",
       "app.dart:69:10 USE_OF_VOID_RESULT",
+      "callbacks.dart:7:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:16:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:20:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:24:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:28:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:32:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "callbacks.dart:36:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "comment.dart:5:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "comment.dart:10:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "comment.dart:15:9 UNCHECKED_USE_OF_NULLABLE_VALUE",

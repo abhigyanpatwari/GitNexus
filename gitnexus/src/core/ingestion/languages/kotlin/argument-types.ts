@@ -218,7 +218,7 @@ const TYPE_NODES: ReadonlySet<string> = new Set([
   'parenthesized_type',
 ]);
 
-function typeChild(node: SyntaxNode): SyntaxNode | undefined {
+export function typeChild(node: SyntaxNode): SyntaxNode | undefined {
   return (
     node.namedChildren.find((child) => child !== null && TYPE_NODES.has(child.type)) ?? undefined
   );

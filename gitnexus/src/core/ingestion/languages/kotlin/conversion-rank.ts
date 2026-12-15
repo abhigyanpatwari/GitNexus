@@ -51,14 +51,18 @@ function nullableRank(argument: string, paramType: string): number | undefined {
 
 function differentIntegerTypes(argument: string, paramType: string): boolean {
   return (
-    (argument.startsWith('<Int:') && BASIC_TYPES.has(paramType)) ||
-    (paramType.startsWith('<Int:') && BASIC_TYPES.has(argument))
+    (argument.startsWith('<Int:') && BASIC_TYPES.has(paramType.replace(/\?$/, ''))) ||
+    (paramType.startsWith('<Int:') && BASIC_TYPES.has(argument.replace(/\?$/, '')))
   );
 }
 
+function unqualifiedInteger(type: string): string {
+  return type === 'kotlin.Int' || type === 'kotlin.Int?' ? type.slice('kotlin.'.length) : type;
+}
+
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
-  const argument = argType === 'kotlin.Int' ? 'Int' : argType;
-  if (paramType === 'kotlin.Int') paramType = 'Int';
+  const argument = unqualifiedInteger(argType);
+  paramType = unqualifiedInteger(paramType);
   if (argument === paramType) return 0;
   if (differentIntegerTypes(argument, paramType)) return Infinity;
   if (argument.startsWith('(')) return callbackConversion(argument, paramType);

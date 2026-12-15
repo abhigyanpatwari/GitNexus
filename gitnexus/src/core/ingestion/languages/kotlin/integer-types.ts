@@ -29,8 +29,14 @@ function integerName(
   const position = declarationPosition(def.nameRange);
   const target = kotlinLambdaFacts
     .get(def.filePath)
-    ?.aliases.find(([key]) => key === position)?.[2];
-  return target === 'Int' ? '' : (target ?? '');
+    ?.aliases.find(([key]) => key === position)?.[3];
+  return target === 'Int' || target === 'Int?' ? '' : (target ?? '');
+}
+
+// An alias can already denote a nullable type. An unresolved binding must
+// stay opaque, even when a use of that name carries a nullable suffix.
+export function nullableIntegerType(name: string): string {
+  return !name || name.endsWith('?') ? name : name + '?';
 }
 
 /** Resolve a potentially shadowed default import only after linking. */
@@ -44,10 +50,13 @@ export function kotlinIntegerTypes(files: readonly ParsedFile[], scopes: ScopeRe
     for (const scope of file.scopes) {
       for (const def of scope.ownedDefs) {
         const types = def.declaredParameterTypes ?? def.parameterTypes;
-        if (types?.includes('Int'))
+        if (types?.some((type) => type === 'Int' || type === 'Int?'))
           parameterViews.set(
             def,
-            types.map((type) => (type === 'Int' ? name : type)),
+            types.map((type) => {
+              if (type === 'Int?') return nullableIntegerType(name);
+              return type === 'Int' ? name : type;
+            }),
           );
       }
     }

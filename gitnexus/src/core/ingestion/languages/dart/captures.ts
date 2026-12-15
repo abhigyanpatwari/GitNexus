@@ -1375,13 +1375,20 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
   }
 }
 
-/** An alias can have a function, nullable or generic right-hand side.
- * Record only a whole name, never a return type or part of a qualified name. */
+/** Keep a whole name or function type. A callback returning int is not an
+ * integer, and a prefix alone cannot identify a qualified type. */
 function simpleAliasTarget(alias: SyntaxNode): Capture | undefined {
   const equals = alias.children.find((child) => child.type === '=');
-  if (!equals) return;
+  if (!equals) {
+    // Old-style typedefs put the alias name between the result and parameters.
+    const params = alias.namedChildren.find((child) => child.type === 'formal_parameter_list');
+    return params && syntheticCapture('@declaration.field-type', params, 'Function');
+  }
   const target = nextDartNonCommentSibling(equals);
-  if (target?.type === 'type_identifier' && !nextDartNonCommentSibling(target))
+  if (
+    (target?.type === 'type_identifier' || target?.type === 'function_type') &&
+    !nextDartNonCommentSibling(target)
+  )
     return nodeToCapture('@declaration.field-type', target);
 }
 
@@ -1417,6 +1424,7 @@ function fieldTypeNode(declNode: SyntaxNode): SyntaxNode | null {
     if (
       child?.type === 'type_identifier' ||
       child?.type === 'nullable_type' ||
+      child?.type === 'function_type' ||
       child?.type === 'void_type'
     )
       return child;

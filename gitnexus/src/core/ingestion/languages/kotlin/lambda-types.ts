@@ -5,6 +5,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { isJvmSourceVisible } from '../jvm/source-visibility.js';
 import { kotlinUnprovenInheritance } from './qualified-callee.js';
 import { isKotlinFunInterface, kotlinLambdaType } from './arity-metadata.js';
+import { typeChild } from './argument-types.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import {
   declarationPosition,
@@ -15,7 +16,12 @@ import {
 type Visibility = ReturnType<typeof declarationVisibility>;
 export interface KotlinLambdaFacts {
   readonly declarations: [string, Visibility][];
-  readonly aliases: [string, Visibility, string][];
+  readonly aliases: [
+    position: string,
+    visibility: Visibility,
+    classifier: string,
+    spelling: string,
+  ][];
   readonly tails: [string, string | true][];
 }
 
@@ -43,7 +49,20 @@ export function captureLambdaType(
   }
   const target = kotlinLambdaType(node);
   if (target === true) facts.declarations.push([position, visibility]);
-  else if (target) facts.aliases.push([position, visibility, target]);
+  else if (target) facts.aliases.push([position, visibility, target, aliasSpelling(node)]);
+}
+
+// Callable lookup uses the classifier alone. Overload ranking needs the
+// target as written, including generics and nullability outside parentheses.
+function aliasSpelling(node: SyntaxNode): string {
+  let type = typeChild(node);
+  let nullable = false;
+  while (type?.type === 'nullable_type' || type?.type === 'parenthesized_type') {
+    nullable ||= type.type === 'nullable_type';
+    type = typeChild(type);
+  }
+  if (type?.type !== 'user_type') return '';
+  return nullable ? type.text + '?' : type.text;
 }
 
 export function resolvedLambdaTailName(def: SymbolDefinition): Tail {

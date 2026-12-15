@@ -107,8 +107,9 @@ describe('F28 — Dart typedef capture (scope layer)', () => {
     expect(names).toContain('Pred');
   });
 
-  it('keeps function aliases and records only a complete simple target', () => {
+  it('records complete callback targets separately from simple names', () => {
     const source = `typedef Callback = void Function();
+typedef int Legacy();
 typedef Index<T> = int;
 typedef Count = /* integer */ int;
 typedef Pair = (int, int);
@@ -120,14 +121,15 @@ typedef Convert<T> = int Function(T);`;
       .filter((m) => m['@declaration.type_alias'])
       .map((m) => [m['@declaration.name']?.text, m['@declaration.field-type']?.text]);
     expect(aliases).toEqual([
-      ['Callback', undefined],
+      ['Callback', 'void Function()'],
+      ['Legacy', 'Function'],
       ['Index', 'int'],
       ['Count', 'int'],
       ['Pair', undefined],
       ['Nullable', undefined],
       ['Generic', undefined],
       ['Qualified', undefined],
-      ['Convert', undefined],
+      ['Convert', 'int Function(T)'],
     ]);
   });
 

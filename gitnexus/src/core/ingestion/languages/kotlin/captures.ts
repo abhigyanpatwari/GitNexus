@@ -570,7 +570,9 @@ export function emitKotlinScopeCaptures(
             String(arity.requiredParameterCount),
           );
         }
-        if (arity.declaredParameterTypes && fnNode.parent?.type === 'class_body') {
+        // Top-level overloads need the same nullable formals as members.
+        // Keep parameter-types unchanged for the declaration's graph ID.
+        if (arity.declaredParameterTypes) {
           grouped['@declaration.declared-parameter-types'] = syntheticCapture(
             '@declaration.declared-parameter-types',
             fnNode,

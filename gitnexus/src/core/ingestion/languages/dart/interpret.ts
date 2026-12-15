@@ -26,7 +26,7 @@ import type {
   SourcePosition,
 } from 'gitnexus-shared';
 import { dartNominalType } from './nullable-heritage.js';
-import { invalidDartListIndex, listType } from './built-ins.js';
+import { invalidDartListIndex, listType, nonIntegerIndexShape } from './built-ins.js';
 import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -188,6 +188,7 @@ function indexAliasTarget(via: IndexRoute, name: string): string | typeof shadow
     if (!def.declaredType || seen.has(def.nodeId)) return;
     seen.add(def.nodeId);
     target = def.declaredType;
+    if (nonIntegerIndexShape(target)) return target;
     scope = scopes.moduleScopes.get(def.filePath);
     position = def.nameRange;
   }
@@ -198,7 +199,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   if (!key) return false;
   if (key.kind === 'literal') return invalidDartListIndex(key.value);
   const type = asserted ? key.value.replace(/\?$/, '') : key.value;
-  if (type.endsWith('?')) return true;
+  if (nonIntegerIndexShape(type)) return true;
   // Resolve the declared name before treating a spelling such as List<T>
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
@@ -280,6 +281,10 @@ function bindingType(captures: CaptureMatch, text: string): string {
   // when the parameter lost its type arguments or the collection is raw.
   // A bare container name could bind a same-named user class.
   if (captures['@type-binding.parameter'] || captures['@type-binding.annotation']) {
+    // The nominal parser cannot represent callback signatures. Preserve the
+    // outer type so List<T> Function() and List<int Function()> remain distinct
+    // until the index step has checked whether List is an integer alias.
+    if (listType.test(text) && text.includes('(')) return text;
     if (/^(?:List|Set|Iterable|Future|FutureOr|Stream)\??$/.test(text))
       return text.replace(/\?$/, '') + '<dynamic>';
     if (/^(?:Set|Iterable|Future|FutureOr|Stream)</.test(text)) return text;
