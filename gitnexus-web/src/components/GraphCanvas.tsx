@@ -28,7 +28,7 @@ import { QueryFAB } from './QueryFAB';
 import Graph from 'graphology';
 import { useTranslation } from 'react-i18next';
 import { LARGE_GRAPH_EDGE_THRESHOLD, LARGE_GRAPH_NODE_THRESHOLD } from '../config/ui-constants';
-import { shouldConfirmGraphLoad } from '../lib/graph-load-decision';
+import { getGraphLoadWarning } from '../lib/graph-load-decision';
 
 export interface GraphCanvasHandle {
   focusNode: (nodeId: string) => void;
@@ -257,13 +257,13 @@ export const GraphCanvas = forwardRef<GraphCanvasHandle>((_, ref) => {
   // comes from app state (captured at connect time), so it is authoritative and
   // available immediately — not derived from the async `availableRepos` list.
   const handleLoadGraphAnyway = useCallback(() => {
-    const needsConfirm = shouldConfirmGraphLoad({
+    const warning = getGraphLoadWarning({
       nodeCount: chatOnlyNodeCount,
       threshold: LARGE_GRAPH_NODE_THRESHOLD,
       edgeCount: chatOnlyEdgeCount,
       edgeThreshold: LARGE_GRAPH_EDGE_THRESHOLD,
     });
-    if (needsConfirm) {
+    if (warning) {
       // Fail SAFE, not open: if there's no usable confirm dialog (some embedded
       // webviews) or it throws, treat it as declined rather than loading a
       // graph we couldn't warn about (#2178).
@@ -271,11 +271,16 @@ export const GraphCanvas = forwardRef<GraphCanvasHandle>((_, ref) => {
       if (!canPrompt) return;
       let confirmed = false;
       try {
-        confirmed = window.confirm(
-          chatOnlyNodeCount != null && chatOnlyNodeCount > LARGE_GRAPH_NODE_THRESHOLD
-            ? t('canvas.chatOnly.loadAnywayWarning', { count: chatOnlyNodeCount.toLocaleString() })
-            : t('canvas.chatOnly.loadAnywayWarningUnknown'),
-        );
+        const message =
+          warning.kind === 'unknown'
+            ? t('canvas.chatOnly.loadAnywayWarningUnknown')
+            : t(
+                warning.kind === 'nodes'
+                  ? 'canvas.chatOnly.loadAnywayWarning'
+                  : 'canvas.chatOnly.loadAnywayEdgeWarning',
+                { count: warning.count.toLocaleString() },
+              );
+        confirmed = window.confirm(message);
       } catch {
         return;
       }

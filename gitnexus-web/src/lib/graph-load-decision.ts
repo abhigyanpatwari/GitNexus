@@ -25,7 +25,7 @@ export interface SkipGraphDecisionInput {
   edgeThreshold?: number;
 }
 
-const isOver = (count: number | null | undefined, threshold: number | undefined): boolean =>
+const isOver = (count: number | null | undefined, threshold: number | undefined): count is number =>
   typeof threshold === 'number' &&
   typeof count === 'number' &&
   Number.isFinite(count) &&
@@ -57,14 +57,19 @@ export function decideSkipGraph({
  * "Load graph anyway" needs confirmation unless both counts are known and
  * within the same thresholds used for automatic chat-only mode.
  */
-export function shouldConfirmGraphLoad({
+export function getGraphLoadWarning({
   nodeCount,
   threshold,
   edgeCount,
   edgeThreshold,
-}: Required<Omit<SkipGraphDecisionInput, 'explicit'>>): boolean {
-  if (!Number.isFinite(nodeCount) || !Number.isFinite(edgeCount)) return true;
-  return decideSkipGraph({ explicit: undefined, nodeCount, threshold, edgeCount, edgeThreshold });
+}: Required<Omit<SkipGraphDecisionInput, 'explicit'>>):
+  | { kind: 'nodes' | 'edges'; count: number }
+  | { kind: 'unknown' }
+  | null {
+  if (isOver(nodeCount, threshold)) return { kind: 'nodes', count: nodeCount };
+  if (isOver(edgeCount, edgeThreshold)) return { kind: 'edges', count: edgeCount };
+  if (!Number.isFinite(nodeCount) || !Number.isFinite(edgeCount)) return { kind: 'unknown' };
+  return null;
 }
 
 /**

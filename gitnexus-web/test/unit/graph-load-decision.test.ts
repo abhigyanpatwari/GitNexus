@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   decideSkipGraph,
   parseSkipGraphParam,
-  shouldConfirmGraphLoad,
+  getGraphLoadWarning,
 } from '../../src/lib/graph-load-decision';
 
 const THRESHOLD = 25_000;
@@ -124,26 +124,39 @@ describe('parseSkipGraphParam', () => {
   });
 });
 
-describe('shouldConfirmGraphLoad', () => {
-  const edgeThreshold = 50_000;
-  const confirm = (nodeCount: number | null | undefined, edgeCount: number | null | undefined) =>
-    shouldConfirmGraphLoad({ nodeCount, threshold: THRESHOLD, edgeCount, edgeThreshold });
+describe('getGraphLoadWarning', () => {
+  const warning = (nodeCount: number | null | undefined, edgeCount: number | null | undefined) =>
+    getGraphLoadWarning({
+      nodeCount,
+      threshold: THRESHOLD,
+      edgeCount,
+      edgeThreshold: EDGE_THRESHOLD,
+    });
 
-  it('confirms when either count exceeds its threshold', () => {
-    expect(confirm(THRESHOLD + 1, 500)).toBe(true);
-    expect(confirm(500, edgeThreshold + 1)).toBe(true);
+  it('identifies the count that makes the graph too large', () => {
+    expect(warning(THRESHOLD + 1, 500)).toEqual({ kind: 'nodes', count: THRESHOLD + 1 });
+    expect(warning(500, EDGE_THRESHOLD + 1)).toEqual({ kind: 'edges', count: EDGE_THRESHOLD + 1 });
   });
 
-  it('does not confirm when both counts are known and within their thresholds', () => {
-    expect(confirm(500, 500)).toBe(false);
-    expect(confirm(THRESHOLD, edgeThreshold)).toBe(false);
+  it('keeps the known reason when the other count is missing or also over threshold', () => {
+    expect(warning(null, EDGE_THRESHOLD + 1)).toEqual({ kind: 'edges', count: EDGE_THRESHOLD + 1 });
+    expect(warning(THRESHOLD + 1, null)).toEqual({ kind: 'nodes', count: THRESHOLD + 1 });
+    expect(warning(THRESHOLD + 1, EDGE_THRESHOLD + 1)).toEqual({
+      kind: 'nodes',
+      count: THRESHOLD + 1,
+    });
+  });
+
+  it('returns no warning when both counts are known and within their thresholds', () => {
+    expect(warning(500, 500)).toBeNull();
+    expect(warning(THRESHOLD, EDGE_THRESHOLD)).toBeNull();
   });
 
   it.each([null, undefined, NaN, Infinity])(
-    'confirms when either count is unknown (%s)',
+    'warns the size is unknown when either count is missing or invalid (%s)',
     (count) => {
-      expect(confirm(count, 500)).toBe(true);
-      expect(confirm(500, count)).toBe(true);
+      expect(warning(count, 500)).toEqual({ kind: 'unknown' });
+      expect(warning(500, count)).toEqual({ kind: 'unknown' });
     },
   );
 });
