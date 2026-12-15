@@ -45,6 +45,14 @@
       "chooseWidth",
       "chooseCustom",
       "chooseBoxed",
+      "pick",
+      "same",
+      "chainArgument",
+      "chainParameter",
+      "chainOptional",
+      "beforeParameter",
+      "beforeLocal",
+      "afterLocal",
       "takeGadget",
       "Make",
       "Marker",
@@ -60,8 +68,8 @@
       "enqueueAfter",
       "pickWidth"
     ],
-    "sites": 122,
-    "edges": 116
+    "sites": 136,
+    "edges": 130
   },
   {
     "project": "kotlin-rejected",

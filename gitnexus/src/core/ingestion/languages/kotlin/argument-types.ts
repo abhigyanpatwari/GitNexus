@@ -29,8 +29,10 @@ type ArgumentType =
 
 /** The suffix records an explicit arity. No suffix allows an implicit `it`. */
 export const KOTLIN_LAMBDA = '<lambda>';
-// Unqualified Int needs the declaring file's imports and package siblings.
+// A local classifier is visible only after its declaration. Remember whether
+// it was in scope at the annotation, even if the argument is used much later.
 export const KOTLIN_INT_REFERENCE = '<Int>';
+export const KOTLIN_LOCAL_INT = '<local.Int>';
 
 function lambdaType(lambda: SyntaxNode): string {
   const params = lambda.namedChildren.find((node) => node.type === 'lambda_parameters');
@@ -69,7 +71,8 @@ export function kotlinArgumentTypes(
 }
 
 function bindsOutOfSlot(arg: SyntaxNode): boolean {
-  return arg.children.some((child) => !child.isNamed && (child.type === '=' || child.type === '*'));
+  // A spread is a positional spread_expression, even before a trailing lambda.
+  return arg.children.some((child) => !child.isNamed && child.type === '=');
 }
 
 function argumentType(arg: SyntaxNode): ArgumentType {
@@ -136,8 +139,8 @@ function integerExpressionType(
   let hasVariable = false;
   let hasReference = false;
   while (pending.length) {
-    const value = pending.pop()!;
-    if (value.isExtra) continue;
+    const value = pending.pop();
+    if (!value || value.isExtra) continue;
     if (
       value.type === 'additive_expression' ||
       value.type === 'multiplicative_expression' ||
@@ -195,15 +198,37 @@ function inferredVariableType(arg: SyntaxNode, type: string | undefined): string
   return variableArgumentType(arg, type);
 }
 
+const localIntegers: TreeCache<number> = new WeakMap();
+
+function hasLocalInt(node: SyntaxNode): boolean {
+  for (let block = node.parent; block; block = block.parent) {
+    if (block.type === 'class_declaration') return false;
+    if (block.type !== 'statements') continue;
+    const start = cached(localIntegers, block, () => {
+      const declaration = block.namedChildren.find(
+        (child) =>
+          child.type === 'class_declaration' &&
+          child.namedChildren.find((part) => part.type === 'type_identifier')?.text === 'Int',
+      );
+      return declaration?.startIndex ?? Infinity;
+    });
+    if (start <= node.startIndex) return true;
+  }
+  return false;
+}
+
 function variableArgumentType(node: SyntaxNode, type: string): string {
   if (isTypeParameter(node, type)) return '';
-  return type === 'Int' ? KOTLIN_INT_REFERENCE : type;
+  if (type !== 'Int') return type;
+  return hasLocalInt(node) ? KOTLIN_LOCAL_INT : KOTLIN_INT_REFERENCE;
 }
 
 function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
   if (typeNode?.type === 'nullable_type') {
     const inner = typeChild(typeNode);
-    return inner && variableTypeSpelling(inner) ? inner.text + '?' : '';
+    const type = inner && variableTypeSpelling(inner);
+    if (!type) return '';
+    return (type === KOTLIN_INT_REFERENCE ? 'Int' : type) + '?';
   }
   if (typeNode?.type !== 'user_type') return '';
   if (typeNode.namedChildCount !== 1) return typeNode.text === 'kotlin.Int' ? 'kotlin.Int' : '';

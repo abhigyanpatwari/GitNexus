@@ -6,7 +6,7 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import { excludesCall, resolveKotlinClassifierFactory } from './classifier-factories.js';
-import { KOTLIN_INT_REFERENCE } from './argument-types.js';
+import { KOTLIN_INT_REFERENCE, KOTLIN_LOCAL_INT } from './argument-types.js';
 import { kotlinIntegerTypes, nullableIntegerType } from './integer-types.js';
 
 // Box() and Box(1) may select a factory and a constructor respectively.
@@ -30,12 +30,20 @@ export function kotlinFactoryOrConstructor(
   return fn;
 }
 
-function argumentCallType(call: ReferenceSite, scopes: ScopeResolutionIndexes): string {
+type IntegerType = ReturnType<typeof kotlinIntegerTypes>;
+
+function argumentCallType(
+  call: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  integer: IntegerType,
+): string {
   // A star-imported factory hidden by a classifier lives outside the ordinary
   // binding table. Use the same winner as the call itself.
   const factory = resolveKotlinClassifierFactory(call, scopes);
   if (factory)
-    return factory.kind === 'resolved' ? factoryReturnType(factory.definition, scopes) : '';
+    return factory.kind === 'resolved'
+      ? factoryReturnType(factory.definition, scopes, integer)
+      : '';
   const file = scopes.scopeTree.getScope(call.inScope)?.filePath;
   const claim = lookupNameClaim(call.inScope, call.name, scopes, {
     position: call.atRange,
@@ -46,11 +54,15 @@ function argumentCallType(call: ReferenceSite, scopes: ScopeResolutionIndexes): 
   if (claim.status !== 'resolved') return '';
   const def = kotlinFactoryOrConstructor(claim.bindings, call);
   if (!def) return '';
-  if (def.type === 'Class') return call.name;
-  return factoryReturnType(def, scopes);
+  if (def.type === 'Class') return call.name === 'Int' ? integer(call.inScope) : call.name;
+  return factoryReturnType(def, scopes, integer);
 }
 
-function factoryReturnType(def: SymbolDefinition, scopes: ScopeResolutionIndexes): string {
+function factoryReturnType(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  integer: IntegerType,
+): string {
   const module = scopes.moduleScopes.get(def.filePath);
   const name = def.qualifiedName;
   if (!module || !name) return '';
@@ -62,12 +74,17 @@ function factoryReturnType(def: SymbolDefinition, scopes: ScopeResolutionIndexes
     result.bindingRange.startCol !== def.declarationRange.startCol
   )
     return '';
-  return result.rawName === 'Int' ? 'kotlin.Int' : result.rawName;
+  return result.rawName === 'Int' ? integer(module) : result.rawName;
 }
 
 // Bare Int is an integer literal. Only a declared type can carry '?'.
 function needsIntegerBinding(type: string): boolean {
-  return type === KOTLIN_INT_REFERENCE || type === 'Int?';
+  return (
+    type === KOTLIN_INT_REFERENCE ||
+    type === 'Int?' ||
+    type === KOTLIN_LOCAL_INT ||
+    type === KOTLIN_LOCAL_INT + '?'
+  );
 }
 
 export const resolveKotlinArgumentCalls: NonNullable<
@@ -83,7 +100,6 @@ export const resolveKotlinArgumentCalls: NonNullable<
       !file.referenceSites.some((site) => site.argumentTypes?.some(needsIntegerBinding))
     )
       continue;
-    const integer = integerTypes.get(file.filePath) ?? 'kotlin.Int';
     const calls = new Map<string, ReferenceSite>();
     for (const site of file.referenceSites) {
       if (site.kind === 'call' && site.callForm === 'free')
@@ -94,10 +110,12 @@ export const resolveKotlinArgumentCalls: NonNullable<
       const inputs = sources?.[sourceRangeKey(site.atRange)];
       if (!inputs && !site.argumentTypes.some(needsIntegerBinding)) return site;
       const argumentTypes = site.argumentTypes.map((type, index) => {
-        if (type === KOTLIN_INT_REFERENCE) return integer;
-        if (type === 'Int?') return nullableIntegerType(integer);
+        if (needsIntegerBinding(type)) {
+          const name = integerTypes(site.inScope, !type.startsWith(KOTLIN_LOCAL_INT));
+          return type.endsWith('?') ? nullableIntegerType(name) : name;
+        }
         const inner = inputs && calls.get(inputs[index]);
-        return inner ? argumentCallType(inner, scopes) : type;
+        return inner ? argumentCallType(inner, scopes, integerTypes) : type;
       });
       return { ...site, argumentTypes };
     });

@@ -479,6 +479,35 @@ fun number() = choose(1)
     );
   }, 120_000);
 
+  it('uses the nearest Int declaration and follows imported alias chains during replay', async () => {
+    const root = new URL(
+      '../../../../../test/fixtures/compiler-conformance/kotlin-overloads/',
+      import.meta.url,
+    );
+    const files = ['Nested.kt', 'Chained.kt', 'NumbersBase.kt', 'DeclarationOrder.kt'];
+    await assertCachedCalls(
+      Object.fromEntries(files.map((file) => [file, readFileSync(new URL(file, root), 'utf8')])),
+      [
+        'Method:Nested.kt:Container.inner#1 -> Method:Nested.kt:Container.pick#1~Int',
+        'Method:Nested.kt:Container.copy#1 -> Method:Nested.kt:Container.pick#1~Int',
+        'Method:Nested.kt:Container.create#0 -> Class:Nested.kt:Int',
+        'Method:Nested.kt:Container.create#0 -> Method:Nested.kt:Container.pick#1~Int',
+        'Method:Nested.kt:Container.text#1 -> Method:Nested.kt:Container.pick#1~String',
+        'Function:Nested.kt:outer#2~Container,Int -> Method:Nested.kt:Container.pick#1~String',
+        'Function:Nested.kt:returned#1~Container -> Function:Nested.kt:word#0',
+        'Function:Nested.kt:returned#1~Container -> Method:Nested.kt:Container.pick#1~String',
+        'Function:Nested.kt:plain#1~Int -> Function:Nested.kt:same#1~String',
+        'Function:Chained.kt:chainTyped#1~Int -> Function:Chained.kt:chainArgument#1~kotlin.Int',
+        'Function:Chained.kt:chainLiteral#0 -> Function:Chained.kt:chainParameter#1~Int',
+        'Function:Chained.kt:chainKnown#1~kotlin.Int -> Function:Chained.kt:chainParameter#1~Int',
+        'Function:Chained.kt:chainNullable#1~kotlin.Int? -> Function:Chained.kt:chainOptional#1~Int',
+        'Function:DeclarationOrder.kt:keepTypes#1~Int -> Function:DeclarationOrder.kt:beforeParameter#1~String',
+        'Function:DeclarationOrder.kt:keepTypes#1~Int -> Function:DeclarationOrder.kt:beforeLocal#1~String',
+        'Function:DeclarationOrder.kt:keepTypes#1~Int -> Function:DeclarationOrder.kt:afterLocal#1~Any',
+      ],
+    );
+  }, 120_000);
+
   it('binds the final callback after a positional spread, including on replay', async () => {
     await assertCachedCalls(
       {

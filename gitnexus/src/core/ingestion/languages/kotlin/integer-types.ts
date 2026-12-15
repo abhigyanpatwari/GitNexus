@@ -1,4 +1,4 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { declarationPosition } from './package-facts.js';
@@ -12,25 +12,60 @@ export function integerParameterTypes(def: SymbolDefinition): readonly string[] 
   return parameterViews.get(def);
 }
 
-function integerName(
-  file: ParsedFile,
-  scopes: ScopeResolutionIndexes,
-  aliases: ReturnType<typeof indexAliases>,
-): string {
-  const claim = lookupNameClaim(file.moduleScope, 'Int', scopes, { purpose: 'type' });
+interface IntegerIndex {
+  readonly scopes: ScopeResolutionIndexes;
+  readonly aliases: ReturnType<typeof indexAliases>;
+  readonly files: ReadonlyMap<string, ParsedFile>;
+  readonly targets: Map<string, ReadonlyMap<string, string>>;
+}
+
+function typeBinding(scope: ScopeId, name: string, index: IntegerIndex): string | SymbolDefinition {
+  const path = index.scopes.scopeTree.getScope(scope)?.filePath;
+  const file = path && index.files.get(path);
+  if (!file) return '';
+  const claim = lookupNameClaim(scope, name, index.scopes, { purpose: 'type' });
   const defs = claim.bindings.length
     ? claim.bindings.map(({ def }) => def)
-    : visibleAliases(file, 'Int', aliases);
-  if (!defs.length) return claim.status === 'absent' ? 'kotlin.Int' : '';
+    : visibleAliases(file, name, index.aliases);
+  if (!defs.length) {
+    if (claim.status !== 'absent') return '';
+    return name === 'Int' ? 'kotlin.Int' : name;
+  }
   const def = defs[0];
   if (defs.some((other) => other.nodeId !== def.nodeId)) return '';
-  if (def.type === 'Class' || def.type === 'Interface') return '<Int:' + def.nodeId + '>';
-  if (def.type !== 'TypeAlias' || !def.nameRange) return '';
-  const position = declarationPosition(def.nameRange);
-  const target = kotlinLambdaFacts
-    .get(def.filePath)
-    ?.aliases.find(([key]) => key === position)?.[3];
-  return target === 'Int' || target === 'Int?' ? '' : (target ?? '');
+  if (def.type === 'TypeAlias') return def;
+  if (def.type !== 'Class' && def.type !== 'Interface') return '';
+  return name === 'Int' ? '<Int:' + def.nodeId + '>' : name;
+}
+
+function aliasTarget(def: SymbolDefinition, index: IntegerIndex): string | undefined {
+  if (!def.nameRange) return;
+  let targets = index.targets.get(def.filePath);
+  if (!targets) {
+    const aliases = kotlinLambdaFacts.get(def.filePath)?.aliases;
+    targets = new Map(aliases?.map(([position, , , spelling]) => [position, spelling]));
+    index.targets.set(def.filePath, targets);
+  }
+  return targets.get(declarationPosition(def.nameRange));
+}
+
+// Each alias target is interpreted in the declaring file, including its
+// imports. Carry nullability through the chain and stop on malformed cycles.
+function integerName(scope: ScopeId, index: IntegerIndex): string {
+  let binding = typeBinding(scope, 'Int', index);
+  if (typeof binding === 'string') return binding;
+  const visited = new Set<string>();
+  let nullable = false;
+  while (typeof binding !== 'string') {
+    if (visited.has(binding.nodeId)) return '';
+    visited.add(binding.nodeId);
+    const file = index.files.get(binding.filePath);
+    const target = aliasTarget(binding, index);
+    if (!file || !target) return '';
+    nullable ||= target.endsWith('?');
+    binding = typeBinding(file.moduleScope, target.replace(/\?$/, ''), index);
+  }
+  return nullable ? nullableIntegerType(binding) : binding;
 }
 
 // An alias can already denote a nullable type. An unresolved binding must
@@ -39,27 +74,50 @@ export function nullableIntegerType(name: string): string {
   return !name || name.endsWith('?') ? name : name + '?';
 }
 
+function bindParameters(scope: Scope, resolve: (id: ScopeId) => string): void {
+  // A declaration inside the function body cannot change its signature.
+  const declaration = scope.kind === 'Function' && scope.parent ? scope.parent : scope.id;
+  for (const def of scope.ownedDefs) {
+    const types = def.declaredParameterTypes ?? def.parameterTypes;
+    if (!types?.some((type) => type === 'Int' || type === 'Int?')) continue;
+    const name = resolve(declaration);
+    if (name === 'kotlin.Int') {
+      parameterViews.delete(def);
+      continue;
+    }
+    const parameters = types.map((type) => {
+      if (type === 'Int?') return nullableIntegerType(name);
+      return type === 'Int' ? name : type;
+    });
+    parameterViews.set(def, parameters);
+  }
+}
+
 /** Resolve a potentially shadowed default import only after linking. */
 export function kotlinIntegerTypes(files: readonly ParsedFile[], scopes: ScopeResolutionIndexes) {
-  const aliases = indexAliases(files);
-  const names = new Map<string, string>();
-  for (const file of files) {
-    const name = integerName(file, scopes, aliases);
-    if (name === 'kotlin.Int') continue;
-    names.set(file.filePath, name);
-    for (const scope of file.scopes) {
-      for (const def of scope.ownedDefs) {
-        const types = def.declaredParameterTypes ?? def.parameterTypes;
-        if (types?.some((type) => type === 'Int' || type === 'Int?'))
-          parameterViews.set(
-            def,
-            types.map((type) => {
-              if (type === 'Int?') return nullableIntegerType(name);
-              return type === 'Int' ? name : type;
-            }),
-          );
-      }
+  const index: IntegerIndex = {
+    scopes,
+    aliases: indexAliases(files),
+    files: new Map(files.map((file) => [file.filePath, file])),
+    targets: new Map(),
+  };
+  const names = new Map<ScopeId, string>();
+  function resolve(scope: ScopeId, outsideLocals = false): string {
+    if (outsideLocals) {
+      let current = scopes.scopeTree.getScope(scope);
+      while (current?.parent && current.kind !== 'Class' && current.kind !== 'Module')
+        current = scopes.scopeTree.getParent(current.id);
+      if (!current) return '';
+      scope = current.id;
     }
+    const known = names.get(scope);
+    if (known !== undefined) return known;
+    const name = integerName(scope, index);
+    names.set(scope, name);
+    return name;
   }
-  return names;
+  for (const file of files) {
+    for (const scope of file.scopes) bindParameters(scope, resolve);
+  }
+  return resolve;
 }

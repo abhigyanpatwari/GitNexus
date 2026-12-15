@@ -29,6 +29,7 @@ import { kotlinArityCompatibility } from './arity.js';
 import { excludesCall } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
+import { getKotlinPackageFact } from './package-facts.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 
 function select(
@@ -224,6 +225,8 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   exclude,
 ) => {
   if (site.kind !== 'call') return;
+  // The selector in x?.method() checks members on the non-null receiver.
+  // Only a plain dot on a nullable value restricts lookup to nullable extensions.
   if (requiresSafeCall(site, scopes))
     return selectExtension(owner, name, site, scopes, true, exclude);
   const owned = model.methods.lookupAllByOwner(owner.nodeId, name);
@@ -265,12 +268,12 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
 
 function requiresSafeCall(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
   if (!site.explicitReceiver || site.receiverChain) return false;
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (file && isKotlinSafeCall(file, site.atRange)) return false;
   const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
     position: site.atRange,
   });
-  if (!binding?.declaredSpelling?.endsWith('?')) return false;
-  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
-  return !file || !isKotlinSafeCall(file, site.atRange);
+  return binding?.declaredSpelling?.endsWith('?') === true;
 }
 
 // B.Inner().method() can name a class directly owned by B. Never look up
@@ -358,12 +361,29 @@ function isFreeWildcard(ref: BindingRef, scopes: ScopeResolutionIndexes): boolea
   );
 }
 
+// The graph indexes a nested class under its package-qualified name. Supply
+// that prefix for the selected call only, so a file alias cannot win by name.
+function nestedConstructor(
+  claim: ReturnType<typeof lookupNameClaim>,
+  site: ReferenceSite,
+): SymbolDefinition | undefined {
+  if (claim.status !== 'resolved' || claim.scope?.kind !== 'Class' || claim.bindings.length !== 1)
+    return;
+  const { def } = claim.bindings[0];
+  if (def.type !== 'Class' || !def.ownerId || excludesCall(def, site, claim.scope.filePath)) return;
+  const pkg = getKotlinPackageFact(def.filePath);
+  if (pkg?.status === 'known' && pkg.packageName)
+    return { ...def, namespacePrefix: pkg.packageName };
+}
+
 export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
   site,
   scopes,
   model,
 ) => {
   const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
+  const nested = nestedConstructor(claim, site);
+  if (nested) return { kind: 'resolved', definition: nested };
   if (claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method'))
     return resolveKotlinExtensionCall(site, scopes, model);
   const lexical = claim.scope && claim.scope.kind !== 'Module';
