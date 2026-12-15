@@ -68,7 +68,12 @@ import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
-import { pathSuffixOf } from './path-predicate.js';
+import {
+  pathInside,
+  pathSuffixOf,
+  repoRelativeHint,
+  type FileHintMatch,
+} from './path-predicate.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -1434,6 +1439,55 @@ function tryRealpath(p: string): string {
   } catch {
     return path.resolve(p);
   }
+}
+
+/** The resolver's `file_path` filter for each kind of hint (path-predicate.ts). */
+const FILE_HINT_PREDICATE: Record<FileHintMatch, string> = {
+  exact: 'n.filePath = $filePath',
+  suffix: '(n.filePath = $filePath OR n.filePath ENDS WITH $fileSuffix)',
+  part: 'n.filePath CONTAINS $filePath',
+};
+
+/** The linked worktree the process runs in, per registered repository (resolveWorktreeCwd). */
+const worktreeRoots = new Map<string, string>();
+
+function worktreeRootOf(repoPath: string): string {
+  let root = worktreeRoots.get(repoPath);
+  if (root === undefined) {
+    // Runs git; process.cwd() does not change, so once per repository.
+    root = resolveWorktreeCwd(repoPath, process.cwd());
+    worktreeRoots.set(repoPath, root);
+  }
+  return root;
+}
+
+/**
+ * An absolute path's place in the repository: relative to the deepest of the
+ * registered path, the real path behind it and the linked worktree the process
+ * runs in, which can be nested in the checkout. The path's own real path is read only when none holds
+ * the path as written, and never for a network or device path (`\\host\…`,
+ * `//host/…`): resolving one would open a connection to that host.
+ * Exported so tests can pass the worktree root.
+ */
+export function pathInsideRepo(
+  repoPath: string,
+  absolutePath: string,
+  worktreeRoot: string = worktreeRootOf(repoPath),
+): string | undefined {
+  const roots = [repoPath, tryRealpath(repoPath), worktreeRoot];
+  const deepest = (target: string) => {
+    let best: string | undefined;
+    for (const root of roots) {
+      const inside = pathInside(root, target);
+      if (inside !== undefined && (best === undefined || inside.length < best.length)) {
+        best = inside;
+      }
+    }
+    return best;
+  };
+  const asWritten = deepest(absolutePath);
+  if (asWritten !== undefined || /^[\\/]{2}/.test(absolutePath)) return asWritten;
+  return deepest(tryRealpath(absolutePath));
 }
 
 /**
@@ -5611,12 +5665,20 @@ export class LocalBackend {
 
     if (!name) return { kind: 'not_found' };
 
+    // An agent's absolute or `./` path is made repo-relative first and keeps its
+    // anchor; any other hint is matched as a part of the path (path-predicate.ts).
+    const fileHint = hints.file_path
+      ? repoRelativeHint(hints.file_path, (absolutePath) =>
+          pathInsideRepo(repo.repoPath, absolutePath),
+        )
+      : undefined;
     const isQualified = name.includes('/') || name.includes(':');
     let whereClause: string;
     const queryParams: Record<string, any> = { symName: name };
-    if (hints.file_path) {
-      whereClause = `WHERE n.name = $symName AND n.filePath CONTAINS $filePath`;
-      queryParams.filePath = hints.file_path;
+    if (fileHint) {
+      whereClause = `WHERE n.name = $symName AND ${FILE_HINT_PREDICATE[fileHint.match]}`;
+      queryParams.filePath = fileHint.path;
+      if (fileHint.match === 'suffix') queryParams.fileSuffix = pathSuffixOf(fileHint.path);
     } else if (isQualified) {
       // Parenthesised because the kind filter below is appended with AND, which
       // binds tighter than OR.
@@ -5832,7 +5894,10 @@ export class LocalBackend {
     // Score, sort desc, stable tiebreak on shorter filePath then lex uid.
     const scored = normalized.map((s) => ({
       ...s,
-      score: this.scoreCandidate({ kind: s.type, filePath: s.filePath || '' }, hints),
+      score: this.scoreCandidate(
+        { kind: s.type, filePath: s.filePath || '' },
+        { ...hints, file_path: fileHint?.path },
+      ),
     }));
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
