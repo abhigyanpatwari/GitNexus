@@ -127,6 +127,34 @@ describe('PHP and Ruby rename through the production parsing pipeline', () => {
     60_000,
   );
 
+  it('keeps PHP rename prefixes local to each semicolon-style namespace', async () => {
+    const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.PHP)!;
+    const source = await phpRenameProvider.parseSource({
+      filePath: 'types.php',
+      content: [
+        '<?php',
+        'namespace Shop\\Billing;',
+        'class Invoice {}',
+        'interface Billable {}',
+        'namespace Shop\\Archive;',
+        'enum State {}',
+        'if ($enabled) { class Record {} }',
+      ].join('\n'),
+      languageProvider: resolver.languageProvider,
+      scopeResolver: resolver,
+    });
+    expect(
+      Object.fromEntries(
+        source.parsed.localDefs.map((def) => [def.qualifiedName, def.namespacePrefix]),
+      ),
+    ).toEqual({
+      Invoice: 'Shop.Billing',
+      Billable: 'Shop.Billing',
+      State: 'Shop.Archive',
+      Record: 'Shop.Archive',
+    });
+  });
+
   it('refuses PHP class imports that require an autoload filename change', async () => {
     const files = {
       'composer.json': '{"autoload":{"psr-4":{"Source\\\\":"Source/"}}}',

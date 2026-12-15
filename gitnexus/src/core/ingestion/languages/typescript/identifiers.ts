@@ -141,14 +141,15 @@ const VALUE_DECL_TYPES: ReadonlySet<string> = new Set([
   'variable_declaration',
 ]);
 
+const NAMESPACE_DECL_TYPES: ReadonlySet<string> = new Set(['internal_module', 'module']);
+
 const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
   'function_declaration',
   'generator_function_declaration',
   'function_signature',
   'class_declaration',
   'enum_declaration',
-  'internal_module',
-  'module',
+  ...NAMESPACE_DECL_TYPES,
   'abstract_class_declaration',
 ]);
 
@@ -203,17 +204,12 @@ function namespaceCreatesValue(node: SyntaxNode): boolean {
     body?.namedChildren.some((member) => {
       const declaration = unwrapDeclarationStatement(member);
       if (!declaration) return false;
-      switch (declaration.type) {
-        case 'comment':
-        case 'type_alias_declaration':
-        case 'interface_declaration':
-          return false;
-        case 'internal_module':
-        case 'module':
-          return namespaceCreatesValue(declaration);
-        default:
-          return true;
-      }
+      if (NAMESPACE_DECL_TYPES.has(declaration.type)) return namespaceCreatesValue(declaration);
+      return (
+        declaration.type !== 'comment' &&
+        declaration.type !== 'type_alias_declaration' &&
+        declaration.type !== 'interface_declaration'
+      );
     }) ?? false
   );
 }
@@ -224,7 +220,7 @@ function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
   if (VALUE_DECL_TYPES.has(target.type)) return patternDeclaresName(target, name);
   if (NAMED_DECL_TYPES.has(target.type)) {
     let identifier = target.childForFieldName('name');
-    if (target.type === 'internal_module' || target.type === 'module') {
+    if (NAMESPACE_DECL_TYPES.has(target.type)) {
       while (identifier?.type === 'nested_identifier' || identifier?.type === 'member_expression') {
         identifier = identifier.childForFieldName('object');
       }
@@ -242,8 +238,7 @@ function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
 const VAR_HOIST_BOUNDARIES: ReadonlySet<string> = new Set([
   ...FUNCTION_SCOPE_TYPES,
   'class_static_block',
-  'internal_module',
-  'module',
+  ...NAMESPACE_DECL_TYPES,
   'program',
 ]);
 

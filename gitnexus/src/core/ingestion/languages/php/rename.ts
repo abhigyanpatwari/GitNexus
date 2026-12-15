@@ -188,6 +188,22 @@ const parsePhpSource = createTreeSitterRenameSource({
   reference,
 });
 
+// A semicolon-style namespace applies to successive siblings. Find it once
+// per group instead of walking back through every preceding declaration.
+function topLevelTypeNamespaces(root?: Parser.SyntaxNode): ReadonlyMap<number, string> {
+  const prefixes = new Map<number, string>();
+  let current: string | undefined;
+  for (const statement of root?.namedChildren ?? []) {
+    if (statement.type === 'namespace_definition') {
+      current = undefined;
+    } else if (phpClassConfig.typeDeclarationNodes.includes(statement.type)) {
+      current ??= phpNamespaceOf(statement);
+      prefixes.set(statement.id, current);
+    }
+  }
+  return prefixes;
+}
+
 export const phpRenameProvider: RenameProvider = {
   canonicalName(name, context) {
     const definition = context?.definition;
@@ -229,11 +245,12 @@ export const phpRenameProvider: RenameProvider = {
     const source = await parsePhpSource(input);
     // Graph keys include the enclosing namespace. Keep the local binding name
     // intact and recover the prefix per declaration, since a file can have several.
+    const topLevel = topLevelTypeNamespaces(source.tree?.rootNode);
     const namespaces = new Map<string, string>();
     for (const { definitionId, node } of source.occurrences) {
       if (!definitionId || !node?.parent) continue;
       if (!phpClassConfig.typeDeclarationNodes.includes(node.parent.type)) continue;
-      const namespace = phpNamespaceOf(node);
+      const namespace = topLevel.get(node.parent.id) ?? phpNamespaceOf(node);
       if (namespace) namespaces.set(definitionId, normalizeQualifiedName(namespace));
     }
     for (const def of source.parsed.localDefs) {

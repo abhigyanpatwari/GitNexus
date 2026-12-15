@@ -58,7 +58,7 @@ The GitNexus adapters read source bindings, resolution outcomes and published ca
 
 ## Compiler selection
 
-All twelve providers and their controls use [toolchain.mjs](toolchain.mjs). The `compilerPath` helper resolves only the requested driver, so each job can run with just its own SDK. Each provider owns the compiler flags, project layout and interpretation of its compiler's output.
+Providers that launch a compiler use the `compilerPath` helper in [toolchain.mjs](toolchain.mjs). It resolves only the requested driver, so each job can run with just its own SDK. The JavaScript reporter uses the installed TypeScript compiler API directly. Each provider owns its compiler flags, project layout and interpretation of the results.
 
 | Provider | What selects the compiler |
 | --- | --- |
