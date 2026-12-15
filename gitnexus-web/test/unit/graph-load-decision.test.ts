@@ -125,21 +125,25 @@ describe('parseSkipGraphParam', () => {
 });
 
 describe('shouldConfirmGraphLoad', () => {
-  it('confirms for a large repo', () => {
-    expect(shouldConfirmGraphLoad(300_000, THRESHOLD)).toBe(true);
-    expect(shouldConfirmGraphLoad(THRESHOLD + 1, THRESHOLD)).toBe(true);
+  const edgeThreshold = 50_000;
+  const confirm = (nodeCount: number | null | undefined, edgeCount: number | null | undefined) =>
+    shouldConfirmGraphLoad({ nodeCount, threshold: THRESHOLD, edgeCount, edgeThreshold });
+
+  it('confirms when either count exceeds its threshold', () => {
+    expect(confirm(THRESHOLD + 1, 500)).toBe(true);
+    expect(confirm(500, edgeThreshold + 1)).toBe(true);
   });
 
-  it('does NOT confirm for a small repo at or below the threshold', () => {
-    expect(shouldConfirmGraphLoad(500, THRESHOLD)).toBe(false);
-    expect(shouldConfirmGraphLoad(THRESHOLD, THRESHOLD)).toBe(false);
+  it('does not confirm when both counts are known and within their thresholds', () => {
+    expect(confirm(500, 500)).toBe(false);
+    expect(confirm(THRESHOLD, edgeThreshold)).toBe(false);
   });
 
-  it('confirms (fail-safe) when the node count is unknown', () => {
-    // The key regression guard: an unknown count must NOT silently re-load,
-    // which would risk re-introducing the #2178 hang.
-    expect(shouldConfirmGraphLoad(null, THRESHOLD)).toBe(true);
-    expect(shouldConfirmGraphLoad(undefined, THRESHOLD)).toBe(true);
-    expect(shouldConfirmGraphLoad(NaN, THRESHOLD)).toBe(true);
-  });
+  it.each([null, undefined, NaN, Infinity])(
+    'confirms when either count is unknown (%s)',
+    (count) => {
+      expect(confirm(count, 500)).toBe(true);
+      expect(confirm(500, count)).toBe(true);
+    },
+  );
 });

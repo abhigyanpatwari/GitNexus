@@ -59,6 +59,7 @@ const AppContent = () => {
     setGraph,
     setGraphMode,
     setChatOnlyNodeCount,
+    setChatOnlyEdgeCount,
     setProgress,
     setProjectName,
     progress,
@@ -146,6 +147,7 @@ const AppContent = () => {
       setGraph(built.graph);
       setGraphMode(built.graphMode);
       setChatOnlyNodeCount(built.graphMode === 'chatOnly' ? built.nodeCount : null);
+      setChatOnlyEdgeCount(built.graphMode === 'chatOnly' ? built.edgeCount : null);
 
       // Persist the active project in the URL for bookmarkability and F5 refresh resilience.
       // `repo` carries the server-resolved path identity (never the request-side
@@ -177,6 +179,7 @@ const AppContent = () => {
       setGraph,
       setGraphMode,
       setChatOnlyNodeCount,
+      setChatOnlyEdgeCount,
       setProjectName,
       setCurrentRepo,
       initializeAgent,

@@ -155,7 +155,9 @@ interface AppState {
   setGraphMode: (mode: GraphMode) => void;
   // Connected repo's node count while in chat-only mode (null when unknown)
   chatOnlyNodeCount: number | null;
+  chatOnlyEdgeCount: number | null;
   setChatOnlyNodeCount: (count: number | null) => void;
+  setChatOnlyEdgeCount: (count: number | null) => void;
 
   // Query state
   highlightedNodeIds: Set<string>;
@@ -282,7 +284,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     graphMode,
     setGraphMode,
     chatOnlyNodeCount,
+    chatOnlyEdgeCount,
     setChatOnlyNodeCount,
+    setChatOnlyEdgeCount,
   } = useGraphState();
 
   // Right Panel
@@ -1281,6 +1285,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // path re-derives the mode from the connect result below.
       setGraphMode('full');
       setChatOnlyNodeCount(null);
+      setChatOnlyEdgeCount(null);
 
       let connectedRepo: BackendRepo | undefined;
       // Bare declarations: both are always assigned on the success path before
@@ -1345,6 +1350,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         setGraph(built.graph);
         setGraphMode(built.graphMode);
         setChatOnlyNodeCount(built.graphMode === 'chatOnly' ? built.nodeCount : null);
+        setChatOnlyEdgeCount(built.graphMode === 'chatOnly' ? built.edgeCount : null);
         connectedChatOnly = built.graphMode === 'chatOnly';
       } catch (err: unknown) {
         console.error('Repo switch failed:', err);
@@ -1413,6 +1419,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setGraph,
       setGraphMode,
       setChatOnlyNodeCount,
+      setChatOnlyEdgeCount,
       initializeAgent,
       startEmbeddingsWithFallback,
       setHighlightedNodeIds,
@@ -1495,6 +1502,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setGraphMode(built.graphMode);
       // Full download succeeded → leave chat-only mode; clear the cached count.
       setChatOnlyNodeCount(built.graphMode === 'chatOnly' ? built.nodeCount : null);
+      setChatOnlyEdgeCount(built.graphMode === 'chatOnly' ? built.edgeCount : null);
 
       setProgress(null);
       setViewMode('exploring');
@@ -1530,6 +1538,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setGraph,
     setGraphMode,
     setChatOnlyNodeCount,
+    setChatOnlyEdgeCount,
     initializeAgent,
   ]);
 
@@ -1594,7 +1603,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     graphMode,
     setGraphMode,
     chatOnlyNodeCount,
+    chatOnlyEdgeCount,
     setChatOnlyNodeCount,
+    setChatOnlyEdgeCount,
     highlightedNodeIds,
     setHighlightedNodeIds,
     aiCitationHighlightedNodeIds,

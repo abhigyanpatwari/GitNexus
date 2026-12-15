@@ -21,6 +21,8 @@ export interface BuiltGraph {
    * not depend on the async `availableRepos` list having loaded yet.
    */
   nodeCount: number | null;
+  /** Edge count when reported by the backend; otherwise null. */
+  edgeCount: number | null;
 }
 
 /**
@@ -42,5 +44,6 @@ export function buildGraphFromConnectResult(result: ConnectResult): BuiltGraph {
     graph,
     graphMode: result.graphSkipped ? 'chatOnly' : 'full',
     nodeCount: result.repoInfo.stats?.nodes ?? null,
+    edgeCount: result.repoInfo.stats?.edges ?? null,
   };
 }

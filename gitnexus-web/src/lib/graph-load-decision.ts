@@ -54,19 +54,17 @@ export function decideSkipGraph({
 }
 
 /**
- * Whether to prompt for confirmation before loading the full graph from the
- * chat-only escape hatch ("Load graph anyway"). Confirm whenever the node count
- * is large OR unknown — never silently re-load a graph we cannot size, which
- * would risk re-introducing the original browser hang (#2178). Skip the prompt
- * only when the count is known to be at or below the threshold (a small repo
- * that was force-skipped via `?skipGraph=1`).
+ * "Load graph anyway" needs confirmation unless both counts are known and
+ * within the same thresholds used for automatic chat-only mode.
  */
-export function shouldConfirmGraphLoad(
-  nodeCount: number | null | undefined,
-  threshold: number,
-): boolean {
-  if (typeof nodeCount !== 'number' || !Number.isFinite(nodeCount)) return true;
-  return nodeCount > threshold;
+export function shouldConfirmGraphLoad({
+  nodeCount,
+  threshold,
+  edgeCount,
+  edgeThreshold,
+}: Required<Omit<SkipGraphDecisionInput, 'explicit'>>): boolean {
+  if (!Number.isFinite(nodeCount) || !Number.isFinite(edgeCount)) return true;
+  return decideSkipGraph({ explicit: undefined, nodeCount, threshold, edgeCount, edgeThreshold });
 }
 
 /**
