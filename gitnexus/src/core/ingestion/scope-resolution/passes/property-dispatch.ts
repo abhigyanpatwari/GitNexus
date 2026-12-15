@@ -889,27 +889,19 @@ function indexBoundedOwner(
 }
 
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
-  /** Global objects supplied by the host. */
+  /** Values, namespaces and types supplied by the host or standard library. */
   readonly externalReceiverNames?: ReadonlySet<string>;
-  /**
-   * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`. Absent means every
-   * file's top-level declarations count as global.
-   */
-  readonly topLevelDeclarationsAreProgramGlobal?: (
-    file: ParsedFile,
-    resolutionConfig: unknown,
-  ) => boolean;
-  /** The resolver's `loadResolutionConfig` result, handed to the hook above. */
-  readonly resolutionConfig?: unknown;
+  /** A program-visible declaration that can replace the host receiver. */
+  readonly hasGlobalReceiver?: (caller: ParsedFile, name: string) => boolean;
 }
 
 /**
- * A local binding or a declaration in a global script can replace a host
- * object. Check local bindings per call and cache only declarations that
- * are visible across files.
+ * Always check local bindings per call. Only the conservative fallback for
+ * providers without program boundaries can cache by receiver name alone.
  */
 function isUnshadowedGlobalReceiver(
   site: ReferenceSite,
+  caller: ParsedFile,
   scopes: ScopeResolutionIndexes,
   parsedFiles: readonly ParsedFile[],
   options: PropertyDispatchOptions | undefined,
@@ -919,13 +911,11 @@ function isUnshadowedGlobalReceiver(
   if (name === undefined) return false;
   if (options?.externalReceiverNames?.has(name) !== true) return false;
   if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  if (options.hasGlobalReceiver) return !options.hasGlobalReceiver(caller, name);
   let declared = fileScopeDeclared.get(name);
   if (declared === undefined) {
-    const isGlobal = options?.topLevelDeclarationsAreProgramGlobal;
     declared = parsedFiles.some(
-      (file) =>
-        lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent' &&
-        (isGlobal?.(file, options?.resolutionConfig) ?? true),
+      (file) => lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
     );
     fileScopeDeclared.set(name, declared);
   }
@@ -1064,7 +1054,14 @@ export function emitPropertyDispatchCalls(
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;
         if (
-          isUnshadowedGlobalReceiver(site, scopes, parsedFiles, namespaceOptions, fileScopeDeclared)
+          isUnshadowedGlobalReceiver(
+            site,
+            parsed,
+            scopes,
+            parsedFiles,
+            namespaceOptions,
+            fileScopeDeclared,
+          )
         ) {
           continue;
         }

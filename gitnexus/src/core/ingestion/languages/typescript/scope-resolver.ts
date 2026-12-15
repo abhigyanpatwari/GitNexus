@@ -17,6 +17,7 @@ import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
+  createGlobalReceiverLookup,
   projectNameFallback,
   rememberDeclarationProjects,
 } from './global-declarations.js';
@@ -43,7 +44,6 @@ import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   bindModuleFormatExports,
-  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
@@ -134,7 +134,7 @@ const typescriptScopeResolver: ScopeResolver = {
     indexTsSignatures(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
-  topLevelDeclarationsAreProgramGlobal,
+  createGlobalReceiverLookup,
   selectReceiverTypeOwner: representativeUnionOwner,
   interfaceMembersAreTypeOnly: true,
   suppressReceiverLookup: suppressDestructuredReceiver,

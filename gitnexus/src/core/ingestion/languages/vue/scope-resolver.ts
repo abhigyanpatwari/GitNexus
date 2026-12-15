@@ -58,7 +58,10 @@ import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
-import { indexEmbeddedProjectOptions } from '../typescript/global-declarations.js';
+import {
+  createGlobalReceiverLookup,
+  indexEmbeddedProjectOptions,
+} from '../typescript/global-declarations.js';
 import { validateTsIndexElement } from '../typescript/index-operand.js';
 import { indexTsCallArguments } from '../typescript/call-arguments.js';
 import { indexTsSignatures } from '../typescript/index-signatures.js';
@@ -67,7 +70,6 @@ import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
-  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { loadNodeWorkspacePackages } from '../typescript/workspace-packages.js';
@@ -134,9 +136,7 @@ const vueScopeResolver: ScopeResolver = {
 
   buildMro: typescriptScopeResolver.buildMro,
 
-  // The TS/JS files of this pass and an SFC `<script>` (always a module) go
-  // through the same classification, with this pass's tsconfigs and packages.
-  topLevelDeclarationsAreProgramGlobal,
+  createGlobalReceiverLookup,
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 

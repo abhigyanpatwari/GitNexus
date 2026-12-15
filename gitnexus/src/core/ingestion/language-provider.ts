@@ -1147,10 +1147,10 @@ interface LanguageProviderConfig {
 
   // ── Program boundary ────────────────────────────────────────────────
   /**
-   * Objects the runtime or standard library supplies as globals.
+   * Values, namespaces and types supplied by the runtime or standard library.
    * `classifyReceiverOrigin` uses these names to identify external calls.
-   * `emitPropertyDispatchCalls` skips a matching receiver unless a local
-   * binding or a program-global declaration can replace the host object.
+   * `emitPropertyDispatchCalls` skips a matching receiver unless a local binding
+   * or a declaration visible in the caller's program can replace it.
    *
    * Keep this set conservative. A false positive can hide a resolution gap
    * or a real call. `builtInNames` also filters callee names, so using it

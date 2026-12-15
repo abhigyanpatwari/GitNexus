@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  isCallExpression,
+  isFunctionDeclaration,
+  isReturnStatement,
+} from 'typescript/unstable/ast';
+import { API } from 'typescript/unstable/sync';
 import { compareCodeUnits } from '../../../../../dist/lib/utils.js';
 import { TransitionalScopeTree } from '../../../../../dist/storage/scope-index-store.js';
 import {
@@ -116,8 +122,8 @@ function scriptFixture(ext: string, config: Record<string, string> = {}) {
   return {
     ...config,
     [`registry.${ext}`]: `
-function userGet() {}
-function userAll() {}
+function userGet(target, key) {}
+function userAll(values) {}
 var Reflect = { get: userGet };
 var Promise = { all: userAll };
 `,
@@ -193,6 +199,94 @@ for (const [name, ext, files, expected, checkDisk] of projects) {
         assert.deepEqual(await runUnderScopeSeal(files, caller), expected);
       });
     }
+  });
+}
+
+/** Read the function selected at each call, excluding standard library signatures. */
+function compilerDispatch(result: PipelineResult, caller: string, dir = path.dirname(caller)) {
+  const api = new API({ cwd: result.repoPath });
+  try {
+    const file = path.join(result.repoPath, caller);
+    const config = path.join(result.repoPath, dir, 'tsconfig.json');
+    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    assert.ok(project);
+    const source = project.program.getSourceFile(file);
+    assert.ok(source);
+    const targets: string[] = [];
+    for (const fn of source.statements) {
+      assert.ok(isFunctionDeclaration(fn) && fn.name && fn.body);
+      const statement = fn.body.statements[0];
+      assert.ok(isReturnStatement(statement) && statement.expression);
+      assert.ok(isCallExpression(statement.expression));
+      const signature = project.checker.getResolvedSignature(statement.expression);
+      const target = signature?.declaration?.resolve(project);
+      assert.ok(target);
+      if (target.getSourceFile().isDeclarationFile) continue;
+      assert.ok(isFunctionDeclaration(target) && target.name);
+      targets.push(`${fn.name.text}->${target.name.text}`);
+    }
+    return targets.sort(compareCodeUnits);
+  } finally {
+    api.close();
+  }
+}
+
+for (const ext of ['ts', 'js']) {
+  describe(`script receivers across .${ext} projects`, () => {
+    const script = scriptFixture(ext);
+    const caller = `caller.${ext}`;
+    const shared = `shared/registry.${ext}`;
+    const consumer = `shared/consumer.${ext}`;
+    const compilerOptions = {
+      allowJs: true,
+      checkJs: true,
+      noEmit: true,
+      noImplicitAny: false,
+      types: [],
+      lib: ['es2015'],
+      module: 'commonjs',
+      moduleDetection: 'legacy',
+    };
+    const files = {
+      [shared]: script[`registry.${ext}`],
+      [consumer]: 'function consume() { return Promise.all([]); }',
+      // The ES5 project supplies its own Promise and Reflect implementations.
+      'app/tsconfig.json': JSON.stringify({
+        compilerOptions: { ...compilerOptions, lib: ['es5'] },
+        files: [caller, `../${shared}`, `../${consumer}`],
+      }),
+      [`app/${caller}`]: script[caller],
+      'other/tsconfig.json': JSON.stringify({ compilerOptions, files: [caller, `../${consumer}`] }),
+      [`other/${caller}`]: script[caller],
+      'forced/tsconfig.json': JSON.stringify({
+        compilerOptions: { ...compilerOptions, moduleDetection: 'force' },
+        files: [caller, `../${shared}`],
+      }),
+      [`forced/${caller}`]: script[caller],
+    };
+    const result = useFixture('project-receivers', files, options);
+
+    for (const [dir, description] of [
+      ['app', 'an explicitly included script outside the project directory'],
+      ['other', 'an unrelated project using native receivers'],
+      ['forced', 'the same script included as a module'],
+    ]) {
+      it(`matches compiler dispatch for ${description}`, () => {
+        const file = `${dir}/${caller}`;
+        const expected = compilerDispatch(result(), file);
+        assert.deepEqual(expected, dir === 'app' ? scriptCalls : []);
+        assert.deepEqual(globalDispatch(result(), file), expected);
+      });
+    }
+    it('requires agreement when a caller belongs to two programs without its own config', () => {
+      assert.deepEqual(compilerDispatch(result(), consumer, 'app'), ['consume->userAll']);
+      assert.deepEqual(compilerDispatch(result(), consumer, 'other'), []);
+      assert.deepEqual(globalDispatch(result(), consumer), []);
+    });
+    it('preserves project boundaries with disk-backed scopes', async () => {
+      assert.deepEqual(await runUnderScopeSeal(files, `app/${caller}`), scriptCalls);
+      assert.deepEqual(await runUnderScopeSeal(files, `other/${caller}`), []);
+    });
   });
 }
 

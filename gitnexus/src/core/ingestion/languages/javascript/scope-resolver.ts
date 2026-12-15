@@ -49,10 +49,10 @@ import { jsDocArrayElement } from './jsdoc-arrays.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
+import { createGlobalReceiverLookup } from '../typescript/global-declarations.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
-  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { isCommonJsExportAssignment } from '../typescript/cjs-export-receiver.js';
@@ -169,7 +169,7 @@ const javascriptScopeResolver: ScopeResolver = {
   // recovers these edges.
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: isJsSelfBoundCallableFallbackPlausible,
-  topLevelDeclarationsAreProgramGlobal,
+  createGlobalReceiverLookup,
 
   // Same ECMAScript `export *` exclusivity as TypeScript: a name declared by
   // two wildcard sources is refused, not guessed.

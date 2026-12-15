@@ -100,21 +100,16 @@ export type ModuleConfig = {
  */
 export function topLevelDeclarationsAreProgramGlobal(
   file: ParsedFile,
-  resolutionConfig?: unknown,
+  config?: ModuleConfig,
+  project = tsconfigFor(config?.tsconfigs ?? null, file.filePath),
 ): boolean {
   const scope = declarationScope(file.captureSideChannel);
   const filePath = file.filePath;
   if (scope?.scriptUnlessConfigured !== true || !/\.[cm]?[jt]sx?$/i.test(filePath)) return false;
   if (/\.d\.[cm]?ts$/i.test(filePath)) return true;
-  const config = resolutionConfig as ModuleConfig | undefined;
   const packages = config?.nodeWorkspacePackages ?? null;
   if (/\.jsx?$/i.test(filePath) && nodePackageIsEsm(filePath, packages)) return false;
-  return !isProjectModule(
-    filePath,
-    scope.containsJsx === true,
-    tsconfigFor(config?.tsconfigs ?? null, filePath),
-    packages,
-  );
+  return !isProjectModule(filePath, scope.containsJsx === true, project, packages);
 }
 
 /** Resolve ambiguous .js/.ts syntax using the project's compiler and Node package scope. */

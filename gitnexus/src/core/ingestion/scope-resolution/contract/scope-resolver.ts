@@ -1389,16 +1389,16 @@ export interface ScopeResolver {
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
-   * Can a top-level declaration in this file replace a global object in
-   * another file? Property dispatch checks locally visible bindings first.
-   * Use captured facts and the result of `loadResolutionConfig` so the same
-   * decision works for disk-backed copies. Without a hook, any top-level
-   * declaration conservatively keeps the receiver eligible for dispatch.
+   * Check whether another file can replace a host receiver in the caller's
+   * program. Built once per pass, after the optional scope seal. Property
+   * dispatch checks lexical bindings first. Without this hook any top-level
+   * declaration keeps the receiver eligible for dispatch.
    */
-  readonly topLevelDeclarationsAreProgramGlobal?: (
-    file: ParsedFile,
+  readonly createGlobalReceiverLookup?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
     resolutionConfig: unknown,
-  ) => boolean;
+  ) => (caller: ParsedFile, name: string) => boolean;
 
   /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
