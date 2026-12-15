@@ -119,6 +119,7 @@ import {
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
+  invokedMemberBinding,
   methodResultForBinding,
   type FoldedReceiverPosition,
   type TypedCompoundReceiver,
@@ -405,6 +406,7 @@ function unresolvedReceiverOutcome(
 
 type ReceiverBoundProviderSubset = Pick<
   ScopeResolver,
+  | 'isMethodReturnUnavailable'
   | 'isSuperReceiver'
   | 'isSuperReceiverInContext'
   | 'fieldFallbackOnMethodLookup'
@@ -1514,6 +1516,10 @@ function emitReceiverBoundCallsInPass(
         : (owner: SymbolDefinition, name: string, site: ReferenceSite) =>
             resolveReceiverMember(owner, name, site, scopes, model),
     indexedTypeVisible,
+    isMethodReturnUnavailable:
+      provider.isMethodReturnUnavailable &&
+      ((method: SymbolDefinition) =>
+        provider.isMethodReturnUnavailable?.(method, scopes, model) === true),
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
@@ -2144,9 +2150,6 @@ function emitReceiverBoundCallsInPass(
         },
       };
     };
-    const methodResultAt = inferredMethodResultsForFile(scopes, parsed);
-    const nestedMethodResult = (site: ReferenceSite) =>
-      site.nameRange && methodResultAt?.(site.inScope, site.atRange, site.nameRange);
     const fileNamespaces = namespaceContext();
     const methodResultProof = inferredMethodResultsForFile(scopes, parsed);
     const resultForReceiver = (site: ReferenceSite) =>
@@ -2690,6 +2693,10 @@ function emitReceiverBoundCallsInPass(
         const returned =
           selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
         const indexOperandCheck = IndexOperandCheck.forChain(decodedChain, site.name);
+        // A selected method without a return annotation may still have a proven body result.
+        const foldBody = selected?.untypedReturnKind !== undefined && returned === undefined;
+        const boundResult =
+          producer === undefined || foldBody ? resultForReceiver(site) : undefined;
         let resolved = resolveSiteReceiver({
           site,
           chain: decodedChain,
@@ -2701,17 +2708,12 @@ function emitReceiverBoundCallsInPass(
             subscriptSite: site,
             indexOperandPosition: site.atRange,
             indexOperandCheck,
-            // A receiver that is not a producer call may read a bound method's inferred result.
-            ...(producer === undefined
-              ? {
-                  invokedMethodResult: nestedMethodResult(site),
-                  inferBoundMethodResults: resultForReceiver(site),
-                }
-              : {}),
+            invokedMethodResult: boundResult,
+            inferBoundMethodResults: boundResult,
           },
           validate: provider.indexValidationElementType,
           resolveReceiverChainOwner: provider.resolveReceiverChainOwner,
-          producer,
+          producer: foldBody ? undefined : producer,
           returned,
         });
         if (indexOperandCheck?.blocksMemberLookup) {
@@ -2745,6 +2747,18 @@ function emitReceiverBoundCallsInPass(
           resolved &&
           emitFoldedMember(resolved.def, resolved.declaredSpelling, resolved.addressable)
         ) {
+          continue;
+        }
+        if (resolved?.fromMethodResult && site.kind === 'call') {
+          suppressProviderResult(
+            {
+              kind: 'inapplicable',
+              candidateIds: [],
+              detail: `No member ${memberName} on the returned type ${resolved.def.qualifiedName ?? resolved.def.nodeId}.`,
+            },
+            site,
+            parsed.filePath,
+          );
           continue;
         }
         if (producer !== undefined) {
@@ -3458,38 +3472,35 @@ function emitReceiverBoundCallsInPass(
       // member-call-return captures produce this shape.
       if (typeRef !== undefined && chainHead !== undefined && bindingNamespaceFiles === undefined) {
         sourceBindingGrounded = true;
-        // Try the plain dotted-field walk first — covers property /
-        // collection-accessor shapes (`.Values`, Kotlin `.size`) and
-        // field chains. Fall back to call-form (`x()`) which treats
-        // the last segment as a method invocation. For rawNames that
-        // already contain `()` (Ruby member-call-return captures),
-        // pass through directly — the compound resolver handles the
-        // full expression including the call syntax.
-        // Each attempt carries its OWN spelling: the retry below used to reuse a
-        // recorder reset once, before the first call, so a spelling reported by
-        // the attempt that FAILED could be read as the retry's.
+        // A constructor-inferred binding records the callee of an actual call.
+        // Looking up that spelling as a field first can bind an inherited method's
+        // declared class instead of the instance on which it was invoked.
+        const called = invokedMemberBinding(typeRef);
+        const invoked = methodResultForBinding(
+          typeRef,
+          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange, undefined, () => {
+            compoundReceiverUnresolved ||= site.kind === 'call';
+          }),
+        );
+        const bindingOptions = {
+          ...fileCompoundOpts,
+          lookupPosition: typeRef.lookupPosition,
+          inferBoundMethodResults: invoked,
+        };
         let resolved = resolveCompoundReceiverTyped(
-          typeRef.rawName,
+          called ?? typeRef.rawName,
           typeRef.declaredAtScope,
           scopes,
           index,
-          { ...fileCompoundOpts, lookupPosition: typeRef.lookupPosition },
+          bindingOptions,
         );
-        const invoked = methodResultForBinding(
-          typeRef,
-          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange),
-        );
-        if (resolved === undefined && (!typeRef.rawName.includes('(') || invoked)) {
+        if (resolved === undefined && !called && (!typeRef.rawName.includes('(') || invoked)) {
           resolved = resolveCompoundReceiverTyped(
             typeRef.rawName + '()',
             typeRef.declaredAtScope,
             scopes,
             index,
-            {
-              ...fileCompoundOpts,
-              lookupPosition: typeRef.lookupPosition,
-              inferBoundMethodResults: invoked,
-            },
+            { ...bindingOptions, useMethodBody: typeRef.source === 'constructor-inferred' },
           );
         }
         const ownerDef = resolved?.def;

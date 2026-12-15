@@ -8,8 +8,32 @@ export const canonicalTypeScriptName = (name: string): string => decodeIdentifie
 export { canonicalModuleExportName } from '../../utils/ecmascript-literals.js';
 
 /** Query candidates for literalMethodName, which checks grouping and substitutions. */
-export const literalPropertyKeyQuery = `[(string) (number) (template_string) (parenthesized_expression)
-  (unary_expression operator: ["+" "-"] argument: [(number) (parenthesized_expression)])]`;
+const literalKeys = `(string) (number) (template_string) (parenthesized_expression)
+  (unary_expression operator: ["+" "-"] argument: [(number) (parenthesized_expression)])`;
+export const literalPropertyKeyQuery = `[${literalKeys}]`;
+
+// Keep one flat choice. Nested choices lose the literal alternatives in the grammar.
+export const methodPropertyKeyQuery = `[${literalKeys}
+  (member_expression object: (identifier) property: (property_identifier))]`;
+
+/** ECMAScript well-known symbols (ECMA-262 §6.1.5.1 / §20.4.2 + Explicit Resource Management). */
+const WELL_KNOWN_SYMBOLS: ReadonlySet<string> = new Set([
+  'iterator',
+  'asyncIterator',
+  'hasInstance',
+  'isConcatSpreadable',
+  'match',
+  'matchAll',
+  'replace',
+  'search',
+  'species',
+  'split',
+  'toPrimitive',
+  'toStringTag',
+  'unscopables',
+  'dispose',
+  'asyncDispose',
+]);
 
 const decimalDigits = String.raw`\d(?:_?\d)*`;
 const decimalInteger = String.raw`(?:0|[1-9](?:_?\d)*)`;
@@ -37,6 +61,11 @@ export function numericLiteralValue(spelling: string): number | bigint | undefin
   }
   const value = Number(digits);
   return sign === '-' ? -value : value;
+}
+
+/** Numeric keys outside this range are ordinary properties on ECMAScript arrays. */
+export function isArrayElementIndex(value: number | bigint | undefined): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
 }
 
 function unwrapLiteral(node: SyntaxNode | null): SyntaxNode | null {
@@ -89,4 +118,233 @@ export function literalMethodName(node: SyntaxNode | null, filePath?: string): s
     value = legacyNumericPropertyValue(node, filePath, spelling);
   }
   return value === undefined ? undefined : String(value);
+}
+
+const FUNCTION_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'function_expression',
+  'generator_function',
+  'arrow_function',
+  'method_definition',
+]);
+
+const BLOCK_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'program',
+  'statement_block',
+  'class_static_block',
+  'switch_body',
+]);
+
+const VALUE_DECL_TYPES: ReadonlySet<string> = new Set([
+  'lexical_declaration',
+  'variable_declaration',
+]);
+
+const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'function_signature',
+  'class_declaration',
+  'enum_declaration',
+  'internal_module',
+  'module',
+  'abstract_class_declaration',
+]);
+
+function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case 'identifier':
+    case 'shorthand_property_identifier_pattern':
+      return node.text === name;
+    case 'variable_declarator':
+      return patternDeclaresName(node.childForFieldName('name'), name);
+    case 'pair_pattern':
+      return patternDeclaresName(node.childForFieldName('value'), name);
+    case 'assignment_pattern':
+      return patternDeclaresName(node.childForFieldName('left'), name);
+    case 'import_specifier':
+      return patternDeclaresName(
+        node.childForFieldName('alias') ?? node.childForFieldName('name'),
+        name,
+      );
+    case 'object_pattern':
+    case 'array_pattern':
+    case 'rest_pattern':
+    case 'lexical_declaration':
+    case 'variable_declaration':
+    case 'formal_parameters':
+    case 'required_parameter':
+    case 'optional_parameter':
+    case 'import_clause':
+    case 'named_imports':
+    case 'namespace_import':
+      return node.namedChildren.some((child) => patternDeclaresName(child, name));
+    default:
+      return false;
+  }
+}
+
+function unwrapDeclarationStatement(stmt: SyntaxNode): SyntaxNode | null {
+  const target = stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
+  if (target?.type === 'ambient_declaration') {
+    return target.namedChildren.find((child) => child.type !== 'comment') ?? null;
+  }
+  // A line break after a namespace can wrap it in an expression statement.
+  const expression = target?.type === 'expression_statement' ? target.firstNamedChild : null;
+  return expression?.type === 'internal_module' ? expression : target;
+}
+
+/** Empty and type-only namespaces leave the global value binding visible. */
+function namespaceCreatesValue(node: SyntaxNode): boolean {
+  const body = node.childForFieldName('body');
+  return (
+    body?.namedChildren.some((member) => {
+      const declaration = unwrapDeclarationStatement(member);
+      if (!declaration) return false;
+      switch (declaration.type) {
+        case 'comment':
+        case 'type_alias_declaration':
+        case 'interface_declaration':
+          return false;
+        case 'internal_module':
+        case 'module':
+          return namespaceCreatesValue(declaration);
+        default:
+          return true;
+      }
+    }) ?? false
+  );
+}
+
+function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
+  const target = unwrapDeclarationStatement(stmt);
+  if (!target) return false;
+  if (VALUE_DECL_TYPES.has(target.type)) return patternDeclaresName(target, name);
+  if (NAMED_DECL_TYPES.has(target.type)) {
+    let identifier = target.childForFieldName('name');
+    if (target.type === 'internal_module' || target.type === 'module') {
+      while (identifier?.type === 'nested_identifier' || identifier?.type === 'member_expression') {
+        identifier = identifier.childForFieldName('object');
+      }
+      return identifier?.text === name && namespaceCreatesValue(target);
+    }
+    return identifier?.text === name;
+  }
+  if (target.type === 'import_statement') {
+    const clause = target.namedChildren.find((child) => child.type === 'import_clause') ?? null;
+    return patternDeclaresName(clause, name);
+  }
+  return false;
+}
+
+const VAR_HOIST_BOUNDARIES: ReadonlySet<string> = new Set([
+  ...FUNCTION_SCOPE_TYPES,
+  'class_static_block',
+  'internal_module',
+  'module',
+  'program',
+]);
+
+function hasHoistedVar(hoistRoot: SyntaxNode, name: string): boolean {
+  const stack: SyntaxNode[] = [...hoistRoot.namedChildren];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.type === 'variable_declaration' && patternDeclaresName(cur, name)) return true;
+    if (
+      cur.type === 'for_in_statement' &&
+      cur.children.some((c) => c.type === 'var') &&
+      patternDeclaresName(cur.childForFieldName('left'), name)
+    ) {
+      return true;
+    }
+    if (VAR_HOIST_BOUNDARIES.has(cur.type)) continue;
+    for (const child of cur.namedChildren) stack.push(child);
+  }
+  return false;
+}
+
+function isSymbolShadowed(node: SyntaxNode): boolean {
+  let prev: SyntaxNode = node;
+  for (let scope: SyntaxNode | null = node.parent; scope !== null; scope = scope.parent) {
+    if (scope.type === 'method_definition' && prev.id === scope.childForFieldName('name')?.id) {
+      prev = scope;
+      continue;
+    }
+    if (
+      (scope.type === 'class' || scope.type === 'class_declaration') &&
+      prev.id === scope.childForFieldName('body')?.id &&
+      scope.childForFieldName('name')?.text === 'Symbol'
+    ) {
+      return true;
+    }
+    if (FUNCTION_SCOPE_TYPES.has(scope.type)) {
+      if (
+        (scope.type === 'function_expression' || scope.type === 'generator_function') &&
+        scope.childForFieldName('name')?.text === 'Symbol'
+      )
+        return true;
+      const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
+      if (patternDeclaresName(params, 'Symbol')) return true;
+    } else if (scope.type === 'catch_clause') {
+      if (patternDeclaresName(scope.childForFieldName('parameter'), 'Symbol')) return true;
+    } else if (scope.type === 'for_statement') {
+      const init = scope.childForFieldName('initializer');
+      if (init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, 'Symbol')) {
+        return true;
+      }
+    } else if (scope.type === 'for_in_statement') {
+      const left = scope.childForFieldName('left');
+      const hasDeclKind = scope.children.some(
+        (c) => c.type === 'var' || c.type === 'let' || c.type === 'const',
+      );
+      if (
+        left &&
+        (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) &&
+        patternDeclaresName(left, 'Symbol')
+      ) {
+        return true;
+      }
+    } else if (scope.type === 'switch_body') {
+      for (const clause of scope.namedChildren) {
+        if (clause.type !== 'switch_case' && clause.type !== 'switch_default') continue;
+        for (const stmt of clause.namedChildren) {
+          if (statementDeclaresName(stmt, 'Symbol')) return true;
+        }
+      }
+    } else if (BLOCK_SCOPE_TYPES.has(scope.type)) {
+      for (const stmt of scope.namedChildren) {
+        if (statementDeclaresName(stmt, 'Symbol')) return true;
+      }
+    }
+    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, 'Symbol')) {
+      return true;
+    }
+    prev = scope;
+  }
+  return false;
+}
+
+/** Canonical `[Symbol.<name>]` key for ECMAScript well-known symbols, or undefined. */
+export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | undefined {
+  node = unwrapLiteral(node);
+  if (node?.type !== 'member_expression') return undefined;
+  const object = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  if (
+    object?.type !== 'identifier' ||
+    object.text !== 'Symbol' ||
+    property?.type !== 'property_identifier' ||
+    !WELL_KNOWN_SYMBOLS.has(property.text) ||
+    isSymbolShadowed(object)
+  ) {
+    return undefined;
+  }
+  return `[Symbol.${property.text}]`;
+}
+
+export function methodPropertyName(node: SyntaxNode | null, filePath?: string): string | undefined {
+  return literalMethodName(node, filePath) ?? wellKnownSymbolMethodName(node);
 }

@@ -2,7 +2,6 @@ import {
   createCallableFixtures,
   callableCallSiteLines,
   callsFrom,
-  callableTargetIds,
 } from '../../helpers/callable-value-flow.js';
 import { describe, expect, it } from 'vitest';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -11,7 +10,7 @@ import { getRelationships, runPipelineFromRepo } from '../../integration/resolve
 type CallableFlowCoverage = 'conformance' | 'matrix' | 'dedicated' | 'not-applicable';
 
 const CALLABLE_FLOW_PROVIDER_COVERAGE = {
-  [SupportedLanguages.JavaScript]: 'matrix',
+  [SupportedLanguages.JavaScript]: 'conformance',
   [SupportedLanguages.TypeScript]: 'dedicated',
   [SupportedLanguages.Python]: 'matrix',
   [SupportedLanguages.Java]: 'dedicated',
@@ -21,7 +20,7 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.Go]: 'conformance',
   [SupportedLanguages.Ruby]: 'matrix',
   [SupportedLanguages.Rust]: 'conformance',
-  [SupportedLanguages.PHP]: 'matrix',
+  [SupportedLanguages.PHP]: 'conformance',
   [SupportedLanguages.Kotlin]: 'conformance',
   [SupportedLanguages.Swift]: 'conformance',
   [SupportedLanguages.Dart]: 'conformance',
@@ -38,19 +37,6 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
 
 const PROVIDER_FLOW_CASES = [
   {
-    language: SupportedLanguages.JavaScript,
-    extension: 'js',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-function target() {}
-function invoke(callback) { callback(); }
-const first = target;
-const second = first;
-invoke(second);
-`,
-  },
-  {
     language: SupportedLanguages.Python,
     extension: 'py',
     caller: 'invoke',
@@ -63,19 +49,6 @@ def invoke(callback):
 first = target
 second = first
 invoke(second)
-`,
-  },
-  {
-    language: SupportedLanguages.PHP,
-    extension: 'php',
-    caller: 'invoke',
-    target: 'target',
-    source: `<?php
-function target() {}
-function invoke($callback) { $callback(); }
-$first = target(...);
-$second = $first;
-invoke($second);
 `,
   },
   {
@@ -341,39 +314,6 @@ dispatch(action)
     ).toEqual([]);
   }, 60_000);
 
-  it('keeps the declaration as a target when a function is reassigned through its own name and the RHS is unresolvable (#2522 review)', async () => {
-    const result = await runSource(
-      'js',
-      `
-import { fancyGreet } from 'external-pkg';
-function greet() {}
-function entry() {
-  greet = fancyGreet;
-  greet();
-}
-`,
-    );
-
-    expect(callableCallSiteLines(result, 'entry', 'greet')).toEqual([6]);
-  }, 60_000);
-
-  it('unions the declaration with a resolvable reassignment target (inclusion semantics)', async () => {
-    const result = await runSource(
-      'js',
-      `
-function greet() {}
-function fancy() {}
-function entry() {
-  greet = fancy;
-  greet();
-}
-`,
-    );
-
-    expect(callableCallSiteLines(result, 'entry', 'greet')).toEqual([6]);
-    expect(callableCallSiteLines(result, 'entry', 'fancy')).toEqual([6]);
-  }, 60_000);
-
   it.each([
     {
       language: 'Python',
@@ -386,19 +326,6 @@ def entry(enabled):
     if enabled:
         callback = target
     callback()
-`,
-    },
-    {
-      language: 'PHP',
-      extension: 'php',
-      source: `<?php
-function target() {}
-function entry($enabled) {
-    if ($enabled) {
-        $callback = target(...);
-    }
-    $callback();
-}
 `,
     },
     {
@@ -425,21 +352,6 @@ end
     },
     60_000,
   );
-
-  it('suppresses rather than partially emitting an over-cap candidate set', async () => {
-    const targets = Array.from({ length: 33 }, (_, index) => `target${index}`);
-    const result = await runSource(
-      'js',
-      [
-        ...targets.map((name) => `function ${name}() {}`),
-        `let callback = ${targets[0]};`,
-        ...targets.slice(1).map((name) => `callback = ${name};`),
-        'callback();',
-      ].join('\n'),
-    );
-
-    expect(callableTargetIds(result, 'main.js')).toEqual([]);
-  }, 60_000);
 
   it('does not read a Zig member call `x.f(arg)` as a direct call named `f` (Zig PR review, F2)', async () => {
     // tree-sitter-zig spells `field_expression` as `object:`/`member:`. Read as

@@ -57,31 +57,26 @@ class User { Admin call() => Admin(); void save() {} }
 class Service { User getUser() => User(); }
 void probe(Service svc) { svc.getUser.call().save(); }
 void probeControl(User user) { user.save(); }
+void probeDirect(Service svc) { svc.getUser().call().save(); }
 `,
       );
       const result = await runPipelineFromRepo(root, () => {}, {});
-      const saveCalls = [...result.graph.iterRelationships()].filter(
-        (e) =>
-          e.type === 'CALLS' &&
-          result.graph.getNode(e.sourceId)?.properties.name === 'probe' &&
-          e.targetId.includes('.save'),
-      );
-      // Check owner precision; callable-return flow is not modeled yet.
-      for (const call of saveCalls) {
-        expect(call.targetId).toBe('Method:models.dart:User.save#0');
+      const savesFrom = (name: string) =>
+        [...result.graph.iterRelationships()]
+          .filter(
+            (e) =>
+              e.type === 'CALLS' &&
+              result.graph.getNode(e.sourceId)?.properties.name === name &&
+              e.targetId.includes('.save'),
+          )
+          .map((e) => e.targetId);
+      // The tear-off's call invokes getUser. If its flow is recovered, only User.save is valid.
+      for (const target of savesFrom('probe')) {
+        expect(target).toBe('Method:models.dart:User.save#0');
       }
-      // This supported call checks fixture-local resolution, not completeness
-      // of the primary call or coverage of every selective primary-path loss.
-      const controlCalls = [...result.graph.iterRelationships()]
-        .filter(
-          (e) =>
-            e.type === 'CALLS' &&
-            result.graph.getNode(e.sourceId)?.properties.name === 'probeControl' &&
-            e.targetId.includes('.save'),
-        )
-        .map((e) => e.targetId)
-        .sort();
-      expect(controlCalls).toEqual(['Method:models.dart:User.save#0']);
+      expect(savesFrom('probeControl')).toEqual(['Method:models.dart:User.save#0']);
+      // An explicit getUser() does produce a User, so .call() here must return Admin.
+      expect(savesFrom('probeDirect')).toEqual(['Method:models.dart:Admin.save#0']);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

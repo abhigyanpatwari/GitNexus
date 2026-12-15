@@ -7,12 +7,15 @@ import {
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
+import { phpClassConfig } from '../../class-extractors/configs/php.js';
 import type { RenameOccurrence, RenameProvider, RenameSource } from '../../rename-provider.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { graphRenameFamily } from '../rename-family.js';
 import { extractMixedChain } from '../../utils/call-analysis.js';
+import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { phpNamespaceOf } from './captures.js';
 import {
   createTreeSitterRenameSource,
   innermostRenameScope,
@@ -175,6 +178,16 @@ function reference(node: Parser.SyntaxNode, source: RenameSource): ReferenceSite
   };
 }
 
+const parsePhpSource = createTreeSitterRenameSource({
+  isName: (node) =>
+    node.type === 'variable_name' ||
+    (node.type === 'name' && node.parent?.type !== 'variable_name'),
+  skip: (node) => node.type === 'comment',
+  role,
+  transformParsed: canonicalBindings,
+  reference,
+});
+
 export const phpRenameProvider: RenameProvider = {
   canonicalName(name, context) {
     const definition = context?.definition;
@@ -212,15 +225,23 @@ export const phpRenameProvider: RenameProvider = {
     )
       return { code: 'invalid_name', message: 'Choose a valid nonreserved PHP identifier.' };
   },
-  parseSource: createTreeSitterRenameSource({
-    isName: (node) =>
-      node.type === 'variable_name' ||
-      (node.type === 'name' && node.parent?.type !== 'variable_name'),
-    skip: (node) => node.type === 'comment',
-    role,
-    transformParsed: canonicalBindings,
-    reference,
-  }),
+  async parseSource(input) {
+    const source = await parsePhpSource(input);
+    // Graph keys include the enclosing namespace. Keep the local binding name
+    // intact and recover the prefix per declaration, since a file can have several.
+    const namespaces = new Map<string, string>();
+    for (const { definitionId, node } of source.occurrences) {
+      if (!definitionId || !node?.parent) continue;
+      if (!phpClassConfig.typeDeclarationNodes.includes(node.parent.type)) continue;
+      const namespace = phpNamespaceOf(node);
+      if (namespace) namespaces.set(definitionId, normalizeQualifiedName(namespace));
+    }
+    for (const def of source.parsed.localDefs) {
+      const prefix = namespaces.get(def.nodeId);
+      if (prefix) def.namespacePrefix = prefix;
+    }
+    return source;
+  },
   symbolFamily(context) {
     return graphRenameFamily(context, {
       matches: (left, right) =>

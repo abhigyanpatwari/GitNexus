@@ -8,6 +8,7 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   canonicalTypeScriptName,
+  isArrayElementIndex,
   literalMethodName,
   numericLiteralValue,
   signedNumericLiteral,
@@ -564,11 +565,24 @@ export function tsElementType(container: string, via: ElementAccessRoute): strin
 export function validateTsIndexElement(
   container: string,
   via: ElementAccessRoute,
+  arrayKeys: 'type' | 'runtime' = 'type',
 ): string | undefined {
   if (via.kind !== 'index') return;
   const name = container.split('<', 1)[0].trim();
   let element: string | undefined;
   if (builtinArray(container, name, via)) {
+    // A type-level number index also accepts fractions and negatives. A runtime
+    // array index always has a short decimal token, never a hashed property key.
+    if (
+      arrayKeys === 'runtime' &&
+      via.operand?.kind === 'literal' &&
+      via.operand.value.startsWith('n:')
+    ) {
+      const token = exactProperty(via.operand);
+      if (!token?.startsWith('p:') || !isArrayElementIndex(Number(token.slice(2)))) {
+        return via.rejectOperand?.();
+      }
+    }
     element = container.endsWith('[]')
       ? container.slice(0, -2).trimEnd()
       : typeApplicationArguments(container)?.[0];

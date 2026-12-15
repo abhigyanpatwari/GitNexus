@@ -62,8 +62,8 @@ const CALLEE_PATH_RE =
 const IDENTIFIER_RE = /^[A-Za-z_\u0080-\u{10FFFF}][A-Za-z0-9_\u0080-\u{10FFFF}]*$/u;
 
 // PHP's case-insensitive names fold ASCII letters only.
-const asciiLowerCase = (name: string): string =>
-  name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+export const asciiLowerCase = (name: string): string =>
+  name.replaceAll(/[A-Z]/g, (letter) => letter.toLowerCase());
 
 const within = (namespace: string, path: string): string =>
   namespace === '' ? path : `${namespace}\\${path}`;
@@ -75,17 +75,22 @@ const within = (namespace: string, path: string): string =>
  * kept, and the lookup folds it.
  */
 export function phpFunctionFqn(calleeText: string, context: PhpNameContext): string | undefined {
+  if (!calleeText.includes('\\')) return undefined;
+  return phpTypeFqn(calleeText, context);
+}
+
+/** Class names also resolve through the type-import table when unqualified. */
+export function phpTypeFqn(calleeText: string, context: PhpNameContext): string | undefined {
   const match = CALLEE_PATH_RE.exec(calleeText.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, ''));
   if (match === null) return undefined;
   const anchor = match[1];
   const path = match[2] ?? '';
   if (anchor === '\\') return path;
   const separator = path.indexOf('\\');
-  if (separator === -1) return undefined;
-  // Only the class/namespace table rewrites a qualified head; `use function`
-  // aliases apply to unqualified calls alone.
-  const head = asciiLowerCase(path.slice(0, separator));
-  if (head === 'namespace') return within(context.namespace, path.slice(separator + 1));
+  // A `use function` clause never rewrites a class or namespace.
+  const head = asciiLowerCase(separator < 0 ? path : path.slice(0, separator));
+  if (separator >= 0 && head === 'namespace')
+    return within(context.namespace, path.slice(separator + 1));
   const imported = context.imports.find(
     (parsedImport): parsedImport is NamedPhpImport =>
       (parsedImport.kind === 'named' || parsedImport.kind === 'alias') &&
@@ -94,7 +99,7 @@ export function phpFunctionFqn(calleeText: string, context: PhpNameContext): str
   );
   return imported === undefined
     ? within(context.namespace, path)
-    : `${imported.targetRaw.replace(/^\\+/, '')}${path.slice(separator)}`;
+    : `${imported.targetRaw.replace(/^\\+/, '')}${separator < 0 ? '' : path.slice(separator)}`;
 }
 
 /**

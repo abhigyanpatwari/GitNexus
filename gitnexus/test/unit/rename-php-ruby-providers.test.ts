@@ -99,6 +99,34 @@ describe('PHP and Ruby rename through the production parsing pipeline', () => {
     60000,
   );
 
+  it.each([
+    ['class', 'Class'],
+    ['interface', 'Interface'],
+    ['enum', 'Enum'],
+  ])(
+    'checks the namespace of a PHP %s before planning a rename',
+    async (declaration, kind) => {
+      const file = 'types.php';
+      const source = (group: string) =>
+        `<?php\nnamespace Shop\\${group} { ${declaration} Invoice {} }\n`;
+      const { root, nodes, symbol } = await fixture({ [file]: source('Billing') }, 'Invoice', kind);
+      const options = { new_name: 'Receipt', dry_run: true };
+      expect(await renameSymbol(root, symbol, options, nodes)).toMatchObject({
+        status: 'success',
+        applied: false,
+      });
+
+      // File, spelling and source coordinates still match the indexed declaration.
+      await fs.writeFile(path.join(root, file), source('Archive'));
+      expect(await renameSymbol(root, symbol, options, nodes)).toMatchObject({
+        status: 'error',
+        code: 'stale_graph',
+        applied: false,
+      });
+    },
+    60_000,
+  );
+
   it('refuses PHP class imports that require an autoload filename change', async () => {
     const files = {
       'composer.json': '{"autoload":{"psr-4":{"Source\\\\":"Source/"}}}',

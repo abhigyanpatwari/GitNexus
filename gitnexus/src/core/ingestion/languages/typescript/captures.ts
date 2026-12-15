@@ -39,7 +39,7 @@ import {
 } from './index-signatures.js';
 import { createTsIndexOperandClassifier } from './index-operand.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, SymbolDefinition } from 'gitnexus-shared';
 import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from './class-identity.js';
 import {
@@ -68,7 +68,7 @@ import {
 import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
-  literalMethodName,
+  methodPropertyName,
   signedNumericLiteral,
 } from './identifiers.js';
 import { defaultFactoryResult } from './default-factory.js';
@@ -101,6 +101,7 @@ import {
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
@@ -110,6 +111,126 @@ import {
 } from '../../ts-js-hoc-utils.js';
 
 type NamespaceAliases = Map<string, { values: Set<string>; types: Set<string> }>;
+
+const TS_JS_NESTED_SCOPE_TYPES = new Set([
+  'function_declaration',
+  'function_expression',
+  'arrow_function',
+  'method_definition',
+  'class_declaration',
+  'class',
+  'generator_function',
+  'generator_function_declaration',
+]);
+
+function tsJsEnclosingClassName(fnNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_declaration' || cur.type === 'class') {
+      return cur.childForFieldName('name')?.text ?? null;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+const WRAPPED_METHOD_MODIFIERS = new Set(['async', '*', 'get', 'set', 'static']);
+const STATEMENT_BLOCK = new Set(['statement_block']);
+const VARIABLE_DECLARATIONS = new Set(['lexical_declaration', 'variable_declaration']);
+
+function methodAliasAssignment(stmt: SyntaxNode) {
+  if (!VARIABLE_DECLARATIONS.has(stmt.type) || stmt.namedChildCount !== 1) return null;
+  const declaration = stmt.namedChild(0);
+  const name = declaration?.childForFieldName('name');
+  if (name?.type !== 'identifier') return null;
+  return { targetName: name.text, valueNode: declaration?.childForFieldName('value') ?? null };
+}
+
+function conditionalArms(stmt: SyntaxNode) {
+  if (stmt.type !== 'if_statement') return null;
+  const first = stmt.childForFieldName('consequence');
+  const alternate = stmt.childForFieldName('alternative');
+  const last = alternate?.type === 'else_clause' ? alternate.namedChild(0) : alternate;
+  return first && last ? [first, last] : null;
+}
+
+function callsParentMethod(expr: SyntaxNode, methodName: string | undefined): boolean {
+  if (expr.type !== 'call_expression' || methodName === undefined) return false;
+  const fn = expr.childForFieldName('function');
+  if (fn?.childForFieldName('object')?.type !== 'super') return false;
+  if (fn.type === 'member_expression') return fn.childForFieldName('property')?.text === methodName;
+  return (
+    fn.type === 'subscript_expression' &&
+    methodPropertyName(fn.childForFieldName('index')) === methodName
+  );
+}
+
+function classifyTsJsUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+  documentedType?: string | null,
+): SymbolDefinition['untypedReturnKind'] {
+  if (fnNode.type !== 'method_definition') return undefined;
+  const className = tsJsEnclosingClassName(fnNode);
+  const declared = fnNode.childForFieldName('return_type')?.namedChild(0)?.text ?? documentedType;
+  if (declared && declared !== className) return undefined;
+  if (fnNode.children.some((child) => WRAPPED_METHOD_MODIFIERS.has(child.type))) {
+    return declared ? undefined : 'unknown';
+  }
+  let unshadowed: boolean | undefined;
+  const kind = classifyUntypedMethodReturn(fnNode.childForFieldName('body'), {
+    nestedScopeTypes: TS_JS_NESTED_SCOPE_TYPES,
+    blockTypes: STATEMENT_BLOCK,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => {
+      const expr = ret.namedChildren.find((child) => !child.isExtra);
+      return expr ? unwrapTransparentReceiver(expr) : null;
+    },
+    isSelfExpr: (expr) => expr.type === 'this',
+    isSelfConstructionExpr: (expr) => {
+      const ctor = expr.type === 'new_expression' ? expr.childForFieldName('constructor') : null;
+      if (ctor?.type !== 'identifier' || ctor.text !== className) return false;
+      // A parameter or local binding can hide the enclosing class.
+      unshadowed ??= !fnNode
+        .descendantsOfType('identifier')
+        .some(
+          (id) =>
+            id.text === className && id.parent?.childForFieldName('constructor')?.id !== id.id,
+        );
+      return unshadowed;
+    },
+    isSuperCallExpr: (expr) => callsParentMethod(expr, methodName),
+    aliasName: (expr) => (expr.type === 'identifier' ? expr.text : undefined),
+    parseSimpleAssignment: methodAliasAssignment,
+    extractExhaustiveBranchArms: conditionalArms,
+  });
+  // When delegating to a parent declared to return its own class, its body
+  // distinguishes returning the original receiver from constructing a fresh instance.
+  if (declared) return kind === 'self' ? kind : undefined;
+  return kind ?? 'unknown';
+}
+
+export function captureTsJsMethodReturn(
+  node: SyntaxNode,
+  grouped: Record<string, Capture>,
+  documentedType?: string | null,
+): void {
+  const anchor = grouped['@declaration.method'];
+  if (!anchor || grouped['@declaration.overload-signature']) return;
+  const kind = classifyTsJsUntypedMethodReturn(
+    node,
+    grouped['@declaration.name']?.text,
+    documentedType,
+  );
+  if (documentedType) {
+    grouped['@declaration.method'] = {
+      ...anchor,
+      declaration: { returnType: documentedType, untypedReturnKind: kind ?? 'unknown' },
+    };
+  } else if (kind) {
+    grouped['@declaration.method'] = { ...anchor, declaration: { untypedReturnKind: kind } };
+  }
+}
 
 function collectNamespaceAliases(
   statement: SyntaxNode,
@@ -882,7 +1003,7 @@ export function emitTsScopeCaptures(
       nameNode.type !== 'property_identifier' &&
       nameNode.type !== 'private_property_identifier'
     ) {
-      const key = literalMethodName(nameNode);
+      const key = methodPropertyName(nameNode);
       if (key === undefined) continue;
       grouped[nameTag] = { ...grouped[nameTag], text: key };
       if (nameTag === '@type-binding.name') {
@@ -1153,6 +1274,7 @@ export function emitTsScopeCaptures(
             JSON.stringify(arity.declaredParameterTypes),
           );
         }
+        captureTsJsMethodReturn(fnNode, grouped);
       }
     }
 
@@ -1312,7 +1434,7 @@ export function emitTsScopeCaptures(
     synthesizeReceiverChainCapture(
       grouped,
       groupedNodes['@reference.receiver'],
-      literalMethodName,
+      methodPropertyName,
       indexEvidence,
     );
     // Fresh allocations and receiver evidence must precede loop classification.

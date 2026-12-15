@@ -2,11 +2,12 @@ import type { ParsedFile, Range, ReferenceSite, ScopeId, SymbolDefinition } from
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 
-export type MethodResultOrigin = 'receiver' | 'declaring-type';
+export type MethodResultOrigin = 'receiver' | 'declaring-type' | 'super';
 export type AcceptsMethodResultCall = (
   site: ReferenceSite,
   method: SymbolDefinition,
   callerFilePath: string,
+  instanceBound: boolean,
 ) => boolean;
 
 interface InferredMethodResult {
@@ -90,6 +91,7 @@ export function getInferredMethodResults(
 export type MethodResultLookup = (
   method: SymbolDefinition,
   name: string,
+  instanceBound?: boolean,
 ) => MethodResultOrigin | undefined;
 
 function atOrBefore(line: number, col: number, endLine: number, endCol: number): boolean {
@@ -131,9 +133,10 @@ export function inferredMethodResultsForFile(scopes: ScopeResolutionIndexes, par
     scope: ScopeId,
     range: Range | undefined,
     outerSelector?: Range,
+    onRejected?: () => void,
   ): MethodResultLookup | undefined => {
     if (!range) return undefined;
-    return (method, name) => {
+    return (method, name, instanceBound = true) => {
       const result = methods.get(method.nodeId);
       if (!result) return undefined;
       const named = byName.get(key(scope, name)) ?? [];
@@ -146,7 +149,10 @@ export function inferredMethodResultsForFile(scopes: ScopeResolutionIndexes, par
         producers = named.filter((call) => sameRange(call.atRange, head));
       }
       for (const call of producers) {
-        if (!result.acceptsCall(call, method, parsed.filePath)) return undefined;
+        if (!result.acceptsCall(call, method, parsed.filePath, instanceBound)) {
+          onRejected?.();
+          return undefined;
+        }
       }
       return producers.length > 0 ? result.origin : undefined;
     };

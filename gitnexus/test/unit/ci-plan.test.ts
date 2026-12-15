@@ -106,7 +106,12 @@ it.each([
     ['gitnexus/src/core/group/extractors/grpc-extractor.ts'],
     ['quality', 'cli', 'conformance', 'abi'],
   ],
-  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli']],
+  [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/fixtures/lang-resolution/js-calls/main.js'], ['quality', 'cli', 'conformance']],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/php-calls/main.php'],
+    ['quality', 'cli', 'conformance'],
+  ],
   [['gitnexus/test/fixtures/lang-resolution/ruby-calls/app.rb'], ['quality', 'cli']],
   [
     ['gitnexus/test/fixtures/cross-file-binding/rs-cross-file/src/lib.rs'],

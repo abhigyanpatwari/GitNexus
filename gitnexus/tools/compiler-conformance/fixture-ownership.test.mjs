@@ -390,6 +390,11 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
   for (const [provider, file, code] of [
     ['java', 'A.java', 'class A {}'],
     ['go', 'a.go', 'package main'],
+    ['javascript', 'main.js', 'export function main() {}'],
+    ['javascript', 'module.cjs', 'module.exports = { name: 1 };'],
+    ['javascript', 'entry.mjs', "import './side-effect.js';"],
+    ['javascript', 'app.jsx', 'const App = () => <hello/>;'],
+    ['php', 'User.php', '<?php class User {}'],
     ['typescript', 'a.cts', 'const obj = { key() {} };'],
     ['typescript', 'effects.ts', "import './polyfill';"],
     ['typescript', 'compact.mts', 'import"./polyfill";'],
@@ -510,6 +515,16 @@ test('guards shared resolution suites without claiming unrelated products or met
   ]) {
     assert.deepEqual(fixtureUses('typescript', row, filename), []);
   }
+  const workerInput =
+    "const rows = [{ path: 'after.mjs', content: 'export function after() {}' }];";
+  assert.deepEqual(
+    fixtureUses('javascript', workerInput, 'integration/dangling-owner-edges.test.ts'),
+    [],
+  );
+  assert.equal(
+    fixtureUses('javascript', workerInput, 'integration/resolvers/receiver.test.ts').length,
+    1,
+  );
   const metadata = "const edges = [{ file: 'src/main.go', source: 'Function:src/main.go:call' }];";
   assert.deepEqual(fixtureUses('go', metadata, 'integration/resolvers/matrix.test.ts'), []);
   assert.deepEqual(
@@ -541,6 +556,9 @@ test('detects migrated Kotlin and Dart fixtures outside the Vitest resolver dire
 
 test('reserves provider project paths even when a suite is outside the resolver directory', () => {
   for (const [owner, folder] of [
+    ['javascript', 'js-consumer-before-provider'],
+    ['javascript', 'javascript-array-method-callback'],
+    ['php', 'php-calls'],
     ['typescript', 'ts-references'],
     ['typescript', 'nuxt-auto-imports'],
     ['c', 'c-simple'],

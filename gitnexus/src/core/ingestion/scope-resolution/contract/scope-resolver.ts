@@ -2249,6 +2249,12 @@ export interface ScopeResolver {
     site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
   ) => { readonly def: SymbolDefinition; readonly declaredSpelling: string } | undefined;
+  /** A rejected override cannot produce a value for a following member access. */
+  readonly isMethodReturnUnavailable?: (
+    method: SymbolDefinition,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => boolean;
 
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.

@@ -10,7 +10,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { isBuiltin } from 'node:module';
 import type Parser from 'tree-sitter';
 import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
-import { literalMethodName } from './typescript/identifiers.js';
+import { methodPropertyName } from './typescript/identifiers.js';
 import { linkMiniProgramCalls } from './typescript/mini-program.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
@@ -81,6 +81,7 @@ const memberAssignmentLabel = (node: SyntaxNode): NodeLabel | null => {
 import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { typeConfig as typescriptConfig } from '../type-extractors/typescript.js';
 import { tsExportChecker } from '../export-detection.js';
+import { browserRequest } from './typescript/browser-request.js';
 import { TYPESCRIPT_QUERIES, JAVASCRIPT_QUERIES } from '../tree-sitter-queries.js';
 import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
@@ -245,7 +246,7 @@ const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
 // Graph method metadata uses the same literal keys as the definition query.
 const tsJsMethodNames = {
   extractLiteralName: (node: SyntaxNode, filePath?: string) =>
-    literalMethodName(node.childForFieldName('name'), filePath),
+    methodPropertyName(node.childForFieldName('name'), filePath),
   extractName(node: SyntaxNode) {
     const key = node.childForFieldName('name');
     return key?.type === 'computed_property_name' ? undefined : key?.text;
@@ -287,7 +288,8 @@ const tsExtractFunctionName = (
     node.type === 'method_signature' ||
     node.type === 'abstract_method_signature'
   ) {
-    const funcName = literalMethodName(node.childForFieldName('name'), filePath);
+    const nameNode = node.childForFieldName('name');
+    const funcName = methodPropertyName(nameNode, filePath);
     return funcName === undefined ? null : { funcName, label: 'Method' };
   }
   if (node.type !== 'arrow_function' && node.type !== 'function_expression') return null;
@@ -590,6 +592,13 @@ function httpContext(
 }
 const httpExtraction = {
   snapshotDependencies,
+  extractTransportRequest: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    root: Parser.SyntaxNode,
+    argument?: Parser.SyntaxNode,
+  ) => browserRequest(root, argument, httpContext(tree, parsed, lineOffset).bindings),
   fetchMountEvidence: (
     tree: Parser.Tree,
     parsed: ParsedFile,

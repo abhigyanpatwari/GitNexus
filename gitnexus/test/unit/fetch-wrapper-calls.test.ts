@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
+import {
+  browserRequest,
+  browserRequestQuery,
+} from '../../src/core/ingestion/languages/typescript/browser-request.js';
 import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
 import { buildFetchWrapperIndex } from '../../src/core/ingestion/route-extractors/fetch-wrapper-index.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
@@ -50,6 +54,37 @@ function harness(grammar: (typeof grammars)[number][1], provider: (typeof gramma
 for (const [name, grammar, provider] of grammars) {
   describe(`${name} fetch wrapper calls`, () => {
     const { context, extract } = harness(grammar, provider);
+
+    it('skips comments before a browser URL without capturing a payload or protocol', () => {
+      const { root, context: http } = context(`
+        navigator.sendBeacon(/* target */ '/api/report', data);
+        window.navigator.sendBeacon?.(// URL
+          '/api/ping', data);
+        new WebSocket(/* host */ /* path */ 'wss://example.org/api/live');
+        new WebSocket(/* server */ \`\${proto}://\${location.host}/api/stream\`);
+        navigator.sendBeacon(/* target */ url, /* payload */ '/api/decoy');
+        new WebSocket(url, /* protocol */ '/api/decoy');
+        function masked(navigator) { navigator.sendBeacon('/api/shadow', data); }
+      `);
+      const query = new Parser.Query(grammar, browserRequestQuery);
+      const requests = query.matches(root).map(({ captures }) => {
+        const transport = captures.find((c) => c.name === 'route.transport')?.node;
+        if (!transport) throw new Error('Missing browser transport');
+        const argument = captures.find(
+          (c) => c.name === 'route.url' || c.name === 'route.template_url',
+        )?.node;
+        return browserRequest(transport, argument, http.bindings);
+      });
+      expect(requests).toEqual([
+        { fetchURL: '/api/report', httpMethod: 'POST' },
+        { fetchURL: '/api/ping', httpMethod: 'POST' },
+        { fetchURL: '/api/live', httpMethod: 'GET' },
+        { fetchURL: '`/api/stream`', httpMethod: 'GET' },
+        { fetchURL: '', httpMethod: 'POST' },
+        { fetchURL: '', httpMethod: 'GET' },
+        undefined,
+      ]);
+    });
 
     it('decodes platform and property identifiers and static template escapes', () => {
       const source = 'w\\u0078.re\\u0071uest({ url: `\\x2Fapi`, method: `P\\x55T` });';
@@ -592,6 +627,69 @@ for (const [name, grammar, provider] of grammars.slice(1)) {
         const load: typeof doRequest<string> = makeLoader<string>('/api/things');
       `).map((call) => call.functionName),
       ).toEqual(['makeLoader']);
+    });
+
+    it('unwraps void fn<T>(...) calls and normalizes query strings to routes', () => {
+      const calls = extract(`
+        void readJson<{ ok?: boolean }>('/api/stories?from=0&n=60', '/api/stories');
+        void readJson<{ ok?: boolean }>(\`/api/for?t=\${x}\`, '/api/for');
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/stories'],
+        ['readJson', '/api/for'],
+      ]);
+    });
+
+    it('resolves single-init local const string/template URL arguments while ignoring reassigned bindings', () => {
+      const calls = extract(`
+        function load(q: string) {
+          const what = \`/api/family-summary?\${q}\`;
+          let reassigned = '/api/first';
+          reassigned = '/api/second';
+          readJson(reassigned);
+          return readJson(what, what);
+        }
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/family-summary'],
+      ]);
+    });
+
+    it('respects initialization order and the binding visible to a deferred call', () => {
+      const calls = extract(`
+        readJson(later);
+        function load() { return readJson(later); }
+        function nested(later: string) { return readJson(later); }
+        const later = '/api/deferred';
+        const premature = after;
+        const after = '/api/uninitialized';
+        readJson(premature);
+      `);
+      expect(calls.map((call) => [call.functionName, call.fetchURL, call.lineNumber])).toEqual([
+        ['readJson', '/api/deferred', 3],
+      ]);
+    });
+
+    it('does not treat void value expressions as their string operand', () => {
+      const calls = extract(`
+        const path = void '/api/hidden';
+        readJson(path);
+      `);
+      expect(calls).toEqual([]);
+    });
+
+    it('follows chained single-init const aliases and guards against alias cycles', () => {
+      const calls = extract(`
+        const base = '/api/chained';
+        const alias = base;
+        readJson(alias);
+        const a = b;
+        const b = a;
+        readJson(a);
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/chained'],
+      ]);
     });
   });
 }

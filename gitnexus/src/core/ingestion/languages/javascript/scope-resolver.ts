@@ -62,6 +62,7 @@ import {
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+import { selectJsUnionReceiverOwner } from './union-receiver.js';
 
 import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
 
@@ -138,6 +139,8 @@ const javascriptScopeResolver: ScopeResolver = {
 
   // Adapter: jsArityCompatibility uses (def, callsite); contract is (callsite, def).
   arityCompatibility: (callsite, def) => jsArityCompatibility(def, callsite),
+
+  selectReceiverTypeOwner: selectJsUnionReceiverOwner,
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),

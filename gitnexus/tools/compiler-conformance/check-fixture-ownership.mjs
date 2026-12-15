@@ -76,6 +76,34 @@ function headerOwner(file, suite) {
 
 const rules = new Map([
   [
+    'javascript',
+    resolutionFixtureRule(
+      'JavaScript',
+      ['.js', '.jsx', '.mjs', '.cjs'],
+      [
+        /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:js|javascript)-[^/]+/,
+      ],
+      /\b(?:import\s*["']|(?:class|import|export|let|const|var|function)\s+[\p{L}_$*{]|module\.exports\b|require\s*\()/u,
+      // Route tests exercise HTTP discovery. The worker recovery test injects
+      // a provider failure into the unbundled worker, outside compiler runs.
+      new Set([
+        'dangling-owner-edges.test.ts',
+        'express-routes.test.ts',
+        'fetch-wrapper-persistence.test.ts',
+        'sendbeacon-websocket-routes.test.ts',
+      ]),
+    ),
+  ],
+  [
+    'php',
+    resolutionFixtureRule(
+      'PHP',
+      ['.php'],
+      [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/php-[^/]+/],
+      /<\?php\b|\b(?:namespace|class|trait|interface|function|enum)\s+[\p{L}_]/u,
+    ),
+  ],
+  [
     'typescript',
     resolutionFixtureRule(
       'TypeScript',
@@ -89,6 +117,7 @@ const rules = new Map([
       new Set([
         'express-routes.test.ts',
         'fetch-wrapper-consumers.test.ts',
+        'sendbeacon-websocket-routes.test.ts',
         'fetch-wrapper-persistence.test.ts',
       ]),
     ),

@@ -1,0 +1,111 @@
+import type { SyntaxNode } from './ast-helpers.js';
+
+export type UntypedReturnKind = 'self' | 'declaring-type' | 'super';
+
+export interface UntypedMethodReturnConfig {
+  readonly nestedScopeTypes: ReadonlySet<string>;
+  readonly returnNodeType: string;
+  readonly unwrapReturnExpr: (node: SyntaxNode) => SyntaxNode | null;
+  readonly isSelfExpr: (expr: SyntaxNode) => boolean;
+  readonly isSelfConstructionExpr?: (expr: SyntaxNode) => boolean;
+  readonly isSuperCallExpr: (expr: SyntaxNode) => boolean;
+  readonly aliasName?: (expr: SyntaxNode) => string | undefined;
+  readonly parseSimpleAssignment?: (
+    stmt: SyntaxNode,
+  ) => { readonly targetName: string; readonly valueNode: SyntaxNode | null } | null;
+  readonly extractExhaustiveBranchArms?: (stmt: SyntaxNode) => readonly SyntaxNode[] | null;
+  readonly blockTypes?: ReadonlySet<string>;
+  readonly allowImplicitLastExpr?: boolean;
+  readonly isExpressionBody?: boolean;
+}
+
+function classifyExpr(
+  expr: SyntaxNode | null,
+  config: UntypedMethodReturnConfig,
+): UntypedReturnKind | undefined {
+  if (!expr) return undefined;
+  if (config.isSelfExpr(expr)) return 'self';
+  if (config.isSelfConstructionExpr?.(expr)) return 'declaring-type';
+  if (config.isSuperCallExpr(expr)) return 'super';
+  return undefined;
+}
+
+/** After the initial assignments, only direct returns may mention a proven alias. */
+function returnAliases(
+  statements: readonly SyntaxNode[],
+  expressions: readonly (SyntaxNode | null)[],
+  config: UntypedMethodReturnConfig,
+): Map<string, UntypedReturnKind> {
+  const aliases = new Map<string, UntypedReturnKind>();
+  const nameOf = config.aliasName;
+  if (!nameOf || !config.parseSimpleAssignment) return aliases;
+  let prefix = 0;
+  for (const statement of statements) {
+    const assignment = config.parseSimpleAssignment(statement);
+    if (!assignment) break;
+    const value = assignment.valueNode;
+    const kind = value && (classifyExpr(value, config) ?? aliases.get(nameOf(value) ?? ''));
+    if (kind) aliases.set(assignment.targetName, kind);
+    else aliases.delete(assignment.targetName);
+    prefix++;
+  }
+  if (!aliases.size) return aliases;
+  const returns = new Set(expressions.map((expr) => expr?.id));
+  const pending = statements.slice(prefix);
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    const name = nameOf(node);
+    if (name && !returns.has(node.id)) aliases.delete(name);
+    pending.push(...node.namedChildren);
+  }
+  return aliases;
+}
+
+function lastStatement(node: SyntaxNode): SyntaxNode | undefined {
+  return node.namedChildren.filter((child) => !child.isExtra).at(-1);
+}
+
+function endsWithGuaranteedReturn(stmt: SyntaxNode, config: UntypedMethodReturnConfig): boolean {
+  if (stmt.type === config.returnNodeType) return true;
+  if (config.blockTypes?.has(stmt.type)) {
+    const last = lastStatement(stmt);
+    return last !== undefined && endsWithGuaranteedReturn(last, config);
+  }
+  const arms = config.extractExhaustiveBranchArms?.(stmt);
+  return !!arms?.length && arms.every((arm) => endsWithGuaranteedReturn(arm, config));
+}
+
+function* returnExpressions(
+  body: SyntaxNode,
+  config: UntypedMethodReturnConfig,
+): Generator<SyntaxNode | null> {
+  const pending = [...body.namedChildren];
+  for (let child = pending.pop(); child; child = pending.pop()) {
+    if (config.nestedScopeTypes.has(child.type)) continue;
+    if (child.type === config.returnNodeType) yield config.unwrapReturnExpr(child);
+    else pending.push(...child.namedChildren);
+  }
+}
+
+/** All exits must agree. Each provider supplies its syntax and callable boundaries. */
+export function classifyUntypedMethodReturn(
+  body: SyntaxNode | null,
+  config: UntypedMethodReturnConfig,
+): UntypedReturnKind | undefined {
+  if (!body) return undefined;
+  if (config.isExpressionBody) return classifyExpr(body, config);
+  const statements = body.namedChildren.filter((child) => !child.isExtra);
+  const last = statements.at(-1);
+  if (!last || (!config.allowImplicitLastExpr && !endsWithGuaranteedReturn(last, config))) {
+    return undefined;
+  }
+  const expressions = [...returnExpressions(body, config)];
+  if (config.allowImplicitLastExpr && last.type !== config.returnNodeType) expressions.push(last);
+  const aliases = returnAliases(statements, expressions, config);
+  const kinds = new Set(
+    expressions.map((expr) => {
+      const name = expr && config.aliasName?.(expr);
+      return (name ? aliases.get(name) : undefined) ?? classifyExpr(expr, config);
+    }),
+  );
+  return kinds.size === 1 ? kinds.values().next().value : undefined;
+}
