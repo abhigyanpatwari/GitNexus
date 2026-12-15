@@ -38,7 +38,12 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'control-local',
         callerId: `Method:${KT_FILE}:ControlLocal.run#1`,
-        targets: [`Method:${KT_FILE}:Inner.compute#1`, `Method:${KT_FILE}:Outer.inner#0`],
+        // Only this run constructs Outer. The field initializer runs during construction.
+        targets: [
+          `Class:${KT_FILE}:Outer`,
+          `Method:${KT_FILE}:Inner.compute#1`,
+          `Method:${KT_FILE}:Outer.inner#0`,
+        ],
         status: 'resolves',
       },
       {

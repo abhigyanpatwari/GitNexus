@@ -138,6 +138,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   mergeBindings: (existing, incoming) => [...kotlinMergeBindings([...existing, ...incoming])],
 
   checkCrossFileFunctionArity: true,
+  constructionSyntax: { bare: true },
+  receiverMemberLookupCoversAllCalls: true,
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
 
   conversionRankFn: kotlinConversionRank,

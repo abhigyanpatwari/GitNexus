@@ -97,3 +97,23 @@ fun branchCast(input: Input, ok: Boolean) {
     }
     select(input)
 }
+
+fun afterWhen(input: Input) {
+    when (input) { is Refined -> input.toString() }
+    select(input)
+}
+
+object CastResult {
+    fun consume(x: Any) = 1
+    fun consume(x: String) = 2
+}
+
+fun checkedAssignment(x: Any) {
+    val converted = x as String
+    CastResult.consume(x)
+}
+
+fun safeAssignment(x: Any) {
+    val converted = x as? String
+    CastResult.consume(x)
+}

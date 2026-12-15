@@ -93,7 +93,8 @@ class Calls extends RecursiveAstVisitor<void> {
     for (final diagnostic in unit.diagnostics) {
       final code = diagnostic.diagnosticCode.name;
       final badKey =
-          code == 'ARGUMENT_TYPE_NOT_ASSIGNABLE' &&
+          (code == 'ARGUMENT_TYPE_NOT_ASSIGNABLE' ||
+              code == 'USE_OF_VOID_RESULT') &&
           diagnostic.offset == index.offset &&
           diagnostic.length == index.length;
       final uncheckedList =

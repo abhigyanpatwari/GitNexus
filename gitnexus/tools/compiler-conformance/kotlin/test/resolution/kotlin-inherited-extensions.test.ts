@@ -1,0 +1,49 @@
+import { it } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+it('selects the most specific applicable extension after checking inherited members', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package fx
+open class Root {
+    fun member(n: Int) = 0
+}
+open class Parent : Root()
+class Child : Parent()
+interface Left
+interface Right
+class Both : Left, Right
+fun Any.describe() = 0
+fun Root.describe() = 1
+fun Parent.describe() = 2
+fun Child.describe(n: Int) = 3
+fun Root.label() = 1
+fun Root.pick(n: Int) = 1
+fun Parent.pick(label: String) = 2
+fun Child.member(n: Int) = 1
+fun Left.ambiguous() = 1
+fun Right.ambiguous() = 2
+fun Any.ambiguous() = 3
+`,
+      'Use.kt': `package fx
+fun nearest(c: Child) = c.describe()
+fun constructed() = Child().describe()
+fun exact(c: Child) = c.describe(1)
+fun ancestor(c: Child) = c.label()
+fun fallback(c: Child) = c.pick(1)
+fun memberFirst(c: Child) = c.member(1)
+fun unrelated(x: Both) = x.ambiguous()
+fun noMatch(x: Child) = x.pick(1, 2)
+`,
+    },
+    [
+      'Function:Use.kt:nearest#1~Child -> Function:Api.kt:describe#0~receiver:Parent',
+      'Function:Use.kt:constructed#0 -> Class:Api.kt:Child',
+      'Function:Use.kt:constructed#0 -> Function:Api.kt:describe#0~receiver:Parent',
+      'Function:Use.kt:exact#1~Child -> Function:Api.kt:describe#1~Int~receiver:Child',
+      'Function:Use.kt:ancestor#1~Child -> Function:Api.kt:label#0~receiver:Root',
+      'Function:Use.kt:fallback#1~Child -> Function:Api.kt:pick#1~Int~receiver:Root',
+      'Function:Use.kt:memberFirst#1~Child -> Method:Api.kt:Root.member#1',
+    ],
+  );
+}, 120_000);

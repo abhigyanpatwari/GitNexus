@@ -38,6 +38,7 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
 export const listType = /^(?:([$_\p{ID_Start}][$\p{ID_Continue}]*)\.)?List</u;
 
 const nonIntegerIndexTypes = new Set([
+  'void',
   'String',
   'num',
   'double',

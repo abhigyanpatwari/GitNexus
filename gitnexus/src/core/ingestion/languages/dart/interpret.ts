@@ -26,6 +26,7 @@ import { invalidDartListIndex, listType } from './built-ins.js';
 import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
 /** Marker prefix carried on a side-effect `ParsedImport.targetRaw` for
  *  `implements`/`with` heritage, consumed by `emitDartHeritageEdges`. Aliased to
@@ -133,15 +134,27 @@ export function dartAwaitedType(text: string): string | undefined {
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 
 function indexAliasTarget(via: IndexRoute, name: string): string | undefined {
-  let target: string | undefined;
-  via.hasDeclaration?.(name, (claim) => {
-    if (claim.status !== 'resolved' || claim.bindings.length !== 1) return false;
+  const context = via.declarationContext;
+  const binding = context?.operandBinding;
+  if (!context || !binding) return;
+  const scopes = context.indexes;
+  let scope = binding.declaredAtScope;
+  let position = binding.lookupPosition;
+  let target = name;
+  const seen = new Set<string>();
+  // Resolve each spelling in the library that wrote it. A user's int alias
+  // can shadow the core type, and an imported alias can hide its own helpers.
+  while (scope) {
+    const claim = lookupNameClaim(scope, target, scopes, { purpose: 'type', position });
+    if (claim.status === 'absent') return target;
+    if (claim.status !== 'resolved' || claim.bindings.length !== 1) return;
     const { def } = claim.bindings[0];
-    if (def.type !== 'TypeAlias') return false;
+    if (def.type !== 'TypeAlias' || !def.declaredType || seen.has(def.nodeId)) return;
+    seen.add(def.nodeId);
     target = def.declaredType;
-    return true;
-  });
-  return target;
+    scope = scopes.moduleScopes.get(def.filePath);
+    position = def.nameRange;
+  }
 }
 
 function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
@@ -167,7 +180,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   // `typedef String = int` overrides a built-in spelling only when the
   // target itself still refers to the core integer type.
   const target = indexAliasTarget(via, type);
-  if (target === 'int') return via.hasDeclaration?.('int') ?? false;
+  if (target === 'int') return false;
   return invalidDartListIndex(type) || (target !== undefined && invalidDartListIndex(target));
 }
 
@@ -260,7 +273,9 @@ export function interpretDartTypeBinding(captures: CaptureMatch): ParsedTypeBind
   const rawType = bindingType(captures, typeCap.text);
   if (
     rawType === '' ||
-    rawType === 'void' ||
+    (rawType === 'void' &&
+      !captures['@type-binding.parameter'] &&
+      !captures['@type-binding.annotation']) ||
     rawType === 'dynamic' ||
     BARE_CONTAINER_TYPES.has(rawType)
   ) {

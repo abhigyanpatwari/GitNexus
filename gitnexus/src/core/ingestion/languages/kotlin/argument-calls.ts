@@ -5,6 +5,7 @@ import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
+import { excludesCall } from './classifier-factories.js';
 
 // Box() and Box(1) may select a factory and a constructor respectively.
 // The package's functions are visible only after sibling and import binding.
@@ -28,10 +29,12 @@ export function kotlinFactoryOrConstructor(
 }
 
 function argumentCallType(call: ReferenceSite, scopes: ScopeResolutionIndexes): string {
+  const file = scopes.scopeTree.getScope(call.inScope)?.filePath;
   const claim = lookupNameClaim(call.inScope, call.name, scopes, {
     position: call.atRange,
     purpose: 'value',
     callee: true,
+    classCandidateFilter: (def) => !file || !excludesCall(def, call, file),
   });
   if (claim.status !== 'resolved') return '';
   const def = kotlinFactoryOrConstructor(claim.bindings, call);

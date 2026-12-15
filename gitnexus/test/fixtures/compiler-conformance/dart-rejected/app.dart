@@ -59,3 +59,12 @@ void futureIntKey(List<Writer> writers, Future<int> input) {
 void assertedStringKey(List<Writer> writers, String? key) {
   writers[key!].write();
 }
+
+void voidParameter(List<Writer> writers, void key) {
+  writers[key].write();
+}
+
+void voidLocal(List<Writer> writers) {
+  void key = 0;
+  writers[key].write();
+}

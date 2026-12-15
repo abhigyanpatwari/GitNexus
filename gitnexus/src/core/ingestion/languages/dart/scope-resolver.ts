@@ -224,7 +224,8 @@ function bindIndexedCalls(files: readonly ParsedFile[]) {
     if (!data?.indexedCalls && !data?.guardedIndexes) continue;
     for (const site of file.referenceSites) {
       if (site.kind !== 'call' || !site.receiverChain) continue;
-      const key = sourceRangeKey(site.atRange);
+      // Captures store the consumer identifier. The fold still uses the whole call position.
+      const key = sourceRangeKey(site.nameRange ?? site.atRange);
       const guards = data.guardedIndexes?.[key];
       if (guards) markGuardedDartIndex(site.atRange, guards);
       const producer = data.indexedCalls?.[key];

@@ -78,31 +78,76 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
 // mutually incompatible basic types. Every non-null type is a subtype of Any.
 const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any']);
 
-// An exact receiver wins when its arguments match. Only a proven mismatch
-// permits trying the less specific Any overloads.
+function groupExtensions(
+  target: SymbolDefinition | string,
+  candidates: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const exact: SymbolDefinition[] = [];
+  const general: SymbolDefinition[] = [];
+  const inherited = new Map<string, SymbolDefinition[]>();
+  const key = typeof target === 'string' ? target : target.nodeId;
+  const ancestors =
+    typeof target === 'string' ? undefined : new Set(scopes.methodDispatch.mroFor(target.nodeId));
+  for (const def of candidates) {
+    const receiver = extensionReceiver(def, scopes);
+    if (!receiver) continue;
+    const owner = extensionOwner(receiver, scopes)?.nodeId ?? receiver.rawName;
+    if (owner === key) exact.push(def);
+    else if (owner === 'Any') general.push(def);
+    else if (ancestors?.has(owner)) {
+      const group = inherited.get(owner);
+      if (group) group.push(def);
+      else inherited.set(owner, [def]);
+    }
+  }
+  return { exact, inherited, general };
+}
+
+// Only an applicable receiver can displace its own ancestors. Two unrelated
+// interfaces stay ambiguous regardless of the order of their heritage edges.
+function selectInheritedExtension(
+  groups: ReadonlyMap<string, SymbolDefinition[]>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  const choices = new Map<string, ReceiverMemberResolution>();
+  const shadowed = new Set<string>();
+  let rejected: ReceiverMemberResolution | undefined;
+  for (const [id, overloads] of groups) {
+    const choice = select(overloads, site);
+    if (choice.kind === 'inapplicable') {
+      rejected ??= choice;
+      continue;
+    }
+    choices.set(id, choice);
+    for (const parent of scopes.methodDispatch.mroFor(id)) {
+      if (parent !== id) shadowed.add(parent);
+    }
+  }
+  if (!choices.size) return rejected;
+  const best = [...choices].filter(([id]) => !shadowed.has(id));
+  if (best.length === 1) return best[0][1];
+  return {
+    kind: 'ambiguous',
+    candidateIds: best.flatMap(([, choice]) =>
+      choice.kind === 'resolved' ? [choice.definition.nodeId] : choice.candidateIds,
+    ),
+  };
+}
+
 function selectExtension(
   target: SymbolDefinition | string,
   candidates: readonly SymbolDefinition[],
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ) {
-  const exact: SymbolDefinition[] = [];
-  const general: SymbolDefinition[] = [];
-  for (const def of candidates) {
-    const receiver = extensionReceiver(def, scopes);
-    if (!receiver) continue;
-    const owner = extensionOwner(receiver, scopes);
-    if (!owner && receiver.rawName === 'Any') general.push(def);
-    else if (
-      typeof target === 'string'
-        ? !owner && receiver.rawName === target
-        : owner?.nodeId === target.nodeId
-    )
-      exact.push(def);
-  }
+  const { exact, inherited, general } = groupExtensions(target, candidates, scopes);
   const best = exact.length ? select(exact, site) : undefined;
   if (best && best.kind !== 'inapplicable') return best;
-  return general.length ? select(general, site) : best;
+  const base = inherited.size ? selectInheritedExtension(inherited, site, scopes) : undefined;
+  if (base && base.kind !== 'inapplicable') return base;
+  return general.length ? select(general, site) : (base ?? best);
 }
 
 // Kotlin built-ins often have no source declaration in the workspace.

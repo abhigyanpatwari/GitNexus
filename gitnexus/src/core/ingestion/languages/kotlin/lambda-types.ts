@@ -4,7 +4,7 @@ import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walke
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { isJvmSourceVisible } from '../jvm/source-visibility.js';
 import { kotlinUnprovenInheritance } from './qualified-callee.js';
-import { kotlinLambdaType } from './arity-metadata.js';
+import { isKotlinFunInterface, kotlinLambdaType } from './arity-metadata.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import {
   declarationPosition,
@@ -38,8 +38,7 @@ export function captureLambdaType(
   const position = declarationPosition(name);
   const visibility = declarationVisibility(node);
   if (node.type !== 'type_alias') {
-    if (node.children.some((child) => child.type === 'fun'))
-      facts.declarations.push([position, visibility]);
+    if (isKotlinFunInterface(node)) facts.declarations.push([position, visibility]);
     return;
   }
   const target = kotlinLambdaType(node);

@@ -438,8 +438,9 @@ describe('Kotlin arguments for overload selection', () => {
     expect(argumentTypes(source)).toEqual([['kotlin.Int'], ['Exception'], [''], ['kotlin.Int']]);
   });
 
-  it('leaves the subject of a when type test opaque', () => {
-    expect(argumentTypes('fun test(x: Base) { when (x) { is Item -> pick(x) } }')).toEqual([['']]);
+  it('limits an opaque when subject to the entries that may narrow it', () => {
+    const source = 'fun test(x: Base) { when (x) { is Item -> pick(x) }; pick(x) }';
+    expect(argumentTypes(source)).toEqual([[''], ['Base']]);
   });
 
   it.each([

@@ -9,6 +9,15 @@ import { declarationParameterTypes } from '../../method-extractors/declaration-f
 
 type LambdaTypeResult = string | true | undefined;
 
+/** Both keywords belong to the declaration. A method's fun token is inside its body. */
+export function isKotlinFunInterface(node: SyntaxNode): boolean {
+  return (
+    node.type === 'class_declaration' &&
+    node.children.some((child) => child.type === 'interface') &&
+    node.children.some((child) => child.type === 'fun')
+  );
+}
+
 export interface KotlinArityMetadata {
   readonly lambdaTailType?: LambdaTypeResult;
   readonly variadicParameter?: NonNullable<SymbolDefinition['variadicParameter']>;

@@ -45,6 +45,10 @@ fun Secondary(left: Int, right: Int): String = "second:$left:$right"
 fun Spread(vararg values: Int): String = "spread"
 fun Make(size: Int): String = "make:$size"
 fun Assigned(size: Int): String = "assigned:$size"
+fun Assigned(label: String) = label
+fun Catalog(label: String) = label
+fun Inherited(size: Int) = size
+fun Delegated(size: Int) = size
 fun NestedOnly(size: Int): String = "nested-only:$size"
 `,
     [caller]: `package app
@@ -111,6 +115,21 @@ fun samNamedLambda() = Make(function = { it })
 fun samParenthesized() = Make({ it })
 fun keepSam() = Make { it }
 fun keepInvoke() = Assigned(9)
+fun assignedFactory() = Assigned(label = "new")
+class Catalog(val count: Int) { companion object { fun latest() = 0 } }
+fun catalogFactory() = Catalog(label = "new")
+fun catalogConstructor() = Catalog(count = 1)
+// A nested argument replaces the workspace reference sites after imports are bound.
+fun catalogInput() = catalogConstructor().hashCode()
+fun show(value: Int) = value
+fun nestedArgument() = show(catalogInput())
+open class Maker { operator fun invoke(size: Int) = size }
+class Inherited { companion object : Maker() }
+fun keepInherited() = Inherited(1)
+interface Factory { operator fun invoke(size: Int): Int }
+object Producer : Factory { override fun invoke(size: Int) = size }
+class Delegated { companion object : Factory by Producer }
+fun keepDelegated() = Delegated(1)
 class Host { fun Marker(size: Int): String = "member:$size"; fun useMember() = Marker(10) }
 class NestedHost { fun NestedOnly(size: Int): String = "member:$size" }
 fun nestedMemberDoesNotShadow() = NestedOnly(11)
@@ -133,7 +152,9 @@ interface Other
         .sort(),
     ).toEqual([
       ['abstractFactory', 'Abstract'],
+      ['assignedFactory', 'Assigned'],
       ['callbackFactory', 'CallbackBuild'],
+      ['catalogFactory', 'Catalog'],
       ['markerFactory', 'Marker'],
       ['mixedOptional', 'Mixed'],
       ['namedFactory', 'Named'],
@@ -260,6 +281,8 @@ describe('Kotlin classifier worker facts', () => {
       'class Secondary { constructor(a: Int, b: Int) {} ; constructor(a: String) {} }',
       'class WithCompanion { companion object { operator fun invoke(value: Int): Int = value } }',
       'abstract class Parent',
+      'interface Ordinary { fun map(value: Int): String }',
+      'class WithConstants(val id: Int) { companion object { const val DEFAULT = 1 } }',
     ].join('\n');
     emitKotlinScopeCaptures(source, file);
     const payload = JSON.parse(JSON.stringify(collectKotlinCaptureSideChannel(file)));
@@ -288,8 +311,17 @@ describe('Kotlin classifier worker facts', () => {
         { min: 2, max: 2, names: ['a', 'b'] },
         { min: 1, max: 1, names: ['a'] },
       ],
+      7: [
+        { min: 0, max: 0, names: [] },
+        { min: 1, max: 1, names: ['value'] },
+      ],
       8: [{ min: 0, max: 0, names: [] }],
+      9: [],
+      10: [{ min: 1, max: 1, names: ['id'] }],
     });
+    expect(payload.lambdaTypes.declarations.map(([at]: [string]) => at.split(':')[0])).toEqual([
+      '2',
+    ]);
     delete payload.classifiers;
     applyKotlinCaptureSideChannel({ filePath: file, captureSideChannel: payload } as ParsedFile);
     expect(getKotlinClassifierEntries(file)).toEqual([]);

@@ -7,8 +7,41 @@ import {
   useFixture,
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { finalizeScopeModel } from '../../../../../dist/core/ingestion/finalize-orchestrator.js';
+import { extractParsedFile } from '../../../../../dist/core/ingestion/scope-extractor-bridge.js';
 import { emitDartScopeCaptures } from '../../../../../dist/core/ingestion/languages/dart/captures.js';
 import { normalizeDartType } from '../../../../../dist/core/ingestion/languages/dart/interpret.js';
+import { collectDartCaptureSideChannel } from '../../../../../dist/core/ingestion/languages/dart/language-version.js';
+import { dartScopeResolver } from '../../../../../dist/core/ingestion/languages/dart/scope-resolver.js';
+
+it('binds the indexed producer and guards by identifier when the site spans the call', () => {
+  const file = 'guarded.dart';
+  const content = 'void demo() { fetch()![0]!.save(); }';
+  const parsed = extractParsedFile(dartScopeResolver.languageProvider, content, file)!;
+  const captureSideChannel = collectDartCaptureSideChannel(file);
+  const call = parsed.referenceSites.find((site) => site.name === 'save')!;
+  const atRange = {
+    ...call.atRange,
+    startCol: content.indexOf('fetch'),
+    endCol: content.lastIndexOf(')') + 1,
+  };
+  const wide = { ...call, atRange };
+  const legacy = { ...call, nameRange: undefined };
+  const files = [{ ...parsed, referenceSites: [wide, legacy], captureSideChannel }];
+  dartScopeResolver.populateWorkspaceReferences!(files, {
+    fileContents: new Map([[file, content]]),
+  });
+  const indexes = finalizeScopeModel(files);
+  for (const site of [wide, legacy]) {
+    expect(dartScopeResolver.receiverCallSite!(site, indexes)?.name).toBe('fetch');
+    const element = dartScopeResolver.elementTypeOf!('List<User?>?', {
+      kind: 'index',
+      selectedMember: 'save',
+      declarationContext: { scope: site.inScope, indexes, useSite: site },
+    });
+    expect(element).toBe('User');
+  }
+});
 
 const source = `class User { void save() {} }
 class Other { void save() {} }
@@ -94,6 +127,8 @@ void futureKey(List<User> users, Future<User> key) { users[key].save(); }
 void futureInt(List<User> users, Future<int> key) { users[key].save(); }
 void futureLocal(List<User> users, Future<int> v) { Future<int> key = v; users[key].save(); }
 void rawFuture(List<User> users, Future key) { users[key].save(); }
+void voidParameter(List<User> users, void key) { users[key].save(); }
+void voidLocal(List<User> users) { void key = 0; users[key].save(); }
 void local() { final List<User> users = []; users[0].save(); }
 void onReturn(Repo r) { r.fetch()[0].save(); }
 void onGeneric(Repo r) { r.getTyped<Other>(42).save(); }
@@ -212,6 +247,8 @@ describe('Dart typed postfix receivers', () => {
     'futureInt',
     'futureLocal',
     'rawFuture',
+    'voidParameter',
+    'voidLocal',
     'noIndex',
     'unknown',
     'rawContainer',
@@ -416,6 +453,11 @@ void local(List<User> users, String n) { String key = n; users[key].save(); }
 void nullable(List<User> users, String? key) { users[key].save(); }
 void literal(List<User> users) { users['x'].save(); }
 `,
+    'indirect.dart': `typedef Count = int;
+typedef String = Count;
+class User { void save() {} }
+void indirect(List<User> users, String key) { users[key].save(); }
+`,
   });
 
   it('respects the alias on declarations without retyping literals or nullable keys', () => {
@@ -423,7 +465,11 @@ void literal(List<User> users) { users['x'].save(); }
       getRelationships(run(), 'CALLS')
         .map(({ source, rel }) => source + ' -> ' + rel.targetId)
         .sort(),
-    ).toEqual(['local -> Method:app.dart:User.save#0', 'parameter -> Method:app.dart:User.save#0']);
+    ).toEqual([
+      'indirect -> Method:indirect.dart:User.save#0',
+      'local -> Method:app.dart:User.save#0',
+      'parameter -> Method:app.dart:User.save#0',
+    ]);
   });
 });
 
@@ -451,6 +497,24 @@ void shadow(List<User> users, String key) { users[key].save(); }
     expect(getRelationships(run(), 'CALLS')).toEqual([]);
   });
 });
+
+it('follows private alias targets in the defining library on cold and warm runs', async () => {
+  await assertCachedCalls(
+    {
+      'keys.dart': `typedef _Count = int;
+typedef String = _Count;
+typedef Invalid = double;
+`,
+      'use.dart': `import 'keys.dart' show String, Invalid;
+typedef _Count = double;
+class User { void save() {} }
+void allowed(List<User> users, String key) { users[key].save(); }
+void rejected(List<User> users, Invalid key) { users[key].save(); }
+`,
+    },
+    ['Function:use.dart:allowed -> Method:use.dart:User.save#0'],
+  );
+}, 120_000);
 
 describe('a local class named List', () => {
   const run = useFixture('dart-shadow-list', {

@@ -12,8 +12,8 @@
       "nestedValue",
       "nestedSource"
     ],
-    "sites": 32,
-    "edges": 31
+    "sites": 34,
+    "edges": 33
   },
   {
     "project": "kotlin-overloads",
@@ -28,10 +28,12 @@
       "schedule",
       "select",
       "consume",
-      "boxed"
+      "boxed",
+      "acceptCrate",
+      "Gadget"
     ],
-    "sites": 58,
-    "edges": 52
+    "sites": 64,
+    "edges": 58
   },
   {
     "project": "kotlin-rejected",

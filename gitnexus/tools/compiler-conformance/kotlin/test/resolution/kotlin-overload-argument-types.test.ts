@@ -213,6 +213,10 @@ fun callAfterCheck(b: Base) {
     if (b is LogA) b.toString()
     Smart.s(b)
 }
+fun callAfterWhen(b: Base) {
+    when (b) { is LogA -> b.toString() }
+    Smart.s(b)
+}
 fun callAfterGuard(b: Base) {
     if (b !is LogA) return
     Smart.s(b)
@@ -304,6 +308,7 @@ const ROWS: readonly Row[] = [
   { source: 'callLoopComponent', member: 't', targets: [] },
   { source: 'constructor', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callWhenSubject', member: 't', targets: ['Method:Targets.kt:Width.t#1~Long'] },
+  { source: 'callAfterWhen', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callUnknownSubject', member: 's', targets: [] },
   { source: 'callWhenInitializer', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callOuterLambda', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },

@@ -6,7 +6,13 @@ import type { UnqualifiedCallResolution } from '../../scope-resolution/contract/
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { kotlinParameterBinding, type KotlinParameter } from './arity-metadata.js';
+import {
+  isKotlinFunInterface,
+  kotlinParameterBinding,
+  type KotlinParameter,
+} from './arity-metadata.js';
+import { canonicalName } from './identifiers.js';
+import { extensionReceiverNode } from './receiver-binding.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import {
   acceptsArgumentNames,
@@ -64,20 +70,34 @@ function primaryParameters(primary: SyntaxNode): KotlinParameter[] {
     }));
 }
 
+function isCompanionInvoke(member: SyntaxNode): boolean {
+  if (member.type !== 'function_declaration' || extensionReceiverNode(member)) return false;
+  if (canonicalName(kotlinMethodConfig.extractName?.(member) ?? '') !== 'invoke') return false;
+  const modifiers = member.namedChildren.find((child) => child.type === 'modifiers');
+  return modifiers?.namedChildren.some((modifier) => modifier.text === 'operator') ?? false;
+}
+
+function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | undefined {
+  const companion = body?.namedChildren.find((child) => child.type === 'companion_object');
+  // Inherited or delegated invoke signatures need information from other classes.
+  if (companion?.namedChildren.some((child) => child.type === 'delegation_specifier')) return;
+  const members = companion?.namedChildren.find((child) => child.type === 'class_body');
+  return (members?.namedChildren ?? [])
+    .filter(isCompanionInvoke)
+    .map((fn) => constructorArity(fn, kotlinMethodConfig.extractParameters?.(fn) ?? []));
+}
+
 function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] | undefined {
   if (node.type !== 'class_declaration' || node.parent?.type !== 'source_file' || node.hasError)
     return;
   const body = node.namedChildren.find((child) => child.type === 'class_body');
-  // An object's invoke or a SAM constructor can make a classifier callable.
-  // A companion can also inherit an invoke overload that its source does not declare.
-  if (body?.namedChildren.some((child) => child.type === 'companion_object')) return;
+  const companion = companionArities(body);
+  if (!companion) return;
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers')?.text ?? '';
-  // The grammar exposes the declaration's `fun` keyword as a direct unnamed
-  // child; the interface method itself remains nested inside class_body.
   if (node.children.some((child) => child.type === 'interface')) {
-    return node.children.some((child) => child.type === 'fun')
-      ? [{ min: 1, max: 1, names: ['function'], sam: true }]
-      : [];
+    if (isKotlinFunInterface(node))
+      companion.push({ min: 1, max: 1, names: ['function'], sam: true });
+    return companion;
   }
   // Kotlin still selects matching abstract constructors and then diagnoses
   // instantiation. An inapplicable abstract signature permits a lower-tier factory.
@@ -90,7 +110,7 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   );
   if (primary) arities.push(constructorArity(primary, primaryParameters(primary)));
   else if (!secondary.length) arities.push({ min: 0, max: 0, names: [] });
-  return arities;
+  return arities.concat(companion);
 }
 
 export function collectKotlinClassifier(
@@ -152,12 +172,14 @@ function excludesConstructorShape(
 }
 
 type FileFactories = Map<string, Map<string, BindingRef[]>>;
-const factories = new WeakMap<ScopeResolutionIndexes, FileFactories>();
+// Refining arguments replaces the indexes object. Keep fallback factories
+// with the same per-workspace map as the other wildcard bindings.
+const factories = new WeakMap<ScopeResolutionIndexes['bindingAugmentations'], FileFactories>();
 
 /** Candidates below a classifier are visible only after that call's arguments rule it out. */
 export function startKotlinClassifierFactories(indexes: ScopeResolutionIndexes): FileFactories {
   const files: FileFactories = new Map();
-  factories.set(indexes, files);
+  factories.set(indexes.bindingAugmentations, files);
   return files;
 }
 
@@ -165,7 +187,7 @@ export function resolveKotlinClassifierFactory(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): UnqualifiedCallResolution | undefined {
-  const files = factories.get(scopes);
+  const files = factories.get(scopes.bindingAugmentations);
   if (!files?.size) return;
   const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (file === undefined) return;

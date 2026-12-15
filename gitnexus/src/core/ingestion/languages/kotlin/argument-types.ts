@@ -394,10 +394,10 @@ function conditionalCasts(test: SyntaxNode): SmartCast[] {
   return ranges;
 }
 
-function smartCastRanges(test: SyntaxNode, scope: SyntaxNode): readonly SmartCast[] {
+function smartCastRanges(test: SyntaxNode): readonly SmartCast[] {
   if (test.type === 'when_expression') {
     // The subject can have a different type in each entry.
-    return [{ start: test.startIndex, end: scope.endIndex, type: '' }];
+    return [{ start: test.startIndex, end: test.endIndex, type: '' }];
   }
   if (test.type !== 'as_expression') return conditionalCasts(test);
   const cast = checkedCast(test);
@@ -425,7 +425,7 @@ function recordSmartCast(
   }
   const end = writes.get(operand.text);
   const ranges = names.get(operand.text) ?? [];
-  for (const range of smartCastRanges(test, scope)) {
+  for (const range of smartCastRanges(test)) {
     ranges.push(end !== undefined && end < range.end ? { ...range, end } : range);
   }
   names.set(operand.text, ranges);

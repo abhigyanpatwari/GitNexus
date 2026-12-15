@@ -1372,7 +1372,12 @@ function fieldTypeNode(declNode: SyntaxNode): SyntaxNode | null {
   for (let i = 0; i < declNode.namedChildCount; i++) {
     const child = declNode.namedChild(i);
     if (child?.type === 'identifier') return null;
-    if (child?.type === 'type_identifier' || child?.type === 'nullable_type') return child;
+    if (
+      child?.type === 'type_identifier' ||
+      child?.type === 'nullable_type' ||
+      child?.type === 'void_type'
+    )
+      return child;
   }
   return null;
 }
