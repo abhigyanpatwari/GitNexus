@@ -120,40 +120,65 @@ export function synthesizeDartSignatureBindings(
   return out;
 }
 
-// A project class named List can have a different operator []. Check the
-// imports once per tree, and only if a qualified List needs them.
-const coreLists = new WeakMap<object, ReadonlySet<string>>();
+// Only the SDK's List and int have the built-in index and promotion rules.
+// Keep the qualified names exposed by each import, including show and hide.
+const coreIndexTypes = new WeakMap<object, ReadonlySet<string>>();
 
 function importsCoreList(owner: SyntaxNode, prefix: string): boolean {
-  const cached = coreLists.get(owner.tree);
-  if (cached) return cached.has(prefix);
-  const prefixes = new Set<string>();
-  for (const directive of owner.tree.rootNode.namedChildren) {
-    if (directive.type !== 'import_or_export') continue;
-    const library = findChild(directive, 'library_import');
-    const spec = library && findChild(library, 'import_specification');
-    if (!spec) continue;
-    const uri = findChild(spec, 'configurable_uri')?.text;
-    if (uri !== "'dart:core'" && uri !== '"dart:core"') continue;
-    const alias = findChild(spec, 'identifier');
-    if (alias && spec.namedChildren.every(exposesList)) prefixes.add(alias.text);
-  }
-  coreLists.set(owner.tree, prefixes);
-  return prefixes.has(prefix);
+  return importedIndexTypes(owner).has(prefix + '.List');
 }
 
-function exposesList(part: SyntaxNode): boolean {
+function coreImportSpecification(directive: SyntaxNode): SyntaxNode | undefined {
+  if (directive.type !== 'import_or_export') return;
+  const library = findChild(directive, 'library_import');
+  const spec = library && findChild(library, 'import_specification');
+  if (!spec) return;
+  const uri = findChild(spec, 'configurable_uri')?.text;
+  if (uri === "'dart:core'" || uri === '"dart:core"') return spec;
+}
+
+function importedIndexTypes(owner: SyntaxNode): ReadonlySet<string> {
+  const cached = coreIndexTypes.get(owner.tree);
+  if (cached) return cached;
+  const names = new Set<string>();
+  for (const directive of owner.tree.rootNode.namedChildren) {
+    const spec = coreImportSpecification(directive);
+    if (!spec) continue;
+    const alias = findChild(spec, 'identifier');
+    if (!alias) continue;
+    for (const name of ['List', 'int']) {
+      if (spec.namedChildren.every((part) => exposesCoreName(part, name)))
+        names.add(alias.text + '.' + name);
+    }
+  }
+  coreIndexTypes.set(owner.tree, names);
+  return names;
+}
+
+function exposesCoreName(part: SyntaxNode, name: string): boolean {
   if (part.type !== 'combinator') return true;
-  const listed = part.namedChildren.some((id) => id.text === 'List');
+  const listed = part.namedChildren.some((id) => id.text === name);
   return part.child(0)?.type === 'show' ? listed : !listed;
 }
 
 function parameterSpelling(owner: SyntaxNode, type: string, generic: string | null | undefined) {
-  if (type.endsWith('.List')) {
-    const prefix = type.slice(0, type.indexOf('.'));
-    if (importsCoreList(owner, prefix)) return (generic ?? type).slice(prefix.length + 1);
-  }
+  if (type.includes('.') && importedIndexTypes(owner).has(type))
+    return (generic ?? type).slice(type.indexOf('.') + 1);
   return generic && (type === 'List' || generic === type + '?') ? generic : type;
+}
+
+/** Local and field annotations split a qualified type into two siblings. */
+export function dartQualifiedAnnotation(prefix: SyntaxNode, name: SyntaxNode): string {
+  const type = prefix.text + '.' + name.text;
+  const next = name.nextNamedSibling;
+  if (
+    name.text === 'List' &&
+    next?.type === 'type_arguments' &&
+    importsCoreList(prefix, prefix.text)
+  )
+    return dartListSpelling(next);
+  const bare = importedIndexTypes(prefix).has(type) ? name.text : type;
+  return next?.type === 'nullable_type' ? bare + '?' : bare;
 }
 
 /**

@@ -138,7 +138,11 @@ const rules = new Map([
       'Dart',
       ['.dart'],
       [/(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/dart-[^/]+/],
-      /\b(?:class|enum|mixin|extension|typedef|library|import|export|part|void|final|var|const)\s+[\p{L}_$'"]/u,
+      [
+        /\b(?:class|enum|mixin|extension|typedef|library|import|export|part|void|final|var|const|external)\s+[\p{L}_$'"]/u,
+        // A function can return any type. Recognize its body after the parameter list.
+        /\)\s*(?:(?:async|sync)\*?\s*)?(?:=>|\{)/,
+      ],
     ),
   ],
   [

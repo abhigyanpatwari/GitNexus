@@ -2,7 +2,7 @@ import { containsRange } from '../rename-tree-sitter.js';
 import { declarationPosition } from './package-facts.js';
 import type { BindingRef, Range, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type { UnqualifiedCallResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -161,10 +161,10 @@ export function startKotlinClassifierFactories(indexes: ScopeResolutionIndexes):
   return files;
 }
 
-export const resolveKotlinClassifierFactory: ScopeResolver['resolveUnqualifiedCall'] = (
-  site,
-  scopes,
-) => {
+export function resolveKotlinClassifierFactory(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): UnqualifiedCallResolution | undefined {
   const files = factories.get(scopes);
   if (!files?.size) return;
   const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
@@ -194,4 +194,4 @@ export const resolveKotlinClassifierFactory: ScopeResolver['resolveUnqualifiedCa
       (def) => def.nodeId,
     ),
   };
-};
+}

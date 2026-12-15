@@ -27,7 +27,13 @@ fun aroundTest(value: Input) {
 object Nullable {
     fun consume(input: Refined) = 1
     fun consume(input: Any?) = 2
+    fun boxed(value: Int?) = 1
+    fun boxed(value: Long) = 2
 }
+
+fun boxedVariable(value: Int) = Nullable.boxed(value)
+fun boxedLiteral() = Nullable.boxed(1)
+fun boxedLong(value: Long) = Nullable.boxed(value)
 
 fun nullableArgument(input: Refined?) {
     Nullable.consume(input)

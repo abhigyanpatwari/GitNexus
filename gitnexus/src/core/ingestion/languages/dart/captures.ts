@@ -46,6 +46,7 @@ import {
 } from './receiver-binding.js';
 import {
   dartListSpelling,
+  dartQualifiedAnnotation,
   synthesizeDartParameterBindings,
   synthesizeDartSignatureBindings,
 } from './signature-bindings.js';
@@ -1328,6 +1329,7 @@ function extractFieldType(declNode: SyntaxNode): string | null {
     if (c?.type === 'identifier') return null;
     if (c?.type === 'type_identifier' || c?.type === 'nullable_type') {
       const next = c.nextNamedSibling;
+      if (next?.type === 'type_identifier') return dartQualifiedAnnotation(c, next);
       if (c.text === 'List' && next?.type === 'type_arguments') return dartListSpelling(next);
       if (
         next?.type === 'nullable_type' &&

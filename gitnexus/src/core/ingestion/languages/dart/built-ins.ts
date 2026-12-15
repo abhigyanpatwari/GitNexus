@@ -65,5 +65,6 @@ const nonIntegerIndexTypes = new Set([
 export function invalidDartListIndex(type: string): boolean {
   if (type.endsWith('?')) return true;
   const args = type.indexOf('<');
-  return nonIntegerIndexTypes.has(args < 0 ? type : type.slice(0, args));
+  const base = args < 0 ? type : type.slice(0, args);
+  return nonIntegerIndexTypes.has(base.slice(base.lastIndexOf('.') + 1));
 }

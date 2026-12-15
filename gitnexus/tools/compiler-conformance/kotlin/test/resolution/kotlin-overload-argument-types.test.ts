@@ -23,6 +23,12 @@ object S {
 object Width {
     fun t(n: Int): Int = 0
     fun t(n: Long): Int = 1
+    fun boxed(n: Int?) = 0
+    fun boxed(n: Long) = 1
+    fun exact(n: Int?) = 0
+    fun exact(n: Int) = 1
+    fun lifted(n: Long?) = 0
+    fun lifted(s: String) = 1
 }
 
 object Sizes {
@@ -112,6 +118,12 @@ fun callFloatLiteral() = Real.f(1.0f)
 
 // An Int variable does not convert to Long; only a literal does.
 fun callIntVariable(n: Int) = Widen.w(n)
+fun boxedInt(n: Int) = Width.boxed(n)
+fun boxedLiteral() = Width.boxed(1)
+fun exactInt(n: Int) = Width.exact(n)
+fun exactNullable(n: Int?) = Width.exact(n)
+fun liftedLiteral() = Width.lifted(1)
+fun liftedVariable(n: Int) = Width.lifted(n)
 // An untyped inner declaration must not inherit the outer Int.
 fun callDestructured(n: Int, pair: Pair<Long, Long>): Int {
     val (n, _) = pair
@@ -249,6 +261,16 @@ const ROWS: readonly Row[] = [
   { source: 'callLiteralToLong', member: 'w', targets: ['Method:Targets.kt:Widen.w#1~Long'] },
   { source: 'callFloatLiteral', member: 'f', targets: ['Method:Targets.kt:Real.f#1~Float'] },
   { source: 'callIntVariable', member: 'w', targets: [] },
+  { source: 'boxedInt', member: 'boxed', targets: ['Method:Targets.kt:Width.boxed#1~Int?'] },
+  { source: 'boxedLiteral', member: 'boxed', targets: ['Method:Targets.kt:Width.boxed#1~Int?'] },
+  { source: 'exactInt', member: 'exact', targets: ['Method:Targets.kt:Width.exact#1~Int'] },
+  { source: 'exactNullable', member: 'exact', targets: ['Method:Targets.kt:Width.exact#1~Int?'] },
+  {
+    source: 'liftedLiteral',
+    member: 'lifted',
+    targets: ['Method:Targets.kt:Width.lifted#1~Long?'],
+  },
+  { source: 'liftedVariable', member: 'lifted', targets: [] },
   { source: 'callDestructured', member: 't', targets: [] },
   { source: 'callLoopComponent', member: 't', targets: [] },
   { source: 'constructor', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },

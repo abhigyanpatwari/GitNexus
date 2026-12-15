@@ -146,8 +146,7 @@ export const kotlinScopeResolver: ScopeResolver = {
   resolveReceiverChainOwner: resolveKotlinNestedReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,
   resolveUnqualifiedCall: (site, scopes, model) =>
-    resolveKotlinClassifierFactory(site, scopes, model) ??
-    resolveKotlinFreeCall(site, scopes, model),
+    resolveKotlinClassifierFactory(site, scopes) ?? resolveKotlinFreeCall(site, scopes, model),
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildKotlinMro(graph, parsedFiles, nodeLookup),
 

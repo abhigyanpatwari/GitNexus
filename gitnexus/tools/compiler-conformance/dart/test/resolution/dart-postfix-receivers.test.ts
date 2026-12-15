@@ -8,6 +8,7 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { emitDartScopeCaptures } from '../../../../../dist/core/ingestion/languages/dart/captures.js';
+import { normalizeDartType } from '../../../../../dist/core/ingestion/languages/dart/interpret.js';
 
 const source = `class User { void save() {} }
 class Other { void save() {} }
@@ -234,10 +235,16 @@ describe('Dart typed postfix receivers', () => {
 });
 
 describe('a prefixed Dart List', () => {
+  it('preserves a nullable container and a qualified element when normalizing', () => {
+    expect(normalizeDartType('core.List<User>?')).toBe('List<User>?');
+    expect(normalizeDartType('core.List<data.User?>?')).toBe('List<data.User?>?');
+  });
+
   const run = useFixture('dart-prefixed-list', {
     'types.dart': 'class User { void save() {} }',
-    'other.dart': 'class List<T> { String operator [](int i) => ""; }',
+    'other.dart': 'typedef String = int; class List<T> { int operator [](int i) => 0; }',
     'app.dart': `import 'dart:core' as sdk show List, int, String;
+import 'dart:async' as jobs;
 import 'dart:core' as filtered hide List;
 import 'dart:core' as different show Map;
 import 'types.dart' as data;
@@ -245,6 +252,21 @@ import 'other.dart' as other;
 class User { void save() {} }
 void qualified(sdk.List<data.User> users) { users[0].save(); }
 void integerKey(sdk.List<data.User> users, sdk.int key) { users[key].save(); }
+void projectAlias(sdk.List<data.User> users, other.String key) { users[key].save(); }
+void guardedKey(sdk.List<data.User> users, sdk.int? key) { if (key != null) users[key].save(); }
+void guardedLocal(sdk.List<data.User> users, sdk.int? input) {
+  sdk.int? key = input;
+  if (key != null) users[key].save();
+}
+void futureKey(sdk.List<data.User> users, jobs.Future<sdk.int> key) { users[key].save(); }
+void stringKey(sdk.List<data.User> users, sdk.String key) { users[key].save(); }
+void localKey(sdk.List<data.User> users) { sdk.String key = "a"; users[key].save(); }
+void nullableKey(sdk.List<data.User> users, sdk.int? key) { users[key].save(); }
+void assertedKey(sdk.List<data.User> users, sdk.int? key) { users[key!].save(); }
+void nullableList(sdk.List<data.User>? users) { users[0].save(); }
+void checkedList(sdk.List<data.User>? users) { users?[0].save(); }
+void localList(sdk.List<data.User>? input) { sdk.List<data.User>? users = input; users[0].save(); }
+void checkedLocal(sdk.List<data.User>? input) { sdk.List<data.User>? users = input; users![0].save(); }
 void badKey(sdk.List<data.User> users, sdk.String? key) { users[key].save(); }
 void rawListKey(sdk.List<data.User> users, sdk.List key) { users[key].save(); }
 void custom(other.List<User> users) { users[0].save(); }
@@ -255,11 +277,17 @@ void excluded(different.List<User> users) { users[0].save(); }
 
   it('requires a core library import and preserves the element qualifier', () => {
     const calls = getRelationships(run(), 'CALLS');
-    expect(calls.map(({ source }) => source).sort()).toEqual(['integerKey', 'qualified']);
-    expect(calls.map(({ rel }) => rel.targetId)).toEqual([
-      'Method:types.dart:User.save#0',
-      'Method:types.dart:User.save#0',
+    expect(calls.map(({ source }) => source).sort()).toEqual([
+      'assertedKey',
+      'checkedList',
+      'checkedLocal',
+      'guardedKey',
+      'guardedLocal',
+      'integerKey',
+      'projectAlias',
+      'qualified',
     ]);
+    for (const { rel } of calls) expect(rel.targetId).toBe('Method:types.dart:User.save#0');
   });
 });
 

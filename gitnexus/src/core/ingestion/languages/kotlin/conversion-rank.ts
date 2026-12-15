@@ -7,7 +7,8 @@
  * arguments reach this function only from literals. A variable uses
  * `kotlin.Int` to preserve the distinction through the capture format.
  *   - 0: identity
- *   - 1: an `Int` literal to `Long`, or a nullable type to `Any?`
+ *   - 1: T to T?, or a nullable type to `Any?`
+ *   - 2, 3: an `Int` literal to `Long` or `Long?`, behind even `Int?`
  *   - Infinity: disjoint basic types or a nullable value to a non-null type
  *   - undefined: anything else (class types, `Any`, `Number`, a literal to
  *     `Short` or `Byte`, which depends on its value)
@@ -42,15 +43,15 @@ function nullableRank(paramType: string): number | undefined {
 }
 
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
-  if (argType === paramType) return 0;
+  const argument = argType === 'kotlin.Int' ? 'Int' : argType;
+  if (argument === paramType) return 0;
   if (argType.endsWith('?')) return nullableRank(paramType);
-  if (argType === 'kotlin.Int') {
-    if (paramType === 'Int') return 0;
-    return BASIC_TYPES.has(paramType) ? Infinity : undefined;
-  }
-  if (argType === 'Int' && paramType === 'Long') return 1;
-  if (argType === 'Int' && (paramType === 'Short' || paramType === 'Byte')) return undefined;
-  return BASIC_TYPES.has(argType) && BASIC_TYPES.has(paramType) ? Infinity : undefined;
+  const parameter = paramType.replace(/\?$/, '');
+  if (argument === parameter) return 1;
+  // Only a literal can take another integer type from its expected type.
+  if (argType === 'Int' && parameter === 'Long') return paramType === 'Long' ? 2 : 3;
+  if (argType === 'Int' && (parameter === 'Short' || parameter === 'Byte')) return undefined;
+  return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
 }
 
 // A simple Unit callback needs no inference about the lambda body. Only

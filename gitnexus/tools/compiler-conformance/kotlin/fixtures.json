@@ -27,10 +27,11 @@
       "route",
       "schedule",
       "select",
-      "consume"
+      "consume",
+      "boxed"
     ],
-    "sites": 46,
-    "edges": 40
+    "sites": 49,
+    "edges": 43
   },
   {
     "project": "kotlin-rejected",

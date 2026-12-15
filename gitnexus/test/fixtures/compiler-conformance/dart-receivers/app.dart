@@ -1,5 +1,5 @@
 import 'dart:core';
-import 'dart:core' as sdk show List;
+import 'dart:core' as sdk show List, int;
 import 'models.dart';
 
 void plain(Service svc) {
@@ -63,6 +63,11 @@ void guardedKeyAndElement(List<User?>? users, int? key) {
 
 void qualified(sdk.List<User> repos) {
   repos[0].save();
+}
+
+void checkedPrefix(sdk.List<User>? input, sdk.int? key) {
+  sdk.List<User>? users = input;
+  users![key!].save();
 }
 
 sdk.List<User> fetch() => <User>[];

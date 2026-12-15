@@ -97,14 +97,16 @@ export function normalizeDartType(text: string): string {
   let s = text.trim();
   // Keep the element type for the index step only. A dynamic or void
   // element gives the resolver no usable type fact at this binding.
-  if (s.startsWith('List<')) {
-    const list = dartNominalType(s);
+  if (/^(?:[$_\p{ID_Start}][$\p{ID_Continue}]*\.)?List</u.test(s)) {
+    // Drop only the container prefix. A dot inside the arguments belongs
+    // to the element, and the final '?' still belongs to the container.
+    const list = dartNominalType(s.slice(s.indexOf('List<')));
     return list && !/^List<(?:void|dynamic)\??>\??$/.test(list) ? list : 'List';
   }
   s = s.replace(/\?$/, '');
   // Unwrap a single-arg container generic once (`Future<User>` → `User`).
   const gen = SINGLE_ARG_CONTAINERS.exec(s);
-  if (gen !== null && gen[1] !== undefined) s = gen[1].trim().replace(/\?$/, '');
+  if (gen?.[1] !== undefined) s = gen[1].trim().replace(/\?$/, '');
   // Drop a library/namespace prefix (`prefix.User` → `User`).
   const dot = s.lastIndexOf('.');
   if (dot !== -1) s = s.slice(dot + 1);
@@ -149,6 +151,20 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   if (key.kind === 'literal') return invalidDartListIndex(key.value);
   const type = asserted ? key.value.replace(/\?$/, '') : key.value;
   if (type.endsWith('?') || type.startsWith('List<')) return true;
+  // A project library could export a type alias such as String = int.
+  // Only a prefix imported from the SDK proves the built-in's identity.
+  const dot = type.indexOf('.');
+  if (dot !== -1 && !type.slice(0, dot).includes('<')) {
+    return (
+      invalidDartListIndex(type) &&
+      !!via.hasDeclaration?.(type.slice(0, dot), (claim) =>
+        claim.imports.some(
+          (entry) =>
+            entry.targetExportedName === 'dart:core' || entry.targetExportedName === 'dart:async',
+        ),
+      )
+    );
+  }
   // `typedef String = int` overrides a built-in spelling only when the
   // target itself still refers to the core integer type.
   const target = indexAliasTarget(via, type);
