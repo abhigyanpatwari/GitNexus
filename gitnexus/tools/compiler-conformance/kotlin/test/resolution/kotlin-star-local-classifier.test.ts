@@ -6,6 +6,7 @@ import {
   getRelationships,
   useFixture,
 } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { emitKotlinScopeCaptures } from '../../../../../dist/core/ingestion/languages/kotlin/captures.js';
 import {
@@ -278,6 +279,41 @@ fun noMatch() = Unmatched(1, 2)`,
   });
 });
 
+it('distinguishes enum factories and annotation constructors on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Factory.kt': `package makers
+fun Tint(code: Int) = code
+fun Label() = 1
+fun Shade(code: Int) = code
+fun Badge(label: String) = label
+fun Badge(id: Int) = id`,
+      'Use.kt': `package app
+import makers.*
+enum class Tint(val code: Int) { BLUE(1) }
+enum class Label { SHORT }
+enum class Shade { PALE;
+    companion object { operator fun invoke(label: String) = label }
+}
+annotation class Badge(val id: Int)
+fun tintFactory() = Tint(3)
+fun labelFactory() = Label()
+fun shadeFactory() = Shade(1)
+fun shadeCompanion() = Shade("blue")
+fun badgeFactory() = Badge(label = "new")
+fun annotation() = Badge(id = 1)`,
+    },
+    [
+      'Function:Use.kt:tintFactory#0 -> Function:Factory.kt:Tint#1~Int',
+      'Function:Use.kt:labelFactory#0 -> Function:Factory.kt:Label#0',
+      'Function:Use.kt:shadeFactory#0 -> Function:Factory.kt:Shade#1~Int',
+      'Function:Use.kt:shadeCompanion#0 -> Method:Use.kt:Shade.invoke#1',
+      'Function:Use.kt:badgeFactory#0 -> Function:Factory.kt:Badge#1~String',
+      'Function:Use.kt:annotation#0 -> Class:Use.kt:Badge',
+    ],
+  );
+}, 120_000);
+
 describe('Kotlin classifier worker facts', () => {
   const file = 'src/main/kotlin/app/ClassifierShapes.kt';
   afterEach(() => setKotlinClassifierEntries(file, []));
@@ -294,6 +330,9 @@ describe('Kotlin classifier worker facts', () => {
       'abstract class Parent',
       'interface Ordinary { fun map(value: Int): String }',
       'class WithConstants(val id: Int) { companion object { const val DEFAULT = 1 } }',
+      'enum class Flags { ON; companion object { operator fun invoke(code: Int) = ON } }',
+      'enum class EmptyEnum',
+      'annotation class Tag(val size: Int = 0)',
     ].join('\n');
     emitKotlinScopeCaptures(source, file);
     const payload = JSON.parse(JSON.stringify(collectKotlinCaptureSideChannel(file)));
@@ -324,11 +363,14 @@ describe('Kotlin classifier worker facts', () => {
       ],
       7: [
         { min: 0, max: 0, names: [] },
-        { min: 1, max: 1, names: ['value'] },
+        { min: 1, max: 1, names: ['value'], invokeAt: '7:41' },
       ],
       8: [{ min: 0, max: 0, names: [] }],
       9: [],
       10: [{ min: 1, max: 1, names: ['id'] }],
+      11: [{ min: 1, max: 1, names: ['code'], invokeAt: '11:42' }],
+      12: [],
+      13: [{ min: 0, max: 1, names: ['size'] }],
     });
     expect(payload.lambdaTypes.declarations.map(([at]: [string]) => at.split(':')[0])).toEqual([
       '2',

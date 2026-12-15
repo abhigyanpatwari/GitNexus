@@ -20,6 +20,47 @@ fun present(t: Ticket) = t.stamp()
   );
 }, 120_000);
 
+it('uses a checked receiver only within the guard and before reassignment on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Ticket.kt': `package fx
+class Ticket { fun stamp() = 1 }
+fun Ticket?.stamp() = 2
+fun branch(t: Ticket?) {
+    if (null != t) t.stamp()
+    t.stamp()
+}
+fun guarded(t: Ticket?) {
+    if (t == null) return
+    t.stamp()
+}
+fun reassigned(t: Ticket?) {
+    var value: Ticket? = t
+    if (value != null) {
+        value.stamp()
+        value = null
+        value.stamp()
+    }
+}
+fun shadowed(t: Ticket?, other: Ticket?) {
+    if (t != null) {
+        val t: Ticket? = other
+        t.stamp()
+    }
+}
+`,
+    },
+    [
+      'Function:Ticket.kt:branch#1~Ticket -> Method:Ticket.kt:Ticket.stamp#0',
+      'Function:Ticket.kt:branch#1~Ticket -> Function:Ticket.kt:stamp#0~receiver:Ticket?',
+      'Function:Ticket.kt:guarded#1~Ticket -> Method:Ticket.kt:Ticket.stamp#0',
+      'Function:Ticket.kt:reassigned#1~Ticket -> Method:Ticket.kt:Ticket.stamp#0',
+      'Function:Ticket.kt:reassigned#1~Ticket -> Function:Ticket.kt:stamp#0~receiver:Ticket?',
+      'Function:Ticket.kt:shadowed#2~Ticket,Ticket -> Function:Ticket.kt:stamp#0~receiver:Ticket?',
+    ],
+  );
+}, 120_000);
+
 it('selects the most specific applicable extension after checking inherited members', async () => {
   await assertCachedCalls(
     {

@@ -132,7 +132,9 @@ Use the standalone [Kotlin 2.2.21 compiler](https://github.com/JetBrains/kotlin/
 
 The [overload fixture](../../test/fixtures/compiler-conformance/kotlin-overloads) includes a deprecated factory named `Box`. Kotlin warns on `Box()` and selects the overload for its return type. `Box(1)` constructs the class. Only compiler errors count toward rejected calls.
 
-The fixtures also check overload selection before, inside and after an `is` check, writes to a narrowed local, nullable arguments, nested classes and extensions on `Any`. The graph tests cover named and spread arguments, trailing lambdas and wildcard imports.
+The fixtures also check overload selection before, inside and after an `is` check, writes to a narrowed local, nullable arguments, nested classes and extensions on `Any`. In [Safe.kt](../../test/fixtures/compiler-conformance/kotlin-members/Safe.kt), a null check selects the member `Ticket.stamp`. After a write of `null`, the same expression selects the nullable extension. The graph tests cover named and spread arguments, trailing lambdas and wildcard imports.
+
+In [Companions.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/Companions.kt), `Tint(2)` calls an imported factory because an enum constructor is only available to its entries. The annotation constructor `Badge(id = 1)` is callable. Passing `label` instead selects the imported factory.
 
 In [NullableAlias.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/NullableAlias.kt), `Int` means `String?`. A value of that type can call the `Any?` overload. In [NullableWidth.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/NullableWidth.kt), `Int?` means `Long?`. The literal `1` selects the non-null `Long` overload.
 

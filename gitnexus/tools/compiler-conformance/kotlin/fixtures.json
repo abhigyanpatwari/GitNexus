@@ -17,8 +17,8 @@
       "nestedValue",
       "nestedSource"
     ],
-    "sites": 47,
-    "edges": 46
+    "sites": 51,
+    "edges": 50
   },
   {
     "project": "kotlin-overloads",
@@ -36,6 +36,8 @@
       "boxed",
       "acceptCrate",
       "Gadget",
+      "Tint",
+      "Badge",
       "callbackKind",
       "wildcardPick",
       "customPick",
@@ -68,8 +70,8 @@
       "enqueueAfter",
       "pickWidth"
     ],
-    "sites": 136,
-    "edges": 130
+    "sites": 138,
+    "edges": 132
   },
   {
     "project": "kotlin-rejected",

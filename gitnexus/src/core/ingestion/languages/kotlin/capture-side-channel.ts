@@ -116,7 +116,7 @@ export interface KotlinCaptureSideChannel {
   readonly packageFunctions?: PackageFunctions;
   /** Literal types by call range. Never retain the source string itself. */
   readonly literalReceivers?: Readonly<Record<string, string>>;
-  /** Call ranges where the immediate member selector is Kotlin's ?. */
+  /** The member sees a non-null receiver through ?. or a local smart cast. */
   readonly safeCalls?: readonly string[];
   /** Ranges of calls supplying arguments, indexed by outer call range and slot. */
   readonly argumentCalls?: ArgumentCalls;

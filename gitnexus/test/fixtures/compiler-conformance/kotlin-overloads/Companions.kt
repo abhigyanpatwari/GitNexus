@@ -13,3 +13,9 @@ object GadgetSink {
     fun takeGadget(input: Gadget) = 2
 }
 fun importedArgument() = GadgetSink.takeGadget(Gadget(label = "new"))
+
+enum class Tint(val code: Int) { BLUE(1) }
+annotation class Badge(val id: Int)
+
+fun importedTint(): String = Tint(2)
+fun importedBadge(): String = Badge(label = "new")

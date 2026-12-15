@@ -16,7 +16,8 @@ function buildReporter(cwd) {
   const home = path.resolve(path.dirname(realpathSync(kotlinc)), '..');
   const java = compilerPath('java');
   const jar = path.join(home, 'lib/kotlin-compiler.jar');
-  const k2 = ['-Dkotlin.home=' + home, '-cp', jar, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'];
+  // The distribution's manifest supplies both K2's Main-Class and its runtime Class-Path.
+  const k2 = ['-Dkotlin.home=' + home, '-jar', jar];
   const plugin = path.join(cwd, 'plugin');
   const source = fileURLToPath(new URL('./Reporter.kt', import.meta.url));
   execFileSync(java, [...k2, '-Xcontext-parameters', '-cp', jar, source, '-d', plugin], {

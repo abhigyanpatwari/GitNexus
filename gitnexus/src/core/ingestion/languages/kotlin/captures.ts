@@ -24,7 +24,7 @@ import {
 import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
+import { isKotlinCheckedReceiver, isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
 import { canonicalName } from './identifiers.js';
 import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
@@ -637,7 +637,10 @@ export function emitKotlinScopeCaptures(
       const receiver = groupedNodes['@reference.receiver'];
       const type = simpleValue(receiver);
       if (type) literalReceivers[literalReceiverKey(member.range)] = type;
-      if (receiver?.nextNamedSibling?.firstChild?.type === '?.')
+      if (
+        receiver?.nextNamedSibling?.firstChild?.type === '?.' ||
+        isKotlinCheckedReceiver(receiver)
+      )
         safeCalls.push(literalReceiverKey(member.range));
     }
   }

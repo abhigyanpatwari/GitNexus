@@ -264,19 +264,32 @@ const STOP_TYPES: ReadonlySet<string> = new Set([
  * class or file: properties can be overridden or reassigned from elsewhere.
  */
 function declaredIdentifierType(identifier: SyntaxNode): ArgumentType {
+  const binding = identifierBinding(identifier);
+  return binding ? argumentAtUse(binding.scope, identifier, binding.declared) : '';
+}
+
+/** A plain member call can use the same non-null proof as an argument. */
+export function isKotlinCheckedReceiver(receiver: SyntaxNode | undefined): boolean {
+  if (receiver?.type !== 'simple_identifier') return false;
+  const binding = identifierBinding(receiver);
+  if (typeof binding?.declared !== 'string' || !binding.declared.endsWith('?')) return false;
+  const type = argumentAtUse(binding.scope, receiver, binding.declared);
+  return typeof type === 'string' && type !== '' && !type.endsWith('?');
+}
+
+function identifierBinding(
+  identifier: SyntaxNode,
+): { scope: SyntaxNode; declared: ArgumentType } | undefined {
   const name = identifier.text;
   let child: SyntaxNode = identifier;
   for (let node = identifier.parent; node !== null; child = node, node = node.parent) {
-    if (STOP_TYPES.has(node.type)) return '';
+    if (STOP_TYPES.has(node.type)) return;
     const declared = declaredIn(node, child, name, identifier.startIndex);
-    if (declared !== undefined) {
-      return argumentAtUse(node, identifier, declared);
-    }
+    if (declared !== undefined) return { scope: node, declared };
     // A member function cannot see the locals of anything around it; a local
     // function (declared in a block) and a lambda can.
-    if (node.type === 'function_declaration' && node.parent?.type !== 'statements') return '';
+    if (node.type === 'function_declaration' && node.parent?.type !== 'statements') return;
   }
-  return '';
 }
 
 function declaredIn(
@@ -556,8 +569,10 @@ function isWrite(node: SyntaxNode): boolean {
 function castOperand(node: SyntaxNode): SyntaxNode | null | undefined {
   if (node.type === 'assignment') {
     const left = node.firstNamedChild;
-    // A write to obj.x or xs[i] does not replace obj or xs.
-    return left?.namedChildCount === 1 ? left.firstNamedChild : undefined;
+    // The vendored grammar wraps a plain name in directly_assignable_expression.
+    // Preserve a bare identifier too. Never unwrap a field or index write.
+    if (left?.type !== 'directly_assignable_expression') return left;
+    return left.namedChildCount === 1 ? left.firstNamedChild : undefined;
   }
   if (isWrite(node) && !node.children.some((c) => c.type === '++' || c.type === '--')) return;
   if (node.type === 'when_expression') {

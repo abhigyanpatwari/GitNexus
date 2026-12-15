@@ -24,6 +24,7 @@ import {
 
 type ConstructorArity = {
   readonly min: number;
+  readonly invokeAt?: string;
   readonly names?: readonly string[];
   readonly requiredNames?: readonly string[];
   readonly sam?: true;
@@ -83,17 +84,23 @@ function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | un
   // Inherited or delegated invoke signatures need information from other classes.
   if (companion?.namedChildren.some((child) => child.type === 'delegation_specifier')) return;
   const members = companion?.namedChildren.find((child) => child.type === 'class_body');
-  return (members?.namedChildren ?? [])
-    .filter(isCompanionInvoke)
-    .map((fn) => constructorArity(fn, kotlinMethodConfig.extractParameters?.(fn) ?? []));
+  return (members?.namedChildren ?? []).filter(isCompanionInvoke).map((fn) => ({
+    ...constructorArity(fn, kotlinMethodConfig.extractParameters?.(fn) ?? []),
+    invokeAt: `${fn.startPosition.row + 1}:${fn.startPosition.column}`,
+  }));
 }
 
 function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] | undefined {
   if (node.type !== 'class_declaration' || node.parent?.type !== 'source_file' || node.hasError)
     return;
-  const body = node.namedChildren.find((child) => child.type === 'class_body');
+  const body = node.namedChildren.find(
+    (child) => child.type === 'class_body' || child.type === 'enum_class_body',
+  );
   const companion = companionArities(body);
   if (!companion) return;
+  // Enum entries alone can call their constructor. An enum companion can
+  // still supply invoke. Annotation classes have callable constructors.
+  if (node.children.some((child) => child.type === 'enum')) return companion;
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers')?.text ?? '';
   if (node.children.some((child) => child.type === 'interface')) {
     if (isKotlinFunInterface(node))
@@ -102,7 +109,7 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   }
   // Kotlin still selects matching abstract constructors and then diagnoses
   // instantiation. An inapplicable abstract signature permits a lower-tier factory.
-  if (/\b(?:sealed|annotation|enum)\b/u.test(modifiers)) return;
+  if (/\bsealed\b/u.test(modifiers)) return;
   const primary = node.namedChildren.find((child) => child.type === 'primary_constructor');
   const secondary =
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
@@ -141,19 +148,22 @@ export function clearKotlinClassifierEntries(): void {
 }
 
 export function excludesCall(def: SymbolDefinition, site: ReferenceSite, file: string): boolean {
+  return applicableShapes(def, site, file)?.length === 0;
+}
+
+function applicableShapes(def: SymbolDefinition, site: ReferenceSite, file: string) {
   const arity = site.arity;
-  if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return false;
+  if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return;
   const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
   // Missing metadata leaves construction possible. An ordinary interface
   // with no companion invoke has zero callable shapes, so an imported
   // factory of the same name can still be called.
-  if (shapes === undefined) return false;
-  if (shapes.length === 0) return true;
+  if (!shapes?.length) return shapes;
   const outsideClass =
     file !== def.filePath ||
     (def.declarationRange !== undefined && !containsRange(def.declarationRange, site.atRange));
-  return shapes.every(
-    (shape) => (shape.isPrivate && outsideClass) || excludesConstructorShape(shape, site, arity),
+  return shapes.filter(
+    (shape) => !(shape.isPrivate && outsideClass) && !excludesConstructorShape(shape, site, arity),
   );
 }
 
@@ -208,14 +218,58 @@ export function resolveKotlinClassifierFactory(
     purpose: 'value',
     callee: true,
   });
-  if (
-    claim.scope?.kind !== 'Module' ||
-    !claim.bindings.length ||
-    !claim.bindings.every((ref) => excludesCall(ref.def, site, file))
-  )
-    return;
+  if (claim.scope?.kind !== 'Module' || !claim.bindings.length) return;
+  const invokes = companionCandidates(claim.bindings, site, file, scopes);
+  if (!invokes) return;
+  if (invokes.length) {
+    const selected = selectFactory(invokes, site);
+    if (selected.kind === 'resolved') {
+      // The written name denotes the classifier, not a rename of invoke.
+      return {
+        kind: 'implementation',
+        definition: selected.definition,
+        commonReturnSource: selected.definition,
+        candidateIds: claim.bindings.map(({ def }) => def.nodeId),
+      };
+    }
+    if (selected.kind !== 'inapplicable') return selected;
+  }
+  return selectFactory(
+    candidates.map((ref) => ref.def),
+    site,
+  );
+}
+
+// A possible constructor or missing declaration keeps the classifier in
+// control. Only proven operator methods compete before package-star factories.
+function companionCandidates(
+  bindings: readonly BindingRef[],
+  site: ReferenceSite,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+) {
+  const methods = new Map<string, SymbolDefinition>();
+  for (const { def } of bindings) {
+    const shapes = applicableShapes(def, site, file);
+    if (!shapes || shapes.some((shape) => !shape.invokeAt)) return;
+    if (!shapes.length) continue;
+    const positions = new Set(shapes.map((shape) => shape.invokeAt));
+    for (const id of scopes.qualifiedNames.get(def.qualifiedName + '.invoke')) {
+      const method = scopes.defs.get(id);
+      if (method?.ownerId !== def.nodeId || !method.declarationRange) continue;
+      if (positions.delete(declarationPosition(method.declarationRange))) methods.set(id, method);
+    }
+    if (positions.size) return;
+  }
+  return [...methods.values()];
+}
+
+function selectFactory(
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+): UnqualifiedCallResolution {
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
-  const eligible = candidates.map((ref) => ref.def).filter((def) => arity(def) !== 'incompatible');
+  const eligible = candidates.filter((def) => arity(def) !== 'incompatible');
   const args = kotlinOverloadArguments(eligible, site);
   const { candidates: narrowed, unresolved } = narrowOverloads(eligible, site.arity, args, {
     providerArity: arity,
@@ -229,8 +283,6 @@ export function resolveKotlinClassifierFactory(
   if (narrowed.length === 1) return { kind: 'resolved', definition: narrowed[0] };
   return {
     kind: narrowed.length ? 'ambiguous' : 'inapplicable',
-    candidateIds: (narrowed.length ? narrowed : candidates.map((ref) => ref.def)).map(
-      (def) => def.nodeId,
-    ),
+    candidateIds: (narrowed.length ? narrowed : candidates).map((def) => def.nodeId),
   };
 }
