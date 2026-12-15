@@ -144,7 +144,11 @@ public static class Ext {
 public class Calls {
     public static string OutOfRange() => new Order().Foo(1000);
     public static string InRange() => new Order().Foo(5);
+    public static string PlusInRange() => new Order().Foo(+5);
     public static string NegOutOfRange() => new Order().Bar(-200);
+    public static string ParenNegOutOfRange() => new Order().Bar((-200));
+    public static string MinusParenOutOfRange() => new Order().Bar(-(200));
+    public static string HexNegOutOfRange() => new Order().Bar(-0xC8);
     public static string NegInRange() => new Order().Bar(-1);
     public static string NegByte() => new Order().Foo(-1);
     public static string ShortOutOfRange() => new Order().Q(40000);
@@ -157,7 +161,11 @@ describeCsharp('instance vs extension with integer-literal range (#4465)', () =>
   it.each([
     ['OutOfRange', 'Foo', 'Method:Case.cs:Ext.Foo#2'],
     ['InRange', 'Foo', 'Method:Case.cs:Order.Foo#1'],
+    ['PlusInRange', 'Foo', 'Method:Case.cs:Order.Foo#1'],
     ['NegOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['ParenNegOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['MinusParenOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
+    ['HexNegOutOfRange', 'Bar', 'Method:Case.cs:Ext.Bar#2'],
     ['NegInRange', 'Bar', 'Method:Case.cs:Order.Bar#1'],
     ['NegByte', 'Foo', 'Method:Case.cs:Ext.Foo#2'],
     ['ShortOutOfRange', 'Q', 'Method:Case.cs:Ext.Q#2'],

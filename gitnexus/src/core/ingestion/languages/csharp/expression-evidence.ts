@@ -109,12 +109,43 @@ function arrayEvidence(expr: SyntaxNode): ExpressionEvidence | undefined {
   return valid ? { type: element.text + '[]' } : undefined;
 }
 
+function unwrapParentheses(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
+  while (node?.type === 'parenthesized_expression') {
+    node = node.namedChildren.find((child) => !child.isExtra) ?? null;
+  }
+  return node ?? undefined;
+}
+
 function negativeInteger(expr: SyntaxNode): ExpressionEvidence | undefined {
   if (expr.firstChild?.type !== '-') return undefined;
-  const operand = expr.lastNamedChild;
+  const operand = unwrapParentheses(expr.lastNamedChild);
   if (operand?.type !== 'integer_literal') return undefined;
   const { type, constantValue } = integerLiteralType(operand.text, '-');
   return constantValue === undefined ? undefined : { type, integer: constantValue };
+}
+
+/**
+ * Constant integer text for call-argument ranking. Accepts a bare literal,
+ * unary `+`/`-` on a literal, and either form wrapped in parentheses
+ * (`(-200)`, `-(200)`, `(+5)`), so out-of-range checks see the same value
+ * Roslyn does for implicit constant conversions.
+ */
+export function integerArgumentConstant(
+  expr: SyntaxNode | undefined,
+): { type: string; integer: string } | undefined {
+  const node = unwrapParentheses(expr);
+  if (!node) return undefined;
+  if (node.type === 'integer_literal') {
+    const { type, constantValue } = integerLiteralType(node.text);
+    return constantValue === undefined || !type ? undefined : { type, integer: node.text };
+  }
+  if (node.type !== 'prefix_unary_expression') return undefined;
+  const sign = node.firstChild?.type;
+  if (sign !== '-' && sign !== '+') return undefined;
+  const operand = unwrapParentheses(node.lastNamedChild);
+  if (operand?.type !== 'integer_literal') return undefined;
+  const { type, constantValue } = integerLiteralType(operand.text, sign);
+  return constantValue === undefined || !type ? undefined : { type, integer: constantValue };
 }
 
 /** Additional evidence for applicability checks. Casts and checked arithmetic

@@ -405,11 +405,17 @@ it('keeps named arguments in the C# matcher with their values in written order',
   ]);
 });
 
-it('records a unary-minus integer argument for constant-range ranking (#4465)', () => {
-  emitCsharpScopeCaptures(wrap('this.Call(-200);'), 'C.cs');
-  expect(Object.values(collectExtensionFacts('C.cs')?.calls ?? {})).toEqual([
-    [{ type: 'int', integer: '-200' }],
-  ]);
+it.each([
+  ['this.Call(-200);', { type: 'int', integer: '-200' }],
+  ['this.Call(+5);', { type: 'int', integer: '5' }],
+  ['this.Call((-200));', { type: 'int', integer: '-200' }],
+  ['this.Call(-(200));', { type: 'int', integer: '-200' }],
+  ['this.Call(-0xC8);', { type: 'int', integer: '-200' }],
+])('records integer argument %s for constant-range ranking (#4465)', (code, expected) => {
+  emitCsharpScopeCaptures(wrap(code), 'C.cs');
+  const recorded = Object.values(collectExtensionFacts('C.cs')?.calls ?? {});
+  expect(recorded).toHaveLength(1);
+  expect(recorded[0]).toEqual([expect.objectContaining(expected)]);
 });
 
 describe('emitCsharpScopeCaptures — argument types inside properties (#4323)', () => {
