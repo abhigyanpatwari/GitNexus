@@ -387,6 +387,20 @@ function expressionArgument(expr: SyntaxNode, value: ExtensionArgument): void {
   }
 }
 
+/** Integer constant text for overload ranking. Bare literals keep their
+ * spelling; unary minus/plus fold through `expressionEvidence` so `-200`
+ * can rule out `byte`/`sbyte`/`short` the same way `1000` already does. */
+function callArgumentInteger(expr: SyntaxNode | undefined): string | undefined {
+  let node = expr;
+  while (node?.type === 'parenthesized_expression') {
+    node = node.namedChildren.find((child) => !child.isExtra);
+  }
+  if (!node) return undefined;
+  if (node.type === 'integer_literal') return node.text;
+  if (node.type === 'prefix_unary_expression') return expressionEvidence(node)?.integer;
+  return undefined;
+}
+
 export function recordExtensionCall(
   facts: FileFacts,
   name: SyntaxNode,
@@ -417,7 +431,8 @@ export function recordExtensionCall(
     if (variable) applyLocalArgument(value, variable, localReference);
     if (expr?.type === 'declaration_expression' && mode?.type === 'out')
       applyOutDeclaration(value, expr);
-    if (expr?.type === 'integer_literal') value.integer = expr.text;
+    const integer = callArgumentInteger(expr);
+    if (integer !== undefined) value.integer = integer;
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
   });

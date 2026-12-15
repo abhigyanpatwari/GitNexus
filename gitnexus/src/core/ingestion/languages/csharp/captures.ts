@@ -1376,8 +1376,15 @@ function invocationResult(node: SyntaxNode, depth: number): ArgumentValue {
   const member = memberExpression(callee, depth, types);
   if (typeof member === 'string') return member;
   const integers = args.map((arg) => {
-    const value = arg.firstNamedChild;
-    return value?.type === 'integer_literal' ? value.text : null;
+    let value = arg.firstNamedChild;
+    while (value?.type === 'parenthesized_expression') {
+      value = value.namedChildren.find((child) => !child.isExtra) ?? null;
+    }
+    if (value?.type === 'integer_literal') return value.text;
+    if (value?.type === 'prefix_unary_expression') {
+      return expressionEvidence(value)?.integer ?? null;
+    }
+    return null;
   });
   return integers.some(Boolean) ? { ...member, integers } : member;
 }
