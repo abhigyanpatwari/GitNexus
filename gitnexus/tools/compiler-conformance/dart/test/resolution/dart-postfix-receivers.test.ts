@@ -725,6 +725,17 @@ void valid(List<Writer> writers, Index<int Function()> key) { writers[key].write
 }, 120_000);
 
 describe('a local class named List', () => {
+  it('keeps an underscore prefix on dart:core through a cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'app.dart': `import 'dart:core' as _models;
+class Item { void save() {} }
+void prefixed(_models.List<Item> items) { items[0].save(); }`,
+      },
+      ['Function:app.dart:prefixed -> Method:app.dart:Item.save#0'],
+    );
+  }, 120_000);
+
   const run = useFixture('dart-shadow-list', {
     'app.dart':
       'class User { void save() {} }\nclass Other { void save() {} }\nclass List<T> { Other operator [](int i) => Other(); }\nvoid run(List<User> xs) { xs[0].save(); }',

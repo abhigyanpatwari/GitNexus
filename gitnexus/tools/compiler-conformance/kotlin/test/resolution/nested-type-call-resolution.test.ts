@@ -6,6 +6,39 @@ import {
   getRelationships,
   useFixture,
 } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+
+it('distinguishes a nested constructor from a companion result on the same line', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package app
+class Result { fun foo() = 1 }
+class Outer {
+    class Inner(val id: Int) {
+        fun foo() = 2
+        companion object {
+            operator fun invoke(): Result = Result()
+            operator fun invoke(text: String): Result = Result()
+        }
+    }
+}`,
+      'Use.kt': `package app
+fun pair() = Outer.Inner().foo() + Outer.Inner(1).foo()
+fun factory() = Outer.Inner().foo()
+fun byText() = Outer.Inner("item").foo()
+fun direct() = Outer.Inner(id = 3).foo()`,
+    },
+    [
+      'Method:Types.kt:Inner.invoke#0 -> Class:Types.kt:Result',
+      'Method:Types.kt:Inner.invoke#1 -> Class:Types.kt:Result',
+      'Function:Use.kt:byText#0 -> Method:Types.kt:Result.foo#0',
+      'Function:Use.kt:pair#0 -> Method:Types.kt:Result.foo#0',
+      'Function:Use.kt:pair#0 -> Method:Types.kt:Inner.foo#0',
+      'Function:Use.kt:factory#0 -> Method:Types.kt:Result.foo#0',
+      'Function:Use.kt:direct#0 -> Method:Types.kt:Inner.foo#0',
+    ],
+  );
+}, 120_000);
 
 const CASES = [
   {

@@ -279,6 +279,38 @@ fun noMatch() = Unmatched(1, 2)`,
   });
 });
 
+it('keeps function values with the SAM and passes plain values to a star factory', async () => {
+  await assertCachedCalls(
+    {
+      'Factory.kt': `package makers
+fun Format(value: Any) = value`,
+      'Use.kt': `package app
+import makers.*
+fun interface Format { fun render(value: Int): Int }
+class Request
+class Mapper : (Int) -> Int { override fun invoke(x: Int) = x }
+typealias Callback = (Int) -> Int
+fun fromRequest(input: Request) = Format(input)
+fun fromBuilder(input: StringBuilder) = Format(input)
+fun fromLocal(): Any { val input = StringBuilder(); return Format(input) }
+fun fromFunction(input: (Int) -> Int) = Format(input)
+fun fromAlias(input: Callback) = Format(input)
+fun fromMapper(input: Mapper) = Format(input)
+fun fromLambda() = Format { it }`,
+      'Shadow.kt': `package other
+import makers.*
+fun interface Format { fun render(value: Int): Int }
+class StringBuilder : (Int) -> Int { override fun invoke(x: Int) = x }
+fun shadow(input: StringBuilder) = Format(input)`,
+    },
+    [
+      'Function:Use.kt:fromRequest#1~Request -> Function:Factory.kt:Format#1~Any',
+      'Function:Use.kt:fromBuilder#1~StringBuilder -> Function:Factory.kt:Format#1~Any',
+      'Function:Use.kt:fromLocal#0 -> Function:Factory.kt:Format#1~Any',
+    ],
+  );
+}, 120_000);
+
 it('distinguishes enum factories and annotation constructors on replay', async () => {
   await assertCachedCalls(
     {

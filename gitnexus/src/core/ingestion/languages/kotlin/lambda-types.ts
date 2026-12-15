@@ -187,7 +187,7 @@ interface LambdaTypeIndex {
 
 // These standard types have no lambda conversion. An unindexed external
 // nominal type may still be a SAM, so absence of a declaration gives no verdict.
-const nonCallableTypes = new Set(
+export const nonCallableTypes: ReadonlySet<string> = new Set(
   [
     ...[
       'Boolean',

@@ -1,10 +1,21 @@
 import { containsRange } from '../rename-tree-sitter.js';
 import { declarationPosition } from './package-facts.js';
-import type { BindingRef, Range, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type BindingRef,
+  type Range,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { UnqualifiedCallResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloads } from '../../scope-resolution/passes/overload-narrowing.js';
-import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import {
+  findClassBindingInScope,
+  isClassLike,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import { typeChild } from './argument-types.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   isKotlinFunInterface,
@@ -12,7 +23,13 @@ import {
   type KotlinParameter,
 } from './arity-metadata.js';
 import { canonicalName } from './identifiers.js';
-import { BASIC_TYPES, kotlinCallRank, kotlinOverloadArguments } from './conversion-rank.js';
+import {
+  BASIC_TYPES,
+  isKotlinLambda,
+  kotlinCallRank,
+  kotlinOverloadArguments,
+} from './conversion-rank.js';
+import { nonCallableTypes } from './lambda-types.js';
 import { extensionReceiverNode } from './receiver-binding.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import {
@@ -25,6 +42,8 @@ import {
 type ConstructorArity = {
   readonly min: number;
   readonly invokeAt?: string;
+  readonly invokeResult?: string;
+  readonly parameterTypes?: readonly string[];
   readonly names?: readonly string[];
   readonly requiredNames?: readonly string[];
   readonly sam?: true;
@@ -35,10 +54,15 @@ type ConstructorArity = {
 export type KotlinClassifierEntry = readonly [
   position: string,
   arities: readonly ConstructorArity[],
+  noSupertypes?: true,
 ];
-const classifiers = new Map<string, ReadonlyMap<string, readonly ConstructorArity[]>>();
+const classifiers = new Map<string, ReadonlyMap<string, KotlinClassifierEntry>>();
 
-function constructorArity(ctor: SyntaxNode, params: readonly KotlinParameter[]): ConstructorArity {
+function constructorArity(
+  ctor: SyntaxNode,
+  params: readonly (KotlinParameter & { rawType?: string | null })[],
+  compareTypes = false,
+): ConstructorArity {
   const { parameterNames, requiredParameterNames, requiredParameterCount } =
     kotlinParameterBinding(params);
   const index = params.findIndex((param) => param.isVariadic);
@@ -50,6 +74,9 @@ function constructorArity(ctor: SyntaxNode, params: readonly KotlinParameter[]):
     );
   return {
     ...(isPrivate && { isPrivate: true }),
+    ...(compareTypes &&
+      params.length &&
+      index < 0 && { parameterTypes: params.map((p) => p.rawType ?? '') }),
     names: params.length ? parameterNames : [],
     requiredNames: requiredParameterNames,
     ...(variadicName && { variadic: { index, name: variadicName } }),
@@ -58,11 +85,12 @@ function constructorArity(ctor: SyntaxNode, params: readonly KotlinParameter[]):
   };
 }
 
-function primaryParameters(primary: SyntaxNode): KotlinParameter[] {
+function primaryParameters(primary: SyntaxNode, compareTypes: boolean) {
   return primary.namedChildren
     .filter((child) => child.type === 'class_parameter')
     .map((param) => ({
       name: param.namedChildren.find((child) => child.type === 'simple_identifier')?.text ?? '',
+      rawType: compareTypes ? typeChild(param)?.text : undefined,
       isOptional: param.children.some((child) => child.type === '='),
       isVariadic: param.namedChildren.some(
         (child) =>
@@ -79,7 +107,10 @@ function isCompanionInvoke(member: SyntaxNode): boolean {
   return modifiers?.namedChildren.some((modifier) => modifier.text === 'operator') ?? false;
 }
 
-function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | undefined {
+function companionArities(
+  body: SyntaxNode | undefined,
+  nested: boolean,
+): ConstructorArity[] | undefined {
   const companion = body?.namedChildren.find((child) => child.type === 'companion_object');
   // Inherited or delegated invoke signatures need information from other classes.
   if (companion?.namedChildren.some((child) => child.type === 'delegation_specifier')) return;
@@ -87,16 +118,22 @@ function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | un
   return (members?.namedChildren ?? []).filter(isCompanionInvoke).map((fn) => ({
     ...constructorArity(fn, kotlinMethodConfig.extractParameters?.(fn) ?? []),
     invokeAt: `${fn.startPosition.row + 1}:${fn.startPosition.column}`,
+    ...(nested && { invokeResult: kotlinMethodConfig.extractReturnType?.(fn) }),
   }));
 }
 
 function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] | undefined {
-  if (node.type !== 'class_declaration' || node.parent?.type !== 'source_file' || node.hasError)
+  const nested = node.parent?.type === 'class_body';
+  if (
+    node.type !== 'class_declaration' ||
+    (!nested && node.parent?.type !== 'source_file') ||
+    node.hasError
+  )
     return;
   const body = node.namedChildren.find(
     (child) => child.type === 'class_body' || child.type === 'enum_class_body',
   );
-  const companion = companionArities(body);
+  const companion = companionArities(body, nested);
   if (!companion) return;
   // Enum entries alone can call their constructor. An enum companion can
   // still supply invoke. Annotation classes have callable constructors.
@@ -113,10 +150,12 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   const primary = node.namedChildren.find((child) => child.type === 'primary_constructor');
   const secondary =
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
+  const compareTypes = nested && companion.length > 0;
   const arities = secondary.map((ctor) =>
-    constructorArity(ctor, kotlinMethodConfig.extractParameters?.(ctor) ?? []),
+    constructorArity(ctor, kotlinMethodConfig.extractParameters?.(ctor) ?? [], compareTypes),
   );
-  if (primary) arities.push(constructorArity(primary, primaryParameters(primary)));
+  if (primary)
+    arities.push(constructorArity(primary, primaryParameters(primary, compareTypes), compareTypes));
   else if (!secondary.length) arities.push({ min: 0, max: 0, names: [] });
   return arities.concat(companion);
 }
@@ -128,33 +167,53 @@ export function collectKotlinClassifier(
 ): void {
   if (!node || !range) return;
   const arities = captureKotlinClassifier(node);
-  if (arities !== undefined) entries.push([declarationPosition(range), arities]);
+  if (arities === undefined) return;
+  const position = declarationPosition(range);
+  // A declared supertype can itself implement a Kotlin function type.
+  const plain =
+    node.children.some((c) => c.type === 'class') &&
+    !node.namedChildren.some((c) => c.type === 'delegation_specifier');
+  entries.push(plain ? [position, arities, true] : [position, arities]);
 }
 
 export function setKotlinClassifierEntries(
   file: string,
   entries: readonly KotlinClassifierEntry[],
 ): void {
-  if (entries.length) classifiers.set(file, new Map(entries));
+  if (entries.length) classifiers.set(file, new Map(entries.map((entry) => [entry[0], entry])));
   else classifiers.delete(file);
 }
 
 export function getKotlinClassifierEntries(file: string): KotlinClassifierEntry[] {
-  return [...(classifiers.get(file) ?? [])];
+  return [...(classifiers.get(file)?.values() ?? [])];
 }
 
 export function clearKotlinClassifierEntries(): void {
   classifiers.clear();
 }
 
-export function excludesCall(def: SymbolDefinition, site: ReferenceSite, file: string): boolean {
-  return applicableShapes(def, site, file)?.length === 0;
+function classifierEntry(def: SymbolDefinition) {
+  return def.nameRange && classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
 }
 
-function applicableShapes(def: SymbolDefinition, site: ReferenceSite, file: string) {
+export function excludesCall(
+  def: SymbolDefinition,
+  site: ReferenceSite,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  return applicableShapes(def, site, file, scopes)?.length === 0;
+}
+
+function applicableShapes(
+  def: SymbolDefinition,
+  site: ReferenceSite,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+) {
   const arity = site.arity;
   if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return;
-  const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
+  const shapes = classifierEntry(def)?.[1];
   // Missing metadata leaves construction possible. An ordinary interface
   // with no companion invoke has zero callable shapes, so an imported
   // factory of the same name can still be called.
@@ -163,8 +222,27 @@ function applicableShapes(def: SymbolDefinition, site: ReferenceSite, file: stri
     file !== def.filePath ||
     (def.declarationRange !== undefined && !containsRange(def.declarationRange, site.atRange));
   return shapes.filter(
-    (shape) => !(shape.isPrivate && outsideClass) && !excludesConstructorShape(shape, site, arity),
+    (shape) =>
+      !(shape.isPrivate && outsideClass) &&
+      !excludesConstructorShape(shape, site, arity) &&
+      !(shape.sam && excludesFunctionValue(site, scopes)),
   );
+}
+
+// SAM constructors take a function value. Keep unknown aliases, callable
+// subclasses, function references and lambdas in the classifier tier.
+function excludesFunctionValue(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
+  if (hasScalarArgument(site)) return true;
+  const name = site.argumentTypes?.[0]?.replace(/\?$/, '');
+  if (!name || isKotlinLambda(name)) return false;
+  const claim = lookupNameClaim(site.inScope, name, scopes, {
+    position: site.atRange,
+    purpose: 'type',
+  });
+  if (claim.status === 'absent') return nonCallableTypes.has(name);
+  if (claim.status !== 'resolved' || claim.bindings.length !== 1) return false;
+  const { def } = claim.bindings[0];
+  return def.type === 'Class' && classifierEntry(def)?.[2] === true;
 }
 
 function hasScalarArgument(site: ReferenceSite): boolean {
@@ -178,10 +256,14 @@ function excludesConstructorShape(
   site: ReferenceSite,
   arity: number,
 ): boolean {
-  const { min, max, names, sam, variadic } = shape;
+  const { min, max, names, variadic } = shape;
   return (
     !acceptsArgumentNames(names, site.namedArguments) ||
-    (sam === true && hasScalarArgument(site)) ||
+    (!site.namedArguments?.length &&
+      shape.parameterTypes?.some((type, i) => {
+        const argument = site.argumentTypes?.[i];
+        return !!type && !!argument && kotlinCallRank(site)(argument, type) === Infinity;
+      })) ||
     arity - (site.spreadArguments?.count ?? 0) < min ||
     (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
     (variadic !== undefined &&
@@ -250,18 +332,58 @@ function companionCandidates(
 ) {
   const methods = new Map<string, SymbolDefinition>();
   for (const { def } of bindings) {
-    const shapes = applicableShapes(def, site, file);
+    const shapes = applicableShapes(def, site, file, scopes);
     if (!shapes || shapes.some((shape) => !shape.invokeAt)) return;
     if (!shapes.length) continue;
-    const positions = new Set(shapes.map((shape) => shape.invokeAt));
-    for (const id of scopes.qualifiedNames.get(def.qualifiedName + '.invoke')) {
-      const method = scopes.defs.get(id);
-      if (method?.ownerId !== def.nodeId || !method.declarationRange) continue;
-      if (positions.delete(declarationPosition(method.declarationRange))) methods.set(id, method);
-    }
-    if (positions.size) return;
+    const matches = companionMethods(def, shapes, scopes);
+    if (!matches) return;
+    for (const method of matches) methods.set(method.nodeId, method);
   }
   return [...methods.values()];
+}
+
+function companionMethods(
+  def: SymbolDefinition,
+  shapes: readonly ConstructorArity[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const positions = new Set(shapes.map((shape) => shape.invokeAt));
+  const methods: SymbolDefinition[] = [];
+  for (const id of scopes.qualifiedNames.get(def.qualifiedName + '.invoke')) {
+    const method = scopes.defs.get(id);
+    if (method?.ownerId !== def.nodeId || !method.declarationRange) continue;
+    if (positions.delete(declarationPosition(method.declarationRange))) methods.push(method);
+  }
+  if (!positions.size) return methods;
+}
+
+// A nested class may be called through an operator on its companion.
+// The chosen method's return type belongs to its declaration scope.
+export function kotlinNestedResult(
+  def: SymbolDefinition,
+  call: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const file = scopes.scopeTree.getScope(call.inScope)?.filePath;
+  if (!file) return;
+  const shapes = applicableShapes(def, call, file, scopes);
+  if (!shapes?.length) return;
+  if (shapes.some((shape) => !shape.invokeAt)) return def;
+  const methods = companionMethods(def, shapes, scopes);
+  if (!methods?.length) return;
+  const choice = selectFactory(methods, call);
+  if (choice.kind !== 'resolved') return;
+  const { filePath, declarationRange: range } = choice.definition;
+  if (!range) return;
+  const result = shapes.find(
+    (shape) => shape.invokeAt === declarationPosition(range),
+  )?.invokeResult;
+  if (!result) return;
+  const scope = makeScopeId({ filePath, range, kind: 'Function' });
+  return findClassBindingInScope(scope, result, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
 }
 
 function selectFactory(

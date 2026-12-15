@@ -24,3 +24,17 @@ fun processBoth(client: Client) { client.process(1); client.process("typed") }
 fun literal() = "sample".label()
 fun typed(text: String) = text.label()
 fun fallback() = describe()
+
+class Product { fun kindOfPart() = 1 }
+class Envelope {
+    class Part(val id: Int) {
+        fun kindOfPart() = 2
+        companion object {
+            operator fun invoke(): Product = Product()
+            operator fun invoke(label: String): Product = Product()
+        }
+    }
+}
+
+fun parts() = Envelope.Part().kindOfPart() + Envelope.Part(1).kindOfPart()
+fun labeledPart() = Envelope.Part("blue").kindOfPart()

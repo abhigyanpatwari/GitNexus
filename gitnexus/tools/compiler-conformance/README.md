@@ -136,6 +136,10 @@ The fixtures also check overload selection before, inside and after an `is` chec
 
 In [Companions.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/Companions.kt), `Tint(2)` calls an imported factory because an enum constructor is only available to its entries. The annotation constructor `Badge(id = 1)` is callable. Passing `label` instead selects the imported factory.
 
+In [Calls.kt](../../test/fixtures/compiler-conformance/kotlin-members/Calls.kt), `Envelope.Part(1)` constructs a part. Both `Envelope.Part()` and `Envelope.Part("blue")` call a companion method that returns a `Product`. The following `kindOfPart()` must resolve on the selected result.
+
+In [Sam.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/Sam.kt), the synthetic constructor of the single abstract method (SAM) interface `Format` expects a function. A `StringBuilder` or `Request` argument selects the imported factory instead.
+
 In [NullableAlias.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/NullableAlias.kt), `Int` means `String?`. A value of that type can call the `Any?` overload. In [NullableWidth.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/NullableWidth.kt), `Int?` means `Long?`. The literal `1` selects the non-null `Long` overload.
 
 In [Arguments.kt](../../test/fixtures/compiler-conformance/kotlin-overloads/Arguments.kt), a successful `input as Refined` makes the next `select(input)` choose `select(Refined)`. With `input as? Refined` the same call chooses `select(Input)`. The compound conditions check which branch guarantees a refinement and whether it survives an early return.

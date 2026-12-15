@@ -24,9 +24,9 @@ import {
   kotlinCallRank,
   kotlinOverloadArguments,
 } from './conversion-rank.js';
-import { kotlinFactoryOrConstructor } from './argument-calls.js';
+import { kotlinFactoryOrConstructor, kotlinReceiverCall } from './argument-calls.js';
 import { kotlinArityCompatibility } from './arity.js';
-import { excludesCall } from './classifier-factories.js';
+import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
 import { getKotlinPackageFact } from './package-facts.js';
@@ -303,7 +303,10 @@ export const resolveKotlinNestedReceiver: NonNullable<
   if (nested?.length !== 1) return;
   const { def } = nested[0];
   if (def.type !== 'Class' || def.ownerId !== owner.nodeId || !def.qualifiedName) return;
-  return { def, declaredSpelling: def.qualifiedName };
+  const inner = kotlinReceiverCall(site);
+  if (inner?.name !== step.name || inner.explicitReceiver?.name !== chain.baseReceiverName) return;
+  const result = kotlinNestedResult(def, inner, scopes);
+  if (result?.qualifiedName) return { def: result, declaredSpelling: result.qualifiedName };
 };
 
 // Both class methods and top-level extensions have an implicit receiver.
@@ -366,11 +369,13 @@ function isFreeWildcard(ref: BindingRef, scopes: ScopeResolutionIndexes): boolea
 function nestedConstructor(
   claim: ReturnType<typeof lookupNameClaim>,
   site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
   if (claim.status !== 'resolved' || claim.scope?.kind !== 'Class' || claim.bindings.length !== 1)
     return;
   const { def } = claim.bindings[0];
-  if (def.type !== 'Class' || !def.ownerId || excludesCall(def, site, claim.scope.filePath)) return;
+  if (def.type !== 'Class' || !def.ownerId || excludesCall(def, site, claim.scope.filePath, scopes))
+    return;
   const pkg = getKotlinPackageFact(def.filePath);
   if (pkg?.status === 'known' && pkg.packageName)
     return { ...def, namespacePrefix: pkg.packageName };
@@ -382,7 +387,7 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   model,
 ) => {
   const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
-  const nested = nestedConstructor(claim, site);
+  const nested = nestedConstructor(claim, site, scopes);
   if (nested) return { kind: 'resolved', definition: nested };
   if (claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method'))
     return resolveKotlinExtensionCall(site, scopes, model);
@@ -406,7 +411,8 @@ function selectKotlinBinding(
     if (isFreeWildcard(ref, scopes)) continue;
     const { def } = ref;
     if (def.type === 'Function') functions.push(def);
-    else if (def.type === 'Class') constructorPossible ||= !file || !excludesCall(def, site, file);
+    else if (def.type === 'Class')
+      constructorPossible ||= !file || !excludesCall(def, site, file, scopes);
     else return;
   }
   if (!constructorPossible)

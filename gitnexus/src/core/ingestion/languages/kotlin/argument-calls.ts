@@ -49,8 +49,11 @@ function argumentCallType(
     position: call.atRange,
     purpose: 'value',
     callee: true,
-    classCandidateFilter: (def) => !file || !excludesCall(def, call, file),
+    classCandidateFilter: (def) => !file || !excludesCall(def, call, file, scopes),
   });
+  // The standard StringBuilder constructor is outside the indexed sources.
+  // An in-scope factory or class with this name still owns the call.
+  if (claim.status === 'absent' && call.name === 'StringBuilder') return call.name;
   if (claim.status !== 'resolved') return '';
   const def = kotlinFactoryOrConstructor(claim.bindings, call);
   if (!def) return '';
@@ -87,6 +90,30 @@ function needsIntegerBinding(type: string): boolean {
   );
 }
 
+const receivers = new WeakMap<ReferenceSite, ReferenceSite>();
+
+// In A.B().f(), B and f share a start position. Index each file once,
+// using the actual B call for argument evidence, including named arguments.
+function linkReceiverCalls(sites: readonly ReferenceSite[]): void {
+  if (!sites.some((site) => site.receiverChain)) return;
+  const key = (site: ReferenceSite) =>
+    site.inScope + ':' + site.atRange.startLine + ':' + site.atRange.startCol;
+  const direct = new Map<string, ReferenceSite>();
+  for (const site of sites) {
+    if (site.kind === 'call' && site.callForm === 'member' && !site.receiverChain)
+      direct.set(key(site), site);
+  }
+  for (const site of sites) {
+    if (!site.receiverChain) continue;
+    const receiver = direct.get(key(site));
+    if (receiver) receivers.set(site, receiver);
+  }
+}
+
+export function kotlinReceiverCall(site: ReferenceSite): ReferenceSite | undefined {
+  return receivers.get(site);
+}
+
 export const resolveKotlinArgumentCalls: NonNullable<
   ScopeResolver['resolveDependentReferences']
 > = (files, scopes) => {
@@ -98,8 +125,10 @@ export const resolveKotlinArgumentCalls: NonNullable<
     if (
       !sources &&
       !file.referenceSites.some((site) => site.argumentTypes?.some(needsIntegerBinding))
-    )
+    ) {
+      linkReceiverCalls(file.referenceSites);
       continue;
+    }
     const calls = new Map<string, ReferenceSite>();
     for (const site of file.referenceSites) {
       if (site.kind === 'call' && site.callForm === 'free')
@@ -119,6 +148,7 @@ export const resolveKotlinArgumentCalls: NonNullable<
       });
       return { ...site, argumentTypes };
     });
+    linkReceiverCalls(sites);
     replacements.set(file.filePath, sites);
   }
   return replacements;

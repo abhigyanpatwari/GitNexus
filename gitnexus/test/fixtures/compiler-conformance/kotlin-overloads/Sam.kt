@@ -9,3 +9,13 @@ fun variableFactory(size: Int): String = Make(size)
 
 interface Marker
 fun markerFactory(): String = Marker(2)
+
+fun interface Format { fun render(value: Int): Int }
+class Request
+
+fun builderFactory(input: StringBuilder): String = Format(input)
+fun localFactory(): String {
+    val input = StringBuilder()
+    return Format(input)
+}
+fun requestFactory(input: Request): String = Format(input)
