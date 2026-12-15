@@ -8,7 +8,8 @@
  * coreInitLbug with a different path closes the previous native DB handle
  * and opens a new one — sharing a single handle avoids unnecessary churn.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { Connection } from '@ladybugdb/core';
 import fs from 'fs/promises';
 import path from 'path';
 import { PassThrough } from 'node:stream';
@@ -16,6 +17,7 @@ import type { Response } from 'express';
 import type { GraphRelationship } from 'gitnexus-shared';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { skipUnlessFtsAvailable } from '../helpers/fts-availability.js';
+import { closeQueryResults } from '../../src/core/lbug/query-result-utils.js';
 import {
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_DESCRIPTION,
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_ID_PREFIX,
@@ -96,13 +98,51 @@ withTestLbugDB(
         expect(streamed).toEqual(expect.arrayContaining(buffered.relationships));
       });
 
-      it('createFTSIndex: creates FTS index on Function table without error', async (ctx) => {
+      it('builds Unicode search indexes on one native thread after COPY and restores the connection budget (#3898)', async (ctx) => {
         await skipUnlessFtsAvailable(ctx);
-        const { createFTSIndex } = await import('../../src/core/lbug/lbug-adapter.js');
+        const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+        await adapter.flushWAL();
+        const setting = "CALL CURRENT_SETTING('threads') RETURN *";
+        const [original] = await adapter.executeQuery(setting);
+        const threadsDuringBuild: number[] = [];
+        const query = Connection.prototype.query;
+        // The FTS term dictionary bulk-builds string keys just like node COPY.
+        // Read the live setting on the locked connection before each native build.
+        const probe = vi.spyOn(Connection.prototype, 'query').mockImplementation(async function (
+          this: Connection,
+          sql,
+          progress,
+        ) {
+          if (sql.startsWith('CALL CREATE_FTS_INDEX')) {
+            const result = await query.call(this, setting);
+            try {
+              const cursor = Array.isArray(result) ? result[0] : result;
+              const [row] = await cursor.getAll();
+              threadsDuringBuild.push(Number(row.threads));
+            } finally {
+              await closeQueryResults(result);
+            }
+          }
+          return query.call(this, sql, progress);
+        });
 
-        await expect(
-          createFTSIndex('Function', 'function_fts', ['name', 'content']),
-        ).resolves.toBeUndefined();
+        try {
+          await adapter.executeQuery('CALL threads=10');
+          for (const [table, index] of [
+            ['File', 'file_fts'],
+            ['Function', 'function_fts'],
+          ]) {
+            await adapter.createFTSIndex(table, index, ['name', 'content']);
+            expect(await adapter.executeQuery(setting)).toEqual([{ threads: '10' }]);
+            const hits = await adapter.queryFTS(table, index, 'берёза');
+            expect(hits, index).toMatchObject([{ filePath: 'src/index.ts' }]);
+          }
+          expect(threadsDuringBuild).toEqual([1, 1]);
+        } finally {
+          probe.mockRestore();
+          await adapter.executeQuery(`CALL threads=${Number(original.threads)}`);
+          await adapter.dropFTSIndex('File', 'file_fts');
+        }
       });
 
       it('loadFTSExtension(conn): loads on an explicit connection and returns true', async (ctx) => {
@@ -268,6 +308,44 @@ withTestLbugDB(
           `MATCH ()-[r:CodeRelation]->() WHERE r.type = 'QUERIES' RETURN count(r) AS cnt`,
         );
         expect(Number((queriesLeft[0] as { cnt: number }).cnt)).toBe(1);
+      });
+
+      it('refreshes global resolution edges together and keeps bound calls at the same confidence', async () => {
+        const { executeQuery, deleteGlobalResolutionEdges } =
+          await import('../../src/core/lbug/lbug-adapter.js');
+        const { impactEdgePredicate } = await import('gitnexus-shared');
+        const [a, b] = (await executeQuery('MATCH (n:Function) RETURN n.id AS id ORDER BY id')) as {
+          id: string;
+        }[];
+        const calls = "MATCH ()-[r:CodeRelation]->() WHERE r.type = 'CALLS'";
+        const reasons =
+          ' RETURN r.reason AS reason, r.confidence AS confidence ORDER BY reason, confidence';
+        const baseline = await executeQuery(calls + reasons);
+        try {
+          for (const [type, reason] of [
+            ['CALLS', 'global-name-fallback'],
+            ['CALLS', 'test-bound-call'],
+            ['INJECTS', 'test-binding'],
+            ['ADVISED_BY', 'test-binding'],
+          ]) {
+            await executeQuery(
+              `MATCH (a:Function {id: '${a.id}'}), (b:Function {id: '${b.id}'}) ` +
+                `CREATE (a)-[:CodeRelation {type: '${type}', confidence: 0.5, reason: '${reason}'}]->(b)`,
+            );
+          }
+          const before = await executeQuery(calls + ' AND ' + impactEdgePredicate('r') + reasons);
+          expect(before).toContainEqual({ reason: 'test-bound-call', confidence: 0.5 });
+          expect(before).not.toContainEqual(
+            expect.objectContaining({ reason: 'global-name-fallback' }),
+          );
+          await expect(deleteGlobalResolutionEdges()).resolves.toEqual({ edgesDeleted: 3 });
+          expect(await executeQuery(calls + reasons)).toEqual(before);
+        } finally {
+          await executeQuery(
+            "MATCH ()-[r:CodeRelation]->() WHERE r.reason IN ['global-name-fallback', 'test-bound-call', 'test-binding'] DELETE r",
+          );
+        }
+        expect(await executeQuery(calls + reasons)).toEqual(baseline);
       });
 
       it('deleteAllAdvisedBy: removes only ADVISED_BY edges and is benign when none exist (#2416)', async () => {
@@ -491,7 +569,7 @@ withTestLbugDB(
         it('insertNodeToLbug: quoted filePath/name/content round-trip by exact match', async () => {
           const { insertNodeToLbug, executeQuery } =
             await import('../../src/core/lbug/lbug-adapter.js');
-          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+          const { escapeCypherString } = await import('gitnexus-shared');
 
           const filePath = "src/es'cape-probe.ts";
           const inserted = await insertNodeToLbug('File', {
@@ -518,7 +596,7 @@ withTestLbugDB(
           const { REL_CSV_HEADER, buildRelRow } =
             await import('../../src/core/lbug/csv-generator.js');
           const { NODE_TABLES, REL_TABLE_NAME } = await import('../../src/core/lbug/schema.js');
-          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+          const { escapeCypherString } = await import('gitnexus-shared');
 
           const quotedFile = "src/we'ird.ts";
           const fnId = `Function:${quotedFile}:fn:1`;
@@ -591,7 +669,7 @@ withTestLbugDB(
             // engine behavior this escaping test must not trip over. Class
             // exercises the same TABLES_WITH_EXPORTED + description branch.
             const adapter = await import('../../src/core/lbug/lbug-adapter.js');
-            const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+            const { escapeCypherString } = await import('gitnexus-shared');
 
             const filePath = "src/ba'tch.ts";
             await adapter.closeLbug();
@@ -644,7 +722,7 @@ withTestLbugDB(
           // replaces are gone and content bytes must survive unchanged.
           const { insertNodeToLbug, executeQuery } =
             await import('../../src/core/lbug/lbug-adapter.js');
-          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+          const { escapeCypherString } = await import('gitnexus-shared');
 
           const id = 'File:src/bytes-probe.ts';
           const content = "line1\nC:\\temp\\it's ok\r\nline3";
@@ -675,7 +753,13 @@ withTestLbugDB(
       const storagePath = path.join(handle.tmpHandle.dbPath, 'storage');
       await fs.mkdir(storagePath, { recursive: true });
 
-      await loadGraphToLbug(graph, '/test/repo', storagePath);
+      const repo = handle.tmpHandle.dbPath;
+      await fs.mkdir(path.join(repo, 'src'));
+      await fs.writeFile(
+        path.join(repo, 'src', 'index.ts'),
+        '// Entry point\nexport function main() { return "берёза"; }\n',
+      );
+      await loadGraphToLbug(graph, repo, storagePath);
     },
   },
 );

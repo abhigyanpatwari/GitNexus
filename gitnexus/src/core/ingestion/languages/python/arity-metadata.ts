@@ -18,6 +18,9 @@
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { pythonMethodConfig } from '../../method-extractors/configs/python.js';
+import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
+import { decoratorNames } from './builtin-descriptors.js';
+import { isLocalPropertyAccessor } from './receiver-binding.js';
 
 interface PythonArityMetadata {
   readonly parameterCount: number | undefined;
@@ -26,16 +29,37 @@ interface PythonArityMetadata {
   readonly parameterNames: readonly string[];
 }
 
+/** Keep a replacement accessor distinct when its ordinary method ID already exists. */
+export function pythonPropertyAccessorId(node: SyntaxNode, arity: number): string | undefined {
+  const fn = node.type === 'decorated_definition' ? node.childForFieldName('definition') : node;
+  if (!fn || !decoratorNames(fn).some((name) => isLocalPropertyAccessor(fn, name))) return;
+  const name = fn.childForFieldName('name')?.text.normalize('NFKC');
+  const graphArity = computePythonArityMetadata(fn).parameterCount;
+  for (
+    let sibling = fn.parent?.previousNamedSibling;
+    sibling;
+    sibling = sibling.previousNamedSibling
+  ) {
+    const prior = sibling.childForFieldName('definition') ?? sibling;
+    if (
+      prior.type === 'function_definition' &&
+      prior.childForFieldName('name')?.text.normalize('NFKC') === name &&
+      computePythonArityMetadata(prior).parameterCount === graphArity
+    ) {
+      return `#${arity}@${fn.startPosition.row + 1}:${fn.startPosition.column}`;
+    }
+  }
+}
+
 export function computePythonArityMetadata(fnNode: SyntaxNode): PythonArityMetadata {
   const params = pythonMethodConfig.extractParameters?.(fnNode) ?? [];
 
   let hasVariadic = false;
   let optionalCount = 0;
-  const types: string[] = [];
+  const types = declarationParameterTypes(params);
   for (const p of params) {
     if (p.isVariadic) hasVariadic = true;
     else if (p.isOptional) optionalCount++;
-    if (p.type !== null) types.push(p.type);
   }
 
   const total = params.length;

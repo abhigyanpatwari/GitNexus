@@ -75,6 +75,33 @@ afterAll(async () => {
 });
 
 describe('streamAllCSVsToDisk', () => {
+  it('rejects malformed identities before opening CSV streams and permits a corrected retry', async () => {
+    const target = path.join(tmpHandle.dbPath, 'invalid-identity-csv');
+    await fs.mkdir(target);
+    const graph = buildTestGraph([
+      { id: 'Function:healthy', label: 'Function', name: 'healthy', filePath: 'src/index.ts' },
+    ]);
+    const invalidId = 'Function:bad\0id';
+    graph.addNode({
+      id: invalidId,
+      label: 'Function',
+      properties: { name: 'bad', filePath: 'src/index.ts' },
+    });
+    const listeners = process.getMaxListeners();
+
+    await expect(streamAllCSVsToDisk(graph, repoDir, target)).rejects.toThrow(
+      /invalid graph node ID/,
+    );
+    expect(await fs.readdir(target)).toEqual([]);
+    expect(process.getMaxListeners()).toBe(listeners);
+
+    graph.removeNode(invalidId);
+    const result = await streamAllCSVsToDisk(graph, repoDir, target);
+    const functions = result.nodeFiles.get('Function')!;
+    expect(functions.rows).toBe(1);
+    expect(dataRowsOf(await fs.readFile(functions.csvPath, 'utf8'))).toHaveLength(1);
+  });
+
   it('generates CSV files for all node types in the graph', async () => {
     const graph = buildTestGraph(
       [
@@ -443,7 +470,7 @@ describe('streamAllCSVsToDisk', () => {
     // are already gone, replaced with U+FFFD. `MethCw` is the readable tail of
     // a Java constant-pool run — the marker that proves the payload, not just
     // the corruption around it, stayed out of the indexed column.
-    const DECODED_BINARY_DESCRIPTION = `用户服务 ${'�'.repeat(24)}MethCw`;
+    const DECODED_BINARY_DESCRIPTION = `用户服务 ${'\uFFFD'.repeat(24)}MethCw`;
     const CLEAN_DESCRIPTION = 'approves an inventory transfer';
 
     // `Method` has its own emission branch; `Function` falls to the `default:`
@@ -498,7 +525,7 @@ describe('streamAllCSVsToDisk', () => {
       for (const label of BRANCHES) {
         const csv = await fs.readFile(result.nodeFiles.get(label)!.csvPath, 'utf-8');
         expect(csv, label).not.toContain('MethCw');
-        expect(csv, label).not.toContain('�');
+        expect(csv, label).not.toContain('\uFFFD');
         // A clean description on the same branch is untouched, so the gate
         // cannot pass by emptying the column for everyone.
         expect(csv, label).toContain(CLEAN_DESCRIPTION);

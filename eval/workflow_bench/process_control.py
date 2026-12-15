@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -226,16 +227,148 @@ def _pid_namespace_wrapper(command: Sequence[str] | str, shell: bool) -> bool:
     return "--unshare-pid" in args and "--die-with-parent" in args
 
 
-def _group_exists(pgid: int) -> bool:
+def _probe_group(pgid: int) -> Literal["gone", "exists", "uncertain"]:
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
-        return False
+        return "gone"
     except PermissionError:
         # The group exists but ownership is unexpectedly insufficient. Keep
         # the conservative path and attempt the terminating signal.
+        return "uncertain"
+    return "exists"
+
+
+def _group_exists(pgid: int) -> bool:
+    return _probe_group(pgid) != "gone"
+
+
+_PROC_ROOT = Path("/proc")
+
+
+def _parse_proc_stat(stat_text: str) -> tuple[str, int] | None:
+    """Return `(state, pgrp)` from a Linux `/proc/<pid>/stat` line, or `None`."""
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _read_proc_stat(stat_path: Path) -> tuple[str, int] | None | Literal["missing"]:
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except OSError:
+        return None
+    return _parse_proc_stat(raw)
+
+
+def _task_group_has_non_zombie(proc_entry: Path) -> bool | None | Literal["missing"]:
+    """Inspect `/proc/<pid>/task/*/stat` for any non-zombie thread."""
+    try:
+        task_entries = list(os.scandir(proc_entry / "task"))
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except OSError:
+        return None
+
+    saw_zombie_task = False
+    for task_entry in task_entries:
+        if not task_entry.name.isdigit():
+            continue
+        parsed = _read_proc_stat(Path(task_entry.path) / "stat")
+        if parsed == "missing":
+            continue
+        if parsed is None:
+            return None
+        if parsed[0] != "Z":
+            return True
+        saw_zombie_task = True
+    return False if saw_zombie_task else "missing"
+
+
+def _proc_group_member_liveness(entry: Path, pgid: int) -> bool | None | Literal["missing"]:
+    parsed = _read_proc_stat(entry / "stat")
+    if parsed is None or parsed == "missing":
+        return parsed
+    state, pgrp = parsed
+    if pgrp != pgid:
+        return "missing"
+    if state != "Z":
         return True
-    return True
+    return _task_group_has_non_zombie(entry)
+
+
+def _scan_proc_group(pgid: int, proc_root: Path) -> frozenset[int] | bool | None:
+    """One pass over `/proc`: ``True`` for any non-zombie member of ``pgid``,
+    the pids of its zombie members when only zombies were seen, ``None`` when
+    the pass is inconclusive (unreadable entries, or no member seen at all).
+    """
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+
+    zombies: set[int] = set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        live = _proc_group_member_liveness(Path(entry.path), pgid)
+        if live == "missing":
+            continue
+        if live is not False:
+            return live
+        zombies.add(int(entry.name))
+    return frozenset(zombies) if zombies else None
+
+
+def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) -> bool | None:
+    """Inspect Linux `/proc` to tell live/stopped members from zombie-only groups.
+
+    Returns ``True`` if any non-zombie process or task in ``pgid`` exists,
+    ``False`` if the group provably holds only zombies (``'Z'``), or ``None``
+    if liveness is uncertain.
+
+    A directory listing is a snapshot: a member forked while it is being read
+    is not in it, and its parent may be a zombie by the time it is read. So a
+    single zombie-only pass proves nothing. Zombies cannot fork, though: when
+    a second listing shows no member beyond the zombies of the first, no live
+    member existed in between. Anything else in the second pass (a live
+    member, a zombie the first pass did not see) is not zombie-only.
+    """
+    first = _scan_proc_group(pgid, proc_root)
+    if not isinstance(first, frozenset):
+        return first
+    second = _scan_proc_group(pgid, proc_root)
+    if not isinstance(second, frozenset):
+        return second
+    return False if second <= first else None
+
+
+def _group_has_live_members(pgid: int) -> bool:
+    """Return whether `pgid` may contain live (including stopped) processes.
+
+    On Linux, distinguishes a zombie-only process group awaiting reaping
+    (returns ``False``) from one with any running, sleeping, or stopped member
+    (returns ``True``). Falls back conservatively to ``True`` whenever liveness
+    cannot be verified.
+    """
+    probe = _probe_group(pgid)
+    if probe == "gone":
+        return False
+    if probe == "uncertain" or sys.platform != "linux":
+        return True
+    live = _classify_proc_group_liveness(pgid)
+    if live is not None:
+        return live
+    return _probe_group(pgid) != "gone"
 
 
 class _WindowsJob:
@@ -384,6 +517,7 @@ def _spawn(
     env: Mapping[str, str] | None,
     shell: bool,
     pipe_stdin: bool,
+    stdio_socket: socket.socket | None,
     ownership_slot: list[tuple[subprocess.Popen[bytes], _WindowsJob | None, int | None]],
 ) -> tuple[subprocess.Popen[bytes], _WindowsJob | None, str]:
     flags = 0
@@ -395,6 +529,9 @@ def _spawn(
     else:
         kwargs["start_new_session"] = True
 
+    stdin: int | socket.socket = subprocess.PIPE if pipe_stdin else subprocess.DEVNULL
+    if stdio_socket is not None:
+        stdin = stdio_socket
     process = None
     try:
         process = subprocess.Popen(
@@ -402,8 +539,8 @@ def _spawn(
             cwd=cwd,
             env=dict(env) if env is not None else None,
             shell=shell,
-            stdin=subprocess.PIPE if pipe_stdin else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
+            stdin=stdin,
+            stdout=stdio_socket if stdio_socket is not None else subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=flags,
             **kwargs,
@@ -426,6 +563,28 @@ def _empty_result(state: ProcessState, started: float, detail: str) -> ManagedPr
         duration_s=round(time.monotonic() - started, 3),
         detail=detail,
     )
+
+
+def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.Event | None) -> bool:
+    """Return whether the exited leader's process group needed SIGKILL."""
+    if sys.platform == "linux":
+        # killpg succeeds even when all that remains is a zombie awaiting
+        # reaping by init. Stop any live descendants immediately so they
+        # cannot keep working while we wait for the kernel to retire the group.
+        os.killpg(pgid, signal.SIGSTOP)
+        deadline = time.monotonic() + reap_grace
+        while True:
+            if not _group_exists(pgid):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                break
+            time.sleep(min(0.02, remaining))
+        # An unreaped group can still accept signals after every member exited.
+        if not _group_has_live_members(pgid):
+            return False
+    os.killpg(pgid, signal.SIGKILL)
+    return True
 
 
 def _abort_owned_process(
@@ -478,6 +637,7 @@ def _run_managed_inner(
     tail_bytes: int = MAX_TAIL_BYTES,
     require_pid_namespace: bool = False,
     stdin_data: bytes | None = None,
+    stdio_socket: socket.socket | None = None,
     capture_stdout_bytes: int | None = None,
     echo_stdout: bool = False,
     stdout_observer: Callable[[bytes], None] | None = None,
@@ -494,6 +654,11 @@ def _run_managed_inner(
         raise ValueError("timeout and tail_bytes must be positive; terminate_grace must be non-negative")
     if capture_stdout_bytes is not None and capture_stdout_bytes <= 0:
         raise ValueError("capture_stdout_bytes must be positive when supplied")
+    if stdio_socket is not None and (
+        os.name == "nt" or stdin_data is not None or capture_stdout_bytes is not None
+        or echo_stdout or stdout_observer is not None
+    ):
+        raise ValueError("stdio_socket requires POSIX and exclusive use of stdin and stdout")
     if require_pid_namespace:
         if os.name == "nt":
             return _empty_result("ownership-failure", started, "PID-namespace execution is not supported on Windows")
@@ -511,6 +676,7 @@ def _run_managed_inner(
             env=env,
             shell=shell,
             pipe_stdin=stdin_data is not None,
+            stdio_socket=stdio_socket,
             ownership_slot=_ownership_slot,
         )
     except (KeyboardInterrupt, SystemExit):
@@ -527,19 +693,20 @@ def _run_managed_inner(
         _ownership_slot.append((process, job, owned_pgid))
     if require_pid_namespace:
         ownership = "bwrap-pid-namespace"
-    assert process.stdout is not None and process.stderr is not None
+    assert process.stderr is not None
     stdout = _TailBuffer(tail_bytes)
     stderr = _TailBuffer(tail_bytes)
     stdout_capture = _BoundedCapture(capture_stdout_bytes) if capture_stdout_bytes is not None else None
     echo = getattr(sys.stderr, "buffer", None) if echo_stdout else None
-    readers = [
-        threading.Thread(
-            target=_drain,
-            args=(process.stdout, stdout, stdout_capture, echo, stdout_observer),
-            daemon=True,
-        ),
-        threading.Thread(target=_drain, args=(process.stderr, stderr), daemon=True),
-    ]
+    readers = [threading.Thread(target=_drain, args=(process.stderr, stderr), daemon=True)]
+    if process.stdout is not None:
+        readers.append(
+            threading.Thread(
+                target=_drain,
+                args=(process.stdout, stdout, stdout_capture, echo, stdout_observer),
+                daemon=True,
+            )
+        )
     for reader in readers:
         reader.start()
     stdin_errors: list[str] = []
@@ -591,15 +758,20 @@ def _run_managed_inner(
                 pgid = owned_pgid
                 os.killpg(pgid, signal.SIGTERM)
                 deadline = time.monotonic() + terminate_grace
-                while time.monotonic() < deadline and _group_exists(pgid):
-                    # Reap an exited group leader while waiting. An unreaped
-                    # zombie keeps killpg(..., 0) true and used to make every
-                    # cooperative SIGTERM look like a forced SIGKILL.
+                while True:
+                    # Reap an exited group leader while waiting and stop polling
+                    # once only zombies remain, so a delayed reaper cannot turn
+                    # a clean exit or cooperative SIGTERM into a forced-kill.
                     process.poll()
-                    if not _group_exists(pgid):
+                    if not _group_has_live_members(pgid):
+                        still_live = False
                         break
-                    time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-                if _group_exists(pgid):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        still_live = True
+                        break
+                    time.sleep(min(0.02, remaining))
+                if still_live:
                     os.killpg(pgid, signal.SIGKILL)
                     forced_kill = True
                     state = "forced-kill"
@@ -661,15 +833,15 @@ def _run_managed_inner(
     # every inherited pipe. Pipe draining alone cannot reveal that descendant,
     # so explicitly close the owned POSIX process group before returning.
     try:
-        quiet_descendant_exists = state == "exited" and owned_pgid is not None and _group_exists(owned_pgid)
+        quiet_descendant_exists = state == "exited" and owned_pgid is not None and _group_has_live_members(owned_pgid)
     except (KeyboardInterrupt, SystemExit):
         _abort_owned_process(process, job, owned_pgid)
         raise
     if quiet_descendant_exists:
         try:
-            os.killpg(owned_pgid, signal.SIGKILL)
-            forced_kill = True
-            state = "forced-kill"
+            if _kill_remaining_group(owned_pgid, terminate_grace, cancel_event):
+                forced_kill = True
+                state = "forced-kill"
         except ProcessLookupError:
             pass
         except (KeyboardInterrupt, SystemExit):
@@ -678,6 +850,8 @@ def _run_managed_inner(
         except BaseException as exc:
             state = "reap-failure"
             detail = f"quiet-descendant kill failed: {type(exc).__name__}: {exc}"
+        # Cancellation can arrive after the leader exits, while its group is being reaped.
+        cancelled = cancel_event is not None and cancel_event.is_set()
 
     for reader in readers:
         try:
@@ -715,6 +889,8 @@ def _run_managed_inner(
         state = "reap-failure"
         detail = (detail + "; " if detail else "") + "output pipes remained open after tree termination"
         for pipe in (process.stdout, process.stderr):
+            if pipe is None:
+                continue
             try:
                 pipe.close()
             except OSError:
@@ -741,7 +917,7 @@ def _run_managed_inner(
             raise
 
     captured_stdout, capture_overflow = stdout_capture.result() if stdout_capture is not None else (None, False)
-    if cancelled and state in ("timeout", "forced-kill", "cancelled"):
+    if cancelled and state in ("exited", "timeout", "forced-kill", "cancelled"):
         state = "cancelled"
     return ManagedProcessResult(
         state=state,
@@ -769,6 +945,7 @@ def run_managed(
     tail_bytes: int = MAX_TAIL_BYTES,
     require_pid_namespace: bool = False,
     stdin_data: bytes | None = None,
+    stdio_socket: socket.socket | None = None,
     capture_stdout_bytes: int | None = None,
     echo_stdout: bool = False,
     stdout_observer: Callable[[bytes], None] | None = None,
@@ -780,6 +957,9 @@ def run_managed(
     arrives, so a long child (the benchmark sweep) reports progress in the CI
     log instead of surfacing only its bounded tail after it finishes. Use it
     only for children whose stdout is log text.
+
+    `stdio_socket` connects the child's stdin and stdout to one caller-owned
+    POSIX socket. The supervisor still captures stderr and owns teardown.
 
     `stdout_observer` sees the same chunks without copying them anywhere, so a
     child whose stdout is *not* printable (a Claude session's evidence stream)
@@ -799,6 +979,7 @@ def run_managed(
             tail_bytes=tail_bytes,
             require_pid_namespace=require_pid_namespace,
             stdin_data=stdin_data,
+            stdio_socket=stdio_socket,
             capture_stdout_bytes=capture_stdout_bytes,
             echo_stdout=echo_stdout,
             stdout_observer=stdout_observer,

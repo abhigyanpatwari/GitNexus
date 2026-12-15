@@ -6,15 +6,13 @@
  */
 
 import { SupportedLanguages } from 'gitnexus-shared';
+import { swiftRenameProvider } from './swift/rename.js';
 import type { NodeLabel, SymbolDefinition } from 'gitnexus-shared';
-import { createClassExtractor } from '../class-extractors/generic.js';
-import { swiftClassConfig } from '../class-extractors/configs/swift.js';
+import { swiftClassExtractor } from '../class-extractors/configs/swift.js';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as swiftConfig } from '../type-extractors/swift.js';
 import { swiftExportChecker } from '../export-detection.js';
-import { createImportResolver } from '../import-resolvers/resolver-factory.js';
-import { swiftImportConfig } from '../import-resolvers/configs/swift.js';
 import { SWIFT_QUERIES } from '../tree-sitter-queries.js';
 import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
@@ -38,6 +36,9 @@ import {
   swiftArityCompatibility,
 } from './swift/index.js';
 import { preprocessSwiftConditionalDirectives } from './swift/conditional-directive-preprocess.js';
+import { collectSwiftOverloadLabels } from './swift/overload-labels.js';
+import { collectSwiftCaptureSideChannel } from './swift/name-facts.js';
+import { assertCloneable } from '../workers/clone-safety.js';
 
 /** Swift init/deinit declarations have special names and Constructor label. */
 const swiftExtractFunctionName = (
@@ -176,7 +177,16 @@ const BUILT_INS: ReadonlySet<string> = new Set([
   'NotificationCenter',
 ]);
 
+const swiftResolveContainerTypeOwner = (
+  node: SyntaxNode,
+): { readonly name: string; readonly label: NodeLabel } | null => {
+  const owner = swiftClassExtractor.extract(node);
+  return owner === null ? null : { name: owner.qualifiedName, label: owner.type };
+};
+
 export const swiftProvider = defineLanguage({
+  overloadsFreeFunctions: true,
+  rename: swiftRenameProvider,
   id: SupportedLanguages.Swift,
   extensions: ['.swift'],
   preprocessSource: preprocessSwiftConditionalDirectives,
@@ -237,7 +247,6 @@ export const swiftProvider = defineLanguage({
   treeSitterQueries: SWIFT_QUERIES,
   typeConfig: swiftConfig,
   exportChecker: swiftExportChecker,
-  importResolver: createImportResolver(swiftImportConfig),
   callExtractor: createCallExtractor(swiftCallConfig),
   fieldExtractor: createFieldExtractor(swiftFieldConfig),
   methodExtractor: createMethodExtractor({
@@ -245,7 +254,8 @@ export const swiftProvider = defineLanguage({
     extractFunctionName: swiftExtractFunctionName,
   }),
   variableExtractor: createVariableExtractor(swiftVariableConfig),
-  classExtractor: createClassExtractor(swiftClassConfig),
+  classExtractor: swiftClassExtractor,
+  resolveContainerTypeOwner: swiftResolveContainerTypeOwner,
   // ── Swift doc comments (`///`, `/** */`) → description (issue #2270) ──
   descriptionExtractor: createLeadingDocDescriptionExtractor(),
   orderSameNameTypeCandidates: orderSwiftSameNameTypeCandidates,
@@ -253,6 +263,13 @@ export const swiftProvider = defineLanguage({
   // ── Scope-based resolution hooks (RFC #909 Ring 3, issue #937). See
   //    languages/swift/ for the implementations. ──────────────────────
   emitScopeCaptures: emitSwiftScopeCaptures,
+  // Keep import-name facts and overload/access facts in the same worker/cache payload.
+  collectCaptureSideChannel: (filePath) => {
+    const facts = collectSwiftCaptureSideChannel(filePath);
+    const labels = collectSwiftOverloadLabels(filePath);
+    if (facts === undefined && labels === undefined) return undefined;
+    return assertCloneable({ ...facts, ...labels });
+  },
   cfgVisitor: createSwiftCfgVisitor(),
   interpretImport: interpretSwiftImport,
   interpretTypeBinding: interpretSwiftTypeBinding,

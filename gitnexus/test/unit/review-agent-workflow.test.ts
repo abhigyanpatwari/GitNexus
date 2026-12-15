@@ -70,7 +70,9 @@ const workflowDocument = load(workflow) as {
     string,
     {
       steps?: Array<{
+        id?: string;
         name?: string;
+        uses?: string;
         env?: Record<string, string>;
         run?: unknown;
         with?: Record<string, unknown> & { script?: unknown };
@@ -688,14 +690,20 @@ describe('gitnexus review-agent workflow security contract', () => {
     const expectedPins = [
       'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
       'actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3',
-      'actions/setup-node@820762786026740c76f36085b0efc47a31fe5020',
-      'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a',
-      'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c',
-      'anthropics/claude-code-action/base-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea',
+      'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',
+      'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+      'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
     ];
 
     for (const pin of expectedPins) {
       expect(workflow).toContain(pin);
+    }
+
+    const expectedClaudeAction =
+      'anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412';
+    for (const id of ['claude', 'claude-repair']) {
+      const step = workflowDocument.jobs?.analyze?.steps?.find((candidate) => candidate.id === id);
+      expect(step?.uses, id).toBe(expectedClaudeAction);
     }
 
     const uses = [...workflow.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map((match) => match[1]);
@@ -1442,8 +1450,8 @@ describe('gitnexus review-agent workflow security contract', () => {
     expect(analyze).toContain('fs.closeSync(descriptor)');
     expect(analyze).toContain('Buffer.byteLength');
     expect(analyze).toContain('60_000');
-    expect(analyze).toContain('actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a');
-    expect(publish).toContain('actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c');
+    expect(analyze).toContain('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9');
+    expect(publish).toContain('actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333');
     expect(analyze).toContain('name=gitnexus-review-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}');
     expect(analyze).toContain('artifact_name: ${{ steps.artifact.outputs.name }}');
     expect(analyze).toContain('name: ${{ steps.artifact.outputs.name }}');
@@ -2142,6 +2150,12 @@ describe('gitnexus review-agent workflow security contract', () => {
         { mode: 0o755 },
       );
       writeFileSync(path.join(dir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      // The helper wraps each attempt in `timeout`, which macOS does not ship, so
+      // without a stub the loop fails at 127 before the stub npm ever runs and the
+      // retry behaviour this test exists to check is never exercised.
+      writeFileSync(path.join(dir, 'timeout'), '#!/usr/bin/env bash\nshift\nexec "$@"\n', {
+        mode: 0o755,
+      });
       const result = spawnSync('bash', [script, 'test runtime', dir, path.join(dir, '.npmrc')], {
         encoding: 'utf8',
         env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` },
@@ -2178,6 +2192,32 @@ describe('gitnexus review-agent workflow security contract', () => {
     expect(helper).toContain('timeout "${attempt_timeout}" npm ci');
     expect(helper).toContain('NPM_CI_ATTEMPT_TIMEOUT_SECONDS:-600');
     expect(helper).toContain('set -euo pipefail');
+  });
+
+  it('reports the failing attempt exit code, so a timeout reads as a timeout', () => {
+    // `status=$?` read after the `if … fi` around the install would always be 0.
+    const helper = path.resolve(__dirname, '../../../.github/scripts/npm-ci-retry.sh');
+    const stderrFor = (exitCode: number) => {
+      const bin = mkdtempSync(path.join(tmpdir(), 'npm-ci-retry-status-'));
+      writeFileSync(path.join(bin, 'timeout'), `#!/usr/bin/env bash\nexit ${exitCode}\n`, {
+        mode: 0o755,
+      });
+      writeFileSync(path.join(bin, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      const run = spawnSync('bash', [helper, 'test runtime', bin, path.join(bin, '.npmrc')], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+      });
+      rmSync(bin, { recursive: true, force: true });
+      expect(run.status).toBe(1);
+      return run.stderr;
+    };
+
+    const rejected = stderrFor(7);
+    expect(rejected).toContain('failed (exit 7); retrying (1/3)');
+    expect(rejected).toContain('failed after 3 attempts (last exit 7)');
+    const timedOut = stderrFor(124);
+    expect(timedOut).toContain('exceeded 600s; retrying (1/3)');
+    expect(timedOut).toContain('failed after 3 attempts (last exit 124)');
   });
 
   it('rejects a context result whose filePath is not a string', () => {

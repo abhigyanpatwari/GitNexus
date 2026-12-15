@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,7 @@ import {
   buildCommunityProjection,
   buildIcebugWorkerSource,
   processCommunities,
+  stableCommunityIds,
   resolveCommunityDetectionEngine,
 } from '../../src/core/ingestion/community-processor.js';
 
@@ -40,6 +42,89 @@ function makeRel(
 ): GraphRelationship {
   return { id, sourceId, targetId, type, confidence: 1.0, reason: '' };
 }
+
+describe('stable community identity', () => {
+  it('uses the smallest member regardless of partition numbering or member order', () => {
+    const before = stableCommunityIds({ 'fn:b': 0, 'fn:a': 0, 'fn:c': 1, 'fn:d': 1 });
+    const after = stableCommunityIds({ 'fn:d': 7, 'fn:c': 7, 'fn:a': 9, 'fn:b': 9 });
+    expect(before.get(0)).toBe(after.get(9));
+    expect(before.get(1)).toBe(after.get(7));
+    expect(before.get(0)).toBe('comm_7efbeac6286b');
+    expect(before.get(0)).not.toBe(before.get(1));
+    expect(stableCommunityIds({}).size).toBe(0);
+  });
+
+  it('keeps identity when a non-minimal member is added but changes it when the anchor leaves', () => {
+    const before = stableCommunityIds({ 'fn:a': 0, 'fn:b': 0 }).get(0);
+    expect(stableCommunityIds({ 'fn:z': 5, 'fn:b': 5, 'fn:a': 5 }).get(5)).toBe(before);
+    expect(stableCommunityIds({ 'fn:b': 5, 'fn:z': 5 }).get(5)).not.toBe(before);
+  });
+
+  it('assigns collision suffixes in anchor order instead of partition order', () => {
+    const spy = vi.spyOn(crypto.Hash.prototype, 'digest').mockReturnValue('0'.repeat(40));
+    try {
+      const before = stableCommunityIds({ 'fn:z': 0, 'fn:a': 1, 'fn:m': 2 });
+      const after = stableCommunityIds({ 'fn:m': 7, 'fn:z': 8, 'fn:a': 9 });
+      expect([...before.values()]).toEqual([
+        'comm_000000000000',
+        'comm_000000000000_2',
+        'comm_000000000000_3',
+      ]);
+      expect(before.get(0)).toBe(after.get(8));
+      expect(before.get(1)).toBe(after.get(9));
+      expect(before.get(2)).toBe(after.get(7));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  const disconnectedFlows = (groups: string[], genericLabels = false) => {
+    const graph = createKnowledgeGraph();
+    for (const group of groups) {
+      for (let i = 0; i < 3; i++) {
+        graph.addNode(
+          makeNode(
+            `fn:${group}${i}`,
+            `${group}${i}`,
+            'Function',
+            genericLabels ? 'src/flow.ts' : `src/${group}/flow.ts`,
+          ),
+        );
+      }
+      for (let i = 0; i < 2; i++) {
+        graph.addRelationship(makeRel(`${group}${i}`, `fn:${group}${i}`, `fn:${group}${i + 1}`));
+      }
+    }
+    return graph;
+  };
+
+  it('preserves existing communities and memberships when an unrelated flow is added or removed', async () => {
+    const before = await processCommunities(disconnectedFlows(['b', 'c']));
+    const after = await processCommunities(disconnectedFlows(['a', 'b', 'c']));
+    expect(before.communities).toHaveLength(2);
+    expect(after.communities).toHaveLength(3);
+    const existingMembers = new Set(before.memberships.map(({ nodeId }) => nodeId));
+    expect(after.memberships.filter(({ nodeId }) => existingMembers.has(nodeId))).toEqual(
+      before.memberships,
+    );
+    expect(after.rawMemberships?.filter(({ nodeId }) => existingMembers.has(nodeId))).toEqual(
+      before.rawMemberships,
+    );
+    expect(after.communities.filter(({ label }) => label !== 'A')).toEqual(before.communities);
+  });
+
+  it('preserves generic labels when an unrelated partition is added', async () => {
+    const before = await processCommunities(disconnectedFlows(['b', 'c'], true));
+    const after = await processCommunities(disconnectedFlows(['a', 'b', 'c'], true));
+    const communityFor = (result: typeof before, nodeId: string) => {
+      const id = result.memberships.find((member) => member.nodeId === nodeId)?.communityId;
+      return result.communities.find((community) => community.id === id);
+    };
+    expect(communityFor(before, 'fn:b0')?.label).toMatch(/^Cluster_/);
+    expect(communityFor(after, 'fn:b0')).toEqual(communityFor(before, 'fn:b0'));
+    expect(communityFor(after, 'fn:c0')).toEqual(communityFor(before, 'fn:c0'));
+  });
+});
 
 describe('community-processor', () => {
   describe('COMMUNITY_COLORS', () => {
@@ -259,6 +344,111 @@ describe('community-processor', () => {
       }
     });
 
+    it.each([
+      ['spawns both community workers plainly before any parser worker', false],
+      ['starts both community workers through the heap lease after a parser worker', true],
+    ])('%s', async (_label, parserWorkerStarted) => {
+      const execArgv = process.execArgv;
+      const nodeOptions = process.env.NODE_OPTIONS;
+      process.execArgv = ['--max-old-space-size=3000'];
+      process.env.NODE_OPTIONS = '--max-semi-space-size=64';
+      const limits: Record<string, unknown> = {};
+      // V8 flags are process-wide: record the lease's writes instead of applying them.
+      const flagWrites: string[] = [];
+      const writesAtSpawn: Record<string, string[]> = {};
+      vi.resetModules();
+      vi.doMock('node:v8', async () => {
+        const actual = await vi.importActual<typeof import('node:v8')>('node:v8');
+        const mocked = {
+          ...actual,
+          setFlagsFromString: (flags: string) => void flagWrites.push(flags),
+          // The main heap those flags give: old space plus three 64 MiB semi-spaces.
+          getHeapStatistics: () => ({
+            ...actual.getHeapStatistics(),
+            heap_size_limit: (3000 + 3 * 64) * 1024 * 1024,
+          }),
+        };
+        return { ...mocked, default: mocked };
+      });
+      vi.doMock('node:worker_threads', () => {
+        class MockWorker extends EventEmitter {
+          constructor(
+            _source?: string,
+            options?: { workerData?: { graphologyPath?: string }; resourceLimits?: unknown },
+          ) {
+            super();
+            const graphology = Boolean(options?.workerData?.graphologyPath);
+            limits[graphology ? 'graphology' : 'icebug'] = options?.resourceLimits;
+            writesAtSpawn[graphology ? 'graphology' : 'icebug'] = [...flagWrites];
+            queueMicrotask(() => {
+              if (graphology) {
+                this.emit('message', {
+                  ok: true,
+                  communities: { 'fn:a': 0, 'fn:b': 0 },
+                  count: 1,
+                  modularity: 0,
+                });
+                return;
+              }
+              this.emit('message', { ok: true, partition: [0, 0], modularity: Number.NaN });
+            });
+          }
+
+          terminate(): Promise<number> {
+            return Promise.resolve(0);
+          }
+
+          unref(): void {}
+        }
+
+        return { Worker: MockWorker };
+      });
+
+      try {
+        if (parserWorkerStarted) {
+          // A parser worker has already started under the cleared flags.
+          const { spawnWithOwnHeapLimit } =
+            await import('../../src/core/ingestion/workers/worker-heap-limit.js');
+          spawnWithOwnHeapLimit(() => new EventEmitter() as unknown as Worker).emit('online');
+          flagWrites.length = 0;
+        }
+        const { processCommunities: processCommunitiesWithMockWorker } =
+          await import('../../src/core/ingestion/community-processor.js');
+        const graph = createKnowledgeGraph();
+        graph.addNode(makeNode('fn:a', 'a', 'Function', '/src/group/a.ts'));
+        graph.addNode(makeNode('fn:b', 'b', 'Function', '/src/group/b.ts'));
+        graph.addRelationship(makeRel('rel:ab', 'fn:a', 'fn:b'));
+
+        await processCommunitiesWithMockWorker(graph, undefined, { engine: 'icebug' });
+
+        if (!parserWorkerStarted) {
+          // As before the lease: the inherited flags give these workers their heap.
+          expect(limits).toEqual({ icebug: undefined, graphology: undefined });
+          expect(writesAtSpawn).toEqual({ icebug: [], graphology: [] });
+          expect(flagWrites).toEqual([]);
+          return;
+        }
+        // Old space and three semi-spaces keep these workers' heaps where the
+        // flags put them, although each starts with the flags cleared.
+        const inherited = { maxOldGenerationSizeMb: 3000, maxYoungGenerationSizeMb: 192 };
+        expect(limits).toEqual({ icebug: inherited, graphology: inherited });
+        const cleared = ['--max-old-space-size=0', '--max-semi-space-size=0'];
+        const restored = ['--max-old-space-size=3000', '--max-semi-space-size=64'];
+        expect(writesAtSpawn).toEqual({
+          icebug: cleared,
+          graphology: [...cleared, ...restored, ...cleared],
+        });
+        expect(flagWrites).toEqual([...cleared, ...restored, ...cleared, ...restored]);
+      } finally {
+        process.execArgv = execArgv;
+        if (nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+        else process.env.NODE_OPTIONS = nodeOptions;
+        vi.doUnmock('node:worker_threads');
+        vi.doUnmock('node:v8');
+        vi.resetModules();
+      }
+    });
+
     it.each(['icebug', 'auto'] as const)(
       'preserves both fallback reasons when %s fails and Graphology times out',
       async (engine) => {
@@ -306,8 +496,8 @@ describe('community-processor', () => {
             nodesProcessed: 2,
           });
           expect(result.memberships).toEqual([
-            { nodeId: 'fn:a', communityId: 'comm_0' },
-            { nodeId: 'fn:b', communityId: 'comm_0' },
+            { nodeId: 'fn:a', communityId: 'comm_7efbeac6286b' },
+            { nodeId: 'fn:b', communityId: 'comm_7efbeac6286b' },
           ]);
         } finally {
           vi.useRealTimers();
@@ -611,8 +801,8 @@ describe('community membership integrity', () => {
     expect(result.communities).toEqual([]);
     expect(result.memberships).toEqual([]);
     expect(result.rawMemberships).toEqual([
-      { nodeId: 'fn:a', communityId: 'comm_0' },
-      { nodeId: 'fn:b', communityId: 'comm_1' },
+      { nodeId: 'fn:a', communityId: 'comm_7efbeac6286b' },
+      { nodeId: 'fn:b', communityId: 'comm_6f8deabedc1a' },
     ]);
     expect(result.stats).toMatchObject({ totalCommunities: 2, nodesProcessed: 2 });
   });

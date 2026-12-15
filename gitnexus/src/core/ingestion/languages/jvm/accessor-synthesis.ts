@@ -6,6 +6,7 @@
  */
 import type Parser from 'tree-sitter';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import { toZeroBasedLine } from '../../utils/line-base.js';
 
 export type SyntheticVisibility = 'public' | 'protected' | 'private' | 'package';
@@ -260,7 +261,7 @@ function emitPlannedAccessors(args: {
       sourceId: args.ownerId,
       targetId: nodeId,
       type: 'HAS_METHOD',
-      confidence: 1.0,
+      confidence: EdgeConfidence.memberOwnership,
       reason: acc.kind === 'getter' ? `${args.synthetic}-getter` : `${args.synthetic}-setter`,
     });
   }
@@ -286,9 +287,9 @@ function capturesForPlannedAccessors(owners: readonly PlannedJvmAccessorOwner[])
       const identity = `${qualifiedName}#${arity}`;
       if (emitted.has(identity)) continue;
       emitted.add(identity);
-      captures.push({
-        '@scope.function': accessorCapture('@scope.function', acc, acc.name),
-      });
+      // Generated accessors have no lexical body. A getter and setter share
+      // the field anchor; function scopes there would nest and hide their
+      // bindings inside each other instead of exposing them on the class.
       captures.push({
         '@declaration.method': accessorCapture('@declaration.method', acc, acc.name),
         '@declaration.name': accessorCapture('@declaration.name', acc, acc.name),

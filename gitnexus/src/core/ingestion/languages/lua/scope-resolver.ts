@@ -11,7 +11,7 @@
  * Reference: `languages/cobol/scope-resolver.ts` (minimal) + `languages/go/`.
  */
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   populateClassOwnedMembers,
   resolveInheritanceBaseInScope,
@@ -21,12 +21,7 @@ import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-l
 import { tryEmitEdge } from '../../scope-resolution/graph-bridge/edges.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import {
-  buildSuffixIndex,
-  LUA_EXTENSIONS,
-  suffixResolve,
-  type SuffixIndex,
-} from '../../import-resolvers/utils.js';
+import { buildSuffixIndex, type SuffixIndex } from '../../utils/suffix-index.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { luaProvider } from '../lua.js';
@@ -38,11 +33,11 @@ import {
   type LuaCallableAlias,
 } from './capture-side-channel.js';
 
+const LUA_EXTENSIONS = ['.lua', '/init.lua'] as const;
+
 // Cache the suffix index across calls within one analyze run — `allFilePaths`
 // is the same ReadonlySet for every Lua import in the run, so keying on its
-// reference avoids rebuilding a 500-entry index per require(). Must use the
-// index path: the linear-scan fallback in suffixResolve prepends `/` to the
-// suffix, which fails to match root-level files like `middleclass.lua`.
+// reference avoids rebuilding a 500-entry index per require().
 let _cachedSet: ReadonlySet<string> | null = null;
 let _cachedIndex: SuffixIndex | null = null;
 
@@ -110,9 +105,9 @@ function resolveLuaNamespaceMember(
     const scope = scopes.scopeTree.getScope(current);
     if (scope === undefined) return undefined;
     if (scope.kind === 'Module') {
-      const imports = (scopes.imports.get(current) ?? []).filter(
-        (edge) => edge.localName === receiverText && edge.targetFile !== null,
-      );
+      const imports = scopes.imports
+        .edgesAt(current)
+        .filter((edge) => edge.localName === receiverText && edge.targetFile !== null);
       if (imports.length !== 1) return imports.length > 1 ? 'ambiguous' : undefined;
       const targetFile = imports[0]?.targetFile;
       const target = parsedFiles.find((file) => file.filePath === targetFile);
@@ -184,9 +179,9 @@ function resolveLuaCallableAlias(
       return undefined;
 
     const [receiver, member] = parts;
-    const imports = (scopes.imports.get(currentParsed.moduleScope) ?? []).filter(
-      (edge) => edge.localName === receiver && edge.targetFile !== null,
-    );
+    const imports = scopes.imports
+      .edgesAt(currentParsed.moduleScope)
+      .filter((edge) => edge.localName === receiver && edge.targetFile !== null);
     if (imports.length > 1) return 'ambiguous';
     const importedTarget = imports[0]?.targetFile;
     const targetFile =
@@ -229,7 +224,18 @@ function emitLuaCallableAliasEdges(
       const target = resolveLuaCallableAlias(parsed, site.name, scopes, parsedFilesByPath);
       if (target === undefined || target === 'ambiguous') continue;
 
-      if (tryEmitEdge(graph, scopes, nodeLookup, site, target, 'lua-callable-alias', seen, 0.85)) {
+      if (
+        tryEmitEdge(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          target,
+          'lua-callable-alias',
+          seen,
+          EdgeConfidence.resolvedReference,
+        )
+      ) {
         emitted++;
       }
       handledSites.add(siteKey);
@@ -254,8 +260,11 @@ const luaScopeResolver: ScopeResolver = {
   },
 
   // require("a.b.c") → module path a/b/c (+ Lua extensions: .lua / /init.lua).
-  // targetRaw arrives quote-stripped (interpretLuaImport); Lua's module
-  // separator is `.`, so split on it before joining to a path.
+  // targetRaw arrives decoded (interpretLuaImport); Lua's module separator is
+  // `.`, so split on it before joining to a path. Match the full module path as
+  // a segment-aligned suffix (supporting package.path roots such as `src/?.lua`
+  // or `lib/?.lua`) without dropping leading segments, so external imports like
+  // `external.ghost` never falsely bind to an unrelated `vendor/ghost.lua`.
   resolveImportTarget: (targetRaw, _fromFile, allFilePaths) => {
     const parts = targetRaw
       .replace(/^["']|["']$/g, '')
@@ -267,10 +276,15 @@ const luaScopeResolver: ScopeResolver = {
       _cachedIndex = buildSuffixIndex(list, list);
       _cachedSet = allFilePaths;
     }
-    // Once the suffix index exists, suffixResolve only consults the index;
-    // passing a spread copy here would still traverse the entire workspace on
-    // every require() despite the cache (#2909 contract).
-    return suffixResolve(parts, [], [], _cachedIndex ?? undefined, LUA_EXTENSIONS);
+    const index = _cachedIndex;
+    if (index === null) return null;
+    const modulePath = parts.join('/');
+    for (const ext of LUA_EXTENSIONS) {
+      const suffixWithExt = modulePath + ext;
+      const result = index.get(suffixWithExt) || index.getInsensitive(suffixWithExt);
+      if (result) return result;
+    }
+    return null;
   },
 
   // Lua: default local-first-then-imports merge (no language-specific precedence).

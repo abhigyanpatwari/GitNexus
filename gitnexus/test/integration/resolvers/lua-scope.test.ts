@@ -69,13 +69,26 @@ describe('Lua scope resolver import extensions', () => {
     expect(luaScopeResolver.resolveImportTarget('foo', 'main.lua', files)).toBe('foo.lua');
   });
 
-  it('unwraps quoted and long-bracket require sources', () => {
-    const sources = ['"lib.util"', "'lib.util'", '[[lib.util]]', '[=[lib.util]=]'];
+  it('unwraps quoted, escaped, and long-bracket require sources', () => {
+    const sources = [
+      '"lib.util"',
+      "'lib.util'",
+      '[[lib.util]]',
+      '[=[lib.util]=]',
+      '[[\nlib.util]]',
+      '[[\r\nlib.util]]',
+      '[=[\nlib.util]=]',
+      '"lib\\u{2e}util"',
+      '"lib\\x2eutil"',
+      '"lib\\046util"',
+      '"lib.\\z\n  util"',
+    ];
     for (const source of sources) {
       expect(
         interpretLuaImport({
           '@import.source': { text: source },
         } as never),
+        source,
       ).toEqual({ kind: 'wildcard', targetRaw: 'lib.util' });
     }
   });
@@ -102,10 +115,25 @@ describe('Lua scope resolver require syntax and positional bindings', () => {
   it('pairs multi-assignment requires by position without cross-binding', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-multi-require-'));
     try {
+      const mainSource =
+        'local a, b = require("x"), require("y")\nfunction run()\n  a.from_x()\n  b.from_y()\nend\n';
+      const captures = emitLuaScopeCaptures(mainSource, 'main.lua').filter(
+        (capture) => capture['@import.source'] !== undefined,
+      );
+      expect(
+        captures.map((capture) => [
+          capture['@import.localName']?.text,
+          capture['@import.source']?.text,
+        ]),
+      ).toEqual([
+        ['a', '"x"'],
+        ['b', '"y"'],
+      ]);
+
       writeFixtureRepo(tmpDir, {
-        'x.lua': 'return {}\n',
-        'y.lua': 'return {}\n',
-        'main.lua': 'local a, b = require("x"), require("y")\n',
+        'x.lua': 'local M = {}\nfunction M.from_x() end\nreturn M\n',
+        'y.lua': 'local M = {}\nfunction M.from_y() end\nreturn M\n',
+        'main.lua': mainSource,
       });
       const result = await runPipelineFromRepo(tmpDir, () => {});
       const imports = getRelationships(result, 'IMPORTS').filter((e) =>
@@ -113,6 +141,20 @@ describe('Lua scope resolver require syntax and positional bindings', () => {
       );
       expect(imports.map((e) => e.targetFilePath).sort()).toEqual(['x.lua', 'y.lua']);
       expect(imports).toHaveLength(2);
+
+      const calls = getRelationships(result, 'CALLS').filter((e) =>
+        e.sourceFilePath?.endsWith('main.lua'),
+      );
+      expect(
+        calls.some(
+          (e) => e.source === 'run' && e.target === 'from_x' && e.targetFilePath?.endsWith('x.lua'),
+        ),
+      ).toBe(true);
+      expect(
+        calls.some(
+          (e) => e.source === 'run' && e.target === 'from_y' && e.targetFilePath?.endsWith('y.lua'),
+        ),
+      ).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

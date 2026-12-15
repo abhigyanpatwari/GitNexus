@@ -7,11 +7,17 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { ScopeId } from 'gitnexus-shared';
+import type { ScopeId, TypeRef } from 'gitnexus-shared';
+import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
+import { reconcileOwnership } from '../../../src/core/ingestion/scope-resolution/pipeline/reconcile-ownership.js';
 import { typescriptScopeResolver } from '../../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import { csharpScopeResolver } from '../../../src/core/ingestion/languages/csharp/scope-resolver.js';
-import { foldReceiverChain } from '../../../src/core/ingestion/scope-resolution/passes/compound-receiver.js';
+import {
+  foldReceiverChain,
+  resolveCompoundReceiverClass,
+} from '../../../src/core/ingestion/scope-resolution/passes/compound-receiver.js';
 import { decodeReceiverChain } from '../../../src/core/ingestion/utils/receiver-chain-codec.js';
+import { IndexOperandCheck } from '../../../src/core/ingestion/scope-resolution/passes/index-access.js';
 import { buildScopeModel, type ScopeModelFixture } from '../../helpers/scope-model.js';
 
 const SOURCE = `export class Address {
@@ -99,15 +105,18 @@ const ctx: FoldContext = { fixture: tsFixture, inScope: tsFixture.moduleScope };
  * what makes these tests measure the same fold `emitReceiverBoundCalls` runs.
  *
  * `overrides` replaces individual flags — used to exercise the OFF branch of
- * `hoistTypeBindingsToModule` (which six wired languages: c, cobol, dart,
- * python, ruby, swift, actually run) and the no-`elementTypeOf` branch (which
+ * `hoistTypeBindingsToModule` (which c, cobol, python and ruby actually run)
+ * and the no-`elementTypeOf` branch (which
  * twelve of the fourteen do).
  */
 function foldIn(ctx: FoldContext, encoded: string, overrides: FoldOptions = {}) {
   const decoded = decodeReceiverChain(encoded);
   expect(decoded).toBeDefined();
+  const model = createSemanticModel();
+  reconcileOwnership([ctx.fixture.parsed], model);
   return foldReceiverChain(decoded!, ctx.inScope, ctx.fixture.scopes, ctx.fixture.index, {
     fieldFallback: false,
+    lookupOwnedMethods: (owner, name) => model.methods.lookupAllByOwner(owner, name),
     hoistTypeBindingsToModule: true,
     elementTypeOf: ctx.fixture.resolver.elementTypeOf,
     ...overrides,
@@ -115,6 +124,83 @@ function foldIn(ctx: FoldContext, encoded: string, overrides: FoldOptions = {}) 
 }
 
 const fold = (encoded: string) => foldIn(ctx, encoded);
+
+describe('declaration-anchored receiver owners', () => {
+  it('reuses hits and misses across sites and reports generic spelling on each hit', () => {
+    const fixture = buildScopeModel(
+      typescriptScopeResolver,
+      `class Box<T> {}
+declare const box: Box<string>;
+declare const missing: Missing;
+box; missing;
+box; missing;
+box;`,
+      'owners.ts',
+    );
+    const seen: string[] = [];
+    const reports: [string, string][] = [];
+    const options: FoldOptions = {
+      declaredReceiverOwners: new WeakMap(),
+      qualifiedTypeLookupSpelling: (type) => {
+        seen.push(type.rawName);
+        return undefined;
+      },
+      recordReceiverType: (spelling, id) => reports.push([spelling, id]),
+    };
+    const resolve = (name: string, line: number, extra?: FoldOptions) =>
+      resolveCompoundReceiverClass(name, fixture.moduleScope, fixture.scopes, fixture.index, {
+        ...options,
+        lookupPosition: { startLine: line, startCol: 0 },
+        ...extra,
+      });
+    const owner = resolve('box', 4);
+    expect(owner?.qualifiedName).toBe('Box');
+    expect(resolve('box', 5)).toBe(owner);
+    expect(resolve('missing', 4)).toBeUndefined();
+    expect(resolve('missing', 5)).toBeUndefined();
+    expect(seen).toEqual(['Box<string>', 'Missing']);
+    expect(reports).toEqual([
+      ['Box<string>', owner!.nodeId],
+      ['Box<string>', owner!.nodeId],
+    ]);
+
+    // A caller that records whether lookup needed a name fallback must
+    // observe the lookup even when this declaration already has a cached owner.
+    expect(resolve('box', 6, { onNameFallback: () => {} })).toBe(owner);
+    expect(seen).toEqual(['Box<string>', 'Missing', 'Box<string>']);
+  });
+
+  it('keeps same-spelled classes anchored to their separate declarations', () => {
+    const fixture = buildScopeModel(
+      typescriptScopeResolver,
+      `class Owner { work() {} }
+declare const outer: Owner;
+outer.work();
+function innerCall() {
+  class Owner { work() {} }
+  const inner: Owner = new Owner();
+  inner.work();
+}`,
+      'local-owners.ts',
+    );
+    const declaredReceiverOwners: FoldOptions['declaredReceiverOwners'] = new WeakMap();
+    const ownerIds = fixture.sites
+      .filter((site) => site.kind === 'call' && site.name === 'work')
+      .map(
+        (site) =>
+          resolveCompoundReceiverClass(
+            site.explicitReceiver!.name,
+            site.inScope,
+            fixture.scopes,
+            fixture.index,
+            { declaredReceiverOwners, lookupPosition: site.atRange },
+          )?.nodeId,
+      );
+    const definitions = fixture.parsed.localDefs.filter((def) => def.type === 'Class');
+    expect(definitions).toHaveLength(2);
+    expect(ownerIds).toEqual(definitions.map((def) => def.nodeId));
+  });
+});
 
 describe('foldReceiverChain', () => {
   it('types a single call step through the method return type', () => {
@@ -173,6 +259,23 @@ describe('foldReceiverChain', () => {
     });
     expect(foldIn(ctx, '2|svc|cgetUser', { hoistTypeBindingsToModule: false })).toBeUndefined();
   });
+
+  // `hoistedTypeBindingsRequireOwner` joins a hoisted binding to the member that
+  // declared it. `Service` declares `getUser`, so that binding joins. `inherited`
+  // is declared by `Base`, and this unit fixture builds no MRO, so the only way
+  // `Service` ever reached it was the name-keyed walk — which the toggle refuses
+  // and the default keeps (the pipeline reaches `Base` through the MRO instead).
+  it.each([
+    { chain: '2|svc|cgetUser', requireOwner: true, expected: 'User' },
+    { chain: '2|svc|cinherited', requireOwner: true, expected: undefined },
+    { chain: '2|svc|cinherited', requireOwner: false, expected: 'User' },
+  ])(
+    'folds $chain to $expected when hoistedTypeBindingsRequireOwner is $requireOwner',
+    ({ chain, requireOwner, expected }) => {
+      const folded = foldIn(ctx, chain, { hoistedTypeBindingsRequireOwner: requireOwner });
+      expect(folded?.qualifiedName).toEqual(expected);
+    },
+  );
 });
 
 /**
@@ -181,33 +284,73 @@ describe('foldReceiverChain', () => {
  * `repos: User[]` and `grid: Grid`, so identity could not tell an element from
  * the thing that holds it.
  */
+it('preserves the selected member only on the final repeated subscript in a compound fold', () => {
+  const receiverChain = '3|nested|iln:p:0|iln:p:0';
+  const check = IndexOperandCheck.forChain(decodeReceiverChain(receiverChain), 'save');
+  const seen: (string | undefined)[] = [];
+  const result = resolveCompoundReceiverClass(
+    'nested[0][0]',
+    ctx.inScope,
+    tsFixture.scopes,
+    tsFixture.index,
+    {
+      receiverChain,
+      indexOperandCheck: check,
+      validatingIndexOperands: true,
+      elementTypeOf: (spelling, route) => {
+        if (route.kind === 'index') seen.push(route.selectedMember);
+        return typescriptScopeResolver.indexValidationElementType?.(spelling, route);
+      },
+    },
+  );
+  expect(result?.qualifiedName).toBe('User');
+  expect(seen).toEqual([undefined, 'save']);
+});
+
 describe('foldReceiverChain — index step', () => {
+  it('only falls back to a known textual receiver when the chain is incomplete', () => {
+    // The text alone names a valid receiver. A rejected step must veto that guess.
+    const resolve = (receiverChain: string) =>
+      resolveCompoundReceiverClass('svc', ctx.inScope, tsFixture.scopes, tsFixture.index, {
+        receiverChain,
+      });
+    expect(resolve('3|missing|i')?.qualifiedName).toBe('Service');
+    expect(resolve('3|repos|ix')).toBeUndefined();
+    expect(resolve('3|nested|ix|ix')).toBeUndefined();
+  });
+
+  it.each(['3|repos|ix', '3|nested|ix|ix'])('vetoes rejected-only operands in %s', (encoded) => {
+    const check = IndexOperandCheck.forChain(decodeReceiverChain(encoded));
+    expect(check?.rejected).toBe(true);
+    expect(check?.blocksMemberLookup).toBe(true);
+  });
+
   it('declines a subscript on a non-container class whose member name collides with the element type', () => {
     // `Grid` declares `[i: number]: Item` AND its own `run`. Identity kept the
     // fold on `Grid`, so `grid[0].run()` emitted `Grid.run`; the element's owner
     // is `Item`. The element type of a TypeScript index signature is not
     // recorded anywhere the fold can read, so declining is the only sound
     // answer — and it must never be the container.
-    expect(fold('2|grid|i')).toBeUndefined();
+    expect(fold('3|grid|i')).toBeUndefined();
   });
 
   it('declines a subscript on a class that is not subscriptable at all', () => {
     // `plain: Plain` reduces to nothing — `Plain` IS the written spelling — so
     // there is no container evidence and `plain[0]` types to nothing. Identity
     // answered `Plain`, which then owned every member looked up after it.
-    expect(fold('2|plain|i')).toBeUndefined();
+    expect(fold('3|plain|i')).toBeUndefined();
   });
 
   it('resolves a genuine container whose spelling capture already reduced away', () => {
     // `repos: User[]` binds to the bare `User`; only `declaredSpelling` still
     // says `User[]`. This is the shape the feature exists for.
-    expect(fold('2|repos|i')).toMatchObject({ qualifiedName: 'User', type: 'Class' });
+    expect(fold('3|repos|i')).toMatchObject({ qualifiedName: 'User', type: 'Class' });
   });
 
   it('resolves a container spelling capture left intact', () => {
     // A multi-arg generic survives TypeScript's capture-time normalization, so
     // `rawName` IS the container here and the hook unwraps it to the value type.
-    expect(fold('2|byId|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
+    expect(fold('3|byId|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
   });
 
   it('declines a nested container: ONE subscript leaves a container, not an element', () => {
@@ -215,26 +358,26 @@ describe('foldReceiverChain — index step', () => {
     // produces — the strip loop runs to a fixed point. So one index step leaves
     // `User[]`, and `nested[0].map(...)` is `Array.map`, never `User.map`.
     // Identity answered `User` and handed the next member to the wrong owner.
-    expect(fold('2|nested|i')).toBeUndefined();
+    expect(fold('3|nested|i')).toBeUndefined();
   });
 
   it('declines when the language answers no index route at all', () => {
     // Twelve of the fourteen wired languages leave `elementTypeOf` undefined.
     // They used to get identity — every index step in every one of them folded
     // onto the container. Answering the route is now the price of index folding.
-    expect(foldIn(ctx, '2|repos|i', { elementTypeOf: undefined })).toBeUndefined();
+    expect(foldIn(ctx, '3|repos|i', { elementTypeOf: undefined })).toBeUndefined();
   });
 
   it('declines when the hook names an element that binds to no class', () => {
     expect(
-      foldIn(ctx, '2|repos|i', { elementTypeOf: () => 'NoSuchClassAnywhere' }),
+      foldIn(ctx, '3|repos|i', { elementTypeOf: () => 'NoSuchClassAnywhere' }),
     ).toBeUndefined();
   });
 
   it('declines an index step on a position that carries no declared type', () => {
     // A static class-name base (`Service`) resolves to a def with NO type
     // binding behind it, so there is no spelling to hand the hook.
-    expect(fold('2|Service|i')).toBeUndefined();
+    expect(fold('3|Service|i')).toBeUndefined();
   });
 
   it('unwraps a container returned by a method, through the hoisted binding', () => {
@@ -242,7 +385,7 @@ describe('foldReceiverChain — index step', () => {
     // the spelling remembers `Item[]`. TypeScript hoists it out of the class
     // body, so this also pins that `typeOfMemberOnClass` carries the spelling
     // along the hoisted branch.
-    expect(fold('2|svc|cgetItems|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
+    expect(fold('3|svc|cgetItems|i')).toMatchObject({ qualifiedName: 'Item', type: 'Class' });
   });
 
   it('treats await as identity, and does not require container evidence for it', () => {
@@ -263,8 +406,8 @@ describe('foldReceiverChain — index step', () => {
 describe('foldReceiverChain — a member whose declared type names no class', () => {
   it('unwraps it identically whether the binding is reached by base lookup or by the hoisted walk', () => {
     // `Map<string, Item>` names no workspace class on either route.
-    expect(fold('2|byId|i')).toMatchObject({ qualifiedName: 'Item' });
-    expect(fold('2|svc|cgetMap|i')).toMatchObject({ qualifiedName: 'Item' });
+    expect(fold('3|byId|i')).toMatchObject({ qualifiedName: 'Item' });
+    expect(fold('3|svc|cgetMap|i')).toMatchObject({ qualifiedName: 'Item' });
   });
 
   it('still yields nothing when the chain ENDS on a type that named no class', () => {
@@ -272,6 +415,70 @@ describe('foldReceiverChain — a member whose declared type names no class', ()
     // the position never had — only an unwrapping step may advance from here.
     expect(fold('2|svc|cgetMap')).toBeUndefined();
     expect(fold('2|svc|cgetMap|fnoSuchField')).toBeUndefined();
+  });
+});
+
+/**
+ * A dotted element spelling (`Outer.Inner[]` → `Outer.Inner`) is a qualified
+ * type written where the container was declared. It goes through the
+ * provider's `qualifiedTypeLookupSpelling`, as a declared type of that spelling
+ * does: a refusal is final, and without the hook nothing changes.
+ */
+describe('foldReceiverChain — dotted element spellings', () => {
+  const dottedElement: FoldOptions['elementTypeOf'] = (_container, via) =>
+    via.kind === 'index' ? 'ns.Item' : undefined;
+  /** A hook answering only the written spellings in `answers`, recording every ask. */
+  const hookOf = (answers: ReadonlyMap<string, string | null>, seen: TypeRef[]) => {
+    return (ref: TypeRef): string | null | undefined => {
+      seen.push(ref);
+      return answers.get(ref.declaredSpelling ?? ref.rawName);
+    };
+  };
+  const asked = (seen: readonly TypeRef[]) =>
+    seen.map((ref) => [ref.rawName, ref.declaredSpelling, ref.declaredAtScope]);
+  const repos = ctx.fixture.scopes.scopeTree.getScope(ctx.inScope)?.typeBindings.get('repos');
+
+  it('never consults the qualified hook for an undotted element', () => {
+    const seen: TypeRef[] = [];
+    const hook = hookOf(new Map([['User', null]]), seen);
+    expect(foldIn(ctx, '3|repos|i', { qualifiedTypeLookupSpelling: hook })).toMatchObject({
+      qualifiedName: 'User',
+    });
+    // Only the base's own declared type is asked about, never the element.
+    expect(asked(seen)).toEqual([['User', 'User[]', repos?.declaredAtScope]]);
+  });
+
+  it('keeps the plain lookup when the provider has no hook or supplies no spelling', () => {
+    const plain = foldIn(ctx, '3|repos|i', { elementTypeOf: dottedElement });
+    expect(plain).toMatchObject({ qualifiedName: 'Item' });
+    expect(
+      foldIn(ctx, '3|repos|i', {
+        elementTypeOf: dottedElement,
+        qualifiedTypeLookupSpelling: hookOf(new Map(), []),
+      }),
+    ).toBe(plain);
+  });
+
+  it('resolves the spelling the hook supplies, from the declaration that holds the container', () => {
+    const seen: TypeRef[] = [];
+    const hook = hookOf(new Map([['ns.Item', 'Item']]), seen);
+    expect(
+      foldIn(ctx, '3|repos|i', { elementTypeOf: dottedElement, qualifiedTypeLookupSpelling: hook }),
+    ).toMatchObject({ qualifiedName: 'Item' });
+    expect(asked(seen)).toEqual([
+      ['User', 'User[]', repos?.declaredAtScope],
+      ['ns.Item', 'ns.Item', repos?.declaredAtScope],
+    ]);
+  });
+
+  it.each([
+    ['refuses', null],
+    ['supplies a spelling that binds nothing for', 'other.Missing'],
+  ])('declines when the hook %s the element, never guessing its simple name', (_label, answer) => {
+    const hook = hookOf(new Map([['ns.Item', answer]]), []);
+    expect(
+      foldIn(ctx, '3|repos|i', { elementTypeOf: dottedElement, qualifiedTypeLookupSpelling: hook }),
+    ).toBeUndefined();
   });
 });
 
@@ -313,20 +520,20 @@ describe('foldReceiverChain — C# indexer vs C# containers', () => {
   it('declines a subscript on a class that declares an indexer', () => {
     // `Table` has `public Row this[int i]` AND its own `Render`. `t[0].Render()`
     // is `Row.Render`; identity made it `Table.Render`.
-    expect(foldIn(csCtx, '2|t|i')).toBeUndefined();
+    expect(foldIn(csCtx, '3|t|i')).toBeUndefined();
   });
 
   it('declines a subscript on a class with neither indexer nor container spelling', () => {
-    expect(foldIn(csCtx, '2|bare|i')).toBeUndefined();
+    expect(foldIn(csCtx, '3|bare|i')).toBeUndefined();
   });
 
   it('resolves a dictionary subscript to the VALUE type', () => {
-    expect(foldIn(csCtx, '2|rows|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
+    expect(foldIn(csCtx, '3|rows|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
   });
 
   it('resolves a list subscript whose spelling capture reduced away', () => {
     // C#'s `stripGeneric` collapses `List<Row>` to `Row` at capture, so this
     // cell depends entirely on the retained spelling.
-    expect(foldIn(csCtx, '2|items|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
+    expect(foldIn(csCtx, '3|items|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
   });
 });

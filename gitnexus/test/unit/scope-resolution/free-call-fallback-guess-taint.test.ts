@@ -8,6 +8,8 @@
  * `import-resolved`); it is a guess (0.5 / `global-name-fallback`) only when
  * every site was one. Order never decides.
  */
+import { fileURLToPath } from 'node:url';
+import { compilerReport } from '../../../tools/compiler-conformance/typescript/compiler-report.mjs';
 import { describe, it, expect } from 'vitest';
 import {
   buildDefIndex,
@@ -36,6 +38,7 @@ import {
   summarizeNameFallback,
 } from '../../../src/core/ingestion/scope-resolution/name-fallback-summary.js';
 import type { ResolutionOutcome } from '../../../src/core/ingestion/scope-resolution/resolution-outcome.js';
+import { createEagerImportVisibility } from 'gitnexus-shared';
 
 const CALLER_FILE = 'caller.ts';
 const TARGET_FILE = 'target.ts';
@@ -106,7 +109,7 @@ function fnNode(graph: KnowledgeGraph, id: string, name: string, filePath: strin
   });
 }
 
-function run(sites: readonly ReferenceSite[]) {
+function run(sites: readonly ReferenceSite[], missing?: 'caller' | 'target') {
   const callerScope = mkScope(
     'scope:caller-mod',
     CALLER_FILE,
@@ -144,7 +147,7 @@ function run(sites: readonly ReferenceSite[]) {
       computeMro: () => [],
       implementsOf: () => [],
     }),
-    imports: new Map(),
+    imports: createEagerImportVisibility(new Map()),
     bindings: new Map(),
     bindingAugmentations: new Map(),
     workspaceFqnBindings: new Map(),
@@ -165,9 +168,17 @@ function run(sites: readonly ReferenceSite[]) {
     },
   } as unknown as ScopeResolutionIndexes;
   const graph = createKnowledgeGraph();
-  fnNode(graph, 'fn:main', 'main', CALLER_FILE);
-  fnNode(graph, 'fn:helper', 'helper', TARGET_FILE);
+  if (missing !== 'caller') {
+    graph.addNode({
+      id: `File:${CALLER_FILE}`,
+      label: 'File',
+      properties: { filePath: CALLER_FILE, name: CALLER_FILE },
+    });
+    fnNode(graph, 'fn:main', 'main', CALLER_FILE);
+  }
+  if (missing !== 'target') fnNode(graph, 'fn:helper', 'helper', TARGET_FILE);
   const outcomes: ResolutionOutcome[] = [];
+  const bindings = new Map<ReferenceSite, { status: string; targetDefIds: readonly string[] }>();
   emitFreeCallFallback(
     graph,
     indexes,
@@ -177,13 +188,33 @@ function run(sites: readonly ReferenceSite[]) {
     new Set<string>(),
     createSemanticModel(),
     buildWorkspaceResolutionIndex([callerParsed, targetParsed]),
-    { allowGlobalFallback: true, recordResolutionOutcome: (o) => outcomes.push(o) },
+    {
+      allowGlobalFallback: true,
+      recordResolutionOutcome: (o) => outcomes.push(o),
+      recordSourceBinding: (site, binding) => bindings.set(site, binding),
+    },
   );
   const calls = graph.relationships.filter((r) => r.type === 'CALLS');
-  return { calls, outcomes };
+  return { calls, outcomes, bindings };
 }
 
 describe('free-call dedup: the label is decided from every collapsed site, never by order', () => {
+  it('retains each written binding before edge collapse, excluding the name guess', () => {
+    const guessed = guessedSite(3);
+    const first = preciseSite(4);
+    const second = preciseSite(5);
+    const { calls, bindings } = run([guessed, first, second]);
+    expect(calls).toHaveLength(1);
+    expect(bindings.get(guessed)).toMatchObject({ status: 'unresolved' });
+    expect(bindings.get(first)).toMatchObject({
+      status: 'resolved',
+      targetDefIds: [targetDef.nodeId],
+    });
+    expect(bindings.get(second)).toMatchObject({
+      status: 'resolved',
+      targetDefIds: [targetDef.nodeId],
+    });
+  });
   it('control — a lone precise site is import-resolved at 0.85', () => {
     const { calls } = run([preciseSite(3)]);
     expect(calls).toHaveLength(1);
@@ -198,6 +229,34 @@ describe('free-call dedup: the label is decided from every collapsed site, never
     expect(calls[0]!.reason).toBe(GLOBAL_NAME_FALLBACK_REASON);
     expect(outcomes.map((o) => o.kind)).toEqual(['fallback-guessed']);
   });
+
+  it.each(['caller', 'target'] as const)(
+    'retains only the unresolved source binding for a guess with no %s graph node',
+    (missing) => {
+      const root = fileURLToPath(
+        new URL('../../fixtures/scope-resolution/missing-graph-identity/', import.meta.url),
+      );
+      const { sites } = compilerReport(root).CALLS;
+      const binding = sites.find(
+        (item) => item.file === CALLER_FILE && item.target.startsWith(TARGET_FILE + '#'),
+      );
+      expect(binding).toMatchObject({ start: '3:2', end: '3:10', status: 'resolved' });
+      const [startLine, startCol] = binding.start.split(':').map(Number);
+      const [endLine, endCol] = binding.end.split(':').map(Number);
+      const site = {
+        ...guessedSite(startLine),
+        atRange: range(startLine, startCol, endLine, endCol),
+      };
+      const { outcomes, calls, bindings } = run([site], missing);
+      expect(calls).toEqual([]);
+      expect(outcomes).toEqual([]);
+      expect(bindings.get(site)).toMatchObject({
+        basis: 'global-name-fallback',
+        status: 'unresolved',
+        targetDefIds: [targetDef.nodeId],
+      });
+    },
+  );
 
   it('guess FIRST, precise second: the precise site proves the edge — 0.85 import-resolved', () => {
     const { calls } = run([guessedSite(3), preciseSite(4)]);
@@ -316,25 +375,27 @@ function runConstructor(
       computeMro: () => [],
       implementsOf: () => [],
     }),
-    imports: new Map(
-      options.importTargetFile !== undefined
-        ? [
-            [
-              'scope:caller-mod',
+    imports: createEagerImportVisibility(
+      new Map(
+        options.importTargetFile !== undefined
+          ? [
               [
-                {
-                  localName: options.importExportedName ?? 'UniqueWidget',
-                  targetFile: options.importTargetFile,
-                  targetExportedName: options.importExportedName ?? 'UniqueWidget',
-                  ...(options.importTargetDefId !== undefined
-                    ? { targetDefId: options.importTargetDefId }
-                    : {}),
-                  kind: 'named' as const,
-                },
+                'scope:caller-mod',
+                [
+                  {
+                    localName: options.importExportedName ?? 'UniqueWidget',
+                    targetFile: options.importTargetFile,
+                    targetExportedName: options.importExportedName ?? 'UniqueWidget',
+                    ...(options.importTargetDefId !== undefined
+                      ? { targetDefId: options.importTargetDefId }
+                      : {}),
+                    kind: 'named' as const,
+                  },
+                ],
               ],
-            ],
-          ]
-        : [],
+            ]
+          : [],
+      ),
     ),
     bindings: new Map(
       options.bindImportedClass === true
@@ -360,6 +421,11 @@ function runConstructor(
     },
   } as unknown as ScopeResolutionIndexes;
   const graph = createKnowledgeGraph();
+  graph.addNode({
+    id: `File:${callerFile}`,
+    label: 'File',
+    properties: { filePath: callerFile, name: callerFile },
+  });
   fnNode(graph, 'fn:main', 'main', callerFile);
   classNode(graph, 'cls:UniqueWidget', 'UniqueWidget', targetFile);
   const outcomes: ResolutionOutcome[] = [];

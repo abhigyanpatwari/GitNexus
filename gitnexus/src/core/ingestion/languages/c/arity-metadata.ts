@@ -1,9 +1,12 @@
+import type { ParameterTypeClass } from 'gitnexus-shared';
+import { classifyCppParameterDeclaration } from '../cpp/arity-metadata.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 export interface CArityInfo {
   parameterCount?: number;
   requiredParameterCount?: number;
   parameterTypes?: string[];
+  parameterTypeClasses?: ParameterTypeClass[];
 }
 
 /**
@@ -46,12 +49,16 @@ export function computeCDeclarationArity(node: SyntaxNode): CArityInfo {
   const nonVariadicCount = params.filter((p) => p.type !== 'variadic_parameter').length;
 
   const types: string[] = [];
+  const typeClasses: ParameterTypeClass[] = [];
   for (const p of params) {
     if (p.type === 'variadic_parameter') {
       types.push('...');
+      typeClasses.push({ base: '...', cv: 'unknown', indirection: 'unknown', pointerDepth: 0 });
     } else {
       const typeNode = p.childForFieldName('type');
-      types.push(typeNode?.text ?? 'unknown');
+      const type = typeNode?.text ?? 'unknown';
+      types.push(type);
+      typeClasses.push(classifyCppParameterDeclaration(p, type));
     }
   }
 
@@ -59,6 +66,7 @@ export function computeCDeclarationArity(node: SyntaxNode): CArityInfo {
     parameterCount: isVariadic ? undefined : nonVariadicCount,
     requiredParameterCount: nonVariadicCount,
     parameterTypes: types,
+    parameterTypeClasses: typeClasses,
   };
 }
 
@@ -74,7 +82,7 @@ export function computeCCallArity(node: SyntaxNode): number {
     const child = argList.child(i);
     if (child === null) continue;
     // Skip punctuation (commas, parens)
-    if (child.type !== ',' && child.type !== '(' && child.type !== ')') {
+    if (!child.isExtra && child.type !== ',' && child.type !== '(' && child.type !== ')') {
       count++;
     }
   }

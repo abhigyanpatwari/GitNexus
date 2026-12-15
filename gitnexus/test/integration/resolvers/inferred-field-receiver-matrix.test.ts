@@ -1,195 +1,11 @@
-/**
- * Cross-language matrix for #2807: can a class field whose type is INFERRED —
- * from its initializer, or from a constructor call assigned to it — act as a
- * call receiver?
- *
- * ── HOW TO READ A ROW ─────────────────────────────────────────────────────────
- *
- * Every row in every language runs the SAME statement shape,
- * `<receiver>.inner().compute(x)`, and only the receiver FORM varies. The
- * question this file answers is not "did both links resolve" — it is **does an
- * inference-typed field behave like that language's own control row**.
- *
- * That distinction is the whole design. Several languages lose the SECOND link
- * (`Inner.compute`) even for a plain local, because they have no return-type
- * annotation to carry the chain — JavaScript has none at all, and the Python,
- * Dart and PHP fixtures here declare none. That is a separate
- * return-type-inference gap and NOT what #2807 was about. Comparing an inferred
- * field against the language's control row isolates the field-typing question
- * from it; comparing against "both links present" would have falsely accused
- * four languages and falsely cleared none.
- *
- * ── MEASURED STATE ────────────────────────────────────────────────────────────
- *
- *   language    control        inferred field (init)   assigned field (this/self)
- *   ----------  -------------  ----------------------  --------------------------
- *   TypeScript  both links     both links  (#2807)     both links  (#2807)
- *   JavaScript  Outer.inner    Outer.inner (#2807)     Outer.inner (already ok)
- *   Python      Outer.inner    n/a — no field decls    Outer.inner (#2807)
- *   Ruby        both links     n/a — no field decls    both links  (#2807)
- *   Kotlin      both links     both links (was ok)     n/a — needs a type
- *   PHP         Outer.inner    n/a — see below         Outer.inner (was ok)
- *   Dart        Outer.inner    Outer.inner (#2807)     Outer.inner (#2807)
- *   Swift       both links     both links  (#2807)     optional field (#2807)
- *
- * Shapes marked n/a do not exist in that language: Python and Ruby have no
- * field DECLARATIONS at all (a field is created by assignment, so only the
- * assigned column is meaningful), PHP property initializers accept only
- * constant expressions so `private $p = new Outer();` is not writable, and
- * Kotlin/Swift cannot declare a stored property with neither a type nor an
- * initializer, so their "assigned" shape is always annotated and already
- * resolves through the annotation.
- *
- * Kotlin and PHP were already correct before #2807 and are pinned here so a
- * change to the shared fold cannot regress them unnoticed — the two languages
- * that got receiver typing for free are exactly the ones nobody would think to
- * re-check.
- *
- * ── THE OTHER HALF: A FIELD MUST NOT BE TYPED BY AN ALIEN `this` ─────────────
- *
- * Typing a field from `this.p = new Outer()` is only half the question; the
- * other half is WHICH `this`. The first cut of the TypeScript pattern was
- * context-free, so it typed a class's field from any `this.p = new …` in the
- * file — inside a non-arrow callback, an object-literal method, a static
- * method, or at module top level, none of which are that class's instance. The
- * TypeScript section carries one guard row per shape; see the comment on them.
- * They are written so a regression SWAPS a target rather than emptying the set,
- * because a row that asserts an empty result passes just as well when the
- * fixture stopped working.
- *
- * A `static` member reaches the same Class scope by a SECOND route that has no
- * `this` in it at all — its own declaration. JavaScript and TypeScript keep
- * static and instance members in separate namespaces, so `p = new Outer();
- * static p = new Alien();` is legal and `this.p` is `Outer`; both bindings
- * landed on one scope at one strength and the `>=` tie-break gave the field to
- * whichever matched last. Dart forbids that same-name pair outright, so its
- * version of the defect is a static METHOD's receiver-less write
- * (`libraryZ = Other()`, which in Dart's static scope names a library variable)
- * displacing the constructor's binding. All three languages carry a row, and
- * Dart carries the counterweight too: a static field DECLARATION is read by
- * bare name from instance methods in ordinary Dart, so its binding must survive.
- *
- * ── HOW THE HARD CASES WERE FIXED ─────────────────────────────────────────────
- *
- * Dart is the one language here that writes a field with NO receiver prefix, so
- * `r = Outer()` in a constructor is syntactically identical to assigning a
- * local. It binds only when the class declares that field AND the enclosing
- * member binds no name that shadows it — exactly when Dart itself resolves the
- * bare name to the field. A `this.`-prefixed write needs neither test. The
- * shadowing cases are asserted, not described: a body-local, a formal parameter,
- * a closure parameter, a catch binding and a for-in variable each get a row.
- * "Local declarations" alone was the first attempt and was wrong in both
- * directions — a parameter write retyped the field to the wrong class AND
- * displaced the constructor's correct binding, so the shadow rows below assert
- * the SURVIVING correct target rather than an absence.
- *
- * That shadow set gated WRITES only, which left the mirror-image defect on the
- * READ side: a bare-name read of a shadowing binder the resolver cannot type
- * (`for (final conn in xs) { conn.inner(); }`) walked past the local and picked
- * up the very class binding the write side had just minted, so a missing edge
- * became a WRONG one. The fix publishes `shadows ∩ fields` on the member's
- * Function scope as `Scope.ownsReceivers` (#2701) — the same language-neutral
- * masking primitive TypeScript uses for a non-arrow `this`. Because the receiver
- * walk consults `typeBindings` before the mask at every scope, a shadow the
- * resolver CAN type still wins, which the annotated-parameter and typed-local
- * rows pin. All SEVEN binder shapes the read-side defect was measured in get a
- * row of their own — for-in (`final` and `var`), untyped formal parameter, plain
- * local, catch binding, closure parameter and record pattern — rather than the
- * two it shipped with plus an argument that the rest route through the same
- * enumeration: the grammar-derived coverage test at the bottom of this file
- * gates the PATTERN family only, so it never covered the other four (#2807
- * review, S8). Two costs are taken knowingly and are visible in the rows: the
- * mask is body-wide, so a read of the genuine field elsewhere in a shadowing
- * member loses its edge; and only names the class declares as FIELDS are masked,
- * so the same defect against a library-level variable is still open. Both are
- * recorded on `dartShadowedFieldsCapture` in `languages/dart/captures.ts`.
- *
- * Swift reached parity only once a SEPARATE defect was fixed alongside: its
- * methods are emitted as `Function` nodes while the scope extractor derives
- * `Method` from the declaration anchor, so every label-scoped bridge key missed
- * and two same-named methods in one file collapsed onto whichever registered
- * first — the second method's calls were attributed to the first. That masked
- * this row entirely; Swift's `let p = Outer()` binding had been correct all
- * along.
- */
-import { describe, it, expect, beforeAll } from 'vitest';
-import fs from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
-import type { PipelineResult } from './helpers.js';
-import { cleanupTempDirSync } from '../../helpers/test-db.js';
+import { matrixApi } from './helpers.js';
+import {
+  registerInferredFields,
+  type LanguageCase,
+} from '../../helpers/inferred-field-receiver.js';
+import { it, expect } from 'vitest';
 import { getDartParser } from '../../../src/core/ingestion/languages/dart/query.js';
 import type { SyntaxNode } from '../../../src/core/ingestion/utils/ast-helpers.js';
-
-/** One receiver form under test, with the exact CALLS targets it emits today. */
-interface Row {
-  readonly name: string;
-  /** Exact node id of the method holding the chained statement. */
-  readonly callerId: string;
-  /** Every distinct CALLS target id, sorted. */
-  readonly targets: readonly string[];
-  readonly status: 'resolves' | 'known-gap';
-}
-
-interface LanguageCase {
-  readonly language: string;
-  readonly file: string;
-  readonly source: string;
-  readonly rows: readonly Row[];
-}
-
-// ── TypeScript ───────────────────────────────────────────────────────────────
-const TS_FILE = 'src/app.ts';
-const TS_SOURCE = `export class Inner { compute(v: number): number { return v * 2; } }
-export class Outer { inner(): Inner { return new Inner(); } }
-export class ControlLocal { run(x: number): number { const o = new Outer(); return o.inner().compute(x); } }
-export class ControlTypedField { private p: Outer = new Outer(); run(x: number): number { return this.p.inner().compute(x); } }
-export class InferredField { private p = new Outer(); run(x: number): number { return this.p.inner().compute(x); } }
-export class AssignedField { private q; constructor() { this.q = new Outer(); } run(x: number): number { return this.q.inner().compute(x); } }
-export class Alien { inner(): Inner { return new Inner(); } }
-export class CallbackThis {
-  private p = new Outer();
-  attach(el: any): void { el.addEventListener('click', function () { this.p = new Alien(); }); }
-  run(x: number): number { return this.p.inner().compute(x); }
-}
-export class ObjectLiteralThis {
-  private p = new Outer();
-  build(): unknown { return { m() { this.p = new Alien(); } }; }
-  run(x: number): number { return this.p.inner().compute(x); }
-}
-export class StaticThis {
-  private p = new Outer();
-  static make(): void { this.p = new Alien(); }
-  run(x: number): number { return this.p.inner().compute(x); }
-}
-export class StaticFieldSameName {
-  private p = new Outer();
-  static p = new Alien();
-  run(x: number): number { return this.p.inner().compute(x); }
-}
-export class StaticAnnotatedFieldSameName {
-  private r: Outer = new Outer();
-  static r: Alien = new Alien();
-  run(x: number): number { return this.r.inner().compute(x); }
-}
-export class StaticReadTwin {
-  private p = new Outer();
-  static p = new Alien();
-  run(x: number): number { return this.p.inner().compute(x); }
-}
-export class StaticReadOnly {
-  static q = new Alien();
-}
-export class StaticReader {
-  readTwin(x: number): number { return StaticReadTwin.p.inner().compute(x); }
-  readOnly(x: number): number { return StaticReadOnly.q.inner().compute(x); }
-}
-export const moduleLocal = new Outer();
-export function runModuleLocal(x: number): number { return moduleLocal.inner().compute(x); }
-this.moduleLocal = new Alien();
-`;
-
 // ── JavaScript ───────────────────────────────────────────────────────────────
 const JS_FILE = 'src/app.js';
 const JS_SOURCE = `export class Inner { compute(v) { return v * 2; } }
@@ -212,6 +28,12 @@ export class StaticCtorThis {
   p = new Outer();
   static constructor() { this.p = new Alien(); }
   run(x) { return this.p.inner().compute(x); }
+}
+export class StaticReadOnly {
+  static q = new Alien();
+}
+export class StaticReader {
+  readOnly(x) { return StaticReadOnly.q.inner().compute(x); }
 }
 `;
 
@@ -1037,199 +859,7 @@ class LoopVarVarReadShadowedField {
   }
 }
 `;
-
-// ── Swift ────────────────────────────────────────────────────────────────────
-const SWIFT_FILE = 'src/app.swift';
-const SWIFT_SOURCE = `class Inner {
-  func compute(_ v: Int) -> Int { return v * 2 }
-}
-
-class Outer {
-  func inner() -> Inner { return Inner() }
-}
-
-class ControlLocal {
-  func run(_ x: Int) -> Int {
-    let o = Outer()
-    return o.inner().compute(x)
-  }
-}
-
-class InferredField {
-  let p = Outer()
-  func run(_ x: Int) -> Int {
-    return self.p.inner().compute(x)
-  }
-}
-
-class OptionalAssignedField {
-  var q: Outer?
-  init() {
-    self.q = Outer()
-  }
-  func run(_ x: Int) -> Int {
-    return self.q!.inner().compute(x)
-  }
-}
-`;
-
 const CASES: readonly LanguageCase[] = [
-  {
-    language: 'typescript',
-    file: TS_FILE,
-    source: TS_SOURCE,
-    rows: [
-      {
-        name: 'control-local',
-        callerId: `Method:${TS_FILE}:ControlLocal.run#1`,
-        targets: [
-          `Class:${TS_FILE}:Outer`,
-          `Method:${TS_FILE}:Inner.compute#1`,
-          `Method:${TS_FILE}:Outer.inner#0`,
-        ],
-        status: 'resolves',
-      },
-      {
-        name: 'control-typed-field',
-        callerId: `Method:${TS_FILE}:ControlTypedField.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'inferred-field',
-        callerId: `Method:${TS_FILE}:InferredField.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'assigned-field',
-        callerId: `Method:${TS_FILE}:AssignedField.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      // ── The wrong-`this` guard rows ────────────────────────────────────────
-      //
-      // Each of the next four writes `this.p = new Alien()` from a context
-      // where `this` is NOT an instance of the class the binding would land on,
-      // and each one is a shape the context-free version of the `this.<field> =
-      // new …` pattern accepted. The receiver they must NOT retype is
-      // `private p = new Outer()`, already typed by its initializer, so the
-      // pattern's `>=` tie-break (later match wins at equal source strength)
-      // OVERWROTE the field's real type.
-      //
-      // `Alien` deliberately declares `inner()` too. That is what keeps these
-      // rows honest: a wrong binding does not empty the target set, it swaps
-      // `Outer.inner#0` for `Alien.inner#0`. Asserting the exact set therefore
-      // fails on the defect instead of passing vacuously the way an
-      // expected-empty row would — and the last row is a module local, not a
-      // field, so it also pins that the marker cannot escape a class at all.
-      {
-        name: 'callback-this-does-not-retype-the-field',
-        callerId: `Method:${TS_FILE}:CallbackThis.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'object-literal-this-does-not-retype-the-field',
-        callerId: `Method:${TS_FILE}:ObjectLiteralThis.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'static-this-does-not-retype-the-instance-field',
-        callerId: `Method:${TS_FILE}:StaticThis.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'module-level-this-does-not-retype-a-module-local',
-        callerId: `Function:${TS_FILE}:runModuleLocal`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      // ── …and a static FIELD is not the instance field of that name ────────
-      //
-      // The four rows above all guard the ASSIGNMENT form (`this.x = new …`).
-      // A static field DECLARATION reaches the same Class scope without any
-      // `this` at all, and JS/TS keep static and instance members in separate
-      // namespaces, so `p = new Outer(); static p = new Alien();` is legal and
-      // `this.p` is `Outer`. Both bindings carried the same source strength, so
-      // the `>=` tie-break handed the field to whichever pattern matched LAST —
-      // the static one — and `this.p.inner()` resolved to `Alien.inner`.
-      //
-      // Written the same swap-not-empty way as the guard rows: `Alien` declares
-      // `inner()`, so the defect produces a DIFFERENT non-empty target set and
-      // this positive assertion cannot pass vacuously.
-      //
-      // The annotated twin is a separate row because it is a separate pattern
-      // (`@type-binding.annotation`, not `@type-binding.constructor`) and it
-      // collides at the `annotation` strength rather than `constructor-inferred`
-      // — a fix that only guarded the initializer form would leave it red.
-      {
-        name: 'static-field-does-not-retype-the-instance-field',
-        callerId: `Method:${TS_FILE}:StaticFieldSameName.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'static-annotated-field-does-not-retype-the-instance-field',
-        callerId: `Method:${TS_FILE}:StaticAnnotatedFieldSameName.run#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      // ── WHAT DROPPING THE STATIC BINDING COSTS, MEASURED ──────────────────
-      //
-      // The three rows above are bought by DROPPING a `static` field's type
-      // binding outright (`isStaticClassFieldBinding` in
-      // `languages/typescript/captures.ts`), because `Scope.typeBindings` is one
-      // map per Class scope with no static/instance split, so the static twin
-      // cannot be recorded without colliding with the instance one. The two rows
-      // here are the other side of that trade. They exist because the cost was
-      // described in a comment and pinned by nothing — a cost no row measures is
-      // a cost nobody notices changing (#2807 review, S7).
-      //
-      // Both were measured by disabling the drop and rebuilding. What the trade
-      // actually bought and sold:
-      //
-      //   shape                      with the drop      without it
-      //   -------------------------  -----------------  ------------------
-      //   `this.p` (instance twin)   Outer  ✓ correct    Alien  ✗ wrong
-      //   `Host.p` (static twin)     Outer  ✗ WRONG      Alien  ✓ correct
-      //   `Host.q` (static, no twin) — none, missed      Alien  ✓ correct
-      //
-      // So the trade is NOT the "missed edge beats a wrong one" the comment on
-      // `isStaticClassFieldBinding` claims, and this row is why that comment now
-      // says otherwise. For a class with BOTH twins the wrong edge did not go
-      // away, it MOVED — a static read now picks up the INSTANCE twin's type.
-      // The trade is still right, because `this.p` is overwhelmingly the more
-      // common access and a rarely-written `Host.p` is the cheaper place to be
-      // wrong; but it is a wrong edge, and it is recorded as one rather than
-      // described as a missing one.
-      //
-      // Asserted as a POSITIVE target: this row goes red when the static read
-      // starts resolving `Alien` — which is what closing S7 properly looks like.
-      // It is a pin on today's measured behaviour, NOT an endorsement of it.
-      {
-        name: 'static-read-of-a-same-name-twin-picks-up-the-instance-type',
-        callerId: `Method:${TS_FILE}:StaticReader.readTwin#1`,
-        targets: [`Method:${TS_FILE}:Inner.compute#1`, `Method:${TS_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      // The static-only shape — no instance twin, so nothing at all is left in
-      // the map and the chain simply loses its type. This is the genuine MISSED
-      // edge, and the common static shape; the row above is the rarer one. A
-      // `known-gap` row rather than a positive assertion because there is no
-      // surviving target to name — the whole point is that the edge is gone. It
-      // is protected from vacuity by the `every row has a live caller node`
-      // guard, the same way this file's other known-gap rows are.
-      {
-        name: 'static-read-without-a-twin-loses-its-type',
-        callerId: `Method:${TS_FILE}:StaticReader.readOnly#1`,
-        targets: [],
-        status: 'known-gap',
-      },
-    ],
-  },
   {
     language: 'javascript',
     file: JS_FILE,
@@ -1289,6 +919,16 @@ const CASES: readonly LanguageCase[] = [
         targets: [`Method:${JS_FILE}:Outer.inner#0`],
         status: 'resolves',
       },
+      // JavaScript's half of the TypeScript static-only row: a field typed by
+      // nothing but its initializer, read through the class. JavaScript has no
+      // annotation to fall back on, so the initializer is the only evidence
+      // there is — the `Config.DEFAULT.validate()` shape.
+      {
+        name: 'static-read-without-a-twin-types-from-its-initializer',
+        callerId: `Method:${JS_FILE}:StaticReader.readOnly#1`,
+        targets: [`Method:${JS_FILE}:Alien.inner#0`],
+        status: 'resolves',
+      },
     ],
   },
   {
@@ -1299,7 +939,7 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'control-local',
         callerId: `Method:${PY_FILE}:ControlLocal.run#1`,
-        targets: [`Method:${PY_FILE}:Outer.inner#0`],
+        targets: [`Class:${PY_FILE}:Outer`, `Method:${PY_FILE}:Outer.inner#0`],
         status: 'resolves',
       },
       {
@@ -1875,10 +1515,21 @@ const CASES: readonly LanguageCase[] = [
       // {Alien, Alien.inner, Outer.inner}. A regression that merely breaks the
       // fixture empties the set and the row still fails — it cannot pass
       // vacuously in either direction.
+      //
+      // The witness also carries `Inner.compute#1` since #3498 (Dart sets
+      // `hoistTypeBindingsToModule`): `Alien.inner()` returns `Inner`, and
+      // `Alien` is the LAST class in this file to declare `inner`, so its
+      // binding is the one the Module scope keeps. `Outer.inner`'s binding was
+      // overwritten by that same name, so the owner-checked walk declines on
+      // `Outer` receivers and the rows above stay at `Outer.inner` alone.
       {
         name: 'loop-var-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:LoopVarReadShadowedField.probe#1`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // Dart 3 patterns are the binder family this branch widened twice, so the
@@ -1887,7 +1538,11 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'pattern-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:PatternReadShadowedField.probe#1`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // ONE ROW PER BINDER SHAPE, because the two rows above pin two of the
@@ -1912,7 +1567,11 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'param-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:ParamReadShadowedField.probe#1`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // A local `var ze;` with NO initializer: the resolver has nothing to type
@@ -1921,7 +1580,11 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'local-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:LocalReadShadowedField.probe#1`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // Deliberately a BARE `catch (zf)` rather than the `on Err catch (w)` the
@@ -1932,7 +1595,11 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'catch-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:CatchReadShadowedField.probe#0`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // The closure parameter is the shape that pins WHERE the mask is emitted.
@@ -1946,7 +1613,11 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'closure-param-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:ClosureParamReadShadowedField.probe#1`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // The second for-in form. `for (var zh in xs)` and the `final` form of
@@ -1958,7 +1629,11 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'loop-var-var-read-does-not-see-the-field',
         callerId: `Method:${DART_FILE}:LoopVarVarReadShadowedField.probe#1`,
-        targets: [`Class:${DART_FILE}:Alien`, `Method:${DART_FILE}:Alien.inner#0`],
+        targets: [
+          `Class:${DART_FILE}:Alien`,
+          `Method:${DART_FILE}:Alien.inner#0`,
+          `Method:${DART_FILE}:Inner.compute#1`,
+        ],
         status: 'resolves',
       },
       // THE COUNTERWEIGHT. `use` reads the same field by bare name and binds
@@ -2001,170 +1676,43 @@ const CASES: readonly LanguageCase[] = [
       },
     ],
   },
-  {
-    language: 'swift',
-    file: SWIFT_FILE,
-    source: SWIFT_SOURCE,
-    rows: [
-      {
-        name: 'control-local',
-        callerId: `Function:${SWIFT_FILE}:ControlLocal.run#1`,
-        targets: [`Class:${SWIFT_FILE}:Outer`, `Function:${SWIFT_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      {
-        name: 'inferred-field',
-        callerId: `Function:${SWIFT_FILE}:InferredField.run#1`,
-        targets: [`Function:${SWIFT_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-      // Swift cannot declare a stored property with neither a type nor an
-      // initializer, so its "assigned later" shape is an OPTIONAL field written
-      // in `init` and read through a force-unwrap. Both halves were broken:
-      // `var q: Outer?` put an `optional_type` between the annotation and the
-      // `user_type` the query matched, so the field was never typed at all; and
-      // `self.q!` is a `postfix_expression`, which the receiver walk did not
-      // peel. Fixed together — this row needs both.
-      {
-        name: 'optional-assigned-field',
-        callerId: `Function:${SWIFT_FILE}:OptionalAssignedField.run#1`,
-        targets: [`Function:${SWIFT_FILE}:Outer.inner#0`],
-        status: 'resolves',
-      },
-    ],
-  },
 ];
 
-describe('inference-typed field receivers across languages (#2807)', () => {
-  const results = new Map<string, PipelineResult>();
+registerInferredFields({ ...matrixApi, register: ({ title, run }) => it(title, run) }, CASES);
 
-  beforeAll(async () => {
-    for (const testCase of CASES) {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gn-matrix-${testCase.language}-`));
-      try {
-        writeFixtureRepo(dir, { [testCase.file]: testCase.source });
-        // CALLS resolution is complete before the graph phases run and nothing
-        // here reads what they produce, so skipping them narrows each run to
-        // the phase under test.
-        results.set(
-          testCase.language,
-          await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true }),
-        );
-      } finally {
-        // Not a bare `rmSync`: a pipeline run can still hold a handle open when
-        // this fires, which surfaces as EBUSY/EPERM on Windows — `force` does
-        // not suppress that — and this suite runs in the sharded Windows CI.
-        cleanupTempDirSync(dir);
-      }
+// The Dart pattern rows above were written to cover a FAMILY, not the handful
+// of shapes a bug report carried — because an incomplete enumeration of binder
+// forms is precisely what this file has now had to fix twice (formal
+// parameters, then patterns). A comment claiming full coverage rots silently,
+// so the claim is derived from the grammar instead of asserted: tree-sitter
+// ships the node types it can produce in `nodeTypeInfo`, and every NAMED one
+// whose name contains `pattern` must appear somewhere in the Dart fixture.
+//
+// A grammar bump that adds a thirteenth pattern node type therefore turns this
+// red, which is the whole point — it forces someone back to
+// `addDartBinderName` before the new form can silently retype a field. It goes
+// red on removal too, which catches a fixture edit that quietly drops a shape.
+it('the Dart fixture exercises every pattern node type the grammar declares', () => {
+  const parser = getDartParser();
+  const language = parser.getLanguage() as {
+    readonly nodeTypeInfo: readonly { readonly type: string; readonly named: boolean }[];
+  };
+  const declared = language.nodeTypeInfo
+    .filter((entry) => entry.named && entry.type.includes('pattern'))
+    .map((entry) => entry.type)
+    .sort();
+
+  const exercised = new Set<string>();
+  const walk = (node: SyntaxNode): void => {
+    if (node.type.includes('pattern')) exercised.add(node.type);
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (child !== null) walk(child);
     }
-  }, 600000);
+  };
+  walk(parser.parse(DART_SOURCE).rootNode);
 
-  /**
-   * Distinct CALLS target ids emitted by one exact caller, sorted.
-   *
-   * Deduplicated on purpose: Swift emits the same edge more than once for one
-   * call site, and edge MULTIPLICITY is a different question from whether the
-   * receiver typed at all. Deduplicating keeps this file measuring the one
-   * thing it claims to measure; a multiplicity regression belongs in a test
-   * that says so.
-   */
-  function callTargets(language: string, callerId: string): string[] {
-    const result = results.get(language);
-    if (result === undefined) throw new Error(`no pipeline result for ${language}`);
-    return [
-      ...new Set(
-        getRelationships(result, 'CALLS')
-          .filter((edge) => edge.rel.sourceId === callerId)
-          .map((edge) => edge.rel.targetId),
-      ),
-    ].sort();
-  }
-
-  function callerExists(language: string, callerId: string): boolean {
-    const result = results.get(language);
-    if (result === undefined) throw new Error(`no pipeline result for ${language}`);
-    return result.graph.getNode(callerId) !== undefined;
-  }
-
-  for (const testCase of CASES) {
-    describe(testCase.language, () => {
-      // Every row's caller node must exist before any target assertion means
-      // anything: an id-scheme change or fixture drift would otherwise turn
-      // every row into a silently vacuous empty-vs-empty comparison — which is
-      // exactly how a "known gap" row rots into a passing lie.
-      it('every row has a live caller node', () => {
-        const found = Object.fromEntries(
-          testCase.rows.map((row) => [row.name, callerExists(testCase.language, row.callerId)]),
-        );
-        expect(found).toEqual(Object.fromEntries(testCase.rows.map((row) => [row.name, true])));
-      });
-
-      for (const row of testCase.rows.filter((r) => r.status === 'resolves')) {
-        it(`${row.name}: resolves`, () => {
-          expect(callTargets(testCase.language, row.callerId)).toEqual([...row.targets].sort());
-        });
-      }
-
-      const gaps = testCase.rows.filter((r) => r.status === 'known-gap');
-      if (gaps.length > 0) {
-        it(`KNOWN GAP: inference-typed field receivers emit no CALLS edges`, () => {
-          const observed = Object.fromEntries(
-            gaps.map((row) => [row.name, callTargets(testCase.language, row.callerId)]),
-          );
-          expect(observed).toEqual(Object.fromEntries(gaps.map((row) => [row.name, []])));
-        });
-      }
-    });
-  }
-
-  // A whole-matrix guard: the per-language blocks above would all still pass if
-  // a language were quietly deleted from CASES, or if a row lost its control.
-  // Every language must keep at least one control row that resolves — that is
-  // what makes its gap rows mean "broken" rather than "fixture never worked".
-  it('every language keeps a resolving control row', () => {
-    const controls = Object.fromEntries(
-      CASES.map((testCase) => [
-        testCase.language,
-        testCase.rows.some((row) => row.name.startsWith('control') && row.status === 'resolves'),
-      ]),
-    );
-    expect(controls).toEqual(Object.fromEntries(CASES.map((c) => [c.language, true])));
-  });
-
-  // The Dart pattern rows above were written to cover a FAMILY, not the handful
-  // of shapes a bug report carried — because an incomplete enumeration of binder
-  // forms is precisely what this file has now had to fix twice (formal
-  // parameters, then patterns). A comment claiming full coverage rots silently,
-  // so the claim is derived from the grammar instead of asserted: tree-sitter
-  // ships the node types it can produce in `nodeTypeInfo`, and every NAMED one
-  // whose name contains `pattern` must appear somewhere in the Dart fixture.
-  //
-  // A grammar bump that adds a thirteenth pattern node type therefore turns this
-  // red, which is the whole point — it forces someone back to
-  // `addDartBinderName` before the new form can silently retype a field. It goes
-  // red on removal too, which catches a fixture edit that quietly drops a shape.
-  it('the Dart fixture exercises every pattern node type the grammar declares', () => {
-    const parser = getDartParser();
-    const language = parser.getLanguage() as {
-      readonly nodeTypeInfo: readonly { readonly type: string; readonly named: boolean }[];
-    };
-    const declared = language.nodeTypeInfo
-      .filter((entry) => entry.named && entry.type.includes('pattern'))
-      .map((entry) => entry.type)
-      .sort();
-
-    const exercised = new Set<string>();
-    const walk = (node: SyntaxNode): void => {
-      if (node.type.includes('pattern')) exercised.add(node.type);
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
-        if (child !== null) walk(child);
-      }
-    };
-    walk(parser.parse(DART_SOURCE).rootNode);
-
-    // Compared as sorted lists, not "size >= n": a set comparison names the
-    // missing type in the failure output, which is the fact the next reader needs.
-    expect([...exercised].sort()).toEqual(declared);
-  });
+  // Compared as sorted lists, not "size >= n": a set comparison names the
+  // missing type in the failure output, which is the fact the next reader needs.
+  expect([...exercised].sort()).toEqual(declared);
 });

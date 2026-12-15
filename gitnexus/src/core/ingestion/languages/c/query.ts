@@ -14,8 +14,8 @@ import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 const C_SCOPE_QUERY = `
 ;; Scopes
 (translation_unit) @scope.module
-(struct_specifier) @scope.class
-(union_specifier) @scope.class
+(struct_specifier body: (field_declaration_list)) @scope.class
+(union_specifier body: (field_declaration_list)) @scope.class
 (function_definition) @scope.function
 (compound_statement) @scope.block
 (if_statement) @scope.block
@@ -153,12 +153,30 @@ const C_SCOPE_QUERY = `
 (parameter_declaration
   type: (_) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.parameter
+(parameter_declaration
+  type: (_) @type-binding.type
+  declarator: (pointer_declarator
+    declarator: (identifier) @type-binding.name)) @type-binding.parameter
+(parameter_declaration
+  type: (_) @type-binding.type
+  declarator: (pointer_declarator
+    declarator: (pointer_declarator
+      declarator: (identifier) @type-binding.name))) @type-binding.parameter
 
 ;; Type bindings — variable with type (init_declarator)
 (declaration
   type: (_) @type-binding.type
   declarator: (init_declarator
     declarator: (identifier) @type-binding.name)) @type-binding.assignment
+
+;; Type bindings — struct and union fields, including pointers.
+(field_declaration
+  type: (_) @type-binding.type
+  declarator: (field_identifier) @type-binding.name) @type-binding.field
+(field_declaration
+  type: (_) @type-binding.type
+  declarator: (pointer_declarator
+    declarator: (field_identifier) @type-binding.name)) @type-binding.field
 
 ;; References — free calls
 ;; Note: This also captures calls through function pointer variables (e.g. fp(x))
@@ -169,6 +187,11 @@ const C_SCOPE_QUERY = `
 ;; constraint in pickUniqueGlobalCallable limits false edge exposure.
 (call_expression
   function: (identifier) @reference.name) @reference.call.free
+
+;; Parenthesizing a function designator preserves its identity.
+(call_expression
+  function: (parenthesized_expression
+    (identifier) @reference.name)) @reference.call.free
 
 ;; References — member calls via pointer (ptr->func())
 (call_expression

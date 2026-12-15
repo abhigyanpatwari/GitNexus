@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
+import Cpp from 'tree-sitter-cpp';
+import { cppProvider } from '../../src/core/ingestion/languages/c-cpp.js';
+import { definitionCaptureMap } from '../../src/core/ingestion/utils/ast-helpers.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -63,20 +66,27 @@ describe('tree-sitter queries', () => {
       expect(TYPESCRIPT_QUERIES).toContain('@definition.function');
     });
 
-    it('captures async generator function declarations as function definitions', () => {
-      const names = capturedDefinitionFunctionNames(
-        TypeScript.typescript as Parameters<Parser['setLanguage']>[0],
-        TYPESCRIPT_QUERIES,
-        `
-        export function userText() { return ''; }
-        export async function* runCoachLoop(): AsyncGenerator<string> {
-          yield 'ready';
-        }
-      `,
+    it('marks literal enum names while preserving ordinary identifier captures', () => {
+      const parser = new Parser();
+      parser.setLanguage(TypeScript.typescript);
+      const tree = parser.parse(
+        `enum Mode { Plain, Named = 1, "auto-key", "quoted-key" = 2, ["computed-key"] = 3 }`,
       );
-
-      expect(names).toContain('userText');
-      expect(names).toContain('runCoachLoop');
+      const query = new Parser.Query(TypeScript.typescript, TYPESCRIPT_QUERIES);
+      const members = query
+        .matches(tree.rootNode)
+        .filter(({ captures }) => captures.some(({ name }) => name === 'definition.property'))
+        .map(({ captures }) => [
+          captures.find(({ name }) => name === 'name')?.node.text,
+          captures.some(({ name }) => name === 'name.literal'),
+        ]);
+      expect(members).toEqual([
+        ['Plain', false],
+        ['Named', false],
+        ['"auto-key"', true],
+        ['"quoted-key"', true],
+        ['["computed-key"]', true],
+      ]);
     });
 
     it('captures method definitions', () => {
@@ -197,6 +207,22 @@ describe('tree-sitter queries', () => {
   });
 
   describe('C++ queries', () => {
+    it('captures the full definition of a deeply qualified conversion method', () => {
+      const declaration = 'A::B::C::D::E::Converter::operator double() const { return 1; }';
+      const source = `namespace A::B::C::D::E { struct Converter { operator double() const; }; }
+${declaration}`;
+      const language = Cpp as Parameters<Parser['setLanguage']>[0];
+      const parser = new Parser();
+      parser.setLanguage(language);
+      const query = new Parser.Query(language, CPP_QUERIES);
+      const method = query
+        .matches(parser.parse(source).rootNode)
+        .map((match) => definitionCaptureMap(match, cppProvider))
+        .find((captures) => captures['definition.method']?.text === declaration);
+      // The grammar's operator_cast node spans the type, its parameter list and the qualifier.
+      expect(method?.name?.text).toBe('operator double() const');
+    });
+
     it('captures class, struct, namespace', () => {
       expect(CPP_QUERIES).toContain('@definition.class');
       expect(CPP_QUERIES).toContain('@definition.struct');

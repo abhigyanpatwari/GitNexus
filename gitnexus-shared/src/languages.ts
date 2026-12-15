@@ -22,6 +22,7 @@ export enum SupportedLanguages {
   Dart = 'dart',
   Vue = 'vue',
   Lua = 'lua',
+  R = 'r',
   /** Standalone regex processor — no tree-sitter, no LanguageProvider. */
   Cobol = 'cobol',
   Zig = 'zig',

@@ -19,15 +19,111 @@
  */
 import type { CaptureMatch, ParsedImport } from 'gitnexus-shared';
 
-function stripLuaString(s: string): string {
-  const long = s.match(/^\[(=*)\[([\s\S]*)\]\1\]$/);
-  return long ? long[2] : stripQuotes(s);
+const LUA_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  a: '\x07',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+  '\\': '\\',
+  '"': '"',
+  "'": "'",
+};
+
+/**
+ * Decode a Lua short-string body (inside `"..."` or `'...'`) per the Lua
+ * reference manual §3.1: simple escapes, escaped newlines, `\z` whitespace
+ * skipping, `\xXX`, `\ddd`, and `\u{XXX}` Unicode escapes.
+ */
+function decodeLuaShortString(body: string): string {
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch !== '\\' || i + 1 >= body.length) {
+      out += ch;
+      continue;
+    }
+    const next = body[i + 1];
+    if (next in LUA_SIMPLE_ESCAPES) {
+      out += LUA_SIMPLE_ESCAPES[next];
+      i += 1;
+      continue;
+    }
+    if (next === '\r' || next === '\n') {
+      // Escaped newline (CRLF, LFCR, LF, or CR) produces a single LF.
+      out += '\n';
+      if (
+        i + 2 < body.length &&
+        ((next === '\r' && body[i + 2] === '\n') || (next === '\n' && body[i + 2] === '\r'))
+      ) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (next === 'z') {
+      // \z skips the following span of whitespace characters (including newlines).
+      let j = i + 2;
+      while (j < body.length && /[ \t\r\n\f\v]/.test(body[j])) j++;
+      i = j - 1;
+      continue;
+    }
+    if (next === 'x' && i + 3 < body.length) {
+      const hex = body.slice(i + 2, i + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 3;
+        continue;
+      }
+    }
+    if (next === 'u' && body[i + 2] === '{') {
+      const close = body.indexOf('}', i + 3);
+      if (close > i + 3) {
+        const hex = body.slice(i + 3, close);
+        if (/^[0-9a-fA-F]+$/.test(hex)) {
+          const codePoint = parseInt(hex, 16);
+          if (codePoint <= 0x10ffff) {
+            out += String.fromCodePoint(codePoint);
+            i = close;
+            continue;
+          }
+        }
+      }
+    }
+    if (next >= '0' && next <= '9') {
+      let end = i + 2;
+      while (end < body.length && end < i + 4 && body[end] >= '0' && body[end] <= '9') {
+        end++;
+      }
+      const value = parseInt(body.slice(i + 1, end), 10);
+      if (value <= 255) {
+        out += String.fromCharCode(value);
+        i = end - 1;
+        continue;
+      }
+    }
+    // Fallback for unrecognized escape sequences: preserve the escaped char.
+    out += next;
+    i += 1;
+  }
+  return out;
 }
 
-function stripQuotes(s: string): string {
-  const quoted = s.match(/^(?:(["'])([\s\S]*)\1|\[(=*)\]([\s\S]*)\]\3\])$/);
-  if (!quoted) return s;
-  return quoted[2] ?? quoted[4] ?? '';
+function stripLuaString(s: string): string {
+  const long = s.match(/^\[(=*)\[([\s\S]*)\]\1\]$/);
+  if (long) {
+    // Lua long-bracket strings discard a single immediate leading newline
+    // (\r\n, \n\r, \n, or \r) after the opening delimiter (Lua §3.1).
+    return long[2].replace(/^(?:\r\n|\n\r|\n|\r)/, '');
+  }
+  const quoted = s.match(/^(["'])([\s\S]*)\1$/);
+  if (quoted) {
+    return decodeLuaShortString(quoted[2]);
+  }
+  return s;
 }
 
 export function interpretLuaImport(captures: CaptureMatch): ParsedImport | null {

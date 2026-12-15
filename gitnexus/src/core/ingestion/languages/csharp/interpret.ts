@@ -15,7 +15,24 @@ import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'git
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
-export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | null {
+export type CsharpParsedImport = ParsedImport & {
+  readonly writtenTarget?: string;
+  readonly importsMembers?: boolean;
+  readonly externalAlias?: boolean;
+};
+
+export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImport | null {
+  const external = captures['@import.external-alias']?.text;
+  if (external) {
+    return {
+      kind: 'alias',
+      localName: external,
+      alias: external,
+      importedName: '*',
+      targetRaw: external + '::',
+      externalAlias: true,
+    };
+  }
   const kindCap = captures['@import.kind'];
   const sourceCap = captures['@import.source'];
   const nameCap = captures['@import.name'];
@@ -23,6 +40,11 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
 
   const kind = kindCap?.text;
   if (kind === undefined || sourceCap === undefined) return null;
+  const writtenTarget = captures['@import.written-target']?.text;
+  const modifiers = {
+    ...(captures['@import.global'] ? { global: true } : {}),
+    ...(writtenTarget ? { writtenTarget } : {}),
+  };
 
   switch (kind) {
     case 'namespace': {
@@ -34,6 +56,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         localName: nameCap?.text ?? sourceCap.text.split('.').pop() ?? sourceCap.text,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     case 'alias': {
@@ -47,6 +70,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         importedName,
         alias: aliasCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     case 'static': {
@@ -60,9 +84,11 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
       const lastSegment = sourceCap.text.split('.').pop() ?? sourceCap.text;
       return {
         kind: 'namespace',
+        importsMembers: true,
         localName: lastSegment,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     default:
@@ -77,10 +103,20 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
-  // Strip nullable suffix (`User?` → `User`), single-arg generic wrapper
-  // (`List<User>` → `User`), and qualifier (`System.User` → `User`) so
-  // receiver-typed resolution treats these identically.
-  const rawType = stripQualifier(stripGeneric(stripNullable(typeCap.text.trim())));
+  const withoutNullable = stripNullable(typeCap.text.trim());
+  // A scoped local or dynamic store describes the receiver itself, including any array or generic wrapper.
+  if (captures['@type-binding.extent'])
+    return {
+      boundName: nameCap.text,
+      rawTypeName: withoutNullable,
+      source: 'annotation',
+      ...(captures['@csharp.dynamic-store'] ? { declaredSpelling: 'dynamic' } : {}),
+    };
+  const rawType =
+    captures['@type-binding.nullable-field'] !== undefined
+      ? nullableFieldReceiverType(withoutNullable)
+      : stripQualifier(stripGeneric(withoutNullable));
+  if (rawType === null) return null;
 
   // Anchor captures distinguish the source of the binding. Order
   // matters: more-specific anchors take precedence.
@@ -92,6 +128,19 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 
   return { boundName: nameCap.text, rawTypeName: rawType, source };
+}
+
+/** A nullable field retains its wrapper. An outer qualifier needs namespace-aware lookup. */
+function nullableFieldReceiverType(type: string): string | null {
+  // Comments and generic arguments can contain dots outside the receiver name.
+  const spelling = type.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, '');
+  let depth = 0;
+  for (const char of spelling) {
+    if (char === '<') depth++;
+    else if (char === '>') depth = Math.max(0, depth - 1);
+    else if (char === '.' && depth === 0) return null;
+  }
+  return type;
 }
 
 /** Member accesses we want to preserve through qualifier stripping.

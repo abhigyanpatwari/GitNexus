@@ -70,7 +70,15 @@
 import { lookupLexicalName } from '../name-claims.js';
 import type { NodeLabel } from '../../graph/types.js';
 import type { SymbolDefinition } from '../symbol-definition.js';
-import type { BindingRef, Callsite, DefId, LookupParams, Resolution, ScopeId } from '../types.js';
+import type {
+  BindingRef,
+  Callsite,
+  DefId,
+  LookupParams,
+  NameLookupOptions,
+  Resolution,
+  ScopeId,
+} from '../types.js';
 import type { OriginForTieBreak } from '../origin-priority.js';
 import { composeEvidence, confidenceFromEvidence, type RawSignals } from './evidence.js';
 import { compareByConfidenceWithTiebreaks, type TieBreakKey } from './tie-breaks.js';
@@ -235,9 +243,15 @@ function walkLexicalChain(
       visited.add(id);
       const scope = ctx.scopes.getScope(id);
       if (scope === undefined) return true;
-      const bindings = (scope.bindings.get(name) ?? []).filter((binding) =>
+      // The scope's own declarations first; then what its imports bring in.
+      let bindings = (scope.bindings.get(name) ?? []).filter((binding) =>
         acceptedKinds.has(binding.def.type),
       );
+      if (bindings.length === 0) {
+        bindings = (ctx.bindingsAt?.(id, name) ?? []).filter((binding) =>
+          acceptedKinds.has(binding.def.type),
+        );
+      }
       if (bindings.length > 0) {
         for (const binding of bindings) recordLexicalHit(perCandidate, binding, depth);
         return true;
@@ -248,8 +262,13 @@ function walkLexicalChain(
     return id !== null;
   }
   const options = { position: params.lookupPosition, purpose: params.lookupPurpose };
-  const claim = lookupLexicalName(startScope, name, { scopes: ctx.scopes }, options);
+  const claim = lookupName(ctx, startScope, name, options);
+  ctx.onLexicalClaim?.(name, claim);
   if (claim.status !== 'absent') {
+    // Ownership without a candidate still blocks global fallback. There is no
+    // ranking evidence to attach, so measuring its ancestor distance is wasted
+    // work (and quadratic for references in a chain of nested closures).
+    if (!claim.bindings.some((binding) => acceptedKinds.has(binding.def.type))) return true;
     let depth = 0;
     let owner = ctx.scopes.getScope(startScope);
     const visited = new Set<ScopeId>();
@@ -265,10 +284,7 @@ function walkLexicalChain(
     return true;
   }
   const rootName = name.split('.', 1)[0]!;
-  return (
-    rootName !== name &&
-    lookupLexicalName(startScope, rootName, { scopes: ctx.scopes }, options).status !== 'absent'
-  );
+  return rootName !== name && lookupName(ctx, startScope, rootName, options).status !== 'absent';
 }
 
 function recordLexicalHit(
@@ -334,6 +350,9 @@ function resolveReceiverOwner(
     return lookupReceiverType(startScope, params.explicitReceiver.name, ctx, params);
   }
 
+  if (ctx.scopes.getScope(startScope)?.lookupPolicy?.allowImplicitReceiver === false)
+    return undefined;
+
   // Implicit `self` / `this` — the scope's typeBindings should carry it.
   for (const implicitName of IMPLICIT_RECEIVERS) {
     const owner = lookupReceiverType(startScope, implicitName, ctx, params);
@@ -370,32 +389,34 @@ function resolveReceiverOwner(
  */
 const IMPLICIT_RECEIVERS: readonly string[] = Object.freeze(['self', 'this', '$this']);
 
+function lookupName(
+  ctx: RegistryContext,
+  scope: ScopeId,
+  name: string,
+  options: NameLookupOptions,
+) {
+  return (
+    ctx.lexicalLookup?.(scope, name, options) ??
+    lookupLexicalName(scope, name, { scopes: ctx.scopes }, options)
+  );
+}
+
 function lookupReceiverType(
   startScope: ScopeId,
   receiverName: string,
   ctx: RegistryContext,
   params: CoreLookupParams,
 ): DefId | undefined {
-  const claim = lookupLexicalName(
-    startScope,
-    receiverName,
-    { scopes: ctx.scopes },
-    {
-      position: params.lookupPosition,
-      purpose: 'value',
-    },
-  );
+  const claim = lookupName(ctx, startScope, receiverName, {
+    position: params.lookupPosition,
+    purpose: 'value',
+  });
   const typeRef = claim.typeBinding;
   if (typeRef === undefined) return undefined;
-  const typeClaim = lookupLexicalName(
-    typeRef.declaredAtScope,
-    typeRef.rawName,
-    { scopes: ctx.scopes },
-    {
-      position: typeRef.lookupPosition,
-      purpose: typeRef.lookupPurpose ?? 'type',
-    },
-  );
+  const typeClaim = lookupName(ctx, typeRef.declaredAtScope, typeRef.rawName, {
+    position: typeRef.lookupPosition,
+    purpose: typeRef.lookupPurpose ?? 'type',
+  });
   if (typeClaim.status !== 'absent') {
     const candidates = new Map(
       typeClaim.bindings

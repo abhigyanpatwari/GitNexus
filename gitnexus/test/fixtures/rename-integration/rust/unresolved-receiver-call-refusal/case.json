@@ -1,0 +1,33 @@
+{
+  "language": "rust",
+  "description": "Rename a method whose name an unproven receiver call outside a macro also writes: the call has no source target, so the rename is refused. The target is the impl method: the index records it as a Function whose 0-based startLine is 1.",
+  "categories": ["call-graph", "macro-arguments", "negative", "unchanged-on-error"],
+  "target": {
+    "name": "save",
+    "kind": "Function",
+    "file": "lib.rs",
+    "startLine": 1
+  },
+  "newName": "persist",
+  "expect": {
+    "status": "error",
+    "code": "ambiguous_reference",
+    "planningStatus": "blocked"
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "typed",
+        "kind": "Function",
+        "file": "lib.rs"
+      },
+      "to": {
+        "name": "save",
+        "kind": "Function",
+        "file": "lib.rs",
+        "startLine": 1
+      }
+    }
+  ]
+}

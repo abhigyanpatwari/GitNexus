@@ -15,7 +15,11 @@ import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadNodeWorkspacePackages } from '../../src/core/ingestion/import-resolvers/node-workspace-packages.js';
+import {
+  importsExpressFour,
+  loadNodeWorkspacePackages,
+  nodePackageIsEsm,
+} from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
 
 const roots: string[] = [];
 
@@ -38,6 +42,194 @@ afterAll(() => {
 });
 
 describe('workspace boundary', () => {
+  it('uses the nearest package format beyond the workspace discovery depth', async () => {
+    const deep = Array.from({ length: 25 }, (_, i) => `d${i}`).join('/');
+    const root = repo({
+      'package.json': JSON.stringify({ type: 'module', workspaces: ['packages/*'] }),
+      [`${deep}/common/package.json`]: JSON.stringify({ type: 'commonjs', name: 'deep-common' }),
+      [`${deep}/common/nested/package.json`]: JSON.stringify({ type: 'module' }),
+      [`${deep}/untyped/package.json`]: '{}',
+    });
+    const packages = await loadNodeWorkspacePackages(root);
+    expect(nodePackageIsEsm(`${deep}/common/src/x.js`, packages)).toBe(false);
+    expect(nodePackageIsEsm(`${deep}/common/nested/x.ts`, packages)).toBe(true);
+    expect(nodePackageIsEsm(`${deep}/untyped/x.js`, packages)).toBe(false);
+    expect(nodePackageIsEsm(`${deep}/other/x.js`, packages)).toBe(true);
+    expect(packages?.byName.has('deep-common')).toBe(false);
+  });
+
+  it('finds a deeply nested module even when no shallow package uses ESM', async () => {
+    const deep = Array.from({ length: 26 }, () => 'level').join('/');
+    const root = repo({ [`${deep}/package.json`]: JSON.stringify({ type: 'module' }) });
+    const packages = await loadNodeWorkspacePackages(root);
+    expect(nodePackageIsEsm(`${deep}/x.js`, packages)).toBe(true);
+    expect(nodePackageIsEsm('outside/x.js', packages)).toBe(false);
+  });
+
+  it('skips a linked package directory beyond the discovery depth', async () => {
+    const deep = Array.from({ length: 25 }, () => 'level').join('/');
+    const root = repo({ [`${deep}/ordinary/package.json`]: '{"type":"module"}' });
+    const other = repo({ 'package.json': '{"type":"module"}' });
+    fs.symlinkSync(other, path.join(root, deep, 'linked'), 'junction');
+    const packages = await loadNodeWorkspacePackages(root);
+    expect(nodePackageIsEsm(`${deep}/ordinary/x.js`, packages)).toBe(true);
+    expect(nodePackageIsEsm(`${deep}/missing/x.js`, packages)).toBe(false);
+    expect(nodePackageIsEsm(`${deep}/linked/x.js`, packages)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'skips a linked manifest beyond the discovery depth',
+    async () => {
+      const deep = Array.from({ length: 25 }, () => 'level').join('/');
+      const root = repo({ [`${deep}/target.json`]: '{"type":"module"}' });
+      fs.symlinkSync('target.json', path.join(root, deep, 'package.json'));
+      const packages = await loadNodeWorkspacePackages(root);
+      expect(nodePackageIsEsm(`${deep}/x.js`, packages)).toBe(false);
+    },
+  );
+
+  it('captures only governing input formats and observes edits on a fresh capture', async () => {
+    const deep = Array.from({ length: 25 }, () => 'level').join('/');
+    const root = repo({
+      [`${deep}/used/package.json`]: '{"type":"module"}',
+      [`${deep}/unused/package.json`]: '{"type":"module"}',
+      [`${deep}/node_modules/ignored/package.json`]: '{"type":"module"}',
+    });
+    const used = `${deep}/used/src/index.js`;
+    const unused = `${deep}/unused/index.js`;
+    const ignored = `${deep}/node_modules/ignored/src/index.ts`;
+    const unseeded = await loadNodeWorkspacePackages(root);
+    expect(nodePackageIsEsm(unused, unseeded)).toBe(true);
+    const filePaths = [used, `${deep}/unused/asset.svg`, ignored];
+    const captured = await loadNodeWorkspacePackages(root, { scanFiles: filePaths });
+    expect(nodePackageIsEsm(used, captured)).toBe(true);
+    expect(captured?.packageModules?.has(`${deep}/unused`)).toBe(false);
+    expect(captured?.packageModules?.has(`${deep}/node_modules/ignored`)).toBe(false);
+    fs.writeFileSync(path.join(root, deep, 'used/package.json'), '{}');
+    expect(nodePackageIsEsm(used, captured)).toBe(true);
+    const fresh = await loadNodeWorkspacePackages(root, { fresh: true, filePaths });
+    expect(nodePackageIsEsm(used, fresh)).toBe(false);
+    expect(await loadNodeWorkspacePackages(root, { scanFiles: filePaths })).toBe(captured);
+    const nextScan = await loadNodeWorkspacePackages(root, { scanFiles: [...filePaths] });
+    expect(nodePackageIsEsm(used, nextScan)).toBe(false);
+  });
+
+  // The extensions are the ones language detection gives the JavaScript and TypeScript providers.
+  it.each(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'])(
+    'captures the Express declaration above a %s file beyond the discovery depth',
+    async (extension) => {
+      const deep = Array.from({ length: 25 }, () => 'level').join('/');
+      const root = repo({ [`${deep}/app/package.json`]: '{"dependencies":{"express":"^4.21.2"}}' });
+      const file = `${deep}/app/src/routes${extension}`;
+      const packages = await loadNodeWorkspacePackages(root, { scanFiles: [file] });
+      expect(importsExpressFour(file, { nodeWorkspacePackages: packages })).toBe(true);
+    },
+  );
+
+  it('does not capture a manifest for a file that is neither JavaScript nor TypeScript', async () => {
+    const deep = Array.from({ length: 25 }, () => 'level').join('/');
+    const root = repo({ [`${deep}/app/package.json`]: '{"dependencies":{"express":"^4.21.2"}}' });
+    const file = `${deep}/app/src/routes.svg`;
+    const packages = await loadNodeWorkspacePackages(root, { scanFiles: [file] });
+    expect(packages?.expressDirs?.has(`${deep}/app`)).toBe(false);
+  });
+
+  it('inherits the nearest parent module format without admitting packages outside the checkout', async () => {
+    const parent = repo({
+      'package.json': JSON.stringify({ name: 'outside', type: 'module' }),
+      'app/repo/src/index.ts': '',
+      'app/repo/nested/package.json': '{}',
+      'app/node_modules/dependency/src/index.ts': '',
+    });
+    const packages = await loadNodeWorkspacePackages(path.join(parent, 'app/repo'));
+    expect(nodePackageIsEsm('src/index.ts', packages)).toBe(true);
+    expect(nodePackageIsEsm('nested/index.ts', packages)).toBe(false);
+    expect(packages?.byName.has('outside')).toBe(false);
+    const dependency = await loadNodeWorkspacePackages(
+      path.join(parent, 'app/node_modules/dependency'),
+    );
+    expect(nodePackageIsEsm('src/index.ts', dependency)).toBe(false);
+  });
+
+  // `require('express')` resolves upward from the checkout as the module format does, so a
+  // checkout inside a package that declares Express is read like one inside a package that
+  // declares `"type": "module"`.
+  const express = (range: string): string => JSON.stringify({ dependencies: { express: range } });
+  it.each([
+    ['a parent declares Express 4 and the checkout has no manifest', {}, true],
+    [
+      'the checkout declares Express 5 under a parent that declares 4',
+      { 'app/repo': '^5.3.0' },
+      false,
+    ],
+    [
+      'the checkout declares Express 4 under a parent that declares 5',
+      { 'app/repo': '^4.21.2' },
+      true,
+    ],
+    ['the checkout manifest does not declare express', { 'app/repo': null }, true],
+    ['an intermediate manifest does not declare express', { app: null }, true],
+    [
+      'the nearest declaring ancestor is Express 5 and a farther one is 4',
+      { app: '^5.3.0' },
+      false,
+    ],
+  ] as const)('reads the parent Express declaration: %s', async (_label, manifests, expected) => {
+    const parent = repo({
+      'package.json': express('~4.21.0'),
+      'app/repo/src/server.ts': '',
+    });
+    for (const [dir, range] of Object.entries(manifests)) {
+      fs.writeFileSync(
+        path.join(parent, dir, 'package.json'),
+        range === null ? JSON.stringify({ name: 'no-express' }) : express(range),
+      );
+    }
+    const packages = await loadNodeWorkspacePackages(path.join(parent, 'app/repo'));
+    expect(importsExpressFour('src/server.ts', { nodeWorkspacePackages: packages })).toBe(expected);
+  });
+
+  it.each([
+    ['the checkout is a node_modules directory', 'node_modules/dep'],
+    [
+      'a node_modules directory lies between the checkout and the declaring manifest',
+      'node_modules/dep/repo',
+    ],
+  ])(
+    'does not read an Express declaration beyond a node_modules boundary: %s',
+    async (_label, at) => {
+      const parent = repo({
+        'package.json': express('~4.21.0'),
+        [`${at}/src/server.ts`]: '',
+      });
+      const packages = await loadNodeWorkspacePackages(path.join(parent, at));
+      expect(importsExpressFour('src/server.ts', { nodeWorkspacePackages: packages })).toBe(false);
+    },
+  );
+
+  it.each([
+    ['is not valid JSON', '{ not json'],
+    ['is not an object', 'null'],
+  ])('stops at a parent manifest that %s, as the module format does', async (_label, contents) => {
+    const parent = repo({
+      'package.json': express('~4.21.0'),
+      'app/package.json': contents,
+      'app/repo/src/server.ts': '',
+    });
+    const packages = await loadNodeWorkspacePackages(path.join(parent, 'app/repo'));
+    expect(importsExpressFour('src/server.ts', { nodeWorkspacePackages: packages })).toBe(false);
+  });
+
+  it('captures fresh rename configuration without replacing the indexing memo', async () => {
+    const root = repo({ 'package.json': pkg('original') });
+    const indexed = await loadNodeWorkspacePackages(root);
+    fs.writeFileSync(path.join(root, 'package.json'), pkg('changed'));
+    const fresh = await loadNodeWorkspacePackages(root, { fresh: true });
+    expect(fresh?.byName.has('changed')).toBe(true);
+    expect(fresh?.byName.has('original')).toBe(false);
+    expect(await loadNodeWorkspacePackages(root)).toBe(indexed);
+    expect(indexed?.byName.has('original')).toBe(true);
+  });
   it('admits a package the pnpm globs declare', async () => {
     const root = repo({
       'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n',

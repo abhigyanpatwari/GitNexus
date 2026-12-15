@@ -21,6 +21,18 @@
  */
 
 import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
+import { canonicalName } from './identifiers.js';
+
+/** Only a complete parameter list proves a named argument cannot bind. */
+export function hasUnboundNamedArgument(
+  args: readonly { readonly name?: string }[],
+  names: readonly string[] | undefined,
+  count: number,
+): boolean {
+  if (names?.length !== count || names.some((name) => !name)) return false;
+  const parameters = new Set(names.map(canonicalName));
+  return args.some((arg) => !!arg.name && !parameters.has(canonicalName(arg.name)));
+}
 
 export function csharpArityCompatibility(
   def: SymbolDefinition,

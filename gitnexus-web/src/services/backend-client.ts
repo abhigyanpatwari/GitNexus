@@ -9,6 +9,7 @@
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import { CircuitOpenError, ResilientFetchExhaustedError, resilientFetch } from 'gitnexus-shared';
 import {
+  SAME_ORIGIN_BACKEND_URL,
   AUTH_TOKEN_STORAGE_KEY,
   LARGE_GRAPH_NODE_THRESHOLD,
   LARGE_GRAPH_EDGE_THRESHOLD,
@@ -80,6 +81,19 @@ export interface EnrichedSearchResult {
   };
   cluster?: string;
   processes?: Array<{ id: string; label: string; step?: number; stepCount?: number }>;
+}
+
+/** Search results and any server-reported limitation on search coverage. */
+export interface SearchResponse {
+  results: EnrichedSearchResult[];
+  warning?: string;
+}
+
+export interface SearchOptions {
+  limit?: number;
+  mode?: 'hybrid' | 'semantic' | 'bm25';
+  enrich?: boolean;
+  repo?: string;
 }
 
 export interface GrepResult {
@@ -326,6 +340,8 @@ export function streamSSE<T = unknown>(
 
         const decoder = new TextDecoder();
         let buffer = '';
+        // A network chunk can end between an event's type and its data.
+        let eventType = 'message';
 
         while (true) {
           const { done, value } = await reader.read();
@@ -335,8 +351,11 @@ export function streamSSE<T = unknown>(
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
 
-          let eventType = 'message';
           for (const line of lines) {
+            if (line === '' || line === '\r') {
+              eventType = 'message';
+              continue;
+            }
             if (line.startsWith('id: ')) {
               lastEventId = line.slice(4).trim();
               continue;
@@ -450,6 +469,12 @@ function stripBackendUrlCredentials(url: string): string {
  */
 export function normalizeServerUrl(input: string): string {
   let url = input.trim().replace(/\/+$/, '');
+
+  // A same-origin deployment's base is kept as configured: a prefix such as
+  // `/proxy/api` names where the API is mounted, not a pasted endpoint, so the
+  // `/api` cleanup below is for hand-entered and absolute URLs only (#3593).
+  // That base is resolved from the page origin, so it carries no credentials.
+  if (SAME_ORIGIN_BACKEND_URL !== undefined && url === SAME_ORIGIN_BACKEND_URL) return url;
 
   if (!url.startsWith('http://') && !url.startsWith('https://')) {
     if (url.startsWith('localhost') || url.startsWith('127.0.0.1')) {
@@ -802,6 +827,25 @@ export const probeBackendStatus = async (): Promise<BackendProbeStatus> => {
   }
 };
 
+/**
+ * Check that the backend can run a query against `repo`. `/api/health` only
+ * answers liveness; this goes through `/api/query`, the same path user queries
+ * take, so a missing repo or a graph database that cannot be opened reports as
+ * unavailable. Never throws.
+ */
+export const probeQueryService = async (repo?: string): Promise<boolean> => {
+  try {
+    const response = await fetchWithTimeout(`${_backendUrl}/api/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cypher: 'RETURN 1', repo }),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+};
+
 /** Fetch list of indexed repositories. */
 export const fetchRepos = async (): Promise<BackendRepo[]> => {
   const response = await fetchWithTimeout(`${_backendUrl}/api/repos`);
@@ -831,6 +875,38 @@ export const fetchRepoInfo = async (
   return { ...data, repoPath: data.repoPath ?? data.path };
 };
 
+/** A graph download that receives no data for this long fails as stalled. Every
+ * chunk restarts the clock, so a large graph that keeps streaming finishes. */
+const GRAPH_IDLE_TIMEOUT_MS = 120_000;
+/** Ceiling for the whole graph download. The idle limit is what catches a
+ * stalled server; this only stops one that trickles bytes indefinitely. */
+const GRAPH_DOWNLOAD_MAX_MS = 30 * 60_000;
+
+/**
+ * The error a failed graph download reports. fetchWithTimeout maps a timeout
+ * before the response arrives; one during the body read arrives as a raw
+ * DOMException. Both are reported the same way; any other error is unchanged.
+ */
+const graphDownloadError = (error: unknown, url: string, stalled: boolean): unknown => {
+  const timedOut =
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    (error instanceof BackendError && error.code === 'timeout');
+  if (!timedOut) return error;
+  if (stalled) {
+    return new BackendError(
+      `Graph download from ${url} stalled: no data for ${GRAPH_IDLE_TIMEOUT_MS}ms`,
+      0,
+      'timeout',
+    );
+  }
+  if (error instanceof BackendError) return error;
+  return new BackendError(
+    `Request to ${url} timed out after ${GRAPH_DOWNLOAD_MAX_MS}ms`,
+    0,
+    'timeout',
+  );
+};
+
 /** Fetch the graph (nodes + relationships). Content stripped by default.
  * `maxNodes`/`maxEdges` arm a streaming circuit breaker (#2178): if the streamed
  * count crosses either limit, the download aborts with a GraphTooLargeError
@@ -849,41 +925,68 @@ export const fetchGraph = async (
     .filter(Boolean)
     .join('&');
   const url = `${_backendUrl}/api/graph${params ? `?${params}` : ''}`;
-  // Large repos can take a while to serialize the graph — use an elevated timeout
-  const response = await fetchWithTimeout(url, { signal: opts?.signal }, 120_000);
-  await assertOk(response);
 
-  const contentType = response.headers.get('Content-Type') || '';
-  if (contentType.includes('application/x-ndjson')) {
-    return parseNdjsonGraphResponse(response, opts?.onProgress, opts?.maxNodes, opts?.maxEdges);
+  // fetchWithTimeout's timeout also covers the response body, so a fixed limit
+  // cut large downloads off while rows were still arriving (#705). An idle timer
+  // replaces it: it aborts with a TimeoutError, which resilientFetch treats as
+  // terminal, and every chunk restarts it.
+  const idle = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const restartIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(
+      () => idle.abort(new DOMException('Graph download stalled', 'TimeoutError')),
+      GRAPH_IDLE_TIMEOUT_MS,
+    );
+  };
+  const signal = opts?.signal ? AbortSignal.any([idle.signal, opts.signal]) : idle.signal;
+  const onProgress = (downloaded: number, total: number | null) => {
+    restartIdleTimer();
+    opts?.onProgress?.(downloaded, total);
+  };
+
+  restartIdleTimer();
+  try {
+    const response = await fetchWithTimeout(url, { signal }, GRAPH_DOWNLOAD_MAX_MS);
+    restartIdleTimer();
+    await assertOk(response);
+
+    const contentType = response.headers.get('Content-Type') || '';
+    if (contentType.includes('application/x-ndjson')) {
+      return await parseNdjsonGraphResponse(response, onProgress, opts?.maxNodes, opts?.maxEdges);
+    }
+
+    if (!response.body) {
+      return (await response.json()) as { nodes: GraphNode[]; relationships: GraphRelationship[] };
+    }
+
+    // Every chunk restarts the idle timer, including downloads without a progress callback.
+    const contentLength = response.headers.get('Content-Length');
+    const total = contentLength ? parseInt(contentLength, 10) : null;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let downloaded = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      downloaded += value.length;
+      onProgress(downloaded, total);
+    }
+
+    const combined = new Uint8Array(downloaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return JSON.parse(new TextDecoder().decode(combined));
+  } catch (error: unknown) {
+    throw graphDownloadError(error, url, idle.signal.aborted);
+  } finally {
+    clearTimeout(idleTimer);
   }
-
-  if (!opts?.onProgress || !response.body) {
-    return response.json() as Promise<{ nodes: GraphNode[]; relationships: GraphRelationship[] }>;
-  }
-
-  // Streaming download with progress
-  const contentLength = response.headers.get('Content-Length');
-  const total = contentLength ? parseInt(contentLength, 10) : null;
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let downloaded = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    downloaded += value.length;
-    opts.onProgress(downloaded, total);
-  }
-
-  const combined = new Uint8Array(downloaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return JSON.parse(new TextDecoder().decode(combined));
 };
 
 const parseNdjsonGraphResponse = async (
@@ -987,11 +1090,11 @@ export const runQuery = async (
   return (body.result ?? body) as Record<string, unknown>[];
 };
 
-/** Search with optional enrichment and mode selection. */
-export const search = async (
+/** Search with optional enrichment, retaining diagnostics even when there are no matches. */
+export const searchWithMetadata = async (
   query: string,
-  opts?: { limit?: number; mode?: 'hybrid' | 'semantic' | 'bm25'; enrich?: boolean; repo?: string },
-): Promise<EnrichedSearchResult[]> => {
+  opts?: SearchOptions,
+): Promise<SearchResponse> => {
   const response = await fetchWithTimeout(`${_backendUrl}/api/search`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1005,8 +1108,18 @@ export const search = async (
   });
   await assertOk(response);
   const body = await response.json();
-  return (body.results ?? []) as EnrichedSearchResult[];
+  const result: SearchResponse = { results: body.results ?? [] };
+  if (typeof body.warning === 'string' && body.warning.trim()) {
+    result.warning = body.warning;
+  }
+  return result;
 };
+
+/** Array-only search for graph consumers that do not render search diagnostics. */
+export const search = async (
+  query: string,
+  opts?: SearchOptions,
+): Promise<EnrichedSearchResult[]> => (await searchWithMetadata(query, opts)).results;
 
 /** Options for {@link grep} beyond pattern/repo/limit. */
 export interface GrepOptions {

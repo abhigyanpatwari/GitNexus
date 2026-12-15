@@ -55,9 +55,11 @@ export function setLuaHeritageFacts(filePath: string, facts: LuaCaptureSideChann
   _facts.set(filePath, facts);
 }
 
-/** Snapshot hook for `LanguageProvider.collectCaptureSideChannel`. */
+/** Snapshot and drain hook for `LanguageProvider.collectCaptureSideChannel`. */
 export function collectLuaCaptureSideChannel(filePath: string): LuaCaptureSideChannel | undefined {
-  return _facts.get(filePath);
+  const facts = _facts.get(filePath);
+  _facts.delete(filePath);
+  return facts;
 }
 
 /** Clear facts retained by a prior workspace pass in a long-lived process. */

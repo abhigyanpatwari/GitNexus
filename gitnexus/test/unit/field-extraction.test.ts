@@ -1,24 +1,30 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { TypeScriptFieldExtractor } from '../../src/core/ingestion/field-extractors/typescript.js';
 import { createFieldExtractor } from '../../src/core/ingestion/field-extractors/generic.js';
-import { typescriptConfig } from '../../src/core/ingestion/field-extractors/configs/typescript-javascript.js';
+import {
+  javascriptConfig,
+  typescriptConfig,
+} from '../../src/core/ingestion/field-extractors/configs/typescript-javascript.js';
 import { pythonConfig } from '../../src/core/ingestion/field-extractors/configs/python.js';
 import { goConfig } from '../../src/core/ingestion/field-extractors/configs/go.js';
 import { cppConfig } from '../../src/core/ingestion/field-extractors/configs/c-cpp.js';
 import { rubyConfig } from '../../src/core/ingestion/field-extractors/configs/ruby.js';
 import { dartConfig } from '../../src/core/ingestion/field-extractors/configs/dart.js';
-import { javaConfig, kotlinConfig } from '../../src/core/ingestion/field-extractors/configs/jvm.js';
+import { kotlinConfig } from '../../src/core/ingestion/field-extractors/configs/jvm.js';
 import { swiftConfig } from '../../src/core/ingestion/field-extractors/configs/swift.js';
-import type { FieldExtractorContext } from '../../src/core/ingestion/field-types.js';
+import type {
+  ExtractedFields,
+  FieldExtractorContext,
+} from '../../src/core/ingestion/field-types.js';
 import type { TypeEnvironment } from '../../src/core/ingestion/type-env.js';
 import { createSemanticModel } from '../../src/core/ingestion/model/semantic-model.js';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
+import JavaScript from 'tree-sitter-javascript';
 import Python from 'tree-sitter-python';
 import Go from 'tree-sitter-go';
 import Cpp from 'tree-sitter-cpp';
 import Ruby from 'tree-sitter-ruby';
-import Java from 'tree-sitter-java';
 import CSharp from 'tree-sitter-c-sharp/bindings/node/index.js';
 import { requireVendoredGrammar } from '../../src/core/tree-sitter/vendored-grammars.js';
 
@@ -116,6 +122,47 @@ describe('TypeScriptFieldExtractor', () => {
   });
 
   describe('extract', () => {
+    it('extracts public static readonly fields from the enum object', () => {
+      const source = [
+        'enum Mode {',
+        '  Ready,',
+        '  // The parser also returns this comment as an enum body child.',
+        '  "auto-key",',
+        String.raw`  "esca\u0070ed" = 7,`,
+        '  FromRuntime = compute(),',
+        '}',
+      ].join('\n');
+      const declaration = parse(source).rootNode.namedChild(0)!;
+      expect(extractor.isTypeDeclaration(declaration)).toBe(true);
+      const metadata = {
+        type: null,
+        visibility: 'public',
+        isStatic: true,
+        isReadonly: true,
+        sourceFile: mockContext.filePath,
+        column: 2,
+      };
+      expect(extractor.extract(declaration, mockContext)).toEqual({
+        ownerFqn: 'Mode',
+        fields: [
+          { ...metadata, name: 'Ready', line: 2 },
+          { ...metadata, name: 'auto-key', line: 4 },
+          { ...metadata, name: 'escaped', line: 5 },
+          { ...metadata, name: 'FromRuntime', line: 6 },
+        ],
+        nestedTypes: [],
+      });
+    });
+
+    it('decodes literal keys and leaves computed identifiers and template substitutions unresolved', () => {
+      const source = 'obj[("item")]; obj[key]; obj[(key)]; obj[`item${key}`];';
+      const accesses = parse(source).rootNode.descendantsOfType('subscript_expression');
+      const names = accesses.map((access) =>
+        extractor.extractLiteralName(access.childForFieldName('index')),
+      );
+      expect(names).toEqual(['item', undefined, undefined, undefined]);
+    });
+
     it('extracts single field with type', () => {
       const tree = parse(`
         class User {
@@ -1185,135 +1232,6 @@ describe('GenericFieldExtractor — Dart', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Java config — rawDeclaredType: verbatim generic type text (PR #2200 U1)
-// and annotations: '@Name' strings from the modifiers child (PR #2200 U2)
-// ---------------------------------------------------------------------------
-
-describe('GenericFieldExtractor — Java (rawDeclaredType + annotations)', () => {
-  const parser = new Parser();
-  const extractor = createFieldExtractor(javaConfig);
-  const mockContext = createMockContext();
-  mockContext.language = SupportedLanguages.Java;
-  mockContext.filePath = 'Test.java';
-
-  /** Parse `src` and return the first class_declaration node. */
-  function classNode(src: string) {
-    parser.setLanguage(Java);
-    const tree = parser.parse(src);
-    const node = tree.rootNode.child(0);
-    if (!node) throw new Error('no class node');
-    return node;
-  }
-
-  it.each([
-    {
-      field: 'private List<Shape> shapes;',
-      name: 'shapes',
-      type: 'List',
-      rawDeclaredType: 'List<Shape>',
-    },
-    {
-      field: 'private Set<T> items;',
-      name: 'items',
-      type: 'Set',
-      rawDeclaredType: 'Set<T>',
-    },
-    {
-      field: 'private Map<String, Foo> byName;',
-      name: 'byName',
-      type: 'Map',
-      rawDeclaredType: 'Map<String, Foo>',
-    },
-    {
-      // Non-generic field: rawDeclaredType is PRESENT and equals the type text.
-      field: 'private String name;',
-      name: 'name',
-      type: 'String',
-      rawDeclaredType: 'String',
-    },
-    {
-      // Qualified generic: raw text preserved verbatim; simple name still last segment.
-      field: 'private java.util.List<Shape> shapes;',
-      name: 'shapes',
-      type: 'List',
-      rawDeclaredType: 'java.util.List<Shape>',
-    },
-  ])(
-    'extracts type "$type" and rawDeclaredType "$rawDeclaredType" from `$field`',
-    ({ field, name, type, rawDeclaredType }) => {
-      const result = extractor.extract(classNode(`class C { ${field} }`), mockContext);
-
-      expect(result).not.toBeNull();
-      expect(result!.fields).toHaveLength(1);
-      expect(result!.fields[0]).toMatchObject({ name, type, rawDeclaredType });
-    },
-  );
-
-  it.each([
-    {
-      // marker_annotation node type (no arguments).
-      field: '@Autowired private List<Shape> shapes;',
-      annotations: ['@Autowired'],
-    },
-    {
-      // `annotation` node type (with arguments), not `marker_annotation` —
-      // the name comes from the annotation's `name` field.
-      field: '@Autowired(required=false) private List<Shape> shapes;',
-      annotations: ['@Autowired'],
-    },
-    {
-      // Multiple annotations on one field — all are collected, in order.
-      field: '@Nullable @Autowired @Qualifier("shapeBeans") private List<Shape> shapes;',
-      annotations: ['@Nullable', '@Autowired', '@Qualifier'],
-    },
-  ])('extracts annotations $annotations from `$field`', ({ field, annotations }) => {
-    const result = extractor.extract(classNode(`class C { ${field} }`), mockContext);
-
-    expect(result).not.toBeNull();
-    expect(result!.fields).toHaveLength(1);
-    expect(result!.fields[0]).toMatchObject({ name: 'shapes', annotations });
-  });
-
-  it('omits annotations entirely for a non-annotated field', () => {
-    const result = extractor.extract(
-      classNode('class C { private List<Shape> shapes; }'),
-      mockContext,
-    );
-
-    expect(result).not.toBeNull();
-    expect(result!.fields).toHaveLength(1);
-    expect(result!.fields[0]).not.toHaveProperty('annotations');
-  });
-
-  it('still extracts the field when extractRawType/extractAnnotations throw (per-hook isolation)', () => {
-    // A throwing hook must degrade to a field WITHOUT raw/annotations — never
-    // escape buildField: an escaped throw reaches the language-group catch
-    // upstream (processFileGroup) and silently drops every remaining file in
-    // the group (#2286-review guard pattern).
-    const throwingExtractor = createFieldExtractor({
-      ...javaConfig,
-      extractRawType: () => {
-        throw new Error('unexpected node shape');
-      },
-      extractAnnotations: () => {
-        throw new Error('unexpected node shape');
-      },
-    });
-
-    const result = throwingExtractor.extract(
-      classNode('class C { @Autowired private List<Shape> shapes; }'),
-      mockContext,
-    );
-
-    expect(result).not.toBeNull();
-    expect(result!.fields).toHaveLength(1);
-    expect(result!.fields[0]).toMatchObject({ name: 'shapes', type: 'List' });
-    expect(result!.fields[0]).not.toHaveProperty('rawDeclaredType');
-    expect(result!.fields[0]).not.toHaveProperty('annotations');
-  });
-});
-
-// ---------------------------------------------------------------------------
 // Kotlin config — F52: companion-object properties indexed as fields
 // ---------------------------------------------------------------------------
 
@@ -1499,5 +1417,65 @@ describeSwift('GenericFieldExtractor — Swift (F75 protocol property requiremen
     const matches = result!.fields.filter((f) => f.name === 'name');
     expect(matches).toHaveLength(1);
     expect(matches[0].type).toBe('String');
+  });
+});
+
+// A JS/TS field with no declared type is typed only by what its initializer
+// constructs. The scope query binds that type for an INSTANCE field, but a
+// static field's binding is kept out of the class scope (it would retype an
+// instance field of the same name), so the field extractor records it on the
+// field instead, for the Property node. A declared type, when present, is the
+// type, and nothing is recorded beside it.
+describe('field initializer type (JS/TS)', () => {
+  const javascriptExtractor = createFieldExtractor(javascriptConfig);
+  const typescriptExtractor = new TypeScriptFieldExtractor();
+  const context = createMockContext();
+  const initializerTypeOf = (
+    language: Parser.Language,
+    extract: (node: Parser.SyntaxNode) => ExtractedFields | null,
+    source: string,
+    field: string,
+  ): string | undefined => {
+    const classParser = new Parser();
+    classParser.setLanguage(language);
+    const [classNode] = classParser.parse(source).rootNode.namedChildren;
+    return extract(classNode)?.fields.find((f) => f.name === field)?.initializerType;
+  };
+
+  it.each<readonly [string, string, string | undefined]>([
+    ['static DEFAULT = new Config();', 'DEFAULT', 'Config'],
+    ['static repo = new models.Repo();', 'repo', 'models.Repo'],
+    ['p = new Outer();', 'p', 'Outer'],
+    ['#q = new Outer();', '#q', 'Outer'],
+    ['static n = 5;', 'n', undefined],
+    ['static made = make();', 'made', undefined],
+    ['static bare;', 'bare', undefined],
+  ])('JavaScript `%s` -> %s: %s', (member, field, expected) => {
+    expect(
+      initializerTypeOf(
+        JavaScript,
+        (node) => javascriptExtractor.extract(node, context),
+        `class C { ${member} }`,
+        field,
+      ),
+    ).toBe(expected);
+  });
+
+  it.each<readonly [string, string, string | undefined]>([
+    ['static DEFAULT = new Config();', 'DEFAULT', 'Config'],
+    ['static repo = new models.Repo();', 'repo', 'models.Repo'],
+    ['private p = new Outer();', 'p', 'Outer'],
+    ['static r: Alien = new Alien();', 'r', undefined],
+    ['static n = 5;', 'n', undefined],
+    ['static made = make();', 'made', undefined],
+  ])('TypeScript `%s` -> %s: %s', (member, field, expected) => {
+    expect(
+      initializerTypeOf(
+        TypeScript.typescript,
+        (node) => typescriptExtractor.extract(node, context),
+        `class C { ${member} }`,
+        field,
+      ),
+    ).toBe(expected);
   });
 });

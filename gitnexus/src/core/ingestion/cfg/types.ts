@@ -1,3 +1,5 @@
+import type { StatementValueFacts } from '../taint/value-refinement.js';
+
 /**
  * CFG data model — plain, JSON-serializable types (issue #2081, M1).
  *
@@ -107,6 +109,22 @@ export interface SiteRecord {
    */
   readonly args?: ReadonlyArray<readonly SiteArgOccurrence[]>;
   /**
+   * Bindings that appear as bare identifiers in each argument position
+   * (`exec(data)` / `exec(data.host + data)`), as opposed to only as the
+   * object of a *static* member-read (`exec(data.host)`). Trailing empties
+   * trimmed. Present (even as `[]`) when the harvester tracks bare-vs-member
+   * uses; absent when the provider does not — property-path suppression then
+   * under-kills.
+   */
+  readonly argBare?: ReadonlyArray<readonly number[]>;
+  /**
+   * Bindings read through a dynamic index (`data[key]`) in each argument
+   * position. The property is unproven, so barrier matching must not let a
+   * check on the whole binding or on one property vouch for that read
+   * (#4399 / #4424). Trailing empties trimmed; absent when no argument has one.
+   */
+  readonly argDynamic?: ReadonlyArray<readonly number[]>;
+  /**
    * Bindings defined by a declarator/assignment whose ENTIRE value (after
    * unwrapping parens/`await`/`as`/`!`) is this call — `const b = escape(t)`
    * ⇒ `[b]`. Per-declarator: `const a = t, b = escape(t)` attaches `[b]`
@@ -140,6 +158,12 @@ export interface SiteRecord {
    * included; dynamic `req[key]` is never recorded — documented KTD10 FN).
    */
   readonly property?: string;
+  /**
+   * Member read that continues past `property` (`req.body.cmd`, `req.body[k]`):
+   * the value read is part of `object.property`, not the property itself.
+   * Omit-when-absent; a harvester that does not track chain depth leaves it unset.
+   */
+  readonly deeper?: true;
   /**
    * Call-site anchor source position `[line (1-based), column (0-based)]` for
    * call/new sites only — member-read sites omit it (the resolved-id join only
@@ -199,6 +223,8 @@ export interface StatementFacts {
   readonly uses: readonly number[];
   readonly mayDefs?: readonly number[];
   readonly sites?: readonly SiteRecord[];
+  /** Optional normalized value/predicate structure; absent on legacy channels. */
+  readonly refinement?: StatementValueFacts;
 }
 
 /** A basic block: a maximal straight-line run of statements between leaders. */
@@ -216,6 +242,17 @@ export interface BasicBlockData {
    * hand-built or pre-M2 CFGs — the reaching-defs solver reports `no-facts`.
    */
   readonly statements?: readonly StatementFacts[];
+}
+
+/** Optional block metadata for expressions whose call targets become known during binding. */
+export type CallSourceRange = readonly [
+  startLine: number,
+  startCol: number,
+  endLine: number,
+  endCol: number,
+];
+export interface BlockWithCallRanges extends BasicBlockData {
+  readonly resolvedCallRanges?: readonly CallSourceRange[];
 }
 
 /**
@@ -254,6 +291,21 @@ export interface CfgEdgeData {
 /** One function's control-flow graph. `cfgSideChannel` is `readonly FunctionCfg[]`. */
 export interface FunctionCfg {
   readonly filePath: string;
+  /** Exact graph owner for executable regions that are not ordinary functions.
+   * Supplied by the provider; omission retains the source-anchor function join. */
+  readonly ownerId?: string;
+  /**
+   * Optional source-level function/method name (#3913 proto-guard discovery).
+   * Omit-when-absent — pre-upgrade channels and hand-built CFGs stay valid.
+   */
+  readonly functionName?: string;
+  /**
+   * Sorted unique characters that `param0` is proven to lie in (#3913), when
+   * the body is `return /^[class]+(?![\s\S])/i.test(param0)` (or an
+   * expression-bodied equivalent) with a refused-form-free class. `$` end
+   * anchors are refused (JS trailing-newline hole). Omit-when-absent.
+   */
+  readonly barrierAlphabet?: string;
   /** Source span of the owning function — anchors the BasicBlock node ids. */
   readonly functionStartLine: number;
   readonly functionEndLine: number;
@@ -275,6 +327,10 @@ export interface FunctionCfg {
    * {@link BasicBlockData.statements}. Present iff statement facts are.
    */
   readonly bindings?: readonly BindingEntry[];
+  /** Provider checked unsupported effects, including invisible closure writes. */
+  readonly refinementSafe?: boolean;
+  /** Exact primitive-string declaration contracts, never assertion-derived. */
+  readonly primitiveBindings?: readonly number[];
 }
 
 /**
@@ -284,6 +340,8 @@ export interface FunctionCfg {
  * `undefined` when the node is not a CFG-bearing function (the caller skips it).
  */
 export interface CfgVisitor<TNode = unknown> {
+  /** File-bound worker context, released after collection. Existing providers need no hook. */
+  forFile?(root: TNode, filePath: string): CfgVisitor<TNode>;
   buildFunctionCfg(fnNode: TNode, filePath: string): FunctionCfg | undefined;
 
   /**

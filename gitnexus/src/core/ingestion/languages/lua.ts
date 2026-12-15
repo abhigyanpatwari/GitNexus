@@ -10,27 +10,25 @@
  * tree + declarations + imports + reference sites. `interpretImport` turns
  * require()'s `@import.source` into a `namespace` ParsedImport when a local
  * binding is captured (`local X = require(...)`) so `X.foo()` resolves across
- * files, or `wildcard` for bare side-effect requires; the legacy
- * `importResolver` (luaRequireStrategy / suffixResolve) is bridged to resolve
- * `targetRaw` → file (no separate resolveImportTarget needed, mirroring
- * Ruby). This unlocks CALLS edges (from @reference.call.*) and IMPORTS edges.
+ * files, or `wildcard` for bare side-effect requires; `luaScopeResolver.resolveImportTarget`
+ * (lua/scope-resolver.ts) resolves `targetRaw` to workspace `.lua` / `/init.lua`
+ * files via a cached `SuffixIndex`. This unlocks CALLS edges (from
+ * `@reference.call.*`) and IMPORTS edges.
  *
  * `collectCaptureSideChannel` snapshots middleclass heritage pairs
  * (`class("Name", Parent)` + `function Obj:m()`) collected in the worker onto
  * `ParsedFile.captureSideChannel`, so `emitLuaHeritageEdges` emits EXTENDS +
  * HAS_METHOD on the main thread without re-reading or re-parsing (#1983).
  *
- * Pending: middleclass `__base` super-call resolution (Phase B2), plus
- * constructor/type/framework/entry-point inference outside this provider's
- * current scope.
+ * `Class.__base.method()` calls are resolved through `luaScopeResolver`'s
+ * qualified-receiver hook and generic MRO dispatch; constructor/type/framework/
+ * entry-point inference remain outside this provider's current scope.
  */
 import { SupportedLanguages } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
 import { LUA_QUERIES } from '../tree-sitter-queries.js';
 import { typeConfig as luaTypeConfig } from '../type-extractors/lua.js';
 import { luaExportChecker } from '../export-detection.js';
-import { createImportResolver } from '../import-resolvers/resolver-factory.js';
-import { luaImportConfig } from '../import-resolvers/configs/lua.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { luaCallConfig } from '../call-extractors/configs/lua.js';
 import { assertCloneable } from '../workers/clone-safety.js';
@@ -43,7 +41,6 @@ export const luaProvider = defineLanguage({
   treeSitterQueries: LUA_QUERIES,
   typeConfig: luaTypeConfig,
   exportChecker: luaExportChecker,
-  importResolver: createImportResolver(luaImportConfig),
   callExtractor: createCallExtractor(luaCallConfig),
   emitScopeCaptures: emitLuaScopeCaptures,
   collectCaptureSideChannel: (filePath) => assertCloneable(collectLuaCaptureSideChannel(filePath)),

@@ -17,7 +17,12 @@
  * through `parsedImports` — middleclass's single-arg form needs no marker
  * decomposition, and the parent is a bare identifier in the source.
  */
-import { type ParsedFile, type NodeLabel, type SymbolDefinition } from 'gitnexus-shared';
+import {
+  EdgeConfidence,
+  type ParsedFile,
+  type NodeLabel,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import {
   isClassLike,
   resolveInheritanceBaseInScope,
@@ -46,9 +51,9 @@ export function emitLuaHeritageEdges(
   ): SymbolDefinition | undefined => {
     if (scopes === undefined) return undefined;
     const [importName, exportName] = parent.split('.', 2);
-    const matches = (scopes.imports.get(parsed.moduleScope) ?? []).filter(
-      (edge) => edge.localName === importName && edge.targetFile !== null,
-    );
+    const matches = scopes.imports
+      .edgesAt(parsed.moduleScope)
+      .filter((edge) => edge.localName === importName && edge.targetFile !== null);
     if (matches.length !== 1) return undefined;
     const targetFile = matches[0]?.targetFile;
     if (targetFile === null || targetFile === undefined) return undefined;
@@ -114,7 +119,7 @@ export function emitLuaHeritageEdges(
         sourceId: childGid,
         targetId: parentGid,
         type: 'EXTENDS',
-        confidence: 0.85,
+        confidence: EdgeConfidence.resolvedInheritance,
         reason: 'lua-scope: middleclass inherits',
       });
     }
@@ -152,7 +157,7 @@ export function emitLuaHeritageEdges(
         sourceId: classGid,
         targetId: resolvedMethodGid,
         type: 'HAS_METHOD',
-        confidence: 0.85,
+        confidence: EdgeConfidence.resolvedReference,
         reason: 'lua-scope: middleclass method owner',
       });
     }

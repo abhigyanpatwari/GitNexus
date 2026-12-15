@@ -16,6 +16,7 @@ import {
   collectModifierTexts,
 } from '../../field-extractors/configs/helpers.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
+import { memoizeDeclarationFact } from '../declaration-facts.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -23,6 +24,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 // ---------------------------------------------------------------------------
 
 const CSHARP_VIS = new Set<MethodVisibility>(['public', 'private', 'protected', 'internal']);
+const REFERENCE_MODES = new Set(['ref', 'out', 'in']);
 
 /**
  * Walk the parameter_list of a method or constructor and return typed ParameterInfo
@@ -43,6 +45,21 @@ function extractCSharpParameters(node: SyntaxNode): ParameterInfo[] {
   const paramList = node.childForFieldName('parameters');
   if (!paramList) return [];
   return extractParametersFromList(paramList);
+}
+
+/** Passing mode is part of an overload's graph identity, including for a ref receiver. */
+function rawParameterType(parameter: SyntaxNode, typeNode: SyntaxNode | null): string | null {
+  const raw = typeNode?.text?.trim() ?? null;
+  if (!raw) return raw;
+  const mode = parameter.namedChildren.find(
+    (child) => child.type === 'modifier' && REFERENCE_MODES.has(child.text),
+  );
+  if (
+    mode?.text === 'ref' &&
+    parameter.namedChildren.some((child) => child.type === 'modifier' && child.text === 'readonly')
+  )
+    return `ref readonly ${raw}`;
+  return mode ? `${mode.text} ${raw}` : raw;
 }
 
 /** Extract parameters from a parameter_list node directly. */
@@ -103,7 +120,6 @@ function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
         let typeName: string | null = typeNode
           ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
           : null;
-
         // Detect ref / out modifiers inside the parameter node — prefix the type string
         for (let j = 0; j < child.namedChildCount; j++) {
           const c = child.namedChild(j);
@@ -128,7 +144,7 @@ function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
         params.push({
           name: nameNode.text,
           type: typeName,
-          rawType: typeNode?.text?.trim() ?? null,
+          rawType: rawParameterType(child, typeNode),
           isOptional,
           isVariadic: false,
         });
@@ -234,7 +250,7 @@ export const csharpMethodConfig: MethodExtractionConfig = {
     return undefined;
   },
 
-  extractParameters: extractCSharpParameters,
+  extractParameters: memoizeDeclarationFact(extractCSharpParameters),
 
   extractVisibility(node) {
     // Detect compound C# visibilities: protected internal, private protected
@@ -286,7 +302,7 @@ export const csharpMethodConfig: MethodExtractionConfig = {
     context: MethodExtractorContext,
   ): MethodInfo | null {
     // C# 12 primary constructors: class Point(int x, int y) { }
-    // The parameter_list is a direct named child of class_declaration/record_declaration
+    // The parameter_list is a direct named child of the class, struct or record
     // but has NO field name — it must be found by iterating named children.
     let paramList: SyntaxNode | null = null;
     for (let i = 0; i < ownerNode.namedChildCount; i++) {
@@ -308,8 +324,9 @@ export const csharpMethodConfig: MethodExtractionConfig = {
       receiverType: null,
       returnType: null,
       parameters,
-      // Reuse the config's extractVisibility on the owner declaration node
-      visibility: csharpMethodConfig.extractVisibility(ownerNode),
+      // Local modifiers only. The scope resolver combines partial declarations
+      // per compilation before publishing the effective constructor visibility.
+      visibility: hasModifier(ownerNode, 'modifier', 'abstract') ? 'protected' : 'public',
       isStatic: false,
       isAbstract: false,
       isFinal: false,

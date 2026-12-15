@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { escapeCypherString } from 'gitnexus-shared';
 import { createGraphRAGTools, type GraphRAGBackend } from '../../src/core/llm/tools';
 
 const noOpBackend: GraphRAGBackend = {
   executeQuery: async () => [],
-  search: async () => [],
+  search: async () => ({ results: [] }),
   grep: async () => ({ results: [], timedOut: false }),
   readFile: async () => '',
 };
@@ -19,6 +20,122 @@ describe('Graph-RAG impact risk contract', () => {
     expect(description).toContain('Shared-axes risk');
     expect(description).toContain('riskScale');
     expect(description).toContain('MCP File impact does not');
+  });
+
+  it.each(['upstream', 'downstream'] as const)(
+    'reports omitted name-only calls and never expands them on a %s walk',
+    async (direction) => {
+      const executeQuery = vi.fn(async (query: string) =>
+        query.includes("WHERE n.name = 'target'")
+          ? [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }]
+          : query.includes('1 AS depth')
+            ? [
+                {
+                  id: 'candidate',
+                  filePath: 'caller.c',
+                  edgeType: 'CALLS',
+                  reason: 'global-name-fallback',
+                },
+              ]
+            : [],
+      );
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction,
+        maxDepth: 3,
+      });
+      for (const [depth, aliases] of [
+        [2, ['r1']],
+        [3, ['r1', 'r2']],
+      ] as const) {
+        const query = executeQuery.mock.calls
+          .map(([sql]) => sql)
+          .find((sql) => sql.includes(depth + ' AS depth'));
+        for (const alias of aliases)
+          expect(query).toContain(alias + ".reason <> 'global-name-fallback'");
+      }
+      expect(output).toContain('RISK: UNKNOWN');
+      expect(output).toContain('Calls omitted because only the name matched: 1');
+    },
+  );
+
+  it('withholds a low verdict when direct callers are unavailable but depth two succeeds', async () => {
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+      if (query.includes('1 AS depth')) throw new Error('depth one failed');
+      if (query.includes('2 AS depth'))
+        return [{ id: 'indirect', name: 'indirect', nodeType: 'Function', filePath: 'two.ts' }];
+      return [];
+    });
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: 'target',
+      direction: 'upstream',
+      maxDepth: 2,
+    });
+    expect(output).toContain('indirect');
+    expect(output).toContain('RISK: UNKNOWN');
+    expect(output).toContain('Shared-axes: UNKNOWN');
+    expect(output).toContain('Failed depth queries: 1');
+    expect(output).toContain('Direct callers: unavailable');
+  });
+
+  it.each([
+    [2, 200, 200],
+    [2, 200, 201],
+    [3, 100, 100],
+    [3, 100, 101],
+  ])('checks d=%i with a %i-row budget and %i available rows', async (depth, limit, rows) => {
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'src/target.ts' }];
+      if (query.includes('1 AS depth')) return [{ id: 'direct', filePath: 'src/one.ts' }];
+      if (query.includes(depth + ' AS depth')) {
+        return Array.from({ length: rows }, (_, i) => ({
+          id: 'leaf-' + i,
+          filePath: 'src/leaf.ts',
+        }));
+      }
+      return [];
+    });
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: 'target',
+      direction: 'upstream',
+      maxDepth: depth,
+    });
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('LIMIT ' + (limit + 1)));
+    expect(output).toContain(limit + 1 + ' affected');
+    if (rows === limit) {
+      expect(output).toContain('RISK: LOW');
+      expect(output).not.toContain('Incomplete traversal');
+      expect(output).toContain('GRAPH ANALYSIS COMPLETE');
+    } else {
+      expect(output).toContain('RISK: UNKNOWN');
+      expect(output).toContain('Row limit exceeded at d=' + depth);
+      expect(output).not.toContain('GRAPH ANALYSIS COMPLETE');
+    }
+  });
+
+  it('reports an incomplete walk when every retained row is filtered out', async () => {
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'src/target.ts' }];
+      if (query.includes('1 AS depth'))
+        return Array.from({ length: 301 }, (_, i) => ({
+          id: 'node-' + i,
+          filePath: i < 300 ? 'a.test.ts' : 'src/overflow.ts',
+        }));
+      return [];
+    });
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: 'target',
+      direction: 'downstream',
+      maxDepth: 1,
+    });
+    expect(output).toContain('RISK: UNKNOWN');
+    expect(output).toContain('Row limit exceeded at d=1');
+    expect(output).not.toContain('self-contained');
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('LIMIT 301'));
   });
 
   it('renders failed enrichment as unavailable and fails the risk gate closed', async () => {
@@ -54,25 +171,24 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).not.toContain('AFFECTED PROCESSES:\n- None found');
     expect(output).toContain('RISK: UNKNOWN');
     expect(output).toContain('risk is unresolved because enrichment failed');
+    expect(output).not.toContain('GRAPH ANALYSIS COMPLETE');
     expect(output).toContain('- Processes affected: unavailable');
   });
 
-  it('preserves proved CRITICAL risk when the cluster query fails', async () => {
+  it('preserves proved CRITICAL risk from direct callers when the cluster query fails', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'")) {
         return [{ id: 'target-id', nodeType: 'Function', filePath: 'src/target.ts' }];
       }
       if (query.includes('MATCH (affected)-[r:CodeRelation]->(target)')) {
-        return [
-          {
-            id: 'caller-id',
-            name: 'caller',
-            nodeType: 'Function',
-            filePath: 'src/caller.ts',
-            edgeType: 'CALLS',
-            confidence: 1,
-          },
-        ];
+        return Array.from({ length: 301 }, (_, i) => ({
+          id: 'caller-' + i,
+          name: 'caller' + i,
+          nodeType: 'Function',
+          filePath: 'src/caller.ts',
+          edgeType: 'CALLS',
+          confidence: 1,
+        }));
       }
       if (query.includes('STEP_IN_PROCESS')) {
         return Array.from({ length: 5 }, (_, index) => ({
@@ -96,6 +212,9 @@ describe('Graph-RAG impact risk contract', () => {
     });
 
     expect(output).toContain('RISK: CRITICAL');
+    expect(output).toContain('Shared-axes: CRITICAL');
+    expect(output).toContain('Direct callers: at least 300');
+    expect(output).toContain('Row limit exceeded at d=1');
     expect(output).toContain('AFFECTED CLUSTERS:\n- Unavailable (enrichment query failed)');
     expect(output).toContain('- Processes affected: 5');
     expect(output).toContain('- Clusters affected: unavailable');
@@ -134,6 +253,7 @@ describe('Graph-RAG impact risk contract', () => {
 
     expect(output).toContain('- Core (classification-unavailable, 1 symbols)');
     expect(output).toContain('direct/indirect cluster classification is unavailable');
+    expect(output).not.toContain('GRAPH ANALYSIS COMPLETE');
     expect(output).not.toContain('process/module axes were unused');
   });
 
@@ -183,7 +303,7 @@ describe('Graph-RAG impact risk contract', () => {
       }
       const depth = query.includes('3 AS depth') ? 3 : query.includes('2 AS depth') ? 2 : 1;
       if (query.includes('CodeRelation') && query.includes(` ${depth} AS depth`)) {
-        return Array.from({ length: 200 }, (_, index) => ({
+        return Array.from({ length: [300, 200, 1][depth - 1] }, (_, index) => ({
           id: `d${depth}-${index}`,
           name: `node-${depth}-${index}`,
           nodeType: 'Function',
@@ -203,6 +323,7 @@ describe('Graph-RAG impact risk contract', () => {
     });
 
     expect(output).toContain('process/cluster enrichment is partial (first 500 symbols)');
+    expect(output).not.toContain('GRAPH ANALYSIS COMPLETE');
     expect(output).toContain('enrichment-truncated');
     expect(output).not.toContain('enrichment-budget-exhausted');
   });
@@ -252,4 +373,110 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('AMBIGUOUS TARGET');
     expect(output).toContain('Could not uniquely match');
   });
+
+  it.each([
+    ['upstream', "src/a'b\\c.ts", "src/a\\'b\\\\c.ts"],
+    ['downstream', "src/a'b\\c.ts", "src/a\\'b\\\\c.ts"],
+    ['upstream', undefined, "a\\'b\\\\c.ts"],
+    ['downstream', undefined, "a\\'b\\\\c.ts"],
+  ] as const)(
+    'escapes %s File queries with stored path %s',
+    async (direction, filePath, escapedPath) => {
+      const executeQuery = vi.fn(async (query: string) => {
+        if (query.includes('LIMIT 10')) return [{ id: 'file-id', nodeType: 'File', filePath }];
+        if (query.includes('1 AS depth')) {
+          return [{ id: 'other-id', name: 'other', nodeType: 'Function', filePath: 'other.ts' }];
+        }
+        return [];
+      });
+
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: "a'b\\c.ts",
+        direction,
+        maxDepth: 1,
+      });
+
+      const owner = direction === 'upstream' ? 'callee' : 'caller';
+      expect(executeQuery).toHaveBeenCalledWith(
+        expect.stringContaining(`WHERE ${owner}.filePath = '${escapedPath}'`),
+      );
+      expect(output).toContain('other.ts');
+    },
+  );
+
+  it('escapes Cypher string literals with backslash escapes rather than SQL quote doubling', async () => {
+    expect(escapeCypherString("we'ird\\path")).toBe("we\\'ird\\\\path");
+
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes('LIMIT 10')) {
+        return [
+          { id: "Function:src/a'b\\c.ts:fn", nodeType: 'Function', filePath: "src/a'b\\c.ts" },
+        ];
+      }
+      if (query.includes('FROM Process') || query.includes('MATCH (p:Process)')) {
+        return [{ id: "proc'1\\a", label: 'Proc 1', type: 'cross_community', stepCount: 1 }];
+      }
+      if (query.includes('MATCH (c:Community)')) {
+        return [
+          { id: "comm'1\\a", label: 'Comm 1', cohesion: 0.9, symbolCount: 2, description: 'desc' },
+        ];
+      }
+      if (query.includes('LIMIT 5')) {
+        return [
+          {
+            id: "Function:src/sym'bol\\name.ts:fn",
+            name: "sym'bol\\name",
+            filePath: "src/sym'bol\\name.ts",
+            nodeType: 'Function',
+          },
+        ];
+      }
+      return [];
+    });
+
+    await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: "a'b\\c",
+      direction: 'upstream',
+      maxDepth: 2,
+    });
+    await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: "src/a'b\\c.ts",
+      direction: 'downstream',
+      maxDepth: 2,
+    });
+
+    const queries = executeQuery.mock.calls.map(([sql]) => sql);
+    expect(queries.some((sql) => sql.includes("a\\'b\\\\c"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("Function:src/a\\'b\\\\c.ts:fn"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("src/a\\'b\\\\c.ts"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("''"))).toBe(false);
+
+    const explore = createGraphRAGTools({ ...noOpBackend, executeQuery }).find(
+      (candidate) => candidate.name === 'explore',
+    )!;
+    executeQuery.mockClear();
+    await explore.invoke({ target: "sym'bol\\name", type: 'symbol' });
+    await explore.invoke({ target: "proc'1\\a", type: 'process' });
+    await explore.invoke({ target: "comm'1\\a", type: 'cluster' });
+
+    const exploreQueries = executeQuery.mock.calls.map(([sql]) => sql);
+    expect(exploreQueries.some((sql) => sql.includes("sym\\'bol\\\\name"))).toBe(true);
+    expect(exploreQueries.some((sql) => sql.includes("proc\\'1\\\\a"))).toBe(true);
+    expect(exploreQueries.some((sql) => sql.includes("comm\\'1\\\\a"))).toBe(true);
+    expect(exploreQueries.some((sql) => sql.includes("''"))).toBe(false);
+  });
+
+  it.each(['symbol', 'cluster', 'process'] as const)(
+    'explore returns a not-found message when type %s has no match',
+    async (type) => {
+      const executeQuery = vi.fn(async () => []);
+      const explore = createGraphRAGTools({ ...noOpBackend, executeQuery }).find(
+        (candidate) => candidate.name === 'explore',
+      )!;
+
+      const output = await explore.invoke({ target: 'missing', type });
+
+      expect(output).toBe(`Could not find "missing" as a ${type}. Try search first.`);
+    },
+  );
 });

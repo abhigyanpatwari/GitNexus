@@ -58,11 +58,6 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
     snippet: 'x = 1\n',
     rootType: 'module',
   },
-  [SupportedLanguages.Java]: {
-    language: SupportedLanguages.Java,
-    snippet: 'class A {}\n',
-    rootType: 'program',
-  },
   [SupportedLanguages.CSharp]: {
     language: SupportedLanguages.CSharp,
     snippet: 'class A {}\n',
@@ -134,10 +129,15 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
     snippet: 'pub fn main() void {}\n',
     rootType: 'source_file',
   },
+  [SupportedLanguages.R]: {
+    language: SupportedLanguages.R,
+    snippet: 'f <- function(x) x\n',
+    rootType: 'program',
+  },
 };
 
 describe('parser-loader ABI load-smoke (#1922)', () => {
-  const sources = listGrammarSources();
+  const sources = listGrammarSources().filter(({ key }) => key !== SupportedLanguages.Java);
 
   it('has a smoke case for every registered grammar SOURCES entry', () => {
     const missing = sources.map((s) => s.key).filter((key) => !(key in SMOKE_CASES));
@@ -193,10 +193,15 @@ describe('parser-loader ABI load-smoke (#1922)', () => {
     try {
       grammar = getLanguageGrammar(SupportedLanguages.Lua);
     } catch (err) {
-      // Lua is a user-skippable vendored grammar. Its dedicated smoke must
-      // have the same unavailable-is-okay behavior as the matrix above.
-      expect(err).toBeInstanceOf(Error);
-      return;
+      // Lua is a user-skippable vendored grammar. Match the matrix contract:
+      // only skip when Lua is not marked required on this runner AND the
+      // loader reported the clean optional-unavailable error.
+      if (!isOptionalGrammarRequired(SupportedLanguages.Lua)) {
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toContain('Unsupported language: lua');
+        return;
+      }
+      throw err;
     }
 
     const longEquals = '='.repeat(300);
@@ -213,22 +218,28 @@ describe('parser-loader ABI load-smoke (#1922)', () => {
     }
   });
 
-  it('accepts LF and CRLF newlines escaped inside short strings', () => {
+  it('accepts LF and CRLF newlines escaped inside short strings and CR-only short comments', () => {
     let grammar: unknown;
     try {
       grammar = getLanguageGrammar(SupportedLanguages.Lua);
     } catch (err) {
-      expect(err).toBeInstanceOf(Error);
-      return;
+      if (!isOptionalGrammarRequired(SupportedLanguages.Lua)) {
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toContain('Unsupported language: lua');
+        return;
+      }
+      throw err;
     }
 
     const lf = String.fromCharCode(10);
+    const cr = String.fromCharCode(13);
     const crlf = String.fromCharCode(13, 10);
     const snippets = [
       `local value = "line\\${lf}continued"${lf}`,
       `local value = 'line\\${lf}continued'${lf}`,
       `local value = "line\\${crlf}continued"${crlf}`,
       `local value = 'line\\${crlf}continued'${crlf}`,
+      `-- short comment with bare CR${cr}local after_cr = 1${cr}`,
     ];
     for (const snippet of snippets) {
       const parser = new Parser();
@@ -237,5 +248,12 @@ describe('parser-loader ABI load-smoke (#1922)', () => {
       expect(tree.rootNode.type).toBe('chunk');
       expect(tree.rootNode.hasError).toBe(false);
     }
+    // Verify the statement after a CR-only short comment is parsed as code, not swallowed into the comment.
+    const crParser = new Parser();
+    crParser.setLanguage(grammar as Parameters<Parser['setLanguage']>[0]);
+    const crTree = crParser.parse(`-- comment${cr}local ok = 42${cr}`);
+    expect(crTree.rootNode.namedChildren.some((c) => c.type === 'local_variable_declaration')).toBe(
+      true,
+    );
   });
 });

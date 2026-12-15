@@ -38,6 +38,22 @@ rules:
       # file documents the split.
       - commit-fork-prebuilds.yml
 
+      # workflow_run is REQUIRED to analyse fork PRs in SonarQube Cloud: a
+      # fork's pull_request run cannot request the OIDC token the secretless
+      # login needs. Mitigated by: the pull request is resolved from
+      # workflow_run.head_sha / head_repository / head_branch via
+      # pulls?head=owner:branch and no fork-written value is read; the scan
+      # job reads the fork's files as data and installs, builds, compiles and
+      # runs nothing from them; scanner settings come from the default-branch
+      # revision and the project, pull request and revision are passed on the
+      # command line; permissions are contents:read, pull-requests:read and
+      # id-token:write; no cache is used; the Sonar token expires after 30
+      # minutes and can only submit an analysis. The scan job's checkout of
+      # refs/pull/N/head sets `allow-unsafe-pr-checkout` for this caller only,
+      # because actions/checkout refuses fork code under workflow_run without
+      # it. Header comment documents.
+      - sonarqube-fork.yml
+
       # pull_request_target needed by claude-code-action to access secrets
       # and post review comments on fork PRs. Mitigated by: PR checkouts pin
       # the fork's HEAD SHA (not the branch ref) to prevent TOCTOU races,
@@ -50,6 +66,16 @@ rules:
       # and the validate-title job (which runs untrusted `pull_request`
       # context) holds no write permissions. Header comment documents.
       - pr-labeler.yml
+
+      # pull_request_target is required for a label request on fork PRs to
+      # call the protected evaluator on main. This hosted handler checks
+      # out only github.sha (the trusted base commit), never PR code, and
+      # verifies the labeling actor's Maintain/Admin role plus the live
+      # label/head. Its token is read-only. The evaluator job calls trusted
+      # reusable workflow code under the existing main-only protected
+      # environment; no PR source is executed by this request handler.
+      # Tests lock down base checkout, maintainer gate and changed-head denial.
+      - pr-cost-evaluation.yml
 
   # Note: cache-poisoning is NOT exempted. The two prior findings in
   # publish.yml and the former release-candidate.yml were fixed structurally

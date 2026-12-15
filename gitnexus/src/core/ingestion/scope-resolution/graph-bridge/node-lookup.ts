@@ -18,7 +18,7 @@
  * format that downstream consumers (queries, edges, MCP) expect.
  */
 
-import type { NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
+import type { GraphNode, NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import {
   isOverloadableCallable,
@@ -43,12 +43,13 @@ function parseQualifiedFromId(id: string, label: NodeLabel, filePath: string): s
   if (!id.startsWith(prefix)) return undefined;
   const suffix = id.slice(prefix.length);
   if (suffix.length === 0) return undefined;
-  const hash = suffix.indexOf('#');
-  return hash === -1 ? suffix : suffix.slice(0, hash);
+  // A hash may belong to the written name. Only the terminal numeric arity
+  // tag (and its following signature tags) is a graph disambiguator.
+  return suffix.replace(/#\d+(?:~.*)?$/, '');
 }
 
 function stripCallableDisambiguatorTags(qualifiedName: string): string {
-  return qualifiedName.replace(/~shape:.*$/, '').replace(/~c:[a-z0-9]+$/, '');
+  return qualifiedName.replace(/~(?:shape|receiver):.*$/, '').replace(/~c:[a-z0-9]+$/, '');
 }
 
 /**
@@ -130,10 +131,56 @@ export function localNameKey(filePath: string, label: NodeLabel, name: string): 
   return `<l>:${filePath}::${label}::${name}`;
 }
 
-/** Tombstone for a position claimed by two nodes — see `positionKey`. */
+/** Tombstone for a source position or signature claimed by distinct nodes. */
 export const AMBIGUOUS_POSITION = '';
 
-export function buildGraphNodeLookup(graph: KnowledgeGraph): GraphNodeLookup {
+function registerShapeKey(lookup: Map<string, string>, key: string, id: string): void {
+  const prior = lookup.get(key);
+  lookup.set(key, prior === undefined || prior === id ? id : AMBIGUOUS_POSITION);
+}
+
+export function receiverShapeTag(
+  shape: string,
+  isConst: boolean,
+  qualifier?: string,
+  types: readonly string[] = [],
+): string {
+  const parameters = shape || `~parameters:${JSON.stringify(types)}`;
+  return `${parameters}|receiver:${qualifier ?? (isConst ? 'const' : 'mutable')}`;
+}
+
+function registerParameterShape(
+  lookup: Map<string, string>,
+  node: GraphNode,
+  name: string,
+  types?: readonly string[],
+): void {
+  if (!isOverloadableCallable(node.label)) return;
+  const classes = node.properties.parameterTypeClasses as readonly ParameterTypeClass[] | undefined;
+  const shape = parameterShapeIdTag(types, classes, true);
+  const key = (tag: string) => qualifiedKey(node.properties.filePath, node.label, name + tag);
+  if (shape) registerShapeKey(lookup, key(shape), node.id);
+  if (node.label !== 'Method') return;
+  const qualifier = node.properties.receiverQualifier;
+  const receiver = typeof qualifier === 'string' ? qualifier : undefined;
+  // A detached body can carry parameter metadata even when its graph ID omits
+  // the overload signature. Only a signature-bearing node can anchor a sibling.
+  if (
+    (shape && node.id.includes(shape)) ||
+    (receiver && node.id.includes(`~receiver:${receiver}`))
+  ) {
+    registerShapeKey(
+      lookup,
+      key(receiverShapeTag(shape, node.properties.isConst === true, receiver, types)),
+      node.id,
+    );
+  }
+}
+
+export function buildGraphNodeLookup(
+  graph: KnowledgeGraph,
+  labels: ReadonlySet<NodeLabel> = LINKABLE_LABELS,
+): GraphNodeLookup {
   const lookup = new Map<string, string>();
   for (const node of graph.iterNodes()) {
     const props = node.properties as {
@@ -144,7 +191,7 @@ export function buildGraphNodeLookup(graph: KnowledgeGraph): GraphNodeLookup {
       startColumn?: number;
     };
     if (props.filePath === undefined || props.name === undefined) continue;
-    if (!isLinkableLabel(node.label)) continue;
+    if (!labels.has(node.label)) continue;
 
     // Position key (#2699) — see `positionKey`. Second write on a key marks it
     // ambiguous rather than letting source order decide.
@@ -209,13 +256,7 @@ export function buildGraphNodeLookup(graph: KnowledgeGraph): GraphNodeLookup {
         const aKey = qualifiedKey(props.filePath, node.label, `${keyQualified}#${pCount}`);
         if (!lookup.has(aKey)) lookup.set(aKey, node.id);
       }
-      const pClasses = (props as { parameterTypeClasses?: readonly ParameterTypeClass[] })
-        .parameterTypeClasses;
-      const shapeTag = parameterShapeIdTag(pTypes, pClasses);
-      if (shapeTag !== '' && isOverloadableCallable(node.label)) {
-        const shapeKey = qualifiedKey(props.filePath, node.label, `${keyQualified}${shapeTag}`);
-        if (!lookup.has(shapeKey)) lookup.set(shapeKey, node.id);
-      }
+      registerParameterShape(lookup, node, keyQualified, pTypes);
       // SFINAE / `requires`-clause disambiguation (issue #1579) — register
       // a constraint-fingerprinted key so resolveDefGraphId can locate the
       // correct overload by hashing the def's `templateConstraints`. Mirrors
@@ -268,7 +309,7 @@ export function buildGraphNodeLookup(graph: KnowledgeGraph): GraphNodeLookup {
  *
  * That makes it load-bearing for the LadybugDB relation DDL: a label added here
  * without the matching `FROM x TO y` pairs in `RELATION_SCHEMA` crashes
- * `analyze` at `assertDeclaredPair` on whichever codebase first emits the pair
+ * `analyze` at `checkDeclaredPair` on whichever codebase first emits the pair
  * (#2792). `test/unit/schema-pair-coverage.test.ts` derives the required pairs
  * from this set and fails in CI instead.
  */

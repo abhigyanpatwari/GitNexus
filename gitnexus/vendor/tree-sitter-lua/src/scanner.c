@@ -125,7 +125,7 @@ bool tree_sitter_lua_external_scanner_scan(void *payload, TSLexer *lexer, const 
   case SHORT_COMMENT:
   {
     // try to match the short comment's end (new line or eof)
-    if (lexer->lookahead == '\n' || lexer->eof(lexer))
+    if (lexer->lookahead == '\n' || lexer->lookahead == '\r' || lexer->eof(lexer))
     {
       if (valid_symbols[COMMENT_END])
       {
@@ -141,7 +141,7 @@ bool tree_sitter_lua_external_scanner_scan(void *payload, TSLexer *lexer, const 
       do
       {
         consume(lexer);
-      } while (lexer->lookahead != '\n' && !lexer->eof(lexer));
+      } while (lexer->lookahead != '\n' && lexer->lookahead != '\r' && !lexer->eof(lexer));
 
       lexer->result_symbol = COMMENT_CONTENT;
       return true;
@@ -166,7 +166,7 @@ bool tree_sitter_lua_external_scanner_scan(void *payload, TSLexer *lexer, const 
         return true;
       }
     }
-    else if (valid_symbols[STRING_CONTENT] && lexer->lookahead != '\n' && !lexer->eof(lexer))
+    else if (valid_symbols[STRING_CONTENT] && lexer->lookahead != '\n' && lexer->lookahead != '\r' && !lexer->eof(lexer))
     {
       // consume any character till a short string's end, new line or eof
       do
@@ -197,7 +197,7 @@ bool tree_sitter_lua_external_scanner_scan(void *payload, TSLexer *lexer, const 
         }
 
         consume(lexer);
-      } while (lexer->lookahead != delimiter && lexer->lookahead != '\n' && !lexer->eof(lexer));
+      } while (lexer->lookahead != delimiter && lexer->lookahead != '\n' && lexer->lookahead != '\r' && !lexer->eof(lexer));
 
       lexer->result_symbol = STRING_CONTENT;
       return true;

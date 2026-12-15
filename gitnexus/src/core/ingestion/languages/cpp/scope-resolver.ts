@@ -1,4 +1,4 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
@@ -35,12 +35,16 @@ import {
   isCppDependentBaseMember,
 } from './two-phase-lookup.js';
 import { populateCppAssociatedNamespaces, clearCppAdlState, pickCppAdlCandidates } from './adl.js';
-import { findCallableBindingsAndAdlBlocker } from './callable-bindings.js';
+import {
+  findCallableBindingsAndAdlBlocker,
+  populateCppIncludedOverloads,
+} from './callable-bindings.js';
 import { applyCppCaptureSideChannel } from './capture-side-channel.js';
 import {
   clearCppInlineNamespaces,
   populateCppInlineNamespaceScopes,
   resolveCppQualifiedNamespaceMember,
+  splitCppQualifiedCallee,
 } from './inline-namespaces.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
@@ -53,13 +57,22 @@ import {
   clearCppMemberLookupState,
   resolveCppReceiverMember,
 } from './member-lookup.js';
-import { stripCppSpecifiers } from './interpret.js';
-import { perFileSet } from '../../import-resolvers/per-file-set.js';
+import {
+  cppDeclaredIndexResult,
+  cppIndexValidationElementType,
+  incompatibleCppKey,
+  registerCppIndexSpecializations,
+} from './index-operand.js';
+import { isCppIndexContainerLookalike, stripCppSpecifiers } from './interpret.js';
+import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
   populateCppIncludedUsingClaims,
   populateCppUsingBindings,
+  cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
+import { clearCppCtadState, populateCppCtadBindings } from './ctad.js';
+import { matchCppTemplateSpecializations } from './template-specialization.js';
 
 /** A pointee worth binding: a bare identifier, not `T**`, `T[]`, `A::B` or a
  *  template spelling. Hoisted — a literal here would mint a fresh RegExp on
@@ -82,8 +95,8 @@ const CPP_SIMPLE_POINTEE_RE = /^[A-Za-z_]\w*$/;
  * (Twin of the C resolver's `augmentedFilePathsFor`.) The two memos stay
  * SEPARATE deliberately. C++ delegates to `resolveCImportTarget`, whose
  * `suffixIndex` memo is keyed on the augmented set, so a single memo shared
- * with C would hand each language the other's index — same
- * builder-shared/memo-separate rule as `import-resolvers/pass-cache.ts`.
+ * with C would hand each language the other's index. Sharing a builder must
+ * not share its memo.
  */
 const augmentedFilePathsFor = perFileSet((allFilePaths: ReadonlySet<string>) =>
   perFileSet((headerPaths: ReadonlySet<string>): ReadonlySet<string> => {
@@ -122,6 +135,7 @@ export const cppScopeResolver: ScopeResolver = {
     clearCppUserDefinedConversions();
     clearCppMemberLookupState();
     clearCppUsingDeclarations();
+    clearCppCtadState();
     return loadCFamilyResolutionConfig(repoPath, CPP_HEADER_EXTENSIONS);
   },
 
@@ -158,6 +172,7 @@ export const cppScopeResolver: ScopeResolver = {
   // C++20 `requires P`) provably fail at the call site. Three-valued —
   // `'unknown'` keeps the candidate, preserving "degrade not lie".
   constraintCompatibility: cppConstraintCompatibility,
+  matchTemplateSpecializations: matchCppTemplateSpecializations,
 
   buildMro: buildCppMemberLookupMro,
 
@@ -227,7 +242,32 @@ export const cppScopeResolver: ScopeResolver = {
     );
   },
 
-  populateNamespaceSiblings: populateCppUsingBindings,
+  populateNamespaceSiblings: (parsedFiles, indexes) => {
+    // Name-keyed return facts cannot choose between free overloads whose
+    // return types differ. Keep their declaration identities, drop the guess.
+    for (const parsed of parsedFiles) {
+      registerCppIndexSpecializations(parsed, indexes);
+      for (const scope of parsed.scopes) {
+        if (scope.kind !== 'Module' && scope.kind !== 'Namespace') continue;
+        const returns = new Map<string, Set<string | undefined>>();
+        for (const definition of scope.ownedDefs) {
+          if (definition.type !== 'Function' || definition.qualifiedName === undefined) continue;
+          const name = definition.qualifiedName.slice(
+            definition.qualifiedName.lastIndexOf('.') + 1,
+          );
+          const types = returns.get(name) ?? new Set<string | undefined>();
+          types.add(definition.returnType);
+          returns.set(name, types);
+        }
+        for (const [name, types] of returns)
+          if (types.size > 1 && scope.typeBindings.get(name)?.source === 'return-annotation')
+            (scope.typeBindings as Map<string, TypeRef>).delete(name);
+      }
+    }
+    populateCppUsingBindings(parsedFiles, indexes);
+    populateCppCtadBindings(parsedFiles, indexes);
+    populateCppIncludedOverloads(indexes);
+  },
 
   // Simple `isSuperReceiver` returns false for C++. Real super
   // classification is caller-context-dependent and lives in
@@ -295,12 +335,16 @@ export const cppScopeResolver: ScopeResolver = {
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
     const t = stripCppSpecifiers(containerType);
+    if (!via.operandChecked && incompatibleCppKey(containerType, via)) return via.rejectOperand?.();
     if (t.endsWith('*')) {
       const pointee = t.slice(0, -1).trim();
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;
     }
+    const declared = cppDeclaredIndexResult(containerType, via);
+    if (declared !== undefined || isCppIndexContainerLookalike(t)) return declared;
     return extractElementTypeFromString(t);
   },
+  indexValidationElementType: cppIndexValidationElementType,
 
   // C++ is statically typed — disable field fallback heuristic
   fieldFallbackOnMethodLookup: false,
@@ -315,12 +359,18 @@ export const cppScopeResolver: ScopeResolver = {
   conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
   // Range-for element type inference: for (auto& user : users) → bind user to User
   populateRangeBindings: populateCppRangeBindings,
-  // C++ method return-type bindings need to be visible from module scope
-  // for cross-file propagation and compound-receiver chain resolution.
-  // cppBindingScopeFor hoists @type-binding.return to Module scope.
-  hoistTypeBindingsToModule: true,
+  // Return bindings stay with their declaring class or namespace. An absent
+  // method fact must not borrow a same-name free function's return type.
   // Enable receiver-bound explicit-`this` fallback only for C++.
   resolveThisViaEnclosingClass: true,
+  // `rp::C x`, `void f(a::Config c)`: the capture keeps the qualifier, and
+  // neither `#include` (no namespace handle) nor the index (`rp::C` keyed as
+  // `C`) lets the shared receiver lookups read it. Resolve it the way a
+  // qualified base class already resolves — qualifier matched against the
+  // candidate's namespace, refuse on a tie — rather than by its tail, which
+  // binds the nearer same-named class the qualifier was written to exclude.
+  resolveQualifiedTypeSpellings: true,
+  qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
   resolveReceiverMember: resolveCppReceiverMember,
   // The `isFileLocalDef` hook on the global free-call fallback names
   // file-local linkage historically, but semantically gates "logically
@@ -390,9 +440,38 @@ export const cppScopeResolver: ScopeResolver = {
   resolveQualifiedReceiverMember: (
     receiverName,
     memberName,
-    _callerScope,
+    callerScope,
     scopes,
     parsedFiles,
     callsite,
-  ) => resolveCppQualifiedNamespaceMember(receiverName, memberName, parsedFiles, scopes, callsite),
+  ) =>
+    resolveCppQualifiedNamespaceMember(
+      receiverName,
+      memberName,
+      parsedFiles,
+      scopes,
+      callsite,
+      callerScope,
+    ),
+  // `auto x = rp::make(); x.m()` / `rp::make().m()`: map the callee text back
+  // onto the receiver/member pair the call capture used, so the hook above
+  // answers the factory's definition the way it answered the call.
+  splitQualifiedCallee: (callee, callerScope, scopes, position) => {
+    // The namespace-member resolver does not bind aliases. Decline instead
+    // of treating an alias as an unrelated namespace with the same name.
+    if (
+      callerScope !== undefined &&
+      cppQualifiedTypeLookupSpelling(
+        {
+          rawName: callee,
+          declaredAtScope: callerScope,
+          source: 'assignment-inferred',
+          lookupPosition: position,
+        },
+        scopes,
+      ) !== undefined
+    )
+      return undefined;
+    return splitCppQualifiedCallee(callee, callerScope, scopes, position);
+  },
 };

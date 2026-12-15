@@ -10,6 +10,12 @@ import type {
 import { findVisibility, hasKeyword, hasModifier } from '../../field-extractors/configs/helpers.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { declarationParameterTypes, memoizeDeclarationFact } from '../declaration-facts.js';
+import {
+  hasSwiftDefault,
+  isVariadicParameter,
+  swiftExternalParameterLabel,
+} from '../../languages/swift/parameter-shape.js';
 
 // ---------------------------------------------------------------------------
 // Swift helpers
@@ -150,29 +156,12 @@ function extractSwiftParameters(node: SyntaxNode): ParameterInfo[] {
       }
     }
 
-    // Check for default value: '=' token appears as a sibling after the parameter node
-    let isOptional = false;
-    const nextSibling = node.child(i + 1);
-    if (nextSibling && !nextSibling.isNamed && nextSibling.text.trim() === '=') {
-      isOptional = true;
-    }
-
-    // Check for variadic: '...' token among parameter children
-    let isVariadic = false;
-    for (let j = 0; j < child.childCount; j++) {
-      const c = child.child(j);
-      if (c && c.text.trim() === '...') {
-        isVariadic = true;
-        break;
-      }
-    }
-
     params.push({
       name: paramName,
       type: typeName,
       rawType: rawTypeName,
-      isOptional,
-      isVariadic,
+      isOptional: hasSwiftDefault(child),
+      isVariadic: isVariadicParameter(child),
     });
   }
 
@@ -261,6 +250,126 @@ function extractSwiftAnnotations(node: SyntaxNode): string[] {
 // Swift config
 // ---------------------------------------------------------------------------
 
+const parametersOf = memoizeDeclarationFact(extractSwiftParameters);
+const returnTypeOf = memoizeDeclarationFact(extractSwiftReturnType);
+const nameOf = memoizeDeclarationFact(extractSwiftName);
+
+// The worker uses the same suffix for a declaration and for its outgoing calls.
+// Refine colliding IDs by labels, results and finally the full parameter types.
+const fileSuffixes = new WeakMap<object, ReadonlyMap<number, string>>();
+
+function parameterSuffix(node: SyntaxNode): string {
+  const parameters = parametersOf(node);
+  const types = declarationParameterTypes(parameters);
+  const typeTag = types.length ? `~${types.join(',')}` : '';
+  return `#${parameters.length}${typeTag}`;
+}
+
+function groupSwiftOverloads(
+  functions: readonly SyntaxNode[],
+  keyOf: (fn: SyntaxNode) => string,
+): Map<string, SyntaxNode[]> {
+  const groups = new Map<string, SyntaxNode[]>();
+  for (const fn of functions) {
+    const tag = keyOf(fn);
+    const group = groups.get(tag);
+    if (group) group.push(fn);
+    else groups.set(tag, [fn]);
+  }
+  return groups;
+}
+
+function swiftLabelGroups(functions: readonly SyntaxNode[]): Map<string, SyntaxNode[]> {
+  return groupSwiftOverloads(functions, (fn) => {
+    const labels = fn.namedChildren
+      .filter((child) => child.type === 'parameter')
+      .map(swiftExternalParameterLabel);
+    return labels.length === parametersOf(fn).length &&
+      !labels.includes(undefined) &&
+      labels.some(Boolean)
+      ? `~labels:${labels.join(',')}`
+      : '';
+  });
+}
+
+function recordSwiftTypeSuffixes(
+  group: readonly SyntaxNode[],
+  suffix: string,
+  suffixes: Map<number, string>,
+): void {
+  if (group.length < 2) return;
+  // The ordinary type tag erases generic arguments (Box<Int> and Box<String>
+  // both become Box). Keep existing IDs whenever they already identify a function.
+  const types = group.map((fn) =>
+    parametersOf(fn)
+      .map((param) => param.rawType ?? param.type ?? '')
+      .join(','),
+  );
+  if (new Set(types).size === 1) return;
+  group.forEach((fn, i) => suffixes.set(fn.id, `${suffix}~types:${types[i]}`));
+}
+
+function recordSwiftResultSuffixes(
+  group: readonly SyntaxNode[],
+  suffix: string,
+  suffixes: Map<number, string>,
+): void {
+  if (group.length < 2) return;
+  const results = groupSwiftOverloads(group, (fn) => returnTypeOf(fn) ?? 'Void');
+  for (const [result, overloads] of results) {
+    const id = results.size > 1 ? `${suffix}~returns:${result}` : suffix;
+    if (results.size > 1) {
+      for (const fn of overloads) suffixes.set(fn.id, id);
+    }
+    recordSwiftTypeSuffixes(overloads, id, suffixes);
+  }
+}
+
+function recordSwiftLabelSuffixes(
+  functions: readonly SyntaxNode[],
+  suffix: string,
+  suffixes: Map<number, string>,
+): void {
+  if (functions.length < 2) return;
+  const labels = swiftLabelGroups(functions);
+  for (const [tag, overloads] of labels) {
+    const labelTag = labels.size > 1 ? tag : '';
+    if (labelTag) {
+      for (const fn of overloads) suffixes.set(fn.id, suffix + labelTag);
+    }
+    recordSwiftResultSuffixes(overloads, suffix + labelTag, suffixes);
+  }
+}
+
+function topLevelSuffixes(file: SyntaxNode): ReadonlyMap<number, string> {
+  const suffixes = new Map<number, string>();
+  const groups = new Map<string, { suffix: string; functions: SyntaxNode[] }>();
+  for (const fn of file.namedChildren) {
+    if (fn.type !== 'function_declaration') continue;
+    const suffix = parameterSuffix(fn);
+    const key = nameOf(fn) + '\0' + suffix;
+    const group = groups.get(key);
+    if (group) group.functions.push(fn);
+    else groups.set(key, { suffix, functions: [fn] });
+  }
+  for (const { suffix, functions: group } of groups.values()) {
+    recordSwiftLabelSuffixes(group, suffix, suffixes);
+  }
+  return suffixes;
+}
+
+function swiftFreeFunctionIdSuffix(node: SyntaxNode): string | undefined {
+  const file = node.parent;
+  if (file?.type !== 'source_file' || node.type !== 'function_declaration') return undefined;
+  // Native IDs survive fresh JS wrappers. Cache no syntax nodes beyond this pass.
+  let suffixes = fileSuffixes.get(file.tree);
+  if (!suffixes) {
+    suffixes = topLevelSuffixes(file);
+    fileSuffixes.set(file.tree, suffixes);
+  }
+  return suffixes.get(node.id);
+}
+
 export const swiftMethodConfig: MethodExtractionConfig = {
   language: SupportedLanguages.Swift,
 
@@ -282,9 +391,10 @@ export const swiftMethodConfig: MethodExtractionConfig = {
   // dev-mode "body field type not in bodyNodeTypes" warning.
   bodyNodeTypes: ['class_body', 'protocol_body', 'enum_class_body'],
 
-  extractName: extractSwiftName,
-  extractReturnType: extractSwiftReturnType,
-  extractParameters: extractSwiftParameters,
+  extractName: nameOf,
+  extractReturnType: returnTypeOf,
+  extractParameters: parametersOf,
+  extractGraphIdSuffix: swiftFreeFunctionIdSuffix,
 
   extractVisibility(node) {
     return findVisibility(node, SWIFT_VIS, 'internal', 'modifiers');

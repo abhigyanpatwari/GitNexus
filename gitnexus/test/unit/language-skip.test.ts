@@ -34,13 +34,14 @@ describe('isLanguageAvailable', () => {
     } else {
       // Without an explicit skip, availability is install-dependent. Check
       // that the boolean probe agrees with the actual optional load result.
+      let loaded = false;
       try {
         await loadLanguage(SupportedLanguages.Lua);
-        expect(available).toBe(true);
+        loaded = true;
       } catch (error) {
         expect(error).toBeInstanceOf(Error);
-        expect(available).toBe(false);
       }
+      expect(available).toBe(loaded);
     }
   });
 

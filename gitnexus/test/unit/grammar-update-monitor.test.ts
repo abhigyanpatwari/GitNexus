@@ -91,22 +91,16 @@ describe('GRAMMARS registry', () => {
     expect(mod.GRAMMARS.lua.npm).toBe('tree-sitter-lua');
   });
 
-  it('holds Swift recovery regressions and tracks upstream source for the other vendors', () => {
+  it('holds Swift recovery regressions and Lua nan-binding hold, and tracks upstream source for the other vendors', () => {
     expect(mod.GRAMMARS.c.github).toBe('tree-sitter/tree-sitter-c');
     expect(mod.GRAMMARS.objc.github).toBe('tree-sitter-grammars/tree-sitter-objc');
     expect(mod.GRAMMARS.kotlin.github).toBe('fwcd/tree-sitter-kotlin');
     expect(mod.GRAMMARS.swift.hold).toContain('declaration-ownership');
-    expect(mod.GRAMMARS.c.hold).toBeTruthy();
-    expect(mod.GRAMMARS.objc.hold).toBeTruthy();
-    // kotlin is pinned to an unreleased fwcd main commit for `fun interface`
-    // support (#169); npm latest (0.3.8) lacks it, so the strict-inequality
-    // isNewer would auto-revert the pin without this hold.
-    expect(mod.GRAMMARS.kotlin.hold).toBeTruthy();
     // lua ships nan-based bindings incompatible with the pinned tree-sitter
     // runtime; vendored with a rebuilt Napi binding, so the monitor must not
-    // auto-bump until the runtime upgrades and upstream migrates to Napi.
+    // auto-bump until upstream migrates to Napi.
     expect(mod.GRAMMARS.lua.hold).toBeTruthy();
-    for (const k of ['dart', 'proto', 'zig']) {
+    for (const k of ['c', 'objc', 'kotlin', 'dart', 'proto', 'zig']) {
       expect(mod.GRAMMARS[k].hold).toBeUndefined();
     }
   });

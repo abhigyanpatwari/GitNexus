@@ -28,6 +28,7 @@ import pytest
 from workflow_bench import runner
 from workflow_bench.proposer_sandbox import redact_text
 from workflow_bench.model_gateway import credential_secrets
+from workflow_bench.review_scoring import REVIEW_SCORING_POLICY
 from workflow_bench.runner_sessions import PARENT_EVENT_STREAM_SOURCE
 from workflow_bench.comparator_reuse import (
     ComparatorReuseExpectation,
@@ -86,6 +87,7 @@ def emitted_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
             "review_evidence_valid": True,
             "review_score": {"weighted_f1": 0.5},
             "review_weighted_f1": 0.5,
+            "review_scoring_policy": REVIEW_SCORING_POLICY,
             "skill_invoked": True,
             "skill_digest": "skill-digest",
             "transcript_missing": False,
@@ -214,7 +216,7 @@ def _expectation(**overrides: Any) -> ComparatorReuseExpectation:
 
     binding = TaskReuseBinding(
         task_base_sha=SHA,
-        task_prompt_digest=runner.hashlib.sha256(b"review it").hexdigest(),
+        task_prompt_digest=runner.task_prompt_digest({"prompt": "review it"}),
         oracle_digest="oracle-content",
         oracle_command_digest="oracle-command",
         oracle_manifest_digest="oracle-manifest",
@@ -258,7 +260,7 @@ def test_a_changed_binding_rejects_the_same_emitted_row(
 
     binding = TaskReuseBinding(
         task_base_sha=SHA,
-        task_prompt_digest=runner.hashlib.sha256(b"review it").hexdigest(),
+        task_prompt_digest=runner.task_prompt_digest({"prompt": "review it"}),
         oracle_digest="oracle-content",
         oracle_command_digest="oracle-command",
         oracle_manifest_digest="oracle-manifest",
@@ -266,3 +268,14 @@ def test_a_changed_binding_rejects_the_same_emitted_row(
         sandbox_dependency_manifest_digest="DIFFERENT-dependencies",
     )
     assert row_is_reusable_comparator(row, _expectation(tasks={TASK_ID: binding})) is False
+
+
+def test_old_prompt_identity_cannot_reuse_a_row_without_the_environment_instruction(emitted_row):
+    legacy = {**emitted_row, "task_prompt_digest": runner.hashlib.sha256(b"review it").hexdigest()}
+    assert not row_is_reusable_comparator(legacy, _expectation())
+
+
+def test_changed_environment_instruction_invalidates_a_previously_matching_row(emitted_row, monkeypatch):
+    assert row_is_reusable_comparator(emitted_row, _expectation())
+    monkeypatch.setattr(runner, "MCP_REPOSITORY_PROMPT", runner.MCP_REPOSITORY_PROMPT + " Changed instruction.")
+    assert not row_is_reusable_comparator(emitted_row, _expectation())

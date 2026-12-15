@@ -15,16 +15,19 @@ attempts="${NPM_CI_RETRY_ATTEMPTS:-3}"
 attempt_timeout="${NPM_CI_ATTEMPT_TIMEOUT_SECONDS:-600}"
 
 for attempt in $(seq 1 "${attempts}"); do
-  if timeout "${attempt_timeout}" npm ci \
+  # Capture the attempt's own exit code: `$?` read after an `if … fi` whose
+  # branch did not run is the `if`'s status (0), not the install's.
+  status=0
+  timeout "${attempt_timeout}" npm ci \
     --prefix "${runtime_dir}" \
     --userconfig "${npmrc}" \
     --ignore-scripts=true \
     --audit=false \
     --fund=false \
-    --registry=https://registry.npmjs.org/; then
+    --registry=https://registry.npmjs.org/ || status=$?
+  if [[ "${status}" -eq 0 ]]; then
     exit 0
   fi
-  status=$?
   if [[ "${attempt}" -ge "${attempts}" ]]; then
     echo "The pinned ${label} install failed after ${attempts} attempts (last exit ${status})." >&2
     exit 1

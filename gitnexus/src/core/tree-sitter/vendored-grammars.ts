@@ -32,10 +32,9 @@ export const vendoredGrammarDir = (packageName: string): string =>
  * Load a vendored tree-sitter grammar by its absolute path under `vendor/`.
  *
  * GitNexus vendors eight grammars (c/dart/proto/swift/kotlin/objc/zig/lua) inside its own
- * package under `vendor/`. All but Lua ship committed per-platform prebuilds; Lua
- * is source-built by the grammar workflow / postinstall because it has no
- * committed prebuilds yet (its upstream nan-based binding is incompatible with
- * the pinned tree-sitter runtime — see `.github/vendored-grammars.json`). They
+ * package under `vendor/`, each shipping committed per-platform prebuilds built
+ * by `.github/workflows/build-tree-sitter-prebuilds.yml` (with source-build fallback
+ * on toolchain hosts lacking a matching prebuild). They
  * are deliberately NOT npm dependencies and must NEVER be copied into
  * `node_modules`: an undeclared package under `node_modules` is "extraneous" to
  * every subsequent `npm`/`npx` arborist reify, which prunes or relocates it.

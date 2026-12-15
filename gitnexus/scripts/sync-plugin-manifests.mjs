@@ -12,6 +12,7 @@
  *   - .claude-plugin/marketplace.json                     (plugins[gitnexus])
  *   - gitnexus-claude-plugin/.codex-plugin/plugin.json    (top-level version)
  *   - .agents/plugins/marketplace.json                    (plugins[gitnexus])
+ *   - gitnexus-claude-plugin/.mcp.json                   (gitnexus@<version> launch arg)
  *   - gitnexus-claude-plugin/skills/<skill>/mcp.json      (gitnexus@<version> launch arg, x10)
  *   - gitnexus-factory-plugin/.factory-plugin/plugin.json (top-level version)
  *   - gitnexus-factory-plugin/mcp.json                    (gitnexus@<version> launch arg)
@@ -53,6 +54,7 @@ const MANIFEST_SURFACES = [
   { file: '.claude-plugin/marketplace.json', kind: 'marketplace' },
   { file: 'gitnexus-claude-plugin/.codex-plugin/plugin.json', kind: 'plugin' },
   { file: '.agents/plugins/marketplace.json', kind: 'marketplace' },
+  { file: 'gitnexus-claude-plugin/.mcp.json', kind: 'mcp' },
   ...PLUGIN_SKILL_MCP_DIRS.map((name) => ({
     file: `gitnexus-claude-plugin/skills/${name}/mcp.json`,
     kind: 'mcp',

@@ -37,7 +37,13 @@
  * foreign-shaped snapshot.
  */
 
-import type { ParsedFile, ScopeId } from 'gitnexus-shared';
+import {
+  clearKotlinIndexDeclarations,
+  kotlinIndexDeclarations,
+  setKotlinIndexDeclarations,
+  type KotlinIndexDeclarations,
+} from './index-operators.js';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   createClassAnnotationFactStore,
   type ClassAnnotationFact,
@@ -47,7 +53,11 @@ import {
   UNKNOWN_JVM_PACKAGE_FACT,
   type JvmPackageFact,
 } from '../jvm/package-facts.js';
-import { getCompanionScopesForFile, markCompanionScope } from './companion-scopes.js';
+import {
+  getCompanionScopesForFile,
+  getCompanionScopesWithoutSupertypesForFile,
+  markCompanionScope,
+} from './companion-scopes.js';
 import { getKotlinPackageFact, setKotlinPackageFact } from './package-facts.js';
 import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lookups.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
@@ -57,6 +67,7 @@ import type { KotlinSpringDiClassFact } from './spring-di.js';
 import type { KotlinSpringNonHttpHandlerFact } from './spring-non-http-handlers.js';
 import type { KotlinSpringConfigConsumerFact } from './spring-config-bindings.js';
 
+const ordinaryGetters = new Map<string, ReadonlySet<string>>();
 const classAnnotations = createClassAnnotationFactStore();
 const springAopFacts = new Map<string, readonly KotlinSpringAopFact[]>();
 const springConditionalFacts = new Map<string, readonly KotlinSpringConditionalFact[]>();
@@ -76,6 +87,11 @@ export interface KotlinCaptureSideChannel {
   readonly kind: 'kotlin';
   /** Companion-object scope ids recorded for this file. */
   readonly companionScopes: readonly ScopeId[];
+  /** Name positions of get functions declared without an extension receiver. */
+  readonly ordinaryGetters?: readonly string[];
+  readonly indexDeclarations?: KotlinIndexDeclarations;
+  /** Absent in older carriers, which cannot prove companion header visibility. */
+  readonly companionScopesWithoutSupertypes?: readonly ScopeId[];
   /** Package visibility captured from the existing Kotlin AST. */
   readonly packageFact: JvmPackageFact;
   /** Class annotation syntax collected by the existing scope traversal. */
@@ -97,6 +113,8 @@ export interface KotlinCaptureSideChannel {
 }
 
 export function clearKotlinClassAnnotationFacts(): void {
+  ordinaryGetters.clear();
+  clearKotlinIndexDeclarations();
   classAnnotations.clear();
   springAopFacts.clear();
   springConditionalFacts.clear();
@@ -105,6 +123,28 @@ export function clearKotlinClassAnnotationFacts(): void {
   springNonHttpHandlerFacts.clear();
   springConfigConsumerFacts.clear();
   springMessageProducerFacts.clear();
+}
+
+export function setKotlinOrdinaryGetters(filePath: string, names: readonly string[]): void {
+  if (names.length === 0) ordinaryGetters.delete(filePath);
+  else ordinaryGetters.set(filePath, new Set(names));
+}
+
+function kotlinGetterFacts(
+  filePath: string,
+): Pick<KotlinCaptureSideChannel, 'ordinaryGetters' | 'indexDeclarations'> {
+  const getters = ordinaryGetters.get(filePath);
+  return {
+    ...(getters && { ordinaryGetters: [...getters] }),
+    indexDeclarations: kotlinIndexDeclarations(filePath),
+  };
+}
+
+export function isKotlinOrdinaryGetter(def: SymbolDefinition): boolean {
+  const pos = def.nameRange;
+  return (
+    !!pos && ordinaryGetters.get(def.filePath)?.has(`${pos.startLine}:${pos.startCol}`) === true
+  );
 }
 
 export function setKotlinSpringAopFacts(
@@ -221,6 +261,7 @@ export function collectKotlinCaptureSideChannel(
   filePath: string,
 ): KotlinCaptureSideChannel | undefined {
   const companionScopes = getCompanionScopesForFile(filePath);
+  const getterFacts = kotlinGetterFacts(filePath);
   const annotationFacts = classAnnotations.get(filePath);
   const aopFacts = springAopFacts.get(filePath) ?? [];
   const conditionFacts = springConditionalFacts.get(filePath) ?? [];
@@ -232,6 +273,8 @@ export function collectKotlinCaptureSideChannel(
   const packageFact = getKotlinPackageFact(filePath);
   if (
     companionScopes.length === 0 &&
+    getterFacts.ordinaryGetters === undefined &&
+    getterFacts.indexDeclarations === undefined &&
     annotationFacts.length === 0 &&
     aopFacts.length === 0 &&
     conditionFacts.length === 0 &&
@@ -247,8 +290,12 @@ export function collectKotlinCaptureSideChannel(
   return {
     kind: 'kotlin',
     companionScopes,
+    ...(companionScopes.length > 0
+      ? { companionScopesWithoutSupertypes: getCompanionScopesWithoutSupertypesForFile(filePath) }
+      : {}),
     packageFact: packageFact ?? UNKNOWN_JVM_PACKAGE_FACT,
     classAnnotations: annotationFacts,
+    ...getterFacts,
     ...(aopFacts.length > 0 ? { springAopFacts: aopFacts } : {}),
     ...(conditionFacts.length > 0 ? { springConditionalFacts: conditionFacts } : {}),
     ...(diFacts.length > 0 ? { springDiFacts: diFacts } : {}),
@@ -279,6 +326,8 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     !Array.isArray(data.companionScopes) ||
     !Array.isArray(data.classAnnotations)
   ) {
+    setKotlinOrdinaryGetters(parsed.filePath, []);
+    setKotlinIndexDeclarations(parsed.filePath);
     classAnnotations.set(parsed.filePath, []);
     setKotlinSpringAopFacts(parsed.filePath, []);
     setKotlinSpringConditionalFacts(parsed.filePath, []);
@@ -290,8 +339,18 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     setKotlinPackageFact(parsed.filePath, UNKNOWN_JVM_PACKAGE_FACT);
     return;
   }
+  const scopesWithoutSupertypes = new Set(
+    Array.isArray(data.companionScopesWithoutSupertypes)
+      ? data.companionScopesWithoutSupertypes
+      : [],
+  );
+  setKotlinIndexDeclarations(parsed.filePath, data.indexDeclarations);
+  setKotlinOrdinaryGetters(
+    parsed.filePath,
+    Array.isArray(data.ordinaryGetters) ? data.ordinaryGetters : [],
+  );
   for (const scopeId of data.companionScopes) {
-    markCompanionScope(parsed.filePath, scopeId);
+    markCompanionScope(parsed.filePath, scopeId, scopesWithoutSupertypes.has(scopeId));
   }
   classAnnotations.set(parsed.filePath, data.classAnnotations);
   setKotlinSpringAopFacts(

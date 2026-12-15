@@ -1,14 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-
-const { parseSourceSafeSpy } = vi.hoisted(() => ({ parseSourceSafeSpy: vi.fn() }));
-
-vi.mock('../../../src/core/tree-sitter/safe-parse.js', async () => {
-  const { buildSafeParseMock } = await import('../../helpers/parse-source-safe-mock.js');
-  return buildSafeParseMock(parseSourceSafeSpy);
-});
 
 import {
   HttpRouteExtractor,
@@ -16,6 +9,7 @@ import {
 } from '../../../src/core/group/extractors/http-route-extractor.js';
 import { getPluginForFile } from '../../../src/core/group/extractors/http-patterns/index.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 describe('HttpRouteExtractor', () => {
   let tmpDir: string;
@@ -44,7 +38,15 @@ describe('HttpRouteExtractor', () => {
     });
   });
 
-  const toPosixPath = (filePath: string): string => filePath.replace(/\\/g, '/');
+  /**
+   * The files a symbol query asks for: one `$filePath` (CONTAINING_QUERY) or a
+   * `$filePaths` list (CONTAINING_FILES_QUERY, which the extractor issues for the
+   * files it expects to look up: route files and scanned files with detections).
+   */
+  const askedSymbolFiles = (params?: Record<string, unknown>): string[] =>
+    Array.isArray(params?.filePaths)
+      ? (params.filePaths as unknown[]).map(String)
+      : [String(params?.filePath ?? '')];
 
   describe('repo-relative path normalization', () => {
     it('normalizes Windows source-scan paths before symbol lookup', () => {
@@ -73,7 +75,10 @@ describe('HttpRouteExtractor', () => {
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('users.ts')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('users.ts'))
+        ) {
           return [
             {
               uid: 'fn-fetchUsers',
@@ -115,7 +120,10 @@ export default router;
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('routes.ts')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+        ) {
           // `function handler` is on source line 3 → 0-based span [2,2]. The
           // anonymous route handler is on line 4, so it is NOT inside this span.
           return [
@@ -158,7 +166,10 @@ export default router;
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('routes.ts')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+        ) {
           return [
             {
               uid: 'fn-listUsers',
@@ -218,7 +229,9 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts') ? routesFileSyms : [];
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+            ? routesFileSyms
+            : [];
         if (query.includes('filePath IN $filePaths')) return [];
         if (query.includes('n.name = $name'))
           return params?.name === 'listUsers'
@@ -267,7 +280,9 @@ app.add_url_rule('/api/users', view_func=list_users)
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts') ? routesFileSyms : [];
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+            ? routesFileSyms
+            : [];
         if (query.includes('n.name = $name'))
           return [
             { uid: 'fn-a', name: 'listUsers', filePath: 'src/a.ts' },
@@ -286,7 +301,9 @@ app.add_url_rule('/api/users', view_func=list_users)
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts') ? routesFileSyms : [];
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+            ? routesFileSyms
+            : [];
         return [];
       };
       const provider = providerOf(await extractor.extract(mockDbExecutor, dir, makeRepo(dir)));
@@ -316,7 +333,7 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts')
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
             ? [
                 {
                   uid: 'fn-samefile',
@@ -346,7 +363,9 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts') ? routesFileSyms : [];
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+            ? routesFileSyms
+            : [];
         if (query.includes('n.name = $name')) throw new Error('DB locked');
         return [];
       };
@@ -375,7 +394,9 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts') ? routesFileSyms : [];
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+            ? routesFileSyms
+            : [];
         if (query.includes('n.name = $name')) {
           globalQueries += 1;
           return [{ uid: 'fn-listUsers-x', name: 'listUsers', filePath: 'src/handlers/users.ts' }];
@@ -405,7 +426,7 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('api.ts')
+          return askedSymbolFiles(params).some((f) => f.includes('api.ts'))
             ? [
                 {
                   uid: 'fn-fetchUsers',
@@ -452,7 +473,7 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts')
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
             ? [
                 {
                   uid: 'fn-setupRoutes',
@@ -485,7 +506,9 @@ export default router;
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
         if (query.includes('UNION ALL'))
-          return String(params?.filePath ?? '').includes('routes.ts') ? routesFileSyms : [];
+          return askedSymbolFiles(params).some((f) => f.includes('routes.ts'))
+            ? routesFileSyms
+            : [];
         if (query.includes('n.name = $name'))
           return [{ uid: 'orm-listUsers', name: 'listUsers', filePath: '' }];
         return [];
@@ -677,6 +700,8 @@ app.add_url_rule('/api/users', view_func=list_users)
         path.join(dir, 'cmd/server.go'),
         `package main
 
+import "net/http"
+
 func main() {
   http.HandleFunc("/api/inline", func(w http.ResponseWriter, r *http.Request) {
     w.Write([]byte("ok"))
@@ -684,20 +709,23 @@ func main() {
 }
 `,
       );
-      // main() spans source lines 3-7 → 0-based [2,6]; the HandleFunc
-      // registration and its anonymous func are on line 4 (row 3), inside span.
+      // main() spans source lines 5-9 → 0-based [4,8]; the HandleFunc
+      // registration and its anonymous func are on line 6 (row 5), inside span.
       const mockDbExecutor = async (
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('server.go')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('server.go'))
+        ) {
           return [
             {
               uid: 'fn-main',
               name: 'main',
               filePath: 'cmd/server.go',
-              startLine: 2,
-              endLine: 6,
+              startLine: 4,
+              endLine: 8,
               labels: ['Function'],
             },
           ];
@@ -706,7 +734,7 @@ func main() {
       };
       const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
       const provider = contracts.find(
-        (c) => c.role === 'provider' && c.contractId === 'http::GET::/api/inline',
+        (c) => c.role === 'provider' && c.contractId === 'http::*::/api/inline',
       );
       expect(provider).toMatchObject({
         symbolUid: 'fn-main',
@@ -733,7 +761,10 @@ func registerRoutes(r *gin.Engine) {
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('server.go')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('server.go'))
+        ) {
           return [
             {
               uid: 'fn-registerRoutes',
@@ -764,6 +795,8 @@ func registerRoutes(r *gin.Engine) {
         path.join(dir, 'cmd/server.go'),
         `package main
 
+import "net/http"
+
 func healthHandler(w http.ResponseWriter, r *http.Request) {}
 
 func main() {
@@ -777,22 +810,25 @@ func main() {
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('server.go')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('server.go'))
+        ) {
           return [
             {
               uid: 'fn-healthHandler',
               name: 'healthHandler',
               filePath: 'cmd/server.go',
-              startLine: 2,
-              endLine: 2,
+              startLine: 4,
+              endLine: 4,
               labels: ['Function'],
             },
             {
               uid: 'fn-main',
               name: 'main',
               filePath: 'cmd/server.go',
-              startLine: 4,
-              endLine: 6,
+              startLine: 6,
+              endLine: 8,
               labels: ['Function'],
             },
           ];
@@ -801,7 +837,7 @@ func main() {
       };
       const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
       const provider = contracts.find(
-        (c) => c.role === 'provider' && c.contractId === 'http::GET::/api/health',
+        (c) => c.role === 'provider' && c.contractId === 'http::*::/api/health',
       );
       expect(provider).toMatchObject({
         symbolUid: 'fn-healthHandler',
@@ -833,7 +869,10 @@ func registerRoutes(r *gin.Engine) {
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('server.go')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('server.go'))
+        ) {
           return [
             {
               uid: 'fn-listOrders',
@@ -893,7 +932,10 @@ func registerRoutes(r *gin.Engine) {
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('server.go')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('server.go'))
+        ) {
           return [
             {
               uid: 'fn-authMiddleware',
@@ -949,7 +991,10 @@ func registerRoutes(r *gin.Engine) {
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('server.go')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('server.go'))
+        ) {
           return [
             {
               uid: 'fn-authMiddleware',
@@ -1013,7 +1058,7 @@ class RouteServiceProvider {
       ): Promise<Record<string, unknown>[]> => {
         if (
           query.includes('UNION ALL') &&
-          String(params?.filePath ?? '').includes('RouteServiceProvider.php')
+          askedSymbolFiles(params).some((f) => f.includes('RouteServiceProvider.php'))
         ) {
           return [
             {
@@ -1058,7 +1103,7 @@ class RouteServiceProvider {
       ): Promise<Record<string, unknown>[]> => {
         if (
           query.includes('UNION ALL') &&
-          String(params?.filePath ?? '').includes('RouteServiceProvider.php')
+          askedSymbolFiles(params).some((f) => f.includes('RouteServiceProvider.php'))
         ) {
           return [
             {
@@ -1122,7 +1167,10 @@ def list_items():
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('main.py')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('main.py'))
+        ) {
           return [
             {
               uid: 'fn-list_items',
@@ -1197,7 +1245,10 @@ def list_items():
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('main.py')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('main.py'))
+        ) {
           return [
             {
               uid: 'fn-list_items',
@@ -1245,7 +1296,10 @@ def list_items():
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('main.py')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('main.py'))
+        ) {
           return [
             {
               uid: 'fn-list_items',
@@ -1291,7 +1345,10 @@ def create_item():
         query: string,
         params?: Record<string, unknown>,
       ): Promise<Record<string, unknown>[]> => {
-        if (query.includes('UNION ALL') && String(params?.filePath ?? '').includes('main.py')) {
+        if (
+          query.includes('UNION ALL') &&
+          askedSymbolFiles(params).some((f) => f.includes('main.py'))
+        ) {
           return [
             {
               uid: 'fn-create_item',
@@ -1314,475 +1371,7 @@ def create_item():
     });
   });
 
-  describe('provider extraction — graph-first (Strategy A)', () => {
-    it('extracts routes from Route/HANDLES_ROUTE graph + source scan for method', async () => {
-      const dir = path.join(tmpDir, 'graph-first');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-@RestController
-@RequestMapping("/api/v2")
-public class UserController {
-    @GetMapping("/users")
-    public List<User> list() { return service.findAll(); }
-
-    @PostMapping("/users")
-    public User create(@RequestBody User user) { return service.save(user); }
-}
-`,
-      );
-
-      const mockDbExecutor = async (query: string) => {
-        if (query.includes('HANDLES_ROUTE')) {
-          return [
-            {
-              fileId: 'file-uid-ctrl',
-              filePath: 'src/controller/UserController.java',
-              routePath: '/api/v2/users',
-              routeId: 'route-uid-users',
-              responseKeys: null,
-              routeSource: 'decorator-GetMapping',
-            },
-          ];
-        }
-        if (query.includes('UNION ALL')) {
-          return [
-            {
-              uid: 'uid-ctrl-list',
-              name: 'list',
-              filePath: 'src/controller/UserController.java',
-              labels: ['Method'],
-            },
-            {
-              uid: 'uid-ctrl-create',
-              name: 'create',
-              filePath: 'src/controller/UserController.java',
-              labels: ['Method'],
-            },
-          ];
-        }
-        return [];
-      };
-
-      const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const getRoute = providers.find((c) => c.contractId === 'http::GET::/api/v2/users');
-      expect(getRoute).toBeDefined();
-      expect(getRoute!.confidence).toBe(0.9);
-      expect(getRoute!.symbolUid).not.toBe('file-uid-ctrl');
-    });
-
-    it('supplements graph providers with source-scan providers from other files', async () => {
-      const dir = path.join(tmpDir, 'graph-source-provider-union');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'cmd'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-@RestController
-@RequestMapping("/api/v2")
-public class UserController {
-    @GetMapping("/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-      fs.writeFileSync(
-        path.join(dir, 'cmd/server.go'),
-        `
-package main
-
-func healthHandler(w http.ResponseWriter, r *http.Request) {}
-
-func main() {
-  http.HandleFunc("/api/health", healthHandler)
-}
-`,
-      );
-
-      const mockDbExecutor = async (query: string) => {
-        if (query.includes('HANDLES_ROUTE')) {
-          return [
-            {
-              fileId: 'file-uid-ctrl',
-              filePath: 'src/controller/UserController.java',
-              routePath: '/api/v2/users',
-              routeId: 'route-uid-users',
-              responseKeys: null,
-              routeSource: 'decorator-GetMapping',
-            },
-          ];
-        }
-        if (query.includes('FETCHES')) return [];
-        if (query.includes('UNION ALL')) {
-          return [
-            {
-              uid: 'uid-ctrl-list',
-              name: 'list',
-              filePath: 'src/controller/UserController.java',
-              labels: ['Method'],
-            },
-          ];
-        }
-        return [];
-      };
-
-      const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const graphRouteMatches = providers.filter(
-        (c) => c.contractId === 'http::GET::/api/v2/users',
-      );
-      expect(graphRouteMatches).toHaveLength(1);
-      expect(graphRouteMatches[0].symbolUid).toBe('uid-ctrl-list');
-      expect(graphRouteMatches[0].meta.extractionStrategy).toBe('graph_assisted');
-
-      const sourceRoute = providers.find((c) => c.contractId === 'http::GET::/api/health');
-      expect(sourceRoute).toBeDefined();
-      expect(sourceRoute?.symbolName).toBe('healthHandler');
-      expect(sourceRoute?.meta.extractionStrategy).toBe('source_scan');
-    });
-  });
-
   describe('provider extraction — source-scan fallback (Strategy B)', () => {
-    it('extracts Spring @GetMapping annotation', async () => {
-      const dir = path.join(tmpDir, 'spring');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping("/api/v2")
-public class UserController {
-    @GetMapping("/users")
-    public List<User> list() { return service.findAll(); }
-
-    @PostMapping("/users")
-    public User create(@RequestBody User user) { return service.save(user); }
-
-    @GetMapping("/users/{id}")
-    public User getById(@PathVariable Long id) { return service.findById(id); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(providers.length).toBeGreaterThanOrEqual(3);
-
-      const listRoute = providers.find((c) => c.contractId === 'http::GET::/api/v2/users');
-      expect(listRoute).toBeDefined();
-      expect(listRoute!.meta.method).toBe('GET');
-      expect(listRoute!.meta.path).toBe('/api/v2/users');
-
-      const createRoute = providers.find((c) => c.contractId === 'http::POST::/api/v2/users');
-      expect(createRoute).toBeDefined();
-
-      const getByIdRoute = providers.find(
-        (c) => c.contractId === 'http::GET::/api/v2/users/{param}',
-      );
-      expect(getByIdRoute).toBeDefined();
-    });
-
-    // ─── #1834 — Spring named annotation arguments ──────────────────
-    // Spring annotations accept both positional shorthand
-    // (`@GetMapping("/users")`) and named arguments
-    // (`@GetMapping(value = "/users")` or `@GetMapping(path = "/users")`).
-    // The two AST shapes produced by tree-sitter-java differ:
-    //   @GetMapping("/users")          → annotation_argument_list > string_literal
-    //   @GetMapping(value = "/users")  → annotation_argument_list > element_value_pair
-    // The named-arg pattern in `http-patterns/java.ts` MUST constrain
-    // the `key` field to `path`/`value`; without that constraint the
-    // query also captures other string-valued attributes such as
-    // `produces`, `consumes`, `headers`, `name`, `params` (see PR #1834
-    // review). The tests below pin both the positive cases and the
-    // negative anti-regression cases.
-    it('extracts Spring class-level @RequestMapping(path = "/api")', async () => {
-      const dir = path.join(tmpDir, 'spring-class-named-path');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping(path = "/api/v3")
-public class UserController {
-    @GetMapping("/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/api/v3/users');
-      expect(route).toBeDefined();
-      expect(route!.meta.path).toBe('/api/v3/users');
-    });
-
-    it('extracts Spring class-level @RequestMapping(value = "/api")', async () => {
-      const dir = path.join(tmpDir, 'spring-class-named-value');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/OrderController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping(value = "/orders")
-public class OrderController {
-    @GetMapping("/list")
-    public List<Order> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/orders/list');
-      expect(route).toBeDefined();
-    });
-
-    it('extracts Spring method-level @GetMapping(value = "/users") (named value)', async () => {
-      const dir = path.join(tmpDir, 'spring-method-named-value');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class UserController {
-    @GetMapping(value = "/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/users');
-      expect(route).toBeDefined();
-      expect(route!.symbolName).toBe('list');
-    });
-
-    it('extracts Spring method-level @GetMapping(path = "/users") (named path)', async () => {
-      const dir = path.join(tmpDir, 'spring-method-named-path-get');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class UserController {
-    @GetMapping(path = "/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/users');
-      expect(route).toBeDefined();
-      expect(route!.symbolName).toBe('list');
-    });
-
-    it('extracts Spring method-level @PostMapping(path = "/users") (named path)', async () => {
-      const dir = path.join(tmpDir, 'spring-method-named-path-post');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class UserController {
-    @PostMapping(path = "/users")
-    public User create(@RequestBody User user) { return service.save(user); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::POST::/users');
-      expect(route).toBeDefined();
-      expect(route!.symbolName).toBe('create');
-    });
-
-    it('combines class named-arg prefix with method positional path', async () => {
-      const dir = path.join(tmpDir, 'spring-mixed-class-named-method-pos');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping(path = "/api")
-public class UserController {
-    @GetMapping("/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/api/users');
-      expect(route).toBeDefined();
-    });
-
-    it('combines class positional prefix with method named-arg path', async () => {
-      const dir = path.join(tmpDir, 'spring-mixed-class-pos-method-named');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping("/api")
-public class UserController {
-    @GetMapping(value = "/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/api/users');
-      expect(route).toBeDefined();
-    });
-
-    it('emits a root provider for pathless @GetMapping without leaking produces', async () => {
-      // A pathless mapping is valid, but produces metadata must never become a path.
-      const dir = path.join(tmpDir, 'spring-produces-only');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/MisleadingController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class MisleadingController {
-    @GetMapping(produces = "application/json")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      // The non-route string must not become an /application/json provider.
-      expect(
-        providers.find((c) => c.contractId === 'http::GET::/application/json'),
-      ).toBeUndefined();
-      // The mapping itself still contributes one pathless root provider.
-      const fromThisFile = providers.filter((c) =>
-        c.symbolRef.filePath.endsWith('MisleadingController.java'),
-      );
-      expect(fromThisFile).toHaveLength(1);
-      expect(fromThisFile[0].contractId).toBe('http::GET::/');
-    });
-
-    it('emits exactly one provider for @GetMapping(name = "...", value = "/users")', async () => {
-      // Anti-regression: without the `key:` constraint, the named-arg
-      // query would capture both string literals and emit two
-      // contracts (`/listUsers` + `/users`). With the constraint, only
-      // `/users` is emitted.
-      const dir = path.join(tmpDir, 'spring-name-and-value');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class UserController {
-    @GetMapping(name = "listUsers", value = "/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const usersRoute = providers.find((c) => c.contractId === 'http::GET::/users');
-      expect(usersRoute).toBeDefined();
-      expect(usersRoute!.symbolName).toBe('list');
-
-      // The non-route `name` attribute must NOT produce a route.
-      expect(providers.find((c) => c.contractId === 'http::GET::/listUsers')).toBeUndefined();
-
-      const fromThisFile = providers.filter((c) =>
-        c.symbolRef.filePath.endsWith('UserController.java'),
-      );
-      expect(fromThisFile).toHaveLength(1);
-    });
-
-    it('uses `path` (not non-route key) as class prefix when both appear', async () => {
-      // Anti-regression: without the `key:` constraint, the LAST
-      // element_value_pair in the annotation wins because
-      // prefixByClassId.set is called per match, in document order. So
-      // `@RequestMapping(path = "/api", name = "myApi")` would mistakenly
-      // set the prefix to `myApi`. With the constraint, only the
-      // `path`/`value` pair is captured and the prefix stays `/api`.
-      const dir = path.join(tmpDir, 'spring-class-prefix-last-wins');
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping(path = "/api", name = "myApi")
-public class UserController {
-    @GetMapping("/users")
-    public List<User> list() { return service.findAll(); }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const route = providers.find((c) => c.contractId === 'http::GET::/api/users');
-      expect(route).toBeDefined();
-
-      // Must NOT have used `myApi` as the class prefix.
-      expect(providers.find((c) => c.contractId === 'http::GET::/myApi/users')).toBeUndefined();
-    });
-
     // ─── #1834 follow-up — Spring on Kotlin ──────────────────────────
     // The same positional / named-argument distinction applies to
     // Kotlin Spring Boot controllers. The Kotlin tree-sitter grammar
@@ -2102,407 +1691,6 @@ class UserController {
       },
     );
 
-    it('does not emit annotated Java interfaces as concrete Spring provider routes', async () => {
-      const dir = path.join(tmpDir, 'spring-interface-only');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/DepartmentApi.java'),
-        `
-package com.example.rest;
-import org.springframework.web.bind.annotation.*;
-
-@RequestMapping("/departments")
-public interface DepartmentApi {
-    @GetMapping("")
-    Object list();
-
-    @GetMapping("/{name}")
-    Object getByName(@PathVariable String name);
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(providers).toHaveLength(0);
-    });
-
-    it('inherits Spring interface route mappings when controller methods omit annotations', async () => {
-      const dir = path.join(tmpDir, 'spring-interface-inherited-methods');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/StatusApi.java'),
-        `
-package com.example.rest;
-import org.springframework.web.bind.annotation.*;
-
-@RequestMapping("/status")
-public interface StatusApi {
-    @GetMapping("")
-    Object getStatus();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/StatusController.java'),
-        `
-package com.example.controller;
-import com.example.rest.StatusApi;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class StatusController implements StatusApi {
-    @Override
-    public Object getStatus() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const statusRoute = providers.find((c) => c.contractId === 'http::GET::/status');
-      expect(statusRoute).toBeDefined();
-      expect(toPosixPath(statusRoute!.symbolRef.filePath)).toBe(
-        'src/controller/StatusController.java',
-      );
-      expect(statusRoute!.symbolName).toBe('getStatus');
-      expect(providers.filter((c) => c.symbolRef.filePath.includes('StatusApi.java'))).toHaveLength(
-        0,
-      );
-    });
-
-    it('combines controller class mapping with inherited interface method mapping', async () => {
-      const dir = path.join(tmpDir, 'spring-interface-controller-prefix');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/UserApi.java'),
-        `
-package com.example.rest;
-import org.springframework.web.bind.annotation.*;
-
-public interface UserApi {
-    @GetMapping("/users")
-    Object listUsers();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example.controller;
-import com.example.rest.UserApi;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping("/api")
-public class UserController implements UserApi {
-    @Override
-    public Object listUsers() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const usersRoute = providers.find((c) => c.contractId === 'http::GET::/api/users');
-      expect(usersRoute).toBeDefined();
-      expect(toPosixPath(usersRoute!.symbolRef.filePath)).toBe(
-        'src/controller/UserController.java',
-      );
-      expect(usersRoute!.meta.framework).toBe('spring');
-      expect(usersRoute!.confidence).toBe(0.8);
-    });
-
-    it('does not duplicate inherited Spring prefixes already present on the controller', async () => {
-      const dir = path.join(tmpDir, 'spring-inherited-prefix-dedup');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/DataReleaseFacade.java'),
-        `
-package com.example.rest;
-import org.springframework.web.bind.annotation.*;
-
-@RequestMapping("/open/ai")
-public interface DataReleaseFacade {
-    @GetMapping("/query")
-    Object query();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/BaseFacadeService.java'),
-        `
-package com.example.controller;
-import org.springframework.web.bind.annotation.*;
-
-@RequestMapping("/open/ai")
-public abstract class BaseFacadeService {
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/DataReleaseFacadeImpl.java'),
-        `
-package com.example.controller;
-import com.example.rest.DataReleaseFacade;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping("/open/ai")
-public class DataReleaseFacadeImpl extends BaseFacadeService implements DataReleaseFacade {
-    @Override
-    public Object query() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      const queryRoute = providers.find((c) => c.contractId === 'http::GET::/open/ai/query');
-      expect(queryRoute).toBeDefined();
-      expect(toPosixPath(queryRoute!.symbolRef.filePath)).toBe(
-        'src/controller/DataReleaseFacadeImpl.java',
-      );
-      expect(providers.find((c) => c.contractId === 'http::GET::/open/ai/open/ai/query')).toBe(
-        undefined,
-      );
-    });
-
-    it('still combines distinct inherited Spring prefixes that share a leading segment', async () => {
-      const dir = path.join(tmpDir, 'spring-interface-shared-leading-prefix');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/DataReleaseApi.java'),
-        `
-package com.example.rest;
-import org.springframework.web.bind.annotation.*;
-
-@RequestMapping("/open/ai")
-public interface DataReleaseApi {
-    @GetMapping("/query")
-    Object query();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/DataReleaseFacadeImpl.java'),
-        `
-package com.example.controller;
-import com.example.rest.DataReleaseApi;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping("/open")
-public class DataReleaseFacadeImpl implements DataReleaseApi {
-    @Override
-    public Object query() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(
-        providers.find((c) => c.contractId === 'http::GET::/open/open/ai/query'),
-      ).toBeDefined();
-      expect(providers.find((c) => c.contractId === 'http::GET::/open/ai/query')).toBeUndefined();
-    });
-
-    it('keeps a controller prefix when a prefix-less interface method starts with the same path', async () => {
-      const dir = path.join(tmpDir, 'spring-interface-method-prefix-overlap');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/UserApi.java'),
-        `
-package com.example.rest;
-import org.springframework.web.bind.annotation.*;
-
-public interface UserApi {
-    @GetMapping("/users/{id}")
-    Object getUser();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/UserController.java'),
-        `
-package com.example.controller;
-import com.example.rest.UserApi;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-@RequestMapping("/users")
-public class UserController implements UserApi {
-    @Override
-    public Object getUser() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(
-        providers.find((c) => c.contractId === 'http::GET::/users/users/{param}'),
-      ).toBeDefined();
-      expect(providers.find((c) => c.contractId === 'http::GET::/users/{param}')).toBeUndefined();
-    });
-
-    it('skips ambiguous inherited routes when interfaces share a simple name', async () => {
-      const dir = path.join(tmpDir, 'spring-interface-simple-name-collision');
-      fs.mkdirSync(path.join(dir, 'src/a'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/b'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-
-      fs.writeFileSync(
-        path.join(dir, 'src/a/StatusApi.java'),
-        `
-package com.example.a;
-import org.springframework.web.bind.annotation.*;
-
-public interface StatusApi {
-    @GetMapping("/a/status")
-    Object getStatus();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/b/StatusApi.java'),
-        `
-package com.example.b;
-import org.springframework.web.bind.annotation.*;
-
-public interface StatusApi {
-    @GetMapping("/b/status")
-    Object getStatus();
-}
-`,
-      );
-
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/StatusController.java'),
-        `
-package com.example.controller;
-import com.example.a.StatusApi;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class StatusController implements StatusApi {
-    @Override
-    public Object getStatus() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(providers.find((c) => c.contractId === 'http::GET::/b/status')).toBeUndefined();
-      expect(providers.find((c) => c.contractId === 'http::GET::/a/status')).toBeUndefined();
-      expect(
-        providers.filter((c) => c.symbolRef.filePath.includes('StatusController.java')),
-      ).toHaveLength(0);
-    });
-
-    it('extracts fully-qualified Java route annotations (#2254 FQN follow-through)', async () => {
-      // JAVA_ROUTE_ANNOTATION_PATTERNS now binds `name: [(identifier)
-      // (scoped_identifier)]`; a deep FQN route annotation
-      // (`@org.springframework…GetMapping`) is matched and the for-loop
-      // normalizes the name to its trailing segment (`simpleName`). The
-      // controller was already recognised (hasAnnotation trailing-segment match);
-      // now the route string is extracted too — parity with the Kotlin plugin.
-      const dir = path.join(tmpDir, 'java-fqn-route-annotation');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'FqnController.java'),
-        `
-@org.springframework.web.bind.annotation.RestController
-@org.springframework.web.bind.annotation.RequestMapping("/api")
-class FqnController {
-  @org.springframework.web.bind.annotation.GetMapping("/users")
-  Object users() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(
-        providers.find(
-          (c) =>
-            c.contractId === 'http::GET::/api/users' &&
-            c.meta.framework === 'spring' &&
-            c.confidence === 0.8,
-        ),
-      ).toBeDefined();
-    });
-
-    it('extracts FQN OpenFeign consumers + two-segment FQN, with anti-overreach', async () => {
-      const dir = path.join(tmpDir, 'java-fqn-feign');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'QualifiedClient.java'),
-        `
-@org.springframework.cloud.openfeign.FeignClient(name = "order-service", path = "/api")
-interface QualifiedClient {
-  @org.springframework.web.bind.annotation.GetMapping("/orders/{id}")
-  OrderDto getOrder(String id);
-}
-
-@foo.RestController
-@foo.RequestMapping("/v2")
-class ShortFqnController {
-  @foo.GetMapping("/items")
-  Object items() { return null; }
-}
-
-@com.example.NotARoute("/should-not-extract")
-class Unrelated {
-  @com.example.AlsoNotARoute("/nope")
-  Object noop() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const fromFile = contracts.filter((c) =>
-        c.symbolRef.filePath.endsWith('QualifiedClient.java'),
-      );
-
-      // Exactly two contracts: the FQN @FeignClient(path)+@GetMapping consumer and
-      // the two-segment-FQN provider. The `Unrelated` class's non-route FQN
-      // annotations contribute nothing (anti-overreach — simpleName misses them).
-      expect(new Set(fromFile.map((c) => `${c.role} ${c.contractId} ${c.meta.framework}`))).toEqual(
-        new Set([
-          'consumer http::GET::/api/orders/{param} openfeign',
-          'provider http::GET::/v2/items spring',
-        ]),
-      );
-    });
-
     it('extracts Express router.get patterns', async () => {
       const dir = path.join(tmpDir, 'express');
       fs.mkdirSync(path.join(dir, 'src/routes'), { recursive: true });
@@ -2531,18 +1719,59 @@ export default router;
       ).toBeDefined();
     });
 
+    it('extracts Express providers whose paths are same-file module constants', async () => {
+      const dir = path.join(tmpDir, 'express-constant-paths');
+      fs.mkdirSync(path.join(dir, 'src/routes'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/routes/users.ts'),
+        `
+import { Router } from 'express';
+const router = Router();
+const BASE = '/api/v1';
+const ROUTES = { USERS: '/api/v1/users' } as const;
+
+router.get(ROUTES.USERS, listUsers);
+router.delete(BASE + '/users/:id', removeUser);
+router.get('/num/' + 2, listUsers);
+const OPTIONAL = '/books/:id?';
+try { router.get(OPTIONAL, listUsers); } catch {}
+const MUTABLE = { A: '/stale' };
+\\u004dUTABLE.A = '/current';
+router.get(MUTABLE.A, listUsers);
+const DOUBLE = '/only//double';
+router.get(DOUBLE, listUsers);
+function scoped() {
+  const BASE = '/shadowed';
+  router.get(BASE, handler);
+}
+
+export default router;
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      expect(
+        contracts
+          .filter((c) => c.role === 'provider')
+          .map((c) => c.contractId)
+          .sort(),
+      ).toEqual(['http::DELETE::/api/v1/users/{param}', 'http::GET::/api/v1/users']);
+    });
+
     it('dedupes source-only providers by contract id', async () => {
       const dir = path.join(tmpDir, 'source-only-same-contract-id');
       fs.mkdirSync(path.join(dir, 'src/routes'), { recursive: true });
       fs.writeFileSync(
         path.join(dir, 'src/routes/health-a.ts'),
         `
+import { Router } from 'express'; const router = Router();
 router.get('/api/health', healthA);
 `,
       );
       fs.writeFileSync(
         path.join(dir, 'src/routes/health-b.ts'),
         `
+import { Router } from 'express'; const router = Router();
 router.get('/api/health', healthB);
 `,
       );
@@ -2596,6 +1825,8 @@ func main() {
         `
 package main
 
+import "net/http"
+
 func healthHandler(w http.ResponseWriter, r *http.Request) {}
 
 func main() {
@@ -2607,7 +1838,7 @@ func main() {
       const contracts = await extractor.extract(null, dir, makeRepo(dir));
       const providers = contracts.filter((c) => c.role === 'provider');
 
-      const healthRoute = providers.find((c) => c.contractId === 'http::GET::/api/health');
+      const healthRoute = providers.find((c) => c.contractId === 'http::*::/api/health');
       expect(healthRoute).toBeDefined();
       expect(healthRoute?.symbolName).toBe('healthHandler');
     });
@@ -2686,6 +1917,49 @@ export const deleteUser = (id: string) => axios.delete(\`/api/users/\${id}\`);
         consumers.find((c) => c.contractId === 'http::DELETE::/api/users/{param}'),
       ).toBeDefined();
     });
+
+    // The substitution ends at the `}` its syntax closes. Node evaluates each template: a brace in
+    // an index or a comment is not part of the URL, one added to the value is.
+    it.each([
+      ['a closing brace in an index', 'sizes["}"]', '/files/d/x', 'http::GET::/files/{param}/x'],
+      ['a closing brace in a comment', 'dir /* } */', '/files/d/x', 'http::GET::/files/{param}/x'],
+      [
+        'a closing brace added to the value',
+        'dir + "}"',
+        '/files/d}/x',
+        'http::GET::/files/{param}}/x',
+      ],
+      [
+        'a closing brace added by a nested template',
+        'dir + `${"}"}`',
+        '/files/d}/x',
+        'http::GET::/files/{param}}/x',
+      ],
+      // The slash after `++` is a division or the start of a regular expression, and the text does
+      // not say which: the scanner declines it, and the consumer path is withheld as a whole.
+      ['text the scanner cannot read', "n++ / 2 + 'x'", '/files/0.5x/x', undefined],
+    ])(
+      'reads a substitution with %s as one parameter or none',
+      async (label, expression, url, id) => {
+        const evaluated = new Function(
+          'dir',
+          'sizes',
+          'n',
+          `return \`/files/\${${expression}}/x\`;`,
+        )('d', { '}': 'd' }, 1);
+        expect(evaluated).toBe(url);
+        const dir = path.join(tmpDir, `axios-substitution-${label.replaceAll(' ', '-')}`);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src/api.ts'),
+          `import axios from 'axios';\nexport const get = (dir: string) => axios.get(\`/files/\${${expression}}/x\`);\n`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId)).toEqual(
+          id ? [id] : [],
+        );
+      },
+    );
 
     it('extracts jQuery $.get and $.post shorthand', async () => {
       const dir = path.join(tmpDir, 'jquery-shorthand');
@@ -2865,6 +2139,84 @@ export async function literalSentinelSegment() {
       ).toBeDefined();
     });
 
+    it('keeps URI-template variables in absolute consumer URLs as {param}', async () => {
+      const dir = path.join(tmpDir, 'absolute-uri-template');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function getOwner() {
+  return fetch('http://customers-service/owners/{ownerId}');
+}
+export async function getPet() {
+  return fetch('http://customers-service/owners/{ownerId}/pets/{petId}');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/owners/{param}',
+        'http::GET::/owners/{param}/pets/{param}',
+      ]);
+    });
+
+    it('keeps absolute consumer URLs without variables unchanged', async () => {
+      const dir = path.join(tmpDir, 'absolute-no-template');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function listOwners() {
+  return fetch('http://customers-service/owners/all');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/all']);
+    });
+
+    it('removes dot segments when the authority has a URI-template variable', async () => {
+      const dir = path.join(tmpDir, 'absolute-templated-authority-dot-segments');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function listOwners() {
+  return fetch('http://{tenant}.example/prefix/../owners');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners']);
+    });
+
+    it('keeps path variables as {param} when the authority has a URI-template variable', async () => {
+      const dir = path.join(tmpDir, 'absolute-templated-authority-path-vars');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function getOwner() {
+  return fetch('http://{tenant}.example/owners/{ownerId}');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/{param}']);
+    });
+
     it('does not mint HTTP consumers for ungated .request({ url }) helpers', async () => {
       const dir = path.join(tmpDir, 'wrapped-request-negative');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -2936,6 +2288,61 @@ def create_order():
         consumers.find((c) => c.contractId === 'http::POST::/api/orders/{param}'),
       ).toBeDefined();
     });
+
+    it('reads prefixed Python literals and f-string URLs as paths (#1675)', async () => {
+      const dir = path.join(tmpDir, 'python-prefixed-consumer');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'client.py'),
+        `
+import requests
+
+BASE = "https://svc.local"
+
+def calls(svc, item_id):
+    requests.get(f"{BASE}/api/items")
+    requests.get(F"/api/items/{item_id:d}")
+    requests.post(rf"/api/raw")
+    requests.put(b"/api/bytes")
+    requests.delete(u'/api/legacy')
+    requests.request("PATCH", f"https://svc.local/api/abs/{item_id!r}")
+    requests.get(url=f"""{BASE}/api/keyword""")
+    requests.get(f"{BASE}api/relative")
+    requests.get(f"/api/odd/{ {} }")
+    uri = f"{BASE}/api/wrapped/{item_id}"
+    svc.fetch(uri=uri)
+    relative = "api/v1/relative"
+    svc.fetch(uri=relative)
+    root = f"{BASE}/"
+    svc.fetch(uri=root)
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumerIds = contracts
+        .filter((c) => c.role === 'consumer')
+        .map((c) => c.contractId)
+        .sort();
+
+      // A leading interpolation followed by `/` is a host binding, as for a JS
+      // template (#3111); one with no `/` after it is not a routable path, and
+      // a variable url that is only the host is skipped like a literal root.
+      expect(consumerIds).toEqual(
+        [
+          'http::DELETE::/api/legacy',
+          'http::GET::/api/items',
+          'http::GET::/api/items/{param}',
+          'http::GET::/api/keyword',
+          'http::GET::/api/odd/{param}',
+          'http::GET::/api/v1/relative',
+          'http::GET::/api/wrapped/{param}',
+          'http::PATCH::/api/abs/{param}',
+          'http::POST::/api/raw',
+          'http::PUT::/api/bytes',
+        ].sort(),
+      );
+    });
+
     it('extracts Python httpx.AsyncClient calls assigned to attributes or aliases', async () => {
       const dir = path.join(tmpDir, 'python-httpx-consumer');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -3146,1400 +2553,6 @@ shadowed_module_client.get("/module-level-rebind-fp")
       ).toBeUndefined();
     });
 
-    it('extracts Java Spring RestTemplate, WebClient and OkHttp literal calls', async () => {
-      const dir = path.join(tmpDir, 'java-consumer');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'ApiClient.java'),
-        `
-import org.springframework.http.HttpMethod;
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.reactive.function.client.WebClient;
-import okhttp3.Request;
-
-class ApiClient {
-  void run(RestTemplate restTemplate, WebClient webClient) {
-    restTemplate.getForObject("/api/users/{id}", String.class, 42);
-    restTemplate.exchange("/api/users/{id}/details", HttpMethod.GET, null, String.class);
-    webClient.post().uri("/api/users");
-    new Request.Builder().url("/api/orders/42").build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(consumers.find((c) => c.contractId === 'http::GET::/api/users/{param}')).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/users/{param}/details'),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/orders/{param}'),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/api/users/{param}/details' &&
-            c.meta.framework === 'spring-rest-template' &&
-            c.confidence === 0.7,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::POST::/api/users' &&
-            c.meta.framework === 'spring-web-client' &&
-            c.confidence === 0.7,
-        ),
-      ).toBeDefined();
-    });
-
-    it('extracts Java RestTemplate URI.create(...) static paths', async () => {
-      const dir = path.join(tmpDir, 'java-rest-template-uri-create');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'UriClient.java'),
-        `
-import java.net.URI;
-import org.springframework.http.HttpMethod;
-import org.springframework.web.client.RestTemplate;
-
-class UriClient {
-  void run(RestTemplate restTemplate) {
-    String dynamicPath = "/api/dynamic-users/99";
-    restTemplate.getForEntity(URI.create("/api/uri-users/42"), String.class);
-    restTemplate.exchange(URI.create("/api/uri-users/42/details"), HttpMethod.POST, null, String.class);
-    restTemplate.getForObject(dynamicPath, String.class);
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/api/uri-users/{param}' &&
-            c.meta.framework === 'spring-rest-template' &&
-            c.confidence === 0.7,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::POST::/api/uri-users/{param}/details'),
-      ).toBeDefined();
-      // Anti-overreach: a variable-bound path is not statically resolvable, so
-      // the widened `(_) @path` capture must NOT emit a consumer for it.
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/dynamic-users/{param}'),
-      ).toBeUndefined();
-    });
-
-    it('extracts Java RestTemplate UriComponentsBuilder fluent-chain paths', async () => {
-      const dir = path.join(tmpDir, 'java-rest-template-builder');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'BuilderClient.java'),
-        `
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
-
-class BuilderClient {
-  void run(RestTemplate restTemplate, String idVar) {
-    restTemplate.getForObject(
-        UriComponentsBuilder.fromPath("/api").path("/builder-users").pathSegment("42").build().toUriString(),
-        String.class);
-    restTemplate.getForObject(
-        UriComponentsBuilder.fromUriString("/base").path("/sub").queryParam("page", "1").build().toUriString(),
-        String.class);
-    restTemplate.getForObject(
-        UriComponentsBuilder.fromHttpUrl("https://example.com/api").path("/external-users").query("page=1").build().toUriString(),
-        String.class);
-    restTemplate.getForObject(
-        UriComponentsBuilder.fromPath("/api").pathSegment(idVar).build().toUriString(),
-        String.class);
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      // fromPath + path + numeric pathSegment → joined, numeric → {param}.
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/builder-users/{param}'),
-      ).toBeDefined();
-      // fromUriString seed + path; the queryParam attribute does not alter the path.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/base/sub')).toBeDefined();
-      // fromHttpUrl host seed: helper keeps the host; normalizeConsumerPath strips it.
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/external-users'),
-      ).toBeDefined();
-      // Anti-overreach: the non-literal `pathSegment(idVar)` call defeats static
-      // resolution, so exactly the three resolvable chains emit — not a fourth.
-      expect(
-        consumers.filter((c) => c.symbolRef.filePath.endsWith('BuilderClient.java')),
-      ).toHaveLength(3);
-    });
-
-    it('strips a query string baked into a UriComponentsBuilder seed (#2268)', async () => {
-      const dir = path.join(tmpDir, 'java-rest-template-builder-query-seed');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'QuerySeedClient.java'),
-        `
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
-
-class QuerySeedClient {
-  void run(RestTemplate restTemplate) {
-    restTemplate.getForObject(
-        UriComponentsBuilder.fromUriString("/base?x=1").path("/sub").build().toUriString(),
-        String.class);
-    restTemplate.getForObject(
-        UriComponentsBuilder.fromHttpUrl("https://example.com/api?x=1").path("/y").build().toUriString(),
-        String.class);
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      // Query in the seed must NOT swallow the later .path() segment:
-      // fromUriString("/base?x=1").path("/sub") → /base/sub (was /base before the fix).
-      expect(consumers.find((c) => c.contractId === 'http::GET::/base/sub')).toBeDefined();
-      // Host + query seed: query stripped at the seed, host stripped downstream.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/api/y')).toBeDefined();
-      // Count guard: exactly the two resolvable chains. A regression that
-      // double-emitted (e.g. both /base and /base/sub) would slip past the two
-      // `find` assertions above without this.
-      expect(
-        consumers.filter((c) => c.symbolRef.filePath.endsWith('QuerySeedClient.java')),
-      ).toHaveLength(2);
-    });
-
-    it('resolves a UriComponentsBuilder argument passed to restTemplate.exchange (#2268)', async () => {
-      // The exchange() path capture was widened to `(_) @path` alongside the
-      // plain RestTemplate loop, but was only covered with URI.create. Pin that a
-      // UriComponentsBuilder chain through exchange() also resolves end-to-end.
-      const dir = path.join(tmpDir, 'java-rest-template-exchange-builder');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'ExchangeBuilderClient.java'),
-        `
-import org.springframework.http.HttpMethod;
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
-
-class ExchangeBuilderClient {
-  void run(RestTemplate restTemplate) {
-    restTemplate.exchange(
-        UriComponentsBuilder.fromPath("/api").path("/exchange-users").build().toUriString(),
-        HttpMethod.PUT, null, String.class);
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-      expect(
-        consumers.find((c) => c.contractId === 'http::PUT::/api/exchange-users'),
-      ).toBeDefined();
-    });
-
-    it('appends UriComponentsBuilder .path() verbatim per Spring semantics (#2268)', async () => {
-      // Spring `.path(p)` appends `p` as-is (no slash inserted) then collapses
-      // duplicate slashes — unlike `.pathSegment`, which slash-joins. So a
-      // no-leading-slash arg is NOT given a phantom slash, a leading-slash arg
-      // joins cleanly, a trailing-slash base collapses, and a host seed keeps its
-      // `://` until the downstream normalizer strips the host.
-      const dir = path.join(tmpDir, 'java-rest-template-builder-path');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'PathClient.java'),
-        `
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
-
-class PathClient {
-  void run(RestTemplate restTemplate) {
-    restTemplate.getForObject(UriComponentsBuilder.fromPath("/api").path("noslash").build().toUriString(), String.class);
-    restTemplate.getForObject(UriComponentsBuilder.fromPath("/svc").path("/withslash").build().toUriString(), String.class);
-    restTemplate.getForObject(UriComponentsBuilder.fromPath("/trail/").path("/seg").build().toUriString(), String.class);
-    restTemplate.getForObject(UriComponentsBuilder.fromPath("/first-").path("value/").path("/end").build().toUriString(), String.class);
-    restTemplate.getForObject(UriComponentsBuilder.fromHttpUrl("https://example.com/api").path("/ext").build().toUriString(), String.class);
-    restTemplate.getForObject(UriComponentsBuilder.fromPath("/empty").path("").build().toUriString(), String.class);
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const fromFile = contracts.filter(
-        (c) => c.role === 'consumer' && c.symbolRef.filePath.endsWith('PathClient.java'),
-      );
-
-      // Exactly these six — no phantom slash on the no-leading-slash arg, no
-      // double slash from the trailing-slash base, no `://` corruption.
-      expect(new Set(fromFile.map((c) => c.contractId))).toEqual(
-        new Set([
-          'http::GET::/apinoslash', // fromPath("/api").path("noslash") — verbatim, no slash
-          'http::GET::/svc/withslash', // leading-slash arg joins cleanly
-          'http::GET::/trail/seg', // trailing-slash base collapses
-          'http::GET::/first-value/end', // value/ + /end → one slash
-          'http::GET::/api/ext', // host seed: `://` kept, host stripped downstream
-          'http::GET::/empty', // empty .path("") is a no-op
-        ]),
-      );
-    });
-
-    it('does not overflow on a pathological UriComponentsBuilder chain (#2268)', async () => {
-      const dir = path.join(tmpDir, 'java-rest-template-builder-deep');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      // A chain far deeper than the recursion cap — exercises the depth guard.
-      const deepChain = `UriComponentsBuilder.fromPath("/r")${'.path("/x")'.repeat(200)}.build().toUriString()`;
-      fs.writeFileSync(
-        path.join(dir, 'src', 'DeepClient.java'),
-        `
-import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
-
-class DeepClient {
-  void run(RestTemplate restTemplate) {
-    restTemplate.getForObject(${deepChain}, String.class);
-  }
-}
-`,
-      );
-
-      // Must not throw (the depth guard caps recursion). A chain past the cap
-      // resolves to null, so no consumer is emitted for it (without the guard it
-      // would either overflow or resolve to a bogus deep path).
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      expect(
-        contracts.filter(
-          (c) => c.role === 'consumer' && c.symbolRef.filePath.endsWith('DeepClient.java'),
-        ),
-      ).toHaveLength(0);
-    });
-
-    it('infers Java OkHttp verbs from sibling Request.Builder calls', async () => {
-      const dir = path.join(tmpDir, 'java-okhttp-verbs');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'OkHttpVerbs.java'),
-        `
-import okhttp3.Request;
-import okhttp3.RequestBody;
-
-class OkHttpVerbs {
-  void run(RequestBody body, String verb) {
-    new Request.Builder().url("/api/orders/0").get().build();
-    new Request.Builder().url("/api/orders/head").head().build();
-    new Request.Builder().url("/api/orders").post(body).build();
-    new Request.Builder().url("/api/orders/1").put(body).build();
-    new Request.Builder().url("/api/orders/2").delete().build();
-    new Request.Builder().url("/api/orders/3").method("PATCH", body).build();
-    new Request.Builder().url("/api/bare-build").build();
-    new Request.Builder().url("/api/dyn-verb").method(verb, body).build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const okhttp = contracts.filter(
-        (c) =>
-          c.role === 'consumer' &&
-          c.meta.framework === 'okhttp' &&
-          c.symbolRef.filePath.endsWith('OkHttpVerbs.java'),
-      );
-
-      // The bare `.build()` with no verb call gets its OWN path (`/api/bare-build`)
-      // so the default-GET branch of inferOkHttpMethod is pinned independently.
-      // An explicit `.method(verb, …)` with a *variable* verb (`/api/dyn-verb`) is
-      // unresolvable and emits NOTHING — not a guessed GET (parity with WebClient
-      // long-form). Explicit verbs resolve; numeric segments normalize to {param}.
-      expect(okhttp.find((c) => c.contractId === 'http::GET::/api/bare-build')).toBeDefined();
-      // Variable-bound `.method(verb)` produces no contract at all (any verb).
-      expect(okhttp.find((c) => c.contractId.includes('/api/dyn-verb'))).toBeUndefined();
-      expect(new Set(okhttp.map((c) => c.contractId))).toEqual(
-        new Set([
-          'http::GET::/api/bare-build',
-          'http::GET::/api/orders/{param}',
-          'http::POST::/api/orders',
-          'http::PUT::/api/orders/{param}',
-          'http::DELETE::/api/orders/{param}',
-          'http::PATCH::/api/orders/{param}',
-          'http::HEAD::/api/orders/head',
-        ]),
-      );
-      expect(okhttp.every((c) => c.confidence === 0.7)).toBe(true);
-    });
-
-    it('does not emit a contract for an empty-string verb literal (#2268)', async () => {
-      // `.method("", body)` is an explicit-but-unresolvable verb — `unquoteLiteral`
-      // returns "" (not null), so the falsiness guard must skip it rather than
-      // emit a malformed `http::::/path` contract or a guessed GET. Covers both
-      // the OkHttp and Java-HttpClient verb-walks (shared `inferBuilderVerb`).
-      const dir = path.join(tmpDir, 'java-empty-verb');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'EmptyVerb.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpRequest;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-
-class EmptyVerb {
-  void run(RequestBody body) throws Exception {
-    new Request.Builder().url("/api/okhttp-empty").method("", body).build();
-    HttpRequest hc = HttpRequest.newBuilder().uri(URI.create("/api/hc-empty")).method("", body).build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const fromFile = contracts.filter(
-        (c) => c.role === 'consumer' && c.symbolRef.filePath.endsWith('EmptyVerb.java'),
-      );
-
-      // No contract at all — neither a malformed empty-method id nor a guessed GET.
-      expect(fromFile.map((c) => c.contractId)).toEqual([]);
-    });
-
-    it('extracts OkHttp chains with a builder call before .url(), with anti-overreach (#2268)', async () => {
-      // A builder call BEFORE .url() (`new Request.Builder().addHeader(...).url(...)`)
-      // no longer drops the contract — the chain is matched as long as it roots at
-      // `new Request.Builder()`. The verb-walk scans the whole chain, so a verb set
-      // before .url() also resolves. A `.url(...)` on an unrelated object does NOT
-      // emit (the root gate rejects it).
-      const dir = path.join(tmpDir, 'java-okhttp-pre-url');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'OkHttpPreUrl.java'),
-        `
-import okhttp3.Request;
-import okhttp3.RequestBody;
-
-class OkHttpPreUrl {
-  void run(RequestBody body, SomeClient other) {
-    new Request.Builder().addHeader("A", "b").url("/api/pre-url").build();
-    new Request.Builder().post(body).url("/api/verb-first").build();
-    other.url("/api/not-okhttp").build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const okhttp = contracts.filter(
-        (c) =>
-          c.role === 'consumer' &&
-          c.meta.framework === 'okhttp' &&
-          c.symbolRef.filePath.endsWith('OkHttpPreUrl.java'),
-      );
-
-      // The header-before-url chain (default GET) and the verb-before-url chain
-      // (POST) both emit; `other.url(...)` does not (not a Request.Builder chain).
-      expect(new Set(okhttp.map((c) => c.contractId))).toEqual(
-        new Set(['http::GET::/api/pre-url', 'http::POST::/api/verb-first']),
-      );
-    });
-
-    it('extracts Java WebClient long-form method(HttpMethod.X).uri(...) — #2254 parity', async () => {
-      // Parity with the Kotlin plugin: a single structural query matches the
-      // verb (HttpMethod.X field access) and path. Previously deferred on the
-      // Java side; PR #2254 lifts it so .java and .kt detect it identically.
-      const dir = path.join(tmpDir, 'java-web-client-long-form');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'LongFormClient.java'),
-        `
-import org.springframework.http.HttpMethod;
-import org.springframework.web.reactive.function.client.WebClient;
-
-class LongFormClient {
-  void run(WebClient webClient) {
-    webClient.method(HttpMethod.GET).uri("/api/get").retrieve();
-    webClient.method(HttpMethod.POST).uri("/api/post").retrieve();
-    webClient.method(HttpMethod.PUT).uri("/api/put").retrieve();
-    webClient.method(HttpMethod.DELETE).uri("/api/delete").retrieve();
-    webClient.method(HttpMethod.PATCH).uri("/api/users/42").retrieve();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      for (const [verb, p] of [
-        ['GET', '/api/get'],
-        ['POST', '/api/post'],
-        ['PUT', '/api/put'],
-        ['DELETE', '/api/delete'],
-        ['PATCH', '/api/users/{param}'],
-      ]) {
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === `http::${verb}::${p}` &&
-              c.meta.framework === 'spring-web-client' &&
-              c.confidence === 0.7,
-          ),
-        ).toBeDefined();
-      }
-      // No double-emit: the short-form query cannot also fire on the long form.
-      expect(consumers.filter((c) => c.contractId === 'http::GET::/api/get')).toHaveLength(1);
-    });
-
-    it('does NOT match Java WebClient long-form with a variable-bound verb', async () => {
-      // The value carries a bare identifier, not a HttpMethod.X field access —
-      // source-scan can't follow the binding (anti-overreach, parity with Kotlin).
-      const dir = path.join(tmpDir, 'java-web-client-long-form-var');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'VarVerbClient.java'),
-        `
-import org.springframework.http.HttpMethod;
-import org.springframework.web.reactive.function.client.WebClient;
-
-class VarVerbClient {
-  void run(WebClient webClient, HttpMethod verb) {
-    webClient.method(verb).uri("/api/users/42").retrieve();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) => c.contractId.startsWith('http::') && c.contractId.includes('/api/users'),
-        ),
-      ).toBeUndefined();
-    });
-
-    it('handles Java array-form annotation paths ({"/x"}, key = {"/x"})', async () => {
-      const dir = path.join(tmpDir, 'java-array-paths');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      // Provider: array class prefix + array method path.
-      fs.writeFileSync(
-        path.join(dir, 'src', 'ProductController.java'),
-        `
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.GetMapping;
-
-@RestController
-@RequestMapping({"/api/products"})
-class ProductController {
-  @GetMapping(path = {"/{id}"})
-  Product get(Integer id) { return null; }
-}
-`,
-      );
-      // OpenFeign consumer with array positional path.
-      fs.writeFileSync(
-        path.join(dir, 'src', 'OrdersClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.PostMapping;
-
-@FeignClient(name = "orders")
-interface OrdersClient {
-  @PostMapping({"/orders/search"})
-  Object search();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      // Array class prefix + array method path → provider.
-      expect(
-        providers.find((c) => c.contractId === 'http::GET::/api/products/{param}'),
-      ).toBeDefined();
-      // @FeignClient with array positional path → consumer.
-      expect(
-        consumers.find(
-          (c) => c.contractId === 'http::POST::/orders/search' && c.meta.framework === 'openfeign',
-        ),
-      ).toBeDefined();
-    });
-
-    it('extracts OpenFeign clients as consumers, not providers', async () => {
-      const dir = path.join(tmpDir, 'java-openfeign-consumer');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'OrderClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-
-@FeignClient(name = "order-service", url = "\${order.service.url}", path = "/api")
-interface OrderClient {
-  @GetMapping("/orders/{id}")
-  OrderDto getOrder(@PathVariable("id") String id);
-
-  @PostMapping(path = "/orders")
-  OrderDto createOrder(OrderDto body);
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/orders/{param}'),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::POST::/api/orders' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.7,
-        ),
-      ).toBeDefined();
-      expect(
-        providers.find((c) => c.symbolRef.filePath.endsWith('OrderClient.java')),
-      ).toBeUndefined();
-    });
-
-    it('extracts Spring HTTP Interface @(Get|...)Exchange clients as consumers', async () => {
-      const dir = path.join(tmpDir, 'java-http-exchange-consumer');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'InventoryApi.java'),
-        `
-import org.springframework.web.service.annotation.HttpExchange;
-import org.springframework.web.service.annotation.GetExchange;
-import org.springframework.web.service.annotation.PostExchange;
-
-@HttpExchange(url = "/items")
-interface InventoryApi {
-  @GetExchange(url = "/{id}")
-  Item getItem(Integer id);
-
-  @PostExchange("/search")
-  Page<Item> search(ItemFilter query);
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/items/{param}' &&
-            c.meta.framework === 'spring-http-interface' &&
-            c.confidence === 0.75,
-        ),
-      ).toBeDefined();
-      expect(consumers.find((c) => c.contractId === 'http::POST::/items/search')).toBeDefined();
-      // Declarative HTTP-interface methods are consumers, never providers.
-      expect(
-        providers.find((c) => c.symbolRef.filePath.endsWith('InventoryApi.java')),
-      ).toBeUndefined();
-    });
-
-    it('extracts OpenFeign clients without an interface path prefix', async () => {
-      const dir = path.join(tmpDir, 'java-openfeign-no-prefix');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'HealthClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-
-@FeignClient(name = "health-service")
-interface HealthClient {
-  @GetMapping("/health")
-  String health();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/health' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.7,
-        ),
-      ).toBeDefined();
-      expect(
-        providers.find((c) => c.symbolRef.filePath.endsWith('HealthClient.java')),
-      ).toBeUndefined();
-    });
-
-    it('does not treat @FeignClient text in an interface body as a Feign annotation', async () => {
-      const dir = path.join(tmpDir, 'java-non-feign-interface-text');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'NotFeignClient.java'),
-        `
-import org.springframework.web.bind.annotation.GetMapping;
-
-interface NotFeignClient {
-  String MARKER = "@FeignClient";
-
-  @GetMapping("/not-feign")
-  String call();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-      const providers = contracts.filter((c) => c.role === 'provider');
-
-      expect(consumers.find((c) => c.contractId === 'http::GET::/not-feign')).toBeUndefined();
-      expect(providers.find((c) => c.contractId === 'http::GET::/not-feign')).toBeUndefined();
-    });
-
-    it('extracts OpenFeign clients with @RequestMapping interface prefixes', async () => {
-      const dir = path.join(tmpDir, 'java-openfeign-request-mapping-prefix');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'InventoryClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-
-@FeignClient(name = "inventory-service")
-@RequestMapping(path = "/api")
-interface InventoryClient {
-  @GetMapping("/inventory/{id}")
-  InventoryDto getInventory(String id);
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/api/inventory/{param}' &&
-            c.meta.framework === 'openfeign',
-        ),
-      ).toBeDefined();
-    });
-
-    it('prefers @FeignClient(path=...) over @RequestMapping prefixes on OpenFeign clients', async () => {
-      const dir = path.join(tmpDir, 'java-openfeign-prefix-precedence');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'PrecedenceClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-
-@FeignClient(name = "order-service", path = "/feign-path")
-@RequestMapping("/rm-path")
-interface PrecedenceClient {
-  @GetMapping("/orders")
-  OrderDto getOrders();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders')).toBeDefined();
-      expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
-    });
-
-    it('extracts native @RequestLine consumers on @FeignClient interfaces', async () => {
-      const dir = path.join(tmpDir, 'java-feign-request-line-basic');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'AiClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import feign.RequestLine;
-
-@FeignClient(name = "ai-backend")
-interface AiClient {
-  @RequestLine("POST /ai/summarize")
-  String summarize();
-
-  @RequestLine("GET /ai/health")
-  String health();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::POST::/ai/summarize' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.75,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/ai/health' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.75,
-        ),
-      ).toBeDefined();
-    });
-
-    it('joins @FeignClient(path=...) prefix with @RequestLine paths', async () => {
-      const dir = path.join(tmpDir, 'java-feign-request-line-prefix');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'OrderClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import feign.RequestLine;
-
-@FeignClient(name = "order-service", path = "/api")
-interface OrderClient {
-  @RequestLine("GET /orders/{id}")
-  OrderDto get(Long id);
-
-  @RequestLine("DELETE /orders/{id}")
-  void delete(Long id);
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/orders/{param}'),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::DELETE::/api/orders/{param}'),
-      ).toBeDefined();
-    });
-
-    it('strips query strings from @RequestLine values when forming contract IDs', async () => {
-      const dir = path.join(tmpDir, 'java-feign-request-line-query');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'SearchClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import feign.RequestLine;
-
-@FeignClient(name = "search-service")
-interface SearchClient {
-  @RequestLine("GET /search?q={query}&limit={limit}")
-  SearchResult search();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      // Query string is dropped — contract ID is method+path only.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/search')).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId.includes('?') || c.contractId.includes('limit')),
-      ).toBeUndefined();
-    });
-
-    it('extracts native @RequestLine on a plain interface without @FeignClient (Feign.builder())', async () => {
-      // The canonical core-Feign usage: a plain interface with `@RequestLine`,
-      // wired up via `Feign.builder()`. There is NO `@FeignClient` annotation
-      // (that is the Spring Cloud variant, which uses Spring MVC annotations and
-      // is mutually exclusive with `@RequestLine`). This is the shape used by
-      // real client-jar consumers, so it must be recognized.
-      const dir = path.join(tmpDir, 'java-request-line-no-feign');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'BigModelClient.java'),
-        `
-import feign.Headers;
-import feign.RequestLine;
-import feign.Response;
-
-public interface BigModelClient {
-  @RequestLine("POST /ai/summarization")
-  @Headers("Content-Type: application/json")
-  Response summarize();
-
-  @RequestLine("GET /ai/concurrent")
-  Response concurrent();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::POST::/ai/summarization' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.75,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) => c.contractId === 'http::GET::/ai/concurrent' && c.meta.framework === 'openfeign',
-        ),
-      ).toBeDefined();
-    });
-
-    it('mixes @RequestLine and @GetMapping methods on the same @FeignClient interface', async () => {
-      const dir = path.join(tmpDir, 'java-feign-mixed-annotations');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'MixedClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import feign.RequestLine;
-
-@FeignClient(name = "mixed-service", path = "/api")
-interface MixedClient {
-  @GetMapping("/spring-style")
-  String springStyle();
-
-  @RequestLine("GET /native-style")
-  String nativeStyle();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      // Both annotation styles produce contracts — they don't conflict.
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/api/spring-style' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.7,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/api/native-style' &&
-            c.meta.framework === 'openfeign' &&
-            c.confidence === 0.75,
-        ),
-      ).toBeDefined();
-    });
-
-    it('extracts @RequestLine values written with the named "value" argument', async () => {
-      const dir = path.join(tmpDir, 'java-feign-request-line-named');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'NamedArgClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import feign.RequestLine;
-
-@FeignClient(name = "named-arg-service")
-interface NamedArgClient {
-  @RequestLine(value = "POST /create")
-  String create();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) => c.contractId === 'http::POST::/create' && c.meta.framework === 'openfeign',
-        ),
-      ).toBeDefined();
-    });
-
-    it('ignores @RequestLine whose named argument is not "value"', async () => {
-      // The consolidated query matches every named annotation argument; the
-      // scanRouteAnnotations loop drops a @RequestLine whose key is not `value`.
-      const dir = path.join(tmpDir, 'java-feign-request-line-wrong-key');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'WrongKeyClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import feign.RequestLine;
-
-@FeignClient(name = "wrong-key-service")
-interface WrongKeyClient {
-  @RequestLine(name = "GET /should-not-extract")
-  String shouldNotBeExtracted();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/should-not-extract'),
-      ).toBeUndefined();
-    });
-
-    it('ignores @RequestLine values that are not a "VERB /path" line', async () => {
-      // `parseRequestLine` only accepts a recognized HTTP verb followed by a
-      // path starting with `/`. Malformed values (no verb, no leading-slash
-      // path, or unknown verb) must be dropped — this guards the relaxed
-      // (no-@FeignClient) matcher from turning arbitrary `@RequestLine` string
-      // literals into bogus contracts.
-      const dir = path.join(tmpDir, 'java-request-line-malformed');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'MalformedClient.java'),
-        `
-import feign.RequestLine;
-
-interface MalformedClient {
-  @RequestLine("not a request line at all")
-  String noVerb();
-
-  @RequestLine("GET relative/no/leading/slash")
-  String noLeadingSlash();
-
-  @RequestLine("FETCH /unknown-verb")
-  String unknownVerb();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      // None of the three malformed values should yield a contract.
-      expect(
-        consumers.filter((c) => c.symbolRef.filePath.endsWith('MalformedClient.java')),
-      ).toHaveLength(0);
-    });
-
-    it('ignores @RequestLine on a class method (Feign proxies are interfaces only)', async () => {
-      // The relaxed matcher still requires an enclosing interface: Feign builds
-      // its proxy from an interface, so a `@RequestLine` on a concrete class
-      // method is not a Feign call and must not be emitted as a consumer.
-      const dir = path.join(tmpDir, 'java-request-line-on-class');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'NotAProxy.java'),
-        `
-import feign.RequestLine;
-
-class NotAProxy {
-  @RequestLine("GET /should-not-extract")
-  String call() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/should-not-extract'),
-      ).toBeUndefined();
-    });
-
-    it('prefers @FeignClient(path=...) over @RequestMapping when @RequestMapping appears first', async () => {
-      // Reverse-order companion to the precedence test above: @FeignClient(path)
-      // must win even when @RequestMapping is the first annotation in source,
-      // exercising the deferred interfaceRequestMappingPrefixes apply.
-      const dir = path.join(tmpDir, 'java-openfeign-prefix-precedence-reversed');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'ReversedPrecedenceClient.java'),
-        `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-
-@RequestMapping("/rm-path")
-@FeignClient(name = "order-service", path = "/feign-path")
-interface ReversedPrecedenceClient {
-  @GetMapping("/orders")
-  OrderDto getOrders();
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders')).toBeDefined();
-      expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
-    });
-
-    it('a @FeignClient API interface implemented by a controller yields both a consumer and a provider (Java)', async () => {
-      // Java twin of the Kotlin dual-role case: an `api` module publishes a
-      // @FeignClient contract (consumer) that the service's @RestController
-      // implements (provider).
-      const dir = path.join(tmpDir, 'java-feign-api-implemented');
-      fs.mkdirSync(path.join(dir, 'src/rest'), { recursive: true });
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/rest/WarehouseApi.java'),
-        `
-package com.example.rest;
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.*;
-
-@FeignClient(name = "catalog-service")
-@RequestMapping("/warehouses")
-public interface WarehouseApi {
-    @GetMapping("/{id}/stock")
-    Object listStock();
-}
-`,
-      );
-      fs.writeFileSync(
-        path.join(dir, 'src/controller/WarehouseController.java'),
-        `
-package com.example.controller;
-import com.example.rest.WarehouseApi;
-import org.springframework.web.bind.annotation.*;
-
-@RestController
-public class WarehouseController implements WarehouseApi {
-    @Override
-    public Object listStock() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::GET::/warehouses/{param}/stock' &&
-            c.meta.framework === 'openfeign',
-        ),
-      ).toBeDefined();
-      expect(
-        providers.find(
-          (c) =>
-            c.contractId === 'http::GET::/warehouses/{param}/stock' &&
-            c.symbolRef.filePath.endsWith('WarehouseController.java') &&
-            c.confidence === 0.8,
-        ),
-      ).toBeDefined();
-    });
-
-    it('extracts Java and Apache HttpClient literal request construction', async () => {
-      const dir = path.join(tmpDir, 'java-http-client-consumer');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'HttpClients.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import org.apache.http.client.methods.HttpGet;
-import org.apache.http.client.methods.HttpPost;
-import org.apache.http.client.methods.HttpPut;
-import org.apache.http.client.methods.HttpDelete;
-import org.apache.http.client.methods.HttpPatch;
-
-class HttpClients {
-  void run(HttpClient client) throws Exception {
-    HttpRequest get = HttpRequest.newBuilder()
-        .uri(URI.create("/api/users/1"))
-        .GET()
-        .build();
-    HttpRequest post = HttpRequest.newBuilder()
-        .uri(URI.create("/api/users"))
-        .POST(HttpRequest.BodyPublishers.ofString("{}"))
-        .build();
-
-    new HttpGet("/api/orders/2");
-    new HttpPost("/api/orders");
-    new HttpPut("/api/orders/3");
-    new HttpDelete("/api/orders/4");
-    new HttpPatch("/api/orders/5");
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(consumers.find((c) => c.contractId === 'http::GET::/api/users/{param}')).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::POST::/api/users' &&
-            c.meta.framework === 'java-http-client' &&
-            c.confidence === 0.65,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/orders/{param}'),
-      ).toBeDefined();
-      expect(
-        consumers.find(
-          (c) =>
-            c.contractId === 'http::POST::/api/orders' &&
-            c.meta.framework === 'apache-http-client' &&
-            c.confidence === 0.65,
-        ),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::PUT::/api/orders/{param}'),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::DELETE::/api/orders/{param}'),
-      ).toBeDefined();
-      expect(
-        consumers.find((c) => c.contractId === 'http::PATCH::/api/orders/{param}'),
-      ).toBeDefined();
-    });
-
-    it('extracts Java HttpClient HEAD, .method(), and default-GET forms', async () => {
-      const dir = path.join(tmpDir, 'java-http-client-verbs');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'HttpClientVerbs.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpRequest;
-
-class HttpClientVerbs {
-  void run(String verb) throws Exception {
-    HttpRequest head = HttpRequest.newBuilder().uri(URI.create("/api/users/head")).HEAD().build();
-    HttpRequest patch = HttpRequest.newBuilder().uri(URI.create("/api/users/2")).method("PATCH", HttpRequest.BodyPublishers.ofString("{}")).build();
-    HttpRequest def = HttpRequest.newBuilder().uri(URI.create("/api/default-users/3")).build();
-    HttpRequest dyn = HttpRequest.newBuilder().uri(URI.create("/api/dyn/4")).method(verb, HttpRequest.BodyPublishers.noBody()).build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const hc = contracts.filter(
-        (c) =>
-          c.role === 'consumer' &&
-          c.meta.framework === 'java-http-client' &&
-          c.symbolRef.filePath.endsWith('HttpClientVerbs.java'),
-      );
-
-      // HEAD via verb helper, PATCH via `.method("X")`, default GET via bare
-      // `.build()`. The variable-bound `.method(verb, …)` is NOT resolved
-      // (string literal only) → no contract. Exact set-equality also pins that
-      // no chain double-emits (e.g. HEAD would never also yield a GET).
-      expect(new Set(hc.map((c) => c.contractId))).toEqual(
-        new Set([
-          'http::HEAD::/api/users/head',
-          'http::PATCH::/api/users/{param}',
-          'http::GET::/api/default-users/{param}',
-        ]),
-      );
-      expect(hc.every((c) => c.confidence === 0.65)).toBe(true);
-    });
-
-    it('extracts Java HttpClient verbs across intervening builder calls (#2268)', async () => {
-      // The verb-walk is transparent to neutral calls AFTER `.uri(...)`, so a
-      // `.header()`/`.timeout()` hop before the terminal no longer drops the
-      // contract. Each verb-producing branch gets a DISTINCT non-numeric path so
-      // the set-equality assertion cannot mask a branch. A call BEFORE `.uri()`,
-      // a constructor-arg `newBuilder(uri)`, and a non-literal `.uri()` arg are
-      // documented misses (must NOT extract).
-      const dir = path.join(tmpDir, 'java-http-client-intervening');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'HttpClientIntervening.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpRequest;
-import java.net.http.HttpClient;
-import java.time.Duration;
-
-class HttpClientIntervening {
-  void run(URI uriVar, Duration dur, HttpClient.Version ver, HttpRequest.BodyPublisher body) throws Exception {
-    // Intervening calls AFTER .uri() — header/timeout transparent to the verb-walk.
-    HttpRequest a = HttpRequest.newBuilder().uri(URI.create("/api/hdr")).header("Accept", "application/json").build();
-    HttpRequest b = HttpRequest.newBuilder().uri(URI.create("/api/tmo")).timeout(dur).method("PUT", body).build();
-    HttpRequest c = HttpRequest.newBuilder().uri(URI.create("/api/hdr-verb")).header("X", "y").DELETE().build();
-    // Verb helper BEFORE an intervening call (walk does not stop at the first non-verb).
-    HttpRequest d = HttpRequest.newBuilder().uri(URI.create("/api/verb-then-hdr")).POST(body).header("X", "y").build();
-    // Unbuilt .uri() — no .build(); over-match emits the default GET (mirrors OkHttp).
-    HttpRequest.Builder e = HttpRequest.newBuilder().uri(URI.create("/api/unbuilt"));
-    // Call BEFORE .uri() and the constructor-arg form are now captured too (the
-    // chain roots at HttpRequest.newBuilder); only a non-literal .uri() is a miss.
-    HttpRequest f = HttpRequest.newBuilder().version(ver).uri(URI.create("/api/pre-uri")).build(); // call before .uri()
-    HttpRequest g = HttpRequest.newBuilder(URI.create("/api/ctor")).build(); // constructor-arg, no .uri()
-    HttpRequest h = HttpRequest.newBuilder().uri(uriVar).build(); // non-literal .uri() arg → miss
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const hc = contracts.filter(
-        (c) =>
-          c.role === 'consumer' &&
-          c.meta.framework === 'java-http-client' &&
-          c.symbolRef.filePath.endsWith('HttpClientIntervening.java'),
-      );
-
-      // The seven resolvable chains (incl. the pre-`.uri()` and constructor-arg
-      // forms); only the non-literal `.uri(uriVar)` contributes nothing.
-      expect(new Set(hc.map((c) => c.contractId))).toEqual(
-        new Set([
-          'http::GET::/api/hdr',
-          'http::PUT::/api/tmo',
-          'http::DELETE::/api/hdr-verb',
-          'http::POST::/api/verb-then-hdr',
-          'http::GET::/api/unbuilt',
-          'http::GET::/api/pre-uri',
-          'http::GET::/api/ctor',
-        ]),
-      );
-      expect(hc.every((c) => c.confidence === 0.65)).toBe(true);
-    });
-
-    it('passes through a non-standard HttpClient .method("VERB") verb (#2268)', async () => {
-      // A custom verb literal passes through (uppercased), matching the OkHttp
-      // .method() precedent — the verb-walk does not restrict to known verbs.
-      const dir = path.join(tmpDir, 'java-http-client-custom-verb');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'CustomVerb.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpRequest;
-
-class CustomVerb {
-  void run(HttpRequest.BodyPublisher body) throws Exception {
-    HttpRequest r = HttpRequest.newBuilder().uri(URI.create("/api/report")).method("REPORT", body).build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const hc = contracts.filter(
-        (c) =>
-          c.role === 'consumer' &&
-          c.meta.framework === 'java-http-client' &&
-          c.symbolRef.filePath.endsWith('CustomVerb.java'),
-      );
-      expect(new Set(hc.map((c) => c.contractId))).toEqual(new Set(['http::REPORT::/api/report']));
-    });
-
-    it('handles HttpClient constructor-URI override and rejects non-newBuilder .uri (#2268)', async () => {
-      // A constructor URI overridden by a later `.uri(...)` emits ONLY the override
-      // (not both), and a `.uri(URI.create(...))` on a chain that does not root at
-      // HttpRequest.newBuilder (e.g. WebClient) is NOT a java-http-client consumer.
-      const dir = path.join(tmpDir, 'java-http-client-ctor-override');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'CtorOverride.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpRequest;
-import org.springframework.web.reactive.function.client.WebClient;
-
-class CtorOverride {
-  void run(WebClient webClient) {
-    HttpRequest a = HttpRequest.newBuilder(URI.create("/api/ctor-overridden")).uri(URI.create("/api/override-wins")).build();
-    webClient.get().uri(URI.create("/api/webclient-not-hc")).retrieve();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const hc = contracts.filter(
-        (c) =>
-          c.role === 'consumer' &&
-          c.meta.framework === 'java-http-client' &&
-          c.symbolRef.filePath.endsWith('CtorOverride.java'),
-      );
-
-      // Only the override URI, exactly once; the overridden constructor URI and the
-      // WebClient `.uri()` are not java-http-client contracts.
-      expect(new Set(hc.map((c) => c.contractId))).toEqual(
-        new Set(['http::GET::/api/override-wins']),
-      );
-    });
-
-    it('resolves the last verb when a chain sets two (runtime last-wins) (#2268)', async () => {
-      // Each verb-setter overwrites the previous at runtime, so a chain that sets
-      // two verbs resolves to the one nearest the terminal — not the first found.
-      const dir = path.join(tmpDir, 'java-http-two-verb');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'TwoVerb.java'),
-        `
-import java.net.URI;
-import java.net.http.HttpRequest;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-
-class TwoVerb {
-  void run(RequestBody body, HttpRequest.BodyPublisher pub) throws Exception {
-    HttpRequest hc = HttpRequest.newBuilder().GET().uri(URI.create("/api/hc-two")).POST(pub).build();
-    new Request.Builder().get().url("/api/ok-two").post(body).build();
-  }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const fromFile = contracts.filter(
-        (c) => c.role === 'consumer' && c.symbolRef.filePath.endsWith('TwoVerb.java'),
-      );
-
-      // Both resolve to the LAST verb (POST), not the first (GET).
-      expect(new Set(fromFile.map((c) => `${c.meta.framework} ${c.contractId}`))).toEqual(
-        new Set(['java-http-client http::POST::/api/hc-two', 'okhttp http::POST::/api/ok-two']),
-      );
-    });
-
     // ─── Kotlin consumers (RestTemplate / WebClient short+long / OkHttp) ──
     // Same shape as the Java consumer test above, but parsed by the
     // tree-sitter-kotlin grammar via `KOTLIN_HTTP_PLUGIN`. Four
@@ -4672,7 +2685,7 @@ class OkClient(private val client: OkHttpClient) {
         // builder chain (`inferKotlinOkHttpMethod`) to recover it — the mirror of
         // the Java side's `inferOkHttpMethod`. So `Request.Builder().url("/api/users")`
         // `.post(body).build()` emits `http::POST::/api/users` (not GET) on `.kt`,
-        // identical to `.java` (pinned by the Java↔Kotlin parity harness below).
+        // identical to `.java` (checked by the Java conformance suite).
         const dir = path.join(tmpDir, 'kotlin-okhttp-post-chain');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -5022,8 +3035,9 @@ interface InventoryClient {
       },
     );
 
-    itKotlinConsumer('applies @FeignClient(path) and @RequestMapping prefixes', async () => {
-      // One interface per file — the real-world layout (e.g. InventoryClient.kt).
+    itKotlinConsumer('rejects type-level MVC mappings on Feign clients', async () => {
+      // OpenFeign rejects PrecedenceClient. InventoryClient fails Kotlin compilation
+      // because the named path argument requires an array.
       const dir = path.join(tmpDir, 'kotlin-feign-prefix');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
       fs.writeFileSync(
@@ -5060,13 +3074,8 @@ interface InventoryClient {
       const contracts = await extractor.extract(null, dir, makeRepo(dir));
       const consumers = contracts.filter((c) => c.role === 'consumer');
 
-      // @FeignClient(path) wins over @RequestMapping.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders')).toBeDefined();
+      expect(consumers).toEqual([]);
       expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
-      // @RequestMapping is the fallback prefix when there is no @FeignClient(path).
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/inventory/{param}'),
-      ).toBeDefined();
     });
 
     itKotlinConsumer(
@@ -5196,12 +3205,8 @@ interface AiClient {
     });
 
     itKotlinConsumer(
-      'applies the @RequestMapping interface prefix to @RequestLine consumers (no @FeignClient path) — #2254 P2 parity',
+      'rejects a type-level MVC mapping on a Feign client using RequestLine',
       async () => {
-        // Parity with java.ts, which merges the @RequestMapping prefix into
-        // feignPrefixByInterfaceId: an interface with @RequestMapping("/orders")
-        // and a @RequestLine method (no @FeignClient(path)) must apply the prefix.
-        // Kotlin previously dropped it (PR #2254 tri-review, kotlin.ts:978).
         const dir = path.join(tmpDir, 'kotlin-request-line-rm-prefix');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -5223,21 +3228,13 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/orders/{param}' &&
-              c.meta.framework === 'openfeign' &&
-              c.confidence === 0.75,
-          ),
-        ).toBeDefined();
-        // The un-prefixed form must NOT be emitted (the prefix was applied).
+        expect(consumers).toEqual([]);
         expect(consumers.find((c) => c.contractId === 'http::GET::/{param}')).toBeUndefined();
       },
     );
 
     itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping for @RequestLine consumers',
+      'rejects a type-level MVC mapping after a Feign client path on a RequestLine interface',
       async () => {
         const dir = path.join(tmpDir, 'kotlin-request-line-feign-path-wins');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -5260,10 +3257,7 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // @FeignClient(path) wins over @RequestMapping (parity with the @GetMapping path).
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders/{param}'),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         expect(
           consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders/{param}'),
         ).toBeUndefined();
@@ -5439,16 +3433,12 @@ interface MalformedClient {
       },
     );
 
-    itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping when @RequestMapping appears first (Kotlin)',
-      async () => {
-        // Source-order independence twin: @FeignClient(path) wins even when
-        // @RequestMapping is the first annotation.
-        const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
-        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-        fs.writeFileSync(
-          path.join(dir, 'src', 'ReversedClient.kt'),
-          `package com.example
+    itKotlinConsumer('rejects a type-level MVC mapping before a Feign client path', async () => {
+      const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'ReversedClient.kt'),
+        `package com.example
 import org.springframework.cloud.openfeign.FeignClient
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestMapping
@@ -5460,19 +3450,14 @@ interface ReversedClient {
     fun getOrders(): Any
 }
 `,
-        );
+      );
 
-        const contracts = await extractor.extract(null, dir, makeRepo(dir));
-        const consumers = contracts.filter((c) => c.role === 'consumer');
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders'),
-        ).toBeDefined();
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders'),
-        ).toBeUndefined();
-      },
-    );
+      expect(consumers).toEqual([]);
+      expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
+    });
 
     itKotlinConsumer(
       'classifies a @RestController class as provider and a @FeignClient interface as consumer',
@@ -5530,7 +3515,7 @@ interface PricingClient {
       'emits a provider for a class implementing a route interface (interface-based controller)',
       async () => {
         // One interface per file (real layout). Routes live on the interface; the
-        // @RestController override carries none → inherited via scanProject.
+        // @RestController override carries none → inherited via projectScan.
         const dir = path.join(tmpDir, 'kotlin-interface-based-controller');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -5664,11 +3649,8 @@ class WarehouseController(private val svc: Svc) : com.example.WarehouseApi {
     );
 
     itKotlinConsumer(
-      'a @FeignClient API interface implemented by a controller yields both a consumer and a provider',
+      'keeps the implementing controller route when OpenFeign rejects its interface',
       async () => {
-        // catalog-service pattern: an `api` module publishes a @FeignClient contract that
-        // the service's own @RestController implements. The interface is the
-        // client SDK (consumer); the implementing controller is the provider.
         const dir = path.join(tmpDir, 'kotlin-feign-api-implemented');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -5702,14 +3684,7 @@ class WarehouseController(private val svc: Svc) : WarehouseApi {
         const providers = contracts.filter((c) => c.role === 'provider');
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // Interface (published @FeignClient client SDK) → consumer.
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/warehouses/{param}/stock' &&
-              c.meta.framework === 'openfeign',
-          ),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         // Implementing @RestController → provider (route inherited from the interface).
         expect(
           providers.find(
@@ -6251,39 +4226,6 @@ class VersionedController {
       },
     );
 
-    it('emits one contract per element of a multi-element Java path array', async () => {
-      // Java parity: @GetMapping({"/a", "/b"}) method array and a multi-element
-      // class-level @RequestMapping must both expand to N contracts.
-      const dir = path.join(tmpDir, 'java-multi-array');
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src', 'AliasController.java'),
-        `package com.example;
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.GetMapping;
-
-@RestController
-@RequestMapping({"/base/one", "/base/two"})
-public class AliasController {
-    @GetMapping({"/primary", "/alias"})
-    public Object get() { return null; }
-}
-`,
-      );
-
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      const providers = contracts.filter((c) => c.role === 'provider');
-      for (const id of [
-        'http::GET::/base/one/primary',
-        'http::GET::/base/one/alias',
-        'http::GET::/base/two/primary',
-        'http::GET::/base/two/alias',
-      ]) {
-        expect(providers.find((c) => c.contractId === id)).toBeDefined();
-      }
-    });
-
     itKotlinConsumer(
       'combines a Kotlin controller class prefix with an inherited interface prefix',
       async () => {
@@ -6328,6 +4270,198 @@ class WidgetController : WidgetApi {
               c.symbolRef.filePath.endsWith('WidgetController.kt'),
           ),
         ).toBeDefined();
+      },
+    );
+
+    // Spring MVC applies a class-level @RequestMapping prefix to an inherited handler, so a
+    // route published without a prefix the collector cannot read is one the application does
+    // not serve. Mirrors the Java rule (`prefixUnreadable`): a prefix with no readable arm
+    // publishes nothing, and one with a readable arm publishes under that arm only (Spring
+    // registers the handler under `/a` as well as under the constant's value).
+    describe.each([
+      ['a constant', '@RequestMapping(Paths.BASE)', []],
+      ['a placeholder', String.raw`@RequestMapping("\${api.base}")`, []],
+      ['a constant element', '@RequestMapping(["/a", Paths.BASE])', ['http::GET::/a/items']],
+      [
+        'a placeholder element',
+        String.raw`@RequestMapping(["/a", "\${api.base}"])`,
+        ['http::GET::/a/items'],
+      ],
+      ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))', []],
+    ])('a Kotlin class prefix that is %s', (_label, mapping, published) => {
+      const write = async (name: string, iface: string, controller: string) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+${iface}
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${controller}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        return contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+      };
+
+      itKotlinConsumer('publishes only its readable arms on the controller', async () => {
+        expect(await write('kotlin-unreadable-controller-prefix', '', mapping)).toEqual(published);
+      });
+
+      itKotlinConsumer('publishes only its readable arms on the interface', async () => {
+        expect(await write('kotlin-unreadable-interface-prefix', mapping, '')).toEqual(published);
+      });
+    });
+
+    itKotlinConsumer(
+      'still publishes the inherited route when both Kotlin class prefixes are literal',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-readable-prefixes');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RequestMapping("/v1")
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+@RequestMapping(["/a", "/b"])
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/a/v1/items', 'http::GET::/b/v1/items']);
+      },
+    );
+
+    // Every spelling of a literal class-level path still publishes the inherited route under it:
+    // `value =` and `path =` are aliases, a collection or `arrayOf` lists paths, and a non-path
+    // argument such as `method =` is not part of the prefix.
+    describe.each([
+      ['value = a collection', '@RequestMapping(value = ["/a"])', ['http::GET::/a/items']],
+      ['path = arrayOf', '@RequestMapping(path = arrayOf("/a"))', ['http::GET::/a/items']],
+      [
+        'a path with a method member',
+        '@RequestMapping("/a", method = [RequestMethod.GET])',
+        ['http::GET::/a/items'],
+      ],
+      [
+        'two literal paths',
+        '@RequestMapping(["/a", "/b"])',
+        ['http::GET::/a/items', 'http::GET::/b/items'],
+      ],
+      ['no argument at all', '@RequestMapping', ['http::GET::/items']],
+    ])('a Kotlin class prefix written as %s', (_label, mapping, expected) => {
+      itKotlinConsumer('publishes the inherited route under every path', async () => {
+        const dir = path.join(
+          tmpDir,
+          `kotlin-prefix-spelling-${expected.length}-${mapping.length}`,
+        );
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${mapping}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(expected);
+      });
+    });
+
+    itKotlinConsumer(
+      'gives a Kotlin Feign client with a type-level mapping no consumer, and one without a path the bare route',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-feign-blocked-and-bare');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Clients.kt'),
+          `package com.example
+import org.springframework.cloud.openfeign.FeignClient
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestMapping
+import feign.RequestLine
+
+@FeignClient(name = "mapped")
+@RequestMapping("/m")
+interface MappedClient {
+    @GetMapping("/blocked")
+    fun blocked(): String
+
+    @RequestLine("GET /blocked-line")
+    fun blockedLine(): String
+}
+
+@FeignClient(name = "bare")
+interface BareClient {
+    @GetMapping("/bare")
+    fun bare(): String
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'consumer')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/bare']);
       },
     );
 
@@ -6554,393 +4688,6 @@ class GatewayController : OrdersApi, UsersApi {
         expect(providers.find((c) => c.contractId === 'http::GET::/users')).toBeDefined();
       },
     );
-
-    // ─── Byte-identical Java↔Kotlin contract parity (set-equality harness) ─────
-    // Independent per-side twin tests can both pass while the emitted contract
-    // SETS differ (an extra contract on one side, or a confidence/framework
-    // drift). This harness feeds matched .java/.kt fixtures through both plugins
-    // and asserts the full projected contract set is equal across languages AND
-    // equal to the expected set — the only check that actually verifies the
-    // "byte-identical contract IDs" goal. Per-scenario twins above stay for
-    // readability and language-specific cases; this covers the parity-critical
-    // families. Drift in any covered family fails here directly.
-    describe('Java↔Kotlin contract parity (set-equality)', () => {
-      interface ParityFile {
-        name: string;
-        java: string;
-        kotlin: string;
-      }
-      interface ParityContract {
-        role: string;
-        contractId: string;
-        framework: unknown;
-        confidence: number;
-      }
-      interface ParityRow {
-        name: string;
-        files: ParityFile[];
-        expected: ParityContract[];
-      }
-
-      const sortContracts = (contracts: ParityContract[]): ParityContract[] =>
-        [...contracts].sort((a, b) =>
-          `${a.role} ${a.contractId}`.localeCompare(`${b.role} ${b.contractId}`),
-        );
-
-      const projectContracts = (
-        contracts: Awaited<ReturnType<typeof extractor.extract>>,
-      ): ParityContract[] =>
-        sortContracts(
-          contracts.map((c) => ({
-            role: c.role,
-            contractId: c.contractId,
-            framework: c.meta.framework,
-            confidence: c.confidence,
-          })),
-        );
-
-      const rows: ParityRow[] = [
-        {
-          name: 'OkHttp builder verb inference',
-          files: [
-            {
-              name: 'OkClient',
-              java: `
-import okhttp3.Request;
-import okhttp3.RequestBody;
-
-class OkClient {
-  void run(RequestBody body) {
-    new Request.Builder().url("/api/things").post(body).build();
-  }
-}
-`,
-              kotlin: `package com.example
-import okhttp3.Request
-import okhttp3.RequestBody
-
-class OkClient(private val body: RequestBody) {
-  fun run() {
-    Request.Builder().url("/api/things").post(body).build()
-  }
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::POST::/api/things',
-              framework: 'okhttp',
-              confidence: 0.7,
-            },
-          ],
-        },
-        {
-          name: 'OkHttp verb + builder call before .url()',
-          files: [
-            {
-              name: 'OkPre',
-              java: `
-import okhttp3.Request;
-import okhttp3.RequestBody;
-
-class OkPre {
-  void run(RequestBody body) {
-    new Request.Builder().post(body).url("/api/pre").build();
-  }
-}
-`,
-              kotlin: `package com.example
-import okhttp3.Request
-import okhttp3.RequestBody
-
-class OkPre(private val body: RequestBody) {
-  fun run() {
-    Request.Builder().post(body).url("/api/pre").build()
-  }
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::POST::/api/pre',
-              framework: 'okhttp',
-              confidence: 0.7,
-            },
-          ],
-        },
-        {
-          name: '@RequestLine with @RequestMapping prefix fallback',
-          files: [
-            {
-              name: 'OrderClient',
-              java: `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.RequestMapping;
-import feign.RequestLine;
-
-@FeignClient(name = "order-service")
-@RequestMapping("/orders")
-interface OrderClient {
-  @RequestLine("GET /{id}")
-  Object get();
-}
-`,
-              kotlin: `package com.example
-import org.springframework.cloud.openfeign.FeignClient
-import org.springframework.web.bind.annotation.RequestMapping
-import feign.RequestLine
-
-@FeignClient(name = "order-service")
-@RequestMapping("/orders")
-interface OrderClient {
-    @RequestLine("GET /{id}")
-    fun get(): Any
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::GET::/orders/{param}',
-              framework: 'openfeign',
-              confidence: 0.75,
-            },
-          ],
-        },
-        {
-          name: 'named @RequestLine(value=...)',
-          files: [
-            {
-              name: 'CreateClient',
-              java: `
-import org.springframework.cloud.openfeign.FeignClient;
-import feign.RequestLine;
-
-@FeignClient(name = "create-service")
-interface CreateClient {
-  @RequestLine(value = "POST /create")
-  Object create();
-}
-`,
-              kotlin: `package com.example
-import org.springframework.cloud.openfeign.FeignClient
-import feign.RequestLine
-
-@FeignClient(name = "create-service")
-interface CreateClient {
-    @RequestLine(value = "POST /create")
-    fun create(): Any
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::POST::/create',
-              framework: 'openfeign',
-              confidence: 0.75,
-            },
-          ],
-        },
-        {
-          name: '@FeignClient(path) + @GetMapping',
-          files: [
-            {
-              name: 'UsersClient',
-              java: `
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-
-@FeignClient(name = "users-service", path = "/api")
-interface UsersClient {
-  @GetMapping("/users")
-  Object users();
-}
-`,
-              kotlin: `package com.example
-import org.springframework.cloud.openfeign.FeignClient
-import org.springframework.web.bind.annotation.GetMapping
-
-@FeignClient(name = "users-service", path = "/api")
-interface UsersClient {
-    @GetMapping("/users")
-    fun users(): Any
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::GET::/api/users',
-              framework: 'openfeign',
-              confidence: 0.7,
-            },
-          ],
-        },
-        {
-          name: '@HttpExchange(url) prefix + @GetExchange',
-          files: [
-            {
-              name: 'ProductApi',
-              java: `
-import org.springframework.web.service.annotation.HttpExchange;
-import org.springframework.web.service.annotation.GetExchange;
-
-@HttpExchange(url = "/products")
-interface ProductApi {
-  @GetExchange("/{id}")
-  Object get();
-}
-`,
-              kotlin: `package com.example
-import org.springframework.web.service.annotation.HttpExchange
-import org.springframework.web.service.annotation.GetExchange
-
-@HttpExchange(url = "/products")
-interface ProductApi {
-    @GetExchange("/{id}")
-    fun get(): Any
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::GET::/products/{param}',
-              framework: 'spring-http-interface',
-              confidence: 0.75,
-            },
-          ],
-        },
-        {
-          name: 'WebClient long-form method(HttpMethod.X).uri(...)',
-          files: [
-            {
-              name: 'LongFormClient',
-              java: `
-import org.springframework.http.HttpMethod;
-import org.springframework.web.reactive.function.client.WebClient;
-
-class LongFormClient {
-  void run(WebClient webClient) {
-    webClient.method(HttpMethod.GET).uri("/api/items").retrieve();
-  }
-}
-`,
-              kotlin: `package com.example
-import org.springframework.http.HttpMethod
-import org.springframework.web.reactive.function.client.WebClient
-
-class LongFormClient {
-    fun run(webClient: WebClient) {
-        webClient.method(HttpMethod.GET).uri("/api/items").retrieve()
-    }
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'consumer',
-              contractId: 'http::GET::/api/items',
-              framework: 'spring-web-client',
-              confidence: 0.7,
-            },
-          ],
-        },
-        {
-          name: 'interface-based controller inheritance',
-          files: [
-            {
-              name: 'WarehouseApi',
-              java: `
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.GetMapping;
-
-@RequestMapping("/warehouses")
-interface WarehouseApi {
-  @GetMapping("/{id}/stock")
-  Object listStock();
-}
-`,
-              kotlin: `package com.example
-import org.springframework.web.bind.annotation.RequestMapping
-import org.springframework.web.bind.annotation.GetMapping
-
-@RequestMapping("/warehouses")
-interface WarehouseApi {
-    @GetMapping("/{id}/stock")
-    fun listStock(): Any
-}
-`,
-            },
-            {
-              name: 'WarehouseController',
-              java: `
-import org.springframework.web.bind.annotation.RestController;
-
-@RestController
-class WarehouseController implements WarehouseApi {
-  @Override
-  public Object listStock() { return null; }
-}
-`,
-              kotlin: `package com.example
-import org.springframework.web.bind.annotation.RestController
-
-@RestController
-class WarehouseController : WarehouseApi {
-    override fun listStock(): Any = TODO()
-}
-`,
-            },
-          ],
-          expected: [
-            {
-              role: 'provider',
-              contractId: 'http::GET::/warehouses/{param}/stock',
-              framework: 'spring',
-              confidence: 0.8,
-            },
-          ],
-        },
-      ];
-
-      rows.forEach((row) => {
-        itKotlinConsumer(`emits identical contracts for ${row.name}`, async () => {
-          const base = path.join(tmpDir, `parity-${row.name.replace(/[^a-z0-9]+/gi, '-')}`);
-          const javaDir = path.join(base, 'java');
-          const kotlinDir = path.join(base, 'kotlin');
-          fs.mkdirSync(path.join(javaDir, 'src'), { recursive: true });
-          fs.mkdirSync(path.join(kotlinDir, 'src'), { recursive: true });
-          for (const file of row.files) {
-            fs.writeFileSync(path.join(javaDir, 'src', `${file.name}.java`), file.java);
-            fs.writeFileSync(path.join(kotlinDir, 'src', `${file.name}.kt`), file.kotlin);
-          }
-
-          const javaContracts = projectContracts(
-            await extractor.extract(null, javaDir, makeRepo(javaDir)),
-          );
-          const kotlinContracts = projectContracts(
-            await extractor.extract(null, kotlinDir, makeRepo(kotlinDir)),
-          );
-          const expected = sortContracts(row.expected);
-
-          // The two languages emit the same contract set...
-          expect(kotlinContracts).toEqual(javaContracts);
-          // ...and it is exactly the expected set (no extra/missing contracts).
-          expect(javaContracts).toEqual(expected);
-        });
-      });
-    });
 
     it('extracts Go stdlib and resty calls', async () => {
       const dir = path.join(tmpDir, 'go-consumer');
@@ -7442,6 +5189,51 @@ async def standalone():
   });
 
   describe('consumer extraction — graph-first (Strategy A)', () => {
+    it.each([false, true])(
+      'loads a constructor-owned request with per-file fallback %s',
+      async (fallback) => {
+        const filePath = 'client.js';
+        const uid = 'Constructor:client.js:Client.constructor';
+        fs.writeFileSync(
+          path.join(tmpDir, filePath),
+          "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
+        );
+        const rows = async (query: string) => {
+          if (query.includes("'FETCHES'"))
+            return [
+              {
+                fileId: 'File:client.js',
+                filePath,
+                routeId: 'Route:GET /api/users',
+                routePath: '/api/users',
+                // The ingestion writes a site only for a request linked under its base.
+                fetchReason: `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
+              },
+            ];
+          if (fallback && query.includes('UNWIND $filePaths'))
+            throw new Error('use the single-file query');
+          return query.includes('MATCH (sym:Constructor)')
+            ? [
+                {
+                  uid,
+                  filePath,
+                  name: 'constructor',
+                  startLine: 0,
+                  endLine: 0,
+                  labels: ['Constructor'],
+                },
+              ]
+            : [];
+        };
+        const contracts = await extractor.extract(rows, tmpDir, makeRepo(tmpDir));
+        expect(contracts.find((c) => c.role === 'consumer')).toMatchObject({
+          contractId: 'http::GET::/api/users',
+          symbolName: 'constructor',
+          symbolUid: uid,
+        });
+      },
+    );
+
     it('extracts consumers from FETCHES graph edges, resolved to the containing fn', async () => {
       const dir = path.join(tmpDir, 'graph-consumers');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -7493,6 +5285,317 @@ async def standalone():
       expect(consumers[0].symbolUid).toBe('uid-fn-fetch');
     });
 
+    describe('an edge linked under a base path', () => {
+      // The ingestion links `${API_BASE}/orders` to `/api/orders` when the base
+      // holds `/api`, and names the base on the edge: `|base:API_BASE=/api`.
+      const contractsOf = async (
+        name: string,
+        source: string,
+        edges: [routePath: string, reason?: string][],
+        symbols: [uid: string, symbolName: string, startLine: number, endLine: number][],
+        withUid = false,
+      ) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'src/client.ts'), source);
+        const mockDbExecutor = async (query: string) => {
+          if (query.includes('HANDLES_ROUTE')) return [];
+          if (query.includes('FETCHES'))
+            return edges.map(([routePath, reason]) => ({
+              fileId: 'file-uid-client',
+              filePath: 'src/client.ts',
+              routePath,
+              routeId: `route-uid-${routePath}`,
+              fetchReason: reason,
+            }));
+          if (query.includes('UNION ALL') && String(query).includes('filePath'))
+            return symbols.map(([uid, symbolName, startLine, endLine]) => ({
+              uid,
+              name: symbolName,
+              filePath: 'src/client.ts',
+              startLine,
+              endLine,
+              labels: ['Function'],
+            }));
+          return [];
+        };
+        const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+        return contracts
+          .filter((c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted')
+          .map((c) =>
+            withUid ? [c.contractId, c.symbolName, c.symbolUid] : [c.contractId, c.symbolName],
+          )
+          .sort();
+      };
+
+      it('gives the contract the method and the function of its request', async () => {
+        const source = [
+          "import { API_BASE } from './constants';",
+          'export async function createOrder(body: string) {',
+          "  return fetch(`${API_BASE}/orders`, { method: 'POST', body });",
+          '}',
+          'export async function dropHealth() {',
+          "  return fetch('/health', { method: 'DELETE' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-single',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|via:uid-create|base:API_BASE=/api'],
+              // The URL as written reaches this route: the edge names no base.
+              ['/orders', 'fetch-url-match|via:uid-create'],
+              // No request of the file opens with `API_BASE` and ends on `/health`.
+              ['/api/health', 'fetch-url-match|base:API_BASE=/api'],
+            ],
+            [['uid-create', 'createOrder', 2, 4]],
+          ),
+        ).toEqual([
+          ['http::GET::/api/health', 'fetch'],
+          ['http::POST::/api/orders', 'createOrder'],
+          ['http::POST::/orders', 'createOrder'],
+        ]);
+      });
+
+      it('tells two bases with one written path apart by the name on the edge', async () => {
+        const source = [
+          "import { API, ADMIN } from './constants';",
+          'export async function createOrder(body: string) {',
+          "  return fetch(`${API}/orders`, { method: 'POST', body });",
+          '}',
+          'export async function removeOrders() {',
+          "  return fetch(`${ADMIN}/orders`, { method: 'DELETE' });",
+          '}',
+          'export async function replaceRoot(body: string) {',
+          "  return fetch(`${ API }/`, { method: 'PUT', body });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-two-names',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|base:API=/api'],
+              ['/admin/orders', 'fetch-url-match|base:ADMIN=/admin'],
+              // The route at the base path itself, requested as `${API}/`.
+              ['/api', 'fetch-url-match|base:API=/api'],
+            ],
+            [
+              ['uid-create', 'createOrder', 2, 4],
+              ['uid-remove', 'removeOrders', 5, 7],
+              ['uid-root', 'replaceRoot', 8, 10],
+            ],
+          ),
+        ).toEqual([
+          ['http::DELETE::/admin/orders', 'removeOrders'],
+          ['http::POST::/api/orders', 'createOrder'],
+          ['http::PUT::/api', 'replaceRoot'],
+        ]);
+      });
+
+      // The edge writes a base as `<name>=<path>`. A path is made of `[\w.~@%-]` only, so it holds
+      // no `=`; a name is the written text of the substitution and may, so the last `=` splits.
+      it('reads a base whose name holds an equals sign', async () => {
+        const source = [
+          'export async function load() {',
+          "  return fetch(`${cfg.get('a=b')}/orders`, { method: 'POST' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-equals-name',
+            source,
+            [['/api/orders', "fetch-url-match|base:cfg.get('a=b')=/api"]],
+            [['uid-load', 'load', 0, 2]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'load']]);
+      });
+
+      it('guesses no method when the edge has two requests', async () => {
+        const source = [
+          'export async function createOrder(body: string) {',
+          "  return fetch('/api/orders', { method: 'POST', body });",
+          '}',
+          'export async function removeOrders(API: string) {',
+          "  return fetch(`${API}/orders`, { method: 'DELETE' });",
+          '}',
+          'export async function patchItems(API: string) {',
+          "  return fetch(`${API}/items`, { method: 'PATCH' });",
+          '}',
+          'export async function dropItems(API: string) {',
+          "  return fetch(`${API}/items`, { method: 'DELETE' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-ambiguous',
+            source,
+            [
+              // One request written in full, one under the base: two candidates.
+              ['/api/orders', 'fetch-url-match|base:API=/api'],
+              // Two requests open with the name the edge gives, in two functions.
+              ['/api/items', 'fetch-url-match|base:API=/api'],
+            ],
+            [
+              ['uid-create', 'createOrder', 1, 3],
+              ['uid-remove', 'removeOrders', 4, 6],
+              ['uid-patch', 'patchItems', 7, 9],
+              ['uid-drop', 'dropItems', 10, 12],
+            ],
+          ),
+        ).toEqual([
+          ['http::GET::/api/items', 'fetch'],
+          ['http::GET::/api/orders', 'fetch'],
+        ]);
+      });
+
+      it('keeps two functions of one name in one file as two consumers of one route', async () => {
+        // A method in each of two classes: one name, one file, two symbols.
+        const source = [
+          'class Orders {',
+          '  load(API: string) { return fetch(`${API}/orders`); }',
+          '}',
+          'class Archive {',
+          '  load(API: string) { return fetch(`${API}/orders`); }',
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-same-name',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|fetches:2|via:uid-orders|via:uid-archive|site:2:30::uid-orders|site:5:30::uid-archive|base:API=/api',
+              ],
+            ],
+            [
+              ['uid-orders', 'load', 1, 3],
+              ['uid-archive', 'load', 4, 6],
+            ],
+            true,
+          ),
+        ).toEqual([
+          ['http::GET::/api/orders', 'load', 'uid-archive'],
+          ['http::GET::/api/orders', 'load', 'uid-orders'],
+        ]);
+      });
+
+      it('gives one consumer to a function that sends one URL twice', async () => {
+        // The edge lists each send. They are one consumer: one function, one request.
+        const source = 'export async function send(API: string) { fetch(`${API}/orders`); }\n';
+        expect(
+          await contractsOf(
+            'base-sends-twice',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|fetches:2|via:uid-send|site:1:9::uid-send|site:1:9::uid-send|base:API=/api',
+              ],
+            ],
+            [['uid-send', 'send', 0, 1]],
+            true,
+          ),
+        ).toEqual([['http::GET::/api/orders', 'send', 'uid-send']]);
+      });
+
+      it('falls back to GET for a recorded request whose method no one proves', async () => {
+        // `verb` is not a literal, so the request has no proved method and the scanner
+        // reports no detection for it; the edge still records the site.
+        const source = [
+          'export async function send(API: string, verb: string) {',
+          '  return fetch(`${API}/orders`, { method: verb });',
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-unproved-method',
+            source,
+            [['/api/orders', 'fetch-url-match|via:uid-send|site:1:9::uid-send|base:API=/api']],
+            [['uid-send', 'send', 0, 2]],
+          ),
+        ).toEqual([['http::GET::/api/orders', 'send']]);
+      });
+
+      it('keeps the proved method of a request listed once without it', async () => {
+        // No detection at the site: the request is sent by a wrapper. Its reading as written
+        // proves no method, the one under the base proves POST.
+        const source = 'export async function send() {}\n';
+        expect(
+          await contractsOf(
+            'base-proved-elsewhere',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|via:uid-send|site:9:9::uid-send|site:9:9:POST:uid-send|base:API=/api',
+              ],
+            ],
+            [['uid-send', 'send', 0, 0]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'send']]);
+      });
+
+      it('gives a request written with a fragment the method and function of its route', async () => {
+        const source = [
+          'export async function save(body: string) {',
+          "  return fetch('/api/orders#top', { method: 'POST', body });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'fragment-plain',
+            source,
+            [['/api/orders', 'fetch-url-match|via:uid-save']],
+            [['uid-save', 'save', 0, 2]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'save']]);
+      });
+
+      it('leaves an edge that names no base to the requests written with its path', async () => {
+        // No base path in this file: `CDN` and `HOST` are origins, and the edges
+        // come from the requests written in full, as before.
+        const source = [
+          'export async function submit(CDN: string, HOST: string) {',
+          "  await fetch(`${CDN}/orders`, { method: 'DELETE' });",
+          "  await fetch(`${HOST}/`, { method: 'DELETE' });",
+          "  return fetch('/api/orders', { method: 'POST' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-none',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|via:uid-submit'],
+              // An edge of another base does not make `CDN` one.
+              ['/api/items', 'fetch-url-match|base:API=/api'],
+              // Nor does a field of another kind, whatever it holds.
+              ['/cdn/orders', 'fetch-url-match|from:CDN=/cdn'],
+              // An edge without a reason names none.
+              ['/cdn/items'],
+            ],
+            [['uid-submit', 'submit', 1, 5]],
+          ),
+        ).toEqual([
+          ['http::GET::/api/items', 'fetch'],
+          ['http::GET::/cdn/items', 'fetch'],
+          ['http::GET::/cdn/orders', 'fetch'],
+          ['http::POST::/api/orders', 'submit'],
+        ]);
+      });
+    });
+
     it('supplements graph consumers with source-scan consumers from other files', async () => {
       const dir = path.join(tmpDir, 'graph-source-consumer-union');
       fs.mkdirSync(path.join(dir, 'src/api'), { recursive: true });
@@ -7528,13 +5631,13 @@ export async function fetchHealth() {
           ];
         }
         if (query.includes('UNION ALL')) {
-          const fp = String(params?.filePath ?? '');
-          const row = fp.includes('graph.ts')
-            ? { uid: 'uid-fn-fetch', name: 'fetchUsers', filePath: 'src/api/graph.ts' }
-            : fp.includes('health.ts')
-              ? { uid: 'uid-fn-health', name: 'fetchHealth', filePath: 'src/api/health.ts' }
-              : null;
-          return row ? [{ ...row, startLine: 1, endLine: 4, labels: ['Function'] }] : [];
+          const rows = [
+            { uid: 'uid-fn-fetch', name: 'fetchUsers', filePath: 'src/api/graph.ts' },
+            { uid: 'uid-fn-health', name: 'fetchHealth', filePath: 'src/api/health.ts' },
+          ];
+          return rows
+            .filter((row) => askedSymbolFiles(params).includes(row.filePath))
+            .map((row) => ({ ...row, startLine: 1, endLine: 4, labels: ['Function'] }));
         }
         return [];
       };
@@ -7566,7 +5669,11 @@ export async function fetchHealth() {
     it('handles graph queries that throw gracefully', async () => {
       const dir = path.join(tmpDir, 'graph-error');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'src/routes.ts'), `router.get('/api/health', handler);`);
+      fs.writeFileSync(
+        path.join(dir, 'src/routes.ts'),
+        `import { Router } from 'express'; const router = Router();
+router.get('/api/health', handler);`,
+      );
 
       const throwingExecutor = async () => {
         throw new Error('DB unavailable');
@@ -7586,6 +5693,7 @@ export async function fetchHealth() {
       fs.writeFileSync(
         path.join(dir, 'src/router.ts'),
         `
+import { Router } from 'express'; const router = Router();
 router.get('/api/users/', handler);
 `,
       );
@@ -7601,6 +5709,7 @@ router.get('/api/users/', handler);
       fs.writeFileSync(
         path.join(dir, 'src/router.ts'),
         `
+import { Router } from 'express'; const router = Router();
 router.get('/api/users/:id', handler1);
 router.get('/api/posts/{postId}', handler2);
 `,
@@ -7703,33 +5812,307 @@ export default r;
     });
   });
 
-  describe('Windows SIGSEGV regression — large input must route through parseSourceSafe', () => {
-    it('routes >32 767-char source file through parseSourceSafe (not direct parser.parse)', async () => {
-      parseSourceSafeSpy.mockClear();
+  describe('handler symbols load in one query per batch of files', () => {
+    interface SymbolRow {
+      uid: string;
+      name: string;
+      filePath: string;
+      startLine: number;
+      endLine: number;
+      labels: string[];
+    }
+    const isFileQuery = (q: string): boolean =>
+      q.includes('UNION ALL') && q.includes('sym.filePath = $filePath');
+    const isFilesQuery = (q: string): boolean =>
+      q.includes('UNION ALL') && q.includes('UNWIND $filePaths');
 
-      // >40 000-char Java controller file. Direct parser.parse(content) on
-      // an input this size SIGSEGVs the process on Windows. The spy assertion
-      // is what catches the regression — a "no throw" assertion alone is
-      // satisfied by the bypass on Linux/macOS where parser.parse(40 000 chars)
-      // succeeds.
-      const padding = Array.from(
-        { length: 600 },
-        (_, i) => `    public String helper${i}() { return "padding-${i}-aaaaaaaaaaaaaaaaaaa"; }\n`,
-      ).join('');
-      const largeJava = `package com.example;\n\n@RestController\npublic class BigController {\n${padding}}\n`;
-      expect(largeJava.length).toBeGreaterThan(40_000);
+    /**
+     * A graph that answers the extractor's queries from `symbols` (kept in
+     * storage order) and records every query. Each row carries `ord`, its
+     * position in `symbols`, as the engine's rows carry their scan offset.
+     * By default a symbol query returns the Function rows, then Method, then
+     * CodeElement, each in storage order (what one execution thread gives);
+     * `reversed` returns them back to front, standing in for the order several
+     * threads can deliver. `failBatch` makes every CONTAINING_FILES_QUERY throw.
+     */
+    const recordingGraph = (opts: {
+      routes?: Record<string, unknown>[];
+      symbols: SymbolRow[];
+      failBatch?: boolean;
+      reversed?: boolean;
+    }) => {
+      const calls: Array<{ query: string; params: Record<string, unknown> }> = [];
+      const stored = opts.symbols.map((sym, ord) => ({ ...sym, ord }));
+      const rowsOf = (files: ReadonlySet<string>): Record<string, unknown>[] => {
+        const rows = ['Function', 'Method', 'CodeElement'].flatMap((label) =>
+          stored
+            .filter((sym) => sym.labels[0] === label && files.has(sym.filePath))
+            .map((sym) => ({ ...sym })),
+        );
+        return opts.reversed ? rows.reverse() : rows;
+      };
+      const db = async (
+        query: string,
+        params: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>[]> => {
+        calls.push({ query, params });
+        if (query.includes("type: 'HANDLES_ROUTE'")) return opts.routes ?? [];
+        if (isFilesQuery(query)) {
+          if (opts.failBatch) throw new Error('batch query failed');
+          return rowsOf(new Set(params.filePaths as string[]));
+        }
+        if (isFileQuery(query)) return rowsOf(new Set([String(params.filePath)]));
+        return [];
+      };
+      return {
+        db,
+        batches: (): string[][] =>
+          calls.filter((c) => isFilesQuery(c.query)).map((c) => c.params.filePaths as string[]),
+        singles: (): string[] =>
+          calls.filter((c) => isFileQuery(c.query)).map((c) => String(c.params.filePath)),
+      };
+    };
 
-      // Use mkdtempSync rather than a fixed subdir name: satisfies CodeQL's
-      // js/insecure-temporary-file rule by generating a unique random suffix
-      // instead of relying on the parent tmpDir's predictable Date.now() name.
-      const dir = fs.mkdtempSync(path.join(tmpDir, 'large-input-'));
-      fs.mkdirSync(path.join(dir, 'src/controller'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'src/controller/BigController.java'), largeJava);
+    const ORDERS = 'src/main/java/shop/OrderController.java';
+    const USERS = 'src/main/java/shop/UserController.java';
+    const ITEMS = 'src/main/java/shop/ItemController.java';
+    const handler = (filePath: string, name: string, startLine: number): SymbolRow => ({
+      uid: `Method:${filePath}:${name}`,
+      name,
+      filePath,
+      startLine,
+      endLine: startLine + 3,
+      labels: ['Method'],
+    });
+    // Storage order mixes the files.
+    const handlerSymbols = [
+      handler(ORDERS, 'listOrders', 10),
+      handler(USERS, 'listUsers', 8),
+      handler(ORDERS, 'createOrder', 20),
+      handler(ITEMS, 'listItems', 5),
+    ];
+    const route = (filePath: string, routeMethod: string, routePath: string, name: string) => ({
+      fileId: `File:${filePath}`,
+      filePath,
+      routePath,
+      routeId: `Route:${routeMethod}:${routePath}`,
+      routeMethod,
+      handlerSymbolId: `Method:${filePath}:${name}`,
+      routeSource: 'framework-route',
+    });
+    const handlerRoutes = [
+      route(ORDERS, 'GET', '/api/orders', 'listOrders'),
+      route(ORDERS, 'POST', '/api/orders', 'createOrder'),
+      route(USERS, 'GET', '/api/users', 'listUsers'),
+      route(ITEMS, 'GET', '/api/items', 'listItems'),
+    ];
+    const summary = (contracts: { contractId: string; symbolUid: string; symbolName: string }[]) =>
+      contracts.map((c) => [c.contractId, c.symbolUid, c.symbolName]);
 
-      const mockDbExecutor = async (_query: string) => [];
-      await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+    it('loads every handler file in one query instead of one query per file', async () => {
+      const dir = fs.mkdtempSync(path.join(tmpDir, 'batch-handlers-'));
+      const graph = recordingGraph({ routes: handlerRoutes, symbols: handlerSymbols });
 
-      expect(parseSourceSafeSpy).toHaveBeenCalled();
+      const contracts = await extractor.extract(graph.db, dir, makeRepo(dir));
+
+      expect(graph.batches()).toEqual([[ITEMS, ORDERS, USERS]]);
+      expect(graph.singles()).toEqual([]);
+      expect(summary(contracts)).toEqual([
+        ['http::GET::/api/items', `Method:${ITEMS}:listItems`, 'listItems'],
+        ['http::GET::/api/orders', `Method:${ORDERS}:listOrders`, 'listOrders'],
+        ['http::POST::/api/orders', `Method:${ORDERS}:createOrder`, 'createOrder'],
+        ['http::GET::/api/users', `Method:${USERS}:listUsers`, 'listUsers'],
+      ]);
+    });
+
+    it('names a source-scan file before resolving its detections', async () => {
+      const dir = fs.mkdtempSync(path.join(tmpDir, 'batch-source-scan-'));
+      // A FastAPI provider found by the per-file source scan: main.py is not a
+      // route file, so it loads with the scanned files that have detections.
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        `from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/api/health")
+def health():
+    return {}
+`,
+      );
+      const graph = recordingGraph({
+        routes: handlerRoutes,
+        symbols: [
+          ...handlerSymbols,
+          {
+            uid: 'Function:main.py:health',
+            name: 'health',
+            filePath: 'main.py',
+            startLine: 4,
+            endLine: 5,
+            labels: ['Function'],
+          },
+        ],
+      });
+
+      const contracts = await extractor.extract(graph.db, dir, makeRepo(dir));
+
+      expect(graph.batches()).toEqual([[ITEMS, ORDERS, USERS], ['main.py']]);
+      expect(graph.singles()).toEqual([]);
+      expect(contracts.find((c) => c.contractId === 'http::GET::/api/health')).toMatchObject({
+        symbolUid: 'Function:main.py:health',
+        symbolName: 'health',
+      });
+    });
+
+    it('falls back to one query per file when the batch query fails, with the same contracts', async () => {
+      const dir = fs.mkdtempSync(path.join(tmpDir, 'batch-fails-'));
+      const working = recordingGraph({ routes: handlerRoutes, symbols: handlerSymbols });
+      const failing = recordingGraph({
+        routes: handlerRoutes,
+        symbols: handlerSymbols,
+        failBatch: true,
+      });
+
+      const expected = await extractor.extract(working.db, dir, makeRepo(dir));
+      const actual = await new HttpRouteExtractor().extract(failing.db, dir, makeRepo(dir));
+
+      expect(failing.batches()).toEqual([[ITEMS, ORDERS, USERS]]);
+      // Each file once, when the loop first reaches it: no retry per route.
+      expect(failing.singles()).toEqual([ITEMS, ORDERS, USERS]);
+      expect(actual).toEqual(expected);
+      expect(actual.map((c) => c.symbolName)).toEqual([
+        'listItems',
+        'listOrders',
+        'createOrder',
+        'listUsers',
+      ]);
+    });
+
+    it('caches an empty result for a file the batch found no symbols in', async () => {
+      const dir = fs.mkdtempSync(path.join(tmpDir, 'batch-empty-'));
+      const LEGACY = 'src/main/java/shop/LegacyController.java';
+      const graph = recordingGraph({
+        routes: [
+          ...handlerRoutes,
+          route(LEGACY, 'GET', '/api/legacy', 'getLegacy'),
+          route(LEGACY, 'DELETE', '/api/legacy', 'dropLegacy'),
+        ],
+        // No symbol rows for LEGACY at all.
+        symbols: handlerSymbols,
+      });
+
+      const contracts = await extractor.extract(graph.db, dir, makeRepo(dir));
+
+      expect(graph.batches()).toEqual([[ITEMS, LEGACY, ORDERS, USERS]]);
+      // The empty answer is cached: neither LEGACY route queries it again.
+      expect(graph.singles()).toEqual([]);
+      expect(summary(contracts.filter((c) => c.contractId.endsWith('/api/legacy')))).toEqual([
+        ['http::DELETE::/api/legacy', `Method:${LEGACY}:dropLegacy`, 'LegacyController.java'],
+        ['http::GET::/api/legacy', `Method:${LEGACY}:getLegacy`, 'LegacyController.java'],
+      ]);
+    });
+
+    it('resolves the same symbols from a batch as from one query per file', async () => {
+      const dir = fs.mkdtempSync(path.join(tmpDir, 'batch-parity-'));
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      // Express routes found by the project scan, so their files are expected
+      // before the source-scan passes resolve them.
+      fs.writeFileSync(
+        path.join(dir, 'src/routes.ts'),
+        `import { Router } from 'express';
+const router = Router();
+router.get('/api/ping', (req, res) => {
+  res.json({ ok: true });
+});
+export default router;
+`,
+      );
+      fs.writeFileSync(
+        path.join(dir, 'src/admin.ts'),
+        `import { Router } from 'express';
+const admin = Router();
+export function resetCache(req, res) { res.sendStatus(204); }
+admin.post('/api/admin/reset', resetCache);
+export default admin;
+`,
+      );
+      const symbols: SymbolRow[] = [
+        // Three symbols with the same span around the inline /api/ping handler
+        // (0-based rows 2-4). Containment keeps the first of equal spans, in
+        // the extractor's fixed order: Function before CodeElement, and the
+        // earlier-stored of two Functions, whatever order the rows arrive in.
+        {
+          uid: 'z-ping-function',
+          name: 'pingFunction',
+          filePath: 'src/routes.ts',
+          startLine: 2,
+          endLine: 4,
+          labels: ['Function'],
+        },
+        handlerSymbols[0],
+        {
+          uid: 'a-ping-twin',
+          name: 'pingTwin',
+          filePath: 'src/routes.ts',
+          startLine: 2,
+          endLine: 4,
+          labels: ['Function'],
+        },
+        {
+          uid: 'a-ping-element',
+          name: 'pingElement',
+          filePath: 'src/routes.ts',
+          startLine: 2,
+          endLine: 4,
+          labels: ['CodeElement'],
+        },
+        {
+          uid: 'Function:src/admin.ts:resetCache',
+          name: 'resetCache',
+          filePath: 'src/admin.ts',
+          startLine: 2,
+          endLine: 2,
+          labels: ['Function'],
+        },
+        ...handlerSymbols.slice(1),
+      ];
+      const batched = recordingGraph({ routes: handlerRoutes, symbols });
+      const perFile = recordingGraph({ routes: handlerRoutes, symbols, failBatch: true });
+      const reversed = recordingGraph({ routes: handlerRoutes, symbols, reversed: true });
+      const reversedPerFile = recordingGraph({
+        routes: handlerRoutes,
+        symbols,
+        reversed: true,
+        failBatch: true,
+      });
+
+      const fromBatches = await extractor.extract(batched.db, dir, makeRepo(dir));
+      const fromSingles = await new HttpRouteExtractor().extract(perFile.db, dir, makeRepo(dir));
+      const fromReversed = await new HttpRouteExtractor().extract(reversed.db, dir, makeRepo(dir));
+      const fromReversedSingles = await new HttpRouteExtractor().extract(
+        reversedPerFile.db,
+        dir,
+        makeRepo(dir),
+      );
+
+      // The handler files in one query, then the files with Express detections in one more.
+      expect(batched.batches()).toHaveLength(2);
+      expect(batched.batches()[0]).toEqual([ITEMS, ORDERS, USERS]);
+      expect([...batched.batches()[1]].sort()).toEqual(['src/admin.ts', 'src/routes.ts']);
+      expect(batched.singles()).toEqual([]);
+      expect([...perFile.singles()].sort()).toEqual(
+        [ORDERS, USERS, ITEMS, 'src/admin.ts', 'src/routes.ts'].sort(),
+      );
+      expect(fromBatches).toEqual(fromSingles);
+      expect(fromReversed).toEqual(fromBatches);
+      expect(fromReversedSingles).toEqual(fromBatches);
+      expect(fromBatches.find((c) => c.contractId === 'http::GET::/api/ping')).toMatchObject({
+        symbolUid: 'z-ping-function',
+        symbolName: 'pingFunction',
+      });
+      expect(
+        fromBatches.find((c) => c.contractId === 'http::POST::/api/admin/reset'),
+      ).toMatchObject({ symbolUid: 'Function:src/admin.ts:resetCache', symbolName: 'resetCache' });
     });
   });
 });

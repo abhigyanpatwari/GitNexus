@@ -155,13 +155,34 @@ describe('getLanguageFromFilename', () => {
     });
   });
 
+  describe('R', () => {
+    it.each(['.r', '.R'])('detects %s files', (ext) => {
+      expect(getLanguageFromFilename(`analysis${ext}`)).toBe(SupportedLanguages.R);
+    });
+
+    // docs/languages/r-provider.md: only `.r` / `.R` are handled.
+    it.each([
+      'analysis.Rmd',
+      'report.qmd',
+      '.Rprofile',
+      '.Renviron',
+      'Rprofile.site',
+      'x.Rhistory',
+    ])('returns null for %s', (name) => {
+      expect(getLanguageFromFilename(name)).toBeNull();
+    });
+  });
+
+  describe('Lua', () => {
+    it('detects .lua files', () => {
+      expect(getLanguageFromFilename('main.lua')).toBe(SupportedLanguages.Lua);
+    });
+  });
+
   describe('unsupported', () => {
-    it.each(['.scala', '.r', '.txt', '.md', '.json', '.yaml'])(
-      'returns null for %s files',
-      (ext) => {
-        expect(getLanguageFromFilename(`file${ext}`)).toBeNull();
-      },
-    );
+    it.each(['.scala', '.txt', '.md', '.json', '.yaml'])('returns null for %s files', (ext) => {
+      expect(getLanguageFromFilename(`file${ext}`)).toBeNull();
+    });
 
     it('returns null for files without extension', () => {
       expect(getLanguageFromFilename('Makefile')).toBeNull();

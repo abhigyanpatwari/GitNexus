@@ -5,6 +5,7 @@
  * and standard export/import resolution. PHP files can use a variety of
  * extensions from legacy versions through modern PHP 8.
  */
+import { collectPhpFluentArguments } from './php/fluent-arguments.js';
 import {
   emitPhpScopeCaptures,
   interpretPhpImport,
@@ -15,9 +16,11 @@ import {
   phpBindingScopeFor,
   phpImportOwningScope,
   phpReceiverBinding,
+  phpScopeOwnsReceivers,
 } from './php/index.js';
 
 import { SupportedLanguages } from 'gitnexus-shared';
+import { phpRenameProvider } from './php/rename.js';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { phpClassConfig } from '../class-extractors/configs/php.js';
 import { createPhpCfgVisitor } from '../cfg/visitors/php.js';
@@ -28,8 +31,6 @@ import {
 } from '../language-provider.js';
 import { typeConfig as phpConfig } from '../type-extractors/php.js';
 import { phpExportChecker } from '../export-detection.js';
-import { createImportResolver } from '../import-resolvers/resolver-factory.js';
-import { phpImportConfig } from '../import-resolvers/configs/php.js';
 import { PHP_QUERIES } from '../tree-sitter-queries.js';
 import {
   findDescendant,
@@ -46,6 +47,7 @@ import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { phpVariableConfig } from '../variable-extractors/configs/php.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { phpCallConfig } from '../call-extractors/configs/php.js';
+import { isPhpResolutionConfigFile } from './php/resolution-config-files.js';
 
 const BUILT_INS: ReadonlySet<string> = new Set([
   'echo',
@@ -266,8 +268,10 @@ function isPhpRouteFile(filePath: string): boolean {
 }
 
 export const phpProvider = defineLanguage({
+  rename: phpRenameProvider,
   id: SupportedLanguages.PHP,
   extensions: ['.php', '.phtml', '.php3', '.php4', '.php5', '.php8'],
+  isResolutionConfigFile: isPhpResolutionConfigFile,
   entryPointPatterns: [
     /Controller$/,
     /^handle$/,
@@ -306,7 +310,6 @@ export const phpProvider = defineLanguage({
   treeSitterQueries: PHP_QUERIES,
   typeConfig: phpConfig,
   exportChecker: phpExportChecker,
-  importResolver: createImportResolver(phpImportConfig),
   callExtractor: createCallExtractor(phpCallConfig),
   fieldExtractor: createFieldExtractor(phpFieldConfig),
   methodExtractor: createMethodExtractor(phpMethodConfig),
@@ -317,6 +320,7 @@ export const phpProvider = defineLanguage({
   builtInNames: BUILT_INS,
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────────────────
   emitScopeCaptures: emitPhpScopeCaptures,
+  collectCaptureSideChannel: collectPhpFluentArguments,
   cfgVisitor: createPhpCfgVisitor(),
   interpretImport: interpretPhpImport,
   interpretTypeBinding: interpretPhpTypeBinding,
@@ -330,4 +334,7 @@ export const phpProvider = defineLanguage({
   bindingScopeFor: phpBindingScopeFor,
   importOwningScope: phpImportOwningScope,
   receiverBinding: phpReceiverBinding,
+  // A declined PHPDoc `@param` shadows its name in the declaring callable's
+  // scope (`phpDeclinedDocParamsCapture`), so no other evidence types it.
+  scopeOwnsReceivers: phpScopeOwnsReceivers,
 });

@@ -1,3 +1,4 @@
+import { goRenameProvider } from './go/rename.js';
 /**
  * Go Language Provider
  *
@@ -16,9 +17,8 @@ import { createGoCfgVisitor } from '../cfg/visitors/go.js';
 import { defineLanguage } from '../language-provider.js';
 import { typeConfig as goConfig } from '../type-extractors/go.js';
 import { goExportChecker } from '../export-detection.js';
-import { createImportResolver } from '../import-resolvers/resolver-factory.js';
-import { goImportConfig } from '../import-resolvers/configs/go.js';
 import { GO_QUERIES } from '../tree-sitter-queries.js';
+import { GO_RECEIVER_BASES } from './go/query.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
 import { goConfig as goFieldConfig } from '../field-extractors/configs/go.js';
@@ -26,8 +26,12 @@ import { createMethodExtractor } from '../method-extractors/generic.js';
 import { goMethodConfig } from '../method-extractors/configs/go.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { goVariableConfig } from '../variable-extractors/configs/go.js';
-import { extractGoGinEchoRoutes } from '../route-extractors/go-gin-echo.js';
+import { extractKratosRoutes } from './go/kratos-routes.js';
 import { resolveGoRouteHandler } from './go/route-handler.js';
+import { collectGoConstantCaptures } from './go/constant-captures.js';
+import { extractGoRouteFacts, resolveGoRouteFacts } from './go/route-facts.js';
+import { goPackageDir } from './go/package-clause.js';
+import { isGoResolutionConfigFile } from './go/resolution-config-files.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { goCallConfig } from '../call-extractors/configs/go.js';
 import {
@@ -91,8 +95,13 @@ const GO_BUILT_INS: ReadonlySet<string> = new Set([
 ]);
 
 export const goProvider = defineLanguage({
+  rename: goRenameProvider,
   id: SupportedLanguages.Go,
   extensions: ['.go'],
+  // Package members resolve without imports. Include internal/external test
+  // packages conservatively for invalidation, including when a file is gone.
+  incrementalResolutionGroup: goPackageDir,
+  isResolutionConfigFile: isGoResolutionConfigFile,
   entryPointPatterns: [/Handler$/, /^Serve/, /^New[A-Z]/, /^Make[A-Z]/],
   astFrameworkPatterns: [
     {
@@ -132,13 +141,20 @@ export const goProvider = defineLanguage({
       patterns: ['grpc.Server', 'RegisterServer', 'pb.Unimplemented'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: GO_QUERIES,
+  treeSitterQueries: `${GO_QUERIES}
+; Only a package type can own receiver methods.
+(source_file (type_declaration
+  (type_spec name: (type_identifier) @name
+    type: ${GO_RECEIVER_BASES}) @definition.class))
+`,
   typeConfig: goConfig,
+  providesStructuralMethodImplementations: true,
   exportChecker: goExportChecker,
-  importResolver: createImportResolver(goImportConfig),
   callExtractor: createCallExtractor(goCallConfig),
   fieldExtractor: createFieldExtractor(goFieldConfig),
   methodExtractor: createMethodExtractor(goMethodConfig),
+  resolveDetachedOwnerName: (node) =>
+    node.type === 'method_declaration' ? goMethodConfig.extractOwnerName?.(node) : undefined,
   variableExtractor: createVariableExtractor(goVariableConfig),
   classExtractor: createClassExtractor(goClassConfig),
   // ── godoc (`//` leading comments) → description (issue #2270). Build/tool
@@ -157,12 +173,15 @@ export const goProvider = defineLanguage({
     wrapperNodeTypes: ['type_declaration'],
   }),
   builtInNames: GO_BUILT_INS,
-  // gin / echo verb registrations with in-function Group prefixes (#3402).
-  extractDecoratorRoutes: extractGoGinEchoRoutes,
   resolveRouteHandler: resolveGoRouteHandler,
+  extractDecoratorRoutes: extractKratosRoutes,
+  // One config-free collection for direct engines and wrapper-package roots.
+  extractRouteFacts: extractGoRouteFacts,
+  resolveRouteFacts: resolveGoRouteFacts,
 
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitGoScopeCaptures,
+  collectCaptureSideChannel: collectGoConstantCaptures,
   cfgVisitor: createGoCfgVisitor(),
   interpretImport: interpretGoImport,
   interpretTypeBinding: interpretGoTypeBinding,

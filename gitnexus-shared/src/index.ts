@@ -15,6 +15,7 @@ export {
   EMBEDDING_TABLE_NAME,
 } from './lbug/schema-constants.js';
 export type { NodeTableName, RelType } from './lbug/schema-constants.js';
+export { escapeCypherString } from './lbug/cypher-escape.js';
 
 // Language support
 export { SupportedLanguages } from './languages.js';
@@ -28,6 +29,7 @@ export type { MroStrategy } from './mro-strategy.js';
 
 // Impact risk scoring
 export { scoreImpactRisk, unusedAxesForImpactWalk } from './impact-risk.js';
+export { GLOBAL_NAME_FALLBACK_REASON, impactEdgePredicate } from './graph/edge-reasons.js';
 export type {
   ImpactRisk,
   ImpactRiskAxis,
@@ -57,6 +59,7 @@ export type {
   BindingRef,
   ImportEdge,
   TypeRef,
+  TypeBindingTakeover,
   Scope,
   ResolutionEvidence,
   Resolution,
@@ -72,6 +75,7 @@ export type {
 } from './scope-resolution/types.js';
 
 // Evidence + tie-break constants (RFC Appendix A, Appendix B)
+export { EdgeConfidence } from './scope-resolution/edge-confidence.js';
 export { EvidenceWeights, typeBindingWeightAtDepth } from './scope-resolution/evidence-weights.js';
 export { ORIGIN_PRIORITY } from './scope-resolution/origin-priority.js';
 export type { OriginForTieBreak } from './scope-resolution/origin-priority.js';
@@ -104,6 +108,7 @@ export type {
   ReferenceSite,
   ReferenceKind,
   CallForm,
+  IndexOperand,
   MixedChainStep,
 } from './scope-resolution/reference-site.js';
 export type {
@@ -131,15 +136,32 @@ export type {
 } from './scope-resolution/method-dispatch-index.js';
 
 // SCC-aware cross-file finalize (RFC §3.2 Phase 2; Ring 2 SHARED #915)
-export { finalize } from './scope-resolution/finalize-algorithm.js';
+export {
+  finalize,
+  importNameFiltersAllow,
+  indexExportsByName,
+  indexTopLevelExportsByName,
+} from './scope-resolution/finalize-algorithm.js';
+export type { ImportMembership, ImportVisibility } from './scope-resolution/import-visibility.js';
+export type { ImportEntry, ImportGroup } from './scope-resolution/import-groups.js';
+export { createGroupedImportVisibility } from './scope-resolution/import-groups.js';
+export {
+  createEagerImportVisibility,
+  importTargetDirectory,
+  importEdgeFiles,
+  importEdgeNamesFiles,
+  isSelectableImport,
+} from './scope-resolution/import-visibility.js';
 export type {
   FinalizeInput,
   FinalizeFile,
   FinalizeHooks,
+  ImportItem,
   FinalizeOutput,
   FinalizedScc,
   FinalizeStats,
   AmbiguousWildcardExport,
+  GroupedImportKind,
 } from './scope-resolution/finalize-algorithm.js';
 
 // Scope-aware registries + 7-step lookup (RFC §4; Ring 2 SHARED #917)
@@ -232,13 +254,25 @@ export type {
   NameLookupOptions,
 } from './scope-resolution/types.js';
 export {
+  importsFor as scopeImportsForName,
   lookupLexicalName,
   nameClaimsFor,
   selectClaimsAtScope,
   rangesOverlap,
 } from './scope-resolution/name-claims.js';
+export {
+  declarationSlotsAt,
+  typeBindingAt,
+  typeBindingTakeoverAt,
+} from './scope-resolution/type-binding-takeovers.js';
 export type {
   NameClaimResult,
   NameClaimSources,
   ScopeClaimSelection,
 } from './scope-resolution/name-claims.js';
+
+export * from './rename/types.js';
+export * from './rename/results.js';
+export * from './rename/edits.js';
+export * from './rename/positions.js';
+export * from './rename/family.js';

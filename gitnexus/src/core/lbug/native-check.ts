@@ -2,12 +2,17 @@ import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'node:module';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { escapeCypherString } from './cypher-escape.js';
-import { resolveVendoredFtsPath } from './vendored-extension-path.js';
+import { escapeCypherString } from 'gitnexus-shared';
+import { resolveVendoredFtsPath, resolveVendoredVectorPath } from './vendored-extension-path.js';
 
 /** Cap the out-of-process native load probe so a hung filesystem cannot wedge a
  *  CLI startup gate (same bounding rationale as the extension probe below). */
 const NATIVE_LOAD_PROBE_TIMEOUT_MS = 15_000;
+
+// The empty probe only loads an extension. Bound both the buffer pool and the
+// database mapping. Their native defaults use 80% of host RAM and up to 8 TiB.
+// Keep this local so doctor can start when the native addon is missing.
+const PROBE_ALLOCATION_BYTES = 64 * 1024 * 1024;
 
 /**
  * Why the native check failed. A failed check is NOT necessarily a missing
@@ -202,6 +207,22 @@ function unrestorableBinaryFailure(
   };
 }
 
+/**
+ * Materialize a skipped install-script copy before recording analyzer identity.
+ * This only copies the already-installed prebuilt; it never loads native code.
+ * checkLbugNative still owns load probing and diagnostics after identity capture.
+ */
+export function prepareLbugNativeBinary(overridePkgDir?: string): void {
+  try {
+    const pkgDir =
+      overridePkgDir ?? path.dirname(createRequire(import.meta.url).resolve('@ladybugdb/core'));
+    const binaryPath = path.join(pkgDir, 'lbugjs.node');
+    if (!fs.existsSync(binaryPath)) restorePrebuiltNativeBinary(pkgDir, binaryPath);
+  } catch {
+    // The normal check reports missing packages and failed recovery unchanged.
+  }
+}
+
 export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
   let pkgDir: string;
 
@@ -260,13 +281,11 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
     return { ok: true, binaryPath };
   }
 
-  // One failure class is NOT repairable by reinstalling: a host whose glibc is
-  // older than the prebuilt binary requires. Every download ships the same
-  // binary, so the generic advice below sends the user around a loop that always
-  // ends here (#2672). Branch before it, and only here — on the arm where the
-  // probe actually ran and failed, so an unrunnable probe still fails open above.
-  const glibcExplanation = glibcTooOldMessage(probe.stderr ?? '');
-  if (glibcExplanation !== null) {
+  // A reinstall delivers the same prebuilt binary. Diagnose host prerequisites
+  // before offering the generic binary repair instructions (#2672, #4280).
+  const stderr = probe.stderr ?? '';
+  const hostExplanation = glibcTooOldMessage(stderr) ?? missingSharedLibraryMessage(stderr);
+  if (hostExplanation !== null) {
     return {
       ok: false,
       binaryPath,
@@ -275,7 +294,24 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
         'LadybugDB native binary (lbugjs.node) exists but failed to load:',
         `  ${describeNativeLoadFailure(probe)}`,
         '',
-        glibcExplanation,
+        hostExplanation,
+      ].join('\n'),
+    };
+  }
+
+  // Same for a Windows install reached from Linux under WSL: that install has no
+  // Linux prebuilt, so its install.js would fall back to a from-source build.
+  const shadowExplanation = windowsInstallShadowMessage(binaryPath);
+  if (shadowExplanation !== null) {
+    return {
+      ok: false,
+      binaryPath,
+      kind: 'load_failed',
+      message: [
+        'LadybugDB native binary (lbugjs.node) exists but failed to load:',
+        `  ${describeNativeLoadFailure(probe)}`,
+        '',
+        shadowExplanation,
       ].join('\n'),
     };
   }
@@ -350,7 +386,7 @@ function compareDottedVersions(a: string, b: string): number {
  * via dynamic import from the CLI lazy actions, and this file is the
  * dependency-light startup gate that must not pull it in.
  */
-function hostGlibcVersion(): string | null {
+export function hostGlibcVersion(): string | null {
   try {
     const report = process.report?.getReport() as
       | { header?: { glibcVersionRuntime?: unknown } }
@@ -395,6 +431,136 @@ export function glibcTooOldMessage(stderr: string): string | null {
     '    (Ubuntu 22.04+, RHEL/Rocky/Alma 9+, Debian 12+, Fedora 35+).',
     '  - Or use the GitNexus container image, which bundles a current glibc.',
   ].join('\n');
+}
+
+/**
+ * Explain a load failure caused by a Windows build of lbugjs.node on Linux, or null.
+ *
+ * Under WSL, a non-interactive `wsl.exe bash -lc …` inherits the Windows PATH,
+ * so a Windows `npm i -g gitnexus` shim (under `/mnt/c/…`) can win over the
+ * Linux install and Linux node then loads the Windows prebuilt. Keyed on the
+ * binary itself (a PE file starts with `MZ` and carries a `PE\0\0` header) rather
+ * than on the `/mnt/<drive>/` path, so a Linux build that merely lives on a
+ * Windows drive, or a custom WSL automount root, is not misreported.
+ */
+export function windowsInstallShadowMessage(
+  binaryPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (platform !== 'linux') return null;
+  // Truncated headers keep the generic guidance. Read the PE signature and
+  // 20-byte COFF header where e_lfanew points, even if the DOS stub exceeds 4 KB.
+  const head = Buffer.alloc(0x40);
+  const peHeader = Buffer.alloc(4 + 20);
+  try {
+    const fd = fs.openSync(binaryPath, 'r');
+    try {
+      if (fs.readSync(fd, head, 0, head.length, 0) < head.length) return null;
+      if (head.toString('latin1', 0, 2) !== 'MZ') return null;
+      const peOffset = head.readUInt32LE(0x3c);
+      if (fs.readSync(fd, peHeader, 0, peHeader.length, peOffset) < peHeader.length) {
+        return null;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  if (peHeader.toString('latin1', 0, 4) !== 'PE\0\0') return null;
+  return [
+    'This lbugjs.node is a Windows build, so Linux node cannot load it.',
+    `  ${binaryPath}`,
+    '',
+    'Under WSL this usually means a Windows-installed gitnexus is shadowing the',
+    'Linux one on PATH: WSL appends the Windows PATH, so a non-interactive',
+    '`wsl.exe bash -lc …` launch can pick up the Windows npm shim.',
+    'Reinstalling that copy will NOT help — Windows npm installs Windows binaries.',
+    '',
+    'Options:',
+    '  - Install gitnexus inside WSL with the Linux npm (`which npm` must not be',
+    '    a Windows path):  npm install -g gitnexus',
+    '  - Put the Linux npm global bin directory first on PATH in the launch command.',
+    '  - If you no longer use it on Windows, remove the Windows copy',
+    '    (from Windows: npm uninstall -g gitnexus).',
+    '  - Or set `appendWindowsPath = false` under [interop] in /etc/wsl.conf',
+    '    (this hides every Windows command, such as code and explorer.exe, from WSL).',
+    '    It takes effect after a restart: save your work, run `wsl --shutdown` from',
+    '    Windows, then reopen the distribution.',
+  ].join('\n');
+}
+
+/**
+ * Explain a native load failure caused by a missing shared library the
+ * prebuilt binary links against, or null when the probe's stderr describes
+ * something else.
+ *
+ * The POSIX prebuilds of @ladybugdb/core link OpenSSL 3 dynamically (#4280).
+ */
+export function missingSharedLibraryMessage(stderr: string): string | null {
+  const missing = extractMissingSharedLibrary(stderr);
+  // When the loader names the addon itself, keep the existing binary diagnostic.
+  if (missing === null || missing.library === 'lbugjs.node') return null;
+  const { library, platform } = missing;
+
+  const lines = [
+    'A shared library the LadybugDB native binary links against is missing on this host.',
+    `  missing library:  ${library}`,
+    '',
+    'Reinstalling will NOT help — every download ships the same prebuilt binary.',
+    '',
+  ];
+  if (!isOpenSsl3Library(library)) {
+    const searchPath = platform === 'darwin' ? 'DYLD_LIBRARY_PATH' : 'LD_LIBRARY_PATH';
+    lines.push(
+      `Install the package that provides ${library} on this host.`,
+      `If it is already installed in a nonstandard directory, add that directory to ${searchPath}.`,
+    );
+  } else if (platform === 'darwin') {
+    lines.push(
+      'To fix, install OpenSSL 3 on this host:',
+      '  - Homebrew:  brew install openssl@3 (openssl@4 does not provide this library)',
+      '  - MacPorts:  sudo port install openssl3',
+    );
+  } else {
+    lines.push(
+      'To fix, install the OpenSSL 3 runtime package for your distribution:',
+      '  - Debian 12, Ubuntu 22.04:  libssl3',
+      '  - Ubuntu 24.04+:  libssl3t64',
+      '  - RHEL/Rocky/Alma 9+, Fedora:  openssl-libs',
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * dyld gives the dependency path on its own line. ld.so gives the library
+ * immediately before its error marker. Locate the marker first so long stderr
+ * without it takes a single scan.
+ */
+function extractMissingSharedLibrary(
+  stderr: string,
+): { library: string; platform: 'darwin' | 'linux' } | null {
+  const dylib = /Library not loaded:([^\r\n]*)/i.exec(stderr)?.[1].trim();
+  if (dylib) {
+    // dyld uses the same heading for a library it found but could not use.
+    const reason = /\bReason:([^\r\n]*)/i.exec(stderr)?.[1];
+    const unusable = /(?:incompatible|wrong) architecture|code signature|permission denied/i;
+    if (reason && unusable.test(reason)) return null;
+    return { library: path.posix.basename(dylib), platform: 'darwin' };
+  }
+
+  const marker = /: cannot open shared object file(?:$|[\r\n]|: no such file or directory\b)/i.exec(
+    stderr,
+  );
+  if (!marker) return null;
+  const token = stderr.slice(0, marker.index).split(/[\s:]/).at(-1);
+  return token ? { library: path.posix.basename(token), platform: 'linux' } : null;
+}
+
+/** The OpenSSL 3 library names shipped by the macOS and Linux runtime packages. */
+function isOpenSsl3Library(library: string): boolean {
+  return /^lib(?:ssl|crypto)(?:\.so\.3|\.3\.dylib)$/i.test(library);
 }
 
 export interface FtsProbeResult {
@@ -505,7 +671,7 @@ export async function probeFtsExtensionLoad(
 export async function probeVectorExtensionLoad(
   timeoutMs: number = DEFAULT_FTS_PROBE_TIMEOUT_MS,
 ): Promise<ExtensionProbeResult> {
-  return await probeExtensionLoad('vector', timeoutMs);
+  return await probeExtensionLoad('vector', timeoutMs, resolveVendoredVectorPath());
 }
 
 /**
@@ -529,7 +695,7 @@ async function probeExtensionLoad(
   });
 
   const statements: string[] = [];
-  if (extension === 'fts' && vendoredPath) {
+  if (vendoredPath) {
     statements.push(`LOAD EXTENSION '${escapeCypherString(path.resolve(vendoredPath))}'`);
   }
   statements.push(`LOAD EXTENSION ${extension}`);
@@ -537,7 +703,13 @@ async function probeExtensionLoad(
   const probe = (async (): Promise<ExtensionProbeResult> => {
     try {
       const { default: lbug } = await import('@ladybugdb/core');
-      const db = new lbug.Database(':memory:');
+      const db = new lbug.Database(
+        ':memory:',
+        PROBE_ALLOCATION_BYTES,
+        undefined,
+        undefined,
+        PROBE_ALLOCATION_BYTES,
+      );
       // Nested finallys so `db` is closed even if the Connection ctor throws.
       try {
         const conn = new lbug.Connection(db);

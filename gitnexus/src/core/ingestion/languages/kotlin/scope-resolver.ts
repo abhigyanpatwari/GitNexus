@@ -1,11 +1,17 @@
+import { kotlinNominalType, kotlinNullableTypePattern } from './nullable-heritage.js';
 import { SupportedLanguages, type ParsedFile } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  canonicalizeWorkspaceBindings,
+  canonicalModuleExports,
+} from '../../scope-resolution/scope/canonicalize-bindings.js';
+import { canonicalName } from './identifiers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { kotlinElementType, kotlinIndexValidationElementType } from './index-operand.js';
 import { kotlinProvider } from '../kotlin.js';
 import {
   kotlinArityCompatibility,
@@ -15,12 +21,17 @@ import {
   type KotlinResolveContext,
 } from './index.js';
 import { clearCompanionScopes } from './companion-scopes.js';
+import { kotlinImportedOverloads } from './import-target.js';
 import {
   applyKotlinCaptureSideChannel,
   clearKotlinClassAnnotationFacts,
 } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
-import { populateKotlinPackageSiblings } from './package-siblings.js';
+import {
+  resolveKotlinQualifiedCallee,
+  kotlinQualifiedTypeLookupSpelling,
+} from './qualified-callee.js';
+import { populateKotlinPackageSiblings, resolveKotlinSamePackageBase } from './package-siblings.js';
 import { attachKotlinSpringBeanCandidateMetadata } from './spring-bean-metadata.js';
 import { attachKotlinSpringAopMetadata } from './spring-aop.js';
 import { clearKotlinPackageFacts } from './package-facts.js';
@@ -66,6 +77,23 @@ import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
  * its issue ref and rationale.
  */
 export const kotlinScopeResolver: ScopeResolver = {
+  qualifiedHeritageTypePattern: kotlinNullableTypePattern,
+  specializeNullableHeritageFormal: (_owner, _formal, actual) => {
+    const type = kotlinNominalType(actual);
+    return type === null || type.endsWith('?') ? type : type + '?';
+  },
+  normalizeNullableHeritageSignature: (type) => kotlinNominalType(type) ?? type,
+  moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
+  namedItems: kotlinImportedOverloads,
+  // Visible overloads coexist under one import name until call-site narrowing.
+  // An empty namespace list excludes a file-private declaration from the import.
+  wildcardCollisionNamespaces: (def, from) => {
+    if (def.type !== 'Function') return ['default'];
+    if (def.filePath !== from && def.isExported === false) return [];
+    return [def.nodeId];
+  },
+  populateWorkspaceReferences: (parsedFiles) =>
+    canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Kotlin,
   languageProvider: kotlinProvider,
   importEdgeReason: 'kotlin-scope: import',
@@ -133,9 +161,15 @@ export const kotlinScopeResolver: ScopeResolver = {
   // `normalizeKotlinType` had already reduced to `User`. `undefined` means "not
   // a container", so an `operator fun get` class does not fold `cache[k]` onto
   // `Cache` itself.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: kotlinElementType,
+  indexValidationElementType: kotlinIndexValidationElementType,
 
   isStaticOnly: isKotlinStaticOnly,
+
+  // `val x = com.acme.mod.make()` / `kqfmod.make().m()`: a package path names a
+  // top-level function, read from the declared package facts (#3498 follow-up).
+  resolveQualifiedCallee: resolveKotlinQualifiedCallee,
+  qualifiedTypeLookupSpelling: kotlinQualifiedTypeLookupSpelling,
 
   fieldFallbackOnMethodLookup: false,
   propagatesReturnTypesAcrossImports: true,
@@ -144,6 +178,7 @@ export const kotlinScopeResolver: ScopeResolver = {
   freeCallsRequireInstanceOwnership: true,
   postExtractSourceTextPolicy: 'uncached-files',
   populateNamespaceSiblings: populateKotlinPackageSiblings,
+  resolveImplicitInheritanceBase: resolveKotlinSamePackageBase,
   emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, indexes) => {
     attachKotlinSpringBeanCandidateMetadata(graph, parsedFiles, nodeLookup, indexes);
     attachKotlinSpringAopMetadata(graph, parsedFiles, nodeLookup, indexes);

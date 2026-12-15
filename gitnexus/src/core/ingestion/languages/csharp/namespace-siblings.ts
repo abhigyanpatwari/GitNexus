@@ -26,8 +26,9 @@
  * / `Scope.typeBindings`. That per-file copy was O(files²) for a
  * concentrated namespace and OOM'd large solutions (#1871; the global
  * twin was fixed in #1905/#1954). The walkers consult these channels
- * gated by `accessibleNamespacesByScope` (a file's own namespace +
- * `using` targets), so visibility is unchanged — only the storage is
+ * gated by `accessibleNamespacesByScope` (a file's own and enclosing
+ * namespaces, the global namespace, and `using` targets, in C# lookup
+ * order), so visibility is unchanged — only the storage is
  * shared. Finalized bindings remain first in `lookupBindingsAt`, and
  * local lexical `Scope.bindings` remains the first-tier shadowing
  * channel. (`using static` member exposure still uses the per-scope
@@ -44,6 +45,15 @@
  * scope-resolution time). See `extractCsharpStructureViaScanner`.
  */
 
+import {
+  extensionLookupTiers,
+  installExtensionFacts,
+  signatureOf,
+  type ExtensionImport,
+} from './extension-facts.js';
+import type { CsharpResolutionConfig } from './resolution-config.js';
+import type { CsharpParsedImport } from './interpret.js';
+import { compilationGlobalUsings, csharpNameScopes } from './qualified-type-names.js';
 import type { SyntaxNode } from 'tree-sitter';
 import type {
   BindingRef,
@@ -64,6 +74,16 @@ export interface CsharpFileStructure {
   /** Dotted paths from `using static X.Y.Z;` (including
    *  `global using static` and aliased `using static A = X.Y.Z;`). */
   readonly usingStaticPaths: readonly string[];
+  /** Namespaces from `global using X;`, which C# makes visible in every file
+   *  of the compilation. An aliased `global using A = X;` is excluded: it
+   *  names only `A`. Populated by the line scanner only (it feeds the
+   *  workspace scan); absent from the AST walk. */
+  readonly globalUsingNamespaces?: readonly string[];
+  readonly hasGlobalAlias?: boolean;
+  /** Type paths from `global using static T;` — a subset of `usingStaticPaths`. */
+  readonly globalUsingStaticPaths?: readonly string[];
+  /** Only the global using scan was incomplete; namespace declarations still cover the file. */
+  readonly onlyGlobalUsingsIncomplete?: boolean;
   /** True when the scanner saw a `namespace` / `using static` declaration it
    *  could not fully capture (keyword not at line start, split across lines, or
    *  an unparseable identifier form). Callers feeding the #1881 gate must treat
@@ -93,6 +113,15 @@ const CS_USING_STATIC_RE = new RegExp(
   String.raw`^[ \t]*(?:global[ \t]+)?using[ \t]+static[ \t]+(?:@?[\p{L}_][\p{L}\p{N}_]*[ \t]*=[ \t]*)?(${CS_NS_IDENT})`,
   'u',
 );
+// `global using X.Y;` (group 2) and the aliased `global using A = X.Y;`
+// (group 1 = alias). An alias names only `A`, so it is recognized but not
+// recorded as a namespace import. `global using static` is matched by
+// CS_USING_STATIC_RE first.
+const CS_GLOBAL_USING_RE = new RegExp(
+  String.raw`^[ \t]*global[ \t]+using[ \t]+(?:(@?[\p{L}_][\p{L}\p{N}_]*)[ \t]*=[ \t]*)?(?:global::)?(${CS_NS_IDENT})`,
+  'u',
+);
+const CS_GLOBAL_PREFIX_RE = /^[ \t]*global[ \t]/;
 
 // Incompleteness detectors — used ONLY when the precise matchers above failed,
 // to flag a declaration the scanner could not capture (so the file fails the
@@ -107,6 +136,7 @@ const CS_NAMESPACE_BARE = /^[ \t]*namespace[ \t]*\r?$/;
 const CS_USING_STATIC_BARE = /^[ \t]*(?:global[ \t]+)?using[ \t]+static[ \t]*\r?$/;
 const CS_NAMESPACE_AT_START = /^[ \t]*namespace[ \t]+\S/;
 const CS_USING_STATIC_AT_START = /^[ \t]*(?:global[ \t]+)?using[ \t]+static[ \t]+\S/;
+const CS_GLOBAL_USING_AT_START = /^[ \t]*global[ \t]+using\b/;
 const CS_NAMESPACE_AFTER_CODE = /[}\];{][ \t]*namespace[ \t]+@?[\p{L}_]/u;
 
 /** Whether a `code`-state line declares a namespace / using-static the precise
@@ -121,110 +151,165 @@ function looksLikeUncapturedDeclaration(line: string): boolean {
   );
 }
 
-/** Multi-line lexical state carried line-to-line by the scanner. */
-type CsScanState = 'code' | 'block' | 'verbatim' | 'raw';
+type RawFrame = { kind: 'raw'; fence: number; holes: number };
 
-/** Advance the scanner's lexical state across one line, consuming block
- *  comments (slash-star), line comments (`//`), single-line regular /
- *  interpolated strings, verbatim strings (`@"…"`), and raw string literals
- *  (`"""…"""`, fence length tracked in `rawFence`). Returns the state and
- *  raw-fence length in effect at the START of the next line. Single-line
- *  strings and `//` comments resolve back to `code` before end of line; only
- *  block comments and multi-line strings carry state forward. */
-function advanceCsScanState(
-  line: string,
-  state: CsScanState,
-  rawFence: number,
-): [CsScanState, number] {
-  const n = line.length;
-  let i = 0;
-  while (i < n) {
-    if (state === 'block') {
-      const end = line.indexOf('*/', i);
-      if (end === -1) return ['block', rawFence];
-      i = end + 2;
-      state = 'code';
-    } else if (state === 'verbatim') {
-      // Ends at a `"` that is not doubled (`""` is an escaped quote).
-      while (i < n) {
-        if (line[i] === '"') {
-          if (line[i + 1] === '"') {
-            i += 2;
-            continue;
-          }
-          break;
-        }
-        i++;
-      }
-      if (i >= n) return ['verbatim', rawFence];
-      i += 1;
-      state = 'code';
-    } else if (state === 'raw') {
-      // Ends at a run of `"` at least `rawFence` long.
-      let closed = false;
-      while (i < n) {
-        if (line[i] === '"') {
-          let k = i;
-          while (k < n && line[k] === '"') k++;
-          if (k - i >= rawFence) {
-            i = k;
-            state = 'code';
-            rawFence = 0;
-            closed = true;
-            break;
-          }
-          i = k;
-        } else {
-          i++;
-        }
-      }
-      if (!closed) return ['raw', rawFence];
-    } else {
-      const c = line[i];
-      const next = line[i + 1];
-      if (c === '/' && next === '/') return ['code', rawFence]; // line comment to EOL
-      if (c === '/' && next === '*') {
-        state = 'block';
-        i += 2;
-      } else if (c === '@' && next === '"') {
-        state = 'verbatim';
-        i += 2;
-      } else if ((c === '$' && next === '@') || (c === '@' && next === '$')) {
-        if (line[i + 2] === '"') {
-          state = 'verbatim'; // interpolated verbatim ($@"…" / @$"…")
-          i += 3;
-        } else {
-          i++;
-        }
-      } else if (c === '"') {
-        let k = i;
-        while (k < n && line[k] === '"') k++;
-        const run = k - i;
-        if (run >= 3) {
-          state = 'raw';
-          rawFence = run;
-          i = k;
-        } else if (run === 2) {
-          i = k; // "" — empty string
-        } else {
-          // single-line regular / interpolated string; consume to closer
-          let j = i + 1;
-          while (j < n) {
-            if (line[j] === '\\') {
-              j += 2;
-              continue;
-            }
-            if (line[j] === '"') break;
-            j++;
-          }
-          i = j >= n ? n : j + 1;
-        }
-      } else {
-        i++;
-      }
+/** Interpolation holes contain C# expressions and can contain more strings,
+ * comments and balanced braces. Keep each enclosing literal until its hole closes. */
+type ScanFrame =
+  | { kind: 'block' | 'verbatim' }
+  | RawFrame
+  | { kind: 'text'; verbatim: boolean }
+  | { kind: 'hole'; depth: number };
+
+function quotedEnd(line: string, from: number, delimiter: string): number {
+  let i = from;
+  while (i < line.length) {
+    const char = line[i++];
+    if (char === delimiter) return i;
+    if (char === '\\') i++;
+  }
+  return line.length;
+}
+
+function verbatimStringEnd(line: string, from: number): number {
+  let quote = line.indexOf('"', from);
+  while (quote !== -1 && line[quote + 1] === '"') quote = line.indexOf('"', quote + 2);
+  return quote === -1 ? -1 : quote + 1;
+}
+
+/** A raw literal ends at a quote run of at least its fence. In a raw interpolated
+ * literal (`$$"""`), a brace run of at least its `$` count opens a hole whose
+ * code may contain further strings. Returns the offset to resume from, or -1
+ * when the literal continues past this line. */
+function rawStringText(line: string, from: number, frame: RawFrame, frames: ScanFrame[]): number {
+  const runs = /"+|\{+/gu;
+  runs.lastIndex = from;
+  for (let run = runs.exec(line); run; run = runs.exec(line)) {
+    const text = run[0];
+    if (text.startsWith('"') && text.length >= frame.fence) {
+      frames.pop();
+      return runs.lastIndex;
+    }
+    if (text.startsWith('{') && frame.holes && text.length >= frame.holes) {
+      frames.push({ kind: 'hole', depth: frame.holes });
+      return runs.lastIndex;
     }
   }
-  return [state, rawFence];
+  return -1;
+}
+
+function interpolationText(
+  line: string,
+  from: number,
+  frames: ScanFrame[],
+  verbatim: boolean,
+): number {
+  const tokens = verbatim ? /""|\{\{|["{]/gu : /\\.|\{\{|["{]/gu;
+  tokens.lastIndex = from;
+  for (let match = tokens.exec(line); match; match = tokens.exec(line)) {
+    if (match[0].length > 1) continue;
+    if (match[0] === '{') frames.push({ kind: 'hole', depth: 1 });
+    else frames.pop();
+    return tokens.lastIndex;
+  }
+  return line.length;
+}
+
+function runEnd(line: string, from: number, char: string): number {
+  let end = from;
+  while (line.startsWith(char, end)) end++;
+  return end;
+}
+
+/** A `$` run opens a literal only when a quote run (or `@"`) follows it. Returns the
+ * offset to resume from; a run that opens nothing is skipped whole, so a long run of
+ * dollar signs is read once. */
+function dollarToken(line: string, at: number, frames: ScanFrame[]): number {
+  const dollars = runEnd(line, at, '$');
+  if (line.startsWith('@"', dollars)) {
+    frames.push({ kind: 'text', verbatim: true });
+    return dollars + 2;
+  }
+  const quotes = runEnd(line, dollars, '"');
+  const count = quotes - dollars;
+  if (count === 1 && dollars - at === 1) frames.push({ kind: 'text', verbatim: false });
+  else if (count >= 3) frames.push({ kind: 'raw', fence: count, holes: dollars - at });
+  return quotes;
+}
+
+function verbatimToken(line: string, at: number, frames: ScanFrame[]): number {
+  if (line.startsWith('"', at + 1)) {
+    frames.push({ kind: 'verbatim' });
+    return at + 2;
+  }
+  if (line.startsWith('$"', at + 1)) {
+    frames.push({ kind: 'text', verbatim: true });
+    return at + 3;
+  }
+  return at + 1;
+}
+
+/** Consumes the token starting at `at`. A candidate character that starts no token is
+ * left for the caller to skip, which reports it by returning `at + 1`. */
+function codeTokenAt(line: string, at: number, frames: ScanFrame[]): number {
+  const char = line[at];
+  const frame = frames.at(-1);
+  switch (char) {
+    case '/':
+      if (line.startsWith('//', at)) return line.length;
+      if (line.startsWith('/*', at)) frames.push({ kind: 'block' });
+      return at + 2;
+    case '@':
+      return verbatimToken(line, at, frames);
+    case '$':
+      return dollarToken(line, at, frames);
+    case '"': {
+      const quotes = runEnd(line, at, '"');
+      if (quotes - at === 1) return quotedEnd(line, quotes, '"');
+      if (quotes - at >= 3) frames.push({ kind: 'raw', fence: quotes - at, holes: 0 });
+      return quotes;
+    }
+    case "'":
+      return quotedEnd(line, at + 1, "'");
+    case '{':
+      if (frame?.kind === 'hole') frame.depth++;
+      return at + 1;
+    default:
+      if (frame?.kind === 'hole' && --frame.depth === 0) frames.pop();
+      return at + 1;
+  }
+}
+
+function codeToken(line: string, from: number, frames: ScanFrame[]): number {
+  const starts = /\/[/*]|[$@"'{}]/gu;
+  starts.lastIndex = from;
+  const start = starts.exec(line);
+  return start ? codeTokenAt(line, start.index, frames) : line.length;
+}
+
+function multilineEnd(line: string, from: number, frame: ScanFrame): number {
+  if (frame.kind === 'verbatim') return verbatimStringEnd(line, from);
+  const close = line.indexOf('*/', from);
+  return close === -1 ? -1 : close + 2;
+}
+
+function advanceCsScanState(line: string, frames: ScanFrame[]): void {
+  let offset = 0;
+  while (offset < line.length) {
+    const frame = frames.at(-1);
+    if (frame?.kind === 'hole' || frame === undefined) offset = codeToken(line, offset, frames);
+    else if (frame.kind === 'text')
+      offset = interpolationText(line, offset, frames, frame.verbatim);
+    else if (frame.kind === 'raw') {
+      offset = rawStringText(line, offset, frame, frames);
+      if (offset === -1) return;
+    } else {
+      const end = multilineEnd(line, offset, frame);
+      if (end === -1) return;
+      frames.pop();
+      offset = end;
+    }
+  }
 }
 
 /** Line-scanner used when no cached tree is available (worker-parsed files
@@ -259,34 +344,48 @@ export interface CsharpStructureLineScanner {
 export function createCsharpStructureScanner(): CsharpStructureLineScanner {
   const namespaces: string[] = [];
   const usingStaticPaths: string[] = [];
+  const globalUsingNamespaces: string[] = [];
+  const globalUsingStaticPaths: string[] = [];
   let incomplete = false;
-  let state: CsScanState = 'code';
-  let rawFence = 0;
+  let globalIncomplete = false;
+  let hasGlobalAlias = false;
+  const frames: ScanFrame[] = [];
+  function scanCodeLine(line: string): void {
+    const ns = CS_NAMESPACE_RE.exec(line);
+    if (ns) {
+      namespaces.push(ns[1].replaceAll('@', ''));
+      return;
+    }
+    const us = CS_USING_STATIC_RE.exec(line);
+    if (us) {
+      const path = us[1].replaceAll('@', '');
+      usingStaticPaths.push(path);
+      if (CS_GLOBAL_PREFIX_RE.test(line)) globalUsingStaticPaths.push(path);
+      return;
+    }
+    incomplete ||= looksLikeUncapturedDeclaration(line);
+    const gu = CS_GLOBAL_USING_RE.exec(line);
+    if (gu) {
+      if (gu[1] === undefined) globalUsingNamespaces.push(gu[2].replaceAll('@', ''));
+      else hasGlobalAlias = true;
+    }
+    if (!gu && CS_GLOBAL_USING_AT_START.test(line)) globalIncomplete = true;
+  }
   return {
     pushLine(line: string): void {
-      // Only match when the line START is real code — keywords reached while
-      // inside a block comment / multi-line string are skipped.
-      if (state === 'code') {
-        const ns = CS_NAMESPACE_RE.exec(line);
-        if (ns !== null) {
-          namespaces.push(ns[1]!.replace(/@/g, ''));
-        } else {
-          const us = CS_USING_STATIC_RE.exec(line);
-          if (us !== null) {
-            usingStaticPaths.push(us[1]!.replace(/@/g, ''));
-          } else if (looksLikeUncapturedDeclaration(line)) {
-            // A declaration the precise matchers couldn't capture → mark the
-            // file incomplete so the #1881 gate fails OPEN (Codex F3).
-            incomplete = true;
-          }
-        }
-      }
-      [state, rawFence] = advanceCsScanState(line, state, rawFence);
+      if (!frames.length) scanCodeLine(line);
+      advanceCsScanState(line, frames);
     },
     result(): CsharpFileStructure {
-      return incomplete
-        ? { namespaces, usingStaticPaths, incomplete }
-        : { namespaces, usingStaticPaths };
+      return {
+        namespaces,
+        usingStaticPaths,
+        ...(hasGlobalAlias ? { hasGlobalAlias } : {}),
+        ...(globalUsingNamespaces.length > 0 ? { globalUsingNamespaces } : {}),
+        ...(globalUsingStaticPaths.length > 0 ? { globalUsingStaticPaths } : {}),
+        ...(incomplete || globalIncomplete ? { incomplete: true } : {}),
+        ...(globalIncomplete && !incomplete ? { onlyGlobalUsingsIncomplete: true } : {}),
+      };
     },
   };
 }
@@ -322,28 +421,8 @@ function extractFileStructure(content: string, cachedTree: unknown): CsharpFileS
       const nameNode = node.childForFieldName('name');
       if (nameNode !== null) namespaces.push(nameNode.text);
     } else if (node.type === 'using_directive') {
-      // Inspect the directive's own text for the `static` keyword
-      // (tree-sitter-c-sharp does not expose it as a named child).
-      // This is a single-node-scoped text inspection, not a whole-file
-      // regex, so it stays well within AST semantics.
-      if (/^\s*(?:global\s+)?using\s+static\s/.test(node.text)) {
-        // Path lives on the `name:` field when the using-directive is
-        // aliased (`using static A = X.Y.Z;`); otherwise it's the
-        // first named child.
-        const aliasField = node.childForFieldName('name');
-        let pathNode: SyntaxNode | null = null;
-        if (aliasField !== null) {
-          for (const c of node.namedChildren) {
-            if (c !== null && c.startIndex !== aliasField.startIndex) {
-              pathNode = c;
-              break;
-            }
-          }
-        } else {
-          pathNode = node.namedChildren[0] ?? null;
-        }
-        if (pathNode !== null) usingStaticPaths.push(pathNode.text);
-      }
+      const path = usingStaticPath(node);
+      if (path !== undefined) usingStaticPaths.push(path);
     }
     for (const child of node.namedChildren) {
       if (child !== null) visit(child);
@@ -354,380 +433,358 @@ function extractFileStructure(content: string, cachedTree: unknown): CsharpFileS
   return { namespaces, usingStaticPaths };
 }
 
+/** The grammar represents the alias as the name field, and the static keyword
+ * as an unnamed token. Inspect only this directive's source text. */
+function usingStaticPath(node: SyntaxNode): string | undefined {
+  if (!/^\s*(?:global\s+)?using\s+static\s/.test(node.text)) return undefined;
+  const alias = node.childForFieldName('name');
+  if (alias === null) return node.namedChildren[0]?.text;
+  return node.namedChildren.find((child) => child !== null && child.startIndex !== alias.startIndex)
+    ?.text;
+}
+
 /** Content + (optional) pre-parsed tree-sitter trees keyed by filePath.
  *  The orchestrator builds `fileContents` from the pipeline's file list;
  *  `treeCache` is currently always empty (its only producer, the sequential
  *  parser, was removed), so the providers re-parse. Kept as an extension
  *  point that would let cache hits avoid a second `parser.parse()`. */
 export interface CsharpSiblingInputs {
+  readonly resolutionConfig?: unknown;
   readonly fileContents: ReadonlyMap<string, string>;
   readonly treeCache?: { get(filePath: string): unknown };
 }
 
-/**
- * Append cross-file sibling class defs to each Namespace scope's
- * `bindingAugmentations` bucket. Class-like defs (Class / Interface /
- * Struct / Record / Enum) are visible cross-file; method / field
- * members are not.
- */
+interface NamespaceBucket {
+  /** Module scopes that contribute return-type bindings. */
+  readonly scopes: Scope[];
+  readonly classDefs: SymbolDefinition[];
+}
+
+type Augmentations = Map<ScopeId, Map<string, BindingRef[]>>;
+
+/** Install shared namespace bindings and each declaration's ordered lookup tiers. */
 export function populateCsharpNamespaceSiblings(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   inputs: CsharpSiblingInputs,
 ): void {
-  // Build a structural view (namespaces + using-static paths) per
-  // file once up-front. Reuses the orchestrator's `treeCache` so
-  // files already parsed by `extractParsedFile` don't get re-parsed
-  // here — single-source-of-truth for the AST.
-  const structureByFile = new Map<string, CsharpFileStructure>();
+  installExtensionFacts(
+    indexes,
+    parsedFiles,
+    inputs.resolutionConfig as CsharpResolutionConfig | undefined,
+  );
+  const structures = new Map<string, CsharpFileStructure>();
+  const buckets = new Map<string, NamespaceBucket>();
+  const fileByPath = new Map<string, ParsedFile>();
   for (const parsed of parsedFiles) {
+    fileByPath.set(parsed.filePath, parsed);
     const content = inputs.fileContents.get(parsed.filePath);
     if (content === undefined) continue;
-    const cachedTree = inputs.treeCache?.get(parsed.filePath);
-    structureByFile.set(parsed.filePath, extractFileStructure(content, cachedTree));
+    const structure = extractFileStructure(content, inputs.treeCache?.get(parsed.filePath));
+    structures.set(parsed.filePath, structure);
+    collectNamespaceMembers(parsed, structure.namespaces[0] ?? '', buckets);
   }
-
-  // Group namespace scopes by their dotted name. Each entry carries
-  // the scope id so we can inject bindings post-hoc, plus the
-  // file's own class-like defs for cross-pollination.
-  interface NamespaceBucket {
-    readonly scopes: { filePath: string; scopeId: ScopeId; scope: Scope }[];
-    readonly classDefs: SymbolDefinition[];
+  for (const [name, bucket] of buckets) {
+    installReturnTypeBindings(indexes, name, bucket);
+    installNamespaceClasses(indexes, name, bucket.classDefs);
   }
-  const buckets = new Map<string, NamespaceBucket>();
-  const getBucket = (name: string): NamespaceBucket => {
-    let b = buckets.get(name);
-    if (b === undefined) {
-      b = { scopes: [], classDefs: [] };
-      buckets.set(name, b);
-    }
-    return b;
-  };
-
+  const globalUsings = compilationGlobalUsings(parsedFiles, inputs.resolutionConfig);
   for (const parsed of parsedFiles) {
-    const struct = structureByFile.get(parsed.filePath);
-    if (struct === undefined) continue;
-
-    // Declared namespace names, source order (AST walk visits children
-    // left-to-right, matching the scope-extractor's ordering).
-    const names = struct.namespaces.length > 0 ? [...struct.namespaces] : [''];
-
-    const namespaceScopes = parsed.scopes.filter((s) => s.kind === 'Namespace');
-    // With file-scoped namespaces (`namespace X;`), the Namespace
-    // scope's range covers only the declaration line, not the rest of
-    // the file — so classes below it land under the Module scope, not
-    // the Namespace scope. Group top-level classes by "any class whose
-    // parent scope is Module or Namespace" and attribute them to the
-    // first declared namespace in the file. Multiple-namespace files
-    // are rare enough that first-wins is the right first pass; fix
-    // when the parity suite surfaces a case.
-    const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
-    const topLevelParentIds = new Set<ScopeId>();
-    if (moduleScope !== undefined) topLevelParentIds.add(moduleScope.id);
-    for (const ns of namespaceScopes) topLevelParentIds.add(ns.id);
-
-    // Attribute all top-level classes to the first-declared namespace
-    // in this file. Multiple-namespace files are rare and can be
-    // addressed if the parity suite surfaces a case. Inject into BOTH
-    // the Module and the Namespace scopes — the Module scope is on
-    // the ancestor chain of every function body (the Namespace scope
-    // is not, because file-scoped `namespace X;` has a 1-line range).
-    const firstName = names[0]!;
-    const bucket = getBucket(firstName);
-    if (moduleScope !== undefined) {
-      bucket.scopes.push({
-        filePath: parsed.filePath,
-        scopeId: moduleScope.id,
-        scope: moduleScope,
-      });
-    }
-    for (const ns of namespaceScopes) {
-      bucket.scopes.push({ filePath: parsed.filePath, scopeId: ns.id, scope: ns });
-    }
-
-    for (const s of parsed.scopes) {
-      if (s.kind !== 'Class') continue;
-      if (s.parent === null || !topLevelParentIds.has(s.parent)) continue;
-      for (const def of s.ownedDefs) {
-        if (isTypeDef(def)) {
-          bucket.classDefs.push(def);
-          break;
-        }
+    const moduleScope = parsed.scopes.find((scope) => scope.kind === 'Module');
+    if (!moduleScope) continue;
+    const structure = structures.get(parsed.filePath);
+    const globals = globalUsings?.(parsed.filePath);
+    installNamespaceLookup(
+      parsed,
+      moduleScope,
+      structure?.namespaces ?? [],
+      inputs,
+      indexes,
+      globals,
+    );
+    const staticPaths = new Set(structure?.usingStaticPaths);
+    for (const directive of globals ?? []) {
+      if (directive.kind === 'namespace' && directive.importsMembers && directive.targetRaw) {
+        staticPaths.add(directive.targetRaw);
       }
+    }
+    importStaticMethods(moduleScope.id, [...staticPaths], indexes, buckets, fileByPath);
+  }
+}
+
+function namespaceBucket(name: string, buckets: Map<string, NamespaceBucket>): NamespaceBucket {
+  let bucket = buckets.get(name);
+  if (!bucket) {
+    bucket = { scopes: [], classDefs: [] };
+    buckets.set(name, bucket);
+  }
+  return bucket;
+}
+
+function collectNamespaceMembers(
+  parsed: ParsedFile,
+  name: string,
+  buckets: Map<string, NamespaceBucket>,
+): void {
+  const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
+  if (moduleScope) namespaceBucket(name, buckets).scopes.push(moduleScope);
+  // Separate namespace blocks in one file may each declare a class with the
+  // same simple name. Resolve the owner of a static import by its full path.
+  const names = csharpNameScopes(parsed);
+  // With namespace scopes present, a module-level type belongs to the global
+  // namespace. Only use the scanner when no namespace has a bound name.
+  const fallback =
+    name && parsed.scopes.some((s) => names.get(s.id)?.kind === 'Namespace') ? '' : name;
+  for (const scope of parsed.scopes) {
+    if (scope.kind !== 'Class' || scope.parent === null) continue;
+    const parent = names.get(scope.parent);
+    if (!parent || parent.kind === 'Class') continue;
+    const def = scope.ownedDefs.find(isTypeDef);
+    if (def) namespaceBucket(parent.path || fallback, buckets).classDefs.push(def);
+  }
+}
+
+/** Share each module's return types once. Copying siblings' bindings into
+ * each file is quadratic on concentrated namespaces (#1871, #1954). */
+function installReturnTypeBindings(
+  indexes: ScopeResolutionIndexes,
+  namespace: string,
+  bucket: NamespaceBucket,
+): void {
+  const namespaces = indexes.namespaceTypeBindings as Map<string, Map<string, TypeRef>>;
+  let bindings =
+    namespace === ''
+      ? (indexes.workspaceTypeBindings as Map<string, TypeRef>)
+      : namespaces.get(namespace);
+  for (const scope of bucket.scopes) {
+    if (!scope.typeBindings.size) continue;
+    if (!bindings) {
+      bindings = new Map();
+      namespaces.set(namespace, bindings);
+    }
+    for (const [name, type] of scope.typeBindings) {
+      if (!bindings.has(name)) bindings.set(name, type);
     }
   }
+}
 
-  // Inject cross-file siblings into each namespace scope's
-  // post-finalize augmentation channel (per I8). The
-  // `indexes.bindingAugmentations` map is the dedicated mutable
-  // append-only buffer for post-finalize hooks: inner `BindingRef[]`
-  // arrays here are NEVER frozen (unlike `indexes.bindings`, which
-  // `materializeBindings` freezes). Walkers consult both channels
-  // via `lookupBindingsAt`; we never need to consult or mutate
-  // `indexes.bindings`.
-  const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
+function namespaceScopesInOrder(parsed: ParsedFile): Scope[] {
+  return parsed.scopes
+    .filter((s) => s.kind === 'Namespace')
+    .sort((a, b) => comparePositions(a.range.startLine, a.range.startCol, b.range));
+}
 
-  // Global ('') namespace type-binding propagation (#1871). Types in the C#
-  // unnamed/global namespace form a single declaration space that is
-  // type-visible from EVERY file — including files inside named namespaces
-  // (C# spec: "any identifier in the global namespace is available for use in
-  // a named namespace"). Route their module-scope return-type bindings through
-  // the scope-independent `workspaceTypeBindings` channel ONCE, rather than
-  // copying every global file's bindings into every other file's
-  // `Scope.typeBindings`. That per-file copy was O(files × distinct-names) in
-  // both time and memory and OOM'd large no-namespace solutions (tens of
-  // thousands of files in the global bucket → billions of Map entries). This
-  // mirrors how Roslyn resolves against a single `Compilation.GlobalNamespace`
-  // symbol instead of per-file copies, and is the typeBindings analogue of the
-  // `workspaceFqnBindings` fast-path (#1905). `findReceiverTypeBinding` /
-  // `followChainPostFinalize` consult this channel as a final fallback.
-  const workspaceTypeBindings = indexes.workspaceTypeBindings as Map<string, TypeRef>;
-  const globalBucket = buckets.get('');
-  if (globalBucket !== undefined) {
-    for (const scopeInfo of globalBucket.scopes) {
-      if (scopeInfo.scope.kind !== 'Module') continue;
-      for (const [boundName, typeRef] of scopeInfo.scope.typeBindings) {
-        // First-wins, matching the old per-importer `has(boundName)` skip:
-        // same-name collisions across global files are inherently ambiguous.
-        if (!workspaceTypeBindings.has(boundName)) {
-          workspaceTypeBindings.set(boundName, typeRef);
-        }
-      }
-    }
+function namespaceNames(
+  scopes: readonly Scope[],
+  declared: readonly string[],
+): Map<ScopeId, string> {
+  const names = new Map<ScopeId, string>();
+  for (const [i, scope] of scopes.entries()) {
+    const name = declaredNameAt(declared, scopes.length, i);
+    if (name === undefined) continue;
+    const parent = scope.parent === null ? undefined : names.get(scope.parent);
+    names.set(scope.id, parent === undefined ? name : `${parent}.${name}`);
   }
+  return names;
+}
 
-  // Named-namespace type-binding propagation (#1871). Method return-type
-  // bindings are routed through the per-namespace `namespaceTypeBindings`
-  // channel — populated ONCE per named bucket — instead of copied into every
-  // sibling/importer file's Module `Scope.typeBindings`. That per-file copy was
-  // O(files²) for a concentrated named namespace (the global twin of which #1954
-  // already moved to `workspaceTypeBindings`); a solution with all files under
-  // one `namespace App;` reproduced the same OOM. The chain-walkers
-  // (`findReceiverTypeBinding`, `followChainPostFinalize`) consult this channel
-  // gated by `accessibleNamespacesByScope`, so a file sees exactly the
-  // namespaces it could before (its own + `using`d), just shared not copied.
-  const namespaceTypeBindings = indexes.namespaceTypeBindings as Map<string, Map<string, TypeRef>>;
-  for (const [nsName, bucket] of buckets) {
-    if (nsName === '') continue; // global → workspaceTypeBindings (above)
-    let nsMap = namespaceTypeBindings.get(nsName);
-    for (const scopeInfo of bucket.scopes) {
-      if (scopeInfo.scope.kind !== 'Module') continue;
-      for (const [boundName, typeRef] of scopeInfo.scope.typeBindings) {
-        if (nsMap === undefined) {
-          nsMap = new Map<string, TypeRef>();
-          namespaceTypeBindings.set(nsName, nsMap);
-        }
-        // First-wins, matching the old per-importer `has(boundName)` skip.
-        if (!nsMap.has(boundName)) nsMap.set(boundName, typeRef);
-      }
-    }
-  }
-
-  // Materialize each file's accessible namespaces (its own declared namespaces +
-  // every `using namespace X;` target, plus dotted-path prefixes), keyed by the
-  // file's Module scope id. This is the SAME accessibility set the per-file copy
-  // above used to derive — now stored so the language-neutral walkers can gate
-  // their `namespaceFqnBindings` / `namespaceTypeBindings` lookups to exactly the
-  // namespaces a file can see. The global ('') namespace is excluded: it is
-  // type-visible everywhere and handled by the flat workspace channels.
-  const accessibleNamespacesByScope = indexes.accessibleNamespacesByScope as Map<ScopeId, string[]>;
-  for (const parsed of parsedFiles) {
-    const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
-    if (moduleScope === undefined) continue;
-    const accessibleNamespaces = new Set<string>();
-    const struct = structureByFile.get(parsed.filePath);
-    if (struct !== undefined) {
-      for (const n of struct.namespaces) accessibleNamespaces.add(n);
-    }
-    for (const imp of parsed.parsedImports) {
-      if (imp.kind === 'namespace' && imp.targetRaw !== null) {
-        accessibleNamespaces.add(imp.targetRaw);
-      }
-    }
-    const expandedNamespaces = new Set<string>(accessibleNamespaces);
-    for (const ns of accessibleNamespaces) {
-      const segments = ns.split('.');
-      for (let i = segments.length - 1; i > 0; i--) {
-        expandedNamespaces.add(segments.slice(0, i).join('.'));
-      }
-    }
-    expandedNamespaces.delete(''); // global handled by the flat workspace channels
-    if (expandedNamespaces.size > 0) {
-      accessibleNamespacesByScope.set(moduleScope.id, [...expandedNamespaces]);
-    }
-  }
-
-  // `using static X.Y.Z;` — expose every public static method of
-  // class Z as a free-callable binding in the importer's module
-  // scope, so `Record(...)` (without `Logger.` qualifier) resolves
-  // to `Logger.Record`. AST walk above captured these (including
-  // `global using static` and aliased forms).
-  // Pre-index files by path once: the member-injection lookup below would
-  // otherwise be an O(files) scan per `using static` import.
-  const fileByPath = new Map<string, ParsedFile>(parsedFiles.map((p) => [p.filePath, p]));
-  for (const parsed of parsedFiles) {
-    const struct = structureByFile.get(parsed.filePath);
-    if (struct === undefined) continue;
-    const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
-    if (moduleScope === undefined) continue;
-    // Per-file de-dup sets keyed by simple name, seeded lazily from the
-    // augmentation bucket — replaces the per-member O(A) `.some` scan below.
-    const seenByName = new Map<string, Set<string>>();
-
-    for (const fullPath of struct.usingStaticPaths) {
-      const lastDot = fullPath.lastIndexOf('.');
-      if (lastDot === -1) continue;
-      const className = fullPath.slice(lastDot + 1);
-      const enclosingNs = fullPath.slice(0, lastDot);
-
-      // Find the target class in the named namespace bucket.
-      const bucket = buckets.get(enclosingNs);
-      if (bucket === undefined) continue;
-      const targetDef = bucket.classDefs.find((d) => {
-        const q = d.qualifiedName ?? '';
-        const simple = q.includes('.') ? q.slice(q.lastIndexOf('.') + 1) : q;
-        return simple === className;
-      });
-      if (targetDef === undefined) continue;
-
-      // Inject the class's member methods into the importer's module
-      // scope. `memberByOwner` wasn't built yet here, so we walk the
-      // file's localDefs to find members with `ownerId === targetDef.nodeId`.
-      const targetFile = fileByPath.get(targetDef.filePath);
-      if (targetFile === undefined) continue;
-      for (const memberDef of targetFile.localDefs) {
-        if ((memberDef as { ownerId?: string }).ownerId !== targetDef.nodeId) continue;
-        if (memberDef.type !== 'Method' && memberDef.type !== 'Function') continue;
-        const mq = memberDef.qualifiedName ?? '';
-        const simpleName = mq.includes('.') ? mq.slice(mq.lastIndexOf('.') + 1) : mq;
-        if (simpleName === '') continue;
-
-        // Append to the augmentation bucket for the importer's module
-        // scope. `findCallableBindingInScope` reads via
-        // `lookupBindingsAt`, which fans out across `bindings` +
-        // `bindingAugmentations`.
-        const bucketArr = getAugmentationBucket(augmentations, moduleScope.id, simpleName);
-        let seen = seenByName.get(simpleName);
-        if (seen === undefined) {
-          seen = new Set<string>();
-          for (const b of bucketArr) seen.add(b.def.nodeId);
-          seenByName.set(simpleName, seen);
-        }
-        if (seen.has(memberDef.nodeId)) continue;
-        seen.add(memberDef.nodeId);
-        bucketArr.push({
-          def: memberDef,
-          origin: 'import',
-          visibility: 'static-member-import',
-        });
-      }
-    }
-  }
-
-  // Cross-namespace `using X;` class visibility is no longer injected per-file
-  // here (#1871). It is now subsumed by the per-namespace `namespaceFqnBindings`
-  // channel populated below: a file's `using` targets are already in its
-  // `accessibleNamespacesByScope` entry (materialized above), so `lookupBindingsAt`
-  // consults `namespaceFqnBindings[targetNs]` for it. Routing through the shared
-  // channel instead of copying each target bucket's classes into every importer's
-  // augmentation removes an O(importers × bucket-size) fanout on popular
-  // namespaces — the cross-namespace twin of the same-namespace blow-up.
-
-  // Workspace-level binding channel for global-namespace types (see the
-  // global fast-path below). `lookupBindingsAt` consults this as a third
-  // source after finalized + per-scope augmented bindings. Its inner arrays
-  // are mutable by contract (append-only, like `bindingAugmentations` — see
-  // the ScopeResolutionIndexes doc + validateBindingsImmutability), so the
-  // ReadonlyMap→Map cast is localized to this one line and all writes go
-  // through `getWorkspaceBucket`.
-  const workspace = indexes.workspaceFqnBindings as Map<string, BindingRef[]>;
-  // Per-namespace binding channel for NAMED-namespace class visibility — the
-  // namespace-scoped analogue of `workspace`, populated once per named bucket
-  // (#1871). Replaces the per-scope `bindingAugmentations` fanout (O(scopes ×
-  // defs)) for same-namespace siblings AND the per-file cross-namespace-`using`
-  // injection above. `lookupBindingsAt` consults it gated by
-  // `accessibleNamespacesByScope`.
-  const namespaceFqn = indexes.namespaceFqnBindings as Map<string, Map<string, BindingRef[]>>;
-
-  for (const [nsName, bucket] of buckets) {
-    // Group sibling defs by simple name. Append in place — the previous
-    // `[...prev, def]` copy made this O(D²) per bucket, which on the
-    // global (`''`) namespace bucket of a large Unity solution (tens of
-    // thousands of type defs) was a primary slowness/OOM source. We keep
-    // every declaration (e.g. partial classes across files) and leave
-    // de-dup to downstream consumers.
-    const defsByName = new Map<string, SymbolDefinition[]>();
-    for (const def of bucket.classDefs) {
-      // Simple name = last segment of qualifiedName (e.g. `App.User` → `User`).
-      const q = def.qualifiedName ?? '';
-      const key = q.includes('.') ? q.slice(q.lastIndexOf('.') + 1) : q;
-      if (key === '') continue;
-      let arr = defsByName.get(key);
-      if (arr === undefined) {
-        arr = [];
-        defsByName.set(key, arr);
-      }
-      arr.push(def);
-    }
-
-    // Global-namespace fast path (Unity OOM guard). Types declared in the
-    // default (global) namespace are visible from EVERY file in C# — the
-    // global namespace is always implicitly in scope — so one workspace-
-    // level entry per simple name is both semantically correct and O(D)
-    // instead of the O(S·D) per-scope augmentation that materialized
-    // billions of BindingRefs on large Unity solutions (tens of thousands
-    // of global types × tens of thousands of scopes). `walkScopeChain`
-    // checks local `scope.bindings` first, so local declarations still
-    // shadow these workspace entries; a file resolving its own global type
-    // hits the local binding before this map. Dedup by `def.nodeId` keeps
-    // partial-class / duplicate declarations from double-emitting.
-    if (nsName === '') {
-      for (const [name, defs] of defsByName) {
-        const bucket = getWorkspaceBucket(workspace, name);
-        const seen = new Set<string>();
-        for (const b of bucket) seen.add(b.def.nodeId);
-        for (const def of defs) {
-          if (seen.has(def.nodeId)) continue; // dedup by nodeId (keeps partials, drops re-emits)
-          seen.add(def.nodeId);
-          bucket.push({ def, origin: 'namespace' });
-        }
-      }
+/** Find the first namespace terminator outside line and block comments. */
+function namespaceLineEnd(text: string, start: number, inComment: boolean) {
+  let column = start;
+  while (column < text.length) {
+    if (inComment) {
+      const close = text.indexOf('*/', column);
+      if (close === -1) return { inComment: true };
+      inComment = false;
+      column = close + 2;
       continue;
     }
-
-    // Named-namespace fast path (#1871) — the namespace-scoped mirror of the
-    // global path above. One `namespaceFqnBindings[nsName]` entry per simple
-    // name, O(D) per bucket, instead of the prior O(scopes × defs) per-scope
-    // augmentation that materialized O(files²) BindingRefs for a concentrated
-    // named namespace. `lookupBindingsAt` consults this gated by
-    // `accessibleNamespacesByScope` and ranks finalized `scope.bindings`
-    // (local declarations) ABOVE it, so local types still shadow — exactly as
-    // `walkScopeChain` shadows the global workspace entries. Dedup by
-    // `def.nodeId` keeps partial-class / duplicate declarations from
-    // double-emitting. (The prior local-shadow and self-reference skips are now
-    // handled by lookup precedence, identical to the global path.)
-    let nsMap = namespaceFqn.get(nsName);
-    for (const [name, defs] of defsByName) {
-      let bucketArr = nsMap?.get(name);
-      let seen: Set<string> | null = null;
-      for (const def of defs) {
-        if (bucketArr === undefined) {
-          if (nsMap === undefined) {
-            nsMap = new Map<string, BindingRef[]>();
-            namespaceFqn.set(nsName, nsMap);
-          }
-          bucketArr = [];
-          nsMap.set(name, bucketArr);
-        }
-        if (seen === null) {
-          seen = new Set<string>();
-          for (const b of bucketArr) seen.add(b.def.nodeId);
-        }
-        if (seen.has(def.nodeId)) continue;
-        seen.add(def.nodeId);
-        bucketArr.push({ def, origin: 'namespace' });
-      }
+    if (text.startsWith('//', column)) break;
+    if (text.startsWith('/*', column)) {
+      inComment = true;
+      column += 2;
+      continue;
     }
+    const char = text[column++];
+    if (char === '{' || char === ';') return { inComment, terminator: char };
+  }
+  return { inComment };
+}
+
+function isFileScoped(scope: Scope, lines: readonly string[]): boolean {
+  const first = scope.range.startLine - 1;
+  let inComment = false;
+  for (let line = first; line < scope.range.endLine; line++) {
+    const end = namespaceLineEnd(
+      lines[line] ?? '',
+      line === first ? scope.range.startCol : 0,
+      inComment,
+    );
+    if (end.terminator) return end.terminator === ';';
+    inComment = end.inComment;
+  }
+  return false;
+}
+
+function installNamespaceLookup(
+  parsed: ParsedFile,
+  moduleScope: Scope,
+  declared: readonly string[],
+  inputs: CsharpSiblingInputs,
+  indexes: ScopeResolutionIndexes,
+  globals?: readonly CsharpParsedImport[],
+): void {
+  const namespaceScopes = namespaceScopesInOrder(parsed);
+  const namesByScope = namespaceNames(namespaceScopes, declared);
+  const usings = usingTargetsByDeclaration(parsed, declared, namespaceScopes, globals);
+  const scopesById = new Map(namespaceScopes.map((scope) => [scope.id, scope]));
+  const sourceLines = (inputs.fileContents.get(parsed.filePath) ?? '').split('\n');
+  const fileScoped = namespaceScopes.find((scope) => isFileScoped(scope, sourceLines));
+  const accessibleNamespacesByScope = indexes.accessibleNamespacesByScope as Map<ScopeId, string[]>;
+  const namespaceTiers = indexes.namespaceLookupTiersByScope as
+    | Map<ScopeId, readonly (readonly string[])[]>
+    | undefined;
+  const install = (scopeId: ScopeId, owner?: Scope): void => {
+    const tiers: string[][] = [];
+    const seen = new Set<string>();
+    const imported: string[] = [];
+    const extensions: (readonly ExtensionImport[])[] = [];
+    const addImports = (targets: readonly ExtensionImport[]): void => {
+      if (!targets.length) return;
+      const paths = targets.map((t) => t.path);
+      tiers.push(paths);
+      imported.push(...paths);
+      extensions.push(targets);
+    };
+    const addNamespace = (name: string, typesOnly = false): void => {
+      if (!seen.has(name)) {
+        seen.add(name);
+        tiers.push([name]);
+        if (!typesOnly) extensions.push([{ path: name }]);
+      }
+    };
+    const visited = new Set<ScopeId>();
+    let current = owner;
+    while (current !== undefined && !visited.has(current.id)) {
+      visited.add(current.id);
+      const name = namesByScope.get(current.id);
+      if (name !== undefined) {
+        addNamespace(name);
+        addImports(usings.byDeclaration.get(current.id) ?? []);
+        for (const enclosing of enclosingNamespaces(name)) addNamespace(enclosing);
+      }
+      current = current.parent === null ? undefined : scopesById.get(current.parent);
+    }
+    addNamespace('');
+    addImports(usings.compilationUnit);
+    // Extension imports name the exact namespace or static class. Parent namespaces
+    // synthesized below for type lookup do not import their extension methods.
+    for (const target of imported) {
+      for (const prefix of enclosingNamespaces(target)) addNamespace(prefix, true);
+    }
+    extensionLookupTiers(indexes)?.set(scopeId, extensions);
+    accessibleNamespacesByScope.set(scopeId, [...new Set(tiers.flat())]);
+    namespaceTiers?.set(scopeId, tiers);
+  };
+
+  install(moduleScope.id, fileScoped);
+  for (const scope of namespaceScopes) install(scope.id, scope);
+}
+
+function simpleTypeOrMemberName(def: SymbolDefinition): string {
+  const name = def.qualifiedName ?? '';
+  return name.slice(name.lastIndexOf('.') + 1);
+}
+
+function staticImportClass(path: string, buckets: ReadonlyMap<string, NamespaceBucket>) {
+  const dot = path.lastIndexOf('.');
+  if (dot === -1) return undefined;
+  const name = path.slice(dot + 1);
+  return buckets
+    .get(path.slice(0, dot))
+    ?.classDefs.find((def) => simpleTypeOrMemberName(def) === name);
+}
+
+function staticImportName(
+  member: SymbolDefinition,
+  owner: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  if (member.ownerId !== owner.nodeId) return undefined;
+  if (member.type !== 'Method' && member.type !== 'Function') return undefined;
+  // Extension methods imported with using static are only visible in receiver lookup.
+  if (signatureOf(member, indexes)) return undefined;
+  return simpleTypeOrMemberName(member);
+}
+
+/** Per-import, append only to the mutable augmentation channel. Seed each
+ * name's de-duplication set once, even across repeated imports. */
+function importStaticMethods(
+  scopeId: ScopeId,
+  paths: readonly string[],
+  indexes: ScopeResolutionIndexes,
+  buckets: ReadonlyMap<string, NamespaceBucket>,
+  fileByPath: ReadonlyMap<string, ParsedFile>,
+): void {
+  const seenByName = new Map<string, Set<string>>();
+  const augmentations = indexes.bindingAugmentations as Augmentations;
+  for (const path of paths) {
+    const owner = staticImportClass(path, buckets);
+    if (!owner) continue;
+    for (const member of fileByPath.get(owner.filePath)?.localDefs ?? []) {
+      const name = staticImportName(member, owner, indexes);
+      if (!name) continue;
+      const bindings = getAugmentationBucket(augmentations, scopeId, name);
+      appendBindingOnce(seenByName, name, bindings, {
+        def: member,
+        origin: 'import',
+        visibility: 'static-member-import',
+      });
+    }
+  }
+}
+
+/** Keep all partial declarations with distinct IDs while appending each ID once. */
+function appendBindingOnce(
+  seenByName: Map<string, Set<string>>,
+  name: string,
+  bindings: BindingRef[],
+  binding: BindingRef,
+): void {
+  let seen = seenByName.get(name);
+  if (!seen) {
+    seen = new Set(bindings.map((b) => b.def.nodeId));
+    seenByName.set(name, seen);
+  }
+  if (seen.has(binding.def.nodeId)) return;
+  seen.add(binding.def.nodeId);
+  bindings.push(binding);
+}
+
+/** Store each class once per namespace, including the global namespace.
+ * Lookup uses each declaration's ordered accessibility list and local
+ * shadowing. Per-file copies made large solutions quadratic (#1871). */
+function installNamespaceClasses(
+  indexes: ScopeResolutionIndexes,
+  namespace: string,
+  defs: readonly SymbolDefinition[],
+): void {
+  const namespaces = indexes.namespaceFqnBindings as Map<string, Map<string, BindingRef[]>>;
+  let names = namespaces.get(namespace);
+  const seenByName = new Map<string, Set<string>>();
+  for (const def of defs) {
+    const name = simpleTypeOrMemberName(def);
+    if (!name) continue;
+    if (!names) {
+      names = new Map();
+      namespaces.set(namespace, names);
+    }
+    let bindings = names.get(name);
+    if (!bindings) {
+      bindings = [];
+      names.set(name, bindings);
+    }
+    appendBindingOnce(seenByName, name, bindings, { def, origin: 'namespace' });
   }
 }
 
@@ -755,20 +812,91 @@ function getAugmentationBucket(
   return bucketArr;
 }
 
-/** Get-or-create a mutable inner bucket inside the `workspaceFqnBindings`
- *  channel (the scope-independent third channel; see
- *  `ScopeResolutionIndexes.workspaceFqnBindings`). Like
- *  `getAugmentationBucket`, the inner arrays are mutable by contract —
- *  callers `push` directly. Keeping the get-or-create here means the one
- *  ReadonlyMap→Map cast at the call site is the only place the mutable
- *  view is taken. */
-function getWorkspaceBucket(workspace: Map<string, BindingRef[]>, name: string): BindingRef[] {
-  let bucketArr = workspace.get(name);
-  if (bucketArr === undefined) {
-    bucketArr = [];
-    workspace.set(name, bucketArr);
+/** `using` targets of one file, grouped by the declaration that owns them. */
+interface UsingTargetsByDeclaration {
+  readonly byDeclaration: ReadonlyMap<ScopeId, readonly ExtensionImport[]>;
+  /** Directives at compilation-unit level. */
+  readonly compilationUnit: readonly ExtensionImport[];
+}
+
+/**
+ * Group a file's `using` targets by the declaration that owns them, which is
+ * the level C# name lookup consults them at.
+ *
+ * A directive belongs to the last namespace declaration that starts before it.
+ * For a block namespace, that declaration contains it. A file-scoped
+ * `namespace X;` scope covers only its own line, and the directives after it
+ * still belong to `X`. Directives cannot follow a closed block namespace
+ * (CS1529), so the rule needs no other case. Namespace scopes pair with
+ * `declared` by source order. When the counts disagree, as with an incomplete
+ * line scan, every namespace-level directive goes to the first declared
+ * namespace.
+ */
+function usingTargetsByDeclaration(
+  parsed: ParsedFile,
+  declared: readonly string[],
+  namespaceScopes: readonly Scope[],
+  globals?: readonly CsharpParsedImport[],
+): UsingTargetsByDeclaration {
+  const byDeclaration = new Map<ScopeId, ExtensionImport[]>();
+  const compilationUnit: ExtensionImport[] = [];
+  const imports = globals
+    ? [...parsed.parsedImports.filter((imp) => !imp.global), ...globals]
+    : parsed.parsedImports;
+  for (const imp of imports as readonly CsharpParsedImport[]) {
+    if (imp.kind !== 'namespace' || imp.targetRaw === null) continue;
+    const target = { path: imp.targetRaw, staticClass: imp.importsMembers === true };
+    const at = imp.global ? undefined : imp.atRange;
+    const owner = at ? precedingNamespace(namespaceScopes, at) : -1;
+    const name = owner === -1 ? undefined : declaredNameAt(declared, namespaceScopes.length, owner);
+    if (name === undefined) {
+      compilationUnit.push(target);
+      continue;
+    }
+    const ownerScope = namespaceScopes[owner];
+    if (ownerScope !== undefined) {
+      const ownTargets = byDeclaration.get(ownerScope.id) ?? [];
+      ownTargets.push(target);
+      byDeclaration.set(ownerScope.id, ownTargets);
+    }
   }
-  return bucketArr;
+  return { byDeclaration, compilationUnit };
+}
+
+function precedingNamespace(scopes: readonly Scope[], at: Scope['range']): number {
+  let lo = 0;
+  let hi = scopes.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const scope = scopes[mid];
+    if (scope && comparePositions(at.startLine, at.startCol, scope.range) > 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** The declared namespace name for the `index`-th Namespace scope, or the first
+ *  declared name when scopes and declarations do not pair one-to-one. */
+function declaredNameAt(
+  declared: readonly string[],
+  scopeCount: number,
+  index: number,
+): string | undefined {
+  return declared.length === scopeCount ? declared[index] : declared[0];
+}
+
+/** Sign of position (`line`, `col`) relative to the start of `range`. */
+function comparePositions(line: number, col: number, range: Scope['range']): number {
+  return line !== range.startLine ? line - range.startLine : col - range.startCol;
+}
+
+/** The namespaces enclosing a dotted namespace name, innermost first:
+ *  `A.B.C` → `A.B`, `A`. The global namespace is not included. */
+function enclosingNamespaces(ns: string): string[] {
+  const segments = ns.split('.');
+  const out: string[] = [];
+  for (let i = segments.length - 1; i > 0; i--) out.push(segments.slice(0, i).join('.'));
+  return out;
 }
 
 function isTypeDef(def: SymbolDefinition): boolean {
@@ -777,6 +905,7 @@ function isTypeDef(def: SymbolDefinition): boolean {
     def.type === 'Interface' ||
     def.type === 'Struct' ||
     def.type === 'Record' ||
+    def.type === 'Delegate' ||
     def.type === 'Enum'
   );
 }

@@ -4,7 +4,7 @@
  * One registry-driven script replaces the former per-grammar
  * build-tree-sitter-<name>.cjs files (they were ~95% identical).
  *
- * The grammars (tree-sitter-c/objc/dart/proto/swift/kotlin/zig) are loaded from
+ * The grammars (tree-sitter-c/objc/dart/proto/swift/kotlin/zig/lua) are loaded from
  * `vendor/<name>/` by absolute path at runtime (see
  * src/core/tree-sitter/vendored-grammars.ts) and are NEVER copied into
  * node_modules — an undeclared package under node_modules is "extraneous" to
@@ -34,7 +34,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execSync } = require('child_process');
 
 // Registry. `display`/`ext` drive the human-readable warnings; `required`
 // grammars ignore the opt-out gate. Insertion order == build order (c first).
@@ -47,7 +47,6 @@ const GRAMMARS = {
   kotlin: { required: false, display: 'Kotlin', ext: '.kt/.kts' },
   zig: { required: false, display: 'Zig', ext: '.zig' },
   lua: { required: false, display: 'Lua', ext: '.lua' },
-
 };
 
 const skipOptional = process.env.GITNEXUS_SKIP_OPTIONAL_GRAMMARS === '1';
@@ -85,7 +84,6 @@ function buildGrammar(short) {
     try {
       require.resolve('node-addon-api');
       require.resolve('node-gyp-build');
-      require.resolve('node-gyp/bin/node-gyp.js');
     } catch (resolveErr) {
       console.warn(
         `${tag} Skipping build: hoisted build deps not resolvable (${resolveErr.message}).`,
@@ -97,12 +95,7 @@ function buildGrammar(short) {
     }
 
     console.log(`${tag} No prebuild for this platform — building native binding from source...`);
-    const nodeGyp = require.resolve('node-gyp/bin/node-gyp.js');
-    execFileSync(process.execPath, [nodeGyp, 'rebuild'], {
-      cwd: dir,
-      stdio: 'pipe',
-      timeout: 180000,
-    });
+    execSync('npx node-gyp rebuild', { cwd: dir, stdio: 'pipe', timeout: 180000 });
     console.log(`${tag} Native binding built successfully`);
   } catch (err) {
     console.warn(`${tag} Could not build native binding:`, err.message);

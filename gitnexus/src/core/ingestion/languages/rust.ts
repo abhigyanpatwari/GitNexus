@@ -1,3 +1,4 @@
+import { rustRenameProvider } from './rust/rename.js';
 /**
  * Rust Language Provider
  *
@@ -13,11 +14,11 @@ import type { NodeLabel } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { rustClassConfig } from '../class-extractors/configs/rust.js';
 import { defineLanguage } from '../language-provider.js';
+import { assertCloneable } from '../workers/clone-safety.js';
 import { createLeadingDocDescriptionExtractor, type SyntaxNode } from '../utils/ast-helpers.js';
 import { typeConfig as rustConfig } from '../type-extractors/rust.js';
+import { specializedTraitReceiver } from './rust/receiver-binding.js';
 import { rustExportChecker } from '../export-detection.js';
-import { createImportResolver } from '../import-resolvers/resolver-factory.js';
-import { rustImportConfig } from '../import-resolvers/configs/rust.js';
 import { RUST_QUERIES } from '../tree-sitter-queries.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createFieldExtractor } from '../field-extractors/generic.js';
@@ -28,9 +29,12 @@ import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { rustVariableConfig } from '../variable-extractors/configs/rust.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { rustCallConfig } from '../call-extractors/configs/rust.js';
+import { macroArgumentRange } from './rust/macro-argument-calls.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
+import { extractAxumRoutes } from './rust/axum.js';
 import {
   emitRustScopeCaptures,
+  collectRustCaptureSideChannel,
   rustArityCompatibility,
   rustBindingScopeFor,
   rustImportOwningScope,
@@ -126,6 +130,7 @@ const BUILT_INS: ReadonlySet<string> = new Set([
 ]);
 
 export const rustProvider = defineLanguage({
+  rename: rustRenameProvider,
   id: SupportedLanguages.Rust,
   extensions: ['.rs'],
   entryPointPatterns: [/^(get|post|put|delete)_handler$/i, /^handle_/, /^new$/, /^run$/, /^spawn/],
@@ -163,13 +168,17 @@ export const rustProvider = defineLanguage({
       patterns: ['#[tokio::main]', '#[tokio::test]'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: RUST_QUERIES,
+  treeSitterQueries:
+    RUST_QUERIES +
+    `\n(enum_variant name: (identifier) @name body: (ordered_field_declaration_list)) @definition.constructor\n`,
   typeConfig: rustConfig,
   exportChecker: rustExportChecker,
-  importResolver: createImportResolver(rustImportConfig),
   mroStrategy: 'qualified-syntax',
   callExtractor: createCallExtractor(rustCallConfig),
   fieldExtractor: createFieldExtractor(rustFieldConfig),
+  // Otherwise the container fallback can fold the implementation into
+  // the trait signature when its target is not a plain identifier.
+  resolveContainerTypeOwner: (node) => (specializedTraitReceiver(node) ? false : null),
   methodExtractor: createMethodExtractor({
     ...rustMethodConfig,
     extractFunctionName: rustExtractFunctionName,
@@ -186,7 +195,8 @@ export const rustProvider = defineLanguage({
   builtInNames: BUILT_INS,
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitRustScopeCaptures,
-  cfgVisitor: createRustCfgVisitor(),
+  collectCaptureSideChannel: (filePath) => assertCloneable(collectRustCaptureSideChannel(filePath)),
+  cfgVisitor: createRustCfgVisitor(macroArgumentRange),
   interpretImport: interpretRustImport,
   // `use` is a compile-time path alias, not a statement that runs. Writing one
   // inside a function body — `fn f() { use crate::m::X; }`, which is legal —
@@ -210,4 +220,14 @@ export const rustProvider = defineLanguage({
   importOwningScope: rustImportOwningScope,
   receiverBinding: rustReceiverBinding,
   arityCompatibility: rustArityCompatibility,
+  extractDecoratorRoutes: (tree, filePath, lineOffset) => {
+    return extractAxumRoutes(tree.rootNode).map((route) => ({
+      filePath,
+      routePath: route.routePath,
+      decoratorName: 'route',
+      httpMethod: undefined,
+      lineNumber: route.lineNumber + lineOffset,
+      source: 'rust-axum-route',
+    }));
+  },
 });

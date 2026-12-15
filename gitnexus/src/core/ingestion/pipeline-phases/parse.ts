@@ -18,6 +18,7 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
+import type { MountedRouteCollision } from '../call-processor.js';
 import type { StructureOutput } from './structure.js';
 import type { BindingAccumulator } from '../binding-accumulator.js';
 import type { ParsedFile, SupportedLanguages } from 'gitnexus-shared';
@@ -31,6 +32,7 @@ import type {
 } from '../workers/parse-worker.js';
 import { runChunkedParseAndResolve } from './parse-impl.js';
 import type { MutableSemanticModel } from '../model/index.js';
+import type { FetchWrapperCall } from '../route-extractors/fetch-wrapper.js';
 import type { ModuleConstants } from '../route-extractors/constant-resolver.js';
 
 export interface ParseOutput {
@@ -48,10 +50,12 @@ export interface ParseOutput {
   readonly exportedTypeMap: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly allFetchCalls: readonly ExtractedFetchCall[];
   readonly allFetchWrapperDefs: readonly FetchWrapperDef[];
+  readonly allFetchWrapperCalls: readonly FetchWrapperCall[];
   readonly allExtractedRoutes: readonly ExtractedRoute[];
   readonly allDecoratorRoutes: readonly ExtractedDecoratorRoute[];
   /** Exact admitted declarations that own Route nodes and handler attribution. */
   readonly selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
+  readonly mountedRouteCollisions?: ReadonlyMap<string, MountedRouteCollision>;
   readonly allToolDefs: readonly ExtractedToolDef[];
   readonly allORMQueries: readonly ExtractedORMQuery[];
   /** Route URL → resolved handler symbol UID (Part 2, #2138). Consumed by the
@@ -76,6 +80,7 @@ export interface ParseOutput {
   readonly usedWorkerPool: boolean;
   /** Files actually dispatched to parser workers after parse-cache lookup. */
   readonly reparsedFileCount: number;
+  readonly fileParseContexts: ReadonlyMap<string, string>;
   /**
    * Per-file `ParsedFile` artifacts produced by workers' calls to
    * `extractParsedFile`. Threaded through to `scopeResolutionPhase`
@@ -140,6 +145,7 @@ export const parsePhase: PipelinePhase<ParseOutput> = {
       ctx.onProgress,
       ctx.options,
       resolutionConfigs,
+      ctx.recordSourceHash,
     );
 
     return {

@@ -12,10 +12,10 @@ import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer } from 'node:net';
-import { CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
-import fs from 'node:fs/promises';
+import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { loadFileResultStore, readFileResults } from '../../src/storage/file-result-store.js';
 
 describe('FTS opt-out analysis lifecycle (#3091)', () => {
   let repo: Awaited<ReturnType<typeof setupMiniRepo>>;
@@ -43,10 +43,19 @@ describe('FTS opt-out analysis lifecycle (#3091)', () => {
     const meta = await loadMeta(storagePath);
     const cacheKeys = [...(meta?.cacheKeys ?? [])].sort();
     expect(cacheKeys).not.toEqual([]);
+    const store = await loadFileResultStore(
+      path.join(storagePath, 'parse-cache', 'files'),
+      meta!.parseCacheIdentity!.base,
+    );
+    const records = await readFileResults(store, cacheKeys);
+    expect(records.size).toBe(cacheKeys.length);
     const cache = [];
     for (const key of cacheKeys) {
-      const bytes = await fs.readFile(path.join(storagePath, 'parse-cache', `${key}.v8`));
-      cache.push([key, createHash('sha256').update(bytes).digest('hex')]);
+      const record = records.get(key)!;
+      cache.push([
+        key,
+        createHash('sha256').update(record.facts).update(record.scopes).digest('hex'),
+      ]);
     }
     await adapter.initLbug(lbugPath, { skipFts: true });
     try {
@@ -114,6 +123,57 @@ describe('FTS opt-out analysis lifecycle (#3091)', () => {
       expect(query.error).toBeUndefined();
       expect(query.warning).toContain('FTS disabled for this index');
       expect(query.warning).not.toMatch(/failed to load|indexes missing|reinstall|repair-fts/);
+    } finally {
+      await backend.dispose();
+    }
+  }, 180_000);
+
+  it('reports both search lanes as unavailable when FTS is disabled and the vector fallback is capped', async () => {
+    await runFullAnalysis(repo.dbPath, { ...options, skipFts: true }, callbacks);
+    const { lbugPath } = getStoragePaths(repo.dbPath);
+    const embedding = Array.from({ length: EMBEDDING_DIMS }, (_, i) => (i === 0 ? 1 : 0));
+    await adapter.initLbug(lbugPath, { skipFts: true });
+    try {
+      const [node] = await adapter.executeQuery(
+        "MATCH (n:Function {name: 'createHandler'}) RETURN n.id AS id",
+      );
+      await batchInsertEmbeddings(
+        adapter.executeWithReusedStatement,
+        [0, 1].map((chunkIndex) => ({
+          nodeId: String(node.id),
+          chunkIndex,
+          startLine: 13,
+          endLine: 15,
+          embedding,
+        })),
+      );
+      await adapter.flushWAL();
+    } finally {
+      await adapter.closeLbug();
+    }
+
+    // The legacy rows have no vector index. Bypass model inference only.
+    const embedder = await import('../../src/mcp/core/embedder.js');
+    vi.spyOn(embedder, 'embedQuery').mockResolvedValue(embedding);
+    vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '1');
+    // Unproven local legacy vectors are refused before the exact-scan check;
+    // an HTTP provider (never called: embedQuery is mocked) serves them.
+    vi.stubEnv('GITNEXUS_EMBEDDING_URL', 'http://127.0.0.1:9/v1');
+    vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'fixture-model');
+    vi.stubEnv('GITNEXUS_EMBEDDING_DIMS', String(EMBEDDING_DIMS));
+    const backend = new LocalBackend();
+    try {
+      expect(await backend.init()).toBe(true);
+      const query = await backend.callTool('query', {
+        repo: options.registryName,
+        search_query: 'createHandler',
+      });
+      expect(query.error).toBeUndefined();
+      expect(query.warning).toContain('FTS disabled for this index');
+      expect(query.warning).toContain('Semantic search is unavailable');
+      expect(query.warning).toContain('2 embeddings exceed the exact-scan limit of 1');
+      expect(query.warning).toContain('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT');
+      expect(query.warning).not.toMatch(/keyword search remains? available/);
     } finally {
       await backend.dispose();
     }
@@ -266,7 +326,7 @@ describe('FTS opt-out analysis lifecycle (#3091)', () => {
     const cli = (args: string[]) =>
       promisify(execFile)(process.execPath, [...CLI_SPAWN_PREFIX, ...args], {
         cwd: repo.dbPath,
-        env: { ...process.env, GITNEXUS_MEMORY: 'off' },
+        env: cliAnalysisEnv(),
         timeout: 120_000,
         maxBuffer: 2_000_000,
       });

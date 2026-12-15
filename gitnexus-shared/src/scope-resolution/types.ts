@@ -23,7 +23,7 @@
  */
 
 import type { NodeLabel } from '../graph/types.js';
-import type { SymbolDefinition } from './symbol-definition.js';
+import type { SymbolDefinition, TypeParameter } from './symbol-definition.js';
 // Type-only, so the `reference-site.ts` → `types.ts` import cycle is erased
 // at compile time.
 import type { CallForm } from './reference-site.js';
@@ -108,6 +108,8 @@ export type CaptureMatch = Readonly<Record<string, Capture>>;
  * exports — a provider must never emit it at parse time.
  */
 export type ParsedImport = ParsedImportSyntax & {
+  /** The directive is visible throughout its declaring compilation. */
+  readonly global?: boolean;
   /** Lexical location retained by extraction, independently of execution timing.
    * Absent for legacy or synthesized imports. Binding semantics remain opt-in
    * through FinalizeHooks.importsBindAtLexicalScope. */
@@ -115,6 +117,15 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly atRange?: Range;
   /** Per-import lexical binding override; useful when a provider also has file-wide dependencies. */
   readonly bindsAtLexicalScope?: boolean;
+  /** An export dependency publishes names without importing them locally. */
+  readonly exportsOnly?: boolean;
+  /** Provider-defined module boundary for names published by this import. */
+  readonly restrictedVisibility?: string;
+  /** Ordered namespace filters retained from the source declaration. */
+  readonly nameFilters?: readonly {
+    readonly kind: 'show' | 'hide';
+    readonly names: readonly string[];
+  }[];
 };
 
 type ParsedImportSyntax =
@@ -367,19 +378,16 @@ type ParsedImportSyntax =
    *   - JS `export * from './foo'`   → `{ kind: 'wildcard', targetRaw: './foo' }`
    *   - Rust `pub use foo::*`         → `{ kind: 'wildcard', targetRaw: 'foo' }`
    *
-   * No `typeOnly` here on purpose. The one syntax that would set it,
-   * TypeScript 5.0's `export type * from './m'`, is not parsed by the
-   * vendored tree-sitter-typescript grammar — it yields an `ERROR` node
-   * holding the bare `type` token, so the fact is not readable at the
-   * statement level (see `typescript/import-decomposer.ts`). Add the field
-   * with the grammar that can express it, not before.
    */
   | {
       readonly kind: 'wildcard';
       readonly targetRaw: string;
-      /** See the same field on the `named` variant. Present here although
-       *  `typeOnly` is not: erasure is a syntactic fact this spelling cannot
-       *  express, but POSITION is not — Ruby's `def f; require './m'; end` is
+      /** False when this statement imports names without publishing them from
+       * its file. Absent preserves the historical re-exporting wildcard. */
+      readonly reexportsName?: boolean;
+      /** The wildcard publishes types without creating a runtime dependency. */
+      readonly typeOnly?: boolean;
+      /** See the same field on the `named` variant. Ruby's `def f; require './m'; end` is
        *  a wildcard (everything in the required file becomes visible) and IS
        *  deferred. Python cannot reach it: `from x import *` inside a `def` is
        *  a SyntaxError. Rust's fn-local `use foo::*` is legal but not
@@ -485,6 +493,8 @@ export interface ParsedTypeBinding {
    */
   readonly declaredSpelling?: string;
   readonly source: TypeRef['source'];
+  /** The namespace in which the source expression identifies its inferred type. */
+  readonly lookupPurpose?: LookupPurpose;
 }
 
 /**
@@ -529,13 +539,29 @@ export interface Callsite {
  * bounded-fixpoint linking (RFC §3.2).
  */
 export interface ImportEdge {
+  /** Namespace subset surviving the import path and its collisions. */
+  readonly bindingNamespaces?: readonly string[];
+  /** Namespaces with competing targets still block an enclosing name. */
+  readonly ambiguousNamespaces?: readonly string[];
+  readonly nameFilters?: ParsedImport['nameFilters'];
   readonly atRange?: Range;
   /** How this scope sees the imported name (after alias). */
   readonly localName: string;
   /** Namespace-import alias syntax, retained for providers whose unaliased imports bind a path prefix. */
   readonly explicitAlias?: boolean;
-  /** Exporting file; `null` only when `kind === 'dynamic-unresolved'`. */
+  /**
+   * Exporting file; `null` when the edge names no single file: a
+   * `dynamic-unresolved` import, an import whose target file could not be
+   * found (`resolveImportTarget` returned `null`; the edge is also
+   * `linkStatus: 'unresolved'`), a grouped namespace statement edge
+   * (`groupsFiles`, files from `ImportVisibility.groupTargets`), or the
+   * `via` edge of a grouped wildcard (no `groupsFiles`; its files are
+   * reached through `ImportVisibility.forEachTarget`). An edge whose file was found but whose name did not link
+   * keeps its file.
+   */
   readonly targetFile: string | null;
+  /** The module object a forwarded namespace denotes. The dependency still names targetFile. */
+  readonly namespaceTargetFile?: string;
   /** The name under which the target exports this symbol. */
   readonly targetExportedName: string;
   /** Pre-resolved at finalize: the module scope of the exporting file. */
@@ -586,6 +612,14 @@ export interface ImportEdge {
   readonly runsOnlyWhenCalled?: boolean;
   /** Set to `'unresolved'` when the SCC fixpoint could not link this edge. */
   readonly linkStatus?: 'unresolved';
+  /**
+   * The edge is a module import statement stored once for a list of files
+   * (an import group, see `import-groups.ts`). It names no single file:
+   * `targetFile` is null and `ImportVisibility.groupTargets` returns the
+   * files. Ask `importEdgeNamesFiles` / `importEdgeFiles` rather than testing
+   * `targetFile` directly.
+   */
+  readonly groupsFiles?: true;
 }
 
 // ─── §2.3 BindingRef ────────────────────────────────────────────────────────
@@ -659,6 +693,24 @@ export interface TypeRef {
    * evidence" and decline, never as "not a container".
    */
   readonly declaredSpelling?: string;
+  /**
+   * The binding holds the AWAITED result of the callee `rawName` names
+   * (`final x = await fetch()`), not the callee's return value itself. Set by
+   * the scope extractor from a `@type-binding.awaited` capture; read by the
+   * chain follow, which asks the language what the followed return type
+   * yields under `await` (`ScopeResolver.elementTypeOf`, route `await`) and
+   * clears the flag once that first step has been taken. Absent (never
+   * `false`) for every other binding, so an older ParsedFile reads the same.
+   */
+  readonly awaited?: true;
+  /**
+   * The binding names the class of the RECEIVER a member is called on, not a
+   * fixed class (PEP 673 `-> Self`). `rawName` names the declaring class, the
+   * answer when no receiver is known; a lookup through a subclass receiver
+   * answers that subclass. Set by the scope extractor from a
+   * `@type-binding.receiver-relative` capture. Absent (never `false`) otherwise.
+   */
+  readonly receiverRelative?: true;
   /** Anchor for resolving `rawName` — the scope where the annotation/inference was written. */
   readonly declaredAtScope: ScopeId;
   readonly source:
@@ -674,6 +726,40 @@ export interface TypeRef {
   readonly typeArgs?: readonly TypeRef[];
 }
 
+/**
+ * A declaration that owns a name only over a span of its scope (#4483).
+ *
+ * `Scope.typeBindings` keeps one fact per name, and a parameter annotation
+ * outranks an inferred local, so `func f(_ l: Address) { let l = User(); l.save() }`
+ * typed `l.save()` as `Address.save`. Where the language puts the local in the
+ * parameter's own scope (no body or block scope), the parameter stays the
+ * name's fact in `typeBindings` and each later declaration is kept here instead,
+ * with the span of source in which it owns the name. A declaration the provider
+ * confines to a block that is not a scope (`@type-binding.extent`) is kept here
+ * too, so it never types the name outside its block. A lookup at a position
+ * inside a span reads the takeover's type; anywhere else, and for a lookup with
+ * no position, the scope's fact.
+ */
+export interface TypeBindingTakeover {
+  /** First position at which the declaration owns the name: the end of its own
+   *  declaration (its anchor, which a provider ends where the name becomes
+   *  bound, as a loop header), so its initializer still reads the parameter.
+   *  A span that resumes after a branch joins starts at the end of the
+   *  branch. */
+  readonly from: SourcePosition;
+  /** First position at which it no longer owns the name: the end of the block
+   *  that declares it, which is exclusive (just past the block). Absent when it
+   *  owns the name to the end of the scope. */
+  readonly until?: SourcePosition;
+  /** The declaration's anchor (the `bindingRange` of its fact), kept even when
+   *  `type` is cleared so a later inference can find the declaration again. */
+  readonly declaration: Range;
+  /** The declaration's own type fact. Absent when the declaration is known to
+   *  hold a value whose type could not be established: the name then has no
+   *  fact in this span, rather than the parameter's. */
+  readonly type?: TypeRef;
+}
+
 // ─── §2.2 Scope ─────────────────────────────────────────────────────────────
 
 export interface SourcePosition {
@@ -686,6 +772,8 @@ export type LookupPurpose = 'value' | 'type';
 /** Provider-owned name ownership; a claim does not require an indexed target. */
 export interface NameClaim {
   readonly name: string;
+  /** This lexical binding receives the corresponding invocation argument. */
+  readonly isParameter?: true;
   readonly range: Range;
   readonly kind: 'binding' | 'import' | 'blocked';
   /** Proven compatible declarations may accumulate their import paths. */
@@ -694,11 +782,35 @@ export interface NameClaim {
   readonly hoisted?: boolean;
   readonly purpose?: LookupPurpose | 'both';
   readonly availableFrom?: SourcePosition;
+  /** Where the declaration is visible when evaluation order differs from
+   * source order: alternating start (inclusive) and end (exclusive) positions
+   * in source order; a last start without an end stays open. Takes the place
+   * of `availableFrom` for lookups that carry a position. */
+  readonly availableSpans?: readonly SourcePosition[];
+  /** Evaluation rank among this scope's claims of the name. Two claims that
+   * both carry a rank are ordered by it; every other pair by `range`. */
+  readonly order?: number;
+  /** The declaration can never be what a call expression of this name
+   * invokes: the language resolves callees in a namespace it is not part of.
+   * A lookup made for a callee (`NameLookupOptions.callee`) does not see it. */
+  readonly neverCallee?: boolean;
+  /** Set on a `blocked` claim when two or more bindings of the name compete
+   * and the provider declined to pick a winner. Marks a barrier, not a missing
+   * binding or proof that a target exists: a call it blocks may have had one,
+   * so results it touches are a lower bound. */
+  readonly competing?: boolean;
+  /** With `competing`: the source-side names the competing imports bind, when
+   * they differ from the local spelling (`from m import f as g` binds `g` to
+   * `f`). A dropped call is attributed to these as well as to the local name,
+   * so a query on `f` sees the lost caller. */
+  readonly competingTargets?: readonly string[];
   readonly inactive?: 'blocked' | 'outer' | 'module';
   readonly redirect?: 'module' | 'enclosing-function';
 }
 
 export interface ScopeLookupPolicy {
+  /** False when bare names cannot refer to members of an implicit receiver. */
+  readonly allowImplicitReceiver?: boolean;
   /** All lexical declarations have claims; inferred assignments alone do not declare names. */
   readonly nameClaimsComplete?: boolean;
   /** Reference scopes already identify the evaluating environment; do not infer
@@ -711,12 +823,19 @@ export interface ScopeLookupPolicy {
   readonly skipFromChildren?: boolean;
   /** Child execution is deferred, so source order in parents cannot imply a TDZ. */
   readonly deferParentActivation?: boolean;
+  /** True when this scope owns its receiver as a class-level (static) reference
+   *  to its enclosing class rather than an unbound call-site receiver. */
+  readonly ownsClassStaticReceiver?: boolean;
 }
 
 export interface NameLookupOptions {
   readonly skipEnclosingClasses?: boolean;
   readonly position?: SourcePosition;
+  /** Keep source order across deferred scopes when locating the binding before a write. */
+  readonly preservePosition?: boolean;
   readonly purpose?: LookupPurpose;
+  /** The name is the callee of a call expression written without a receiver. */
+  readonly callee?: boolean;
 }
 
 /**
@@ -726,6 +845,8 @@ export interface NameLookupOptions {
  * — deterministic, stable across reparses of the same source, interned.
  */
 export interface Scope {
+  /** Type parameters introduced by this scope, including computed and unnamed signatures. */
+  readonly typeParameters?: readonly TypeParameter[];
   readonly nameClaims?: readonly NameClaim[];
   readonly lookupPolicy?: ScopeLookupPolicy;
   readonly id: ScopeId;
@@ -747,6 +868,11 @@ export interface Scope {
 
   /** Local type facts visible from this scope (parameter annotations, `self` binding, etc.). */
   readonly typeBindings: ReadonlyMap<string, TypeRef>;
+
+  /** Declarations that own a name only over a span of this scope, ordered by
+   *  `from` (see `TypeBindingTakeover`). Absent when no name in this
+   *  scope has one. Read through `typeBindingAt`, never directly. */
+  readonly typeBindingTakeovers?: ReadonlyMap<string, readonly TypeBindingTakeover[]>;
 
   /** Lexically bound names that may have no definition or type fact of their
    * own (for example, an untyped function parameter). Consumers use this only

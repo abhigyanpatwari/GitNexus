@@ -99,8 +99,11 @@ parameter, source)`. Seed from `source→callee-arg`, propagate via
   before firing — the recurring multi-source bug class. (Bit M3; bit M4 U9.)
 - **Name-based call join.** Match a summary's call-arg edge to a `CALLS` edge by
   CALLEE NAME, not call-site line — line-base parity (CFG 1-based vs reference
-  site) is fragile; the callee identity is exact and context-insensitivity
-  taints the callee's param identically at every call site.
+  site) is fragile, and context-insensitivity taints the callee's param
+  identically at every call site. The name is not an identity: when one caller
+  calls two distinct callees that share a name, the flow reaches both
+  (over-attribution, see below), and a call-arg edge with no callee name
+  matches every outgoing call of its caller.
 - Persisted as `TAINT_PATH` edges (Function→Function), function-level hop chain
   in `reason` via the same codec; confidence < the intra-procedural 1.0.
 
@@ -113,14 +116,32 @@ some FP from merging; the bigger FN sources are unmodeled features (below).
 The largest is **closures/callbacks** (`arr.forEach(() => sink(y))`) — taint
 into a callback is dropped without per-library models (true of CodeQL's JS libs
 too). Also deferred: field/property flows (`obj.x = taint; sink(obj.y)`),
-field-sensitive access paths, guard-style sanitizers, implicit/control-dependence
-flows, promise/async-await threading, and **destructured/rest params before a
-tainted simple param** (the summary port index is the binding ordinal, not the
-formal arg position — needs a formal-param index threaded from the worker
+field-sensitive access paths, guard-style sanitizers beyond the barrier guards
+below, implicit/control-dependence flows, promise/async-await threading, and
+**destructured/rest params before a tainted simple param** (the summary port
+index is the binding ordinal, not the formal arg position — needs a
+formal-param index threaded from the worker
 `BindingEntry`). The interprocedural join is also context-insensitive: when one
 caller invokes two distinct **same-named callees**, a flow into one
 over-attributes to both (sound — over-report, never a missed flow). Absence of a
 finding is NOT proof of safety.
+
+**Barrier guards:** a command- or SQL-injection finding is suppressed when the
+sink sits on the validated branch of a simple validator call
+(`if (!isValidHostName(x)) return; exec(x)`; no `||`/`&&`/`??`) whose first
+argument is the sink's value (`x`, or one property such as `req.body`), and that
+value is neither reassigned nor passed through another call before the sink.
+The callee must be named `isValid*`/`validate*`/`validX` and resolve to one repo
+function (same file, or a unique named, aliased or namespace import) whose whole
+body is `return /^[…]+(?![\s\S])/i.test(param0)` (`$` does not count), with a
+class inside the sink kind's safe set: `[A-Za-z0-9._-]` for commands, digits
+for SQL. Name-only, unresolved, external, async, method and member-receiver
+validators never suppress, nor do shadowed ones (a same-named param, local,
+catch or nested function in the caller or an enclosing function). If an
+expected finding is missing, find the guard before calling the code safe: each
+suppression leaves a `SANITIZES` edge (cypher) from the guard's block to the
+sink's. A guard covers only its sink kind, and no finding is still not proof of
+safety. Code: `taint/barrier-guards.ts`, `taint/barrier-alphabet.ts`.
 
 ## GitNexus-specific gotchas
 
@@ -141,10 +162,12 @@ finding is NOT proof of safety.
   `taint/path-codec.ts`. Two hand-rolled copies of a wire format drift — never
   fork it. New metadata extends the format WITHIN the version when writer +
   reader ship together.
-- **Cache versioning.** A worker-harvest shape change bumps the parse-cache pdg
-  NAMESPACE (`pdg:N`), NOT `SCHEMA_BUMP` (which cold-invalidates every user).
-  Persisted-graph/config changes ride `RepoMeta.pdg`'s key-union mismatch →
-  full writeback. Model content rides `taintModelVersion`.
+- **Cache compatibility.** Worker-harvest changes invalidate automatically
+  through the PDG artifact identity. Keep extraction-only dependencies in the
+  PDG ownership boundary and verify that ordinary parse keys remain stable.
+  Shared parser changes belong to the base identity. Persisted-graph/config
+  changes ride `RepoMeta.pdg`'s key-union mismatch → full writeback.
+  Model content rides `taintModelVersion`.
 
 ## Adding a source / sink / sanitizer
 

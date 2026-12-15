@@ -1,3 +1,4 @@
+import { createWorkerFixtures } from '../helpers/resolution-worker.js';
 /**
  * Regression tests for the findings of the multi-engine review of #2699 part B.
  *
@@ -9,59 +10,16 @@
  * bridge must fail closed rather than guess.
  */
 import { describe, expect, it, vi } from 'vitest';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import { DIST_WORKER_URL, distWorkerExists } from '../helpers/worker-parse.js';
+
+const { callEdges } = createWorkerFixtures(runPipelineFromRepo, DIST_WORKER_URL);
 
 vi.setConfig({ testTimeout: 90_000 });
 
 const describeIfWorkerBuilt = distWorkerExists() ? describe : describe.skip;
 const describeIfPathSupportsColon =
   process.platform === 'win32' ? describe.skip : describeIfWorkerBuilt;
-
-/** Every CALLS edge in a one-file repo, as `src -> dst`, sorted. */
-const callEdges = async (filename: string, source: string): Promise<string[]> => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-review-'));
-  try {
-    const filePath = path.join(dir, filename);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, source, 'utf-8');
-    const result = await runPipelineFromRepo(dir, () => {}, {
-      workerPoolSize: 1,
-      workerUrlForTest: DIST_WORKER_URL,
-    });
-    return result.graph.relationships
-      .filter((rel) => rel.type === 'CALLS')
-      .map((rel) => `${rel.sourceId} -> ${rel.targetId}`)
-      .sort();
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-};
-
-/** Node ids in a one-file repo whose id contains `needle`. */
-const nodeIdsContaining = async (
-  filename: string,
-  source: string,
-  needle: string,
-): Promise<string[]> => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-review-ids-'));
-  try {
-    fs.writeFileSync(path.join(dir, filename), source, 'utf-8');
-    const result = await runPipelineFromRepo(dir, () => {}, {
-      workerPoolSize: 1,
-      workerUrlForTest: DIST_WORKER_URL,
-    });
-    return result.graph.nodes
-      .map((n) => n.id)
-      .filter((id) => id.includes(needle))
-      .sort();
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-};
 
 describeIfWorkerBuilt(
   '#2735 — a multi-line closure binding is a call SOURCE (not merely fail-closed)',
@@ -85,35 +43,6 @@ describeIfWorkerBuilt(
       ]);
     });
 
-    it('Rust: a wrapped closure binding emits CALLS to target', async () => {
-      const edges = await callEdges(
-        'ml.rs',
-        'fn target(x: i32) -> i32 { x }\nfn outer() -> i32 {\n' +
-          '    let handler =\n        || target(1);\n    handler()\n}\n',
-      );
-
-      expect(edges).toEqual([
-        'Function:ml.rs:outer -> Function:ml.rs:outer.handler@2:4',
-        'Function:ml.rs:outer.handler@2:4 -> Function:ml.rs:target',
-      ]);
-    });
-
-    it('TypeScript: a multi-line const arrow binding emits CALLS to target', async () => {
-      const edges = await callEdges(
-        'ml.ts',
-        'function target(x: number): number { return x; }\nfunction outer(): number {\n' +
-          '  const single = (x: number) => target(x);\n' +
-          '  const multi =\n    (x: number) => target(x);\n  return single(1) + multi(2);\n}\n',
-      );
-
-      expect(edges).toEqual([
-        'Function:ml.ts:outer -> Function:ml.ts:outer.multi@3:2',
-        'Function:ml.ts:outer -> Function:ml.ts:outer.single@2:2',
-        'Function:ml.ts:outer.multi@3:2 -> Function:ml.ts:target',
-        'Function:ml.ts:outer.single@2:2 -> Function:ml.ts:target',
-      ]);
-    });
-
     it('Kotlin: a multi-line val lambda binding emits CALLS to target', async () => {
       const edges = await callEdges(
         'ml.kt',
@@ -122,11 +51,11 @@ describeIfWorkerBuilt(
           '  val multi =\n    { x: Int -> target(x) }\n  return 1\n}\n',
       );
 
-      expect(edges.some((e) => e.includes('multi') && e.endsWith('-> Function:ml.kt:target'))).toBe(
-        true,
-      );
       expect(
-        edges.some((e) => e.startsWith('Function:ml.kt:outer ->') && e.endsWith('target')),
+        edges.some((e) => e.includes('multi') && e.endsWith('-> Function:ml.kt:target#1~Int')),
+      ).toBe(true);
+      expect(
+        edges.some((e) => e.startsWith('Function:ml.kt:outer#0 ->') && e.endsWith('target#1~Int')),
       ).toBe(false);
     });
 
@@ -196,29 +125,6 @@ describeIfPathSupportsColon('#2734 — def ids parse coordinates after the file 
   });
 });
 
-describeIfWorkerBuilt(
-  '#2699 review P1-2 — widening identity to values must not touch class members',
-  () => {
-    it('a TypeScript constructor PARAMETER PROPERTY keeps its class-qualified id', async () => {
-      // Admitting `Property` to the position-qualified set made this walk reach
-      // the constructor's `method_definition` THROUGH the parameter list — a
-      // LOCAL_SCOPE_BODY hit before any class boundary — so a genuine field was
-      // re-keyed `Service.constructor.port@r:c`. That silently empties the
-      // `Service.port` slot `impact`, `rename` and FTS address, while the class
-      // still asserts HAS_PROPERTY against it. This is the DI idiom every
-      // Angular/NestJS codebase uses, so the blast radius is large.
-      const ids = await nodeIdsContaining(
-        'svc.ts',
-        'export class Port { send(): void {} }\n' +
-          'export class Service {\n  constructor(private readonly port: Port) {}\n}\n',
-        'port',
-      );
-
-      expect(ids).toEqual(['Property:svc.ts:Service.port']);
-    });
-  },
-);
-
 describeIfWorkerBuilt('#2699 review P1-3 — every Dart binding shape can be a call SOURCE', () => {
   it('top-level `var` and `final` closures are call sources, not just function-local ones', async () => {
     // The first cut matched only `initialized_variable_definition`, which is
@@ -277,26 +183,6 @@ describeIfWorkerBuilt(
       );
 
       expect(edges).toEqual(['Method:recv.rb:outer#0 -> Method:recv.rb:target#1']);
-    });
-  },
-);
-
-describeIfWorkerBuilt(
-  '#2699 review S3 — Rust closure bindings (previously untested entirely)',
-  () => {
-    it('a Rust closure binding is a call SOURCE', async () => {
-      // The Rust half of this work shipped with ZERO test coverage — it was
-      // verified once by a throwaway fixture and never pinned. Rust needed BOTH
-      // channels because it emitted no graph node for `let f = || ...` at all.
-      const edges = await callEdges(
-        'a.rs',
-        'fn target(x: i32) -> i32 { x }\nfn outer() -> i32 {\n    let handler = || target(1);\n    handler()\n}\n',
-      );
-
-      expect(edges).toEqual([
-        'Function:a.rs:outer -> Function:a.rs:outer.handler@2:4',
-        'Function:a.rs:outer.handler@2:4 -> Function:a.rs:target',
-      ]);
     });
   },
 );

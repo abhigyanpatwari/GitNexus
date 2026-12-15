@@ -5,6 +5,9 @@ import { formatPathForTerminal } from './format-path.js';
 type DetectChangesSummary = {
   changed_files?: number;
   changed_count?: number;
+  documentation_sections?: number;
+  documentation_basis?: 'indexed_headings';
+  incompatible_call_count?: number;
   affected_count?: number;
   risk_level?: string;
   message?: string;
@@ -33,8 +36,19 @@ type DetectChangesResult = {
   summary?: DetectChangesSummary;
   changed_symbols?: ChangedSymbol[];
   affected_processes?: AffectedProcess[];
+  affected_route_consumers?: import('../mcp/local/changed-route-consumers.js').ChangedRouteConsumer[];
   unmapped_files?: string[];
+  omitted_untracked_sources?: string[];
+  omitted_untracked_sources_count?: number;
+  untracked_probe_failed?: boolean;
+  incompatible_calls?: import('../core/ingestion/call-compatibility.js').BrokenKeywordCall[];
+  incompatible_call_skips?: { filePath?: string; reason: string }[];
 };
+
+function routeConsumerSymbols(changed: string, handler: string) {
+  const symbols = handler && handler !== changed ? [changed, handler] : [changed];
+  return symbols.map(formatPathForTerminal).join(' → ');
+}
 
 export function formatDetectChangesResult(result: unknown): string {
   const payload = (result ?? {}) as DetectChangesResult;
@@ -48,7 +62,28 @@ export function formatDetectChangesResult(result: unknown): string {
   // LISTING (never the counts), so a short list is not proof of a short diff.
   // Both lead the output — a caveat printed after the summary is read too late.
   const notes: string[] = [];
-  if (payload.partial) notes.push(t('tool.detectChanges.partial'));
+  if (payload.partial)
+    notes.push(
+      t(
+        payload.incompatible_call_skips?.length
+          ? 'tool.detectChanges.partialCheck'
+          : 'tool.detectChanges.partial',
+      ),
+    );
+  if (payload.incompatible_call_skips?.length) {
+    const skipped = payload.incompatible_call_skips;
+    const examples = skipped
+      .slice(0, 5)
+      .map(({ filePath, reason }) =>
+        filePath
+          ? `${formatPathForTerminal(filePath)} (${formatPathForTerminal(reason)})`
+          : formatPathForTerminal(reason),
+      );
+    if (skipped.length > examples.length) examples.push('…');
+    notes.push(t('tool.detectChanges.keywordCoverage', { examples: examples.join(', ') }));
+  }
+  if (summary.documentation_basis === 'indexed_headings')
+    notes.push(t('tool.detectChanges.indexedHeadings'));
   if (payload.unmapped_files?.length) {
     notes.push(
       t('tool.detectChanges.unmappedSource', {
@@ -56,6 +91,35 @@ export function formatDetectChangesResult(result: unknown): string {
       }),
     );
   }
+  // Scope `all` is tracked-vs-HEAD. Name untracked indexed sources outside that
+  // diff whether tracked changes exist or not; cap the preview at 10 while
+  // computing overflow against `omitted_untracked_sources_count`.
+  if (payload.omitted_untracked_sources?.length) {
+    const listed = payload.omitted_untracked_sources.slice(0, 10);
+    const files = listed.map(formatPathForTerminal).join(', ');
+    const total = Math.max(
+      payload.omitted_untracked_sources.length,
+      payload.omitted_untracked_sources_count ?? 0,
+    );
+    const overflow = total - listed.length;
+    const hasTrackedChanges =
+      (summary.changed_files ?? 0) > 0 ||
+      (summary.changed_count ?? 0) > 0 ||
+      (payload.incompatible_calls?.length ?? 0) > 0;
+    notes.push(
+      t(
+        hasTrackedChanges
+          ? 'tool.detectChanges.omittedUntrackedScope'
+          : 'tool.detectChanges.omittedUntracked',
+        {
+          files: overflow > 0 ? `${files}, … (+${overflow})` : files,
+        },
+      ),
+    );
+  }
+  // Independent of `summary.message`: that text describes the tracked diff and
+  // must not hide that the untracked probe failed.
+  if (payload.untracked_probe_failed) notes.push(t('tool.detectChanges.untrackedProbeFailed'));
   // The plain truncation note reassures that the counts are whole. That is only
   // true when the run did NOT also degrade — `changed_count` sums the batches
   // that succeeded — so the two flags together get a different sentence.
@@ -64,7 +128,9 @@ export function formatDetectChangesResult(result: unknown): string {
       t(payload.partial ? 'tool.detectChanges.truncatedDegraded' : 'tool.detectChanges.truncated'),
     );
 
-  if ((summary.changed_count ?? 0) === 0) {
+  if ((summary.changed_count ?? 0) === 0 && !payload.incompatible_calls?.length) {
+    if (summary.documentation_sections)
+      notes.push(t('tool.detectChanges.docSections', { count: summary.documentation_sections }));
     // Parse-fail payloads set `partial` and an honest `message` (#2915/#3131).
     // Production *clean* trees also set English `message: 'No changes detected.'`
     // — that must go through `t('tool.detectChanges.noChanges')` or zh-CN never
@@ -79,6 +145,7 @@ export function formatDetectChangesResult(result: unknown): string {
     // Confirmed no-overlap: files parsed, mapping succeeded, zero symbols.
     // `queryDegraded` is `partial: true` with the same counts and no message —
     // do not call that a confirmed mapping (#3131 honesty).
+    if (summary.documentation_sections) return notes.join('\n');
     if (!payload.partial && (summary.changed_files ?? 0) > 0) {
       return [
         ...notes,
@@ -88,6 +155,8 @@ export function formatDetectChangesResult(result: unknown): string {
     if (payload.partial) {
       return notes.join('\n');
     }
+    // Omission note already explains the tracked-clean / untracked-outside case.
+    if (payload.omitted_untracked_sources?.length) return notes.join('\n');
     return [...notes, t('tool.detectChanges.noChanges')].join('\n');
   }
 
@@ -99,6 +168,8 @@ export function formatDetectChangesResult(result: unknown): string {
       symbols: summary.changed_count ?? 0,
     }),
   );
+  if (summary.documentation_sections)
+    lines.push(t('tool.detectChanges.docSections', { count: summary.documentation_sections }));
   lines.push(t('tool.detectChanges.affectedProcesses', { count: summary.affected_count ?? 0 }));
   lines.push(
     t('tool.detectChanges.riskLevel', {
@@ -106,6 +177,47 @@ export function formatDetectChangesResult(result: unknown): string {
     }),
   );
   lines.push('');
+
+  if (payload.incompatible_calls?.length) {
+    lines.push(t('tool.detectChanges.incompatibleCalls'));
+    const shown = payload.incompatible_calls.slice(0, 15);
+    for (const call of shown) {
+      lines.push(
+        t('tool.detectChanges.removedKeyword', {
+          file: formatPathForTerminal(call.filePath),
+          line: call.line,
+          keyword: (call.keywords ?? [call.keyword]).join(', '),
+          name: call.name,
+        }),
+      );
+    }
+    const total = summary.incompatible_call_count ?? payload.incompatible_calls.length;
+    if (total > shown.length)
+      lines.push(t('tool.detectChanges.overflowMore', { count: total - shown.length }));
+    lines.push('');
+  }
+
+  if (payload.affected_route_consumers?.length) {
+    lines.push(t('tool.detectChanges.routeConsumers'));
+    const shown = payload.affected_route_consumers.slice(0, 15);
+    for (const item of shown) {
+      const files = [item.file, ...item.callers.slice(0, 15)].map(formatPathForTerminal);
+      const symbols = routeConsumerSymbols(item.changedSymbol, item.handler);
+      lines.push(
+        `  ${symbols} → ${item.method ?? '*'} ${formatPathForTerminal(item.route)} → ${files[0]}`,
+      );
+      for (const caller of files.slice(1)) lines.push(`    ← ${caller}`);
+      if (item.callers.length > 15)
+        lines.push(t('tool.detectChanges.overflowMore', { count: item.callers.length - 15 }));
+    }
+    if (shown.length < payload.affected_route_consumers.length)
+      lines.push(
+        t('tool.detectChanges.overflowMore', {
+          count: payload.affected_route_consumers.length - shown.length,
+        }),
+      );
+    lines.push('');
+  }
 
   const changed = Array.isArray(payload.changed_symbols) ? payload.changed_symbols : [];
   if (changed.length > 0) {

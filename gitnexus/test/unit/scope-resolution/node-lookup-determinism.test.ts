@@ -15,6 +15,77 @@ import type { ParseWorkerResult } from '../../../src/core/ingestion/workers/pars
 
 const FILE = 'src/service.ts';
 
+describe('graph identifier disambiguator parsing', () => {
+  it('admits explicitly selected declaration labels without widening default edge lookup', () => {
+    const graph = createKnowledgeGraph();
+    const id = `Namespace:${FILE}:Program.Section`;
+    graph.addNode({
+      id,
+      label: 'Namespace',
+      properties: { name: 'Section', filePath: FILE, startLine: 3 },
+    });
+    const key = qualifiedKey(FILE, 'Namespace', 'Program.Section');
+    expect(buildGraphNodeLookup(graph).has(key)).toBe(false);
+    const selected = buildGraphNodeLookup(graph, new Set(['Namespace']));
+    expect(selected.get(key)).toBe(id);
+    expect(
+      resolveDefGraphId(FILE, { type: 'Namespace', qualifiedName: 'Program.Section' }, selected),
+    ).toBe(id);
+  });
+
+  it.each([
+    ['model.rs', 'Function', 'r#target', 'r#target'],
+    ['model.ts', 'Method', 'Owner.#target#0', 'Owner.#target'],
+    ['model.ts', 'Method', 'Owner.target#2', 'Owner.target'],
+  ] as const)('preserves written name hashes in %s %s %s', (filePath, label, suffix, qualified) => {
+    const graph = createKnowledgeGraph();
+    const id = `${label}:${filePath}:${suffix}`;
+    graph.addNode({ id, label, properties: { name: qualified, filePath, startLine: 0 } });
+    expect(buildGraphNodeLookup(graph).get(qualifiedKey(filePath, label, qualified))).toBe(id);
+  });
+});
+
+describe('ambiguous parameter shapes without a source position', () => {
+  it.each(['Method', 'Function'] as const)(
+    'refuses the weaker type key for %s overloads',
+    (type) => {
+      const file = 'overloads.cpp';
+      const name = type === 'Method' ? 'Owner.choose' : 'choose';
+      const classes = [
+        { base: 'T', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 },
+      ] as const;
+      const graph = createKnowledgeGraph();
+      for (const [index, suffix] of ['first', 'second'].entries()) {
+        graph.addNode({
+          id: `${type}:${file}:${name}#1~${suffix}`,
+          label: type,
+          properties: {
+            filePath: file,
+            name: 'choose',
+            startLine: index,
+            parameterTypes: ['T'],
+            parameterTypeClasses: classes,
+          },
+        });
+      }
+      const lookup = buildGraphNodeLookup(graph);
+      expect(lookup.get(qualifiedKey(file, type, name + '~T'))).toBeTruthy();
+      expect(
+        resolveDefGraphId(
+          file,
+          {
+            type,
+            qualifiedName: name,
+            parameterTypes: ['T'],
+            parameterTypeClasses: classes,
+          },
+          lookup,
+        ),
+      ).toBeUndefined();
+    },
+  );
+});
+
 interface Candidate {
   id: string;
   label?: NodeLabel;
@@ -240,6 +311,24 @@ describe('resolveDefGraphId memo', () => {
   afterEach(() => {
     if (previousMemoEnv === undefined) delete process.env[MEMO_ENV];
     else process.env[MEMO_ENV] = previousMemoEnv;
+  });
+
+  it('keeps overloads with the same parameter types and different reference shapes distinct', () => {
+    const filePath = 'overloads.hpp';
+    const def = { type: 'Function', qualifiedName: 'pick', parameterTypes: ['T'] } as const;
+    const lvalue = { base: 'T', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 } as const;
+    const rvalue = { ...lvalue, indirection: 'rvalue-ref' } as const;
+    const lookup = new Map([
+      [qualifiedKey(filePath, 'Function', 'pick~shape:T:none:lvalue-ref:0'), 'lvalue-overload'],
+      [qualifiedKey(filePath, 'Function', 'pick~shape:T:none:rvalue-ref:0'), 'rvalue-overload'],
+    ]);
+
+    expect(resolveDefGraphId(filePath, { ...def, parameterTypeClasses: [lvalue] }, lookup)).toBe(
+      'lvalue-overload',
+    );
+    expect(resolveDefGraphId(filePath, { ...def, parameterTypeClasses: [rvalue] }, lookup)).toBe(
+      'rvalue-overload',
+    );
   });
 
   it('returns the same id on a repeated lookup and does not leak across rebuilt lookups', () => {

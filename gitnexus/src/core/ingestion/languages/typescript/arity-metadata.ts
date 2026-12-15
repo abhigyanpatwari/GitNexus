@@ -51,27 +51,51 @@
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
+import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
   readonly requiredParameterCount: number | undefined;
   readonly parameterTypes: readonly string[] | undefined;
+  readonly declaredParameterTypes?: readonly string[];
 }
 
-export function computeTsArityMetadata(fnNode: SyntaxNode): TsArityMetadata {
+function overloadParameterType(parameter: ParameterInfo): string {
+  if (parameter.rawType != null) return parameter.rawType;
+  // An unannotated identifier is implicit any. A binding pattern constrains the
+  // argument's shape, and a rest parameter represents a sequence of arguments.
+  if (parameter.isVariadic || parameter.name.startsWith('{') || parameter.name.startsWith('['))
+    return '';
+  return 'any';
+}
+
+export function computeTsArityMetadata(
+  fnNode: SyntaxNode,
+  isOverloadSignature = false,
+): TsArityMetadata {
   const params = typescriptMethodConfig.extractParameters?.(fnNode) ?? [];
 
   let hasRest = false;
   let optionalCount = 0;
-  const types: string[] = [];
+  let needsWrittenTypes = false;
+  const sharedTypes = declarationParameterTypes(params);
+  let normalized: string[] | undefined;
+  let index = 0;
   for (const p of params) {
     if (p.isVariadic) hasRest = true;
     else if (p.isOptional) optionalCount++;
-    const t = p.type !== null && p.type !== undefined ? stripGenericsAndArraySuffix(p.type) : '';
-    types.push(t);
+    const t = stripGenericsAndArraySuffix(p.type ?? '');
+    if (isOverloadSignature && overloadParameterType(p) !== t) needsWrittenTypes = true;
+    if (t !== sharedTypes[index]) {
+      normalized ??= sharedTypes.slice();
+      normalized[index] = t;
+    }
+    index++;
   }
-  if (hasRest) types.push('params');
+  const types = normalized ?? sharedTypes;
+  const markedTypes = hasRest ? [...types, 'params'] : types;
 
   const total = params.length;
   const parameterCount = hasRest ? undefined : total;
@@ -82,12 +106,15 @@ export function computeTsArityMetadata(fnNode: SyntaxNode): TsArityMetadata {
   // registry without aiding narrowing — callers treat absence as
   // "types unknown".
   const hasAnyType = types.some((t) => t !== '' && t !== 'params');
-  const parameterTypes = hasAnyType || hasRest ? (types.length > 0 ? types : undefined) : undefined;
+  const parameterTypes = hasAnyType || hasRest ? markedTypes : undefined;
 
   return {
     parameterCount,
     requiredParameterCount,
     parameterTypes,
+    ...(isOverloadSignature && (needsWrittenTypes || hasRest)
+      ? { declaredParameterTypes: params.map(overloadParameterType) }
+      : {}),
   };
 }
 

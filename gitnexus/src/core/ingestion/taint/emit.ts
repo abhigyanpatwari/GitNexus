@@ -64,6 +64,7 @@
  */
 
 import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
+import { createFunctionRefinement, type RefinementSolver } from './guard-refinement.js';
 import type { KnowledgeGraph } from '../../graph/types.js';
 import { generateId } from '../../../lib/utils.js';
 import {
@@ -80,6 +81,13 @@ import {
 import type { BindingEntry, FunctionCfg } from '../cfg/types.js';
 import { hasTaintSafeSites } from './site-safety.js';
 import { buildTaintImportIndex, matchFunctionSites } from './match.js';
+import {
+  resolveBarrierExclusions,
+  resolveVisibleValidators,
+  type BarrierImportResolver,
+  type BarrierValidator,
+  type ProtoGuardRef,
+} from './barrier-guards.js';
 import {
   computeTaintFlows,
   DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
@@ -154,6 +162,7 @@ const pushExample = (list: string[], anchor: string): void => {
  * re-validated (`hasTaintSafeSites`). Never throws on well-formed input;
  * the caller's per-file try isolates the rest.
  */
+
 export function emitFileTaint(
   graph: KnowledgeGraph,
   cfgs: readonly FunctionCfg[],
@@ -166,6 +175,20 @@ export function emitFileTaint(
   // functions request it, hitting the cache the call-summary harvest warmed.
   solve: ReachingDefsSolver = computeReachingDefs,
   parsed?: ParsedFile,
+  refine: RefinementSolver = createFunctionRefinement,
+  /**
+   * Repo-wide proto-reject helpers (name + defining file). Scoped per file via
+   * {@link resolveBarrierExclusions}: local CFGs always apply; cross-file refs
+   * apply only when this file imports that module (named/alias/namespace).
+   */
+  repoProtoGuards?: readonly ProtoGuardRef[],
+  /** This file's imports → workspace files, from the owning provider. */
+  resolveImport?: BarrierImportResolver,
+  /**
+   * Repo-wide validators with harvested alphabets. Scoped per file via
+   * {@link resolveVisibleValidators} (same-file + uniquely imported).
+   */
+  repoValidators?: readonly BarrierValidator[],
 ): TaintEmitResult {
   const result: TaintEmitResult = {
     functionsAnalyzed: 0,
@@ -186,6 +209,16 @@ export function emitFileTaint(
     limits?.maxFindingsPerFunction ?? DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION;
   const maxHops = limits?.maxHops ?? DEFAULT_PDG_MAX_TAINT_HOPS;
   const maxFacts = limits?.maxFacts ?? DEFAULT_PDG_MAX_REACHING_DEF_FACTS_PER_FUNCTION;
+  // Proto-reject helpers (even if named isValid*) must not KIND_ORDER-suppress.
+  const excluded = resolveBarrierExclusions(cfgs, parsedImports, repoProtoGuards, resolveImport);
+  const validators = resolveVisibleValidators(cfgs, parsedImports, repoValidators, resolveImport);
+  const barrierOptions =
+    excluded.size > 0 || validators.length > 0
+      ? {
+          ...(excluded.size > 0 ? { excludeBarrierCallees: excluded } : {}),
+          ...(validators.length > 0 ? { validators } : {}),
+        }
+      : undefined;
 
   // Defensive cross-CFG id guard: finding identity is unique WITHIN a
   // function by construction (the propagation engine dedups), so a repeat can
@@ -215,7 +248,14 @@ export function emitFileTaint(
     }
 
     const defUse = solve(cfg, { maxFacts });
-    const flows = computeTaintFlows(cfg, defUse, matches, { maxFindingsPerFunction, maxHops });
+    const flows = computeTaintFlows(
+      cfg,
+      defUse,
+      matches,
+      { maxFindingsPerFunction, maxHops },
+      refine(cfg),
+      barrierOptions,
+    );
     if (flows.status === 'coverage-gap') {
       // R4: skipped entirely, counted by reason; aggregate-warned by the
       // caller (the RD layer already per-function-warned this solver status).

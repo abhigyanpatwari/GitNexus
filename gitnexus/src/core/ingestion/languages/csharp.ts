@@ -6,14 +6,18 @@
  * Interface names follow the I-prefix convention (e.g., IDisposable).
  */
 
+import { CSHARP_INVOCABLE_FIELD_QUERIES, skipEventHandlerDefinition } from './csharp/query.js';
 import { SupportedLanguages } from 'gitnexus-shared';
-import { createClassExtractor } from '../class-extractors/generic.js';
+import { collectExtensionFacts } from './csharp/extension-facts.js';
+import { csharpTupleOverride } from './csharp/tuple-overrides.js';
+import { withCsharpConstructorIds } from './csharp/constructor-signatures.js';
+import { csharpRenameProvider } from './csharp/rename.js';
+import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
 import { csharpClassConfig } from '../class-extractors/configs/csharp.js';
 import { defineLanguage } from '../language-provider.js';
 import { typeConfig as csharpConfig } from '../type-extractors/csharp.js';
 import { csharpExportChecker } from '../export-detection.js';
-import { createImportResolver } from '../import-resolvers/resolver-factory.js';
-import { csharpImportConfig } from '../import-resolvers/configs/csharp.js';
+import { recoverNativeTypeParameters } from './csharp/generic-parameter-recovery.js';
 import { CSHARP_QUERIES } from '../tree-sitter-queries.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
@@ -25,6 +29,7 @@ import { createMethodExtractor } from '../method-extractors/generic.js';
 import { csharpMethodConfig } from '../method-extractors/configs/csharp.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { csharpVariableConfig } from '../variable-extractors/configs/csharp.js';
+import { collectCsharpIndexerBases } from './csharp/indexer-bases.js';
 import { createCsharpCfgVisitor } from '../cfg/visitors/csharp.js';
 import {
   emitCsharpScopeCaptures,
@@ -133,9 +138,45 @@ const BUILT_INS: ReadonlySet<string> = new Set([
   'ThrowIfNull',
 ]);
 
+/**
+ * Program-boundary names for `LanguageProvider.externalReceiverNames`, read
+ * against a dropped receiver's base (`System.Console.WriteLine(...)`) and
+ * against the type a receiver chain ends at (`this.data.Keys` with
+ * `Dictionary<string, User> data`). Kept out of `BUILT_INS`, which also
+ * filters callee names.
+ *
+ * `System` is the BCL's root namespace. These two-argument collection types
+ * retain their outer name at capture rather than reducing to one element type,
+ * so they reach a receiver position spelled as themselves. `string`
+ * is a keyword alias of `System.String` and cannot be declared by a program.
+ * A program type or binding by any of these names still wins.
+ */
+const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
+  'System',
+  'Dictionary',
+  'SortedDictionary',
+  'SortedList',
+  'ConcurrentDictionary',
+  'ReadOnlyDictionary',
+  'IDictionary',
+  'IReadOnlyDictionary',
+  'string',
+]);
+
+const csharpClassIdentity = createCollisionQualifiedClassExtractor(csharpClassConfig);
+
 export const csharpProvider = defineLanguage({
+  overrideSignature: csharpTupleOverride,
+  rename: csharpRenameProvider,
   id: SupportedLanguages.CSharp,
   extensions: ['.cs'],
+  // Same-namespace types are visible without a `using`, so no IMPORTS edge
+  // leads the incremental importer walk to a caller whose binding changes
+  // when a namespace sibling is added, renamed or deleted. A namespace spans
+  // directories and a deleted file has no source to name its namespace, so
+  // the group is the whole language; members are rewritten only when their
+  // graph rows change (incremental/file-row-digests.ts).
+  incrementalResolutionGroup: () => 'workspace',
   entryPointPatterns: [
     /^(Get|Post|Put|Delete|Patch)/,
     /Action$/,
@@ -185,25 +226,35 @@ export const csharpProvider = defineLanguage({
       patterns: ['DbContext', 'DbSet<', 'OnModelCreating'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: CSHARP_QUERIES,
+  treeSitterQueries: CSHARP_QUERIES + CSHARP_INVOCABLE_FIELD_QUERIES,
+  shouldSkipDefinitionCapture: skipEventHandlerDefinition,
   typeConfig: csharpConfig,
   exportChecker: csharpExportChecker,
-  importResolver: createImportResolver(csharpImportConfig),
   mroStrategy: 'implements-split',
   callExtractor: createCallExtractor(csharpCallConfig),
   fieldExtractor: createFieldExtractor(csharpFieldConfig),
-  methodExtractor: createMethodExtractor(csharpMethodConfig),
+  methodExtractor: withCsharpConstructorIds(createMethodExtractor(csharpMethodConfig)),
   variableExtractor: createVariableExtractor(csharpVariableConfig),
-  classExtractor: createClassExtractor(csharpClassConfig),
+  classExtractor: csharpClassIdentity.classExtractor,
+  resolveContainerTypeOwner: csharpClassIdentity.resolveContainerTypeOwner,
   // ── XML doc comments (`///`) → description (issue #2270) ──
   descriptionExtractor: createLeadingDocDescriptionExtractor(),
   builtInNames: BUILT_INS,
+  externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
 
   // ── RFC #909 Ring 3: scope-based resolution hooks (RFC §5) ──────────
   // C# is the second migration after Python. See ./csharp/index.ts for
   // the full per-hook rationale and the canonical capture vocabulary
   // in ./csharp/query.ts (CSHARP_SCOPE_QUERY constant).
+  recoverParseTree: recoverNativeTypeParameters,
   emitScopeCaptures: emitCsharpScopeCaptures,
+  collectCaptureSideChannel(filePath) {
+    const extensions = collectExtensionFacts(filePath);
+    const indexers = collectCsharpIndexerBases(filePath);
+    if (!extensions) return indexers;
+    if (!indexers) return extensions;
+    return { ...extensions, ...indexers };
+  },
   cfgVisitor: createCsharpCfgVisitor(),
   interpretImport: interpretCsharpImport,
   interpretTypeBinding: interpretCsharpTypeBinding,

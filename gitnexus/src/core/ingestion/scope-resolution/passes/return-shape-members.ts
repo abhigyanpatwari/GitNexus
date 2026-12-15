@@ -36,11 +36,20 @@
  * name inference, and keep being reported when it declines.
  */
 
-import type { CallableFlowOperand, ParsedFile, Scope, ScopeId } from 'gitnexus-shared';
+import { skipsReferenceSite } from '../reference-site-skip.js';
+import {
+  EdgeConfidence,
+  type CallableFlowOperand,
+  type ParsedFile,
+  type Scope,
+  type ScopeId,
+} from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
+import { answeredSiteKey } from '../resolution-outcome.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import { resolveCallerGraphId } from '../graph-bridge/ids.js';
+import { referenceEdgeKey } from '../graph-bridge/edges.js';
 import {
   findCallableBindingInScope,
   findClassBindingInScope,
@@ -55,7 +64,7 @@ import type { PropertyNameIndex } from './unique-name-properties.js';
  * it — so it carries the ordinary emission confidence, not the reduced tier
  * name inference uses. Nothing here is guessed.
  */
-const RETURN_SHAPE_CONFIDENCE = 0.9;
+const RETURN_SHAPE_CONFIDENCE = EdgeConfidence.returnShapeMember;
 
 const EDGE_REASON = 'scope-resolution: return-shape member';
 
@@ -328,6 +337,13 @@ export function emitReturnShapeMemberAccesses(
   propertyNameIndex: PropertyNameIndex,
   /** Sites this pass resolves, so the name fallback leaves them alone. */
   handledSink: Set<string>,
+  /**
+   * Receives the {@link answeredSiteKey} of every site this pass emitted an edge
+   * for. Narrower than `handledSink`, which also claims a site the producer's
+   * shape DISPROVED — that site is settled, but it has no edge, so a drop
+   * recorded for it must stand.
+   */
+  answeredSink?: Set<string>,
 ): ReturnShapeMemberStats {
   let emitted = 0;
   let memberNotOnShape = 0;
@@ -355,7 +371,7 @@ export function emitReturnShapeMemberAccesses(
       const receiver = site.explicitReceiver?.name;
       if (receiver === undefined || receiver.length === 0) continue;
       const siteKey = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (skipSites.has(siteKey)) continue;
+      if (skipsReferenceSite(skipSites, siteKey, site)) continue;
 
       // The receiver's binding names the PRODUCER, not a class. That is the
       // whole point: `formatSpikeAlert` is a function, and before R3-4 there
@@ -494,7 +510,7 @@ export function emitReturnShapeMemberAccesses(
       if (callerGraphId === undefined) continue;
       if (callerGraphId === target.id) continue;
 
-      const dedupKey = `ACCESSES:${callerGraphId}->${target.id}:${site.atRange.startLine}:${site.atRange.startCol}`;
+      const dedupKey = referenceEdgeKey('ACCESSES', callerGraphId, target.id, site);
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
 
@@ -509,6 +525,7 @@ export function emitReturnShapeMemberAccesses(
       });
       // Claim the site so the name fallback cannot re-answer it differently.
       handledSink.add(siteKey);
+      answeredSink?.add(answeredSiteKey(parsed.filePath, site.atRange, site.kind, site.name));
       emitted++;
     }
   }

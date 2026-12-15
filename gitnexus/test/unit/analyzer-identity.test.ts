@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { realpathSync, writeFileSync } from 'node:fs';
 import {
   link,
   mkdir,
@@ -30,6 +30,41 @@ import { setupMiniRepo } from '../helpers/mini-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
 describe('analyzer runner identity', () => {
+  it('ignores an unrelated root report created while computing identity', async () => {
+    const fixture = await createTempDir();
+    try {
+      // realpath: identity resolution canonicalizes paths, and on macOS
+      // os.tmpdir() is a /var symlink to /private/var, so the unresolved
+      // manifest path never matched the one reported to onCacheMissWork.
+      const root = realpathSync(fixture.dbPath);
+      const modulePath = path.join(root, 'src', 'core', 'analyzer.ts');
+      const manifest = path.join(root, 'package.json');
+      await mkdir(path.dirname(modulePath), { recursive: true });
+      await writeFile(manifest, '{"name":"fixture-analyzer","version":"1.0.0"}\n');
+      await writeFile(modulePath, 'export const analyzer = 1;\n');
+      const options = { cacheDirectory: path.join(root, 'identity-cache') };
+      let created = false;
+      const identity = resolveAnalyzerRunnerIdentity(pathToFileURL(modulePath).href, {
+        ...options,
+        onCacheMissWork: (input) => {
+          if (input.kind === 'manifest-read' && input.path === manifest && !created) {
+            created = true;
+            writeFileSync(path.join(root, 'test-report.json'), '{}\n');
+          }
+        },
+      });
+      expect(created).toBe(true);
+      expect(identity.build.digest).toMatch(/^sha256:/);
+      // Root reports are irrelevant, but analyzer changes must still fail closed.
+      await writeFile(modulePath, 'export const analyzer = 2;\n');
+      expect(() =>
+        finalizeAnalyzerRunnerIdentity(pathToFileURL(modulePath).href, identity, options),
+      ).toThrow(/changed/);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('is versioned, resolved, and changes when the analyzer build tree changes', async () => {
     const fixture = await createTempDir();
     try {
@@ -210,7 +245,7 @@ describe('analyzer runner identity', () => {
         checksum: string;
       };
       expect(envelope.payload).toMatchObject({
-        schemaVersion: 6,
+        schemaVersion: 7,
         runtimeVariant: {
           nodeVersion: process.version,
           platform: process.platform,

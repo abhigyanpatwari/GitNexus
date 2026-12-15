@@ -213,8 +213,8 @@ if (process.argv.includes('--check')) {
         `  expected ${baselines.layout_fingerprint}\n` +
         `  Pack membership moved. Every parse-cache key is derived from a pack's\n` +
         `  file set, so this invalidates every cached chunk for every user. If the\n` +
-        `  change is intended, it needs a SCHEMA_BUMP in src/storage/parse-cache.ts\n` +
-        `  alongside a new fingerprint here — never re-baseline it alone.`,
+        `  change is intended, verify automatic parser-identity input coverage\n` +
+        `  and cold/warm behavior before reviewing a new fingerprint here.`,
     );
   }
 
@@ -245,6 +245,12 @@ if (process.argv.includes('--check')) {
         `  again instead of Buffer.byteLength. A CJK-heavy repo would then hold\n` +
         `  ~3x its nominal budget on the main thread before draining.\n` +
         `  See roundFileBytes in pipeline-phases/parse-round-budget.ts.`,
+    );
+  } else if (enc.cjkRounds !== baselines.cjk_rounds || enc.asciiRounds !== baselines.ascii_rounds) {
+    failed = true;
+    console.error(
+      `\nFAIL encoding rounds: CJK ${enc.cjkRounds} (expected ${baselines.cjk_rounds}), ` +
+        `ASCII ${enc.asciiRounds} (expected ${baselines.ascii_rounds}).`,
     );
   }
 

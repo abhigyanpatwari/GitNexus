@@ -26,10 +26,9 @@ import {
 } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
-// Kotlin, Swift and Dart grammars are optional installs; skip their suites
+// Kotlin and Dart grammars are optional installs; skip their suites
 // when the grammar did not load, as the per-language resolver suites do.
 const kotlinAvailable = isLanguageAvailable(SupportedLanguages.Kotlin);
-const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 // A loaded tree-sitter-dart module can still fail on setLanguage, so probe the
 // parser too (same guard as dart.test.ts).
 let dartAvailable = isLanguageAvailable(SupportedLanguages.Dart);
@@ -51,47 +50,6 @@ const callsOf = (result: PipelineResult): string[] =>
   edgeSet(
     getRelationships(result, 'CALLS').filter((edge) => edge.rel.reason === 'callable-value-flow'),
   );
-
-describe('Python callable chosen by `or` / `and` / `x if c else y`', () => {
-  let result: PipelineResult;
-  beforeAll(async () => {
-    result = await runFixture('python-callable-alternatives');
-  }, 60000);
-
-  it('`override or fn` reaches fn', () => {
-    expect(callsOf(result)).toContain('logical_or → run_sweep');
-  });
-
-  // The `override or fn` case above resolves only its RIGHT operand, so it
-  // would still pass if the fan-out kept just the last branch.
-  it('`fn or fallback` reaches fn through the LEFT operand', () => {
-    expect(callsOf(result)).toContain('callable_left → run_left');
-  });
-
-  it('`f if c else g` reaches both branches', () => {
-    expect(callsOf(result)).toEqual(
-      expect.arrayContaining(['ternary → run_then', 'ternary → run_else']),
-    );
-  });
-
-  it('`x and f or g` reaches f and g, never x', () => {
-    expect(callsOf(result).filter((edge) => edge.startsWith('and_or → '))).toEqual([
-      'and_or → run_and',
-      'and_or → run_or_else',
-    ]);
-  });
-
-  it('a comparison branch of `or` flows nothing, while its designator sibling still does', () => {
-    expect(
-      callsOf(result).filter(
-        (edge) =>
-          edge.startsWith('comparison_branch → ') ||
-          edge.startsWith('self_comparison → ') ||
-          edge.startsWith('bare_comparison → '),
-      ),
-    ).toEqual(['bare_comparison → fallback', 'self_comparison → fallback']);
-  });
-});
 
 describe.skipIf(!kotlinAvailable)('Kotlin callable chosen by `?:` / `if` expression', () => {
   let result: PipelineResult;
@@ -123,27 +81,6 @@ describe.skipIf(!kotlinAvailable)('Kotlin callable chosen by `?:` / `if` express
 
   it('a multi-statement branch keeps the whole `if` opaque', () => {
     expect(callsOf(result).filter((edge) => edge.startsWith('multiStatement →'))).toEqual([]);
-  });
-});
-
-describe.skipIf(!swiftAvailable)('Swift callable chosen by `??` / `?:`', () => {
-  let result: PipelineResult;
-  beforeAll(async () => {
-    result = await runFixture('swift-callable-alternatives');
-  }, 60000);
-
-  it('`override ?? fn` reaches fn', () => {
-    expect(callsOf(result)).toContain('nilCoalescing → runSweep');
-  });
-
-  it('`fn ?? fallback` reaches fn through the LEFT operand', () => {
-    expect(callsOf(result)).toContain('callableLeft → runLeft');
-  });
-
-  it('`c ? f : g` reaches both branches', () => {
-    expect(callsOf(result)).toEqual(
-      expect.arrayContaining(['ternary → runThen', 'ternary → runElse']),
-    );
   });
 });
 

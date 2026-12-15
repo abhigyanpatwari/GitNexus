@@ -1,5 +1,8 @@
 import path from 'node:path';
+import lbug from '@ladybugdb/core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { resolveVendoredVectorPath } from '../../src/core/lbug/vendored-extension-path.js';
+import { escapeCypherString } from 'gitnexus-shared';
 
 /**
  * Unit coverage for probeFtsExtensionLoad (#2374, PR #2375): the doctor FTS
@@ -27,7 +30,7 @@ vi.mock('@ladybugdb/core', () => {
     query = h.query;
     close = h.connClose;
   }
-  return { default: { Database, Connection } };
+  return { default: { Database: vi.fn(Database), Connection } };
 });
 
 import {
@@ -39,10 +42,22 @@ import {
 const closeable = () => ({ close: vi.fn() });
 
 beforeEach(() => {
+  vi.mocked(lbug.Database).mockClear();
   h.query.mockReset();
   h.connCtor.mockReset();
   h.connClose.mockClear();
   h.dbClose.mockClear();
+});
+
+it.each([
+  ['FTS', probeFtsExtensionLoad],
+  ['VECTOR', probeVectorExtensionLoad],
+] as const)('bounds the buffer pool and database mapping for the %s probe', async (_, probe) => {
+  h.query.mockResolvedValue(closeable());
+  await expect(probe()).resolves.toEqual({ loaded: true });
+  const [, bufferPoolSize, , , maxDBSize] = vi.mocked(lbug.Database).mock.lastCall ?? [];
+  expect(bufferPoolSize).toBe(64 * 1024 ** 2);
+  expect(maxDBSize).toBe(64 * 1024 ** 2);
 });
 
 describe('probeFtsExtensionLoad (#2374)', () => {
@@ -136,12 +151,24 @@ describe('probeFtsExtensionLoad (#2374)', () => {
 });
 
 describe('probeVectorExtensionLoad (#2623 follow-up)', () => {
-  it('issues LOAD EXTENSION vector and reports loaded on success — no platform short-circuit', async () => {
+  it('probes the same packaged VECTOR artifact as the runtime', async () => {
     h.query.mockResolvedValue(closeable());
     await expect(probeVectorExtensionLoad()).resolves.toEqual({ loaded: true });
-    // The probe must really attempt the LOAD (the old code refused Windows
-    // before ever touching the engine; the artifact ships for win_amd64 too).
-    expect(h.query).toHaveBeenCalledWith('LOAD EXTENSION vector');
+    const vendoredPath = resolveVendoredVectorPath();
+    expect(h.query).toHaveBeenCalledWith(
+      vendoredPath
+        ? `LOAD EXTENSION '${escapeCypherString(path.resolve(vendoredPath))}'`
+        : 'LOAD EXTENSION vector',
+    );
+  });
+
+  it('falls back to named VECTOR when the packaged binary cannot load', async () => {
+    h.query.mockImplementation(async (sql) => {
+      if (sql !== 'LOAD EXTENSION vector') throw new Error('packaged binary unavailable');
+      return closeable();
+    });
+    await expect(probeVectorExtensionLoad()).resolves.toEqual({ loaded: true });
+    expect(h.query).toHaveBeenLastCalledWith('LOAD EXTENSION vector');
   });
 
   it('reports the collapsed reason when LOAD fails', async () => {
