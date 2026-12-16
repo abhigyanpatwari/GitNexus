@@ -19,6 +19,16 @@ export interface RouteGroupContext {
   namespaceResets?: boolean;
 }
 
+function trimNamespaceEnd(namespace: string): string {
+  let end = namespace.length;
+  while (end > 0 && namespace[end - 1] === '\\') end--;
+  return namespace.slice(0, end);
+}
+
+export function trimRouteNamespace(namespace: string): string {
+  return trimNamespaceEnd(namespace.replace(/^\\+/, ''));
+}
+
 /** Lumen Router::mergeGroup / formatUsesPrefix — inner leading `\\` resets namespace. */
 export function joinPhpRouteGroupNamespaces(
   outer: string | null,
@@ -27,7 +37,7 @@ export function joinPhpRouteGroupNamespaces(
   innerResets?: boolean,
 ): string | null {
   if (!inner) return outer ?? null;
-  const trimmedInner = inner.replace(/^\\+/, '').replace(/\\+$/, '');
+  const trimmedInner = trimRouteNamespace(inner);
   const resets = innerResets ?? inner.startsWith('\\');
   if (resets) {
     return trimmedInner || null;
@@ -36,7 +46,7 @@ export function joinPhpRouteGroupNamespaces(
   if (kind === 'laravel') {
     return `${outer}\\${trimmedInner}`;
   }
-  return `${outer.replace(/\\+$/, '')}\\${trimmedInner}`;
+  return `${trimNamespaceEnd(outer)}\\${trimmedInner}`;
 }
 
 /** Lumen nested group `as`: outer + '.' + inner when both set. */
@@ -102,7 +112,7 @@ export function extendRouteGroupContext(
   let namespaceResets = parent.namespaceResets;
   if (ctx.namespaceResets) {
     namespaceResets = true;
-    namespace = ctx.namespace?.replace(/^\\+|\\+$/g, '') || null;
+    namespace = trimRouteNamespace(ctx.namespace ?? '') || null;
   } else if (ctx.namespace) {
     namespace = joinPhpRouteGroupNamespaces(namespace, ctx.namespace, kind, false);
   }

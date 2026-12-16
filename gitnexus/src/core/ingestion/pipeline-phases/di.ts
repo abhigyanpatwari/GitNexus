@@ -120,6 +120,18 @@ function isConcreteTypeNode(node: GraphNode | undefined): boolean {
   return node?.label === 'Class' || node?.label === 'Record' || node?.label === 'Enum';
 }
 
+function indexPreferences(
+  language: string,
+  preferences: NonNullable<DiProviderMatch['preferenceByType']>,
+): Map<string, string> {
+  // A Map keeps user-supplied names such as "constructor" out of Object.prototype.
+  const byType = new Map<string, string>();
+  for (const [name, reason] of Object.entries(preferences)) {
+    byType.set(indexedTypeKey(language, name), reason);
+  }
+  return byType;
+}
+
 export const diPhase: PipelinePhase<DIOutput> = {
   name: 'di',
   deps: ['mro'],
@@ -149,12 +161,7 @@ export const diPhase: PipelinePhase<DIOutput> = {
       if (provider !== null) {
         providers.set(node.id, provider);
         if (provider.preferenceByType) {
-          // A Map keeps user-supplied names such as "constructor" out of Object.prototype.
-          const byType = new Map<string, string>();
-          for (const [name, reason] of Object.entries(provider.preferenceByType)) {
-            byType.set(indexedTypeKey(language, name), reason);
-          }
-          preferences.set(node.id, byType);
+          preferences.set(node.id, indexPreferences(language, provider.preferenceByType));
         }
         providerNodes.set(node.id, node);
         const scope = injectionScope(node);

@@ -50,13 +50,11 @@ const SYMFONY_UNKNOWN_SEQUENCE_TAG = yaml.defineSequenceTag('!', {
 const SYMFONY_UNKNOWN_MAPPING_TAG = yaml.defineMappingTag('!', {
   matchByTagPrefix: true,
   create: () => Object.create(null) as Record<string, unknown>,
-  addPair: (carrier: Record<string, unknown>, key: unknown, value: unknown) => {
-    carrier[String(key)] = value;
-    return '';
-  },
-  has: (carrier: Record<string, unknown>, key: unknown) => Object.hasOwn(carrier, String(key)),
-  keys: (result: Record<string, unknown>) => Object.keys(result),
-  get: (result: Record<string, unknown>, key: unknown) => result[String(key)],
+  // Keep the same scalar key checks as untagged mappings.
+  addPair: yaml.mapTag.addPair,
+  has: yaml.mapTag.has,
+  keys: yaml.mapTag.keys,
+  get: yaml.mapTag.get,
   identify: () => false,
 });
 const SYMFONY_YAML_SCHEMA = yaml.CORE_SCHEMA.withTags(
@@ -84,11 +82,11 @@ export interface SymfonyServiceAlias {
 
 const SERVICES_BASE_YAML_RE = /(?:^|\/)config\/services\.ya?ml$/i;
 const SERVICES_DIR_YAML_RE = /(?:^|\/)config\/services\/.+\.ya?ml$/i;
-const SERVICES_ENV_YAML_RE = /(?:^|\/)config\/services_([a-zA-Z0-9]+)\.ya?ml$/i;
+const SERVICES_ENV_YAML_RE = /(?:^|\/)config\/services_([a-z0-9]+)\.ya?ml$/i;
 const SERVICES_BASE_PHP_RE = /(?:^|\/)config\/services\.php$/i;
 const SERVICES_BASE_XML_RE = /(?:^|\/)config\/services\.xml$/i;
-const SERVICES_ENV_PHP_RE = /(?:^|\/)config\/services_([a-zA-Z0-9]+)\.php$/i;
-const SERVICES_ENV_XML_RE = /(?:^|\/)config\/services_([a-zA-Z0-9]+)\.xml$/i;
+const SERVICES_ENV_PHP_RE = /(?:^|\/)config\/services_([a-z0-9]+)\.php$/i;
+const SERVICES_ENV_XML_RE = /(?:^|\/)config\/services_([a-z0-9]+)\.xml$/i;
 
 /** Packages that imply a Symfony DI container — not `symfony/runtime`. */
 const SYMFONY_COMPOSER_PACKAGES: ReadonlySet<string> = new Set([
@@ -105,7 +103,7 @@ function matchesSelectedEnv(fileEnv: string, selectedEnv: string | undefined): b
 }
 
 export function isServicesYaml(filePath: string, env?: string): boolean {
-  const normalized = filePath.replace(/\\/g, '/');
+  const normalized = filePath.replaceAll('\\', '/');
   if (SERVICES_BASE_YAML_RE.test(normalized) || SERVICES_DIR_YAML_RE.test(normalized)) {
     return true;
   }
@@ -114,7 +112,7 @@ export function isServicesYaml(filePath: string, env?: string): boolean {
 }
 
 export function isServicesPhpOrXml(filePath: string, env?: string): boolean {
-  const normalized = filePath.replace(/\\/g, '/');
+  const normalized = filePath.replaceAll('\\', '/');
   if (SERVICES_BASE_PHP_RE.test(normalized) || SERVICES_BASE_XML_RE.test(normalized)) {
     return true;
   }
@@ -272,7 +270,7 @@ export function classMatchesName(
 }
 
 function servicesYamlLoadRank(filePath: string): number {
-  const normalized = filePath.replace(/\\/g, '/');
+  const normalized = filePath.replaceAll('\\', '/');
   if (SERVICES_DIR_YAML_RE.test(normalized)) return 2;
   if (SERVICES_ENV_YAML_RE.test(normalized)) return 1;
   return 0;
@@ -314,10 +312,7 @@ async function composerRequiresSymfony(repoPath: string): Promise<boolean> {
       require?: Record<string, string>;
       'require-dev'?: Record<string, string>;
     };
-    const packages = {
-      ...(json.require ?? {}),
-      ...(json['require-dev'] ?? {}),
-    };
+    const packages = { ...json.require, ...json['require-dev'] };
     return Object.keys(packages).some((name) => SYMFONY_COMPOSER_PACKAGES.has(name));
   } catch {
     return false;
@@ -360,8 +355,8 @@ function resourceMatcher(filePath: string, resource: unknown, exclude: unknown) 
     }
   };
   const include = matchesResource(resource);
-  const excluded = exclude === undefined ? [] : Array.isArray(exclude) ? exclude : [exclude];
-  const skip = excluded.map(matchesResource);
+  const excluded = Array.isArray(exclude) ? exclude : [exclude];
+  const skip = exclude === undefined ? [] : excluded.map(matchesResource);
   return (file: string) => !!include?.(file) && !skip.some((matches) => !matches || matches(file));
 }
 
@@ -373,6 +368,19 @@ async function readServiceConfigurations(
 ): Promise<ServiceDocument[]> {
   const documents: ServiceDocument[] = [];
   const visited = new Set<string>();
+  const importable = yamlPaths.filter((file) => SERVICES_DIR_YAML_RE.test(file));
+  async function loadImports(filePath: string, imports: unknown): Promise<void> {
+    if (!Array.isArray(imports)) return;
+    for (const entry of imports) {
+      const matches = isMapping(entry)
+        ? resourceMatcher(filePath, entry.resource, entry.exclude)
+        : resourceMatcher(filePath, entry, undefined);
+      for (const candidate of importable) {
+        if (matches(candidate)) await load(candidate);
+      }
+    }
+  }
+
   async function load(filePath: string): Promise<void> {
     if (visited.has(filePath)) return;
     visited.add(filePath);
@@ -384,16 +392,7 @@ async function readServiceConfigurations(
     }
     if (Buffer.byteLength(content, 'utf8') > MAX_CONFIG_FILE_BYTES) return;
     const doc = loadDocument(content);
-    if (Array.isArray(doc.imports)) {
-      for (const entry of doc.imports) {
-        const matches = isMapping(entry)
-          ? resourceMatcher(filePath, entry.resource, entry.exclude)
-          : resourceMatcher(filePath, entry, undefined);
-        for (const candidate of yamlPaths) {
-          if (SERVICES_DIR_YAML_RE.test(candidate) && matches(candidate)) await load(candidate);
-        }
-      }
-    }
+    await loadImports(filePath, doc.imports);
     if (isMapping(doc.services)) {
       documents.push({
         filePath,
@@ -415,6 +414,11 @@ interface SymfonyProject {
   classes: Map<string, GraphNode[]>;
 }
 
+function servicesRoot(filePath: string): string {
+  const config = filePath.toLowerCase().lastIndexOf('config/services');
+  return config > 0 ? filePath.slice(0, config - 1) : '';
+}
+
 /** All admitted Composer manifests are project boundaries, including those
  * that do not load a Symfony container. A services file also marks a root. */
 async function collectSymfonyProjects(
@@ -430,10 +434,6 @@ async function collectSymfonyProjects(
       projects.set(root, project);
     }
     return project;
-  }
-  function servicesRoot(filePath: string): string {
-    const config = filePath.toLowerCase().lastIndexOf('config/services');
-    return config > 0 ? filePath.slice(0, config - 1) : '';
   }
   for (const filePath of await collectServiceYamlPaths(repoPath, allPaths, env)) {
     const relative = path.relative(repoPath, filePath).replaceAll('\\', '/');
@@ -480,30 +480,37 @@ function serviceRegistrations({ yamlPaths, documents }: SymfonyProject) {
   );
   let infer = yamlPaths.length === 0 || aliasTargets.size > 0;
   let order = 0;
+  function register(
+    filePath: string,
+    defaults: Record<string, unknown>,
+    id: string,
+    value: unknown,
+  ) {
+    if (id.startsWith('_') || typeof value === 'string') return;
+    const service = isMapping(value) ? value : {};
+    if ('alias' in service) return;
+    // A custom ID with only a class mapping can be part of an alias table.
+    // Any other definition gives us a registration list to use instead.
+    if (!aliasTargets.has(id) || !('class' in service) || 'autowire' in service) infer = false;
+    const autowire = (service.autowire ?? defaults.autowire) === true && !service.factory;
+    if ('resource' in service) {
+      const prefix = typeof service.namespace === 'string' ? service.namespace : id;
+      resources.push({
+        namespace: asciiLowerCase(typeKey(prefix)) + '.',
+        matches: resourceMatcher(filePath, service.resource, service.exclude),
+        order: ++order,
+        autowire,
+      });
+    } else {
+      const name = typeof service.class === 'string' ? service.class : id;
+      explicit.set(asciiLowerCase(typeKey(name)), { order: ++order, autowire });
+    }
+  }
+
   for (const { filePath, services } of documents) {
     const defaults = isMapping(services._defaults) ? services._defaults : {};
     if ('autowire' in defaults) infer = false;
-    for (const [id, value] of Object.entries(services)) {
-      if (id.startsWith('_') || typeof value === 'string') continue;
-      const service = isMapping(value) ? value : {};
-      if ('alias' in service) continue;
-      // A custom ID with only a class mapping can be part of an alias table.
-      // Any other definition gives us a registration list to use instead.
-      if (!aliasTargets.has(id) || !('class' in service) || 'autowire' in service) infer = false;
-      const autowire = (service.autowire ?? defaults.autowire) === true && !service.factory;
-      if ('resource' in service) {
-        const prefix = typeof service.namespace === 'string' ? service.namespace : id;
-        resources.push({
-          namespace: asciiLowerCase(typeKey(prefix)) + '.',
-          matches: resourceMatcher(filePath, service.resource, service.exclude),
-          order: ++order,
-          autowire,
-        });
-      } else {
-        const name = typeof service.class === 'string' ? service.class : id;
-        explicit.set(asciiLowerCase(typeKey(name)), { order: ++order, autowire });
-      }
-    }
+    for (const [id, value] of Object.entries(services)) register(filePath, defaults, id, value);
   }
   return (node: GraphNode): boolean | undefined => {
     if (infer) return true;

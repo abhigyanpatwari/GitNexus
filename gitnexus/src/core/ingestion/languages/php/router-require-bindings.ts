@@ -79,7 +79,7 @@ function resolveRequirePath(hostRelPath: string, expr: SyntaxNode | null): strin
     node.type === 'name' && node.text.toUpperCase() === '__DIR__' ? hostDir : undefined,
   );
   if (!resolved) return null;
-  return path.posix.normalize(resolved.replace(/\\/g, '/')).replace(/^\.\//, '');
+  return path.posix.normalize(resolved.replaceAll('\\', '/')).replace(/^\.\//, '');
 }
 
 /** Bodies that do not run when the code around them runs. */
@@ -132,6 +132,18 @@ function catchTypeNames(catchClause: SyntaxNode): string[] {
     .map((type) => type.text.replace(/\s+/g, ''));
 }
 
+/** Undefined means no matching import. A malformed matching import still shadows the name. */
+function importedTypeName(declaration: SyntaxNode, name: string): string | null | undefined {
+  for (const match of splitNamespaceUseDeclaration(declaration)) {
+    if (match['@import.symbol-kind']?.text !== 'type') continue;
+    const local = match['@import.alias']?.text ?? match['@import.name']?.text;
+    if (local?.toLowerCase() === name) {
+      return match['@import.source']?.text.replace(/^\\+/, '').toLowerCase() ?? null;
+    }
+  }
+  return undefined;
+}
+
 /** Only imports before the statement, in its own namespace, can name a global class. */
 function globalTypeName(raw: string, at: SyntaxNode): string | null {
   const name = raw.toLowerCase();
@@ -147,13 +159,8 @@ function globalTypeName(raw: string, at: SyntaxNode): string | null {
   for (let prev = statement.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
     if (prev.type === 'namespace_definition') return prev.childForFieldName('name') ? null : name;
     if (prev.type !== 'namespace_use_declaration') continue;
-    for (const match of splitNamespaceUseDeclaration(prev)) {
-      if (match['@import.symbol-kind']?.text !== 'type') continue;
-      const local = match['@import.alias']?.text ?? match['@import.name']?.text;
-      if (local?.toLowerCase() === name) {
-        return match['@import.source']?.text.replace(/^\\+/, '').toLowerCase() ?? null;
-      }
-    }
+    const imported = importedTypeName(prev, name);
+    if (imported !== undefined) return imported;
   }
   return statement.parent?.parent?.childForFieldName('name') ? null : name;
 }
@@ -226,6 +233,41 @@ function collectMayExit(root: SyntaxNode): Set<number> {
   const hard = new Set<number>();
   /** Remaining `break` / `continue` levels to carry outward. A loop consumes one. */
   const breakLevels = new Map<number, number>();
+  const childExits = (children: readonly SyntaxNode[]) => {
+    let childHard = false;
+    let childLocal = false;
+    let pendingBreak = 0;
+    for (const child of children) {
+      if (DEFERRED_SCOPE_TYPES.has(child.type)) continue;
+      if (hard.has(child.id)) childHard = true;
+      const levels = breakLevels.get(child.id) ?? 0;
+      if (levels > pendingBreak) pendingBreak = levels;
+      else if (mayExit.has(child.id) && levels === 0) childLocal = true;
+    }
+    return { childHard, childLocal, pendingBreak };
+  };
+
+  const propagate = (node: SyntaxNode, children: readonly SyntaxNode[]) => {
+    const { childHard, childLocal, pendingBreak } = childExits(children);
+    const loop = LOOP_OR_SWITCH_TYPES.has(node.type);
+    if (childHard) {
+      mayExit.add(node.id);
+      hard.add(node.id);
+      if (!loop) return;
+    }
+    const remaining = loop ? pendingBreak - 1 : pendingBreak;
+    if (remaining > 0) {
+      mayExit.add(node.id);
+      breakLevels.set(node.id, remaining);
+    } else if (
+      !loop &&
+      childLocal &&
+      !(node.type === 'try_statement' && tryCatchesAllThrows(node))
+    ) {
+      mayExit.add(node.id);
+    }
+  };
+
   const stack: { node: SyntaxNode; done: boolean }[] = [{ node: root, done: false }];
   while (stack.length > 0) {
     const frame = stack.pop();
@@ -247,39 +289,7 @@ function collectMayExit(root: SyntaxNode): Set<number> {
       }
       continue;
     }
-    let childHard = false;
-    let childLocal = false;
-    let pendingBreak = 0;
-    for (const child of children) {
-      if (DEFERRED_SCOPE_TYPES.has(child.type)) continue;
-      if (hard.has(child.id)) childHard = true;
-      const levels = breakLevels.get(child.id) ?? 0;
-      if (levels > pendingBreak) pendingBreak = levels;
-      else if (mayExit.has(child.id) && levels === 0) childLocal = true;
-    }
-    if (LOOP_OR_SWITCH_TYPES.has(frame.node.type)) {
-      if (pendingBreak > 1) {
-        mayExit.add(frame.node.id);
-        breakLevels.set(frame.node.id, pendingBreak - 1);
-      }
-      if (childHard) {
-        mayExit.add(frame.node.id);
-        hard.add(frame.node.id);
-      }
-      continue;
-    }
-    if (childHard) {
-      mayExit.add(frame.node.id);
-      hard.add(frame.node.id);
-    } else if (pendingBreak > 0) {
-      mayExit.add(frame.node.id);
-      breakLevels.set(frame.node.id, pendingBreak);
-    } else if (
-      childLocal &&
-      !(frame.node.type === 'try_statement' && tryCatchesAllThrows(frame.node))
-    ) {
-      mayExit.add(frame.node.id);
-    }
+    propagate(frame.node, children);
   }
   return mayExit;
 }
@@ -379,6 +389,36 @@ function statementExitsUnconditionally(node: SyntaxNode): boolean {
   );
 }
 
+const functionScope = (node: SyntaxNode): SyntaxNode | null => {
+  let current: SyntaxNode | null = node;
+  while (current) {
+    if (
+      current.type === 'function_definition' ||
+      current.type === 'anonymous_function' ||
+      current.type === 'arrow_function' ||
+      current.type === 'method_declaration'
+    ) {
+      return current;
+    }
+    current = current.parent;
+  }
+  return null;
+};
+
+function forwardLabel(gotoNode: SyntaxNode, labels: readonly SyntaxNode[]): SyntaxNode | null {
+  const name = (gotoNode.children ?? []).find((child) => child.type === 'name')?.text;
+  if (!name) return null;
+  const scopeId = functionScope(gotoNode)?.id;
+  let label: SyntaxNode | null = null;
+  for (const candidate of labels) {
+    if (candidate.startIndex <= gotoNode.endIndex) continue;
+    const labelName = (candidate.children ?? []).find((child) => child.type === 'name')?.text;
+    if (labelName !== name || functionScope(candidate)?.id !== scopeId) continue;
+    if (!label || candidate.startIndex < label.startIndex) label = candidate;
+  }
+  return label;
+}
+
 /**
  * A forward `goto` skips statements between itself and its label. The label
  * and everything after it still run. Backward gotos are loops, not skips.
@@ -393,33 +433,9 @@ function forwardGotoSkipRanges(root: SyntaxNode): { from: number; to: number }[]
     else if (current.type === 'named_label_statement') labels.push(current);
     for (const child of current.children ?? []) stack.push(child);
   }
-  const functionScope = (node: SyntaxNode): SyntaxNode | null => {
-    let current: SyntaxNode | null = node;
-    while (current) {
-      if (
-        current.type === 'function_definition' ||
-        current.type === 'anonymous_function' ||
-        current.type === 'arrow_function' ||
-        current.type === 'method_declaration'
-      ) {
-        return current;
-      }
-      current = current.parent;
-    }
-    return null;
-  };
   const ranges: { from: number; to: number }[] = [];
   for (const gotoNode of gotos) {
-    const name = (gotoNode.children ?? []).find((child) => child.type === 'name')?.text;
-    if (!name) continue;
-    const scope = functionScope(gotoNode);
-    let label: SyntaxNode | null = null;
-    for (const candidate of labels) {
-      if (candidate.startIndex <= gotoNode.endIndex) continue;
-      const labelName = (candidate.children ?? []).find((child) => child.type === 'name')?.text;
-      if (labelName !== name || functionScope(candidate) !== scope) continue;
-      if (!label || candidate.startIndex < label.startIndex) label = candidate;
-    }
+    const label = forwardLabel(gotoNode, labels);
     if (label) ranges.push({ from: gotoNode.endIndex, to: label.startIndex });
   }
   return ranges;
@@ -439,6 +455,38 @@ interface WalkFrame {
   deferred: boolean;
 }
 
+function evaluatesChildren(node: SyntaxNode, operator: string): boolean {
+  if (node.type === 'try_statement' || MUST_RUN_CONTAINER_TYPES.has(node.type)) return true;
+  if (operator !== '' && !SHORT_CIRCUIT_OPERATORS.has(operator)) return true;
+  const parent = node.parent;
+  return parent?.type === 'for_statement' && parent.childForFieldName('initialize')?.id === node.id;
+}
+
+/** The condition or first operand is evaluated even when later operands are skipped. */
+function requiredOperand(node: SyntaxNode, operator: string): SyntaxNode | undefined {
+  if (node.type === 'for_statement') return node.childForFieldName('initialize') ?? undefined;
+  if (node.type === 'return_statement') {
+    return (node.children ?? []).find((child) => child.isNamed && child.type !== 'return');
+  }
+  if (node.type === 'conditional_expression' || SHORT_CIRCUIT_OPERATORS.has(operator)) {
+    return (node.children ?? []).find((child) => child.isNamed);
+  }
+  return undefined;
+}
+
+function groupBodyFrame(
+  frame: WalkFrame,
+  nested: NonNullable<ReturnType<typeof phpRouteGroup>>,
+): WalkFrame {
+  const { body, context, kind, scope } = nested;
+  if (context.controller) {
+    context.controller = scope.aliases.get(context.controller.toLowerCase()) ?? context.controller;
+  }
+  const inner = extendRouteGroupContext(frame.group ?? EMPTY_ROUTE_GROUP_CONTEXT, context, kind);
+  // Both frameworks run the group closure immediately.
+  return { ...frame, node: body, group: { ...inner, receiverKind: kind }, scope };
+}
+
 /**
  * Every require of a route file, with the router-group context it runs under.
  * The resolver decides which contexts survive; this only records facts.
@@ -448,7 +496,7 @@ export function extractPhpRouterRequireBindings(
   hostFilePath: string,
 ): ExtractedPhpRouteRequireBinding[] {
   const bindings: ExtractedPhpRouteRequireBinding[] = [];
-  const relHost = hostFilePath.replace(/\\/g, '/');
+  const relHost = hostFilePath.replaceAll('\\', '/');
   const mayExit = collectMayExit(tree.rootNode);
   const gotoSkips = forwardGotoSkipRanges(tree.rootNode);
   // A prior early return makes the load conditional for the caller. Within
@@ -462,8 +510,9 @@ export function extractPhpRouterRequireBindings(
         const loads = blockLoads.get(parent.id);
         if (once && loads?.has(path)) return true;
         if (eager) {
-          if (loads) loads.add(path);
-          else blockLoads.set(parent.id, new Set([path]));
+          const known = loads ?? new Set<string>();
+          known.add(path);
+          blockLoads.set(parent.id, known);
         }
       }
       if (!MUST_RUN_CONTAINER_TYPES.has(parent.type)) eager = false;
@@ -474,51 +523,38 @@ export function extractPhpRouterRequireBindings(
   const pushChildren = (frame: WalkFrame, children: readonly SyntaxNode[]) => {
     const { node, group, mustRun } = frame;
     const isTry = node.type === 'try_statement';
-    const insideForInitializer =
-      node.parent?.type === 'for_statement' && node.parent.childForFieldName('initialize') === node;
     const binaryOperator =
       node.type === 'binary_expression'
         ? ((node.children ?? []).find((child) => !child.isNamed)?.text ?? '')
         : '';
-    const eagerBinary = binaryOperator !== '' && !SHORT_CIRCUIT_OPERATORS.has(binaryOperator);
-    let childMustRun =
-      mustRun &&
-      (isTry || insideForInitializer || eagerBinary || MUST_RUN_CONTAINER_TYPES.has(node.type));
+    let childMustRun = mustRun && evaluatesChildren(node, binaryOperator);
     const finallyNeverRuns = isTry && straightLineEndsRequest(node, mayExit);
     const finallyCertain = mustRun && isTry && !exitSkipsFinally(node);
-    const shortCircuitLeft = SHORT_CIRCUIT_OPERATORS.has(binaryOperator)
-      ? (node.children ?? []).find((child) => child.isNamed)
-      : undefined;
-    const forInitializer =
-      node.type === 'for_statement' ? node.childForFieldName('initialize') : undefined;
-    const alwaysEvaluated =
-      node.type === 'conditional_expression'
-        ? (node.children ?? []).find((child) => child.isNamed)
-        : node.type === 'return_statement'
-          ? (node.children ?? []).find((child) => child.isNamed && child.type !== 'return')
-          : undefined;
-    const ordered: WalkFrame[] = [];
-    for (const child of children) {
+    // Tree-sitter may return different JS wrappers for the same syntax node.
+    const operandId = requiredOperand(node, binaryOperator)?.id;
+    const condition = node.type === 'if_statement' || node.type === 'while_statement';
+
+    // Undefined rules out the child altogether. False still allows a conditional include.
+    const execution = (child: SyntaxNode): boolean | undefined => {
       if (isTry && child.type === 'catch_clause') {
         const first = node
           .childForFieldName('body')
           ?.namedChildren.find((item) => item.type !== 'comment');
-        if (catchMissesThrow(child, first)) continue;
+        return catchMissesThrow(child, first) ? undefined : false;
       }
-      // `exit` / `die` skips `finally`, so requires there are not possible loads.
-      if (isTry && child.type === 'finally_clause' && finallyNeverRuns) continue;
-      let runs = childMustRun;
-      if (skippedByForwardGoto(child, gotoSkips)) runs = false;
-      else if (isTry && child.type === 'finally_clause') runs = finallyCertain;
-      else if (isTry && child.type === 'catch_clause') runs = false;
-      else if (
-        ((node.type === 'if_statement' || node.type === 'while_statement') &&
-          child.type === 'parenthesized_expression') ||
-        child === shortCircuitLeft ||
-        child === alwaysEvaluated ||
-        child === forInitializer
-      )
-        runs = mustRun;
+      // An exit or die skips finally, even when it contains a require.
+      if (isTry && child.type === 'finally_clause' && finallyNeverRuns) return undefined;
+      if (skippedByForwardGoto(child, gotoSkips)) return false;
+      if (isTry && child.type === 'finally_clause') return finallyCertain;
+      if ((condition && child.type === 'parenthesized_expression') || child.id === operandId)
+        return mustRun;
+      return childMustRun;
+    };
+
+    const ordered: WalkFrame[] = [];
+    for (const child of children) {
+      const runs = execution(child);
+      if (runs === undefined) continue;
       ordered.push({
         node: child,
         group,
@@ -527,9 +563,8 @@ export function extractPhpRouterRequireBindings(
         scope: frame.scope,
       });
       if (SEQUENTIAL_BLOCK_TYPES.has(node.type) && statementExitsUnconditionally(child)) break;
-      if (!isTry || child.type !== 'finally_clause') {
-        if (mayExit.has(child.id)) childMustRun = false;
-      }
+      if (mayExit.has(child.id) && !(isTry && child.type === 'finally_clause'))
+        childMustRun = false;
     }
     for (let i = ordered.length - 1; i >= 0; i--) walk.push(ordered[i]);
   };
@@ -551,41 +586,33 @@ export function extractPhpRouterRequireBindings(
     const arg = requireArgument(node);
     if (arg !== undefined) {
       const requiredPath = resolveRequirePath(relHost, arg);
-      if (requiredPath && isPhpRouteFile(requiredPath)) {
-        const once = isOnceRequire(node);
-        if (!mustRun && !deferred && alreadyLoaded(node, requiredPath, once)) continue;
-        const ctx = group ?? EMPTY_ROUTE_GROUP_CONTEXT;
-        bindings.push({
-          filePath: relHost,
-          requiredPath,
-          prefix: ctx.prefix,
-          namespace: ctx.namespace,
-          namespaceResets: ctx.namespaceResets,
-          middleware: [...ctx.middleware],
-          namePrefix: ctx.namePrefix,
-          controller: ctx.controller,
-          lineNumber: node.startPosition.row,
-          column: node.startPosition.column,
-          once,
-          appliesContext: group !== null,
-          receiverKind: group?.receiverKind,
-          unguarded: mustRun,
-          deferred,
-        });
-      }
+      if (!requiredPath || !isPhpRouteFile(requiredPath)) continue;
+      const once = isOnceRequire(node);
+      if (!mustRun && !deferred && alreadyLoaded(node, requiredPath, once)) continue;
+      const ctx = group ?? EMPTY_ROUTE_GROUP_CONTEXT;
+      bindings.push({
+        filePath: relHost,
+        requiredPath,
+        prefix: ctx.prefix,
+        namespace: ctx.namespace,
+        namespaceResets: ctx.namespaceResets,
+        middleware: [...ctx.middleware],
+        namePrefix: ctx.namePrefix,
+        controller: ctx.controller,
+        lineNumber: node.startPosition.row,
+        column: node.startPosition.column,
+        once,
+        appliesContext: group !== null,
+        receiverKind: group?.receiverKind,
+        unguarded: mustRun,
+        deferred,
+      });
       continue;
     }
 
     const nested = phpRouteGroup(node, frame.scope);
     if (nested) {
-      const { body, context, kind, scope } = nested;
-      if (context.controller) {
-        context.controller =
-          scope.aliases.get(context.controller.toLowerCase()) ?? context.controller;
-      }
-      const inner = extendRouteGroupContext(group ?? EMPTY_ROUTE_GROUP_CONTEXT, context, kind);
-      // Both frameworks run the group closure immediately.
-      walk.push({ node: body, group: { ...inner, receiverKind: kind }, mustRun, deferred, scope });
+      walk.push(groupBodyFrame(frame, nested));
       continue;
     }
 

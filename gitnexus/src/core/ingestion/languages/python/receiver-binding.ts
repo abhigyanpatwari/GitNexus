@@ -345,7 +345,8 @@ function rebindsName(node: SyntaxNode, name: string): boolean {
 
 /** A final conditional has no fallthrough only when every arm returns. */
 function endsWithReturn(body: SyntaxNode | null): boolean {
-  const last = body?.namedChildren.filter((child) => child.type !== 'comment').at(-1);
+  let last = body?.lastNamedChild;
+  while (last?.type === 'comment') last = last.previousNamedSibling;
   if (last?.type !== 'if_statement') return last?.type === 'return_statement';
   const alternatives = last.childrenForFieldName('alternative');
   return (

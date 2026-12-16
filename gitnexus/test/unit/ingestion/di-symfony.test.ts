@@ -202,13 +202,13 @@ services:
   });
 
   it('keeps aliases when the file uses Symfony YAML tags', () => {
-    const yaml = `
+    const yaml = String.raw`
 services:
-  App\\Log\\Logger: '@App\\Log\\FileLogger'
+  App\Log\Logger: !custom { alias: App\Log\FileLogger }
   app.handlers:
-    class: App\\Handler\\Composite
+    class: App\Handler\Composite
     arguments:
-      \$handlers: !tagged_iterator app.handler
+      $handlers: !tagged_iterator app.handler
 `;
     const aliases = parseSymfonyServicesYaml(yaml, 'config/services.yaml');
     expect(aliases).toEqual([
@@ -347,7 +347,7 @@ describe('di phase — Symfony constructor autowiring (#1857)', () => {
       (e) => e.sourceId === orderId,
     );
     const preferred = injects.filter((e) => e.targetId === fileLoggerId);
-    expect(preferred.length).toBe(1);
+    expect(preferred).toHaveLength(1);
     expect(preferred[0].confidence).toBeGreaterThanOrEqual(0.9);
     expect(preferred[0].reason).toMatch(/services\.yaml alias/i);
   });

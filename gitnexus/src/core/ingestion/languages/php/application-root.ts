@@ -7,7 +7,8 @@ export function applicationRootResolver(isRoot: (dir: string) => boolean) {
   function rootOf(dir: string): string | null {
     const cached = cache.get(dir);
     if (cached !== undefined) return cached;
-    const root = isRoot(dir) ? dir : dir === '' ? null : rootOf(directoryOf(dir));
+    let root: string | null = dir;
+    if (!isRoot(dir)) root = dir === '' ? null : rootOf(directoryOf(dir));
     cache.set(dir, root);
     return root;
   }

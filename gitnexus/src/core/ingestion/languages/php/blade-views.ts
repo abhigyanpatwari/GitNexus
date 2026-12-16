@@ -292,7 +292,7 @@ const replaceBlocks = (
   let from = 0;
   let start = text.indexOf(open);
   while (start !== -1) {
-    if (open[0] === '@' && text[start - 1] === '@') {
+    if (open.startsWith('@') && text[start - 1] === '@') {
       start = text.indexOf(open, start + open.length);
       continue;
     }

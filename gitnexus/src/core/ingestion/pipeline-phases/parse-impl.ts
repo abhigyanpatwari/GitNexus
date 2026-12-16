@@ -15,7 +15,6 @@
  * @module
  */
 
-import type { LanguageProvider, RouteRetention } from '../language-provider.js';
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
 import {
@@ -121,6 +120,8 @@ import {
   prepareRouteConstantsByProvider,
   runPostParseHooks,
   type ExtractedRouteRequireBinding,
+  type LanguageProvider,
+  type RouteRetention,
 } from '../language-provider.js';
 import {
   resolveInheritedSpringRoutes,

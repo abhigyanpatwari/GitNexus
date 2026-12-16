@@ -670,6 +670,27 @@ $app->router->group(['prefix' => 'api'], function ($router) {
     expect(webContexts(source)).toBeUndefined();
   });
 
+  it('runs the whole for initializer in finally even when the loop body is skipped', () => {
+    const bindings = extractBindings(
+      `<?php
+try {
+  throw new Error();
+} catch (Exception $e) {
+  require_once __DIR__ . '/../routes/skip.php';
+} finally {
+  for ($i = 0, require_once __DIR__ . '/../routes/web.php'; false; $i++) {
+    require_once __DIR__ . '/../routes/body.php';
+  }
+}
+`,
+      'bootstrap/app.php',
+    );
+    expect(bindings.map((binding) => [binding.requiredPath, binding.unguarded])).toEqual([
+      ['routes/web.php', true],
+      ['routes/body.php', false],
+    ]);
+  });
+
   it('a conditional exit still leaves the finally require as a possible load', () => {
     const bindings = extractBindings(
       `<?php

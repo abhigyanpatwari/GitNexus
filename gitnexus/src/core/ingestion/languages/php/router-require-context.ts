@@ -1,3 +1,4 @@
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { ExtractedPhpRoute } from '../../route-extractors/laravel.js';
 import type { ExtractedPhpRouteRequireBinding } from './router-require-bindings.js';
 import {
@@ -101,7 +102,7 @@ function entryHosts(outgoing: Map<string, Edge[]>): string[] {
       }
     }
   };
-  for (const host of [...outgoing.keys()].sort()) visit(host, true);
+  for (const host of [...outgoing.keys()].sort(compareCodeUnits)) visit(host, true);
   visited.clear();
   const starts: string[] = [];
   for (const host of finish.reverse()) {
@@ -109,7 +110,7 @@ function entryHosts(outgoing: Map<string, Edge[]>): string[] {
     starts.push(host);
     visit(host, false);
   }
-  return starts.sort();
+  return starts.sort(compareCodeUnits);
 }
 
 /**
@@ -128,12 +129,12 @@ export function resolvePhpRouterRequireBindings(
   files: Iterable<string>,
   bindings: readonly ExtractedPhpRouteRequireBinding[],
 ): Map<string, PhpRouteRequireContext[]> {
-  const fileSet = new Set([...files].map((f) => f.replace(/\\/g, '/')));
+  const fileSet = new Set([...files].map((f) => f.replaceAll('\\', '/')));
 
   const outgoing = new Map<string, Edge[]>();
   for (const binding of bindings) {
-    const host = binding.filePath.replace(/\\/g, '/');
-    const target = binding.requiredPath.replace(/\\/g, '/');
+    const host = binding.filePath.replaceAll('\\', '/');
+    const target = binding.requiredPath.replaceAll('\\', '/');
     if (!fileSet.has(target) || !isPhpRouteFile(target)) continue;
     const list = outgoing.get(host);
     if (list) list.push({ target, binding });
@@ -150,7 +151,7 @@ export function resolvePhpRouterRequireBindings(
   };
   const contextsByFile = new Map<string, Map<string, PhpRouteRequireContext>>();
   const expansionLoads = new Map<string, Set<string>>();
-  const loadedKey = (files: Set<string>) => [...files].sort().join('\0');
+  const loadedKey = (files: Set<string>) => [...files].sort(compareCodeUnits).join('\0');
   const record = (file: string, key: string, ctx: PhpRouteRequireContext): boolean => {
     let contexts = contextsByFile.get(file);
     if (!contexts) {
@@ -177,6 +178,30 @@ export function resolvePhpRouterRequireBindings(
     for (const file of after) if (!before.has(file)) extra.add(file);
     expansionLoads.set(key, extra);
   };
+  const expandTarget = (
+    edge: Edge,
+    ctx: PhpRouteRequireContext,
+    chain: Chain,
+    loaded: Set<string>,
+  ): Set<string> => {
+    const key = contextKey(ctx);
+    if (!record(edge.target, key, ctx)) return loaded;
+
+    // A conditional include contributes routes without proving that its
+    // target or dependencies loaded for later siblings.
+    const { unguarded } = edge.binding;
+    const next = unguarded ? new Set(loaded).add(edge.target) : loaded;
+    const loadKey = `${edge.target}\0${key}\0${loadedKey(next)}`;
+    const cached = expansionLoads.get(loadKey);
+    if (cached) {
+      if (!unguarded) return loaded;
+      for (const file of cached) next.add(file);
+      return next;
+    }
+    const after = expand(edge.target, ctx, chain, next);
+    rememberLoads(loadKey, next, after);
+    return unguarded ? after : loaded;
+  };
   const expand = (
     file: string,
     incoming: PhpRouteRequireContext,
@@ -192,28 +217,7 @@ export function resolvePhpRouterRequireBindings(
       // A require inside a function does not run as the file loads, so it does
       // not inherit the context that loaded this file.
       const base = edge.binding.deferred ? IDENTITY_CONTEXT : incoming;
-      const ctx = composeContext(base, edge.binding);
-      const key = contextKey(ctx);
-      if (!record(edge.target, key, ctx)) continue;
-      if (!edge.binding.unguarded) {
-        const loadKey = `${edge.target}\0${key}\0${loadedKey(current)}`;
-        if (!expansionLoads.has(loadKey)) {
-          const after = expand(edge.target, ctx, here, current);
-          rememberLoads(loadKey, current, after);
-        }
-        continue;
-      }
-      const next = new Set(current);
-      next.add(edge.target);
-      const loadKey = `${edge.target}\0${key}\0${loadedKey(next)}`;
-      const cached = expansionLoads.get(loadKey);
-      if (cached) {
-        for (const file of cached) next.add(file);
-        current = next;
-        continue;
-      }
-      current = expand(edge.target, ctx, here, next);
-      rememberLoads(loadKey, next, current);
+      current = expandTarget(edge, composeContext(base, edge.binding), here, current);
     }
     return current;
   };
@@ -286,7 +290,7 @@ export function applyPhpRouterRequireContexts(
 
   const expanded: ExtractedPhpRoute[] = [];
   for (const route of routes) {
-    const normalizedPath = route.filePath.replace(/\\/g, '/');
+    const normalizedPath = route.filePath.replaceAll('\\', '/');
     const contexts = contextsByFile.get(normalizedPath);
     if (!contexts?.length) {
       expanded.push(route);

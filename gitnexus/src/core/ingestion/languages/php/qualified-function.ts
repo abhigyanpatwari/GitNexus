@@ -97,9 +97,9 @@ export function phpTypeFqn(calleeText: string, context: PhpNameContext): string 
       parsedImport.importedSymbolKind === 'type' &&
       asciiLowerCase(parsedImport.localName) === head,
   );
-  return imported === undefined
-    ? within(context.namespace, path)
-    : `${imported.targetRaw.replace(/^\\+/, '')}${separator < 0 ? '' : path.slice(separator)}`;
+  if (imported === undefined) return within(context.namespace, path);
+  const suffix = separator < 0 ? '' : path.slice(separator);
+  return imported.targetRaw.replace(/^\\+/, '') + suffix;
 }
 
 /**

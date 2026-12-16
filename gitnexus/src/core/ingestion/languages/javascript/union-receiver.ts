@@ -39,7 +39,7 @@ export function parseJsUnionArms(spelling: string): readonly string[] | null | u
 
   const unwrapped = stripOuterBalancedParens(spelling);
   const rawArms = unwrapped.split('|').map(stripOuterBalancedParens);
-  if (rawArms.some((arm) => arm === '')) return null;
+  if (rawArms.includes('')) return null;
 
   const nonNull = rawArms.filter((arm) => !NULLISH_ARMS.has(arm));
   if (nonNull.length === 0) return null;

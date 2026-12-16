@@ -120,14 +120,14 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
   const detect = {
     ...DEFAULT_DETECT,
     http_client_aliases: [] as string[],
-    ...((rawDetect as object) || {}),
+    ...(rawDetect as object),
   };
   if (!Array.isArray(detect.http_client_aliases)) {
-    throw new Error('detect.http_client_aliases must be an array of strings');
+    throw new TypeError('detect.http_client_aliases must be an array of strings');
   }
   detect.http_client_aliases.forEach((alias, i) => {
     if (typeof alias !== 'string') {
-      throw new Error(`detect.http_client_aliases[${i}] must be a string`);
+      throw new TypeError(`detect.http_client_aliases[${i}] must be a string`);
     }
   });
   const matching = { ...DEFAULT_MATCHING, ...((raw.matching as object) || {}) };

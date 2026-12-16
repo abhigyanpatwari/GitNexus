@@ -44,7 +44,7 @@ function stripArmQualifier(arm: string): string {
  */
 function normalizeJsUnionTypeText(rawText: string): string | null {
   const unwrapped = stripOuterBalancedParens(rawText);
-  if (/[<>{}:]|(\[\])$/.test(unwrapped)) return null;
+  if (/[<>{}:]/.test(unwrapped) || unwrapped.endsWith('[]')) return null;
   if (!unwrapped.includes('|')) {
     return unwrapped === rawText.trim() ? null : unwrapped;
   }

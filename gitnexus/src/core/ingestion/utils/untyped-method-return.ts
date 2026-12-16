@@ -61,7 +61,9 @@ function returnAliases(
 }
 
 function lastStatement(node: SyntaxNode): SyntaxNode | undefined {
-  return node.namedChildren.filter((child) => !child.isExtra).at(-1);
+  let last = node.lastNamedChild;
+  while (last?.isExtra) last = last.previousNamedSibling;
+  return last ?? undefined;
 }
 
 function endsWithGuaranteedReturn(stmt: SyntaxNode, config: UntypedMethodReturnConfig): boolean {

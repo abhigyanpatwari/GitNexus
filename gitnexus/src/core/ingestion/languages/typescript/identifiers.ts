@@ -261,63 +261,65 @@ function hasHoistedVar(hoistRoot: SyntaxNode, name: string): boolean {
   return false;
 }
 
-function isSymbolShadowed(node: SyntaxNode): boolean {
-  let prev: SyntaxNode = node;
-  for (let scope: SyntaxNode | null = node.parent; scope !== null; scope = scope.parent) {
-    if (scope.type === 'method_definition' && prev.id === scope.childForFieldName('name')?.id) {
-      prev = scope;
-      continue;
-    }
-    if (
-      (scope.type === 'class' || scope.type === 'class_declaration') &&
-      prev.id === scope.childForFieldName('body')?.id &&
-      scope.childForFieldName('name')?.text === 'Symbol'
-    ) {
-      return true;
-    }
-    if (FUNCTION_SCOPE_TYPES.has(scope.type)) {
-      if (
-        (scope.type === 'function_expression' || scope.type === 'generator_function') &&
+function functionBindsSymbol(scope: SyntaxNode): boolean {
+  if (
+    (scope.type === 'function_expression' || scope.type === 'generator_function') &&
+    scope.childForFieldName('name')?.text === 'Symbol'
+  )
+    return true;
+  const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
+  return patternDeclaresName(params, 'Symbol');
+}
+
+function loopBindsSymbol(scope: SyntaxNode): boolean {
+  if (scope.type === 'for_statement') {
+    const init = scope.childForFieldName('initializer');
+    return !!init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, 'Symbol');
+  }
+  const left = scope.childForFieldName('left');
+  if (!left) return false;
+  const hasDeclKind = scope.children.some(
+    (child) => child.type === 'var' || child.type === 'let' || child.type === 'const',
+  );
+  return (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) && patternDeclaresName(left, 'Symbol');
+}
+
+function scopeBindsSymbol(scope: SyntaxNode, child: SyntaxNode): boolean {
+  if (FUNCTION_SCOPE_TYPES.has(scope.type)) return functionBindsSymbol(scope);
+  switch (scope.type) {
+    case 'class':
+    case 'class_declaration':
+      return (
+        child.id === scope.childForFieldName('body')?.id &&
         scope.childForFieldName('name')?.text === 'Symbol'
-      )
-        return true;
-      const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
-      if (patternDeclaresName(params, 'Symbol')) return true;
-    } else if (scope.type === 'catch_clause') {
-      if (patternDeclaresName(scope.childForFieldName('parameter'), 'Symbol')) return true;
-    } else if (scope.type === 'for_statement') {
-      const init = scope.childForFieldName('initializer');
-      if (init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, 'Symbol')) {
-        return true;
-      }
-    } else if (scope.type === 'for_in_statement') {
-      const left = scope.childForFieldName('left');
-      const hasDeclKind = scope.children.some(
-        (c) => c.type === 'var' || c.type === 'let' || c.type === 'const',
       );
-      if (
-        left &&
-        (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) &&
-        patternDeclaresName(left, 'Symbol')
-      ) {
-        return true;
-      }
-    } else if (scope.type === 'switch_body') {
-      for (const clause of scope.namedChildren) {
-        if (clause.type !== 'switch_case' && clause.type !== 'switch_default') continue;
-        for (const stmt of clause.namedChildren) {
-          if (statementDeclaresName(stmt, 'Symbol')) return true;
-        }
-      }
-    } else if (BLOCK_SCOPE_TYPES.has(scope.type)) {
-      for (const stmt of scope.namedChildren) {
-        if (statementDeclaresName(stmt, 'Symbol')) return true;
-      }
-    }
-    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, 'Symbol')) {
-      return true;
-    }
-    prev = scope;
+    case 'catch_clause':
+      return patternDeclaresName(scope.childForFieldName('parameter'), 'Symbol');
+    case 'for_statement':
+    case 'for_in_statement':
+      return loopBindsSymbol(scope);
+    case 'switch_body':
+      return scope.namedChildren.some(
+        (clause) =>
+          (clause.type === 'switch_case' || clause.type === 'switch_default') &&
+          clause.namedChildren.some((stmt) => statementDeclaresName(stmt, 'Symbol')),
+      );
+    default:
+      return (
+        BLOCK_SCOPE_TYPES.has(scope.type) &&
+        scope.namedChildren.some((stmt) => statementDeclaresName(stmt, 'Symbol'))
+      );
+  }
+}
+
+function isSymbolShadowed(node: SyntaxNode): boolean {
+  for (let child = node; child.parent; child = child.parent) {
+    const scope = child.parent;
+    // A computed method key is evaluated outside the method's own scope.
+    if (scope.type === 'method_definition' && child.id === scope.childForFieldName('name')?.id)
+      continue;
+    if (scopeBindsSymbol(scope, child)) return true;
+    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, 'Symbol')) return true;
   }
   return false;
 }

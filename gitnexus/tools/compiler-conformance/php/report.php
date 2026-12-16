@@ -1,12 +1,16 @@
 <?php
 declare(strict_types=1);
 
+final class ConformanceException extends RuntimeException
+{
+}
+
 if (PHP_VERSION_ID < 80200) {
-    throw new RuntimeException('PHP conformance requires PHP 8.2 or newer');
+    throw new ConformanceException('PHP conformance requires PHP 8.2 or newer');
 }
 
 $file = realpath(__DIR__ . '/../../../test/fixtures/compiler-conformance/php-dispatch/Dispatch.php');
-require $file;
+require_once $file;
 
 $calls = [];
 
@@ -21,7 +25,7 @@ function observe(): void
         ? new ReflectionMethod($caller['class'], $caller['function'])
         : new ReflectionFunction($caller['function']);
     if ($target['file'] !== $file || $origin->getFileName() !== $file || $method->getFileName() !== $file) {
-        throw new RuntimeException('Expected a call inside the PHP fixture');
+        throw new ConformanceException('Expected a call inside the PHP fixture');
     }
     $calls[] = [
         'line' => $target['line'],
@@ -34,7 +38,7 @@ function observe(): void
 exercise(new Retry(), new Refresh());
 try {
     invalid(new Stop());
-    throw new RuntimeException('Missing PHP dispatch error');
+    throw new ConformanceException('Missing PHP dispatch error');
 } catch (Error $error) {
     $message = $error->getMessage();
     if ($error->getFile() !== $file || !preg_match('/^Call to a member function (\w+)\(\) on \w+$/D', $message, $match)) {

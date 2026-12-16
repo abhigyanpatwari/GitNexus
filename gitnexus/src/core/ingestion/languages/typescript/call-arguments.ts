@@ -370,6 +370,35 @@ function indexInapplicableFluentCalls(
   }
 }
 
+function indexFileCallArguments(
+  file: ParsedFile,
+  families: OverloadFamilies,
+  fluent: FluentMethods,
+  indexes: ScopeResolutionIndexes,
+): void {
+  const declarations = declarationScope(file.captureSideChannel);
+  const argumentFacts = declarations?.callArguments;
+  const producers = declarations?.indexedInvocations?.producers;
+  const assignments = file.callResultAssignmentSites ?? [];
+  if (
+    !fluent.names.size &&
+    !file.callableFlowSites?.length &&
+    !assignments.length &&
+    !argumentFacts &&
+    !producers
+  )
+    return;
+  const calls = indexReferenceCalls(file.referenceSites, families, fluent.names, argumentFacts);
+  if (!calls) return;
+  if (producers) indexOverloadedReceivers(producers, calls, families);
+  const usesByScope = assignmentScopes(assignments);
+  for (const fact of file.callableFlowSites ?? [])
+    recordArgumentUse(fact, calls, families, fluent.names, usesByScope, indexes);
+  if (fluent.names.size) indexInapplicableFluentCalls(calls, fluent, indexes);
+  for (const assignment of assignments)
+    recordAssignmentUse(assignment, calls, families, usesByScope);
+}
+
 /** Join worker facts after imports and their local aliases have been bound. */
 export function indexTsCallArguments(
   files: readonly ParsedFile[],
@@ -379,29 +408,7 @@ export function indexTsCallArguments(
   const families = indexOverloadFamilies(files, indexes);
   const fluent = fluentMethodsByOwner(files);
   if (!families.methodOwners.size && !families.functionNames.size && !fluent.names.size) return;
-  for (const file of files) {
-    const declarations = declarationScope(file.captureSideChannel);
-    const argumentFacts = declarations?.callArguments;
-    const producers = declarations?.indexedInvocations?.producers;
-    const assignments = file.callResultAssignmentSites ?? [];
-    if (
-      !fluent.names.size &&
-      !file.callableFlowSites?.length &&
-      !assignments.length &&
-      !argumentFacts &&
-      !producers
-    )
-      continue;
-    const calls = indexReferenceCalls(file.referenceSites, families, fluent.names, argumentFacts);
-    if (!calls) continue;
-    if (producers) indexOverloadedReceivers(producers, calls, families);
-    const usesByScope = assignmentScopes(assignments);
-    for (const fact of file.callableFlowSites ?? [])
-      recordArgumentUse(fact, calls, families, fluent.names, usesByScope, indexes);
-    if (fluent.names.size) indexInapplicableFluentCalls(calls, fluent, indexes);
-    for (const assignment of assignments)
-      recordAssignmentUse(assignment, calls, families, usesByScope);
-  }
+  for (const file of files) indexFileCallArguments(file, families, fluent, indexes);
 }
 
 /** Resolve a factory’s return annotation in the scope that declared it. */

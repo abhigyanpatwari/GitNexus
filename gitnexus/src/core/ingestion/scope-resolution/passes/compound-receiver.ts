@@ -915,6 +915,44 @@ function agreesWithReturnEvidence(other: SymbolDefinition, method: SymbolDefinit
   );
 }
 
+function hasConsistentInvocationResult(
+  ownerId: string,
+  lookup: MemberLookup,
+  methods: readonly SymbolDefinition[],
+  withoutArguments: boolean,
+): boolean {
+  const { options } = lookup;
+  const [method] = methods;
+  if (methods.some((def) => options.isMethodReturnUnavailable?.(def))) return false;
+  if (withoutArguments && methods.some((def) => (def.requiredParameterCount ?? 1) > 0))
+    return false;
+  if (
+    options.hoistedTypeBindingsRequireOwner &&
+    (methods.length !== 1 || ambiguousInheritedSignature(ownerId, method, lookup))
+  )
+    return false;
+  return methods.every((def) => agreesWithReturnEvidence(def, method));
+}
+
+/** A contract bound to this invocation is more specific than a hoisted annotation. */
+function boundInvocationResult(
+  methods: readonly SymbolDefinition[],
+  lookup: MemberLookup,
+): OwnerResult {
+  if (lookup.options.useMethodBody === false || methods.length !== 1) return undefined;
+  const { call, name } = lookup;
+  switch (call.bound?.(methods[0], name, call.instanceBound)) {
+    case 'receiver':
+      return 'self';
+    case 'declaring-type':
+      return 'declaring-type';
+    case 'super':
+      return 'super-without-arguments';
+    default:
+      return undefined;
+  }
+}
+
 function resolveMemberAtOwner(
   ownerId: string,
   lookup: MemberLookup,
@@ -935,22 +973,9 @@ function resolveMemberAtOwner(
   const methods = uniqueOwnedMethods(ownerId, lookup);
   const [method] = methods;
   if (!method) return direct;
-  if (methods.some((def) => options.isMethodReturnUnavailable?.(def))) return null;
-  if (withoutArguments && methods.some((def) => (def.requiredParameterCount ?? 1) > 0)) return null;
-  if (
-    options.hoistedTypeBindingsRequireOwner &&
-    (methods.length !== 1 || ambiguousInheritedSignature(ownerId, method, lookup))
-  )
-    return null;
-  if (!methods.every((def) => agreesWithReturnEvidence(def, method))) return null;
-  // A provider can bind a receiver-relative contract to this exact invocation.
-  // Its owner is more specific than the spelling in a hoisted annotation.
-  if (options.useMethodBody !== false && methods.length === 1) {
-    const bound = lookup.call.bound?.(method, name, lookup.call.instanceBound);
-    if (bound === 'receiver') return 'self';
-    if (bound === 'declaring-type') return bound;
-    if (bound === 'super') return 'super-without-arguments';
-  }
+  if (!hasConsistentInvocationResult(ownerId, lookup, methods, withoutArguments)) return null;
+  const bound = boundInvocationResult(methods, lookup);
+  if (bound !== undefined) return bound;
   const body = bodyResult(method, options);
   if (delegated && body === 'self') return body;
   const declared = declaredMemberResult(scope, methods, lookup);

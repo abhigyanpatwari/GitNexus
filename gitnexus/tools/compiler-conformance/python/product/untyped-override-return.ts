@@ -272,8 +272,7 @@ def use_saved(): return Saved().step().run()
       (edge) => edge.source === 'use_invalid_delegation' && edge.target === 'step',
     );
     const method = delegated && result.graph.getNode(delegated.rel.targetId);
-    if (!method || method.properties.startLine === undefined)
-      throw new Error('Missing.step was not found');
+    if (method?.properties.startLine === undefined) throw new Error('Missing.step was not found');
     expect(
       calls.filter((edge) => edge.rel.sourceId === method.id && edge.target === 'step'),
     ).toEqual([]);

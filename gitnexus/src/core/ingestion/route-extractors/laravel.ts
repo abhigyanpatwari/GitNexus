@@ -10,6 +10,7 @@ import {
   mergeLaravelRouteName,
   mergeLumenRouteName,
   qualifyStringActionController,
+  trimRouteNamespace,
   type ComposedRouteGroupContext,
   type PhpRouteReceiverKind,
   type RouteGroupContext,
@@ -113,13 +114,6 @@ function phpMethodName(node: SyntaxNode): string | null {
   return lower === 'apiresource' ? 'apiResource' : lower;
 }
 
-function isPhpRouterHttpCall(node: SyntaxNode, scope: PhpRouteScope): boolean {
-  if (node.type !== 'member_call_expression') return false;
-  if (!isRouterReceiver(getMemberObject(node), scope)) return false;
-  const method = phpMethodName(node);
-  return method !== null && LUMEN_HTTP_METHODS.has(method);
-}
-
 /** Check if node is a scoped_call_expression with object 'Route' */
 function isRouteStaticCall(node: SyntaxNode, scope: PhpRouteScope): boolean {
   if (node.type !== 'scoped_call_expression') return false;
@@ -128,7 +122,8 @@ function isRouteStaticCall(node: SyntaxNode, scope: PhpRouteScope): boolean {
   const imported = scope.aliases.get(name);
   if (!imported && name === 'route') return true;
   return (
-    (imported ?? name)?.replace(/^\\/, '').toLowerCase() === 'illuminate\\support\\facades\\route'
+    (imported ?? name)?.replace(/^\\/, '').toLowerCase() ===
+    String.raw`illuminate\support\facades\route`
   );
 }
 
@@ -194,52 +189,44 @@ function firstCallArgument(argsNode: SyntaxNode | null): SyntaxNode | null {
  */
 export type PhpLiteralLeaf = (node: SyntaxNode) => string | null | undefined;
 
-const CONCAT = Symbol('concat');
+function pushLiteralOperands(node: SyntaxNode, work: SyntaxNode[]): boolean {
+  if (node.type === 'parenthesized_expression') {
+    const inner = node.namedChildren?.find((child) => child.type !== 'comment');
+    if (!inner) return false;
+    work.push(inner);
+    return true;
+  }
+  if (node.type !== 'binary_expression' || node.childForFieldName?.('operator')?.type !== '.') {
+    return false;
+  }
+  const left = node.childForFieldName?.('left');
+  const right = node.childForFieldName?.('right');
+  if (!left || !right) return false;
+  work.push(right, left);
+  return true;
+}
 
-/**
- * Fold a literal string or `.`-concatenation of literals; `null` otherwise.
- * Iterative, and keyed by position rather than node identity: tree-sitter
- * wrappers are not stable across reads, so identity-keyed state can miss.
- */
+function literalString(node: SyntaxNode | null | undefined): string | null {
+  return node?.type === 'string' || node?.type === 'encapsed_string' ? readPhpString(node) : null;
+}
+
+/** Visit concatenation leaves left to right without recursing or comparing node identities. */
 export function foldPhpStringLiteral(
   node: SyntaxNode | null | undefined,
   leaf?: PhpLiteralLeaf,
 ): string | null {
   if (!node) return null;
-  const work: (SyntaxNode | typeof CONCAT)[] = [node];
-  const values: (string | null)[] = [];
+  const work = [node];
+  const parts: string[] = [];
   while (work.length > 0) {
     const item = work.pop();
-    if (item === CONCAT) {
-      const right = values.pop() ?? null;
-      const left = values.pop() ?? null;
-      values.push(left !== null && right !== null ? left + right : null);
-      continue;
-    }
     const known = leaf?.(item);
-    if (known !== undefined) {
-      values.push(known);
-      continue;
-    }
-    if (item.type === 'string' || item.type === 'encapsed_string') {
-      values.push(readPhpString(item));
-    } else if (item.type === 'parenthesized_expression') {
-      const inner = item.namedChildren?.find((c: SyntaxNode) => c.type !== 'comment');
-      if (inner) work.push(inner);
-      else values.push(null);
-    } else if (item.type === 'binary_expression') {
-      const left = item.childForFieldName?.('left');
-      const right = item.childForFieldName?.('right');
-      if (item.childForFieldName?.('operator')?.type !== '.' || !left || !right) {
-        values.push(null);
-      } else {
-        work.push(CONCAT, right, left);
-      }
-    } else {
-      values.push(null);
-    }
+    if (known === undefined && pushLiteralOperands(item, work)) continue;
+    const value = known === undefined ? literalString(item) : known;
+    if (value === null) return null;
+    parts.push(value);
   }
-  return values.pop() ?? null;
+  return parts.join('');
 }
 
 /** First route URI argument: literal string or pure literal concatenation, else null. */
@@ -261,26 +248,21 @@ function readMiddlewareTokensFromValue(
   val: SyntaxNode | null | undefined,
   kind: PhpRouteReceiverKind,
 ): string[] {
-  if (!val) return [];
-  if (val.type === 'string' || val.type === 'encapsed_string') {
-    const raw = readPhpString(val);
+  if (val?.type !== 'array_creation_expression') {
+    const raw = literalString(val);
     if (!raw) return [];
     return kind === 'lumen' ? expandMiddlewareTokens(raw) : [raw];
   }
-  if (val.type === 'array_creation_expression') {
-    const items: string[] = [];
-    for (const el of val.children ?? []) {
-      if (el.type !== 'array_element_initializer') continue;
-      const str = el.children?.find(
-        (c: SyntaxNode) => c.type === 'string' || c.type === 'encapsed_string',
-      );
-      const raw = str ? readPhpString(str) : null;
-      if (!raw) continue;
-      items.push(raw);
-    }
-    return items;
+  const items: string[] = [];
+  for (const el of val.children ?? []) {
+    if (el.type !== 'array_element_initializer') continue;
+    const str = el.children?.find(
+      (child) => child.type === 'string' || child.type === 'encapsed_string',
+    );
+    const raw = readPhpString(str);
+    if (raw) items.push(raw);
   }
-  return [];
+  return items;
 }
 
 /** Extract middleware from arguments — handles string or array */
@@ -346,12 +328,12 @@ function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): string {
   if (!doubleQuoted) return body === '\\' || body === "'" ? body : esc;
   const simple = PHP_DOUBLE_QUOTED_SIMPLE_ESCAPES[body];
   if (simple !== undefined) return simple;
-  if (/^[0-7]{1,3}$/.test(body)) return String.fromCharCode(parseInt(body, 8) & 0xff);
+  if (/^[0-7]{1,3}$/.test(body)) return String.fromCodePoint(Number.parseInt(body, 8) & 0xff);
   const hex = /^x([0-9A-Fa-f]{1,2})$/.exec(body);
-  if (hex) return String.fromCharCode(parseInt(hex[1], 16));
+  if (hex) return String.fromCodePoint(Number.parseInt(hex[1], 16));
   const unicode = /^u\{([0-9A-Fa-f]+)\}$/.exec(body);
   if (unicode) {
-    const codePoint = parseInt(unicode[1], 16);
+    const codePoint = Number.parseInt(unicode[1], 16);
     if (codePoint <= 0x10ffff) return String.fromCodePoint(codePoint);
   }
   return esc;
@@ -415,6 +397,17 @@ function stringControllerTarget(action: string) {
   };
 }
 
+/** Include unrecognised keys so a keyed action never looks like a positional pair. */
+function* keyedRouteOptions(array: SyntaxNode) {
+  for (const element of array.children ?? []) {
+    if (element.type !== 'array_element_initializer') continue;
+    const children = element.children ?? [];
+    const arrow = children.findIndex((child) => child.type === '=>');
+    if (arrow === -1) continue;
+    yield { key: readPhpString(children[arrow - 1]), value: children[arrow + 1] };
+  }
+}
+
 function parseAssociativeRouteAction(
   handlerNode: SyntaxNode,
   kind: PhpRouteReceiverKind = 'laravel',
@@ -432,22 +425,12 @@ function parseAssociativeRouteAction(
   let actionRouteName: string | null = null;
   const actionMiddleware: string[] = [];
   let keyed = false;
-  for (const el of handlerNode.children ?? []) {
-    if (el.type !== 'array_element_initializer') continue;
-    const children = el.children ?? [];
-    const arrowIdx = children.findIndex((c: SyntaxNode) => c.type === '=>');
-    if (arrowIdx === -1) continue;
+  for (const { key, value } of keyedRouteOptions(handlerNode)) {
     keyed = true;
-    const key = readPhpString(children[arrowIdx - 1]);
-    const val = children[arrowIdx + 1];
-    if (key === 'uses') {
-      uses = val?.type === 'string' || val?.type === 'encapsed_string' ? readPhpString(val) : null;
-    } else if (key === 'as') {
-      actionRouteName =
-        val?.type === 'string' || val?.type === 'encapsed_string' ? readPhpString(val) : null;
-    } else if (key === 'middleware') {
-      actionMiddleware.push(...readMiddlewareTokensFromValue(val, kind));
-    }
+    if (key === 'uses') uses = literalString(value);
+    else if (key === 'as') actionRouteName = literalString(value);
+    else if (key === 'middleware')
+      actionMiddleware.push(...readMiddlewareTokensFromValue(value, kind));
   }
   // Positional `[Ctrl::class, 'm']` has no keys. A keyed action without a
   // string `uses` (closure, dynamic value) has no resolvable handler.
@@ -465,6 +448,30 @@ function parseAssociativeRouteAction(
     };
   }
   return { ...stringControllerTarget(uses), actionRouteName, actionMiddleware };
+}
+
+/** Positional [UserController::class, 'index'] handler. */
+function positionalControllerTarget(handlerNode: SyntaxNode) {
+  const elements = (handlerNode.children ?? []).filter(
+    (child) => child.type === 'array_element_initializer',
+  );
+  const classAccess = elements[0]?.namedChildren.find((child) => child.type !== 'comment');
+  const ref =
+    classAccess?.type === 'class_constant_access_expression'
+      ? readControllerClassRef(classAccess)
+      : null;
+  const method =
+    ref?.simple && elements[1]
+      ? foldPhpStringLiteral(elements[1].namedChildren.find((child) => child.type !== 'comment'))
+      : null;
+  return {
+    controller: ref?.simple ?? null,
+    controllerQualified: ref?.qualified ?? null,
+    method,
+    bareMethod: null,
+    stringAction: false,
+    controllerAbsolute: false,
+  };
 }
 
 /** Extract controller class name from common Laravel handler argument shapes. */
@@ -503,43 +510,16 @@ function extractControllerTarget(
 
   // Array syntax: [UserController::class, 'index'] or ['uses' => 'Ctrl@method', ...]
   if (handlerNode.type === 'array_creation_expression') {
-    const assoc = parseAssociativeRouteAction(handlerNode, kind);
-    if (assoc) return assoc;
-    let controller: string | null = null;
-    let controllerQualified: string | null = null;
-    let method: string | null = null;
-    const elements: SyntaxNode[] = [];
-    for (const el of handlerNode.children ?? []) {
-      if (el.type === 'array_element_initializer') elements.push(el);
-    }
-    const classAccess = elements[0]?.namedChildren.find((child) => child.type !== 'comment');
-    if (classAccess?.type === 'class_constant_access_expression') {
-      const ref = readControllerClassRef(classAccess);
-      controller = ref.simple;
-      controllerQualified = ref.qualified;
-    }
-    if (controller && elements[1]) {
-      method = foldPhpStringLiteral(
-        elements[1].namedChildren.find((child) => child.type !== 'comment'),
-      );
-    }
-    return {
-      controller,
-      controllerQualified,
-      method,
-      bareMethod: null,
-      stringAction: false,
-      controllerAbsolute: false,
-    };
+    return (
+      parseAssociativeRouteAction(handlerNode, kind) ?? positionalControllerTarget(handlerNode)
+    );
   }
 
   // String syntax: 'UserController@index'. A bare string such as 'index'
   // becomes a method only when a surrounding Route::controller(...) group
   // supplies the controller class.
-  if (handlerNode.type === 'string' || handlerNode.type === 'encapsed_string') {
-    const text = readPhpString(handlerNode);
-    if (text) return stringControllerTarget(text);
-  }
+  const text = literalString(handlerNode);
+  if (text) return stringControllerTarget(text);
 
   // Class reference: UserController::class (invokable controller)
   if (handlerNode.type === 'class_constant_access_expression') {
@@ -578,27 +558,53 @@ function unwrapRouteChain(node: SyntaxNode, scope: PhpRouteScope): ChainedRouteC
   const attributes: { method: string; argsNode: SyntaxNode | null }[] = [];
 
   let current = node.children?.[0];
-
-  while (current) {
-    if (current.type === 'member_call_expression') {
-      const method = phpMethodName(current);
-      const args = getRouterCallArguments(current);
-      if (method) attributes.unshift({ method, argsNode: args });
-      current = current.children?.[0];
-    } else if (current.type === 'scoped_call_expression') {
-      if (!isRouteStaticCall(current, scope)) return null;
-
-      const method = phpMethodName(current);
-      const args = getRouterCallArguments(current);
-      if (method) attributes.unshift({ method, argsNode: args });
-
-      return { isRouteFacade: true, terminalMethod, attributes, terminalArgs, node };
-    } else {
-      break;
-    }
+  while (current?.type === 'member_call_expression') {
+    const method = phpMethodName(current);
+    if (method) attributes.unshift({ method, argsNode: getRouterCallArguments(current) });
+    current = current.children?.[0];
   }
+  if (!current || !isRouteStaticCall(current, scope)) return null;
+  const method = phpMethodName(current);
+  if (method) attributes.unshift({ method, argsNode: getRouterCallArguments(current) });
+  return { isRouteFacade: true, terminalMethod, attributes, terminalArgs, node };
+}
 
-  return null;
+function setGroupNamespace(
+  ctx: RouteGroupContext,
+  value: string | null,
+  kind: PhpRouteReceiverKind,
+) {
+  if (value === null) return;
+  ctx.namespaceResets = value.startsWith('\\');
+  ctx.namespace = kind === 'lumen' ? value : trimRouteNamespace(value);
+}
+
+function applyGroupOption(
+  ctx: RouteGroupContext,
+  key: string | null,
+  value: SyntaxNode | undefined,
+  kind: PhpRouteReceiverKind,
+) {
+  switch (key) {
+    case 'middleware':
+      ctx.middleware.push(...readMiddlewareTokensFromValue(value, kind));
+      break;
+    case 'prefix':
+      ctx.prefix = readPhpString(value);
+      break;
+    case 'as':
+    case 'name':
+      ctx.namePrefix = readPhpString(value);
+      break;
+    case 'controller':
+      if (value?.type === 'class_constant_access_expression') {
+        ctx.controller = classConstantReferenceText(value);
+      }
+      break;
+    case 'namespace':
+      setGroupNamespace(ctx, readPhpString(value), kind);
+      break;
+  }
 }
 
 /** Parse Route::group / $router->group array syntax */
@@ -617,32 +623,9 @@ export function parseRouteGroupArrayArgs(
 
   for (const child of argsNode.children ?? []) {
     const target = child.type === 'argument' ? child.children?.[0] : child;
-    if (target?.type === 'array_creation_expression') {
-      for (const el of target.children ?? []) {
-        if (el.type !== 'array_element_initializer') continue;
-        const children = el.children ?? [];
-        const arrowIdx = children.findIndex((c: SyntaxNode) => c.type === '=>');
-        if (arrowIdx === -1) continue;
-        const key = readPhpString(children[arrowIdx - 1]);
-        const val = children[arrowIdx + 1];
-        if (key === 'middleware') {
-          ctx.middleware.push(...readMiddlewareTokensFromValue(val, kind));
-        } else if (key === 'prefix') {
-          ctx.prefix = readPhpString(val) ?? null;
-        } else if (key === 'as' || key === 'name') {
-          ctx.namePrefix = readPhpString(val) ?? null;
-        } else if (key === 'controller') {
-          if (val?.type === 'class_constant_access_expression') {
-            ctx.controller = classConstantReferenceText(val);
-          }
-        } else if (key === 'namespace') {
-          const ns = readPhpString(val);
-          if (ns !== null) {
-            ctx.namespaceResets = ns.startsWith('\\');
-            ctx.namespace = kind === 'lumen' ? ns : ns.replace(/^\\+|\\+$/g, '');
-          }
-        }
-      }
+    if (target?.type !== 'array_creation_expression') continue;
+    for (const { key, value } of keyedRouteOptions(target)) {
+      applyGroupOption(ctx, key, value, kind);
     }
   }
   return ctx;
@@ -659,7 +642,34 @@ function isLumenRouterType(type: SyntaxNode | undefined, scope: PhpRouteScope): 
   if (!type) return false;
   const local = type.text.replace(/^\?/, '').toLowerCase();
   const name = (scope.aliases.get(local) ?? local).replace(/^\\/, '').toLowerCase();
-  return name === 'router' || name === 'laravel\\lumen\\routing\\router';
+  return name === 'router' || name === String.raw`laravel\lumen\routing\router`;
+}
+
+function functionRouteScope(node: SyntaxNode, scope: PhpRouteScope): PhpRouteScope {
+  const param = node
+    .childForFieldName('parameters')
+    ?.namedChildren.find((child) => phpVariableName(child.childForFieldName('name')) === 'router');
+  const type = param?.childForFieldName('type');
+  const captures =
+    node.type === 'arrow_function' ||
+    node.namedChildren.some(
+      (child) =>
+        child.type === 'anonymous_function_use_clause' &&
+        child.namedChildren.some((variable) => phpVariableName(variable) === 'router'),
+    );
+  return {
+    ...scope,
+    router: param ? !type || isLumenRouterType(type, scope) : captures && scope.router,
+  };
+}
+
+function importRouteAliases(node: SyntaxNode, scope: PhpRouteScope): void {
+  for (const match of splitNamespaceUseDeclaration(node)) {
+    if (match['@import.symbol-kind']?.text !== 'type') continue;
+    const source = match['@import.source']?.text;
+    const local = match['@import.alias']?.text ?? match['@import.name']?.text;
+    if (source && local) scope.aliases.set(local.toLowerCase(), source.replace(/^\\/, ''));
+  }
 }
 
 /** Both route walks visit siblings in source order. Only a new scope forks their bindings. */
@@ -668,35 +678,14 @@ export function visitPhpRouteScope(node: SyntaxNode, scope: PhpRouteScope): PhpR
     if (node.childForFieldName('body')) return { ...scope, aliases: new Map() };
     scope.aliases = new Map();
   } else if (node.type === 'namespace_use_declaration') {
-    for (const match of splitNamespaceUseDeclaration(node)) {
-      if (match['@import.symbol-kind']?.text !== 'type') continue;
-      const source = match['@import.source']?.text;
-      const local = match['@import.alias']?.text ?? match['@import.name']?.text;
-      if (source && local) scope.aliases.set(local.toLowerCase(), source.replace(/^\\/, ''));
-    }
+    importRouteAliases(node, scope);
   } else if (
     node.type === 'anonymous_function' ||
     node.type === 'arrow_function' ||
     node.type === 'function_definition' ||
     node.type === 'method_declaration'
   ) {
-    const param = node
-      .childForFieldName('parameters')
-      ?.namedChildren.find(
-        (child) => phpVariableName(child.childForFieldName('name')) === 'router',
-      );
-    const type = param?.childForFieldName('type');
-    const captures =
-      node.type === 'arrow_function' ||
-      node.namedChildren.some(
-        (child) =>
-          child.type === 'anonymous_function_use_clause' &&
-          child.namedChildren.some((variable) => phpVariableName(variable) === 'router'),
-      );
-    return {
-      ...scope,
-      router: param ? !type || isLumenRouterType(type, scope) : captures && scope.router,
-    };
+    return functionRouteScope(node, scope);
   } else if (
     node.type === 'assignment_expression' &&
     phpVariableName(node.childForFieldName('left')) === 'router'
@@ -708,6 +697,20 @@ export function visitPhpRouteScope(node: SyntaxNode, scope: PhpRouteScope): PhpR
         : isRouterReceiver(value, scope);
   }
   return scope;
+}
+
+function applyGroupChain(context: RouteGroupContext, attributes: ChainedRouteCall['attributes']) {
+  for (const attr of attributes) {
+    if (attr.method === 'middleware')
+      context.middleware.push(...extractMiddlewareArg(attr.argsNode));
+    if (attr.method === 'prefix') context.prefix = extractFirstStringArg(attr.argsNode);
+    if (attr.method === 'name' || attr.method === 'as')
+      context.namePrefix = extractFirstStringArg(attr.argsNode);
+    if (attr.method === 'controller') context.controller = extractClassArg(attr.argsNode);
+    if (attr.method === 'namespace') {
+      setGroupNamespace(context, extractFirstStringArg(attr.argsNode), 'laravel');
+    }
+  }
 }
 
 /** Read a group once for both in-file routes and required route files. */
@@ -732,21 +735,7 @@ export function phpRouteGroup(
   const body = findRouteGroupClosureBody(args);
   if (!body?.parent) return null;
   const context = parseRouteGroupArrayArgs(args, kind);
-  for (const attr of chain?.attributes ?? []) {
-    if (attr.method === 'middleware')
-      context.middleware.push(...extractMiddlewareArg(attr.argsNode));
-    if (attr.method === 'prefix') context.prefix = extractFirstStringArg(attr.argsNode);
-    if (attr.method === 'name' || attr.method === 'as')
-      context.namePrefix = extractFirstStringArg(attr.argsNode);
-    if (attr.method === 'controller') context.controller = extractClassArg(attr.argsNode);
-    if (attr.method === 'namespace') {
-      const ns = extractFirstStringArg(attr.argsNode);
-      if (ns !== null) {
-        context.namespaceResets = ns.startsWith('\\');
-        context.namespace = ns.replace(/^\\+|\\+$/g, '');
-      }
-    }
-  }
+  if (chain) applyGroupChain(context, chain.attributes);
   return { body, context, kind, scope: visitPhpRouteScope(body.parent, scope) };
 }
 
@@ -777,6 +766,51 @@ function resolveControllerQualifiedName(
     controllerAbsolute,
     qualified,
   );
+}
+
+function isLaravelRouteMethod(method: string): boolean {
+  return ROUTE_HTTP_METHODS.has(method) || ROUTE_RESOURCE_METHODS.has(method);
+}
+
+interface RouteCall {
+  method: string;
+  argsNode: SyntaxNode | null;
+  attributes: ChainedRouteCall['attributes'];
+  kind: PhpRouteReceiverKind;
+}
+
+/** The HTTP verb can end a fluent chain or be followed by route attributes. */
+function chainedRouteCall(chain: ChainedRouteCall): RouteCall | null {
+  const { terminalMethod, terminalArgs, attributes } = chain;
+  if (isLaravelRouteMethod(terminalMethod)) {
+    return { method: terminalMethod, argsNode: terminalArgs, attributes, kind: 'laravel' };
+  }
+  const index = attributes.findIndex((attr) => isLaravelRouteMethod(attr.method));
+  if (index < 0) return null;
+  return {
+    ...attributes[index],
+    attributes: [
+      ...attributes.slice(0, index),
+      ...attributes.slice(index + 1),
+      { method: terminalMethod, argsNode: terminalArgs },
+    ],
+    kind: 'laravel',
+  };
+}
+
+function routeCall(node: SyntaxNode, scope: PhpRouteScope): RouteCall | null {
+  if (isRouteStaticCall(node, scope)) {
+    const method = phpMethodName(node);
+    if (!method || !isLaravelRouteMethod(method)) return null;
+    return { method, argsNode: getRouterCallArguments(node), attributes: [], kind: 'laravel' };
+  }
+  if (node.type !== 'member_call_expression') return null;
+  const chain = unwrapRouteChain(node, scope);
+  if (chain) return chainedRouteCall(chain);
+  if (!isRouterReceiver(getMemberObject(node), scope)) return null;
+  const method = phpMethodName(node);
+  if (!method || !LUMEN_HTTP_METHODS.has(method)) return null;
+  return { method, argsNode: getRouterCallArguments(node), attributes: [], kind: 'lumen' };
 }
 
 export function extractLaravelRoutes(tree: Parser.Tree, filePath: string): ExtractedPhpRoute[] {
@@ -899,77 +933,17 @@ export function extractLaravelRoutes(tree: Parser.Tree, filePath: string): Extra
       continue;
     }
 
-    // Case 1: Simple Route::get(...), Route::post(...), etc.
-    if (isRouteStaticCall(node, scope)) {
-      const method = phpMethodName(node);
-      if (method && (ROUTE_HTTP_METHODS.has(method) || ROUTE_RESOURCE_METHODS.has(method))) {
-        emitRoute(
-          method,
-          getRouterCallArguments(node),
-          node.startPosition.row,
-          groupSnapshot,
-          [],
-          'laravel',
-          scope.aliases,
-        );
-        continue;
-      }
-    }
-
-    // Case 2: Fluent chain — Route::middleware(...)->get(...)
-    const chain = unwrapRouteChain(node, scope);
-    if (chain) {
-      if (
-        ROUTE_HTTP_METHODS.has(chain.terminalMethod) ||
-        ROUTE_RESOURCE_METHODS.has(chain.terminalMethod)
-      ) {
-        emitRoute(
-          chain.terminalMethod,
-          chain.terminalArgs,
-          node.startPosition.row,
-          groupSnapshot,
-          chain.attributes,
-          'laravel',
-          scope.aliases,
-        );
-        continue;
-      }
-      const chainedRouteIndex = chain.attributes.findIndex(
-        (attr) => ROUTE_HTTP_METHODS.has(attr.method) || ROUTE_RESOURCE_METHODS.has(attr.method),
+    const call = routeCall(node, scope);
+    if (call) {
+      emitRoute(
+        call.method,
+        call.argsNode,
+        node.startPosition.row,
+        groupSnapshot,
+        call.attributes,
+        call.kind,
+        scope.aliases,
       );
-      if (chainedRouteIndex >= 0) {
-        const routeAttr = chain.attributes[chainedRouteIndex];
-        const routeAttrs = [
-          ...chain.attributes.slice(0, chainedRouteIndex),
-          ...chain.attributes.slice(chainedRouteIndex + 1),
-          { method: chain.terminalMethod, argsNode: chain.terminalArgs },
-        ];
-        emitRoute(
-          routeAttr.method,
-          routeAttr.argsNode,
-          node.startPosition.row,
-          groupSnapshot,
-          routeAttrs,
-          'laravel',
-          scope.aliases,
-        );
-        continue;
-      }
-    }
-
-    if (isPhpRouterHttpCall(node, scope)) {
-      const method = phpMethodName(node);
-      if (method) {
-        emitRoute(
-          method,
-          getRouterCallArguments(node),
-          node.startPosition.row,
-          groupSnapshot,
-          [],
-          'lumen',
-          scope.aliases,
-        );
-      }
       continue;
     }
 
