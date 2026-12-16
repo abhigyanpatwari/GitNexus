@@ -1,0 +1,6 @@
+b6e1f5e8acfb9e46eb26be20a7da4447624ad980d7eb27b27aa75a28721503bf  ./darwin-arm64/tree-sitter-lua.node
+f678ada06fd144e222129b8a3463238a8ffa2d1d0913b3a609b50644d73b18de  ./darwin-x64/tree-sitter-lua.node
+2794f43fa85af3a77ca75e33c258ccb1affd9728d11127fd8609a5e818111829  ./linux-arm64/tree-sitter-lua.node
+25ddff64206190a72913f338d04bee23db5ffd19324be49ff16ebe50c605b476  ./linux-x64/tree-sitter-lua.node
+fe117cf58e7567c706b6bf893b95d16bfdae1df76dd9a94a24ad9d9eaa21ef98  ./win32-arm64/tree-sitter-lua.node
+97e0e49d24ddcef1281078897351b5db3f50610e8be0a3e7abdb9aa033324514  ./win32-x64/tree-sitter-lua.node
