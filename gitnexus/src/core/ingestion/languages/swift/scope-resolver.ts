@@ -622,10 +622,14 @@ const resolveSwiftLabeledMember: NonNullable<ScopeResolver['resolveReceiverMembe
   if (rejected.length) return { kind: 'inapplicable', candidateIds: rejected };
 };
 
+/**
+ * The method whose implicit `self` an unqualified call can name, and whether
+ * that method sits in an extension or in the type declaration itself.
+ */
 function enclosingSwiftExtensionMethod(
   site: ReferenceSite,
   { scopeTree }: ScopeResolutionIndexes,
-): Scope | undefined {
+): { readonly scope: Scope; readonly inExtension: boolean } | undefined {
   let scope = scopeTree.getScope(site.inScope);
   while (scope !== undefined && scope.kind !== 'Class') {
     // A local function or value can shadow the implicit receiver's member.
@@ -637,9 +641,7 @@ function enclosingSwiftExtensionMethod(
       return undefined;
     const parent = scopeTree.getParent(scope.id);
     if (scope.kind === 'Function' && parent?.kind === 'Class') {
-      // Type declarations already have an implicit owner in the shared
-      // resolver. An extension supplies it through its enclosing method.
-      return isExtensionClassScope(parent) ? scope : undefined;
+      return { scope, inExtension: isExtensionClassScope(parent) };
     }
     scope = parent;
   }
@@ -696,40 +698,67 @@ function hasSwiftModuleFunction(
   );
 }
 
+/**
+ * Resolve an unqualified call against the enclosing type's implicit `self`.
+ *
+ * Swift overload resolution sees a subclass's members and the members it
+ * inherits together, so a same-named method with other labels on the nearer
+ * type does not hide the inherited one (#3426): `step(base: 1)` in `Child`
+ * reaches `Base.step(base:)` even when `Child` declares `step(child:)`. The
+ * walk visits the owner first, then its MRO, and stops at the nearest type
+ * with an applicable candidate.
+ *
+ * An extension method has no other implicit owner, so this hook answers for
+ * it. A type declaration's members are already reached by the shared
+ * implicit-this walk, which matches on arity only; this hook takes over there
+ * only when argument labels ruled out a candidate that walk could pick.
+ */
 function resolveSwiftExtensionCall(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
-  const scope = enclosingSwiftExtensionMethod(site, indexes);
-  if (scope === undefined) return undefined;
+  const enclosing = enclosingSwiftExtensionMethod(site, indexes);
+  if (enclosing === undefined) return undefined;
+  const { scope, inExtension } = enclosing;
   const member = scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Constructor');
   if (member?.ownerId === undefined) return undefined;
-  const methods = model.methods.lookupAllByOwner(member.ownerId, site.name);
-  const matches = swiftExtensionCandidates(site, scope, indexes, methods);
-  if (matches === undefined) return undefined;
-  const { matchingReceiver, rejectedLabels, rejectedVisibility } = matches;
+  const rejectedLabels: string[] = [];
+  const rejectedVisibility: string[] = [];
+  const owners = new Set([member.ownerId, ...indexes.methodDispatch.mroFor(member.ownerId)]);
+  for (const ownerId of owners) {
+    const methods = model.methods.lookupAllByOwner(ownerId, site.name);
+    if (methods.length === 0) continue;
+    const matches = swiftExtensionCandidates(site, scope, indexes, methods);
+    if (matches === undefined) return undefined;
+    rejectedLabels.push(...matches.rejectedLabels);
+    rejectedVisibility.push(...matches.rejectedVisibility);
+    if (matches.matchingReceiver.length === 0) continue;
+    if (!inExtension && rejectedLabels.length === 0) return undefined;
+    const candidates = narrowOverloadCandidates(
+      matches.matchingReceiver,
+      site.arity,
+      site.argumentTypes,
+      { argumentTypeClasses: site.argumentTypeClasses },
+    );
+    if (candidates.length > 1) {
+      return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+    }
+    const definition = candidates[0];
+    return definition === undefined ? undefined : { kind: 'resolved', definition };
+  }
   const rejected = [...rejectedLabels, ...rejectedVisibility];
-  if (matchingReceiver.length === 0 && rejected.length > 0) {
-    // Defer to ordinary namespace lookup only when a file-level function
-    // could answer the call.
-    if (hasSwiftModuleFunction(scope.filePath, site.name, indexes)) return undefined;
-    return rejectedVisibility.length > 0
-      ? {
-          kind: 'unknown',
-          candidateIds: rejected,
-          detail: 'Swift member visibility is inaccessible or could not be established',
-        }
-      : { kind: 'inapplicable', candidateIds: rejected };
-  }
-  const candidates = narrowOverloadCandidates(matchingReceiver, site.arity, site.argumentTypes, {
-    argumentTypeClasses: site.argumentTypeClasses,
-  });
-  if (candidates.length > 1) {
-    return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
-  }
-  const definition = candidates[0];
-  return definition === undefined ? undefined : { kind: 'resolved', definition };
+  if (rejected.length === 0 || (!inExtension && rejectedLabels.length === 0)) return undefined;
+  // Defer to ordinary namespace lookup only when a file-level function
+  // could answer the call.
+  if (hasSwiftModuleFunction(scope.filePath, site.name, indexes)) return undefined;
+  return rejectedVisibility.length > 0
+    ? {
+        kind: 'unknown',
+        candidateIds: rejected,
+        detail: 'Swift member visibility is inaccessible or could not be established',
+      }
+    : { kind: 'inapplicable', candidateIds: rejected };
 }
 
 function uniqueOwnerForExtensionPrefix(

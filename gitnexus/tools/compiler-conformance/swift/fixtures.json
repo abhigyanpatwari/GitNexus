@@ -6,6 +6,12 @@
     "edges": 21
   },
   {
+    "project": "swift-inherited-labels",
+    "families": ["step", "make", "only"],
+    "sites": 6,
+    "edges": 6
+  },
+  {
     "project": "swift-written-bindings",
     "families": ["save"],
     "sites": 4,
