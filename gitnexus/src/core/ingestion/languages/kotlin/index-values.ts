@@ -18,12 +18,16 @@ const named = (node: SyntaxNode, kind: string) =>
 
 export function simpleValue(node: SyntaxNode | undefined): string | undefined {
   switch (node?.type) {
-    case 'integer_literal':
-    case 'bin_literal':
-    case 'hex_literal':
-      return BigInt.asIntN(32, safeInteger(node.text)) === safeInteger(node.text) ? 'Int' : 'Long';
-    case 'long_literal':
-      return 'Long';
+    case 'prefix_expression': {
+      const sign = node.firstChild?.type;
+      if (sign !== '+' && sign !== '-') return;
+      // Only a literal has a known built-in operator. A user type can
+      // overload unary minus or plus with an unrelated return type.
+      let operand = node.namedChildren.find((child) => !child.isExtra);
+      while (operand?.type === 'parenthesized_expression')
+        operand = operand.namedChildren.find((child) => !child.isExtra);
+      return operand && numericLiteralType(operand, sign === '-');
+    }
     case 'string_literal':
     case 'line_string_literal':
     case 'multi_line_string_literal':
@@ -32,6 +36,23 @@ export function simpleValue(node: SyntaxNode | undefined): string | undefined {
       return 'Boolean';
     case 'character_literal':
       return 'Char';
+    default:
+      return node && numericLiteralType(node, false);
+  }
+}
+
+function numericLiteralType(node: SyntaxNode, negative: boolean): string | undefined {
+  switch (node.type) {
+    case 'integer_literal':
+    case 'bin_literal':
+    case 'hex_literal': {
+      // Apply the sign before checking the width so Int.MIN_VALUE fits.
+      const value = safeInteger(node.text) * (negative ? -1n : 1n);
+      if (BigInt.asIntN(64, value) !== value) return;
+      return BigInt.asIntN(32, value) === value ? 'Int' : 'Long';
+    }
+    case 'long_literal':
+      return 'Long';
     case 'real_literal':
       return /f$/i.test(node.text) ? 'Float' : 'Double';
   }

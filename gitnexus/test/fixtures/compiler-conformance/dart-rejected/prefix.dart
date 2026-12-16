@@ -17,3 +17,9 @@ void prefixedLocal(sdk.List<Writer> writers) {
 void prefixedNullable(sdk.List<Writer> writers, sdk.int? key) {
   writers[key].write();
 }
+
+typedef Key = sdk.String;
+
+void prefixedAlias(sdk.List<Writer> writers, Key key) {
+  writers[key].write();
+}

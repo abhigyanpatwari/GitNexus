@@ -116,6 +116,12 @@ fun callLocalFunction(log: LogA): Int {
 // Before #4349 \`5L\` was typed Int and linked to Width.t(Int).
 fun callLongLiteral() = Width.t(5L)
 fun callIntLiteral() = Width.t(5)
+fun signedHex() = Width.t(- /* sign */ 0x1F)
+fun signedBinary() = Width.t(+0b11)
+fun signedMinimum() = Width.t(-2_147_483_648)
+fun signedWide() = Width.t(-2_147_483_649)
+fun signedLong() = Width.t(-1L)
+fun signedGroup() = Width.t(-(2_147_483_648))
 // An integer literal takes Long when Long is the expected type.
 fun callLiteralToLong() = Widen.w(5)
 fun callFloatLiteral() = Real.f(1.0f)
@@ -298,6 +304,12 @@ const ROWS: readonly Row[] = [
   { source: 'inner', member: 'p', targets: [P_LOG] },
   { source: 'callLongLiteral', member: 't', targets: ['Method:Targets.kt:Width.t#1~Long'] },
   { source: 'callIntLiteral', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'signedHex', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'signedBinary', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'signedMinimum', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'signedWide', member: 't', targets: ['Method:Targets.kt:Width.t#1~Long'] },
+  { source: 'signedLong', member: 't', targets: ['Method:Targets.kt:Width.t#1~Long'] },
+  { source: 'signedGroup', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
   { source: 'callLiteralToLong', member: 'w', targets: ['Method:Targets.kt:Widen.w#1~Long'] },
   { source: 'callFloatLiteral', member: 'f', targets: ['Method:Targets.kt:Real.f#1~Float'] },
   { source: 'callIntVariable', member: 'w', targets: [] },

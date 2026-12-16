@@ -52,6 +52,16 @@ it('resolves included project paths relative to the settings file', () => {
   expect(visible('Root.kt', 'app/App.kt', 'public')).toBe(true);
 });
 
+it('keeps the folder boundary when Gradle settings cannot identify included projects', () => {
+  for (const root of ['', 'nested/']) {
+    const visible = jvmWorkspaceVisibility([root + 'settings.gradle', root + 'build.gradle']);
+    const caller = root + 'app/A.kt';
+    expect(visible(caller, root + 'lib/B.kt', 'internal')).toBe(false);
+    expect(visible(caller, root + 'app/sub/B.kt', 'internal')).toBe(true);
+    expect(visible(caller, root + 'lib/B.kt', 'public')).toBe(true);
+  }
+});
+
 it('does not infer a shared root from an unrelated build marker', () => {
   const visible = jvmWorkspaceVisibility(['other/build.gradle.kts']);
   expect(visible('first/A.kt', 'second/B.kt', 'internal')).toBe(false);

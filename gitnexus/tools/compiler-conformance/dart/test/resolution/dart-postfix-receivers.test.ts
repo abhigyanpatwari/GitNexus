@@ -667,6 +667,41 @@ void rejected(List<User> users, Invalid key) { users[key].save(); }
   );
 }, 120_000);
 
+it('resolves qualified index aliases in their declaring library on replay', async () => {
+  await assertCachedCalls(
+    {
+      'keys.dart': `import 'dart:core' as sdk;
+typedef Good = sdk /* prefix */ . int;
+typedef Bad = sdk.String;
+typedef Maybe = sdk.int?;
+typedef MaybeWrong = sdk.String?;
+`,
+      'app.dart': `import 'keys.dart';
+class User { void save() {} }
+void keep(List<User> xs, Good key) { xs[key].save(); }
+void reject(List<User> xs, Bad key) { xs[key].save(); }
+void nullable(List<User> xs, Maybe key) { xs[key].save(); }
+void checked(List<User> xs, Maybe key) { xs[key!].save(); }
+void wrong(List<User> xs, MaybeWrong key) { xs[key!].save(); }
+void guarded(List<User> xs, Maybe key) {
+  if (key != null) { xs[key].save(); }
+}
+void otherBranch(List<User> xs, Maybe key) {
+  if (key != null) return; else xs[key].save();
+}
+void changed(List<User> xs, Maybe key) {
+  if (key != null) { key = null; xs[key].save(); }
+}
+`,
+    },
+    [
+      'Function:app.dart:keep -> Method:app.dart:User.save#0',
+      'Function:app.dart:checked -> Method:app.dart:User.save#0',
+      'Function:app.dart:guarded -> Method:app.dart:User.save#0',
+    ],
+  );
+}, 120_000);
+
 it('checks the list index and the selected method arguments independently on replay', async () => {
   const root = new URL('../../../../../test/fixtures/compiler-conformance/', import.meta.url);
   await assertCachedCalls(
@@ -698,11 +733,73 @@ void concrete(List<Counted<String>> items) { items[0].save('bad'); }
       'Function:arguments.dart:generalType -> Method:arguments.dart:Payload.save#1',
       'Function:arguments.dart:implementedAlias -> Method:arguments.dart:Total.save#1',
       'Function:arguments.dart:groupedNested -> Method:arguments.dart:Total.save#1',
+      'Function:arguments.dart:nullableValue -> Method:arguments.dart:OptionalTotal.save#1',
       'Function:formal_alias.dart:aliasArgument -> Method:formal_alias.dart:Tag.save#1',
+      'Function:formal_alias.dart:aliasIndex -> Method:formal_alias.dart:Tag.save#1',
       'Function:shadow.dart:owner -> Method:shadow.dart:Box.save#1',
       'Function:shadow.dart:checked -> Method:shadow.dart:Box.save#1',
       'Function:shadow.dart:method -> Method:shadow.dart:Generic.save#1',
       'Function:shadow.dart:offset -> Method:shadow.dart:Generic.save#1',
+    ],
+  );
+}, 120_000);
+
+it('checks null against SDK prefixes, aliases and type parameters in the declaring file', async () => {
+  await assertCachedCalls(
+    {
+      'user.dart': `import 'dart:core' as sdk;
+typedef Count = sdk.int;
+typedef Maybe = sdk.int?;
+class User {
+  void save(sdk.int x) {}
+  void key(Count x) {}
+  void nullable(Maybe x) {}
+  void generic<T>(T x) {}
+  void accept(sdk.int? x) {}
+  void self(User x) {}
+  void callback(sdk.int Function() f) {}
+  void pair(x, sdk.String y) {}
+}
+`,
+      'app.dart': `import 'user.dart';
+void invalid(List<User> xs) { xs[0].save(null); }
+void wrong(List<User> xs) { xs[0].accept('bad'); }
+void alias(List<User> xs) { xs[0].key(null); }
+void nullable(List<User> xs) { xs[0].nullable(null); }
+void wrongAlias(List<User> xs) { xs[0].nullable('bad'); }
+void inferred(List<User> xs) { xs[0].generic(null); }
+void valid(List<User> xs) { xs[0].accept(null); }
+void nominal(List<User> xs) { xs[0].self(null); }
+void function(List<User> xs) { xs[0].callback(null); }
+void untyped(List<User> xs) { xs[0].pair(null, 'ok'); }
+void typed(List<User> xs) { xs[0].pair(null, null); }
+`,
+    },
+    [
+      'Function:app.dart:nullable -> Method:user.dart:User.nullable#1',
+      'Function:app.dart:inferred -> Method:user.dart:User.generic#1',
+      'Function:app.dart:valid -> Method:user.dart:User.accept#1',
+      'Function:app.dart:untyped -> Method:user.dart:User.pair#2',
+    ],
+  );
+}, 120_000);
+
+it('checks null against each positional formal without losing nullable or opaque slots', async () => {
+  await assertCachedCalls(
+    {
+      'values.dart': `class User {
+  void save(int? key, Object value, int Function() next) {}
+  void loose(dynamic x, Object? y) {}
+}
+void valid(List<User> xs) { xs[0].save(null, 'ok', () => 1); }
+void badNull(List<User> xs) { xs[0].save(null, null, () => 1); }
+void badType(List<User> xs) { xs[0].save('bad', 'ok', () => 1); }
+void dynamicValue(List<User> xs) { xs[0].loose(null, null); }
+`,
+    },
+    [
+      'Function:values.dart:valid -> Method:values.dart:User.save#3',
+      'Function:values.dart:dynamicValue -> Method:values.dart:User.loose#2',
     ],
   );
 }, 120_000);

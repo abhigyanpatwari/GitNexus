@@ -1,7 +1,7 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { ParameterInfo } from '../../method-types.js';
 import { canonicalName } from './identifiers.js';
-import { extensionReceiverNode } from './receiver-binding.js';
+import { extensionReceiverNode, extensionReceiverType } from './receiver-binding.js';
 import { kotlinNominalType } from './nullable-heritage.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
@@ -121,10 +121,10 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
 
 /** Extension receivers participate in overload identity without adding an argument. */
 export function kotlinExtensionIdSuffix(node: SyntaxNode, arity: number): string | undefined {
-  const receiver = extensionReceiverNode(node);
+  const receiver = extensionReceiverType(node);
   if (!receiver) return;
   const types = computeKotlinArityMetadata(node).parameterTypes;
-  const owner = kotlinNominalType(receiver.text) ?? receiver.text.trim();
+  const owner = kotlinNominalType(receiver) ?? receiver.trim();
   return `#${arity}${types?.length ? '~' + types.join(',') : ''}~receiver:${owner}`;
 }
 

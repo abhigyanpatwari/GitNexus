@@ -12,7 +12,10 @@ import {
   setKotlinWorkspaceFacts,
 } from '../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
-import { interpretKotlinTypeBinding } from '../../src/core/ingestion/languages/kotlin/interpret.js';
+import {
+  interpretKotlinTypeBinding,
+  normalizeKotlinType,
+} from '../../src/core/ingestion/languages/kotlin/interpret.js';
 import { kotlinNominalType } from '../../src/core/ingestion/languages/kotlin/nullable-heritage.js';
 
 function captureTexts(source: string): Array<Record<string, string>> {
@@ -22,6 +25,15 @@ function captureTexts(source: string): Array<Record<string, string>> {
 }
 
 describe('Kotlin scope captures', () => {
+  it.each([
+    ['(String) -> List<User>', '(String) -> List<User>'],
+    ['suspend (pkg.Key) -> pkg.List<User>?', 'suspend (pkg.Key) -> pkg.List<User>?'],
+    ['List<() -> List<User>>', 'List'],
+    ['Outer<() -> String>.Inner<pkg.User>?', 'Inner'],
+  ])('normalizes the outer binding of %s', (type, expected) => {
+    expect(normalizeKotlinType(type)).toBe(expected);
+  });
+
   it('indexes every overload under the package sibling lookup name', () => {
     const parsed = extractParsedFile(
       kotlinProvider,

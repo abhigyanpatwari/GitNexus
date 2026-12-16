@@ -53,7 +53,8 @@ import {
   recordDartLocalCallables,
 } from './name-fallback-visibility.js';
 import { captureDartPackageConfig, loadDartPackageConfig } from './package-config.js';
-import { dartElementTypeOf, markGuardedDartIndex } from './interpret.js';
+import { dartElementTypeOf, markGuardedDartIndex, resolveDartIndexedType } from './interpret.js';
+import { dartTypeExcludesNull } from './built-ins.js';
 import { emitDartPackageDependencies } from './package-dependencies.js';
 import {
   dartModuleExports,
@@ -237,7 +238,8 @@ function bindIndexedCalls(files: readonly ParsedFile[]) {
 // Dart gives integer literals a double context. Other primitive mismatches
 // are conclusive only for SDK types in the method's declaring library.
 function incompatibleLiteral(actual: string, formal: string): boolean {
-  if (!actual || actual === 'Null' || actual === formal) return false;
+  if (actual === 'Null') return dartTypeExcludesNull(formal);
+  if (actual === formal) return false;
   switch (formal) {
     case 'num':
       return actual !== 'int' && actual !== 'double';
@@ -258,18 +260,28 @@ const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> 
   _callerFile,
   scopes,
 ) => {
-  const formals = def.parameterTypes;
+  const formals = def.declaredParameterTypes ?? def.parameterTypes;
   if (!site.argumentTypes || !formals || !site.receiverChain) return;
+  if (formals.length !== def.parameterCount) return;
   if (decodeReceiverChain(site.receiverChain)?.steps.at(-1)?.kind !== 'index') return;
   const module = scopes.moduleScopes.get(def.filePath);
   if (!module) return;
   const owner = def.ownerId ? scopes.defs.byId.get(def.ownerId) : undefined;
   const rejected = site.argumentTypes.some((actual, i) => {
-    const expected = formals[i];
-    if (!expected || !incompatibleLiteral(actual, expected)) return false;
+    const formal = formals[i];
+    if (!actual || !formal || (actual === 'Null' && formal.endsWith('?'))) return false;
+    const expected = formal.replace(/\?$/, '');
     if (def.typeParameters?.some((p) => p.name === expected)) return false;
     if (owner?.typeParameters?.some((p) => p.name === expected)) return false;
-    return lookupNameClaim(module, expected, scopes, { purpose: 'type' }).status === 'absent';
+    const target = resolveDartIndexedType(
+      expected,
+      module,
+      scopes,
+      def.nameRange,
+      actual !== 'Null',
+    );
+    if (typeof target === 'string') return incompatibleLiteral(actual, target);
+    return actual === 'Null' && !!target && isClassLike(target.type);
   });
   return rejected ? 'inapplicable' : undefined;
 };

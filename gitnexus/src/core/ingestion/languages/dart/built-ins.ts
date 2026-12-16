@@ -37,13 +37,12 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
 /** Keep the optional library prefix until the index step can check its import. */
 export const listType = /^(?:([$_\p{ID_Start}][$\p{ID_Continue}]*)\.)?List</u;
 
-const nonIntegerIndexTypes = new Set([
-  'void',
+const nonNullableSdkTypes = new Set([
+  'int',
   'String',
   'num',
   'double',
   'bool',
-  'Null',
   'Object',
   'List',
   'Map',
@@ -51,7 +50,6 @@ const nonIntegerIndexTypes = new Set([
   'Iterable',
   'Iterator',
   'Future',
-  'FutureOr',
   'Stream',
   'Record',
   'BigInt',
@@ -63,6 +61,13 @@ const nonIntegerIndexTypes = new Set([
   'Type',
   'Function',
 ]);
+
+// FutureOr<T> can accept null when T can. Null and void also admit null.
+const nonIntegerIndexTypes = new Set(['Null', 'void', 'FutureOr']);
+
+export function dartTypeExcludesNull(type: string): boolean {
+  return type === 'Never' || type.endsWith(')') || nonNullableSdkTypes.has(type);
+}
 
 // A complete function or record type ends in its parameter or field list.
 // The same syntax inside an integer alias's type arguments ends in '>'.
@@ -76,5 +81,6 @@ export function invalidDartListIndex(type: string): boolean {
   if (nonIntegerIndexShape(type)) return true;
   const args = type.indexOf('<');
   const base = args < 0 ? type : type.slice(0, args);
-  return nonIntegerIndexTypes.has(base.slice(base.lastIndexOf('.') + 1));
+  const name = base.slice(base.lastIndexOf('.') + 1);
+  return nonIntegerIndexTypes.has(name) || (name !== 'int' && nonNullableSdkTypes.has(name));
 }

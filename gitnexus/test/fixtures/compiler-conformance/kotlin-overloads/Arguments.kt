@@ -134,3 +134,8 @@ fun localWidths(): String {
     fun later(value: Long) = "long"
     return earlier(1) + later(1)
 }
+
+fun negativeLiteral() = choose(-1)
+fun minimumInt() = choose(-2_147_483_648)
+fun belowMinimum() = choose(-2147483649)
+fun explicitLong() = choose(-1L)

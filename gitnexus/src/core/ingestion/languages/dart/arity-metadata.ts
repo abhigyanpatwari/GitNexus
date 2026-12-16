@@ -38,14 +38,17 @@ export function computeDartArityMetadata(fnNode: SyntaxNode): DartArityMetadata 
   }
 
   const total = params.length;
-  const declared = params.some((p) => p.nullableHeritageType?.endsWith('?'))
-    ? params.map((p) =>
-        p.type && p.nullableHeritageType !== null
-          ? dartNominalType(p.nullableHeritageType ?? p.type)
-          : null,
-      )
+  // A callback or an untyped parameter cannot erase nullability or shift
+  // the positions of the other parameters in an indexed invocation.
+  const needsDeclaredTypes =
+    types.length > 0 &&
+    (types.length !== total || params.some((p) => p.nullableHeritageType?.endsWith('?')));
+  const declaredParameterTypes = needsDeclaredTypes
+    ? params.map((p) => {
+        const spelling = p.nullableHeritageType ?? p.type ?? 'dynamic';
+        return dartNominalType(spelling) ?? spelling;
+      })
     : undefined;
-  const declaredParameterTypes = declared?.every((type) => type !== null) ? declared : undefined;
   return {
     declaredParameterTypes,
     parameterCount: total,

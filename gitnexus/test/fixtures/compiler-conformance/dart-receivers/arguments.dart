@@ -41,3 +41,11 @@ void implementedAlias(List<Total> items, RowOffset key) {
 void groupedNested(List<List<Total?>> items, int key) {
   (items[key][0])!.save(1);
 }
+
+class OptionalTotal {
+  void save(int? amount) {}
+}
+
+void nullableValue(List<OptionalTotal> items) {
+  items[0].save(null);
+}

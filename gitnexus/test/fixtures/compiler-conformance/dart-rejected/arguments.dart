@@ -39,3 +39,7 @@ void uncheckedContainer(List<IntWriter?>? writers) {
 void wrongOuterKey(List<List<IntWriter?>> writers, String key) {
   (writers[key][0])!.write(1);
 }
+
+void nullValue(List<IntWriter> writers) {
+  writers[0].write(null);
+}

@@ -20,8 +20,8 @@
       "kindOfPart",
       "shelfKind"
     ],
-    "sites": 63,
-    "edges": 62
+    "sites": 65,
+    "edges": 64
   },
   {
     "project": "kotlin-overloads",
@@ -76,8 +76,8 @@
       "earlier",
       "later"
     ],
-    "sites": 143,
-    "edges": 137
+    "sites": 147,
+    "edges": 141
   },
   {
     "project": "kotlin-rejected",

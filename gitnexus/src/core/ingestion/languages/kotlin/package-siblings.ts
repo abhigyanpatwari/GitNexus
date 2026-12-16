@@ -361,8 +361,8 @@ function wildcardRequest(
       own
         ?.get(name)
         ?.filter((ref) => ref.origin !== 'wildcard' && !extensionReceiver(ref.def, indexes)) ?? [];
-    // Ordinary functions can reject a particular call. Keep the star as a
-    // lower-priority candidate until the arguments at that site are known.
+    // Keep the name in the request when both buckets are empty. Ordinary
+    // functions also keep the star as a fallback until we know the arguments.
     if (
       declared.every((ref) => ref.def.type === 'Function') &&
       visible.every((ref) => ref.def.type === 'Function')

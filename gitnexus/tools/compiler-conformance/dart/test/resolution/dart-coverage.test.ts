@@ -116,6 +116,8 @@ typedef Pair = (int, int);
 typedef Nullable<T> = int?;
 typedef Generic = Map<int, int>;
 typedef Qualified = sdk.int;
+typedef Commented = sdk /* library */ . String;
+typedef Maybe = sdk.int?;
 typedef Convert<T> = int Function(T);`;
     const aliases = emitDartScopeCaptures(source, 'aliases.dart')
       .filter((m) => m['@declaration.type_alias'])
@@ -126,9 +128,11 @@ typedef Convert<T> = int Function(T);`;
       ['Index', 'int'],
       ['Count', 'int'],
       ['Pair', undefined],
-      ['Nullable', undefined],
+      ['Nullable', 'int?'],
       ['Generic', undefined],
-      ['Qualified', undefined],
+      ['Qualified', 'sdk.int'],
+      ['Commented', 'sdk.String'],
+      ['Maybe', 'sdk.int?'],
       ['Convert', 'int Function(T)'],
     ]);
   });

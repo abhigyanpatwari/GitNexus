@@ -137,12 +137,13 @@ export function dartAwaitedType(text: string): string | undefined {
 }
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+type IndexedType = string | SymbolDefinition | undefined;
 
 function prefixedIndexType(
   imports: readonly ImportEdge[],
   name: string,
   scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
-): string | SymbolDefinition | undefined {
+): IndexedType {
   if (imports.length !== 1) return;
   const [entry] = imports;
   if (entry.kind !== 'namespace' || !importNameFiltersAllow(entry.nameFilters, name)) return;
@@ -156,7 +157,7 @@ function claimedIndexType(
   root: string,
   member: string | undefined,
   scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
-): string | SymbolDefinition | undefined {
+): IndexedType {
   if (member) return prefixedIndexType(claim.imports, member, scopes);
   if (claim.status === 'absent') return root;
   if (claim.status === 'resolved' && claim.bindings.length === 1) return claim.bindings[0].def;
@@ -164,29 +165,52 @@ function claimedIndexType(
 
 // A concrete class cannot implement the SDK's final int. An unknown name
 // may still denote an integer alias, so keep it distinct from a known mismatch.
-function indexAliasTarget(via: IndexRoute, name: string): string | false | undefined {
+function indexAliasTarget(
+  via: IndexRoute,
+  name: string,
+  asserted: boolean,
+): string | false | undefined {
   const context = via.declarationContext;
   const binding = context?.operandBinding;
   if (!context || !binding) return;
-  const scopes = context.indexes;
-  let scope = binding.declaredAtScope;
-  let position = binding.lookupPosition;
+  const target = resolveDartIndexedType(
+    name,
+    binding.declaredAtScope,
+    context.indexes,
+    binding.lookupPosition,
+    asserted,
+  );
+  if (typeof target === 'string') return target;
+  if (target?.type === 'Class') return false;
+}
+
+/** Resolve a list key or a selected method's formal in its declaring library. */
+export function resolveDartIndexedType(
+  name: string,
+  from: TypeRef['declaredAtScope'],
+  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  position?: SourcePosition,
+  nonNull = false,
+): IndexedType {
+  let scope: typeof from | undefined = from;
   let target = name;
   const seen = new Set<string>();
   // Resolve each spelling in the library that wrote it. A user's int alias
   // can shadow the core type, and an imported alias can hide its own helpers.
   while (scope) {
-    const [root, member] = target.split('.', 2);
+    // An assertion or a non-null literal also rules out null when an
+    // intermediate typedef, rather than the original spelling, supplies '?'.
+    if (nonNull && target.endsWith('?')) target = target.slice(0, -1);
+    if (nonIntegerIndexShape(target)) return target;
+    const [root, member] = target.split('<', 1)[0].split('.', 2);
     const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
     const def = claimedIndexType(claim, root, member, scopes);
-    if (typeof def === 'string') return def;
+    if (!def || typeof def === 'string') return def;
     // Extension types share the Class label and expose their integer interface.
-    if (def?.type === 'Class' && !def.declaredType) return false;
-    if (def?.type !== 'TypeAlias' && def?.type !== 'Class') return;
+    if (def.type !== 'TypeAlias' && !(def.type === 'Class' && def.declaredType)) return def;
     if (!def.declaredType || seen.has(def.nodeId)) return;
     seen.add(def.nodeId);
     target = def.declaredType;
-    if (nonIntegerIndexShape(target)) return target;
     scope = scopes.moduleScopes.get(def.filePath);
     position = def.nameRange;
   }
@@ -201,7 +225,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   // Resolve the declared name before treating a spelling such as List<T>
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
-  const target = indexAliasTarget(via, name);
+  const target = indexAliasTarget(via, name, asserted);
   if (target === false) return true;
   if (target === 'int') return false;
   return (

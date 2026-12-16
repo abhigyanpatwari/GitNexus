@@ -42,8 +42,16 @@ function findFunctionBody(fnNode: SyntaxNode): SyntaxNode | null {
 export function extensionReceiverType(fnNode: SyntaxNode): string | null {
   const receiver = extensionReceiverNode(fnNode);
   if (!receiver) return null;
-  // Keep the written arguments and nullability for extension applicability.
-  // The type interpreter supplies the outer classifier for member lookup.
+  // (T)? and (T?) have the same receiver. Keep the parentheses around
+  // nullable function types, where moving '?' would change the result type.
+  let type = receiver;
+  while (type.type === 'nullable_type') {
+    const inner = type.namedChildren.find((child) => !child.isExtra);
+    const nested = inner && receiverTypeNode(inner);
+    if (!nested) break;
+    if (nested.type === 'user_type') return nested.text + '?';
+    type = nested;
+  }
   return receiver.text;
 }
 

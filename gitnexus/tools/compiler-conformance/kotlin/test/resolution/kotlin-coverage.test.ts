@@ -41,11 +41,20 @@ describe('Kotlin extension identities', () => {
   it('preserves receiver nullability through nested parentheses', () => {
     const parser = new Parser();
     parser.setLanguage(Kotlin as Parameters<Parser['setLanguage']>[0]);
-    const tree = parser.parse('fun ((Item?)).label() = 1\nfun (Item).label() = 2');
+    const tree = parser.parse(`fun ((Item?)).label() = 1
+fun (Item).label() = 2
+fun (Item)?.label() = 3
+fun ((Item))?.label() = 4
+fun Item?.label() = 5
+fun ((Item) -> String)?.label() = 6`);
     expect(tree.rootNode.hasError).toBe(false);
     expect(tree.rootNode.namedChildren.map((node) => kotlinExtensionIdSuffix(node, 0))).toEqual([
       '#0~receiver:Item?',
       '#0~receiver:Item',
+      '#0~receiver:Item?',
+      '#0~receiver:Item?',
+      '#0~receiver:Item?',
+      '#0~receiver:((Item) -> String)?',
     ]);
   });
 

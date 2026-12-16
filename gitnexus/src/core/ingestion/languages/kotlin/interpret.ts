@@ -78,17 +78,26 @@ export function normalizeKotlinType(text: string): string {
   // element separately from the written generic arguments.
   let type = text.trim();
   while (type.endsWith('?')) type = type.slice(0, -1).trim();
+  const end = classifierEnd(type);
+  if (end === undefined) return text.trim();
+  return type.slice(type.lastIndexOf('.', end) + 1, end).trim();
+}
+
+function classifierEnd(type: string): number | undefined {
+  const hasArrow = type.includes('->');
+  if (!hasArrow && !type.endsWith('>')) return type.length;
   // Only the final classifier's arguments are a suffix. In
   // Outer<A>.Inner<pkg.B> the first '<' still precedes the owner we need.
   let end = type.length;
-  if (type.endsWith('>')) {
-    let depth = 0;
-    for (const i of syntaxOffsets(type)) {
-      if (type[i] === '<') {
-        if (depth === 0) end = i;
-        depth++;
-      } else if (type[i] === '>') depth--;
-    }
+  let depth = 0;
+  for (const i of syntaxOffsets(type)) {
+    // A function's return type owns its arguments and nullable suffix.
+    // A callback inside a generic argument still belongs to its container.
+    if (hasArrow && depth === 0 && type[i] === '(') return;
+    if (type[i] === '<') {
+      if (depth === 0) end = i;
+      depth++;
+    } else if (type[i] === '>') depth--;
   }
-  return type.slice(type.lastIndexOf('.', end) + 1, end).trim();
+  return end;
 }

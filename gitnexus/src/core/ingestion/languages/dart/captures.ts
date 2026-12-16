@@ -290,6 +290,7 @@ export function emitDartScopeCaptures(
   // single tree walk files each binder under the body that owns it, and the
   // names ride the scope match as `@scope.lexical-names` once the walk ends.
   const lexicalScopes: DartLexicalScopes = new Map();
+  const indexedCalls: IndexedCall[] = [];
 
   // ── Pass A: query-driven scopes / declarations / imports ────────────────
   for (const match of getDartScopeQuery().matches(root)) {
@@ -537,7 +538,7 @@ export function emitDartScopeCaptures(
         treeLinks.get(node.id)?.parent?.type !== 'selector' &&
         treeLinks.get(node.id)?.parent?.type !== 'cascade_section')
     ) {
-      emitSelectorReference(node, out, seenReadSpans, treeLinks);
+      emitSelectorReference(node, out, seenReadSpans, treeLinks, owner, indexedCalls);
       return;
     }
     if (type === 'cascade_section') {
@@ -589,6 +590,7 @@ export function emitDartScopeCaptures(
     emitVarTypeBinding(node, out, memo, treeLinks, scope);
   }
   emitGuardedIndexBindings(lexicalScopes, assignedByScope, out);
+  for (const call of indexedCalls) recordIndexGuards(call, treeLinks, lexicalScopes);
   attachDartLexicalNames(lexicalScopes, out, treeLinks, staticBefore);
 
   out.push(
@@ -779,6 +781,8 @@ interface DartLexicalScope {
   readonly parameterBindings: readonly CaptureMatch[];
   /** Reuse the original annotation when a null check promotes an index or list. */
   nullableAnnotations?: Map<string, CaptureMatch>;
+  /** A typedef can hide the nullable suffix until imports have been resolved. */
+  nonNullKeys?: Map<string, number>;
   /**
    * `member`: a declared function's scope, always emitted (Pass A).
    * `nested`: a closure or local function, and `block`: a statement that opens
@@ -1158,7 +1162,12 @@ function testedIntegerSpelling(test: SyntaxNode): string | undefined {
   if (isDartIntegerSpelling(first, spelling)) return spelling;
 }
 
-function nonNullIndexSpelling(test: SyntaxNode, name: SyntaxNode, owner: DartLexicalScope) {
+function nonNullIndexSpelling(
+  test: SyntaxNode,
+  name: SyntaxNode,
+  owner: DartLexicalScope,
+  branch: DartLexicalScope,
+) {
   if (test.type !== 'equality_expression') return;
   const operator = nextDartNonCommentSibling(name);
   if (
@@ -1167,6 +1176,8 @@ function nonNullIndexSpelling(test: SyntaxNode, name: SyntaxNode, owner: DartLex
     nextDartNonCommentSibling(operator)?.type !== 'null_literal'
   )
     return;
+  branch.nonNullKeys ??= new Map();
+  branch.nonNullKeys.set(name.text, test.endIndex);
   const binding =
     owner.nullableAnnotations?.get(name.text) ??
     owner.parameterBindings.find((cm) => cm['@type-binding.name']?.text === name.text);
@@ -1176,13 +1187,20 @@ function nonNullIndexSpelling(test: SyntaxNode, name: SyntaxNode, owner: DartLex
   if (listType.test(spelling) || isDartIntegerSpelling(name, spelling)) return spelling;
 }
 
-function guardedIndexBinding(test: SyntaxNode, owner: DartLexicalScope) {
+function guardedIndexBinding(
+  test: SyntaxNode,
+  owner: DartLexicalScope,
+  branch: DartLexicalScope,
+  written: ReadonlySet<string> | undefined,
+) {
   const name = test.firstNamedChild;
   if (name?.type !== 'identifier') return;
+  if (branch.names.has(name.text) || owner.declared.get(name.text) !== 1 || written?.has(name.text))
+    return;
   const spelling =
     test.type === 'type_test_expression'
       ? testedIntegerSpelling(test)
-      : nonNullIndexSpelling(test, name, owner);
+      : nonNullIndexSpelling(test, name, owner, branch);
   if (!spelling) return;
   return {
     '@type-binding.annotation': nodeToCapture('@type-binding.annotation', name),
@@ -1199,23 +1217,15 @@ function emitGuardedIndexBindings(
   writes: ReadonlyMap<string, ReadonlySet<string>>,
   out: CaptureMatch[],
 ): void {
-  for (const { anchor, parent, names } of scopes.values()) {
+  for (const branch of scopes.values()) {
+    const { anchor, parent } = branch;
     if (!parent || anchor.type !== 'if_statement') continue;
     const owner = scopes.get(parent);
     if (!owner) continue;
     const promoted = new Map<string, CaptureMatch>();
     for (const test of branchTests(anchor.firstNamedChild)) {
-      const guarded = guardedIndexBinding(test, owner);
-      const name = guarded?.['@type-binding.name'].text;
-      if (
-        !guarded ||
-        !name ||
-        names.has(name) ||
-        owner.declared.get(name) !== 1 ||
-        writes.get(parent)?.has(name)
-      )
-        continue;
-      promoted.set(name, guarded);
+      const guarded = guardedIndexBinding(test, owner, branch, writes.get(parent));
+      if (guarded) promoted.set(guarded['@type-binding.name'].text, guarded);
     }
     if (!promoted.size) continue;
     out.push({ '@scope.block': dartBlockScopeCapture(anchor) });
@@ -1387,11 +1397,18 @@ function simpleAliasTarget(alias: SyntaxNode): Capture | undefined {
     return params && syntheticCapture('@declaration.field-type', params, 'Function');
   }
   const target = nextDartNonCommentSibling(equals);
-  if (
-    (target?.type === 'type_identifier' || target?.type === 'function_type') &&
-    !nextDartNonCommentSibling(target)
-  )
-    return nodeToCapture('@declaration.field-type', target);
+  if (target?.type !== 'type_identifier' && target?.type !== 'function_type') return;
+  const next = nextDartNonCommentSibling(target);
+  if (!next) return nodeToCapture('@declaration.field-type', target);
+  if (target.type !== 'type_identifier') return;
+  if (next.type === 'type_identifier')
+    return syntheticCapture(
+      '@declaration.field-type',
+      target,
+      dartQualifiedAnnotation(target, next),
+    );
+  if (next.type === 'nullable_type')
+    return syntheticCapture('@declaration.field-type', target, target.text + '?');
 }
 
 // A representation of type int alone grants no integer operations. Only an
@@ -1737,13 +1754,38 @@ function parenthesizedReceiver(
   return { text, chain: encodeReceiverChain(run.base.text, steps) };
 }
 
+interface IndexedCall {
+  name: SyntaxNode;
+  selector: SyntaxNode;
+  conditional: boolean;
+  owner: SyntaxNode | null;
+}
+
+/** Delay the check until every local shadow and write in the body is known. */
+function checkedIndexKey(
+  index: SyntaxNode,
+  owner: SyntaxNode | null,
+  scopes: DartLexicalScopes,
+): boolean {
+  if (hasAssertedKey(index)) return true;
+  const key = index.firstNamedChild;
+  if (!owner || index.namedChildCount !== 1 || key?.type !== 'identifier') return false;
+  const name = key.text;
+  let scope = scopes.get(nodeSpanKey(owner));
+  while (scope?.kind === 'block' && !scope.names.has(name)) {
+    const checked = scope.nonNullKeys?.get(name);
+    if (checked !== undefined && key.startIndex >= checked) return true;
+    scope = scope.parent ? scopes.get(scope.parent) : undefined;
+  }
+  return false;
+}
+
 // A postfix assertion can guard the list, the key, or the resulting element.
 // Read the selectors in pairs so the three checks cannot stand in for one another.
 function recordIndexGuards(
-  name: SyntaxNode,
-  selector: SyntaxNode,
-  conditional: boolean,
+  { name, selector, conditional, owner }: IndexedCall,
   links: DartTreeLinks,
+  scopes: DartLexicalScopes,
 ): void {
   const previous = links.get(selector.id)?.previous;
   const asserted = previous?.firstChild?.type === '!';
@@ -1754,7 +1796,7 @@ function recordIndexGuards(
     const inner = selectorInner(subscript);
     const index = inner?.namedChild(0);
     if (!inner || index?.type !== 'index_selector') break;
-    if (!containers.length) key = hasAssertedKey(index);
+    if (!containers.length) key = checkedIndexKey(index, owner, scopes);
     const before = links.get(subscript.id)?.previous;
     const checked = before?.firstChild?.type === '!';
     containers.push(checked || inner.type === 'conditional_assignable_selector');
@@ -1774,6 +1816,8 @@ function emitSelectorReference(
   out: CaptureMatch[],
   seenReadSpans: Set<string>,
   links: DartTreeLinks,
+  owner: SyntaxNode | null,
+  indexedCalls: IndexedCall[],
 ): void {
   // `super.member` and the final member of an assignment target are bare
   // assignable selectors; other postfix members have a `selector` wrapper.
@@ -1818,12 +1862,12 @@ function emitSelectorReference(
           decodeReceiverChain(receiver.chain)?.steps.at(-1)?.kind === 'index'
         ) {
           argumentTypes = indexedArgumentTypes(inner, nameId);
-          recordIndexGuards(
-            nameId,
-            prev,
-            prevInner.type === 'conditional_assignable_selector',
-            links,
-          );
+          indexedCalls.push({
+            name: nameId,
+            selector: prev,
+            conditional: prevInner.type === 'conditional_assignable_selector',
+            owner,
+          });
         }
         const cm: CaptureMatch = {
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),

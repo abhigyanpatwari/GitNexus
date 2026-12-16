@@ -81,19 +81,21 @@ function sourceLayout(file: string) {
 }
 
 /** A nested build or a literal Gradle include marks a separate project even
- * when both source layouts are custom. A root marker alone leaves ordinary
- * subdirectories in the same project. */
+ * when both source layouts are custom. Only Kotlin settings supply include
+ * facts that distinguish ordinary folders from included projects. */
 export function jvmWorkspaceVisibility(
   paths: Iterable<string>,
   includedProjects?: ReadonlyMap<string, readonly string[]>,
 ): typeof isJvmSourceVisible {
   const roots = new Set<string>();
+  const kotlinSettings = new Set<string>();
   for (const file of paths) {
     const path = file.replaceAll('\\', '/');
     const match = /(?:^|\/)(?:(?:build|settings)\.gradle(?:\.kts)?|pom\.xml)$/.exec(path);
     if (!match) continue;
     const root = path.slice(0, match.index);
     roots.add(root);
+    if (path.endsWith('settings.gradle.kts')) kotlinSettings.add(root);
     for (const child of includedProjects?.get(file) ?? []) {
       roots.add(root ? root + '/' + child : child);
     }
@@ -117,10 +119,13 @@ export function jvmWorkspaceVisibility(
     if (visibility === 'internal') {
       const root = project(from);
       if (root !== project(candidate)) return false;
-      // A known build root supersedes the top-level folder heuristic only
-      // for custom layouts. Conventional source sets have their own rules.
-      if (roots.has(root) && sourceLayout(from).custom && sourceLayout(candidate).custom)
-        return true;
+      if (roots.has(root) && sourceLayout(from).custom && sourceLayout(candidate).custom) {
+        if (kotlinSettings.has(root)) return true;
+        // Groovy settings can include projects without a nested build file.
+        // Apply the directory heuristic relative to the nearest build.
+        const offset = root ? root.length + 1 : 0;
+        return isJvmSourceVisible(from.slice(offset), candidate.slice(offset), visibility);
+      }
     }
     return isJvmSourceVisible(from, candidate, visibility);
   };
