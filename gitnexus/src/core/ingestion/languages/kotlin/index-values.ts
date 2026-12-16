@@ -56,8 +56,8 @@ function numericLiteralType(node: SyntaxNode, negative: boolean): string | undef
     case 'long_literal':
       return 'Long';
     case 'unsigned_literal': {
-      // The grammar keeps the radix and digits in the child and the U/UL
-      // suffix on its parent. Unsuffixed width defaults to the smallest fit.
+      // The grammar keeps the digits in the child. Kotlin accepts u or U,
+      // followed only by uppercase L. K2 rejects 1ul and 1Ul at parse time.
       const value = safeInteger(node.firstNamedChild?.text ?? '');
       if (BigInt.asUintN(64, value) !== value) return;
       return node.text.endsWith('L') || value > 0xff_ff_ff_ffn ? 'ULong' : 'UInt';

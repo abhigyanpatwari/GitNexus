@@ -68,6 +68,25 @@ function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
   });
 }
 
+type ExtensionImports = Map<ScopeId, Map<string, BindingRef[]>>;
+const wildcardExtensions = new WeakMap<
+  ScopeResolutionIndexes['bindingAugmentations'],
+  ExtensionImports
+>();
+
+export function startKotlinWildcardExtensions(scopes: ScopeResolutionIndexes): ExtensionImports {
+  const files: ExtensionImports = new Map();
+  wildcardExtensions.set(scopes.bindingAugmentations, files);
+  return files;
+}
+
+function importedExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const id = file && scopes.moduleScopes.get(file);
+  if (!id) return;
+  return wildcardExtensions.get(scopes.bindingAugmentations)?.get(id)?.get(name);
+}
+
 function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
   return findAllCallableBindingsInScope(site.inScope, name, scopes, {
     position: site.atRange,
@@ -123,7 +142,7 @@ function wildcardArgument(name: string, scope: ScopeId, scopes: ScopeResolutionI
   const file = scopes.scopeTree.getScope(scope)?.filePath;
   const moduleId = file && scopes.moduleScopes.get(file);
   if (!moduleId) return;
-  let match: string | undefined;
+  let match: SymbolDefinition | undefined;
   for (const edge of scopes.imports.edgesAt(moduleId) ?? []) {
     if (edge.kind !== 'wildcard-expanded' || !edge.targetFile) continue;
     const pkg = getKotlinPackageFact(edge.targetFile);
@@ -131,8 +150,8 @@ function wildcardArgument(name: string, scope: ScopeId, scopes: ScopeResolutionI
     const refs = scopes.workspaceFqnBindings?.get(pkg.packageName + '.' + name);
     const def = refs?.find((ref) => ref.def.filePath === edge.targetFile)?.def;
     if (!def || def.isExported === false) continue;
-    if (match && match !== def.nodeId) return;
-    match = def.nodeId;
+    if (match && match.nodeId !== def.nodeId) return;
+    match = def;
   }
   return match;
 }
@@ -152,12 +171,27 @@ function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionI
     simple === 'Number' ||
     collectionParents.has(simple);
   const fallback = known ? simple : scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
-  const identity = owner?.nodeId ?? wildcardArgument(base, scope, scopes) ?? fallback;
+  const identity = owner?.nodeId ?? wildcardArgument(base, scope, scopes)?.nodeId ?? fallback;
   return name.endsWith('?') ? identity + '?' : identity;
 }
 
 // Unsigned primitives and Char do not extend kotlin.Number.
 const numberSubtypes = new Set(['Byte', 'Short', 'Int', 'Long', 'Float', 'Double']);
+
+// Only read-only element positions are covariant. In Map<K, out V>
+// the key remains invariant, as do both positions of MutableMap.
+const covariantCollections = new Set([
+  'Iterable',
+  'Collection',
+  'List',
+  'Set',
+  'Sequence',
+  'Map.Entry',
+]);
+
+function covariantSlot(owner: string, index: number) {
+  return owner === 'Map' ? index === 1 : covariantCollections.has(owner);
+}
 
 function satisfiesElementBound(
   bound: string,
@@ -170,6 +204,7 @@ function satisfiesElementBound(
   const expected = argumentIdentity(bound.replace(/\?$/, ''), scope, scopes);
   if (expected === 'Any' || expected === actual) return true;
   if (expected === 'Number' && numberSubtypes.has(actual)) return true;
+  if (collectionParents.get(actual)?.includes(expected)) return true;
   return scopes.methodDispatch.mroFor(actual).includes(expected);
 }
 
@@ -182,16 +217,18 @@ function collectionMatcher(
   scopes: ScopeResolutionIndexes,
 ) {
   const substitutions = new Map<string, string>();
-  return (name: string, supplied: string): boolean => {
+  return (name: string, supplied: string, covariant: boolean): boolean => {
     if (name === '*') return true;
-    const value = argumentIdentity(supplied, caller, scopes);
+    const value = supplied === '*' ? 'Any?' : argumentIdentity(supplied, caller, scopes);
     const key = name.replace(/\?$/, '');
     const parameter = parameters.find((p) => p.name === key);
-    if (!parameter) return argumentIdentity(name, declaration, scopes) === value;
+    if (!parameter) {
+      if (covariant) return satisfiesElementBound(name, value, declaration, scopes);
+      return supplied !== '*' && argumentIdentity(name, declaration, scopes) === value;
+    }
     // The upper bound of a star projection on these containers is Any?.
     // A parameter in T? can absorb nullability. A bare T must keep it.
-    const projected = supplied === '*' ? 'Any?' : value;
-    const type = name.endsWith('?') ? projected.replace(/\?$/, '') : projected;
+    const type = name.endsWith('?') ? value.replace(/\?$/, '') : value;
     if (
       parameter.bound
         ?.split(' & ')
@@ -201,6 +238,11 @@ function collectionMatcher(
     if (!substitutions.has(key)) substitutions.set(key, type);
     return substitutions.get(key) === type;
   };
+}
+
+// Preserve the outer question mark when comparing two nested applications.
+function appliedClassifier(type: string): string {
+  return type.split('<', 1)[0] + (type.endsWith('?') ? '?' : '');
 }
 
 function matchesCollection(
@@ -221,18 +263,20 @@ function matchesCollection(
   );
   // A parameter can also occur inside another application, e.g. List<List<T>>.
   // Check the enclosing classifier before descending into its arguments.
+  const covariant = wanted.map((_, index) => covariantSlot(receiver.rawName, index));
   for (let i = 0; i < wanted.length; i++) {
     const name = wanted[i];
     const value = supplied[i];
     const nested = extractTemplateArguments(name);
     if (!nested) {
-      if (!matches(name, value)) return false;
+      if (!matches(name, value, covariant[i])) return false;
       continue;
     }
     const values = extractTemplateArguments(value);
-    if (values?.length !== nested.length || value.endsWith('?') !== name.endsWith('?'))
-      return false;
-    if (!matches(name.split('<', 1)[0], value.split('<', 1)[0])) return false;
+    if (values?.length !== nested.length) return false;
+    if (!matches(appliedClassifier(name), appliedClassifier(value), covariant[i])) return false;
+    const identity = argumentIdentity(name.split('<', 1)[0], receiver.declaredAtScope, scopes);
+    covariant.push(...nested.map((_, j) => covariant[i] && covariantSlot(identity, j)));
     wanted.push(...nested);
     supplied.push(...values);
   }
@@ -257,12 +301,13 @@ function selectReceiverOverloads(
   if (overloads.length < 2) return select(overloads, site);
   const strict = overloads.filter((def) => !acceptsNullReceiver(def, scopes));
   if (!strict.length || strict.length === overloads.length)
-    return selectApplicableExtension(overloads, site);
-  const best = selectApplicableExtension(strict, site);
+    return selectApplicableExtension(overloads, site, scopes);
+  const best = selectApplicableExtension(strict, site, scopes);
   return best.kind === 'inapplicable'
     ? selectApplicableExtension(
         overloads.filter((def) => acceptsNullReceiver(def, scopes)),
         site,
+        scopes,
       )
     : best;
 }
@@ -272,12 +317,36 @@ function selectReceiverOverloads(
 function selectApplicableExtension(
   overloads: readonly SymbolDefinition[],
   site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution {
   const best = select(overloads, site);
   if (best.kind !== 'ambiguous') return best;
   const tied = new Set(best.candidateIds);
   const concrete = overloads.filter((def) => tied.has(def.nodeId) && !def.typeParameters?.length);
-  return concrete.length === 1 ? { kind: 'resolved', definition: concrete[0] } : best;
+  if (concrete.length === 1) return { kind: 'resolved', definition: concrete[0] };
+  const specific = mostSpecificCollection(concrete, scopes);
+  return specific ? { kind: 'resolved', definition: specific } : best;
+}
+
+// A unique receiver narrower than all other tied collections is the
+// winner. Compare declarations in their own scopes, independent of order.
+function mostSpecificCollection(candidates: SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const accepts = (formal: SymbolDefinition, actual: SymbolDefinition) => {
+    const wanted = extensionReceiver(formal, scopes);
+    const value = extensionReceiver(actual, scopes);
+    return (
+      wanted &&
+      value &&
+      collectionParents.has(wanted.rawName) &&
+      matchesCollection(value, wanted, formal, scopes)
+    );
+  };
+  let best = candidates[0];
+  for (const def of candidates) if (def !== best && accepts(best, def)) best = def;
+  for (const def of candidates) {
+    if (def !== best && (!accepts(def, best) || accepts(best, def))) return;
+  }
+  return best;
 }
 
 function receiverHierarchy(target: ExtensionTarget, scopes: ScopeResolutionIndexes) {
@@ -358,9 +427,23 @@ function selectExtension(
   nullableOnly: boolean,
   exclude?: (def: SymbolDefinition) => boolean,
 ) {
-  const candidates = visibleExtensions(site, name, scopes).filter(
-    (def) => !exclude?.(def) && (!nullableOnly || acceptsNullReceiver(def, scopes)),
-  );
+  const applicable = (def: SymbolDefinition) =>
+    !exclude?.(def) && (!nullableOnly || acceptsNullReceiver(def, scopes));
+  const local = visibleExtensions(site, name, scopes).filter(applicable);
+  const first = chooseExtension(target, local, site, scopes);
+  if (first && first.kind !== 'inapplicable') return first;
+  const stars = importedExtensions(site, name, scopes);
+  if (!stars) return first;
+  const imported = stars.map((ref) => ref.def).filter(applicable);
+  return chooseExtension(target, imported, site, scopes) ?? first;
+}
+
+function chooseExtension(
+  target: ExtensionTarget,
+  candidates: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
   if (!candidates.length) return;
   const { exact, inherited, general } = groupExtensions(target, candidates, scopes);
   const best = exact.length ? selectReceiverOverloads(exact, site, scopes) : undefined;
@@ -514,10 +597,15 @@ const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedC
   const parent = scopes.scopeTree.getParent(scope.id);
   if (parent?.kind === 'Class') {
     // Leave ordinary implicit class calls to the shared dispatch path.
-    if (!visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes)))
+    if (
+      !importedExtensions(site, site.name, scopes) &&
+      !visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes))
+    )
       return;
   } else if (parent?.kind !== 'Module') return;
-  const owner = extensionOwner(receiver, scopes);
+  const owner =
+    extensionOwner(receiver, scopes) ??
+    wildcardArgument(receiver.rawName, receiver.declaredAtScope, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
   if (owner && nullableOnly)
     return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);

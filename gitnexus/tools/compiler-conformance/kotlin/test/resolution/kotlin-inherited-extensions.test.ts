@@ -1,6 +1,133 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('respects collection variance and the most specific applicable extension', async () => {
+  await assertCachedCalls(
+    {
+      'Ext.kt': `package api
+open class Shape
+class Circle : Shape()
+class Square : Shape()
+fun List<Any>.consume() = 1
+fun List<Any?>.nullableAny() = 2
+fun List<Shape>.draw() = 3
+fun List<Shape?>.drawNullable() = 4
+fun List<Number>.readNumbers() = 5
+fun Iterable<Shape>.enumerate() = 6
+fun Collection<String?>.labels() = 7
+fun MutableList<Shape>.change() = 8
+fun Array<Shape>.replace() = 9
+fun Map<String,Shape>.valuesTag() = 10
+fun Map<Any,Shape>.keysTag() = 11
+fun List<List<Shape>>.rows() = 12
+fun List<MutableList<Shape>>.edits() = 13
+fun Set<Shape>.show() = 14
+fun Sequence<Number>.numbers() = 15
+fun MutableMap<String,Shape>.putShape() = 16
+fun List<Shape>.bestTag() = 17
+fun List<Shape?>.maybeTag() = 18
+fun List<Number>.numberTag() = 19
+fun List<Any>.ranked() = 20`,
+      'Uses.kt': `package api
+fun List<Circle>.bestTag() = 20
+fun List<Circle>.maybeTag() = 21
+fun List<Int>.numberTag() = 22
+fun <T> List<T>.ranked() = 23
+fun text(a: List<String>) = a.consume()
+fun nullableAny(a: List<String?>) = a.nullableAny()
+fun projected(a: List<*>) = a.nullableAny()
+fun sub(a: List<Circle>) = a.draw()
+fun subNull(a: List<Circle?>) = a.drawNullable()
+fun plainToNull(a: List<Circle>) = a.drawNullable()
+fun number(a: List<Int>) = a.readNumbers()
+fun fromMutable(a: MutableList<Circle>) = a.enumerate()
+fun label(a: List<String>) = a.labels()
+fun same(a: MutableList<Shape>) = a.change()
+fun value(a: Map<String,Circle>) = a.valuesTag()
+fun nested(a: List<List<Circle>>) = a.rows()
+fun set(a: Set<Circle>) = a.show()
+fun seq(a: Sequence<Double>) = a.numbers()
+fun mostSpecific(a: List<Circle>) = a.bestTag()
+fun mostSpecificNull(a: List<Circle>) = a.maybeTag()
+fun mostSpecificNumber(a: List<Int>) = a.numberTag()
+fun preferConcrete(a: List<Int>) = a.ranked()`,
+      'Bad.kt': `package api
+fun maybe(a: List<String?>) = a.consume()
+fun star(a: List<*>) = a.consume()
+fun other(a: List<String>) = a.draw()
+fun badNull(a: List<Circle?>) = a.draw()
+fun unsigned(a: List<UInt>) = a.readNumbers()
+fun mutable(a: MutableList<Circle>) = a.change()
+fun array(a: Array<Circle>) = a.replace()
+fun keys(a: Map<String,Circle>) = a.keysTag()
+fun inner(a: List<MutableList<Circle>>) = a.edits()
+fun map(a: MutableMap<String,Circle>) = a.putShape()`,
+    },
+    [
+      'Function:Uses.kt:text#1~List -> Function:Ext.kt:consume#0~receiver:List<Any>',
+      'Function:Uses.kt:nullableAny#1~List -> Function:Ext.kt:nullableAny#0~receiver:List<Any?>',
+      'Function:Uses.kt:projected#1~List -> Function:Ext.kt:nullableAny#0~receiver:List<Any?>',
+      'Function:Uses.kt:sub#1~List -> Function:Ext.kt:draw#0~receiver:List<Shape>',
+      'Function:Uses.kt:subNull#1~List -> Function:Ext.kt:drawNullable#0~receiver:List<Shape?>',
+      'Function:Uses.kt:plainToNull#1~List -> Function:Ext.kt:drawNullable#0~receiver:List<Shape?>',
+      'Function:Uses.kt:number#1~List -> Function:Ext.kt:readNumbers#0~receiver:List<Number>',
+      'Function:Uses.kt:fromMutable#1~MutableList -> Function:Ext.kt:enumerate#0~receiver:Iterable<Shape>',
+      'Function:Uses.kt:label#1~List -> Function:Ext.kt:labels#0~receiver:Collection<String?>',
+      'Function:Uses.kt:same#1~MutableList -> Function:Ext.kt:change#0~receiver:MutableList<Shape>',
+      'Function:Uses.kt:value#1~Map -> Function:Ext.kt:valuesTag#0~receiver:Map<String,Shape>',
+      'Function:Uses.kt:nested#1~List -> Function:Ext.kt:rows#0~receiver:List<List<Shape>>',
+      'Function:Uses.kt:set#1~Set -> Function:Ext.kt:show#0~receiver:Set<Shape>',
+      'Function:Uses.kt:seq#1~Sequence -> Function:Ext.kt:numbers#0~receiver:Sequence<Number>',
+      'Function:Uses.kt:mostSpecific#1~List -> Function:Uses.kt:bestTag#0~receiver:List<Circle>',
+      'Function:Uses.kt:mostSpecificNull#1~List -> Function:Uses.kt:maybeTag#0~receiver:List<Circle>',
+      'Function:Uses.kt:mostSpecificNumber#1~List -> Function:Uses.kt:numberTag#0~receiver:List<Int>',
+      'Function:Uses.kt:preferConcrete#1~List -> Function:Ext.kt:ranked#0~receiver:List<Any>',
+    ],
+  );
+}, 120_000);
+
+it('substitutes nested iterable elements in the argument scope on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Models.kt': `package api
+class User
+class Rows<T>(private val groups: List<List<T>>) : Iterable<List<T>> by groups
+class Maybe<T>(private val groups: List<List<T?>>) : Iterable<List<T?>> by groups
+class Tuples<A,B>(private val data: List<Map<A,List<B>>>) : Iterable<Map<A,List<B>>> by data
+fun rows(): Rows<User> = Rows(emptyList())
+fun List<User>.mark() = 1
+fun List<User?>.possible() = 2
+fun Map<String,List<User>>.display() = 3`,
+      'Use.kt': `package main
+import api.User
+import api.Rows
+import api.Maybe
+import api.Tuples
+import api.rows
+import api.mark
+import api.possible
+import api.display
+fun nested(r: Rows<User>){ for (row in r) row.mark() }
+fun nestedCall(){ for (row in rows()) row.mark() }
+fun maybe(r: Maybe<User>){ for (row in r) row.possible() }
+fun several(r: Tuples<String, User>){ for (item in r) item.display() }`,
+      'Decoy.kt': `package other
+import api.Rows
+import api.mark
+class User
+fun wrong(r: Rows<User>) { for (row in r) row.mark() }`,
+    },
+    [
+      'Function:Models.kt:rows#0 -> Class:Models.kt:Rows',
+      'Function:Use.kt:nested#1~Rows -> Function:Models.kt:mark#0~receiver:List<User>',
+      'Function:Use.kt:nestedCall#0 -> Function:Models.kt:rows#0',
+      'Function:Use.kt:nestedCall#0 -> Function:Models.kt:mark#0~receiver:List<User>',
+      'Function:Use.kt:maybe#1~Maybe -> Function:Models.kt:possible#0~receiver:List<User?>',
+      'Function:Use.kt:several#1~Tuples -> Function:Models.kt:display#0~receiver:Map<String,List<User>>',
+    ],
+  );
+}, 120_000);
+
 it('checks numeric and non-null bounds on star-projected collection receivers', async () => {
   await assertCachedCalls(
     {

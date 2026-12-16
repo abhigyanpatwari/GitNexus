@@ -848,6 +848,45 @@ void typed(List<User> xs) { xs[0].pair(null, null); }
   );
 }, 120_000);
 
+it('uses the declaring library version for null arguments on replay', async () => {
+  await assertCachedCalls(
+    {
+      'legacy.dart': `// @dart=2.9
+class OldArg {}
+class Old { void take(OldArg arg) {} void number(int n) {} }`,
+      'modern.dart': `// @dart=2.12
+class Arg {}
+class Modern { void take(Arg arg) {} void number(int n) {} void okay(Arg? arg) {} }`,
+      'use.dart': `// @dart=2.19
+import 'legacy.dart';
+import 'modern.dart';
+void old(List<Old> items) { items[0].take(null); items[0].number(null); }
+void modern(List<Modern> items) { items[0].take(null); items[0].number(null); items[0].okay(null); }`,
+    },
+    [
+      'Function:use.dart:old -> Method:legacy.dart:Old.take#1',
+      'Function:use.dart:old -> Method:legacy.dart:Old.number#1',
+      'Function:use.dart:modern -> Method:modern.dart:Modern.okay#1',
+    ],
+  );
+}, 120_000);
+
+it('promotes a key guarded by is int across a comment but excludes negated or nullable tests', async () => {
+  await assertCachedCalls(
+    {
+      'use.dart': `class User { void save() {} }
+void regular(List<User> users,Object? key) { if (key is int) users[key].save(); }
+void commented(List<User> users,Object? key) { if (key is /* valid */ int) users[key].save(); }
+void inverted(List<User> users,Object? key) { if (key is! int) users[key].save(); }
+void nullable(List<User> users,Object? key) { if (key is int?) users[key].save(); }`,
+    },
+    [
+      'Function:use.dart:regular -> Method:use.dart:User.save#0',
+      'Function:use.dart:commented -> Method:use.dart:User.save#0',
+    ],
+  );
+}, 120_000);
+
 it('checks null against each positional formal without losing nullable or opaque slots', async () => {
   await assertCachedCalls(
     {

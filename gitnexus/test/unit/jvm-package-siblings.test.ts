@@ -39,6 +39,14 @@ it('limits uncertain project layouts to the same folder and retains known roots'
   const visible = jvmWorkspaceVisibility(settings.keys(), settings);
   expect(visible('app/a/F.kt', 'app/b/G.kt', 'internal')).toBe(false);
   expect(visible('app/srcs/a/F.kt', 'app/srcs/b/G.kt', 'internal')).toBe(false);
+  expect(visible('app/src/custom/F.kt', 'app/src/other/G.kt', 'internal')).toBe(false);
+  expect(visible('app/src/custom/F.kt', 'app/src/custom/G.kt', 'internal')).toBe(true);
+  expect(visible('app/src/main/kotlin/F.kt', 'app/src/other/G.kt', 'internal')).toBe(false);
+  expect(visible('app/src/custom/F.kt', 'app/src/other/G.kt', 'public')).toBe(true);
+  expect(visible('app/src/main/kotlin/F.kt', 'app/src/main/kotlin/sub/G.kt', 'internal')).toBe(
+    true,
+  );
+  expect(visible('app/src/main/kotlin/F.kt', 'app/src/test/kotlin/G.kt', 'internal')).toBe(false);
   expect(visible('app/F.kt', 'app/b/G.kt', 'internal')).toBe(false);
   expect(visible('app/a/F.kt', 'app\\a\\G.kt', 'internal')).toBe(true);
   expect(visible('app/a/F.kt', 'app/b/G.kt', 'public')).toBe(true);

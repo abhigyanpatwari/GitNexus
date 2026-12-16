@@ -89,6 +89,8 @@ fun bin() = pick(0b101U)
 fun binaryMax() = pick(0b11111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111u)
 fun positive() = pick(+1u)
 fun negative() = pick(-1u)
+fun lowerU() = pick(1uL)
+fun upperU() = pick(1UL)
 fun upper() = pick(18446744073709551615UL)
 fun narrow() = want(1u)
 fun typed(x: UInt) = want(x)
@@ -100,6 +102,8 @@ fun variable(n: Int) = expectLong(n + 2)
     [
       'Function:Types.kt:bin#0 -> Function:Types.kt:pick#1~UInt',
       'Function:Types.kt:binaryMax#0 -> Function:Types.kt:pick#1~ULong',
+      'Function:Types.kt:lowerU#0 -> Function:Types.kt:pick#1~ULong',
+      'Function:Types.kt:upperU#0 -> Function:Types.kt:pick#1~ULong',
       'Function:Types.kt:upper#0 -> Function:Types.kt:pick#1~ULong',
       'Function:Types.kt:narrow#0 -> Function:Types.kt:want#1~ULong',
       'Function:Types.kt:constant#0 -> Function:Types.kt:expectLong#1~Long',

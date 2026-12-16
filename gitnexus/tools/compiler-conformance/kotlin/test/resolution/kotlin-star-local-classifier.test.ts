@@ -284,10 +284,26 @@ it('keeps function values with the SAM and passes plain values to a star factory
     {
       'Factory.kt': `package makers
 fun Format(value: Any) = value`,
+      'Bases.kt': `package app
+open class Base
+interface Label
+open class Round : Base()
+open class Callable : (Int) -> Int { override fun invoke(x: Int) = x }
+interface Operation : (Int) -> Int`,
       'Use.kt': `package app
 import makers.*
 fun interface Format { fun render(value: Int): Int }
 class Request
+class Message : Base()
+class Labelled : Base(), Label
+class Other : Round()
+class Inherited : Callable()
+class Transform : Operation { override fun invoke(x: Int) = x }
+fun fromBase(input: Message) = Format(input)
+fun fromSeveral(input: Labelled) = Format(input)
+fun fromTransitive(input: Other) = Format(input)
+fun fromInherited(input: Inherited) = Format(input)
+fun fromOperation(input: Transform) = Format(input)
 class Mapper : (Int) -> Int { override fun invoke(x: Int) = x }
 typealias Callback = (Int) -> Int
 fun fromRequest(input: Request) = Format(input)
@@ -305,6 +321,9 @@ fun shadow(input: StringBuilder) = Format(input)`,
     },
     [
       'Function:Use.kt:fromRequest#1~Request -> Function:Factory.kt:Format#1~Any',
+      'Function:Use.kt:fromBase#1~Message -> Function:Factory.kt:Format#1~Any',
+      'Function:Use.kt:fromSeveral#1~Labelled -> Function:Factory.kt:Format#1~Any',
+      'Function:Use.kt:fromTransitive#1~Other -> Function:Factory.kt:Format#1~Any',
       'Function:Use.kt:fromBuilder#1~StringBuilder -> Function:Factory.kt:Format#1~Any',
       'Function:Use.kt:fromLocal#0 -> Function:Factory.kt:Format#1~Any',
     ],

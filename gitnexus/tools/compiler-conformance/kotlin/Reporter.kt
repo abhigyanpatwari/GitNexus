@@ -70,6 +70,9 @@ private class ReportFile : FirFileChecker(MppCheckerKind.Common) {
 
             override fun visitElement(element: FirElement) = element.acceptChildren(this)
 
+            // Selected families are functions. For example, the Constructor.kt
+            // fixture compares the callbackKind overload selected for each
+            // argument. The nested CallbackBuild calls are outside that family.
             override fun visitSimpleFunction(simpleFunction: FirSimpleFunction) {
                 val saved = caller
                 val source = requireNotNull(simpleFunction.source)

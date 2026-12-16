@@ -11,10 +11,8 @@ export interface DartIndexGuards {
 
 /** Per-tree facts collected during capture and shared with the resolver. */
 interface DartLanguageVersionState {
-  /** Answer when the file carries no leading `// @dart=` override. */
-  readonly defaultWildcards: boolean;
-  /** Resolved answer. Undefined until a `_` binder first asks. */
-  wildcards?: boolean;
+  readonly override?: string;
+  readonly wildcards: boolean;
   /** A `_` binder asked and no file override answered: the capture depends on
    * the language version supplied by the caller. */
   packageSensitive: boolean;
@@ -33,6 +31,8 @@ let latestCapture: { readonly filePath: string; readonly state: DartLanguageVers
 /** Plain data carried on `ParsedFile.captureSideChannel`. */
 export interface DartCaptureSideChannel {
   readonly kind: 'dart';
+  /** Explicit file version survives package changes and cached resolution. */
+  readonly languageVersionOverride?: string;
   readonly packageLanguageVersionSensitive?: true;
   readonly indexedCalls?: DartLanguageVersionState['indexedCalls'];
   readonly guardedIndexes?: DartLanguageVersionState['guardedIndexes'];
@@ -64,15 +64,30 @@ export function dartVersionHasWildcardVariables(version: string): boolean {
   return dartLanguageVersionHasWildcardVariables(major, minor);
 }
 
+function leadingVersion(root: SyntaxNode): string | undefined {
+  for (let node = root.firstNamedChild; node; node = node.nextNamedSibling) {
+    if (node.type === 'script_tag') continue;
+    if (node.type !== 'comment' && node.type !== 'documentation_comment') break;
+    const version = /^\/\/\s*@dart\s*=\s*(\d+\.\d+)\s*$/.exec(node.text);
+    if (version) return version[1];
+  }
+}
+
+function versionState(root: SyntaxNode, version: string): DartLanguageVersionState {
+  const override = leadingVersion(root);
+  return {
+    override,
+    wildcards: dartVersionHasWildcardVariables(override ?? version),
+    packageSensitive: false,
+  };
+}
+
 export function setDartDefaultLanguageVersion(
   node: SyntaxNode,
   version: string,
   filePath?: string,
 ): void {
-  const state: DartLanguageVersionState = {
-    defaultWildcards: dartVersionHasWildcardVariables(version),
-    packageSensitive: false,
-  };
+  const state = versionState(node, version);
   stateByTree.set(node.tree, state);
   latestCapture = filePath === undefined ? null : { filePath, state };
 }
@@ -87,25 +102,11 @@ export function dartUsesWildcardVariables(node: SyntaxNode): boolean {
   const tree = node.tree;
   let state = stateByTree.get(tree);
   if (state === undefined) {
-    state = { defaultWildcards: true, packageSensitive: false };
+    state = versionState(tree.rootNode, '3.7');
     stateByTree.set(tree, state);
   }
-  if (state.wildcards !== undefined) return state.wildcards;
-  let enabled = state.defaultWildcards;
-  let overridden = false;
-  for (const child of tree.rootNode.namedChildren) {
-    if (child.type === 'script_tag') continue;
-    if (child.type !== 'comment' && child.type !== 'documentation_comment') break;
-    const version = /^\/\/\s*@dart\s*=\s*(\d+)\.(\d+)\s*$/.exec(child.text);
-    if (version !== null) {
-      enabled = dartLanguageVersionHasWildcardVariables(Number(version[1]), Number(version[2]));
-      overridden = true;
-      break;
-    }
-  }
-  state.wildcards = enabled;
-  state.packageSensitive = !overridden;
-  return enabled;
+  state.packageSensitive = state.override === undefined;
+  return state.wildcards;
 }
 
 /** Worker-side snapshot for `LanguageProvider.collectCaptureSideChannel`:
@@ -114,10 +115,11 @@ export function collectDartCaptureSideChannel(
   filePath: string,
 ): DartCaptureSideChannel | undefined {
   if (latestCapture?.filePath !== filePath) return undefined;
-  const { packageSensitive, indexedCalls, guardedIndexes } = latestCapture.state;
-  if (!packageSensitive && !indexedCalls && !guardedIndexes) return undefined;
+  const { override, packageSensitive, indexedCalls, guardedIndexes } = latestCapture.state;
+  if (!override && !packageSensitive && !indexedCalls && !guardedIndexes) return undefined;
   return {
     kind: 'dart',
+    ...(override && { languageVersionOverride: override }),
     ...(packageSensitive && { packageLanguageVersionSensitive: true }),
     ...(indexedCalls && { indexedCalls }),
     ...(guardedIndexes && { guardedIndexes }),

@@ -4,6 +4,7 @@ import {
   expect,
   useFixture,
   getRelationships,
+  getResolutionOutcomes,
   beforeAll,
   afterAll,
   stubEnv,
@@ -15,8 +16,14 @@ it('isolates custom folders when settings compute project paths', async () => {
   await assertCachedCalls(
     {
       'settings.gradle.kts': `rootProject.name="app"
-val list = arrayOf(":feature", ":shared")
+val list = arrayOf(":feature", ":shared", ":app:src:other")
 include(*list)`,
+      'app/src/other/B.kt': `package custom
+internal fun hidden() = 1
+fun available() = 2`,
+      'app/src/custom/A.kt': `package custom
+fun remote() = hidden()
+fun visible() = available()`,
       'feature/App.kt': `package api
 fun app() = helper()
 fun open() = exposed()`,
@@ -26,6 +33,7 @@ fun exposed() = 2
 fun local() = helper()`,
     },
     [
+      'Function:app/src/custom/A.kt:visible#0 -> Function:app/src/other/B.kt:available#0',
       'Function:feature/App.kt:open#0 -> Function:shared/Api.kt:exposed#0',
       'Function:shared/Api.kt:local#0 -> Function:shared/Api.kt:helper#0',
     ],
@@ -359,6 +367,44 @@ fun invalid() = onlyExtension()
       'Function:Call.kt:plain#0 -> Function:Factories.kt:greet#0',
       'Function:Call.kt:qualified#0 -> Function:Call.kt:greet#0~receiver:String',
     ]);
+  });
+});
+
+describe('Kotlin extension imports from a package star', () => {
+  const result = useFixture('kotlin-extension-imports', {
+    'Api.kt': `package api
+class Item
+fun Item.custom() = 12
+fun Item.both() = 11
+fun both(value: Int) = 1`,
+    'Use.kt': `package client
+import api.*
+fun qualified(i: Item) = i.custom()
+fun mixed(i: Item) = i.both()
+fun free() = both(1)
+fun Item.implicit() = custom()`,
+    'Bad.kt': `package client
+import api.*
+fun missing() = custom()
+fun bad() = both()`,
+  });
+
+  it('excludes star-imported extensions from free calls and preserves receiver calls', () => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ rel }) => rel.sourceId + ' -> ' + rel.targetId)
+        .sort(),
+    ).toEqual([
+      'Function:Use.kt:free#0 -> Function:Api.kt:both#1~Int',
+      'Function:Use.kt:implicit#0~receiver:Item -> Function:Api.kt:custom#0~receiver:Item',
+      'Function:Use.kt:mixed#1~Item -> Function:Api.kt:both#0~receiver:Item',
+      'Function:Use.kt:qualified#1~Item -> Function:Api.kt:custom#0~receiver:Item',
+    ]);
+    const failures = getResolutionOutcomes(result()).filter(
+      (o) =>
+        o.filePath === 'Bad.kt' && o.kind === 'suppressed' && o.reason === 'overload-inapplicable',
+    );
+    expect(failures.map((o) => o.name)).toEqual(['both']);
   });
 });
 

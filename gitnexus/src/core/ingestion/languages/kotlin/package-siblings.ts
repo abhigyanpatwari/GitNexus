@@ -1,6 +1,6 @@
 import { linkKotlinLambdaTypes } from './lambda-types.js';
 import { startKotlinClassifierFactories } from './classifier-factories.js';
-import { extensionReceiver } from './member-lookup.js';
+import { extensionReceiver, startKotlinWildcardExtensions } from './member-lookup.js';
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { kotlinGradleProjects, kotlinPackageFunctionVisibility } from './capture-side-channel.js';
@@ -71,9 +71,11 @@ function indexQualifiedClasses(
 
 type WildcardGroup = Map<string, BindingRef[]>;
 type TargetGroups = { all: WildcardGroup; public: WildcardGroup };
+type PackageTarget = { free: TargetGroups; extensions: TargetGroups };
 type WildcardBatch = { name: string; refs: BindingRef[] };
 
 type WildcardRequest = {
+  extensions: boolean;
   scope: ScopeId;
   file: string;
   classifiers: ReadonlySet<string>;
@@ -89,18 +91,36 @@ function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
   return value;
 }
 
-function collectVisibleFunctions(bindings: readonly BindingRef[], file: string) {
-  const all: BindingRef[] = [];
-  const exported: BindingRef[] = [];
+function collectVisibleFunctions(
+  bindings: readonly BindingRef[],
+  file: string,
+  indexes: ScopeResolutionIndexes,
+  target: PackageTarget,
+  name: string,
+) {
+  // Each overload set is collected once. Avoid two target-map lookups per
+  // declaration and share the list when every overload is public.
+  const free: BindingRef[] = [];
+  const publicFree: BindingRef[] = [];
+  const extensions: BindingRef[] = [];
+  const publicExtensions: BindingRef[] = [];
   for (const ref of bindings) {
     if (ref.origin !== 'local' || ref.def.type !== 'Function' || ref.def.filePath !== file)
       continue;
     const visibility = kotlinPackageFunctionVisibility(ref.def);
     if (!visibility) continue;
-    all.push(ref);
-    if (visibility === 'public') exported.push(ref);
+    // Only receiver lookup can consult the extension group. A free call
+    // must never see the extension as an inapplicable ordinary function.
+    const extension = extensionReceiver(ref.def, indexes);
+    (extension ? extensions : free).push(ref);
+    if (visibility === 'public') (extension ? publicExtensions : publicFree).push(ref);
   }
-  return { all, exported };
+  const add = (groups: TargetGroups, all: BindingRef[], exported: BindingRef[]) => {
+    if (all.length) groups.all.set(name, all);
+    if (exported.length) groups.public.set(name, exported.length === all.length ? all : exported);
+  };
+  add(target.free, free, publicFree);
+  add(target.extensions, extensions, publicExtensions);
 }
 
 /** A target's declarations are stable for one population pass. Preserve the
@@ -108,17 +128,18 @@ function collectVisibleFunctions(bindings: readonly BindingRef[], file: string) 
 class WildcardFunctionCatalog {
   constructor(readonly sourceVisible: typeof isJvmSourceVisible) {}
 
-  private readonly targets = new Map<ScopeId, Map<string, TargetGroups>>();
-  index(scope: ScopeId, file: string, indexes: ScopeResolutionIndexes): TargetGroups {
+  private readonly targets = new Map<ScopeId, Map<string, PackageTarget>>();
+  index(scope: ScopeId, file: string, indexes: ScopeResolutionIndexes): PackageTarget {
     const files = getOrCreate(this.targets, scope, () => new Map());
     const existing = files.get(file);
     if (existing) return existing;
-    const groups: TargetGroups = { all: new Map(), public: new Map() };
+    const groups: PackageTarget = {
+      free: { all: new Map(), public: new Map() },
+      extensions: { all: new Map(), public: new Map() },
+    };
     files.set(file, groups);
     for (const [name, bindings] of indexes.bindings.get(scope) ?? []) {
-      const { all, exported } = collectVisibleFunctions(bindings, file);
-      if (all.length) groups.all.set(name, all);
-      if (exported.length) groups.public.set(name, exported.length === all.length ? all : exported);
+      collectVisibleFunctions(bindings, file, indexes, groups, name);
     }
     return groups;
   }
@@ -311,24 +332,29 @@ function populateWildcardFunctions(
   const catalog = new WildcardFunctionCatalog(sourceVisible);
   const requests: WildcardRequest[] = [];
   for (const parsed of parsedFiles) {
-    const request = wildcardRequest(parsed, indexes, augmented, catalog);
-    if (request) requests.push(request);
+    requests.push(...wildcardRequest(parsed, indexes, augmented, catalog));
   }
   const providers = wildcardCatalog(requests);
   const classifierFactories = startKotlinClassifierFactories(indexes);
+  const extensions = startKotlinWildcardExtensions(indexes);
   for (const request of requests)
-    applyWildcardRequest(request, providers, classifierFactories, augmented);
+    applyWildcardRequest(
+      request,
+      providers,
+      classifierFactories,
+      request.extensions ? extensions : augmented,
+    );
 }
 
-/** Package stars are the fallback for an unqualified call. Offer only names
- * used by the caller and declared by a linked package, keeping overloads together. */
+/** Only request names used by this file. An unqualified call can still
+ * have an implicit receiver, so it can need both groups. */
 function wildcardRequest(
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
   augmented: ReadonlyMap<ScopeId, Map<string, BindingRef[]>>,
   catalog: WildcardFunctionCatalog,
-): WildcardRequest | undefined {
-  if (!parsed.parsedImports?.length) return;
+): WildcardRequest[] {
+  if (!parsed.parsedImports?.length) return [];
   const packages = new Set(
     parsed.parsedImports.flatMap((entry) =>
       entry.kind === 'wildcard' && entry.targetRaw?.endsWith('.*')
@@ -337,13 +363,38 @@ function wildcardRequest(
     ),
   );
   if (packages.size === 0 || kotlinPackageSiblingVisibility.isVisibilityIncomplete(parsed.filePath))
-    return;
+    return [];
+  const calls = parsed.referenceSites.filter((site) => site.kind === 'call');
+  if (!calls.length) return [];
+  const { free, extensions } = visibleWildcardGroups(parsed, packages, indexes, catalog);
+  const requests: WildcardRequest[] = [];
+  const owner = { scope: parsed.moduleScope, file: parsed.filePath };
+  if (extensions.size) {
+    requests.push({
+      ...owner,
+      extensions: true,
+      classifiers: new Set(),
+      names: new Set(calls.map((site) => site.name)),
+      ranks: extensions,
+    });
+  }
+  if (!free.size) return requests;
   const names = new Set(
-    parsed.referenceSites
-      .filter((site) => site.kind === 'call' && site.callForm === 'free' && !site.explicitReceiver)
+    calls
+      .filter((site) => site.callForm === 'free' && !site.explicitReceiver)
       .map((site) => site.name),
   );
-  if (names.size === 0) return;
+  const classifiers = freeCallClassifiers(parsed, names, indexes, augmented);
+  if (names.size) requests.push({ ...owner, extensions: false, classifiers, names, ranks: free });
+  return requests;
+}
+
+function freeCallClassifiers(
+  parsed: ParsedFile,
+  names: Set<string>,
+  indexes: ScopeResolutionIndexes,
+  augmented: ReadonlyMap<ScopeId, Map<string, BindingRef[]>>,
+) {
   const importerBindings = indexes.bindings.get(parsed.moduleScope);
   const own = augmented.get(parsed.moduleScope);
   const moduleBindings = parsed.scopes.find((scope) => scope.id === parsed.moduleScope)?.bindings;
@@ -375,10 +426,7 @@ function wildcardRequest(
       classifiers.add(name);
     else names.delete(name);
   }
-  if (!names.size) return;
-  const targets = visibleWildcardGroups(parsed, packages, indexes, catalog);
-  if (!targets.size) return;
-  return { scope: parsed.moduleScope, file: parsed.filePath, classifiers, names, ranks: targets };
+  return classifiers;
 }
 
 function visibleWildcardGroups(
@@ -386,8 +434,12 @@ function visibleWildcardGroups(
   packages: ReadonlySet<string>,
   indexes: ScopeResolutionIndexes,
   catalog: WildcardFunctionCatalog,
-): Map<WildcardGroup, number> {
-  const targets = new Map<WildcardGroup, number>();
+) {
+  const free = new Map<WildcardGroup, number>();
+  const extensions = new Map<WildcardGroup, number>();
+  const add = (targets: Map<WildcardGroup, number>, group: WildcardGroup) => {
+    if (group.size && !targets.has(group)) targets.set(group, targets.size);
+  };
   for (const edge of indexes.imports.edgesAt(parsed.moduleScope) ?? []) {
     if (edge.kind !== 'wildcard-expanded' || !edge.targetFile || !edge.targetModuleScope) continue;
     const file = edge.targetFile;
@@ -396,12 +448,11 @@ function visibleWildcardGroups(
     if (fact?.status !== 'known' || !packages.has(fact.packageName)) continue;
     if (!catalog.sourceVisible(parsed.filePath, file, 'public')) continue;
     const groups = catalog.index(edge.targetModuleScope, file, indexes);
-    const group = catalog.sourceVisible(parsed.filePath, file, 'internal')
-      ? groups.all
-      : groups.public;
-    if (group.size && !targets.has(group)) targets.set(group, targets.size);
+    const visibility = catalog.sourceVisible(parsed.filePath, file, 'internal') ? 'all' : 'public';
+    add(free, groups.free[visibility]);
+    add(extensions, groups.extensions[visibility]);
   }
-  return targets;
+  return { free, extensions };
 }
 
 function appendWildcardBatches(

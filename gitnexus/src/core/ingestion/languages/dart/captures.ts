@@ -1153,12 +1153,16 @@ function* branchTests(test: SyntaxNode | null): Generator<SyntaxNode> {
 
 function testedIntegerSpelling(test: SyntaxNode): string | undefined {
   const type = test.lastNamedChild;
-  if (type?.type !== 'type_test' || type.firstNamedChild?.text !== 'is') return;
-  const first = type.namedChild(1);
+  if (type?.type !== 'type_test') return;
+  // The grammar names both 'is' and 'is!' as is_operator. Comments
+  // between the operator and the annotation are named siblings too.
+  const operator = type.firstNamedChild;
+  if (operator?.type !== 'is_operator' || operator.text !== 'is') return;
+  const first = nextDartNonCommentSibling(operator);
   if (first?.type !== 'type_identifier') return;
-  if (type.namedChildCount === 2) return first.text === 'int' ? 'int' : undefined;
-  const name = type.namedChild(2);
-  if (type.namedChildCount !== 3 || name?.type !== 'type_identifier') return;
+  const name = nextDartNonCommentSibling(first);
+  if (!name) return first.text === 'int' ? 'int' : undefined;
+  if (name.type !== 'type_identifier' || nextDartNonCommentSibling(name)) return;
   const spelling = dartQualifiedAnnotation(first, name);
   if (isDartIntegerSpelling(first, spelling)) return spelling;
 }

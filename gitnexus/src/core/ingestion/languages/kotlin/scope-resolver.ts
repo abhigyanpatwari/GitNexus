@@ -1,5 +1,9 @@
 import { resolveKotlinClassifierFactory } from './classifier-factories.js';
-import { kotlinNominalType, kotlinNullableTypePattern } from './nullable-heritage.js';
+import {
+  kotlinIterableElement,
+  kotlinNominalType,
+  kotlinNullableTypePattern,
+} from './nullable-heritage.js';
 import {
   makeScopeId,
   SupportedLanguages,
@@ -353,16 +357,19 @@ function loopElementResolver(scopes: ScopeResolutionIndexes) {
     elements ??= iterableElements(scopes);
     const formal = elements.get(id);
     if (!formal) return;
-    // A concrete element belongs to the class's library. A parameter
-    // instead denotes the corresponding argument written at the use site.
-    const slot = owner.typeParameters?.findIndex((p) => p.name === formal) ?? -1;
-    const element = slot < 0 ? formal : typeApplicationArguments(spelling)?.[slot];
-    if (!element || !kotlinNominalType(element)) return;
+    // A fixed element belongs to the iterable declaration. Substituted
+    // arguments use the imports where the collection type was written.
+    const element = kotlinIterableElement(
+      formal,
+      owner.typeParameters ?? [],
+      typeApplicationArguments(spelling),
+    );
+    if (!element) return;
     return {
       ...ref,
-      declaredAtScope: slot < 0 ? id : ref.declaredAtScope,
-      rawName: normalizeKotlinType(element),
-      declaredSpelling: element,
+      declaredAtScope: element.substituted ? ref.declaredAtScope : id,
+      rawName: normalizeKotlinType(element.spelling),
+      declaredSpelling: element.spelling,
     };
   };
 }

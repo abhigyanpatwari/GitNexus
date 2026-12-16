@@ -130,11 +130,15 @@ export function jvmWorkspaceVisibility(
     if (visibility === 'internal') {
       const root = project(from);
       if (root !== project(candidate)) return false;
-      if (roots.has(root) && sourceLayout(from).custom && sourceLayout(candidate).custom) {
-        // A computed include can put siblings in different projects even
-        // below the same top-level directory. Keep same-folder calls local.
-        const complete = completeSettings.get(root);
-        if (complete !== undefined) return complete || directory(from) === directory(candidate);
+      const caller = sourceLayout(from);
+      const target = sourceLayout(candidate);
+      const complete = completeSettings.get(root);
+      // A bare src/ segment suggests a module but proves no source set.
+      // Computed includes can split even folders below the same src/.
+      if (complete === false && (!caller.sourceSet || !target.sourceSet))
+        return directory(from) === directory(candidate);
+      if (roots.has(root) && caller.custom && target.custom) {
+        if (complete) return true;
         // Groovy settings can include projects without a nested build file.
         // Apply the directory heuristic relative to the nearest build.
         const offset = root ? root.length + 1 : 0;

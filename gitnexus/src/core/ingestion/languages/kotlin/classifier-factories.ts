@@ -55,7 +55,8 @@ type ConstructorArity = {
 export type KotlinClassifierEntry = readonly [
   position: string,
   arities: readonly ConstructorArity[],
-  noSupertypes?: true,
+  /** true for a root, names for nominal bases, absent for unknown/function types. */
+  nominalBases?: true | readonly string[],
 ];
 const classifiers = new Map<string, ReadonlyMap<string, KotlinClassifierEntry>>();
 
@@ -161,6 +162,26 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   return arities.concat(companion);
 }
 
+function nominalBases(node: SyntaxNode): true | string[] | undefined {
+  const names: string[] = [];
+  for (const base of node.namedChildren) {
+    if (base.type !== 'delegation_specifier') continue;
+    const spec = base.firstNamedChild;
+    if (
+      spec?.type !== 'user_type' &&
+      spec?.type !== 'constructor_invocation' &&
+      spec?.type !== 'explicit_delegation'
+    )
+      return;
+    const type = spec?.type === 'user_type' ? spec : spec?.firstNamedChild;
+    if (type?.type !== 'user_type') return;
+    const parts = type.namedChildren.filter((part) => part.type === 'type_identifier');
+    if (parts.length === 0) return;
+    names.push(parts.map((part) => canonicalName(part.text)).join('.'));
+  }
+  return names.length ? names : true;
+}
+
 export function collectKotlinClassifier(
   entries: KotlinClassifierEntry[],
   node: SyntaxNode | undefined,
@@ -170,11 +191,8 @@ export function collectKotlinClassifier(
   const arities = captureKotlinClassifier(node);
   if (arities === undefined) return;
   const position = declarationPosition(range);
-  // A declared supertype can itself implement a Kotlin function type.
-  const plain =
-    node.children.some((c) => c.type === 'class') &&
-    !node.namedChildren.some((c) => c.type === 'delegation_specifier');
-  entries.push(plain ? [position, arities, true] : [position, arities]);
+  const bases = nominalBases(node);
+  entries.push(bases ? [position, arities, bases] : [position, arities]);
 }
 
 export function setKotlinClassifierEntries(
@@ -243,7 +261,35 @@ function excludesFunctionValue(site: ReferenceSite, scopes: ScopeResolutionIndex
   if (claim.status === 'absent') return nonCallableTypes.has(name);
   if (claim.status !== 'resolved' || claim.bindings.length !== 1) return false;
   const { def } = claim.bindings[0];
-  return def.type === 'Class' && classifierEntry(def)?.[2] === true;
+  return def.type === 'Class' && onlyNominalBases(def, scopes);
+}
+
+// A subclass can inherit a function type. Prove every path from its
+// declaration, keeping SAMs possible if even one base is unknown.
+function onlyNominalBases(root: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
+  const pending = [root];
+  const seen = new Set<string>();
+  for (const def of pending) {
+    if (seen.has(def.nodeId)) continue;
+    seen.add(def.nodeId);
+    const bases = classifierEntry(def)?.[2];
+    if (!bases || !def.declarationRange) return false;
+    if (bases === true) continue;
+    const scope = makeScopeId({
+      filePath: def.filePath,
+      range: def.declarationRange,
+      kind: 'Class',
+    });
+    for (const name of bases) {
+      const parent = findClassBindingInScope(scope, name, scopes, undefined, {
+        purpose: 'type',
+        uniqueQualifiedNameFallback: false,
+      });
+      if (!parent) return false;
+      pending.push(parent);
+    }
+  }
+  return true;
 }
 
 function hasScalarArgument(site: ReferenceSite): boolean {

@@ -78,3 +78,30 @@ const nullableNames = new RegExp(
 export function kotlinNullableTypePattern(type: string): RegExp | undefined {
   return type.includes('?') && kotlinNominalType(type) !== null ? nullableNames : undefined;
 }
+
+// In Iterable<List<T?>> the type variable can occur at any nesting depth.
+// Replace whole, unqualified parameters once, preserving their nullability.
+export function kotlinIterableElement(
+  formal: string,
+  parameters: readonly { name: string }[],
+  supplied: readonly string[] | undefined,
+) {
+  const type = kotlinNominalType(formal);
+  if (!type) return;
+  let substituted = false;
+  let missing = false;
+  const spelling = type.replace(nullableNames, (name) => {
+    const key = name.replace(/\?$/, '');
+    const slot = parameters.findIndex((p) => p.name === key);
+    if (slot < 0) return name;
+    const value = supplied?.[slot];
+    if (!value) {
+      missing = true;
+      return name;
+    }
+    substituted = true;
+    return name.endsWith('?') && !value.endsWith('?') && value !== '*' ? value + '?' : value;
+  });
+  if (missing || !kotlinNominalType(spelling)) return;
+  return { spelling, substituted };
+}

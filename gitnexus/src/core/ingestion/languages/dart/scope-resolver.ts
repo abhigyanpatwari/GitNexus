@@ -42,6 +42,7 @@ import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { generateId } from '../../../../lib/utils.js';
 import { dartProvider } from '../dart.js';
 import { dartArityCompatibility, dartMergeBindings, resolveDartImportTarget } from './index.js';
@@ -64,6 +65,7 @@ import {
 import {
   applyDartPackageLanguageVersions,
   requiresDartPackageSource,
+  usesLegacyNullability,
 } from './package-language-version.js';
 
 interface ClassDefRef {
@@ -218,6 +220,9 @@ function buildDartMro(
 }
 
 const indexedCalls = new WeakMap<ReferenceSite, { name: string; range: Range }>();
+// Recompute per resolution. An unchanged file can switch language version
+// when only the package's SDK lower bound changes.
+const legacyLibraries = new WeakMap<ScopeResolutionIndexes['moduleScopes'], ReadonlySet<string>>();
 
 function bindIndexedCalls(files: readonly ParsedFile[]) {
   for (const file of files) {
@@ -270,6 +275,8 @@ const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> 
   const rejected = site.argumentTypes.some((actual, i) => {
     const formal = formals[i];
     if (!actual || !formal || (actual === 'Null' && formal.endsWith('?'))) return false;
+    if (actual === 'Null' && legacyLibraries.get(scopes.moduleScopes)?.has(def.filePath))
+      return false;
     const expected = formal.replace(/\?$/, '');
     if (def.typeParameters?.some((p) => p.name === expected)) return false;
     if (owner?.typeParameters?.some((p) => p.name === expected)) return false;
@@ -327,6 +334,13 @@ export const dartScopeResolver: ScopeResolver = {
   // wildcard import stays one edge per directive. An imported callable's
   // return type is read from the declaration the binding names.
   populateImportNamespaces: populateDartImportNamespaces,
+  populateNamespaceSiblings(files, indexes, ctx) {
+    const legacy = new Set<string>();
+    for (const file of files) {
+      if (usesLegacyNullability(file, ctx.resolutionConfig)) legacy.add(file.filePath);
+    }
+    if (legacy.size) legacyLibraries.set(indexes.moduleScopes, legacy);
+  },
 
   // Dart shadowing: local declarations hide imports.
   mergeBindings: (existing, incoming) => [...dartMergeBindings([...existing, ...incoming])],
