@@ -354,7 +354,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           findRegistryEntryByName(entries, regName);
         }
       }
-      const httpEx = new HttpRouteExtractor();
+      const httpEx = new HttpRouteExtractor(config.detect.http_client_aliases);
       const graphqlEx = new GraphqlExtractor();
       const grpcEx = new GrpcExtractor();
       const thriftEx = new ThriftExtractor();

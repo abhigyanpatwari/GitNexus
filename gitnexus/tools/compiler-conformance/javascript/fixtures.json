@@ -1,9 +1,9 @@
 [
   {
     "project": "javascript-dispatch",
-    "families": ["heading", "print"],
-    "sites": 4,
-    "edges": 3
+    "families": ["heading", "print", "label"],
+    "sites": 5,
+    "edges": 4
   },
   {
     "project": "javascript-override-results",

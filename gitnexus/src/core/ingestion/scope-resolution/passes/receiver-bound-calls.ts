@@ -76,6 +76,7 @@ import { EdgeConfidence, importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
+import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import type {
   ReceiverMemberResolution,
   ScopeResolver,
@@ -973,6 +974,8 @@ interface ReceiverBoundOptions {
   readonly recordSourceBinding?: SourceBindingRecorder;
   /** Compile-time primaries, separate from runtime fanout in calleeIdSink. */
   readonly selectedCalls?: Map<string, SymbolDefinition | null>;
+  /** Full call ranges to exclude from property dispatch, including replay. */
+  readonly resolvedCallSites?: Set<string>;
   /** Apply only assignments fed by this newly selected compile-time primary. */
   readonly onSelectedCall?: (key: string, definition: SymbolDefinition | null) => void;
   /** A rejected call can still establish the type of a declared argument. */
@@ -2213,6 +2216,9 @@ function emitReceiverBoundCallsInPass(
       const recordMember = (definition: SymbolDefinition): void => {
         if (site.kind === 'call') {
           const key = selectedCallKey(parsed.filePath, site.atRange);
+          if (options.resolvedCallSites && CALL_TARGET_TYPES.has(definition.type)) {
+            options.resolvedCallSites.add(key);
+          }
           options.selectedCalls?.set(key, definition);
           options.onSelectedCall?.(key, definition);
           options.pendingCallReceivers?.delete(key);

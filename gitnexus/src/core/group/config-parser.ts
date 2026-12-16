@@ -110,14 +110,26 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
     rawDetect !== undefined &&
     (!rawDetect || typeof rawDetect !== 'object' || Array.isArray(rawDetect))
   ) {
-    throw new Error('detect must be a mapping of boolean flags');
+    throw new Error('detect must be a mapping');
   }
   for (const [key, value] of Object.entries((rawDetect as Record<string, unknown>) || {})) {
     if (key in DEFAULT_DETECT && typeof value !== 'boolean') {
       throw new Error(`detect.${key} must be true or false`);
     }
   }
-  const detect = { ...DEFAULT_DETECT, ...((rawDetect as object) || {}) };
+  const detect = {
+    ...DEFAULT_DETECT,
+    http_client_aliases: [] as string[],
+    ...((rawDetect as object) || {}),
+  };
+  if (!Array.isArray(detect.http_client_aliases)) {
+    throw new Error('detect.http_client_aliases must be an array of strings');
+  }
+  detect.http_client_aliases.forEach((alias, i) => {
+    if (typeof alias !== 'string') {
+      throw new Error(`detect.http_client_aliases[${i}] must be a string`);
+    }
+  });
   const matching = { ...DEFAULT_MATCHING, ...((raw.matching as object) || {}) };
   const packages = (raw.packages as Record<string, Record<string, string>>) || {};
 

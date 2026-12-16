@@ -50,6 +50,7 @@ import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import { createGlobalReceiverLookup } from '../typescript/global-declarations.js';
+import { resolveLiteralReceiverMember } from '../typescript/receiver-binding.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
@@ -99,6 +100,7 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
+  resolveDeclaredReceiverMember: resolveLiteralReceiverMember,
   suppressReceiverLookup: suppressDestructuredReceiver,
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,

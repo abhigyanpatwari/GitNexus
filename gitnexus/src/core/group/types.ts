@@ -34,6 +34,8 @@ export interface GroupManifestLink {
 
 export interface DetectConfig {
   http: boolean;
+  /** Additional client identifiers for member-style HTTP calls. Defaults to an empty list. */
+  http_client_aliases?: string[];
   graphql?: boolean;
   grpc: boolean;
   thrift: boolean;

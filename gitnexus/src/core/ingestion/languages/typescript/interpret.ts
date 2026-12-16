@@ -225,6 +225,17 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
+  // A literal owner is an identifier. Even `object` and `unknown` can name
+  // concrete values, so do not run them through annotation normalization.
+  if (captures['@type-binding.value-owner']) {
+    return {
+      boundName: canonicalTypeScriptName(nameCap.text),
+      rawTypeName: canonicalTypeScriptName(typeCap.text),
+      source: 'self',
+      lookupPurpose: 'value',
+    };
+  }
+
   // Readonly/array/nullable wrappers can stack; apply passes until a
   // fixed point (bounded by the text length since every strip monotonically
   // shrinks the string).

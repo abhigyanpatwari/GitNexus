@@ -1917,6 +1917,15 @@ export function runScopeResolution(
   }
 
   probeEmit('locals-end', `localValues=${functionLocalValueDefIds.size}`);
+  // Preserve the full call span before edge deduplication. Nested calls can
+  // share their start, and a collapsed edge has no position at all.
+  const resolvedCallSites =
+    !callableFlowOnly &&
+    indexes.referenceSites.some(
+      (site) => site.kind === 'value-ref' && site.propertyKey !== undefined,
+    )
+      ? new Set<string>()
+      : undefined;
   // ── Out-of-core scope seal boundary ─────────────────────────────────────
   // Drop resident scope payloads only after all emitters can read their shards.
   let emitParsedFiles: readonly ParsedFile[] = parsedFiles;
@@ -2007,6 +2016,7 @@ export function runScopeResolution(
         {
           recordResolutionOutcome,
           recordSourceBinding,
+          resolvedCallSites,
           selectedCalls,
           onSelectedCall,
           onInferredArgument,
@@ -2146,6 +2156,7 @@ export function runScopeResolution(
         calleeIdSink: calleeIdAccumulator,
         recordSourceBinding,
         recordResolutionOutcome: selectedCalls === undefined ? undefined : recordResolutionOutcome,
+        resolvedCallSites,
         selectedCalls,
         onSelectedCall,
         onInferredArgument,
@@ -2241,7 +2252,7 @@ export function runScopeResolution(
         // both correctly emit. See the build site above for why the earlier
         // allowlist could not be made safe this way.
         functionLocalValueDefIds,
-        { markConstructionSites: provider.markConstructionSites === true },
+        { markConstructionSites: provider.markConstructionSites === true, resolvedCallSites },
       );
   // Last-resort property resolution by workspace-unique name (A1/A5). Runs
   // after every precise pass and only sees what they left behind, so a
@@ -2335,8 +2346,7 @@ export function runScopeResolution(
   // functions registered under the same property key. This runs after the
   // ordinary precise passes but before callable-value-flow: property-dispatched
   // wrapper calls must populate the callee accumulator before actual→formal
-  // propagation. `graph.addRelationship` remains first-write-wins, so precise
-  // edges already emitted for a site retain ownership.
+  // propagation. Only sites without a callable target need this fallback.
   const handledPropertyCalls = new Set<string>();
   const recordHandledPropertyCall = deferredIndirectSites.size
     ? (filePath: string, site: ReferenceSite) => {
@@ -2363,6 +2373,7 @@ export function runScopeResolution(
         // resolves when CALLED and declines when REGISTERED.
         provider.namespaceExportsIncludeImportedNames === true,
         {
+          resolvedCallSites,
           receiverPaths: provider.namespaceReceiverPaths,
           bindingIdentity: provider.namespaceBindingIdentity,
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
