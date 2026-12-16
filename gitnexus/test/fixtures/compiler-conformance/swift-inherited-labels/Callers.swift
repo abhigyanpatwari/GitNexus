@@ -4,3 +4,4 @@ extension Child {
 }
 extension Leaf { static func inherited() -> Int { make(seed: 1) } }
 extension Square { func inherited() -> Int { only(x: 1) } }
+extension Pair { func bothFromExtension() -> Int { pick(3, 4) } }

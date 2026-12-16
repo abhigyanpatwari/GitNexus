@@ -12,3 +12,12 @@ class Leaf: Root { static func make(name: String) -> Int { 0 } }
 
 class Shape { func only(x: Int) -> Int { x } }
 class Square: Shape { func only(y: Int) -> Int { y } }
+
+class Picker {
+    func pick(_ value: Int) -> Int { value }
+    func pick(_ first: Int, _ second: Int) -> Int { first + second }
+}
+class Pair: Picker {
+    func pick(_ value: String) -> Int { 0 }
+    func both() -> Int { pick(1, 2) }
+}

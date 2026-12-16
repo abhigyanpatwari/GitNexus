@@ -7,9 +7,9 @@
   },
   {
     "project": "swift-inherited-labels",
-    "families": ["step", "make", "only"],
-    "sites": 6,
-    "edges": 6
+    "families": ["step", "make", "only", "pick"],
+    "sites": 8,
+    "edges": 8
   },
   {
     "project": "swift-written-bindings",

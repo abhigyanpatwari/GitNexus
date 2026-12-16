@@ -705,13 +705,15 @@ function hasSwiftModuleFunction(
  * inherits together, so a same-named method with other labels on the nearer
  * type does not hide the inherited one (#3426): `step(base: 1)` in `Child`
  * reaches `Base.step(base:)` even when `Child` declares `step(child:)`. The
- * walk visits the owner first, then its MRO, and stops at the nearest type
- * with an applicable candidate.
+ * walk visits the owner first, then its MRO, and keeps the applicable
+ * candidates of every level as one overload set (see
+ * `resolveAcrossSwiftLevels`).
  *
  * An extension method has no other implicit owner, so this hook answers for
  * it. A type declaration's members are already reached by the shared
  * implicit-this walk, which matches on arity only; this hook takes over there
- * only when argument labels ruled out a candidate that walk could pick.
+ * only when argument labels ruled out a candidate that walk could pick, or
+ * when an inherited overload competes with the nearer ones.
  */
 function resolveSwiftExtensionCall(
   site: ReferenceSite,
@@ -725,27 +727,25 @@ function resolveSwiftExtensionCall(
   if (member?.ownerId === undefined) return undefined;
   const rejectedLabels: string[] = [];
   const rejectedVisibility: string[] = [];
+  const levels: SymbolDefinition[][] = [];
   const owners = new Set([member.ownerId, ...indexes.methodDispatch.mroFor(member.ownerId)]);
   for (const ownerId of owners) {
     const methods = model.methods.lookupAllByOwner(ownerId, site.name);
     if (methods.length === 0) continue;
     const matches = swiftExtensionCandidates(site, scope, indexes, methods);
-    if (matches === undefined) return undefined;
-    rejectedLabels.push(...matches.rejectedLabels);
-    rejectedVisibility.push(...matches.rejectedVisibility);
-    if (matches.matchingReceiver.length === 0) continue;
-    if (!inExtension && rejectedLabels.length === 0) return undefined;
-    const candidates = narrowOverloadCandidates(
-      matches.matchingReceiver,
-      site.arity,
-      site.argumentTypes,
-      { argumentTypeClasses: site.argumentTypeClasses },
-    );
-    if (candidates.length > 1) {
-      return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+    // A level that cannot be classified ends the walk; nearer levels still answer.
+    if (matches === undefined) {
+      if (levels.length > 0) break;
+      return undefined;
     }
-    const definition = candidates[0];
-    return definition === undefined ? undefined : { kind: 'resolved', definition };
+    if (levels.length === 0) {
+      rejectedLabels.push(...matches.rejectedLabels);
+      rejectedVisibility.push(...matches.rejectedVisibility);
+    }
+    if (matches.matchingReceiver.length > 0) levels.push(matches.matchingReceiver);
+  }
+  if (levels.length > 0) {
+    return resolveAcrossSwiftLevels(site, levels, inExtension || rejectedLabels.length > 0);
   }
   const rejected = [...rejectedLabels, ...rejectedVisibility];
   if (rejected.length === 0 || (!inExtension && rejectedLabels.length === 0)) return undefined;
@@ -759,6 +759,51 @@ function resolveSwiftExtensionCall(
         detail: 'Swift member visibility is inaccessible or could not be established',
       }
     : { kind: 'inapplicable', candidateIds: rejected };
+}
+
+/**
+ * Narrow the applicable candidates of every level, nearest type first, as
+ * one overload set, the way Swift does. An inherited method with the same
+ * parameter types as a nearer one is overridden by it and leaves the set, so
+ * `pick(1)` stays on the override. An inherited overload with other
+ * parameter types competes: `choose("x")` with `Child.choose(_: Any)` and
+ * `Base.choose(_: String)` is ambiguous while the call's argument types are
+ * unknown, instead of resolving to the nearer `Any` overload.
+ *
+ * When no inherited candidate competes, the nearest level answers only if
+ * `answersNearest`.
+ */
+function resolveAcrossSwiftLevels(
+  site: ReferenceSite,
+  levels: readonly (readonly SymbolDefinition[])[],
+  answersNearest: boolean,
+): ReceiverMemberResolution | undefined {
+  const nearest = levels[0] ?? [];
+  const overloadSet = [...nearest];
+  for (const level of levels.slice(1)) {
+    for (const def of level) {
+      if (!overloadSet.some((nearer) => sameSwiftParameterTypes(nearer, def))) {
+        overloadSet.push(def);
+      }
+    }
+  }
+  if (overloadSet.length === nearest.length && !answersNearest) return undefined;
+  const candidates = narrowOverloadCandidates(overloadSet, site.arity, site.argumentTypes, {
+    argumentTypeClasses: site.argumentTypeClasses,
+  });
+  if (candidates.length > 1) {
+    return { kind: 'ambiguous', candidateIds: candidates.map((def) => def.nodeId) };
+  }
+  const definition = candidates[0];
+  return definition === undefined ? undefined : { kind: 'resolved', definition };
+}
+
+/** Without both parameter lists an inherited method is treated as overridden. */
+function sameSwiftParameterTypes(a: SymbolDefinition, b: SymbolDefinition): boolean {
+  const left = a.parameterTypes;
+  const right = b.parameterTypes;
+  if (left === undefined || right === undefined) return true;
+  return left.length === right.length && left.every((type, i) => type === right[i]);
 }
 
 function uniqueOwnerForExtensionPrefix(
