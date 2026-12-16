@@ -310,7 +310,7 @@ function bindLoopElements(entries: readonly TypeBindingTakeover[], headers: Read
     if (!headers.has(declarationPosition(entry.declaration))) continue;
     const ref = entry.type;
     if (ref?.source !== 'return-annotation' || !ref.declaredSpelling) continue;
-    const element = kotlinContainerElementType(ref.declaredSpelling, 'values');
+    const element = kotlinContainerElementType(ref.declaredSpelling, 'entries');
     if (!element) continue;
     const type = { ...ref, rawName: normalizeKotlinType(element), declaredSpelling: element };
     (entries as TypeBindingTakeover[])[i] = { ...entry, type };

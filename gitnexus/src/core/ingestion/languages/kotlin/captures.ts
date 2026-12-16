@@ -1352,7 +1352,7 @@ function inferKotlinLambdaReceiverType(
   if (receiverType === null) return null;
 
   if (KOTLIN_ELEMENT_TYPE_LAMBDAS.has(memberName)) {
-    const element = kotlinContainerElementType(receiverType, 'values');
+    const element = kotlinContainerElementType(receiverType, 'entries');
     if (element === null || element === '') return null;
     return { typeText: element, typeNode: lambdaNode };
   }
@@ -2255,7 +2255,7 @@ function inferKotlinIterableElementType(
 ): string | null {
   if (iterable.type === 'simple_identifier') {
     const raw = localTypes.get(iterable.text);
-    return raw === undefined ? null : kotlinContainerElementType(raw, 'values');
+    return raw === undefined ? null : kotlinContainerElementType(raw, 'entries');
   }
 
   if (iterable.type === 'navigation_expression') {
@@ -2265,7 +2265,7 @@ function inferKotlinIterableElementType(
       ?.namedChildren.find((child) => child.type === 'simple_identifier')?.text;
     if (receiver?.type !== 'simple_identifier') return null;
     const raw = localTypes.get(receiver.text);
-    return raw === undefined ? null : kotlinContainerElementType(raw, member ?? 'values');
+    return raw === undefined ? null : kotlinContainerElementType(raw, member ?? 'entries');
   }
 
   if (iterable.type !== 'call_expression') return null;
@@ -2273,7 +2273,7 @@ function inferKotlinIterableElementType(
   if (callee === undefined) return null;
   const raw = kotlinCallResult(returnTypes, callee.text, iterable, localTypes);
   if (raw === null) return null;
-  if (raw !== undefined) return kotlinContainerElementType(raw, 'values');
+  if (raw !== undefined) return kotlinContainerElementType(raw, 'entries');
   if (!crossFile) return null;
   // Cross-file fallback (#1759): the callee's return type is unknown
   // locally because the function lives in another file. Emit the
@@ -2289,7 +2289,12 @@ export function kotlinContainerElementType(rawType: string, member: string): str
   const base = parsed.base.split('.').pop() ?? parsed.base;
   if (isKotlinMapType(base)) {
     if (member === 'keys') return parsed.args[0] ?? null;
-    return parsed.args[1] ?? null;
+    if (member === 'values') return parsed.args[1] ?? null;
+    // A map iterates the same entries as map.entries. Only map.values
+    // and indexing select the value on its own.
+    if (member !== 'entries' || parsed.args.length !== 2) return null;
+    const entry = base === 'Map' ? 'Map.Entry' : 'MutableMap.MutableEntry';
+    return `${entry}<${parsed.args.join(', ')}>`;
   }
   if (isKotlinIterableType(base)) return parsed.args[0] ?? null;
   return normalizeKotlinType(rawType);

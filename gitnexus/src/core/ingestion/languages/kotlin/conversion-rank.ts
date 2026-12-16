@@ -2,9 +2,8 @@
  * Kotlin conversion ranking for overload narrowing (#4349).
  *
  * Kotlin has no implicit numeric widening, so between two of its basic types
- * only identity applies, with one exception: an integer literal whose type
- * defaults to `Int` takes `Long` when that is the expected type. `Int`
- * arguments reach this function only from literals. A variable uses
+ * identity applies. Integer constants can take their width from the expected
+ * type, including `UInt` literals in a `ULong` context. An Int variable uses
  * `kotlin.Int` to preserve the distinction through the capture format.
  *   - 0: identity
  *   - 1: T to T?, or a nullable type to `Any?`
@@ -19,7 +18,7 @@ import {
   candidatesByArity,
   type ConversionRankFn,
 } from '../../scope-resolution/passes/overload-narrowing.js';
-import { KOTLIN_LAMBDA } from './argument-types.js';
+import { KOTLIN_LAMBDA, KOTLIN_UINT_LITERAL } from './argument-types.js';
 import { integerParameterTypes } from './integer-types.js';
 import { kotlinArityCompatibility } from './arity.js';
 
@@ -57,7 +56,17 @@ function differentIntegerTypes(argument: string, paramType: string): boolean {
 }
 
 function unqualifiedInteger(type: string): string {
+  if (type === KOTLIN_UINT_LITERAL) return 'UInt';
   return type === 'kotlin.Int' || type === 'kotlin.Int?' ? type.slice('kotlin.'.length) : type;
+}
+
+function integerConstantRank(unsigned: boolean, paramType: string): number | undefined {
+  const parameter = paramType.replace(/\?$/, '');
+  if (parameter === (unsigned ? 'ULong' : 'Long')) return paramType === parameter ? 2 : 3;
+  // Smaller types require checking the actual value against their range.
+  if (parameter === (unsigned ? 'UShort' : 'Short') || parameter === (unsigned ? 'UByte' : 'Byte'))
+    return undefined;
+  return BASIC_TYPES.has(parameter) ? Infinity : undefined;
 }
 
 function rankKotlinConversion(argType: string, paramType: string): number | undefined {
@@ -69,9 +78,8 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   if (argument.endsWith('?')) return nullableRank(argument, paramType);
   const parameter = paramType.replace(/\?$/, '');
   if (argument === parameter) return 1;
-  // Only a literal can take another integer type from its expected type.
-  if (argType === 'Int' && parameter === 'Long') return paramType === 'Long' ? 2 : 3;
-  if (argType === 'Int' && (parameter === 'Short' || parameter === 'Byte')) return undefined;
+  if (argType === 'Int' || argType === KOTLIN_UINT_LITERAL)
+    return integerConstantRank(argType === KOTLIN_UINT_LITERAL, paramType);
   return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
 }
 

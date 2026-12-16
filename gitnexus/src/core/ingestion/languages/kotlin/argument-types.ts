@@ -29,6 +29,7 @@ type ArgumentType =
 
 /** The suffix records an explicit arity. No suffix allows an implicit `it`. */
 export const KOTLIN_LAMBDA = '<lambda>';
+export const KOTLIN_UINT_LITERAL = '<UInt literal>';
 // A local classifier is visible only after its declaration. Remember whether
 // it was in scope at the annotation, even if the argument is used much later.
 export const KOTLIN_INT_REFERENCE = '<Int>';
@@ -122,7 +123,12 @@ function expressionType(
   if (value.type === 'simple_identifier') return resolveIdentifier?.(value) ?? '';
   if (value.type === 'additive_expression' || value.type === 'multiplicative_expression')
     return integerExpressionType(value, resolveIdentifier);
-  if (value.type !== 'call_expression') return simpleValue(value) ?? '';
+  if (value.type !== 'call_expression') {
+    const type = simpleValue(value);
+    // Only a direct literal can take ULong from the parameter. A local
+    // initialized with that literal has already acquired its own width.
+    return type === 'UInt' && resolveIdentifier ? KOTLIN_UINT_LITERAL : (type ?? '');
+  }
   const callee = value.namedChild(0);
   if (callee?.type !== 'simple_identifier') return '';
   return { call: sourceRangeKey(syntheticCapture('@reference.call.free', value, '').range) };
@@ -169,6 +175,8 @@ function integerExpressionType(
   }
   if (hasLong) return 'Long';
   if (hasReference) return KOTLIN_INT_REFERENCE;
+  // The compiler accepts 1 + 2 in a Long context, but rejects n + 2 for
+  // an Int variable n. Preserve that distinction through overload ranking.
   return hasVariable ? 'kotlin.Int' : 'Int';
 }
 

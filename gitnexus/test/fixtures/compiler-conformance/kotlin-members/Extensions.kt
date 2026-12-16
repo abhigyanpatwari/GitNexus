@@ -35,3 +35,5 @@ fun batch(items: List<Item>) = items.batchTag() + items[0].batchTag()
 fun mutableBatch(items: MutableList<Item>) = items.batchTag()
 fun byName(items: Map<String, Item>) = items.batchTag() + items["first"]?.batchTag()
 fun List<Item>.implicitBatch() = batchTag()
+fun entryMap(): Map<String, Item> = emptyMap()
+fun Map.Entry<String, Item>.batchTag() = "entry"

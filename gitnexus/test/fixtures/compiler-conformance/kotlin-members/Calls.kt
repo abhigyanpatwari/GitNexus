@@ -51,3 +51,17 @@ class Shelf<T> {
 }
 
 fun outside(book: Shelf<String>.Book<Int>) = book.shelfKind()
+
+class Catalog<T> {
+    fun shelfKind() = "outer"
+
+    inner class Leaf {
+        fun shelfKind() = "leaf"
+    }
+}
+
+fun callbackOwner(leaf: Catalog<() -> String>.Leaf?) = leaf?.shelfKind()
+
+fun iterateEntries() {
+    for (entry in entryMap()) entry.batchTag()
+}

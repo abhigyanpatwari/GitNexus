@@ -43,3 +43,15 @@ void wrongOuterKey(List<List<IntWriter?>> writers, String key) {
 void nullValue(List<IntWriter> writers) {
   writers[0].write(null);
 }
+
+typedef InvalidKey = List<int>;
+
+void aliasKey(List<IntWriter> writers, InvalidKey key) {
+  writers[key].write(1);
+}
+
+extension type Stamp(String value) implements Pattern {}
+
+void patternKey(List<IntWriter> writers, Stamp key) {
+  writers[key].write(1);
+}

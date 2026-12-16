@@ -30,6 +30,11 @@ describe('Kotlin scope captures', () => {
     ['suspend (pkg.Key) -> pkg.List<User>?', 'suspend (pkg.Key) -> pkg.List<User>?'],
     ['List<() -> List<User>>', 'List'],
     ['Outer<() -> String>.Inner<pkg.User>?', 'Inner'],
+    ['Outer<() -> String>.Inner', 'Inner'],
+    ['Outer<() -> String>.Inner?', 'Inner'],
+    ['kotlin.collections.Map.Entry<String, User>', 'Map.Entry'],
+    ['MutableMap.MutableEntry<String, User>', 'MutableMap.MutableEntry'],
+    ['domain.Entry<String, User>', 'Entry'],
   ])('normalizes the outer binding of %s', (type, expected) => {
     expect(normalizeKotlinType(type)).toBe(expected);
   });

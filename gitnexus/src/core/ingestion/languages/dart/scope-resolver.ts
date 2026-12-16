@@ -278,7 +278,7 @@ const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> 
       module,
       scopes,
       def.nameRange,
-      actual !== 'Null',
+      actual === 'Null' ? 'null' : 'literal',
     );
     if (typeof target === 'string') return incompatibleLiteral(actual, target);
     return actual === 'Null' && !!target && isClassLike(target.type);

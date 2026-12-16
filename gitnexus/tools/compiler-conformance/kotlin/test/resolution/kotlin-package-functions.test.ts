@@ -11,6 +11,21 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('allows Android variants to call main functions without seeing each other', async () => {
+  await assertCachedCalls(
+    {
+      'app/src/main/kotlin/Common.kt': 'package fx\ninternal fun shared() = 1',
+      'app/src/androidDebug/kotlin/Debug.kt': 'package fx\nfun debugBuild() = shared()',
+      'app/src/androidRelease/kotlin/Release.kt':
+        'package fx\nfun releaseBuild() = shared()\nfun invalid() = debugBuild()',
+    },
+    [
+      'Function:app/src/androidDebug/kotlin/Debug.kt:debugBuild#0 -> Function:app/src/main/kotlin/Common.kt:shared#0',
+      'Function:app/src/androidRelease/kotlin/Release.kt:releaseBuild#0 -> Function:app/src/main/kotlin/Common.kt:shared#0',
+    ],
+  );
+}, 120_000);
+
 describe('Kotlin package functions', () => {
   const result = useFixture('kotlin-package-functions', {
     'src/main/kotlin/api/Targets.kt': `package fx

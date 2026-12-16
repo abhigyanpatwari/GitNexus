@@ -26,6 +26,8 @@ export function simpleValue(node: SyntaxNode | undefined): string | undefined {
       let operand = node.namedChildren.find((child) => !child.isExtra);
       while (operand?.type === 'parenthesized_expression')
         operand = operand.namedChildren.find((child) => !child.isExtra);
+      // Unsigned values have no built-in unary plus or minus.
+      if (operand?.type === 'unsigned_literal') return;
       return operand && numericLiteralType(operand, sign === '-');
     }
     case 'string_literal':
@@ -53,6 +55,13 @@ function numericLiteralType(node: SyntaxNode, negative: boolean): string | undef
     }
     case 'long_literal':
       return 'Long';
+    case 'unsigned_literal': {
+      // The grammar keeps the radix and digits in the child and the U/UL
+      // suffix on its parent. Unsuffixed width defaults to the smallest fit.
+      const value = safeInteger(node.firstNamedChild?.text ?? '');
+      if (BigInt.asUintN(64, value) !== value) return;
+      return node.text.endsWith('L') || value > 0xffff_ffffn ? 'ULong' : 'UInt';
+    }
     case 'real_literal':
       return /f$/i.test(node.text) ? 'Float' : 'Double';
   }
@@ -60,7 +69,8 @@ function numericLiteralType(node: SyntaxNode, negative: boolean): string | undef
 
 function safeInteger(token: string): bigint {
   const clean = token.replaceAll('_', '');
-  if (clean.length > 65 || !/^(?:0x[0-9a-f]+|0b[01]+|\d+)$/i.test(clean)) return 1n << 64n;
+  // A full-width binary literal has 64 digits plus the 0b prefix.
+  if (clean.length > 66 || !/^(?:0x[0-9a-f]+|0b[01]+|\d+)$/i.test(clean)) return 1n << 64n;
   return BigInt(clean);
 }
 

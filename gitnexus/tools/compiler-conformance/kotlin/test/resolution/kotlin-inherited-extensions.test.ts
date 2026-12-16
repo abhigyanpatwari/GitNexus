@@ -43,6 +43,34 @@ fun invalidNull(xs: List<User>?) = xs.save()
   );
 }, 120_000);
 
+it('iterates map entries and keeps the value type for explicit values on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Source.kt': `package data
+class User { fun record() = 1 }
+fun users(): Map<String, User> = emptyMap()
+fun Map.Entry<String, User>.record() = 2
+`,
+      'Use.kt': `package fx
+import data.users
+import data.User
+import data.record
+fun imported() { for (item in users()) item.record() }
+fun direct(users: Map<String, User>) { for (item in users) item.record() }
+fun entries(users: Map<String, User>) { for (item in users.entries) item.record() }
+fun values(users: Map<String, User>) { for (item in users.values) item.record() }
+`,
+    },
+    [
+      'Function:Use.kt:imported#0 -> Function:Source.kt:users#0',
+      'Function:Use.kt:imported#0 -> Function:Source.kt:record#0~receiver:Map.Entry<String,User>',
+      'Function:Use.kt:direct#1~Map -> Function:Source.kt:record#0~receiver:Map.Entry<String,User>',
+      'Function:Use.kt:entries#1~Map -> Function:Source.kt:record#0~receiver:Map.Entry<String,User>',
+      'Function:Use.kt:values#1~Map -> Method:Source.kt:User.record#0',
+    ],
+  );
+}, 120_000);
+
 it('unwraps an imported return type only in the loop body on replay', async () => {
   await assertCachedCalls(
     {

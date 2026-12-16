@@ -33,7 +33,7 @@ const sourceSetParents = new Map<string, readonly string[]>([
   ['commonTest', ['commonMain']],
   ['jvmMain', ['commonMain']],
   ['jvmTest', ['jvmMain', 'commonTest']],
-  ['androidMain', ['commonMain']],
+  ['androidMain', ['commonMain', 'main']],
   ['androidTest', ['main', 'androidMain', 'commonTest']],
   ['androidDebug', ['androidMain']],
   ['androidRelease', ['androidMain']],

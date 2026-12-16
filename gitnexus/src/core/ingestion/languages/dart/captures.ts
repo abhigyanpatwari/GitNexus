@@ -39,6 +39,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { computeDartArityMetadata } from './arity-metadata.js';
+import { dartNominalType } from './nullable-heritage.js';
 import {
   isDartReceiverType,
   isDartStaticWithin,
@@ -1401,14 +1402,16 @@ function simpleAliasTarget(alias: SyntaxNode): Capture | undefined {
   const next = nextDartNonCommentSibling(target);
   if (!next) return nodeToCapture('@declaration.field-type', target);
   if (target.type !== 'type_identifier') return;
-  if (next.type === 'type_identifier')
-    return syntheticCapture(
-      '@declaration.field-type',
-      target,
-      dartQualifiedAnnotation(target, next),
-    );
-  if (next.type === 'nullable_type')
-    return syntheticCapture('@declaration.field-type', target, target.text + '?');
+  const name = next.type === 'type_identifier' ? next : target;
+  let spelling = name === target ? target.text : target.text + '.' + name.text;
+  let suffix = nextDartNonCommentSibling(name);
+  if (suffix?.type === 'type_arguments') {
+    spelling += suffix.text;
+    suffix = nextDartNonCommentSibling(suffix);
+  }
+  if (suffix?.type === 'nullable_type') spelling += '?';
+  const type = dartNominalType(spelling);
+  if (type) return syntheticCapture('@declaration.field-type', target, type);
 }
 
 // A representation of type int alone grants no integer operations. Only an
@@ -1420,8 +1423,8 @@ function implementedInteger(extension: SyntaxNode): Capture | undefined {
     if (name.type !== 'type_identifier' || name.nextSibling?.type === '.') continue;
     const prefix = name.previousSibling?.type === '.' ? name.previousNamedSibling : null;
     const spelling = prefix ? prefix.text + '.' + name.text : name.text;
-    // A single interface can be a typedef for int. Resolve its spelling
-    // in the declaration's library, just like an alias used directly as a key.
+    // This spelling is only a candidate. A single interface may alias int,
+    // but the index resolver must prove that before accepting the key.
     const single = interfaces.namedChildCount === (prefix ? 2 : 1);
     if (single || isDartIntegerSpelling(name, spelling))
       return syntheticCapture('@declaration.field-type', name, spelling);

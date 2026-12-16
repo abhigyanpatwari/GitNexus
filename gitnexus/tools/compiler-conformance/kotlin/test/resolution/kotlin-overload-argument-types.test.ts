@@ -11,6 +11,37 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('distinguishes unsigned literals and integer constants from typed values on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `fun pick(x: UInt) = 1
+fun pick(x: ULong) = 2
+fun want(x: ULong) = 1
+fun want(x: String) = 2
+fun expectLong(x: Long) = 1
+fun expectLong(x: String) = 2
+fun bin() = pick(0b101U)
+fun binaryMax() = pick(0b11111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111u)
+fun positive() = pick(+1u)
+fun negative() = pick(-1u)
+fun upper() = pick(18446744073709551615UL)
+fun narrow() = want(1u)
+fun typed(x: UInt) = want(x)
+fun inferred() { val x = 1u; want(x) }
+fun constant() = expectLong(1 + 2)
+fun variable(n: Int) = expectLong(n + 2)
+`,
+    },
+    [
+      'Function:Types.kt:bin#0 -> Function:Types.kt:pick#1~UInt',
+      'Function:Types.kt:binaryMax#0 -> Function:Types.kt:pick#1~ULong',
+      'Function:Types.kt:upper#0 -> Function:Types.kt:pick#1~ULong',
+      'Function:Types.kt:narrow#0 -> Function:Types.kt:want#1~ULong',
+      'Function:Types.kt:constant#0 -> Function:Types.kt:expectLong#1~Long',
+    ],
+  );
+}, 120_000);
+
 const TARGETS = `package fx
 
 open class Base

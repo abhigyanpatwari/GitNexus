@@ -80,12 +80,19 @@ export function normalizeKotlinType(text: string): string {
   while (type.endsWith('?')) type = type.slice(0, -1).trim();
   const end = classifierEnd(type);
   if (end === undefined) return text.trim();
+  // Keep standard map entries distinct from an unrelated class named Entry.
+  const name = type
+    .slice(0, end)
+    .trim()
+    .replace(/^kotlin\.collections\./, '');
+  if (name === 'Map.Entry' || name === 'MutableMap.MutableEntry') return name;
   return type.slice(type.lastIndexOf('.', end) + 1, end).trim();
 }
 
 function classifierEnd(type: string): number | undefined {
   const hasArrow = type.includes('->');
-  if (!hasArrow && !type.endsWith('>')) return type.length;
+  const hasArguments = type.endsWith('>');
+  if (!hasArrow && !hasArguments) return type.length;
   // Only the final classifier's arguments are a suffix. In
   // Outer<A>.Inner<pkg.B> the first '<' still precedes the owner we need.
   let end = type.length;
@@ -99,5 +106,6 @@ function classifierEnd(type: string): number | undefined {
       depth++;
     } else if (type[i] === '>') depth--;
   }
-  return end;
+  // An owner may have callback arguments even when the final class has none.
+  return hasArguments ? end : type.length;
 }

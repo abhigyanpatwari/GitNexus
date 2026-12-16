@@ -594,6 +594,15 @@ function firstTypeNode(node: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
+// In a C function a class instance is passed by pointer. A by-value
+// identifier such as a typedef for a struct is not an Objective-C owner.
+// Keep the binding so that the local still shadows a same-named class.
+function functionBindingType(name: SyntaxNode, type: ObjCTypeInfo): ObjCTypeInfo {
+  if (type.kind === 'class' && name.parent?.type !== 'pointer_declarator')
+    return { kind: 'unknown', raw: type.raw };
+  return type;
+}
+
 function functionInfos(node: SyntaxNode): Array<{
   name: string;
   linkage: 'external' | 'internal';
@@ -646,7 +655,7 @@ function functionInfos(node: SyntaxNode): Array<{
       if (typeText !== undefined) parameterTypes.push(typeText);
       const parameter = objectiveCDeclaratorName(child);
       const type = parseObjCType(typeText);
-      if (parameter && type) typeBindings.set(parameter.text, type);
+      if (parameter && type) typeBindings.set(parameter.text, functionBindingType(parameter, type));
     }
     return [{ name, linkage, returnType, parameterTypes, typeBindings }];
   });
@@ -799,7 +808,7 @@ function collectMethodBindings(
       if (!name) continue;
       bindings.push({
         name: name.text,
-        type,
+        type: methodNode.type === 'function_definition' ? functionBindingType(name, type) : type,
         declarationIndex: name.endIndex,
         scopeStartIndex: scope.startIndex,
         scopeEndIndex: scope.endIndex,
@@ -998,6 +1007,7 @@ function collectMethodMessages(
             classNames,
           )
         : { kind: 'self' as const };
+      if (!owner && classified.kind === 'local' && classified.type?.kind === 'unknown') return;
       memberAccesses.push({
         selector: token.text,
         receiverText: receiver?.text ?? 'self',

@@ -592,6 +592,70 @@ void outside(sdk.List<User>? users) {
   );
 }, 120_000);
 
+it('resolves generic aliases and requires integer evidence from an extension interface', async () => {
+  await assertCachedCalls(
+    {
+      'key.dart': `import 'dart:core' as sdk;
+typedef ListKey = sdk.List<sdk.int>;
+typedef Index<T> = sdk.int;
+typedef Good = Index<sdk.String>;
+extension type Stamp(sdk.String value) implements sdk.Pattern {}
+extension type Valid(sdk.int value) implements Good {}
+`,
+      'app.dart': `import 'key.dart';
+class Item { void save() {} }
+typedef Bad<T> = List<T>;
+typedef Nullable = List<int>?;
+void reject(List<Item> xs, Bad<int> key) { xs[key].save(); }
+void checked(List<Item> xs, Nullable key) { xs[key!].save(); }
+void prefixed(List<Item> xs, ListKey key) { xs[key].save(); }
+void opaque(List<Item> xs, Stamp key) { xs[key].save(); }
+void good(List<Item> xs, Good key) { xs[key].save(); }
+void valid(List<Item> xs, Valid key) { xs[key].save(); }
+`,
+    },
+    [
+      'Function:app.dart:good -> Method:app.dart:Item.save#0',
+      'Function:app.dart:valid -> Method:app.dart:Item.save#0',
+    ],
+  );
+}, 120_000);
+
+it('checks null against FutureOr arguments and aliases in the declaring library', async () => {
+  await assertCachedCalls(
+    {
+      'user.dart': `import 'dart:async';
+import 'dart:async' as a;
+typedef Maybe = int?;
+typedef Strict = a.FutureOr<int>;
+typedef Loose = FutureOr<Maybe>;
+class User {
+  void save(FutureOr<int> x) {}
+  void write(a.FutureOr<List<int>> x) {}
+  void allow(a.FutureOr<int?> x) {}
+  void optional(FutureOr<int>? x) {}
+  void strict(Strict x) {}
+  void loose(Loose x) {}
+  void generic<T>(FutureOr<T> x) {}
+}`,
+      'app.dart': `import 'user.dart';
+void scalar(List<User> xs) { xs[0].save(null); }
+void list(List<User> xs) { xs[0].write(null); }
+void inner(List<User> xs) { xs[0].allow(null); }
+void outer(List<User> xs) { xs[0].optional(null); }
+void strict(List<User> xs) { xs[0].strict(null); }
+void loose(List<User> xs) { xs[0].loose(null); }
+void inferred(List<User> xs) { xs[0].generic(null); }`,
+    },
+    [
+      'Function:app.dart:inner -> Method:user.dart:User.allow#1',
+      'Function:app.dart:outer -> Method:user.dart:User.optional#1',
+      'Function:app.dart:loose -> Method:user.dart:User.loose#1',
+      'Function:app.dart:inferred -> Method:user.dart:User.generic#1',
+    ],
+  );
+}, 120_000);
+
 it('requires an integer interface on a List extension type, including after replay', async () => {
   await assertCachedCalls(
     {

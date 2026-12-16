@@ -115,6 +115,7 @@ typedef Count = /* integer */ int;
 typedef Pair = (int, int);
 typedef Nullable<T> = int?;
 typedef Generic = Map<int, int>;
+typedef Optional = sdk.List<sdk.int>?;
 typedef Qualified = sdk.int;
 typedef Commented = sdk /* library */ . String;
 typedef Maybe = sdk.int?;
@@ -129,7 +130,8 @@ typedef Convert<T> = int Function(T);`;
       ['Count', 'int'],
       ['Pair', undefined],
       ['Nullable', 'int?'],
-      ['Generic', undefined],
+      ['Generic', 'Map<int,int>'],
+      ['Optional', 'sdk.List<sdk.int>?'],
       ['Qualified', 'sdk.int'],
       ['Commented', 'sdk.String'],
       ['Maybe', 'sdk.int?'],

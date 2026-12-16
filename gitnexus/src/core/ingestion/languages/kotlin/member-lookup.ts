@@ -92,6 +92,8 @@ const collectionParents = new Map<string, readonly string[]>([
   ['MutableMap', ['Map']],
   ['HashMap', ['MutableMap', 'Map']],
   ['LinkedHashMap', ['HashMap', 'MutableMap', 'Map']],
+  ['Map.Entry', []],
+  ['MutableMap.MutableEntry', ['Map.Entry']],
   ['Array', []],
   ['Sequence', []],
 ]);

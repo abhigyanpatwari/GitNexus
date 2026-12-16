@@ -139,3 +139,14 @@ fun negativeLiteral() = choose(-1)
 fun minimumInt() = choose(-2_147_483_648)
 fun belowMinimum() = choose(-2147483649)
 fun explicitLong() = choose(-1L)
+
+fun unsignedWidth(value: UInt) = 1
+fun unsignedWidth(value: ULong) = 2
+fun unsignedSmall() = unsignedWidth(1u)
+fun unsignedMaximum() = unsignedWidth(4_294_967_295U)
+fun unsignedWide() = unsignedWidth(0x1_0000_0000u)
+fun unsignedExplicit() = unsignedWidth(1uL)
+
+fun expectedLong(value: Long) = 1
+fun expectedLong(value: String) = 2
+fun constantExpression() = expectedLong(1 + 2)

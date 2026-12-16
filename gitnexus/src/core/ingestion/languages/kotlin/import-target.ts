@@ -51,12 +51,15 @@ export const kotlinImportedOverloads: NonNullable<ScopeResolver['namedItems']> =
   const refs = kotlinModuleBindings(workspace.parsedFiles)
     .get(targetFile)
     ?.get(source.importedName);
-  if (!refs || refs.length < 2) return undefined;
+  if (!refs) return undefined;
   const functions = refs.filter(
     ({ origin, def }) =>
       origin === 'local' && def.filePath === targetFile && def.type === 'Function',
   );
-  return functions.length > 1 ? functions.map(({ def }) => def) : undefined;
+  // A single top-level function can share its name with an earlier class member.
+  // Keep mixed declarations (e.g. a class and a factory) on the default path.
+  if (functions.length === 1 && refs.length !== 1) return undefined;
+  return functions.length ? functions.map(({ def }) => def) : undefined;
 };
 
 export function resolveKotlinImportTarget(

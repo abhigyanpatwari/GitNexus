@@ -178,10 +178,33 @@ function indexAliasTarget(
     binding.declaredAtScope,
     context.indexes,
     binding.lookupPosition,
-    asserted,
+    asserted ? 'asserted-key' : 'key',
   );
   if (typeof target === 'string') return target;
   if (target?.type === 'Class') return false;
+}
+
+type IndexedTypeUse = 'key' | 'asserted-key' | 'literal' | 'null';
+
+function indexedTypeInLibrary(
+  spelling: string,
+  scope: TypeRef['declaredAtScope'],
+  scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
+  position: SourcePosition | undefined,
+  use: IndexedTypeUse,
+): IndexedType {
+  // An assertion also rules out null introduced by an intermediate typedef.
+  let target = use === 'asserted-key' || use === 'literal' ? spelling.replace(/\?$/, '') : spelling;
+  while (!nonIntegerIndexShape(target)) {
+    const [root, member] = target.split('<', 1)[0].split('.', 2);
+    const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
+    const def = claimedIndexType(claim, root, member, scopes);
+    // FutureOr<T> admits null exactly when T does. Preserve T's own
+    // nullable suffix and resolve its name in the same library.
+    if (use !== 'null' || def !== 'FutureOr' || !target.endsWith('>')) return def;
+    target = target.slice(target.indexOf('<') + 1, -1);
+  }
+  return target;
 }
 
 /** Resolve a list key or a selected method's formal in its declaring library. */
@@ -189,31 +212,29 @@ export function resolveDartIndexedType(
   name: string,
   from: TypeRef['declaredAtScope'],
   scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
-  position?: SourcePosition,
-  nonNull = false,
+  position: SourcePosition | undefined,
+  use: IndexedTypeUse,
 ): IndexedType {
+  let extension: SymbolDefinition | undefined;
   let scope: typeof from | undefined = from;
   let target = name;
   const seen = new Set<string>();
   // Resolve each spelling in the library that wrote it. A user's int alias
   // can shadow the core type, and an imported alias can hide its own helpers.
   while (scope) {
-    // An assertion or a non-null literal also rules out null when an
-    // intermediate typedef, rather than the original spelling, supplies '?'.
-    if (nonNull && target.endsWith('?')) target = target.slice(0, -1);
-    if (nonIntegerIndexShape(target)) return target;
-    const [root, member] = target.split('<', 1)[0].split('.', 2);
-    const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
-    const def = claimedIndexType(claim, root, member, scopes);
-    if (!def || typeof def === 'string') return def;
-    // Extension types share the Class label and expose their integer interface.
-    if (def.type !== 'TypeAlias' && !(def.type === 'Class' && def.declaredType)) return def;
-    if (!def.declaredType || seen.has(def.nodeId)) return;
+    const def = indexedTypeInLibrary(target, scope, scopes, position, use);
+    if (!def || typeof def === 'string') return def === 'int' ? def : (extension ?? def);
+    // A single implemented interface is not evidence of int until its
+    // alias chain leads to the SDK type. Keep the owner on an unknown path.
+    if (def.type === 'Class') extension = def;
+    else if (def.type !== 'TypeAlias') return def;
+    if (!def.declaredType || seen.has(def.nodeId)) return extension;
     seen.add(def.nodeId);
     target = def.declaredType;
     scope = scopes.moduleScopes.get(def.filePath);
     position = def.nameRange;
   }
+  return extension;
 }
 
 function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
