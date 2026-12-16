@@ -29,6 +29,7 @@ import { dartNominalType } from './nullable-heritage.js';
 import { invalidDartListIndex, listType, nonIntegerIndexShape } from './built-ins.js';
 import type { DartIndexGuards } from './language-version.js';
 import { HERITAGE_MARKER_PREFIX } from '../../utils/heritage-marker.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
@@ -186,25 +187,49 @@ function indexAliasTarget(
 
 type IndexedTypeUse = 'key' | 'asserted-key' | 'literal' | 'null';
 
+interface IndexedSpelling {
+  readonly spelling: string;
+  readonly scope: TypeRef['declaredAtScope'];
+  readonly position: SourcePosition | undefined;
+  readonly alias?: { readonly def: SymbolDefinition; readonly caller: IndexedSpelling };
+}
+
 function indexedTypeInLibrary(
-  spelling: string,
-  scope: TypeRef['declaredAtScope'],
+  site: IndexedSpelling,
   scopes: NonNullable<IndexRoute['declarationContext']>['indexes'],
-  position: SourcePosition | undefined,
   use: IndexedTypeUse,
-): IndexedType {
-  // An assertion also rules out null introduced by an intermediate typedef.
-  let target = use === 'asserted-key' || use === 'literal' ? spelling.replace(/\?$/, '') : spelling;
-  while (!nonIntegerIndexShape(target)) {
-    const [root, member] = target.split('<', 1)[0].split('.', 2);
-    const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
-    const def = claimedIndexType(claim, root, member, scopes);
-    // FutureOr<T> admits null exactly when T does. Preserve T's own
-    // nullable suffix and resolve its name in the same library.
-    if (use !== 'null' || def !== 'FutureOr' || !target.endsWith('>')) return def;
-    target = target.slice(target.indexOf('<') + 1, -1);
+  active: Set<string>,
+): IndexedType | IndexedSpelling {
+  const { spelling, scope, position, alias } = site;
+  if (nonIntegerIndexShape(spelling)) return spelling;
+  // A typedef's parameter stands for a type written in the caller's library.
+  // Follow only the selected argument, retaining its imports and outer aliases.
+  if (alias) {
+    const slot = alias.def.typeParameters?.findIndex((p) => p.name === spelling) ?? -1;
+    if (slot >= 0) {
+      const argument = typeApplicationArguments(alias.caller.spelling)?.[slot];
+      if (!argument) return;
+      active.delete(alias.def.nodeId);
+      return { ...alias.caller, spelling: argument };
+    }
   }
-  return target;
+  const [root, member] = spelling.split('<', 1)[0].split('.', 2);
+  const claim = lookupNameClaim(scope, root, scopes, { purpose: 'type', position });
+  const def = claimedIndexType(claim, root, member, scopes);
+  // FutureOr<T> admits null exactly when T does.
+  if (use === 'null' && def === 'FutureOr' && spelling.endsWith('>')) {
+    return { ...site, spelling: spelling.slice(spelling.indexOf('<') + 1, -1) };
+  }
+  return def;
+}
+
+// A null assertion applies to every alias in the chain. Preserve the
+// nullable suffix when checking an ordinary key or a null argument.
+function indexedSpelling(site: IndexedSpelling, use: IndexedTypeUse): IndexedSpelling {
+  if ((use === 'asserted-key' || use === 'literal') && site.spelling.endsWith('?')) {
+    return { ...site, spelling: site.spelling.slice(0, -1) };
+  }
+  return site;
 }
 
 /** Resolve a list key or a selected method's formal in its declaring library. */
@@ -216,25 +241,33 @@ export function resolveDartIndexedType(
   use: IndexedTypeUse,
 ): IndexedType {
   let extension: SymbolDefinition | undefined;
-  let scope: typeof from | undefined = from;
-  let target = name;
+  let site: IndexedSpelling = { spelling: name, scope: from, position };
   const seen = new Set<string>();
   // Resolve each spelling in the library that wrote it. A user's int alias
   // can shadow the core type, and an imported alias can hide its own helpers.
-  while (scope) {
-    const def = indexedTypeInLibrary(target, scope, scopes, position, use);
-    if (!def || typeof def === 'string') return def === 'int' ? def : (extension ?? def);
+  for (;;) {
+    site = indexedSpelling(site, use);
+    const def = indexedTypeInLibrary(site, scopes, use, seen);
+    if (!def) return extension;
+    if (typeof def === 'string') return def === 'int' ? def : (extension ?? def);
+    if ('spelling' in def) {
+      site = def;
+      continue;
+    }
     // A single implemented interface is not evidence of int until its
     // alias chain leads to the SDK type. Keep the owner on an unknown path.
     if (def.type === 'Class') extension = def;
     else if (def.type !== 'TypeAlias') return def;
-    if (!def.declaredType || seen.has(def.nodeId)) return extension;
+    const scope = scopes.moduleScopes.get(def.filePath);
+    if (!def.declaredType || !scope || seen.has(def.nodeId)) return extension;
     seen.add(def.nodeId);
-    target = def.declaredType;
-    scope = scopes.moduleScopes.get(def.filePath);
-    position = def.nameRange;
+    site = {
+      spelling: def.declaredType,
+      scope,
+      position: def.nameRange,
+      alias: { def, caller: site },
+    };
   }
-  return extension;
 }
 
 function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
@@ -246,7 +279,7 @@ function invalidIndexOperand(via: IndexRoute, asserted = false): boolean {
   // Resolve the declared name before treating a spelling such as List<T>
   // as an SDK collection. Its type arguments do not belong to the name.
   const name = type.split('<', 1)[0];
-  const target = indexAliasTarget(via, name, asserted);
+  const target = indexAliasTarget(via, type, asserted);
   if (target === false) return true;
   if (target === 'int') return false;
   return (
@@ -334,6 +367,9 @@ function bindingType(captures: CaptureMatch, text: string): string {
     if (/^(?:List|Set|Iterable|Future|FutureOr|Stream)\??$/.test(text))
       return text.replace(/\?$/, '') + '<dynamic>';
     if (/^(?:Set|Iterable|Future|FutureOr|Stream)</.test(text)) return text;
+    // The extractor retains the full spelling for an index key. Ordinary
+    // receiver lookup still uses the named class, including its library prefix.
+    if (!listType.test(text) && text.includes('<')) return text.split('<', 1)[0];
   }
   // Keep qualified names, including namespace calls (#3498).
   if (

@@ -297,6 +297,42 @@ describe('Kotlin package-star request scaling', () => {
 });
 
 describe('inapplicable local overload fallback', () => {
+  it('checks enclosing conversions before accepting a lone package overload', () => {
+    const parsed = importer({ id: 'client', calls: ['pick'], targets: [] });
+    const selected: SymbolDefinition = {
+      filePath: parsed.filePath,
+      nodeId: 'local',
+      type: 'Function',
+      parameterCount: 0,
+    };
+    const candidate: SymbolDefinition = {
+      filePath: 'Api.kt',
+      nodeId: 'outer',
+      type: 'Function',
+      parameterCount: 1,
+      parameterTypes: ['Long'],
+    };
+    const indexes = {
+      bindingAugmentations: new Map([
+        [parsed.moduleScope, new Map([['pick', [{ origin: 'namespace', def: candidate }]]])],
+      ]),
+    } as unknown as ScopeResolutionIndexes;
+    const match = (argument: string) =>
+      applicableFunctionFallback(
+        selected,
+        { ...parsed.referenceSites[0], arity: 1, argumentTypes: [argument] },
+        parsed,
+        { status: 'resolved', bindings: [], claims: [], imports: [], scope: parsed.scopes[0] },
+        indexes,
+        {
+          providerArity: (def) => (def.parameterCount === 1 ? 'compatible' : 'incompatible'),
+          conversionRankFn: (arg, param) => (arg === 'literal' && param === 'Long' ? 2 : Infinity),
+        },
+      );
+    expect(match('literal')?.candidates).toEqual([candidate]);
+    expect(match('Int')).toBeNull();
+  });
+
   it.each([
     [4, 8, 0],
     [4, 8, 1000],
@@ -369,7 +405,7 @@ describe('inapplicable local overload fallback', () => {
         parsed,
         { status: 'resolved', bindings: [], claims: [], imports: [], scope: scopes.get(inner) },
         indexes,
-        arity,
+        { providerArity: arity },
       );
       expect(result?.candidates[0]).toBe(target);
       expect(getScope).toHaveBeenCalledTimes(depth);

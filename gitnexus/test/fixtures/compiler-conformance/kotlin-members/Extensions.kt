@@ -37,3 +37,9 @@ fun byName(items: Map<String, Item>) = items.batchTag() + items["first"]?.batchT
 fun List<Item>.implicitBatch() = batchTag()
 fun entryMap(): Map<String, Item> = emptyMap()
 fun Map.Entry<String, Item>.batchTag() = "entry"
+
+class ItemRows<T>(private val rows: List<T>) : Iterable<T> by rows {
+    fun batchTag() = "rows"
+}
+
+fun itemRows(): ItemRows<Item> = ItemRows(emptyList())

@@ -14,7 +14,7 @@
   {
     "project": "dart-rejected",
     "families": ["write"],
-    "sites": 50,
+    "sites": 51,
     "edges": 0,
     "diagnostics": [
       "alias.dart:6:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
@@ -46,6 +46,7 @@
       "arguments.dart:44:19 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "arguments.dart:50:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "arguments.dart:56:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
+      "arguments.dart:62:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:7:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:12:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",
       "callbacks.dart:16:10 ARGUMENT_TYPE_NOT_ASSIGNABLE",

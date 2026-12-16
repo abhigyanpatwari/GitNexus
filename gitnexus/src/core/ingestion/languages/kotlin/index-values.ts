@@ -60,7 +60,7 @@ function numericLiteralType(node: SyntaxNode, negative: boolean): string | undef
       // suffix on its parent. Unsuffixed width defaults to the smallest fit.
       const value = safeInteger(node.firstNamedChild?.text ?? '');
       if (BigInt.asUintN(64, value) !== value) return;
-      return node.text.endsWith('L') || value > 0xffff_ffffn ? 'ULong' : 'UInt';
+      return node.text.endsWith('L') || value > 0xff_ff_ff_ffn ? 'ULong' : 'UInt';
     }
     case 'real_literal':
       return /f$/i.test(node.text) ? 'Float' : 'Double';

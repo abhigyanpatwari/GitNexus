@@ -11,6 +11,42 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('keeps file-private integer aliases in their declaring file', async () => {
+  await assertCachedCalls(
+    {
+      'Hidden.kt': `package lib
+private typealias Int = String
+fun hidden(n: Int) = n
+fun own(n: Int) = "text"
+fun own(n: Long) = "wide"
+fun inFile() = own(1)
+fun textHere() = own("hello")`,
+      'Calls.kt': `package lib
+fun choose(n: Int) = "int"
+fun choose(n: Long) = "long"
+fun local(n: Int) = choose(n)
+fun literal() = choose(1)
+fun variable(): String { val i: Int = 3; return choose(i) }
+fun wide() = choose(1L)`,
+      'Callback.kt': `package callbacks
+private typealias Int = () -> String`,
+      'Sibling.kt': `package callbacks
+fun pick(n: Int) = "int"
+fun pick(n: Long) = "long"
+fun select() = pick(1)`,
+    },
+    [
+      'Function:Calls.kt:literal#0 -> Function:Calls.kt:choose#1~Int',
+      'Function:Calls.kt:local#1~Int -> Function:Calls.kt:choose#1~Int',
+      'Function:Calls.kt:variable#0 -> Function:Calls.kt:choose#1~Int',
+      'Function:Calls.kt:wide#0 -> Function:Calls.kt:choose#1~Long',
+      'Function:Hidden.kt:inFile#0 -> Function:Hidden.kt:own#1~Long',
+      'Function:Hidden.kt:textHere#0 -> Function:Hidden.kt:own#1~Int',
+      'Function:Sibling.kt:select#0 -> Function:Sibling.kt:pick#1~Int',
+    ],
+  );
+}, 120_000);
+
 it('distinguishes unsigned literals and integer constants from typed values on replay', async () => {
   await assertCachedCalls(
     {

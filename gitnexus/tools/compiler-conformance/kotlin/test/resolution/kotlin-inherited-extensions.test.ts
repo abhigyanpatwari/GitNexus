@@ -1,6 +1,51 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('uses the declared custom iterable element only inside the loop', async () => {
+  await assertCachedCalls(
+    {
+      'Models.kt': `package api
+class User { fun mark() = 1 }
+class Rows<T>(private val data: List<T>) : Iterable<T> by data { fun mark() = 2 }
+class Groups<T>(private val data: List<User>) : Iterable<User> by data { fun mark() = 3 }
+fun rows(): Rows<User> = Rows(emptyList())
+fun groups(): Groups<String> = Groups(emptyList())
+fun values(): List<User> = emptyList()`,
+      'Calls.kt': `package use
+import api.User
+import api.Rows
+import api.Groups
+import api.rows
+import api.groups
+import api.values
+fun cross(){ for (u in rows()) u.mark() }
+fun fixed(){ for (u in groups()) u.mark() }
+fun direct(r: Rows<User>){ for (u in r) u.mark() }
+fun control(){ for (u in values()) u.mark() }
+fun outside() = rows().mark()`,
+      'Qualified.kt': `package client
+class User { fun mark() = 0 }
+fun remote(r: api.Rows<api.User>) { for (u in r) u.mark() }
+fun local(r: api.Rows<User>) { for (u in r) u.mark() }`,
+    },
+    [
+      'Function:Calls.kt:control#0 -> Function:Models.kt:values#0',
+      'Function:Calls.kt:control#0 -> Method:Models.kt:User.mark#0',
+      'Function:Calls.kt:cross#0 -> Function:Models.kt:rows#0',
+      'Function:Calls.kt:cross#0 -> Method:Models.kt:User.mark#0',
+      'Function:Calls.kt:direct#1~Rows -> Method:Models.kt:User.mark#0',
+      'Function:Calls.kt:fixed#0 -> Function:Models.kt:groups#0',
+      'Function:Calls.kt:fixed#0 -> Method:Models.kt:User.mark#0',
+      'Function:Calls.kt:outside#0 -> Function:Models.kt:rows#0',
+      'Function:Calls.kt:outside#0 -> Method:Models.kt:Rows.mark#0',
+      'Function:Models.kt:groups#0 -> Class:Models.kt:Groups',
+      'Function:Models.kt:rows#0 -> Class:Models.kt:Rows',
+      'Function:Qualified.kt:remote#1~api -> Method:Models.kt:User.mark#0',
+      'Function:Qualified.kt:local#1~api -> Method:Qualified.kt:User.mark#0',
+    ],
+  );
+}, 120_000);
+
 it('uses the collection as an extension receiver and the element only after indexing', async () => {
   await assertCachedCalls(
     {

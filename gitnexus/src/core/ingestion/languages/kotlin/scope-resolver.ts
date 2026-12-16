@@ -1,7 +1,16 @@
 import { resolveKotlinClassifierFactory } from './classifier-factories.js';
 import { kotlinNominalType, kotlinNullableTypePattern } from './nullable-heritage.js';
-import { SupportedLanguages, type ParsedFile, type TypeBindingTakeover } from 'gitnexus-shared';
-import { kotlinContainerElementType } from './captures.js';
+import {
+  makeScopeId,
+  SupportedLanguages,
+  type ParsedFile,
+  type TypeBindingTakeover,
+  type ScopeId,
+  type TypeRef,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { kotlinContainerElementType, kotlinIterableBases } from './captures.js';
 import { normalizeKotlinType } from './interpret.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -13,7 +22,7 @@ import {
 import { canonicalName } from './identifiers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
-import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { kotlinElementType, kotlinIndexValidationElementType } from './index-operand.js';
 import { kotlinProvider } from '../kotlin.js';
 import {
@@ -305,29 +314,86 @@ function closeInterfaces(
   return out;
 }
 
-function bindLoopElements(entries: readonly TypeBindingTakeover[], headers: ReadonlySet<string>) {
+function iterableElements(scopes: ScopeResolutionIndexes) {
+  const elements = new Map<ScopeId, string>();
+  for (const base of scopes.referenceSites) {
+    if (base.kind !== 'inherits' || base.typeArguments?.length !== 1) continue;
+    if (!kotlinIterableBases.has(base.name)) continue;
+    if (
+      findClassBindingInScope(base.inScope, base.name, scopes, undefined, {
+        purpose: 'type',
+        uniqueQualifiedNameFallback: false,
+      })
+    )
+      continue;
+    elements.set(base.inScope, base.typeArguments[0]);
+  }
+  return elements;
+}
+
+function loopElementResolver(scopes: ScopeResolutionIndexes) {
+  let elements: ReadonlyMap<ScopeId, string> | undefined;
+  return (ref: TypeRef): TypeRef | undefined => {
+    const spelling = ref.declaredSpelling ?? ref.rawName;
+    const standard = kotlinContainerElementType(spelling, 'entries', null);
+    if (standard)
+      return { ...ref, rawName: normalizeKotlinType(standard), declaredSpelling: standard };
+
+    const ownerName = kotlinQualifiedTypeLookupSpelling(ref) ?? ref.rawName;
+    const owner = findClassBindingInScope(ref.declaredAtScope, ownerName, scopes, undefined, {
+      purpose: 'type',
+      uniqueQualifiedNameFallback: false,
+    });
+    if (!owner?.declarationRange) return;
+    const id = makeScopeId({
+      filePath: owner.filePath,
+      range: owner.declarationRange,
+      kind: 'Class',
+    });
+    elements ??= iterableElements(scopes);
+    const formal = elements.get(id);
+    if (!formal) return;
+    // A concrete element belongs to the class's library. A parameter
+    // instead denotes the corresponding argument written at the use site.
+    const slot = owner.typeParameters?.findIndex((p) => p.name === formal) ?? -1;
+    const element = slot < 0 ? formal : typeApplicationArguments(spelling)?.[slot];
+    if (!element || !kotlinNominalType(element)) return;
+    return {
+      ...ref,
+      declaredAtScope: slot < 0 ? id : ref.declaredAtScope,
+      rawName: normalizeKotlinType(element),
+      declaredSpelling: element,
+    };
+  };
+}
+
+function bindLoopElements(
+  entries: readonly TypeBindingTakeover[],
+  headers: ReadonlySet<string>,
+  elementOf: ReturnType<typeof loopElementResolver>,
+) {
   for (const [i, entry] of entries.entries()) {
     if (!headers.has(declarationPosition(entry.declaration))) continue;
     const ref = entry.type;
-    if (ref?.source !== 'return-annotation' || !ref.declaredSpelling) continue;
-    const element = kotlinContainerElementType(ref.declaredSpelling, 'entries');
-    if (!element) continue;
-    const type = { ...ref, rawName: normalizeKotlinType(element), declaredSpelling: element };
+    if (!ref) continue;
+    // An unproven element must not inherit the collection's own methods.
+    const type = elementOf(ref);
     (entries as TypeBindingTakeover[])[i] = { ...entry, type };
   }
 }
 
-// Import propagation has just supplied the producer's return annotation.
+// The producer's return annotation and local class imports are now linked.
 // Change only the loop variable's block-local binding. The function and
 // ordinary assignments still denote the collection.
-function populateKotlinRangeBindings(files: readonly ParsedFile[]) {
+function populateKotlinRangeBindings(files: readonly ParsedFile[], scopes: ScopeResolutionIndexes) {
+  const elementOf = loopElementResolver(scopes);
   for (const file of files) {
     const positions = kotlinLoopReturns.get(file.filePath);
     if (!positions) continue;
     const headers = new Set(positions);
     for (const scope of file.scopes) {
       for (const entries of scope.typeBindingTakeovers?.values() ?? []) {
-        bindLoopElements(entries, headers);
+        bindLoopElements(entries, headers, elementOf);
       }
     }
   }

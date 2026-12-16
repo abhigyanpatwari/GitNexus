@@ -55,3 +55,9 @@ extension type Stamp(String value) implements Pattern {}
 void patternKey(List<IntWriter> writers, Stamp key) {
   writers[key].write(1);
 }
+
+typedef Index<T> = T;
+
+void genericKey(List<IntWriter> writers, Index<String> key) {
+  writers[key].write(1);
+}

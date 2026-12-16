@@ -94,19 +94,20 @@ export function applicableFunctionFallback(
   parsed: ParsedFile,
   claim: NameClaimResult,
   scopes: ScopeResolutionIndexes,
-  arity: OverloadNarrowingHookCtx['providerArity'],
+  hooks: OverloadNarrowingHookCtx,
 ) {
-  if (!selected || arity?.(selected) !== 'incompatible') return;
+  if (!selected || hooks.providerArity?.(selected) !== 'incompatible') return;
   if (selected.filePath !== parsed.filePath) return null;
+  // An enclosing declaration is a new candidate. A proven mismatch cannot
+  // fall back to its arity alone, even when there is no other overload.
+  const fallbackHooks = { ...hooks, incompatibleConversionsAreFinal: true };
   const narrow = (bindings: NameClaimResult['bindings']) => {
     const byId = new Map(bindings.map(({ def }) => [def.nodeId, def]));
     const { candidates, unresolved } = narrowOverloads(
       [...byId.values()],
       site.arity,
       site.argumentTypes,
-      {
-        providerArity: arity,
-      },
+      fallbackHooks,
     );
     if (unresolved) return null;
     if (candidates.length === 0) return;
@@ -820,6 +821,15 @@ export function emitFreeCallFallback(
             // stopped resolving (verified via a scratch probe fixture).
             fnDef = undefined;
           }
+          // Enclosing and imported functions must satisfy the same conversions
+          // and constraints as the original lexical overloads.
+          const functionHooks: OverloadNarrowingHookCtx = {
+            providerArity: functionArity,
+            argumentTypeClasses: site.argumentTypeClasses,
+            conversionRankFn: options.conversionRankFn,
+            conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
+            constraintCompatibility: options.constraintCompatibility,
+          };
           if (
             fnDef !== undefined &&
             (options.conversionRankFn !== undefined || bindingCandidates !== undefined)
@@ -830,13 +840,7 @@ export function emitFreeCallFallback(
                 allCallables,
                 site.arity,
                 site.argumentTypes,
-                {
-                  providerArity: functionArity,
-                  argumentTypeClasses: site.argumentTypeClasses,
-                  conversionRankFn: options.conversionRankFn,
-                  conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-                  constraintCompatibility: options.constraintCompatibility,
-                },
+                functionHooks,
               );
               if (!unresolved && narrowed.length === 1) {
                 fnDef = narrowed[0];
@@ -872,7 +876,7 @@ export function emitFreeCallFallback(
           }
           const alternative =
             functionArity &&
-            applicableFunctionFallback(fnDef, site, parsed, nameClaim, scopes, functionArity);
+            applicableFunctionFallback(fnDef, site, parsed, nameClaim, scopes, functionHooks);
           if (fnDef && alternative === null) {
             options.recordSourceBinding?.(site, {
               status: 'unresolved',

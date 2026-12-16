@@ -65,3 +65,12 @@ fun callbackOwner(leaf: Catalog<() -> String>.Leaf?) = leaf?.shelfKind()
 fun iterateEntries() {
     for (entry in entryMap()) entry.batchTag()
 }
+
+fun iterateRows() {
+    for (row in itemRows()) row.batchTag()
+}
+
+fun inspectRows(rows: ItemRows<Item>) {
+    rows.batchTag()
+    for (row in rows) row.batchTag()
+}

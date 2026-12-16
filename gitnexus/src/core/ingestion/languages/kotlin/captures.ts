@@ -691,6 +691,15 @@ function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
   );
 }
 
+export const kotlinIterableBases: ReadonlySet<string> = new Set(['Iterable', 'MutableIterable']);
+
+function delegatedIterableArguments(userType: SyntaxNode, name: string): CaptureMatch {
+  // In "Iterable<T> by data" the anchor ends in the delegate, so the
+  // ordinary heritage parser cannot read the type arguments from it.
+  if (!kotlinIterableBases.has(name)) return {};
+  return { '@reference.type-arguments': nodeToCapture('@reference.type-arguments', userType) };
+}
+
 /**
  * Synthesize `@reference.inherits` captures from Kotlin `class_declaration`
  * delegation specifiers so the registry-primary scope-resolution path emits
@@ -748,6 +757,7 @@ function synthesizeKotlinInheritanceReferences(rootNode: SyntaxNode): CaptureMat
       out.push({
         '@reference.inherits': nodeToCapture('@reference.inherits', child),
         '@reference.name': nodeToCapture('@reference.name', nameNode),
+        ...(delegation && delegatedIterableArguments(userType, nameNode.text)),
       });
     }
   }
@@ -919,7 +929,7 @@ function synthesizeKotlinLoopBindings(
     iterable === undefined
       ? null
       : inferKotlinIterableElementType(iterable, localTypes, returnTypes, crossFile);
-  // A callee name left for the cross-file follow is not a type yet.
+  // A callee or custom iterable left for linking is not an element type yet.
   const knownType = explicitType?.text ?? elementType(false);
   const rawType = knownType ?? elementType(true);
   if (rawType === null || rawType.trim() === '') return null;
@@ -2253,9 +2263,13 @@ function inferKotlinIterableElementType(
   returnTypes: KotlinReturns,
   crossFile = true,
 ): string | null {
+  // Keep the application intact for the linked pass when the element
+  // depends on a user class's Iterable declaration.
+  const element = (type: string) =>
+    kotlinContainerElementType(type, 'entries', crossFile ? type : null);
   if (iterable.type === 'simple_identifier') {
     const raw = localTypes.get(iterable.text);
-    return raw === undefined ? null : kotlinContainerElementType(raw, 'entries');
+    return raw === undefined ? null : element(raw);
   }
 
   if (iterable.type === 'navigation_expression') {
@@ -2273,7 +2287,7 @@ function inferKotlinIterableElementType(
   if (callee === undefined) return null;
   const raw = kotlinCallResult(returnTypes, callee.text, iterable, localTypes);
   if (raw === null) return null;
-  if (raw !== undefined) return kotlinContainerElementType(raw, 'entries');
+  if (raw !== undefined) return element(raw);
   if (!crossFile) return null;
   // Cross-file fallback (#1759): the callee's return type is unknown
   // locally because the function lives in another file. Emit the
@@ -2282,9 +2296,13 @@ function inferKotlinIterableElementType(
   return callee.text;
 }
 
-export function kotlinContainerElementType(rawType: string, member: string): string | null {
+export function kotlinContainerElementType(
+  rawType: string,
+  member: string,
+  fallback?: string | null,
+): string | null {
   const parsed = parseKotlinGeneric(rawType);
-  if (parsed === null) return normalizeKotlinType(rawType);
+  if (parsed === null) return fallback === undefined ? normalizeKotlinType(rawType) : fallback;
 
   const base = parsed.base.split('.').pop() ?? parsed.base;
   if (isKotlinMapType(base)) {
@@ -2297,7 +2315,7 @@ export function kotlinContainerElementType(rawType: string, member: string): str
     return `${entry}<${parsed.args.join(', ')}>`;
   }
   if (isKotlinIterableType(base)) return parsed.args[0] ?? null;
-  return normalizeKotlinType(rawType);
+  return fallback === undefined ? normalizeKotlinType(rawType) : fallback;
 }
 
 function parseKotlinGeneric(text: string): { base: string; args: string[] } | null {

@@ -46,7 +46,7 @@ import {
   synthesizeDartReceiverBinding,
 } from './receiver-binding.js';
 import {
-  dartListSpelling,
+  dartTypeApplication,
   dartQualifiedAnnotation,
   isDartIntegerSpelling,
   synthesizeDartParameterBindings,
@@ -1435,8 +1435,19 @@ function captureDartIndexType(grouped: Record<string, Capture>, nodes: Record<st
   const alias = nodes['@declaration.type_alias'];
   const extension = nodes['@declaration.class'];
   let target: Capture | undefined;
-  if (alias) target = simpleAliasTarget(alias);
-  else if (extension?.type === 'extension_type_declaration') target = implementedInteger(extension);
+  if (alias) {
+    target = simpleAliasTarget(alias);
+    // Only a nominal alias can forward its type arguments to a list key.
+    if (target && target.text !== 'Function' && !target.text.endsWith(')')) {
+      const params = alias.namedChildren.find((child) => child.type === 'type_parameters');
+      if (params)
+        grouped['@declaration.type-parameters'] = nodeToCapture(
+          '@declaration.type-parameters',
+          params,
+        );
+    }
+  } else if (extension?.type === 'extension_type_declaration')
+    target = implementedInteger(extension);
   if (target) grouped['@declaration.field-type'] = target;
 }
 
@@ -1462,7 +1473,7 @@ function extractFieldType(declNode: SyntaxNode): string | null {
   if (!type) return null;
   const next = nextDartNonCommentSibling(type);
   if (next?.type === 'type_identifier') return dartQualifiedAnnotation(type, next);
-  if (type.text === 'List' && next?.type === 'type_arguments') return dartListSpelling(next);
+  if (next?.type === 'type_arguments') return dartTypeApplication(type.text, next);
   if (
     next?.type === 'nullable_type' &&
     (type.text === 'int' || declNode.type === 'initialized_variable_definition')
@@ -1760,7 +1771,6 @@ function parenthesizedReceiver(
 interface IndexedCall {
   name: SyntaxNode;
   selector: SyntaxNode;
-  conditional: boolean;
   owner: SyntaxNode | null;
 }
 
@@ -1786,7 +1796,7 @@ function checkedIndexKey(
 // A postfix assertion can guard the list, the key, or the resulting element.
 // Read the selectors in pairs so the three checks cannot stand in for one another.
 function recordIndexGuards(
-  { name, selector, conditional, owner }: IndexedCall,
+  { name, selector, owner }: IndexedCall,
   links: DartTreeLinks,
   scopes: DartLexicalScopes,
 ): void {
@@ -1809,7 +1819,9 @@ function recordIndexGuards(
   // The fold identifies the final subscript. Earlier steps share a guard
   // only when every preceding list in the run has its own check.
   const precedingContainers = containers.length > 1 && containers.slice(1).every(Boolean);
-  const element = asserted || conditional;
+  // Only the member selector in xs?[i]?.save() guards the element.
+  // The separate subscript selector above guards the list.
+  const element = asserted || selectorInner(selector)?.type === 'conditional_assignable_selector';
   if (container || element || key || precedingContainers)
     recordDartGuardedIndex(name, { container, element, key, precedingContainers });
 }
@@ -1868,7 +1880,6 @@ function emitSelectorReference(
           indexedCalls.push({
             name: nameId,
             selector: prev,
-            conditional: prevInner.type === 'conditional_assignable_selector',
             owner,
           });
         }
@@ -2220,7 +2231,9 @@ function emitVarTypeBinding(
   // no type. A List<T> can itself be the key or the indexed container.
   if (
     annotation &&
-    (invalidDartListIndex(annotation) || isDartIntegerSpelling(initVarDef, annotation))
+    (invalidDartListIndex(annotation) ||
+      isDartIntegerSpelling(initVarDef, annotation) ||
+      annotation.includes('<'))
   ) {
     const binding = {
       '@type-binding.annotation': nodeToCapture('@type-binding.annotation', initVarDef),

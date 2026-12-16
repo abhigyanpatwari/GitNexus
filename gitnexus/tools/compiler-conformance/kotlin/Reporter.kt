@@ -60,6 +60,7 @@ private class ReportFile : FirFileChecker(MppCheckerKind.Common) {
         val file = requireNotNull(declaration.sourceFile?.path)
         val lines = requireNotNull(declaration.sourceFileLinesMapping)
         fun position(offset: Int): String {
+            // Native reports use one-based lines and zero-based UTF-16 columns.
             val (line, column) = lines.getLineAndColumnByOffset(offset)
             return "${line + 1}:$column"
         }

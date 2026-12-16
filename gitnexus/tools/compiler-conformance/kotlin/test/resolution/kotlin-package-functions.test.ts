@@ -11,6 +11,36 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('checks enclosing conversions when the local overload has the wrong arity', async () => {
+  await assertCachedCalls(
+    {
+      'Calls.kt': `package sample
+fun pick(s: String) = 1
+fun outer(): Int {
+ fun pick() = 2
+ return pick(1)
+}
+fun good(): Int {
+ fun pick() = 2
+ return pick("a")
+}
+fun number(x: Long) = 1
+fun fromLiteral(): Int {
+ fun number() = 2
+ return number(1)
+}
+fun wrong(n: Int): Int {
+ fun number() = 2
+ return number(n)
+}`,
+    },
+    [
+      'Function:Calls.kt:fromLiteral#0 -> Function:Calls.kt:number#1~Long',
+      'Function:Calls.kt:good#0 -> Function:Calls.kt:pick#1~String',
+    ],
+  );
+}, 120_000);
+
 it('allows Android variants to call main functions without seeing each other', async () => {
   await assertCachedCalls(
     {

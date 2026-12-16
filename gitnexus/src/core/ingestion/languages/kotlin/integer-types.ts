@@ -12,11 +12,16 @@ export function integerParameterTypes(def: SymbolDefinition): readonly string[] 
   return parameterViews.get(def);
 }
 
+interface IntegerAlias {
+  readonly isPrivate: boolean;
+  readonly spelling?: string;
+}
+
 interface IntegerIndex {
   readonly scopes: ScopeResolutionIndexes;
   readonly aliases: ReturnType<typeof indexAliases>;
   readonly files: ReadonlyMap<string, ParsedFile>;
-  readonly targets: Map<string, ReadonlyMap<string, string>>;
+  readonly targets: Map<string, ReadonlyMap<string, IntegerAlias>>;
 }
 
 function typeBinding(scope: ScopeId, name: string, index: IntegerIndex): string | SymbolDefinition {
@@ -26,7 +31,9 @@ function typeBinding(scope: ScopeId, name: string, index: IntegerIndex): string 
   const claim = lookupNameClaim(scope, name, index.scopes, { purpose: 'type' });
   const defs = claim.bindings.length
     ? claim.bindings.map(({ def }) => def)
-    : visibleAliases(file, name, index.aliases);
+    : visibleAliases(file, name, index.aliases).filter(
+        (def) => def.filePath === file.filePath || !aliasTarget(def, index)?.isPrivate,
+      );
   if (!defs.length) {
     if (claim.status !== 'absent') return '';
     return name === 'Int' ? 'kotlin.Int' : name;
@@ -38,12 +45,20 @@ function typeBinding(scope: ScopeId, name: string, index: IntegerIndex): string 
   return name === 'Int' ? '<Int:' + def.nodeId + '>' : name;
 }
 
-function aliasTarget(def: SymbolDefinition, index: IntegerIndex): string | undefined {
+function aliasTarget(def: SymbolDefinition, index: IntegerIndex): IntegerAlias | undefined {
   if (!def.nameRange) return;
   let targets = index.targets.get(def.filePath);
   if (!targets) {
-    const aliases = kotlinLambdaFacts.get(def.filePath)?.aliases;
-    targets = new Map(aliases?.map(([position, , , spelling]) => [position, spelling]));
+    const facts = kotlinLambdaFacts.get(def.filePath);
+    const entries = new Map<string, IntegerAlias>();
+    for (const [position, visibility, , spelling] of facts?.aliases ?? []) {
+      entries.set(position, { isPrivate: visibility === 'private', spelling });
+    }
+    // Function type aliases have visibility but no nominal integer target.
+    for (const [position, visibility] of facts?.declarations ?? []) {
+      if (visibility === 'private') entries.set(position, { isPrivate: true });
+    }
+    targets = entries;
     index.targets.set(def.filePath, targets);
   }
   return targets.get(declarationPosition(def.nameRange));
@@ -60,7 +75,7 @@ function integerName(scope: ScopeId, index: IntegerIndex): string {
     if (visited.has(binding.nodeId)) return '';
     visited.add(binding.nodeId);
     const file = index.files.get(binding.filePath);
-    const target = aliasTarget(binding, index);
+    const target = aliasTarget(binding, index)?.spelling;
     if (!file || !target) return '';
     nullable ||= target.endsWith('?');
     binding = typeBinding(file.moduleScope, target.replace(/\?$/, ''), index);

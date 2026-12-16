@@ -67,8 +67,12 @@ function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | u
 
 /** Nullability after the closing bracket belongs to the list itself. */
 export function dartListSpelling(args: SyntaxNode): string {
+  return dartTypeApplication('List', args);
+}
+
+export function dartTypeApplication(name: string, args: SyntaxNode): string {
   const suffix = skipTypeComments(args.nextNamedSibling);
-  return 'List' + args.text + (suffix?.type === 'nullable_type' ? '?' : '');
+  return name + args.text + (suffix?.type === 'nullable_type' ? '?' : '');
 }
 
 function buildBindingMatch(
@@ -168,17 +172,11 @@ export function isDartIntegerSpelling(owner: SyntaxNode, type: string): boolean 
   return type === 'int' || (type.endsWith('.int') && importedIndexTypes(owner).has(type));
 }
 
-function parameterSpelling(type: string, generic: string | null | undefined) {
-  if (generic && (type === 'List' || type.endsWith('.List'))) return generic;
-  return generic === type + '?' ? generic : type;
-}
-
 /** Local and field annotations split a qualified type into two siblings. */
 export function dartQualifiedAnnotation(prefix: SyntaxNode, name: SyntaxNode): string {
   const type = prefix.text + '.' + name.text;
   const next = skipTypeComments(name.nextNamedSibling);
-  if (name.text === 'List' && next?.type === 'type_arguments')
-    return prefix.text + '.' + dartListSpelling(next);
+  if (next?.type === 'type_arguments') return dartTypeApplication(type, next);
   return next?.type === 'nullable_type' ? type + '?' : type;
 }
 
@@ -231,7 +229,7 @@ export function synthesizeDartParameterBindings(
         bodyNode,
         '@type-binding.parameter',
         p.name,
-        parameterSpelling(p.type, p.nullableHeritageType),
+        p.nullableHeritageType ?? p.type,
       ),
     );
   }

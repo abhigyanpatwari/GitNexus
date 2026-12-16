@@ -914,6 +914,55 @@ void valid(List<Writer> writers, Index<int Function()> key) { writers[key].write
   );
 }, 120_000);
 
+it('resolves generic alias keys in the library that supplies each type argument', async () => {
+  await assertCachedCalls(
+    {
+      'aliases.dart': `typedef Index<T> = T;
+typedef Choice<X, Y> = X;
+typedef Flip<V, W> = Choice<W, V>;
+typedef NullableIndex<T> = T?;
+typedef Nested<T> = Index<T>;
+typedef Literal<T> = int;
+typedef Bad<T> = List<T>;
+`,
+      'input.dart': `import 'aliases.dart';
+import 'aliases.dart' as lib;
+import 'dart:core' as sdk;
+import 'dart:core';
+class User { void save() {} }
+typedef Integer = int;
+typedef Text = String;
+void invalid(List<User> xs, Index<String> key) { xs[key].save(); }
+void valid(List<User> xs, Index<int> key) { xs[key].save(); }
+void raw(List<User> xs, Index key) { xs[key].save(); }
+void invalidBool(List<User> xs, Index<bool> key) { xs[key].save(); }
+void imported(List<User> xs, lib.Index<sdk.String> key) { xs[key].save(); }
+void local(List<User> xs, Index<Integer> key) { xs[key].save(); }
+void localBad(List<User> xs, Index<Text> key) { xs[key].save(); }
+void multi(List<User> xs, Flip<int, String> key) { xs[key].save(); }
+void multiGood(List<User> xs, Flip<String, int> key) { xs[key].save(); }
+void nested(List<User> xs, Nested<Index<List<int>>> key) { xs[key].save(); }
+void nestedGood(List<User> xs, Index<Index<int>> key) { xs[key].save(); }
+void nullable(List<User> xs, NullableIndex<int> key) { xs[key].save(); }
+void assertion(List<User> xs, NullableIndex<int> key) { xs[key!].save(); }
+void fixed(List<User> xs, Literal<String> key) { xs[key].save(); }
+void localInt(List<User> xs) { Index<int> key = 0; xs[key].save(); }
+void localString(List<User> xs) { lib.Index<String> key = 'a'; xs[key].save(); }
+void denied(List<User> xs, Bad<int> key) { xs[key].save(); }`,
+    },
+    [
+      'Function:input.dart:assertion -> Method:input.dart:User.save#0',
+      'Function:input.dart:fixed -> Method:input.dart:User.save#0',
+      'Function:input.dart:local -> Method:input.dart:User.save#0',
+      'Function:input.dart:localInt -> Method:input.dart:User.save#0',
+      'Function:input.dart:multiGood -> Method:input.dart:User.save#0',
+      'Function:input.dart:nestedGood -> Method:input.dart:User.save#0',
+      'Function:input.dart:raw -> Method:input.dart:User.save#0',
+      'Function:input.dart:valid -> Method:input.dart:User.save#0',
+    ],
+  );
+}, 120_000);
+
 describe('a local class named List', () => {
   it('keeps an underscore prefix on dart:core through a cache replay', async () => {
     await assertCachedCalls(
