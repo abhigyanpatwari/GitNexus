@@ -58,7 +58,7 @@ import { attachKotlinSpringNonHttpHandlerMetadata } from './spring-non-http-hand
 import { attachKotlinSpringConfigBindings } from './spring-config-bindings.js';
 import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
 import { kotlinConversionRank } from './conversion-rank.js';
-import { resolveKotlinArgumentCalls } from './argument-calls.js';
+import { bindKotlinLoopArguments, resolveKotlinArgumentCalls } from './argument-calls.js';
 import {
   bindKotlinIterableArguments,
   resolveKotlinExtensionCall,
@@ -342,16 +342,17 @@ function loopElementResolver(scopes: ScopeResolutionIndexes) {
   let elements: ReadonlyMap<ScopeId, string> | undefined;
   return (ref: TypeRef): TypeRef | undefined => {
     const spelling = ref.declaredSpelling ?? ref.rawName;
-    const standard = kotlinContainerElementType(spelling, 'entries', null);
-    if (standard)
-      return { ...ref, rawName: normalizeKotlinType(standard), declaredSpelling: standard };
-
     const ownerName = kotlinQualifiedTypeLookupSpelling(ref) ?? ref.rawName;
     const owner = findClassBindingInScope(ref.declaredAtScope, ownerName, scopes, undefined, {
       purpose: 'type',
       uniqueQualifiedNameFallback: false,
     });
-    if (!owner?.declarationRange) return;
+    if (!owner) {
+      const standard = kotlinContainerElementType(spelling, 'entries', null);
+      if (!standard) return;
+      return { ...ref, rawName: normalizeKotlinType(standard), declaredSpelling: standard };
+    }
+    if (!owner.declarationRange) return;
     const id = makeScopeId({
       filePath: owner.filePath,
       range: owner.declarationRange,
@@ -383,17 +384,26 @@ function loopElementResolver(scopes: ScopeResolutionIndexes) {
 }
 
 function bindLoopElements(
+  bindArguments: ReturnType<typeof bindKotlinLoopArguments>,
+  file: ParsedFile,
   entries: readonly TypeBindingTakeover[],
-  headers: ReadonlySet<string>,
+  headers: ReadonlyMap<string, string | undefined>,
   elementOf: ReturnType<typeof loopElementResolver>,
 ) {
   let updated: TypeBindingTakeover[] | undefined;
   for (const [i, entry] of entries.entries()) {
-    if (!headers.has(declarationPosition(entry.declaration))) continue;
+    const position = declarationPosition(entry.declaration);
+    if (!headers.has(position)) continue;
     const ref = entry.type;
     if (!ref) continue;
     // An unproven element must not inherit the collection's own methods.
-    const type = elementOf(ref);
+    const container = headers.get(position);
+    const type = elementOf(
+      container
+        ? { ...ref, rawName: normalizeKotlinType(container), declaredSpelling: container }
+        : ref,
+    );
+    bindArguments(file.filePath, position, type);
     updated ??= entries.slice();
     updated[i] = { ...entry, type };
   }
@@ -405,15 +415,18 @@ function bindLoopElements(
 // ordinary assignments still denote the collection.
 function populateKotlinRangeBindings(files: readonly ParsedFile[], scopes: ScopeResolutionIndexes) {
   const elementOf = loopElementResolver(scopes);
+  const bindArguments = bindKotlinLoopArguments(scopes);
   for (const file of files) {
     const positions = kotlinLoopReturns.get(file.filePath);
     if (!positions) continue;
-    const headers = new Set(positions);
+    const headers = new Map(
+      positions.map((entry) => (typeof entry === 'string' ? ([entry, undefined] as const) : entry)),
+    );
     for (const scope of file.scopes) {
       const bindings = scope.typeBindingTakeovers;
       if (!bindings) continue;
       for (const [name, entries] of bindings) {
-        const updated = bindLoopElements(entries, headers, elementOf);
+        const updated = bindLoopElements(bindArguments, file, entries, headers, elementOf);
         // The range hook writes the type map. Keep the finalized array and
         // each declaration anchor intact for other readers of the old facts.
         if (updated) (bindings as Map<string, readonly TypeBindingTakeover[]>).set(name, updated);

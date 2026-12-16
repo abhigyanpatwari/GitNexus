@@ -404,6 +404,134 @@ fun local(r: api.Rows<User>) { for (u in r) u.mark() }`,
   );
 }, 120_000);
 
+it('uses the declared iterator for custom classes named like built-in Kotlin collections', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package example
+class Actual { fun read() = 1 }
+class Decoy { fun read() = 2 }
+class List<T> : Iterable<Actual> {
+  override fun iterator(): Iterator<Actual> = TODO()
+}
+class Set<T>
+fun local(xs: List<Decoy>) { for (v in xs) v.read() }
+fun localProduce(): List<Decoy> = TODO()`,
+      'Use.kt': `package use
+import example.Decoy
+import example.List
+import example.localProduce
+fun qualify(xs: example.List<Decoy>) { for (v in xs) v.read() }
+fun imported(xs: List<Decoy>) { for (v in xs) v.read() }
+fun specified(xs: kotlin.collections.List<Decoy>) { for (v in xs) v.read() }
+fun fromPackage() { for (v in localProduce()) v.read() }
+fun fromQualified() { for (v in producer()) v.read() }`,
+      'Produce.kt': `package use
+import example.Decoy
+fun producer(): example.List<Decoy> = TODO()`,
+      'Invalid.kt': `package use
+import example.Decoy
+fun bad(xs: example.Set<Decoy>) { for (v in xs) v.read() }`,
+    },
+    [
+      'Function:Types.kt:local#1~List -> Method:Types.kt:Actual.read#0',
+      'Function:Use.kt:fromPackage#0 -> Function:Types.kt:localProduce#0',
+      'Function:Use.kt:fromPackage#0 -> Method:Types.kt:Actual.read#0',
+      'Function:Use.kt:fromQualified#0 -> Function:Produce.kt:producer#0',
+      'Function:Use.kt:fromQualified#0 -> Method:Types.kt:Actual.read#0',
+      'Function:Use.kt:imported#1~List -> Method:Types.kt:Actual.read#0',
+      'Function:Use.kt:qualify#1~example -> Method:Types.kt:Actual.read#0',
+      'Function:Use.kt:specified#1~kotlin -> Method:Types.kt:Decoy.read#0',
+    ],
+  );
+}, 120_000);
+
+it('links loop argument types and member owners to the same iterator on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package linked
+class Actual { fun run() = 1 }
+class Decoy { fun run() = 2 }
+class List<T> : Iterable<Actual> { override fun iterator(): Iterator<Actual> = TODO() }
+fun dispatch(x: Actual) = 1
+fun dispatch(x: Decoy) = 2`,
+      'Test.kt': `package linked
+fun standard(xs: kotlin.collections.List<Decoy>) { for (i in xs) { dispatch(i); i.run() } }
+fun implicit(xs: List<Decoy>) { for (i in xs) { dispatch(i); i.run() } }
+fun custom(xs: linked.List<Decoy>) { for (i in xs) { dispatch(i); i.run() } }`,
+    },
+    [
+      'Function:Test.kt:custom#1~linked -> Function:Types.kt:dispatch#1~Actual',
+      'Function:Test.kt:custom#1~linked -> Method:Types.kt:Actual.run#0',
+      'Function:Test.kt:implicit#1~List -> Function:Types.kt:dispatch#1~Actual',
+      'Function:Test.kt:implicit#1~List -> Method:Types.kt:Actual.run#0',
+      'Function:Test.kt:standard#1~kotlin -> Function:Types.kt:dispatch#1~Decoy',
+      'Function:Test.kt:standard#1~kotlin -> Method:Types.kt:Decoy.run#0',
+    ],
+  );
+}, 120_000);
+
+it('preserves the declaring scope of an iterator element called Int for positional and named arguments', async () => {
+  await assertCachedCalls(
+    {
+      'Numbers.kt': `package numbers
+class Int
+class Data<T> : Iterable<Int> {
+    override fun iterator(): Iterator<Int> = TODO()
+}
+class Counter<T> : Iterable<kotlin.Int> {
+    override fun iterator(): Iterator<kotlin.Int> = TODO()
+}
+fun pick(value: Int) = 1
+fun pick(value: kotlin.Int) = 2
+fun pick(value: kotlin.Long) = 3
+fun custom(xs: Data<String>) {for (item in xs) pick(item)}
+fun builtin(xs: Counter<String>) {for (item in xs) pick(item)}
+fun siblings(xs: List<Int>) {for (item in xs) pick(item)}
+fun named(xs: Data<String>) {for (item in xs) pick(value = item)}`,
+      'More.kt': `package more
+import numbers.Data
+import numbers.pick
+fun source(): Data<String> = TODO()
+fun same() { for (v in source()) pick(v) }`,
+      'External.kt': `package other
+import numbers.pick
+import more.source
+fun cross() { for (v in source()) pick(v) }`,
+    },
+    [
+      'Function:External.kt:cross#0 -> Function:More.kt:source#0',
+      'Function:External.kt:cross#0 -> Function:Numbers.kt:pick#1~Int',
+      'Function:More.kt:same#0 -> Function:More.kt:source#0',
+      'Function:More.kt:same#0 -> Function:Numbers.kt:pick#1~Int',
+      'Function:Numbers.kt:builtin#1~Counter -> Function:Numbers.kt:pick#1~kotlin.Int',
+      'Function:Numbers.kt:custom#1~Data -> Function:Numbers.kt:pick#1~Int',
+      'Function:Numbers.kt:named#1~Data -> Function:Numbers.kt:pick#1~Int',
+      'Function:Numbers.kt:siblings#1~List -> Function:Numbers.kt:pick#1~Int',
+    ],
+  );
+}, 120_000);
+
+it('keeps a loop element named by a type parameter distinct from a concrete sibling argument', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package items
+class Sink {
+    fun accept(value: Int) = 1
+    fun accept(value: Long) = 2
+}
+class Box<T> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }
+fun <Int> generic(sink: Sink, xs: List<Int>) { for (i in xs) sink.accept(i) }
+fun <Int> boxed(sink: Sink, xs: Box<Int>) { for (i in xs) sink.accept(value = i) }
+fun concrete(sink: Sink, xs: List<Int>) { for (i in xs) sink.accept(i) }
+fun <Int> qualified(sink: Sink, xs: List<kotlin.Int>) { for (i in xs) sink.accept(i) }`,
+    },
+    [
+      'Function:Use.kt:concrete#2~Sink,List -> Method:Use.kt:Sink.accept#1~Int',
+      'Function:Use.kt:qualified#2~Sink,List -> Method:Use.kt:Sink.accept#1~Int',
+    ],
+  );
+}, 120_000);
+
 it('uses the collection as an extension receiver and the element only after indexing', async () => {
   await assertCachedCalls(
     {

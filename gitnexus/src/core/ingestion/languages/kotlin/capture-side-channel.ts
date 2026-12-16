@@ -82,7 +82,10 @@ import type { KotlinSpringConfigConsumerFact } from './spring-config-bindings.js
 const ordinaryGetters = new Map<string, ReadonlySet<string>>();
 export type PackageFunctions = Readonly<Record<string, JvmFunctionVisibility>>;
 const packageFunctions = new Map<string, PackageFunctions>();
-export const kotlinLoopReturns = new Map<string, readonly string[]>();
+/** A bare position awaits a linked return type. A pair retains a possible
+ * standard container until imports can rule out a same-named class. */
+export type KotlinLoopReturn = string | readonly [position: string, container: string];
+export const kotlinLoopReturns = new Map<string, readonly KotlinLoopReturn[]>();
 // A null entry means an include could not be assigned a project directory.
 export const kotlinGradleProjects = new Map<string, readonly (string | null)[]>();
 const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
@@ -120,15 +123,15 @@ export interface KotlinCaptureSideChannel {
   readonly packageFact: JvmPackageFact;
   /** Package-visible top-level functions, keyed by the name's position. */
   readonly packageFunctions?: PackageFunctions;
-  /** Loop headers whose iterable return type is known only after imports link. */
-  readonly loopReturns?: readonly string[];
+  /** Loop headers whose element type depends on linked declarations. */
+  readonly loopReturns?: readonly KotlinLoopReturn[];
   /** Known project paths and any unresolved include, preserved on replay. */
   readonly gradleProjects?: readonly (string | null)[];
   /** Literal types by call range. Never retain the source string itself. */
   readonly literalReceivers?: Readonly<Record<string, string>>;
   /** The member sees a non-null receiver through ?. or a local smart cast. */
   readonly safeCalls?: readonly string[];
-  /** Ranges of calls supplying arguments, indexed by outer call range and slot. */
+  /** Inner call ranges or loop:line:column origins, indexed by outer call and slot. */
   readonly argumentCalls?: ArgumentCalls;
   /** Source-order types kept apart from positional evidence until labels bind. */
   readonly namedArgumentTypes?: ArgumentCalls;
@@ -215,7 +218,7 @@ export function setKotlinArgumentCalls(
 
 export function setKotlinWorkspaceFacts(
   file: string,
-  loops?: readonly string[],
+  loops?: readonly KotlinLoopReturn[],
   projects?: readonly (string | null)[],
 ) {
   if (Array.isArray(loops) && loops.length) kotlinLoopReturns.set(file, loops);

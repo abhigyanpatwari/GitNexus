@@ -32,7 +32,7 @@ function typeBinding(scope: ScopeId, name: string, index: IntegerIndex): string 
   const defs = claim.bindings.length
     ? claim.bindings.map(({ def }) => def)
     : visibleAliases(file, name, index.aliases).filter(
-        (def) => def.filePath === file.filePath || !aliasTarget(def, index)?.isPrivate,
+        (def) => def.filePath === file.filePath || aliasTarget(def, index)?.isPrivate === false,
       );
   if (!defs.length) {
     if (claim.status !== 'absent') return '';
@@ -56,7 +56,7 @@ function aliasTarget(def: SymbolDefinition, index: IntegerIndex): IntegerAlias |
     }
     // Function type aliases have visibility but no nominal integer target.
     for (const [position, visibility] of facts?.declarations ?? []) {
-      if (visibility === 'private') entries.set(position, { isPrivate: true });
+      entries.set(position, { isPrivate: visibility === 'private' });
     }
     targets = entries;
     index.targets.set(def.filePath, targets);

@@ -22,6 +22,18 @@ import { KOTLIN_LAMBDA, KOTLIN_UINT_LITERAL } from './argument-types.js';
 import { integerParameterTypes } from './integer-types.js';
 import { kotlinArityCompatibility } from './arity.js';
 
+// Keep the original reference as the key so rename and call resolution
+// see the same site after named arguments have been linked.
+const namedValues = new WeakMap<ReferenceSite, readonly string[]>();
+
+export function setKotlinNamedArgumentTypes(site: ReferenceSite, values: readonly string[]) {
+  namedValues.set(site, values);
+}
+
+export function kotlinNamedArgumentTypes(site: ReferenceSite) {
+  return site.namedArguments?.length ? namedValues.get(site) : undefined;
+}
+
 export const BASIC_TYPES: ReadonlySet<string> = new Set([
   'Byte',
   'Short',
@@ -211,33 +223,47 @@ function varargArrayType(type: string | undefined): string {
   return element !== 'String' && BASIC_TYPES.has(element) ? element + 'Array' : 'Array';
 }
 
-// Arity has already checked labels, omissions and positional order. Project
-// each surviving declaration into source order before comparing conversions.
 function namedParameterView(def: SymbolDefinition, site: ReferenceSite, args: readonly string[]) {
   const names = def.parameterNames;
   const types = integerParameterTypes(def) ?? def.declaredParameterTypes ?? def.parameterTypes;
   if (!names || !types) return { ...def, parameterTypes: [], declaredParameterTypes: undefined };
-  const slots = new Map(names.map((name, index) => [name, types[index]]));
-  // Positional values repeat the vararg element type. A label can skip the
-  // vararg entirely, and an outside lambda always fills the final slot.
-  const vararg = def.variadicParameter;
-  const limit = vararg && !site.namedArguments?.includes(vararg.name) ? vararg.index : args.length;
-  const parameterTypes = args.map((_, i) => types[Math.min(i, limit)] ?? '');
-  if (vararg && !site.spreadArguments?.names?.includes(vararg.name))
-    slots.set(vararg.name, varargArrayType(types[vararg.index]));
-  if (site.hasTrailingLambda) parameterTypes[args.length - 1] = types[names.length - 1] ?? '';
-  site.namedArguments?.forEach((name, index) => {
-    const position = site.namedArgumentPositions?.[index] ?? index;
-    parameterTypes[position] = slots.get(name) ?? '';
-  });
+  const parameterTypes = kotlinCallParameterTypes(site, args, types, names, def.variadicParameter);
   return { ...def, parameterTypes, declaredParameterTypes: undefined };
 }
 
+// Project a constructor or function signature into source argument order.
+export function kotlinCallParameterTypes(
+  site: ReferenceSite,
+  args: readonly string[],
+  types: readonly string[],
+  names: readonly string[],
+  vararg?: { readonly name: string; readonly index: number },
+) {
+  // Positional values repeat the vararg element type. A label can skip the
+  // vararg entirely, and an outside lambda always fills the final slot.
+  const limit = vararg && !site.namedArguments?.includes(vararg.name) ? vararg.index : args.length;
+  const parameterTypes = args.map((_, i) => types[Math.min(i, limit)] ?? '');
+  if (site.hasTrailingLambda) parameterTypes[args.length - 1] = types[names.length - 1] ?? '';
+  if (!site.namedArguments?.length) return parameterTypes;
+  const slots = new Map(names.map((name, index) => [name, types[index]]));
+  if (vararg && !site.spreadArguments?.names?.includes(vararg.name))
+    slots.set(vararg.name, varargArrayType(types[vararg.index]));
+  site.namedArguments.forEach((name, index) => {
+    const position = site.namedArgumentPositions?.[index] ?? index;
+    parameterTypes[position] = slots.get(name) ?? '';
+  });
+  return parameterTypes;
+}
+
+/** The argument has already been paired with a specific parameter. */
+export function kotlinParameterRank(arg: string, param: string) {
+  if (isKotlinLambda(arg) && acceptsLambda(param, arg) === false) return Infinity;
+  return rankKotlinConversion(arg, param);
+}
+
 function conversionRank(trailingLambda: boolean, named?: ReferenceSite): ConversionRankFn {
-  const rank = (arg: string, param: string) => {
-    if (named && isKotlinLambda(arg) && acceptsLambda(param, arg) === false) return Infinity;
-    return rankKotlinConversion(arg, param);
-  };
+  const rank = (arg: string, param: string) =>
+    named ? kotlinParameterRank(arg, param) : rankKotlinConversion(arg, param);
   return Object.assign(rank, {
     ranksDeclaredParameterTypes: true,
     unknownArgumentsAreOpaque: true,

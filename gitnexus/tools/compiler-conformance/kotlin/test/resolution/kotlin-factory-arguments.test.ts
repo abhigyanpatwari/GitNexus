@@ -126,6 +126,93 @@ fun construct() = Sink.consume(Gadget(count = 3))
   );
 }, 120_000);
 
+it('compares each vararg element before choosing a constructor over a wildcard factory', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package app
+class C(vararg xs: String)
+class P(val prefix: String, vararg xs: String, val tail: Int = 1)
+class Q(vararg xs: String, val done: () -> Int)
+class D {
+  constructor(vararg xs: String)
+}`,
+      'Factory.kt': `package factory
+fun C(x: Int) = 1
+fun C(x: String, y: Int) = 2
+fun P(prefix: String, x: String, y: Int) = 3
+fun Q(x: Int, done: () -> Int) = 4
+fun D(x: Int) = 5`,
+      'Build.kt': `package app
+import factory.*
+fun single() = C(1)
+fun many() = C("x", 1)
+fun prefix() = P("a", "b", 2)
+fun callback() = Q(1) { 2 }
+fun secondary() = D(1)
+fun zero() = C()
+fun strings() = C("x", "y")
+fun valid() = P("a", "b", "c")
+fun skip() = P("a", tail = 5)
+fun complete() = Q("a") { 2 }
+fun array(a: Array<String>) = C(*a)`,
+    },
+    [
+      'Function:Build.kt:array#1~Array -> Class:Api.kt:C',
+      'Function:Build.kt:callback#0 -> Function:Factory.kt:Q#2~Int,() -> Int',
+      'Function:Build.kt:complete#0 -> Class:Api.kt:Q',
+      'Function:Build.kt:many#0 -> Function:Factory.kt:C#2~String,Int',
+      'Function:Build.kt:prefix#0 -> Function:Factory.kt:P#3~String,String,Int',
+      'Function:Build.kt:secondary#0 -> Function:Factory.kt:D#1~Int',
+      'Function:Build.kt:single#0 -> Function:Factory.kt:C#1~Int',
+      'Function:Build.kt:skip#0 -> Class:Api.kt:P',
+      'Function:Build.kt:strings#0 -> Class:Api.kt:C',
+      'Function:Build.kt:valid#0 -> Class:Api.kt:P',
+      'Function:Build.kt:zero#0 -> Class:Api.kt:C',
+    ],
+  );
+}, 120_000);
+
+it('keeps a trailing lambda out of a variadic parameter and checks a parenthesized lambda', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package validate
+class A(vararg val names: String)
+class B(vararg val callbacks: () -> Int)
+class Named(val name: String = "a", vararg val tags: String)
+class Implicit(vararg val docs: String, val marker: Boolean = false)
+class Default(val n: Int = 1, val tail: () -> Int)
+class Trailing(vararg val names: String, val result: () -> Int)`,
+      'Factories.kt': `package binder
+fun A(value: () -> Int) = 1
+fun B(value: () -> Int) = 2
+fun Named(vararg tags: Int) = 3
+fun Implicit(a: Int, marker: Boolean) = 4
+fun Default(a: String, tail: () -> Int) = 5
+fun Trailing(x: Int, result: () -> Int) = 6`,
+      'Calls.kt': `package validate
+import binder.*
+fun a() = A { 1 }
+fun b() = B { 2 }
+fun c(values: IntArray) = Named(tags = *values)
+fun d() = Implicit(1, marker = true)
+fun e() = Default { 3 }
+fun f() = Trailing(1) { 2 }
+fun g() = Trailing("a", "b") { 3 }
+fun h() = A({ 1 })`,
+    },
+    [
+      'Function:Calls.kt:a#0 -> Function:Factories.kt:A#1~() -> Int',
+      'Function:Calls.kt:b#0 -> Function:Factories.kt:B#1~() -> Int',
+      'Function:Calls.kt:c#1~IntArray -> Function:Factories.kt:Named~Int',
+      'Function:Calls.kt:d#0 -> Function:Factories.kt:Implicit#2~Int,Boolean',
+      'Function:Calls.kt:e#0 -> Class:Types.kt:Default',
+      'Function:Calls.kt:f#0 -> Function:Factories.kt:Trailing#2~Int,() -> Int',
+      'Function:Calls.kt:g#0 -> Class:Types.kt:Trailing',
+      'Function:Calls.kt:h#0 -> Function:Factories.kt:A#1~() -> Int',
+    ],
+  );
+}, 120_000);
+
 it('uses a named argument to rule out the constructor before typing a factory result', async () => {
   await assertCachedCalls(
     {

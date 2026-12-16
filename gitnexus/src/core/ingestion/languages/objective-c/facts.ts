@@ -10,7 +10,7 @@ import type {
 } from '../../language-provider.js';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 
-export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.11';
+export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.12';
 export const OBJECTIVE_C_GRAMMAR_PACKAGE = 'tree-sitter-objc';
 export const OBJECTIVE_C_GRAMMAR_VERSION = '3.0.2';
 
@@ -832,7 +832,7 @@ function bindingAt(
   bindings: readonly ObjCBinding[],
   name: string,
   sourceIndex: number,
-): ObjCTypeInfo | undefined {
+): ObjCBinding | undefined {
   const matches = bindings.filter(
     (binding) =>
       binding.name === name &&
@@ -845,7 +845,7 @@ function bindingAt(
     const rightScope = right.scopeEndIndex - right.scopeStartIndex;
     return leftScope - rightScope || right.declarationIndex - left.declarationIndex;
   });
-  return matches[0]?.type;
+  return matches[0];
 }
 
 function isReflectionSelector(selector: string, receiverText: string): boolean {
@@ -881,6 +881,7 @@ function classifyReceiver(
 ): {
   kind: ObjCMessageFact['receiverKind'];
   type?: ObjCTypeInfo;
+  declarationIndex?: number;
   memberName?: string;
   memberPath?: readonly string[];
   unresolvedReason?: string;
@@ -908,8 +909,9 @@ function classifyReceiver(
   if (receiver.type === 'identifier') {
     if (method && text === 'self') return { kind: 'self' };
     if (method && text === 'super') return { kind: 'super' };
-    const bound = bindingAt(methodBindings, text, receiver.startIndex);
-    if (bound !== undefined) {
+    const binding = bindingAt(methodBindings, text, receiver.startIndex);
+    if (binding !== undefined) {
+      const bound = binding.type;
       if (bound.kind === 'dynamic' || bound.kind === 'class-object') {
         return {
           kind: 'dynamic',
@@ -917,7 +919,7 @@ function classifyReceiver(
           unresolvedReason: `${bound.raw} receiver is dynamic`,
         };
       }
-      return { kind: 'local', type: bound };
+      return { kind: 'local', type: bound, declarationIndex: binding.declarationIndex };
     }
     if (method) {
       const hostOwner = method.hostClass
@@ -961,6 +963,34 @@ function classifyReceiver(
   };
 }
 
+// C aliases are lexical. A pointer to a record can itself have a typedef,
+// and an inner typedef for an Objective-C pointer can hide that name.
+function recordAliases(root: SyntaxNode) {
+  const aliases = new Map<string, { start: number; end: number; record: boolean }[]>();
+  const isRecord = (name: string, at: number) =>
+    aliases.get(name)?.find(({ start, end }) => start <= at && at < end)?.record === true;
+  for (const node of root.descendantsOfType('type_definition')) {
+    const type = node.childForFieldName('type');
+    if (!type || node.hasError) continue;
+    const record =
+      type.type === 'struct_specifier' ||
+      type.type === 'union_specifier' ||
+      (type.type === 'type_identifier' && isRecord(type.text, node.startIndex));
+    const end = enclosingCompoundScope(node, root).endIndex;
+    for (const declarator of node.childrenForFieldName('declarator')) {
+      const name =
+        declarator.type === 'pointer_declarator'
+          ? declarator.childForFieldName('declarator')
+          : declarator;
+      if (name?.type !== 'type_identifier') continue;
+      const entries = aliases.get(name.text) ?? [];
+      entries.unshift({ start: name.endIndex, end, record });
+      aliases.set(name.text, entries);
+    }
+  }
+  return isRecord;
+}
+
 function collectMethodMessages(
   methodNode: SyntaxNode,
   method: ObjCMethodFact | ObjCFunctionFact,
@@ -970,7 +1000,11 @@ function collectMethodMessages(
   classNames: ReadonlySet<string>,
   messages: ObjCMessageFact[],
   unresolvedMessages: ObjCUnresolvedMessageFact[],
-  fields: { memberAccesses: ObjCMemberAccessFact[]; cFieldOffsets: number[] },
+  fields: {
+    memberAccesses: ObjCMemberAccessFact[];
+    cFieldOffsets: number[];
+    isRecord: ReturnType<typeof recordAliases>;
+  },
 ): void {
   const owner = 'methodKind' in method ? method : undefined;
   const source = {
@@ -1017,12 +1051,17 @@ function collectMethodMessages(
             classNames,
           )
         : { kind: 'self' as const };
-      if (classified.kind === 'local' && classified.type?.kind === 'unknown') {
-        if (field && cTag.test(classified.type.raw)) {
+      if (field && classified.kind === 'local' && classified.type) {
+        const type = classified.type;
+        const name = type.kind === 'class' ? (type.name ?? type.raw) : type.raw;
+        if (
+          cTag.test(type.raw) ||
+          fields.isRecord(name, classified.declarationIndex ?? field.startIndex)
+        ) {
           fields.cFieldOffsets.push(field.startIndex);
           return;
         }
-        if (!owner) return;
+        if (!owner && type.kind === 'unknown') return;
       }
       fields.memberAccesses.push({
         selector: token.text,
@@ -1094,7 +1133,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
   const unresolvedMessages: ObjCUnresolvedMessageFact[] = [];
   const memberAccesses: ObjCMemberAccessFact[] = [];
   const cFieldOffsets: number[] = [];
-  const fields = { memberAccesses, cFieldOffsets };
+  const fields = { memberAccesses, cFieldOffsets, isRecord: recordAliases(tree.rootNode) };
   const propertyImplementations: ObjCPropertyImplementationFact[] = [];
   const membersByOwner = new Map<string, Map<string, ObjCTypeInfo>>();
   const macroNames = new Set<string>();

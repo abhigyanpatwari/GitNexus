@@ -413,6 +413,7 @@ describe('Kotlin classifier worker facts', () => {
           min: 1,
           names: ['first', 'values'],
           requiredNames: ['first'],
+          parameterTypes: ['String', 'Int'],
           variadic: { index: 1, name: 'values' },
         },
       ],

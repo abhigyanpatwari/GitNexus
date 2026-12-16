@@ -730,6 +730,12 @@ int sample(Coordinate value, struct Coordinate direct, Box *box) {
   return value.x + alias.x + direct.y + local.y + box.x;
 }`;
     const facts = collectObjectiveCFacts(parseSource(source), 'Fields.m');
+    expect(facts.cFieldOffsets).toEqual([
+      source.indexOf('value.x') + 'value.'.length,
+      source.indexOf('alias.x') + 'alias.'.length,
+      source.indexOf('direct.y') + 'direct.'.length,
+      source.indexOf('local.y') + 'local.'.length,
+    ]);
     expect(facts.memberAccesses).toEqual([
       expect.objectContaining({ receiverText: 'box', selector: 'x', accessKind: 'property' }),
     ]);

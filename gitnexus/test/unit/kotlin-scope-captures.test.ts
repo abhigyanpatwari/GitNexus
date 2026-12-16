@@ -371,7 +371,16 @@ interface Ordinary { fun run(): String }
     ]);
   });
 
+  it('retains a private nominal alias and its written target for overload resolution', () => {
+    const file = 'aliases/Hidden.kt';
+    emitKotlinScopeCaptures('package lib\nprivate typealias Int = String\n', file);
+    expect(collectKotlinCaptureSideChannel(file)?.lambdaTypes?.aliases).toEqual([
+      ['2:18', 'private', 'String', 'String'],
+    ]);
+  });
+
   it.each([
+    ['include("app", /* nested */ ":lib:shared")', ['app', 'lib/shared']],
     ['include(":known", *projects)', ['known', null]],
     ['settings.include(rootName)', [null]],
     ['if (flag) include(":feature")', [null]],

@@ -24,13 +24,10 @@ import {
   BASIC_TYPES,
   isKotlinLambda,
   kotlinCallRank,
+  kotlinNamedArgumentTypes,
   kotlinOverloadArguments,
 } from './conversion-rank.js';
-import {
-  kotlinFactoryOrConstructor,
-  kotlinNamedArgumentTypes,
-  kotlinReceiverCall,
-} from './argument-calls.js';
+import { kotlinFactoryOrConstructor, kotlinReceiverCall } from './argument-calls.js';
 import { kotlinArityCompatibility } from './arity.js';
 import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';

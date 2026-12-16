@@ -25,6 +25,7 @@ const INFERRED_LOCAL = Symbol('inferred local');
 type ArgumentType =
   | string
   | { readonly call: string }
+  | { readonly loop: string }
   | { readonly element: string }
   | typeof INFERRED_LOCAL;
 
@@ -68,6 +69,10 @@ export function kotlinArgumentTypes(
     // A call may also initialize a local used here. Keep its original scope
     // and position by referencing the inner call site, never its spelling.
     const sources = (calls[sourceRangeKey(range)] ??= args.map(() => ''));
+    if ('loop' in type) {
+      sources[index] = 'loop:' + type.loop;
+      return inferredVariableType(arg, bindings.get(arg.id));
+    }
     sources[index] = type.call;
     return '';
   });
@@ -345,7 +350,9 @@ function loopVariableType(loop: SyntaxNode, name: string): ArgumentType | undefi
   const variable = loop.namedChildren.find((c) => c?.type === 'variable_declaration');
   if (!variable || variableName(variable) !== name) return undefined;
   const type = typeChild(variable);
-  return type ? variableTypeSpelling(type) : INFERRED_LOCAL;
+  return type
+    ? variableTypeSpelling(type)
+    : { loop: `${loop.startPosition.row + 1}:${loop.startPosition.column}` };
 }
 
 function whenSubjectType(expression: SyntaxNode, name: string): ArgumentType | undefined {

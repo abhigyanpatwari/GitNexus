@@ -39,6 +39,7 @@ import {
   setKotlinOrdinaryGetters,
   setKotlinPackageFunctions,
   setKotlinWorkspaceFacts,
+  type KotlinLoopReturn,
   setKotlinArgumentCalls,
   literalReceiverKey,
   setKotlinLiteralReceivers,
@@ -919,8 +920,12 @@ function gradleProjects(file: string, root: SyntaxNode): (string | null)[] | und
   for (const call of root.descendantsOfType('call_expression')) {
     const callee = call.firstNamedChild;
     if (callee?.text !== 'include' && callee?.lastNamedChild?.text !== '.include') continue;
-    const args = call.lastNamedChild?.firstNamedChild;
-    if (call.parent?.id !== root.id || args?.type !== 'value_arguments') {
+    const suffix = call.lastNamedChild;
+    const args =
+      suffix?.type === 'call_suffix'
+        ? suffix.namedChildren.find((child) => child.type === 'value_arguments')
+        : undefined;
+    if (call.parent?.id !== root.id || !args) {
       projects.add(null);
       continue;
     }
@@ -933,7 +938,7 @@ function gradleProjects(file: string, root: SyntaxNode): (string | null)[] | und
 
 interface KotlinBinderTypes {
   readonly loops: CaptureMatch[];
-  readonly loopReturns: string[];
+  readonly loopReturns: KotlinLoopReturn[];
   readonly lambdas: CaptureMatch[];
   readonly typedLoopVariables: Set<number>;
   readonly argumentTypes: Map<number, string>;
@@ -953,19 +958,22 @@ function synthesizeKotlinLoopBindings(
   const iterable = forNode.namedChildren.find(
     (child) => child.id !== variable.id && child.type !== 'control_structure_body',
   );
-  const elementType = (crossFile: boolean): string | null =>
-    iterable === undefined
-      ? null
-      : inferKotlinIterableElementType(iterable, localTypes, returnTypes, crossFile);
+  const inferred =
+    !explicitType && iterable
+      ? inferKotlinIterableElementType(iterable, localTypes, returnTypes)
+      : null;
   // A callee or custom iterable left for linking is not an element type yet.
-  const knownType = explicitType?.text ?? elementType(false);
-  const rawType = knownType ?? elementType(true);
-  if (rawType === null || rawType.trim() === '') return null;
+  const knownType = explicitType?.text ?? inferred?.element ?? null;
+  const rawType = knownType ?? inferred?.container;
+  if (!rawType?.trim()) return null;
   binders.typedLoopVariables.add(variable.id);
 
   const body = forNode.namedChildren.find((child) => child.type === 'control_structure_body');
   const header = kotlinLoopHeaderCapture(forNode, body);
-  if (knownType === null) binders.loopReturns.push(declarationPosition(header.range));
+  const position = declarationPosition(header.range);
+  if (knownType === null) binders.loopReturns.push(position);
+  else if (inferred?.container && !inferred.container.split('<', 1)[0].includes('.'))
+    binders.loopReturns.push([position, inferred.container]);
   binders.loops.push({
     '@type-binding.annotation': header,
     '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
@@ -2289,12 +2297,13 @@ function inferKotlinIterableElementType(
   iterable: SyntaxNode,
   localTypes: KotlinLocals,
   returnTypes: KotlinReturns,
-  crossFile = true,
-): string | null {
+): { element: string | null; container?: string } | null {
   // Keep the application intact for the linked pass when the element
   // depends on a user class's Iterable declaration.
-  const element = (type: string) =>
-    kotlinContainerElementType(type, 'entries', crossFile ? type : null);
+  const element = (container: string) => ({
+    element: kotlinContainerElementType(container, 'entries', null),
+    container,
+  });
   if (iterable.type === 'simple_identifier') {
     const raw = localTypes.get(iterable.text);
     return raw === undefined ? null : element(raw);
@@ -2307,7 +2316,9 @@ function inferKotlinIterableElementType(
       ?.namedChildren.find((child) => child.type === 'simple_identifier')?.text;
     if (receiver?.type !== 'simple_identifier') return null;
     const raw = localTypes.get(receiver.text);
-    return raw === undefined ? null : kotlinContainerElementType(raw, member ?? 'entries');
+    return raw === undefined
+      ? null
+      : { element: kotlinContainerElementType(raw, member ?? 'entries', null) };
   }
 
   if (iterable.type !== 'call_expression') return null;
@@ -2316,12 +2327,29 @@ function inferKotlinIterableElementType(
   const raw = kotlinCallResult(returnTypes, callee.text, iterable, localTypes);
   if (raw === null) return null;
   if (raw !== undefined) return element(raw);
-  if (!crossFile) return null;
   // Cross-file fallback (#1759): the callee's return type is unknown
   // locally because the function lives in another file. Emit the
   // callee name so import propagation can supply the return annotation.
   // Only this loop variable takes the element of that return type.
-  return callee.text;
+  return { element: null, container: callee.text };
+}
+
+// Qualifying a user type as e.g. example.List never gives it List's
+// iteration contract. Only strip a package that owns the standard type.
+function standardContainerName(name: string): string | undefined {
+  const dot = name.lastIndexOf('.');
+  if (dot < 0) return name;
+  const pkg = name.slice(0, dot);
+  const base = name.slice(dot + 1);
+  if (base === 'Array') return pkg === 'kotlin' ? base : undefined;
+  if (base === 'Sequence') return pkg === 'kotlin.sequences' ? base : undefined;
+  if (pkg === 'java.lang' && base === 'Iterable') return base;
+  if (
+    pkg === 'java.util' &&
+    /^(?:List|ArrayList|Set|Collection|Map|HashMap|LinkedHashMap)$/.test(base)
+  )
+    return base;
+  return pkg === 'kotlin.collections' ? base : undefined;
 }
 
 export function kotlinContainerElementType(
@@ -2333,7 +2361,8 @@ export function kotlinContainerElementType(
   const parsed = parseKotlinGeneric(rawType);
   if (parsed === null) return fallback;
 
-  const base = parsed.base.split('.').pop() ?? parsed.base;
+  const base = standardContainerName(parsed.base);
+  if (!base) return null;
   if (isKotlinMapType(base)) {
     if (member === 'keys') return parsed.args[0] ?? null;
     if (member === 'values') return parsed.args[1] ?? null;

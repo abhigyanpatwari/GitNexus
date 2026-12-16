@@ -27,8 +27,11 @@ import { canonicalName } from './identifiers.js';
 import {
   BASIC_TYPES,
   isKotlinLambda,
+  kotlinCallParameterTypes,
   kotlinCallRank,
+  kotlinNamedArgumentTypes,
   kotlinOverloadArguments,
+  kotlinParameterRank,
 } from './conversion-rank.js';
 import { nonCallableTypes } from './lambda-types.js';
 import { extensionReceiverNode } from './receiver-binding.js';
@@ -76,9 +79,7 @@ function constructorArity(
     );
   return {
     ...(isPrivate && { isPrivate: true }),
-    ...(compareTypes &&
-      params.length &&
-      index < 0 && { parameterTypes: params.map((p) => p.rawType ?? '') }),
+    ...(compareTypes && params.length && { parameterTypes: params.map((p) => p.rawType ?? '') }),
     names: params.length ? parameterNames : [],
     requiredNames: requiredParameterNames,
     ...(variadicName && { variadic: { index, name: variadicName } }),
@@ -300,19 +301,29 @@ function hasScalarArgument(site: ReferenceSite): boolean {
   return type === 'kotlin.Int' || (!!type && BASIC_TYPES.has(type.replace(/\?$/, '')));
 }
 
+function incompatibleConstructorArguments(shape: ConstructorArity, site: ReferenceSite): boolean {
+  const { parameterTypes, names, variadic } = shape;
+  const named = kotlinNamedArgumentTypes(site);
+  const args = site.namedArguments?.length ? named : site.argumentTypes;
+  if (!parameterTypes || !names || !args?.length) return false;
+  const parameters = kotlinCallParameterTypes(site, args, parameterTypes, names, variadic);
+  return args.some(
+    (arg, i) => !!arg && !!parameters[i] && kotlinParameterRank(arg, parameters[i]) === Infinity,
+  );
+}
+
 function excludesConstructorShape(
   shape: ConstructorArity,
   site: ReferenceSite,
   arity: number,
 ): boolean {
   const { min, max, names, variadic } = shape;
+  const lastParameterIndex = (names?.length ?? 0) - 1;
   return (
     !acceptsArgumentNames(names, site.namedArguments) ||
-    (!site.namedArguments?.length &&
-      shape.parameterTypes?.some((type, i) => {
-        const argument = site.argumentTypes?.[i];
-        return !!type && !!argument && kotlinCallRank(site)(argument, type) === Infinity;
-      })) ||
+    // A lambda outside parentheses must fill a non-variadic final slot.
+    (site.hasTrailingLambda && variadic?.index === lastParameterIndex) ||
+    incompatibleConstructorArguments(shape, site) ||
     arity - (site.spreadArguments?.count ?? 0) < min ||
     (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
     (variadic !== undefined &&
@@ -441,10 +452,11 @@ function selectFactory(
 ): UnqualifiedCallResolution {
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
   const eligible = candidates.filter((def) => arity(def) !== 'incompatible');
-  const args = kotlinOverloadArguments(eligible, site);
+  const named = kotlinNamedArgumentTypes(site);
+  const args = kotlinOverloadArguments(eligible, site, named);
   const { candidates: narrowed, unresolved } = narrowOverloads(eligible, site.arity, args, {
     providerArity: arity,
-    conversionRankFn: kotlinCallRank(site),
+    conversionRankFn: kotlinCallRank(site, named !== undefined),
     incompatibleConversionsAreFinal: true,
   });
   // An opaque slot cannot decide an overload. Arity alone may already

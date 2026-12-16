@@ -168,6 +168,30 @@ int total(struct Parcel *raw, Parcel *parcel) {
     ]);
   }, 60000);
 
+  it('excludes fields of record typedefs when renaming a same-named ivar', async () => {
+    const content = `typedef struct Coordinate { int value; } Coordinate;
+typedef Coordinate Location;
+typedef union { int value; } Number;
+typedef struct Coordinate *CoordPtr;
+@interface Parcel { @public int value; }
+@end
+int total(Coordinate raw, Number num, CoordPtr ptr, Parcel *parcel) {
+  Location local = raw;
+  Coordinate *alias = ptr;
+  return raw.value + local.value + num.value + ptr->value + alias->value + parcel->value;
+}
+`;
+    const { root, nodes, symbol } = await fixture(
+      { 'Coordinate.m': content },
+      'objc:ivar:objc:class:Parcel:value',
+    );
+    const preview = await planGraphRename(root, symbol, { new_name: 'count' }, nodes);
+    expect(preview.edits.map((edit) => edit.start).sort((a, b) => a - b)).toEqual([
+      content.indexOf('value;', content.indexOf('@interface')),
+      content.indexOf('parcel->value') + 'parcel->'.length,
+    ]);
+  }, 60000);
+
   it('renames an ivar and its accesses while preserving a local shadow', async () => {
     const content =
       '@interface Worker { int _value; }\n@end\n@implementation Worker\n- (int)read { return _value; }\n- (int)shadow:(int)_value { return _value; }\n- (int)multiple { int first = 1, _value = 2; return _value; }\n- (void)block { void (^block)(int) = ^(int _value) { (void)_value; }; }\n@end\n';

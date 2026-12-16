@@ -1,11 +1,18 @@
-import type { BindingRef, ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  BindingRef,
+  ParsedFile,
+  ReferenceSite,
+  SymbolDefinition,
+  TypeRef,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import { excludesCall, resolveKotlinClassifierFactory } from './classifier-factories.js';
+import { setKotlinNamedArgumentTypes } from './conversion-rank.js';
 import { KOTLIN_INT_REFERENCE, KOTLIN_LOCAL_INT } from './argument-types.js';
 import { extensionReceiver } from './receiver-binding.js';
 import { kotlinIntegerTypes, nullableIntegerType } from './integer-types.js';
@@ -111,11 +118,6 @@ function needsIntegerBinding(type: string): boolean {
 }
 
 const receivers = new WeakMap<ReferenceSite, ReferenceSite>();
-const namedValues = new WeakMap<ReferenceSite, readonly string[]>();
-
-export function kotlinNamedArgumentTypes(site: ReferenceSite) {
-  return site.namedArguments?.length ? namedValues.get(site) : undefined;
-}
 
 // In A.B().f(), B and f share a start position. Index each file once,
 // using the actual B call for argument evidence, including named arguments.
@@ -139,6 +141,42 @@ export function kotlinReceiverCall(site: ReferenceSite): ReferenceSite | undefin
   return receivers.get(site);
 }
 
+// Import propagation refines the loop binding after argument sites have
+// been copied. Update only the new arrays, leaving cached arguments intact.
+type LoopSlot = { types: string[]; index: number };
+const loopSlots = new WeakMap<
+  ScopeResolutionIndexes['bindingAugmentations'],
+  {
+    byOrigin: Map<string, LoopSlot[]>;
+    integers: IntegerType;
+  }
+>();
+
+export function bindKotlinLoopArguments(scopes: ScopeResolutionIndexes) {
+  const pending = loopSlots.get(scopes.bindingAugmentations);
+  // The range pass consumes these slots once. Some loops already had a
+  // fully qualified standard type and need no refinement.
+  loopSlots.delete(scopes.bindingAugmentations);
+  return (file: string, position: string, element?: TypeRef) => {
+    const slots = pending?.byOrigin.get(file + ':loop:' + position);
+    if (!slots) return;
+    const spelling = element?.declaredSpelling ?? element?.rawName ?? '';
+    let type = spelling;
+    // Linking can recover the spelling Int even when the declaration
+    // binds it as a type parameter. Keep such arguments opaque.
+    if (
+      element &&
+      bindsTypeParameter(element.declaredAtScope, spelling.replace(/\?$/, ''), scopes)
+    ) {
+      type = '';
+    } else if (element && (spelling === 'Int' || spelling === 'Int?')) {
+      const name = pending.integers(element.declaredAtScope);
+      type = spelling === 'Int?' ? nullableIntegerType(name) : name;
+    }
+    for (const { types, index } of slots) types[index] = type;
+  };
+}
+
 export function resolveKotlinArgumentCalls(
   files: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
@@ -146,6 +184,7 @@ export function resolveKotlinArgumentCalls(
 ) {
   const replacements = new Map<string, readonly ReferenceSite[]>();
   const integerTypes = kotlinIntegerTypes(files, scopes);
+  const loops = new Map<string, LoopSlot[]>();
   for (const file of files) {
     const data = file.captureSideChannel as KotlinCaptureSideChannel | undefined;
     const sources = data?.argumentCalls;
@@ -176,10 +215,17 @@ export function resolveKotlinArgumentCalls(
         const inner = inputs && calls.get(inputs[index]);
         return inner ? argumentCallType(inner, scopes, integerTypes, implicitCall) : type;
       });
+      inputs?.forEach((source, index) => {
+        if (!source.startsWith('loop:')) return;
+        const key = file.filePath + ':' + source;
+        const slots = loops.get(key) ?? [];
+        slots.push({ types: argumentTypes, index });
+        loops.set(key, slots);
+      });
       if (values) {
         // Rename indexes bindings by the original site. Keep named values
         // separate so positional ranking and the cached snapshot stay intact.
-        namedValues.set(site, argumentTypes);
+        setKotlinNamedArgumentTypes(site, argumentTypes);
         return site;
       }
       return { ...site, argumentTypes };
@@ -187,5 +233,7 @@ export function resolveKotlinArgumentCalls(
     linkReceiverCalls(sites);
     replacements.set(file.filePath, sites);
   }
+  if (loops.size)
+    loopSlots.set(scopes.bindingAugmentations, { byOrigin: loops, integers: integerTypes });
   return replacements;
 }
