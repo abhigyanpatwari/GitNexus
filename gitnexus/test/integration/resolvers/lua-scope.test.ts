@@ -249,6 +249,51 @@ end
     }
   }, 60000);
 
+  it('strips long-bracket delimiters from middleclass class names', () => {
+    const captures = emitLuaScopeCaptures(
+      'local Foo = class([[Foo]])\nlocal Bar = class([==[Bar]==], Foo)\nreturn Bar\n',
+      'long-bracket.lua',
+    );
+    const classNames = captures
+      .filter((match) => match['@declaration.class'] !== undefined)
+      .map((match) => match['@declaration.name']?.text);
+    expect(classNames).toEqual(expect.arrayContaining(['Foo', 'Bar']));
+    expect(classNames.some((name) => name?.includes('['))).toBe(false);
+    expect(collectLuaCaptureSideChannel('long-bracket.lua')?.extendsPairs).toEqual([
+      { child: 'Bar', parent: 'Foo' },
+    ]);
+  });
+
+  it('resolves namespace calls to methods of a returned middleclass class', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-returned-class-member-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'dog.lua': `local Dog = class("Dog")
+function Dog.create()
+  return 1
+end
+return Dog
+`,
+        'main.lua': `local Dog = require("dog")
+function run()
+  return Dog.create()
+end
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      expect(
+        getRelationships(result, 'CALLS').some(
+          (edge) =>
+            edge.source === 'run' &&
+            edge.target === 'create' &&
+            edge.targetFilePath?.endsWith('dog.lua'),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('keeps unpaired RHS requires as wildcard imports', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-extra-require-'));
     try {

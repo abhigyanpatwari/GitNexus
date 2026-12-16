@@ -41,6 +41,10 @@ const LUA_EXTENSIONS = ['.lua', '/init.lua'] as const;
 let _cachedSet: ReadonlySet<string> | null = null;
 let _cachedIndex: SuffixIndex | null = null;
 
+function isLuaMethodNamed(def: SymbolDefinition, method: string): boolean {
+  return def.qualifiedName === method || def.qualifiedName?.endsWith(`.${method}`) === true;
+}
+
 function populateLuaOwners(parsed: ParsedFile): void {
   const channel = parsed.captureSideChannel as LuaCaptureSideChannel | undefined;
   if (channel?.kind === 'lua') {
@@ -53,7 +57,7 @@ function populateLuaOwners(parsed: ParsedFile): void {
       const method = parsed.localDefs.find(
         (def) =>
           def.type === 'Method' &&
-          def.qualifiedName === pair.method &&
+          isLuaMethodNamed(def, pair.method) &&
           // `parsed.localDefs` carries scope definition IDs with the
           // 1-based capture line, while the side-channel row is tree-sitter's
           // 0-based row. Parse the definition ID instead of relying on a
@@ -125,7 +129,7 @@ function resolveLuaExportedModuleMember(
       for (const def of target.localDefs) {
         if (
           def.type === 'Method' &&
-          def.qualifiedName === pair.method &&
+          isLuaMethodNamed(def, pair.method) &&
           definitionIdPosition(def.nodeId, def.filePath)?.line === pair.defRow + 1
         ) {
           pushUnique(def);

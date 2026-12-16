@@ -10,9 +10,12 @@
  * `LanguageProvider.collectCaptureSideChannel` snapshots it per file.
  */
 export interface LuaExtendsPair {
-  /** Child class name (quotes stripped from the `class("Name", ...)` string arg). */
+  /** Child class name (delimiters stripped from the `class("Name", ...)` string arg). */
   readonly child: string;
-  /** Parent class identifier (bare `variable name:` in the 2nd arg). */
+  /**
+   * Parent class reference from the 2nd arg: a bare identifier (`Parent`) or a
+   * dotted module field (`Base.Animal`, stored as `module.field`).
+   */
   readonly parent: string;
 }
 

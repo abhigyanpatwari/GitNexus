@@ -77,6 +77,8 @@ const LUA_CALLABLE_CAPTURE_OPTIONS = {
 } as const;
 
 function stripQuotes(s: string): string {
+  const longBracket = s.match(/^\[(=*)\[([\s\S]*)\]\1\]$/);
+  if (longBracket) return longBracket[2].replace(/^(?:\r\n|\n\r|\n|\r)/, '');
   return s.replace(/^["']|["']$/g, '');
 }
 
@@ -493,12 +495,12 @@ export function emitLuaScopeCaptures(
       if (grouped[tag] === undefined) grouped[tag] = nodeToCapture(tag, c.node);
     }
     if (Object.keys(grouped).length === 0) continue;
-    // middleclass `class("Name", ...)`: strip surrounding quotes from the name
-    // so the Class node is named `BattleSkill`, not `"BattleSkill"`. tree-sitter-lua's
-    // string node has no content child, so .text carries the quotes.
+    // middleclass `class("Name", ...)` / `class([[Name]])`: strip the string
+    // delimiters so the Class node is named `BattleSkill`, not `"BattleSkill"`.
+    // tree-sitter-lua's string node has no content child, so .text carries them.
     const nameCap = grouped['@declaration.name'];
     if (grouped['@declaration.class'] !== undefined && nameCap !== undefined) {
-      const stripped = nameCap.text.replace(/^["']|["']$/g, '');
+      const stripped = stripQuotes(nameCap.text);
       if (stripped !== nameCap.text) {
         grouped['@declaration.name'] = { ...nameCap, text: stripped };
       }
