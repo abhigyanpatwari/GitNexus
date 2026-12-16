@@ -238,3 +238,108 @@ fun namedConstructor() = Sink.accept(Box(count = 1))
     ],
   );
 }, 120_000);
+
+it('imports a classifier and its sibling factories together under the original name and an alias', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package api
+class Packet(val n: Int) {
+   fun read() = 1
+}
+fun Packet(s: String) = 2
+fun Packet(d: Double) = 3
+class Lone(val n: Int)
+fun Lone(s: String) = 4`,
+      'Use.kt': `package client
+import api.Packet
+import api.Lone
+fun build() = Packet(1)
+fun text() = Packet("a")
+fun dbl() = Packet(1.0)
+fun member(p: Packet) = p.read()
+fun lone() = Lone(1)
+fun single() = Lone("a")`,
+      'Alias.kt': `package user
+import api.Packet as P
+fun build() = P(1)
+fun text() = P("a")
+fun dbl() = P(1.0)
+fun member(p: P) = p.read()`,
+    },
+    [
+      'Function:Alias.kt:build#0 -> Class:Api.kt:Packet',
+      'Function:Alias.kt:dbl#0 -> Function:Api.kt:Packet#1~Double',
+      'Function:Alias.kt:member#1~P -> Method:Api.kt:Packet.read#0',
+      'Function:Alias.kt:text#0 -> Function:Api.kt:Packet#1~String',
+      'Function:Use.kt:build#0 -> Class:Api.kt:Packet',
+      'Function:Use.kt:dbl#0 -> Function:Api.kt:Packet#1~Double',
+      'Function:Use.kt:lone#0 -> Class:Api.kt:Lone',
+      'Function:Use.kt:member#1~Packet -> Method:Api.kt:Packet.read#0',
+      'Function:Use.kt:single#0 -> Function:Api.kt:Lone#1~String',
+      'Function:Use.kt:text#0 -> Function:Api.kt:Packet#1~String',
+    ],
+  );
+}, 120_000);
+
+it('uses the constructor or a same-arity imported factory to type nested calls', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package nested
+class Packet(val n: Int)
+fun Packet(s: String): String = s
+fun Packet(x: Double): Double = x
+class Lone(val n: Int)
+fun Lone(s: String): String = s
+class Sink {
+    fun accept(x: Packet) = 1
+    fun accept(x: String) = 2
+    fun accept(x: Double) = 3
+    fun accept(x: Lone) = 4
+}`,
+      'Use.kt': `package source
+import nested.Packet
+import nested.Lone
+import nested.Sink
+fun packet(s: Sink) = s.accept(Packet(1))
+fun lone(s: Sink) = s.accept(Lone(1))
+fun string(s: Sink) = s.accept(Lone("x"))`,
+    },
+    [
+      'Function:Use.kt:lone#1~Sink -> Class:Api.kt:Lone',
+      'Function:Use.kt:lone#1~Sink -> Method:Api.kt:Sink.accept#1~Lone',
+      'Function:Use.kt:packet#1~Sink -> Class:Api.kt:Packet',
+      'Function:Use.kt:packet#1~Sink -> Method:Api.kt:Sink.accept#1~Packet',
+      'Function:Use.kt:string#1~Sink -> Function:Api.kt:Lone#1~String',
+      'Function:Use.kt:string#1~Sink -> Method:Api.kt:Sink.accept#1~String',
+    ],
+  );
+}, 120_000);
+
+it('imports both the interface and overloaded factories with and without an alias', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package iface
+interface Node { fun read(): Int }
+fun Node(s: String) = 1
+fun Node(x: Int) = 2`,
+      'Use.kt': `package from
+import iface.Node
+fun use(n: Node) = n.read()
+fun build() = Node(1)
+fun make() = Node("a")`,
+      'Alias.kt': `package afrom
+import iface.Node as N
+fun use(n: N) = n.read()
+fun build() = N(1)
+fun make() = N("a")`,
+    },
+    [
+      'Function:Alias.kt:build#0 -> Function:Api.kt:Node#1~Int',
+      'Function:Alias.kt:make#0 -> Function:Api.kt:Node#1~String',
+      'Function:Alias.kt:use#1~N -> Method:Api.kt:Node.read#0',
+      'Function:Use.kt:build#0 -> Function:Api.kt:Node#1~Int',
+      'Function:Use.kt:make#0 -> Function:Api.kt:Node#1~String',
+      'Function:Use.kt:use#1~Node -> Method:Api.kt:Node.read#0',
+    ],
+  );
+}, 120_000);

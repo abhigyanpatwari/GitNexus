@@ -83,7 +83,7 @@ export function kotlinNullableTypePattern(type: string): RegExp | undefined {
 // Replace whole, unqualified parameters once, preserving their nullability.
 export function kotlinIterableElement(
   formal: string,
-  parameters: readonly { name: string }[],
+  parameters: readonly { name: string; bound?: string }[],
   supplied: readonly string[] | undefined,
 ) {
   const type = kotlinNominalType(formal);
@@ -98,6 +98,12 @@ export function kotlinIterableElement(
     if (!value) {
       missing = true;
       return name;
+    }
+    // Only a projection that becomes the entire element needs its
+    // upper bound. Resolve the bound where the iterable is declared.
+    if (value === '*' && name === type) {
+      const bound = parameters[slot].bound ?? 'Any?';
+      return name.endsWith('?') && !bound.endsWith('?') ? bound + '?' : bound;
     }
     substituted.add(key);
     return name.endsWith('?') && !value.endsWith('?') && value !== '*' ? value + '?' : value;

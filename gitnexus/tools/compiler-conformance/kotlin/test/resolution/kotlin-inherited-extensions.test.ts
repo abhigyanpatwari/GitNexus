@@ -814,3 +814,159 @@ fun Item.presentItem() = text()
     ],
   );
 }, 120_000);
+
+it('reads star-projected loop elements at their upper bound and keeps nested stars', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package stars
+class Box<T> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }
+class Maybe<T> : Iterable<T?> { override fun iterator(): Iterator<T?> = TODO() }
+class Nested<T> : Iterable<List<T>> { override fun iterator(): Iterator<List<T>> = TODO() }
+class Mark { fun run() = 1 }
+class Bound<T : Mark> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }
+fun Any?.read() = 1
+fun Any.bad() = 2
+fun List<*>.deep() = 3
+fun pick(x: Any?) = 1
+fun pick(x: String) = 2`,
+      'Use.kt': `package stars
+fun standard(xs: Iterable<*>) { for (v in xs) { v.read(); pick(v) } }
+fun custom(xs: Box<*>) { for (v in xs) { v.read(); pick(v) } }
+fun nullable(xs: Maybe<*>) { for (v in xs) { v.read(); pick(v) } }
+fun nested(xs: Nested<*>) { for (v in xs) v.deep() }
+fun bound(xs: Bound<*>) { for (v in xs) { v.run(); v.bad() } }
+fun invalid(xs: Box<*>) { for (v in xs) v.bad() }
+fun incorrect(xs: Iterable<*>) { for (v in xs) v.bad() }`,
+    },
+    [
+      'Function:Use.kt:bound#1~Bound -> Function:Types.kt:bad#0~receiver:Any',
+      'Function:Use.kt:bound#1~Bound -> Method:Types.kt:Mark.run#0',
+      'Function:Use.kt:custom#1~Box -> Function:Types.kt:pick#1~Any',
+      'Function:Use.kt:custom#1~Box -> Function:Types.kt:read#0~receiver:Any?',
+      'Function:Use.kt:nested#1~Nested -> Function:Types.kt:deep#0~receiver:List<*>',
+      'Function:Use.kt:nullable#1~Maybe -> Function:Types.kt:pick#1~Any',
+      'Function:Use.kt:nullable#1~Maybe -> Function:Types.kt:read#0~receiver:Any?',
+      'Function:Use.kt:standard#1~Iterable -> Function:Types.kt:pick#1~Any',
+      'Function:Use.kt:standard#1~Iterable -> Function:Types.kt:read#0~receiver:Any?',
+    ],
+  );
+}, 120_000);
+
+it('separates inherited member extensions from regular overloads and inaccessible methods', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package dispatch
+class Piece
+fun Piece.inspect() = 1
+open class Base {
+    fun Piece.show() = 2
+    private fun Piece.secret() = 0
+    fun hidden(p: Piece) = p.secret()
+    fun Piece.inspect() = 3
+    fun Piece.retell() = show()
+    fun inside(p: Piece) = p.show()
+    fun near(p: Piece) = p.inspect()
+    fun invalid() = show()
+    fun wrong(p: String) = p.show()
+    fun show(n: Int) = n
+    fun plain() = show(3)
+}
+class Child : Base() {
+    fun inherited(p: Piece) = p.show()
+    fun rejected(p: Piece) = p.secret()
+    fun String.show() = 5
+    fun more(s: String) = s.show()
+    fun shadow(p: Piece) = p.inspect()
+    fun ordinary() = show(1)
+}
+fun leak(p: Piece) = p.show()
+fun leakBase(b: Base) = b.show()
+fun leakChild(c: Child) = c.show()
+fun outside(p: Piece) = p.inspect()
+fun plain(b: Base) = b.show(3)
+fun plainChild(c: Child) = c.show(3)`,
+    },
+    [
+      'Function:Use.kt:outside#1~Piece -> Function:Use.kt:inspect#0~receiver:Piece',
+      'Function:Use.kt:plain#1~Base -> Method:Use.kt:Base.show#1',
+      'Function:Use.kt:plainChild#1~Child -> Method:Use.kt:Base.show#1',
+      'Method:Use.kt:Base.hidden#1 -> Method:Use.kt:Base.secret#0~receiver:Piece',
+      'Method:Use.kt:Base.inside#1 -> Method:Use.kt:Base.show#0~receiver:Piece',
+      'Method:Use.kt:Base.near#1 -> Method:Use.kt:Base.inspect#0~receiver:Piece',
+      'Method:Use.kt:Base.plain#0 -> Method:Use.kt:Base.show#1',
+      'Method:Use.kt:Base.retell#0~receiver:Piece -> Method:Use.kt:Base.show#0~receiver:Piece',
+      'Method:Use.kt:Child.inherited#1 -> Method:Use.kt:Base.show#0~receiver:Piece',
+      'Method:Use.kt:Child.more#1 -> Method:Use.kt:Child.show#0~receiver:String',
+      'Method:Use.kt:Child.ordinary#0 -> Method:Use.kt:Base.show#1',
+      'Method:Use.kt:Child.shadow#1 -> Method:Use.kt:Base.inspect#0~receiver:Piece',
+    ],
+  );
+}, 120_000);
+
+it('rejects a lone member extension without both receivers', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package solo
+class Card
+class Host {
+    fun Card.render() = 1
+    fun good(c: Card) = c.render()
+    fun invalid() = render()
+}
+fun outside(c: Card) = c.render()
+fun leak(h: Host) = h.render()
+fun Card.invalid() = render()
+fun free() = render()`,
+    },
+    ['Method:Use.kt:Host.good#1 -> Method:Use.kt:Host.render#0~receiver:Card'],
+  );
+}, 120_000);
+
+it('selects an override and retains its inherited extension overload', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package over
+class Part
+open class Parent {
+    open fun Part.paint() = 1
+    fun Part.paint(n: Int) = n
+}
+class Sub : Parent() {
+    override fun Part.paint() = 2
+    fun run(p: Part) = p.paint()
+    fun specific(p: Part) = p.paint(1)
+}
+fun Part.paint() = 3
+fun outside(p: Part) = p.paint()`,
+    },
+    [
+      'Function:Use.kt:outside#1~Part -> Function:Use.kt:paint#0~receiver:Part',
+      'Method:Use.kt:Sub.run#1 -> Method:Use.kt:Sub.paint#0~receiver:Part',
+      'Method:Use.kt:Sub.specific#1 -> Method:Use.kt:Parent.paint#1~Int~receiver:Part',
+    ],
+  );
+}, 120_000);
+
+it('checks local extensions before member and package extensions', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package priority
+class Part
+class Context {
+    fun Part.draw() = 1
+    fun check(p: Part): Int {
+        fun Part.draw() = 2
+        return p.draw()
+    }
+    fun alone(p: Part) = p.draw()
+}
+class Other {
+    fun rejected(p: Part) = p.draw()
+}`,
+    },
+    [
+      'Method:Use.kt:Context.alone#1 -> Method:Use.kt:Context.draw#0~receiver:Part',
+      'Method:Use.kt:Context.check#1 -> Method:Use.kt:Context.check.draw@5:8#0~receiver:Part',
+    ],
+  );
+}, 120_000);

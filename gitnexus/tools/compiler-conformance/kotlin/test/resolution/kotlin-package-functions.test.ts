@@ -642,3 +642,59 @@ for (const limit of ['1', '2', '3', '0']) {
     });
   });
 }
+
+it('selects a member extension only inside its dispatch receiver on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package member
+class Card
+class Host {
+    fun Card.render() = 1
+    fun String.render() = 2
+    fun direct(c: Card) = c.render()
+    fun builtIn(s: String) = s.render()
+    fun Card.inner() = render()
+    fun own() = 3
+    fun normal() = own()
+    fun invalid() = render()
+}
+fun outside(c: Card) = c.render()
+fun fake(h: Host) = h.render()
+fun valid(h: Host) = h.own()`,
+    },
+    [
+      'Function:Use.kt:valid#1~Host -> Method:Use.kt:Host.own#0',
+      'Method:Use.kt:Host.builtIn#1 -> Method:Use.kt:Host.render#0~receiver:String',
+      'Method:Use.kt:Host.direct#1 -> Method:Use.kt:Host.render#0~receiver:Card',
+      'Method:Use.kt:Host.inner#0~receiver:Card -> Method:Use.kt:Host.render#0~receiver:Card',
+      'Method:Use.kt:Host.normal#0 -> Method:Use.kt:Host.own#0',
+    ],
+  );
+}, 120_000);
+
+it('keeps nullable and where bounds on projected elements and reads projected map views', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package starbound
+open class Mark { fun run() = 1 }
+class Bound<T : Mark> : Iterable<T?> { override fun iterator(): Iterator<T?> = TODO() }
+class Constrained<T> : Iterable<T> where T : Mark { override fun iterator(): Iterator<T> = TODO() }
+fun Any?.read() = 1
+fun Any.bad() = 2
+fun Mark?.special() = 3
+fun bound(xs: Bound<*>) { for (v in xs) { v?.run(); v.special() } }
+fun constrained(xs: Constrained<*>) { for (v in xs) { v.run(); v.special() } }
+fun keys(xs: Map<*, *>) { for (v in xs.keys) v.read() }
+fun vals(xs: Map<*, *>) { for (v in xs.values) v.read() }
+fun invalid(xs: Bound<*>) { for (v in xs) v.bad() }`,
+    },
+    [
+      'Function:Use.kt:bound#1~Bound -> Function:Use.kt:special#0~receiver:Mark?',
+      'Function:Use.kt:bound#1~Bound -> Method:Use.kt:Mark.run#0',
+      'Function:Use.kt:constrained#1~Constrained -> Function:Use.kt:special#0~receiver:Mark?',
+      'Function:Use.kt:constrained#1~Constrained -> Method:Use.kt:Mark.run#0',
+      'Function:Use.kt:keys#1~Map -> Function:Use.kt:read#0~receiver:Any?',
+      'Function:Use.kt:vals#1~Map -> Function:Use.kt:read#0~receiver:Any?',
+    ],
+  );
+}, 120_000);

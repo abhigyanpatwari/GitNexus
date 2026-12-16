@@ -31,7 +31,11 @@ import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-me
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
 import { KOTLIN_QUALIFIED_CALLEE_TAG, normalizeKotlinType } from './interpret.js';
-import { synthesizeKotlinReceiverBinding } from './receiver-binding.js';
+import {
+  extensionReceiverNode,
+  synthesizeKotlinReceiverBinding,
+  type KotlinMemberExtensions,
+} from './receiver-binding.js';
 import { getKotlinParser, getKotlinScopeQuery } from './query.js';
 import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
@@ -197,6 +201,7 @@ export function emitKotlinScopeCaptures(
   const packageFunctions: Record<string, JvmFunctionVisibility> = {};
   const literalReceivers: Record<string, string> = {};
   const safeCalls: string[] = [];
+  const memberExtensions: KotlinMemberExtensions = {};
   const argumentCalls: Record<string, string[]> = {};
   const namedArgumentTypes: Record<string, string[]> = {};
   const springMemberCallNodeIds = new Set<number>();
@@ -262,6 +267,7 @@ export function emitKotlinScopeCaptures(
     const declaration =
       groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'];
     if (declaration !== undefined) {
+      captureExtensionConstraints(grouped, declaration);
       const type = kotlinClassIdentity.resolveContainerTypeOwner(declaration, filePath);
       if (type) {
         grouped['@declaration.qualified_name'] = syntheticCapture(
@@ -546,6 +552,9 @@ export function emitKotlinScopeCaptures(
       if (fnNode !== null) {
         captureExtensionConstraints(grouped, fnNode);
         const name = groupedNodes['@declaration.name'];
+        if (name && fnNode.parent?.type === 'class_body' && extensionReceiverNode(fnNode))
+          memberExtensions[declarationPosition(grouped['@declaration.name'].range)] =
+            declarationVisibility(fnNode);
         if (fnNode.parent?.type === 'source_file' && name) {
           const visibility = packageFunctionVisibility(fnNode);
           if (visibility) {
@@ -659,6 +668,7 @@ export function emitKotlinScopeCaptures(
     filePath,
     binderTypes.loopReturns,
     gradleProjects(filePath, tree.rootNode),
+    memberExtensions,
   );
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
@@ -696,11 +706,11 @@ function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
   );
 }
 
-// Extension receivers need both inline bounds and bounds written after
-// the parameter list. Project the latter onto the same type parameter.
+// Extension receivers and projected iterable elements need both inline
+// bounds and bounds written in a where clause.
 function captureExtensionConstraints(grouped: Record<string, Capture>, fn: SyntaxNode) {
   const header = grouped['@declaration.type-parameters'];
-  if (!header || !fn.childForFieldName('receiver')) return;
+  if (!header || (fn.type === 'function_declaration' && !fn.childForFieldName('receiver'))) return;
   const where = fn.namedChildren.find((part) => part.type === 'type_constraints');
   if (!where) return;
   const parameters = parseTypeParameterList(header.text);
@@ -2364,16 +2374,22 @@ export function kotlinContainerElementType(
   const base = standardContainerName(parsed.base);
   if (!base) return null;
   if (isKotlinMapType(base)) {
-    if (member === 'keys') return parsed.args[0] ?? null;
-    if (member === 'values') return parsed.args[1] ?? null;
+    if (member === 'keys') return projectedElement(parsed.args[0]);
+    if (member === 'values') return projectedElement(parsed.args[1]);
     // A map iterates the same entries as map.entries. Only map.values
     // and indexing select the value on its own.
     if (member !== 'entries' || parsed.args.length !== 2) return null;
     const entry = base === 'Map' ? 'Map.Entry' : 'MutableMap.MutableEntry';
     return `${entry}<${parsed.args.join(', ')}>`;
   }
-  if (isKotlinIterableType(base)) return parsed.args[0] ?? null;
+  if (isKotlinIterableType(base)) return projectedElement(parsed.args[0]);
   return fallback;
+}
+
+// Reading a projected standard collection yields its upper bound.
+// A star nested in a Map.Entry or another application stays a projection.
+function projectedElement(type: string | undefined) {
+  return type === '*' ? 'Any?' : (type ?? null);
 }
 
 function parseKotlinGeneric(text: string): { base: string; args: string[] } | null {

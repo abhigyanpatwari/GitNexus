@@ -7,6 +7,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeKotlinType } from './interpret.js';
+import { declarationPosition, type declarationVisibility } from './package-facts.js';
 
 const TYPE_DECL_NODE_TYPES = new Set([
   'class_declaration',
@@ -14,8 +15,27 @@ const TYPE_DECL_NODE_TYPES = new Set([
   'companion_object',
 ]);
 
+// Every ordinary method also has a synthetic 'this'. Only a receiver
+// written on the declaration makes it an extension of a second type.
+export type KotlinMemberExtensions = Record<string, ReturnType<typeof declarationVisibility>>;
+export const kotlinMemberExtensions = new Map<string, KotlinMemberExtensions>();
+
+export function setKotlinMemberExtensions(file: string, entries?: KotlinMemberExtensions) {
+  if (entries && Object.keys(entries).length) kotlinMemberExtensions.set(file, entries);
+  else kotlinMemberExtensions.delete(file);
+}
+
+export function memberExtensionVisibility(def: SymbolDefinition) {
+  if (def.type === 'Method' && def.nameRange)
+    return kotlinMemberExtensions.get(def.filePath)?.[declarationPosition(def.nameRange)];
+}
+
+export function isKotlinMemberExtension(def: SymbolDefinition): boolean {
+  return memberExtensionVisibility(def) !== undefined;
+}
+
 export function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
-  if (def.type !== 'Function' || !def.declarationRange) return;
+  if (!def.declarationRange || (def.type !== 'Function' && !isKotlinMemberExtension(def))) return;
   const id = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind: 'Function' });
   return scopes.scopeTree.getScope(id)?.typeBindings.get('this');
 }

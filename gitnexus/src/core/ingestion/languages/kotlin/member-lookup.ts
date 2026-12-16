@@ -16,6 +16,7 @@ import {
   findAllCallableBindingsInScope,
   findClassBindingInScope,
   findReceiverTypeBinding,
+  isClassLike,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -32,7 +33,13 @@ import { kotlinArityCompatibility } from './arity.js';
 import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
-import { extensionReceiver } from './receiver-binding.js';
+import {
+  extensionReceiver,
+  isKotlinMemberExtension,
+  kotlinMemberExtensions,
+  memberExtensionVisibility,
+} from './receiver-binding.js';
+import { isJvmSourceVisible } from '../jvm/source-visibility.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
@@ -93,7 +100,49 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
     // The member tier already ran. A class member that does not accept
     // these arguments cannot hide an applicable package extension.
     skipEnclosingClasses: true,
-  });
+  }).filter((def) => def.type === 'Function');
+}
+
+function inheritedExtensions(
+  owner: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+) {
+  const inherited: SymbolDefinition[] = [];
+  for (const id of scopes.methodDispatch.mroFor(owner.nodeId)) {
+    const parent = scopes.defs.get(id);
+    if (!parent?.declarationRange || !kotlinMemberExtensions.has(parent.filePath)) continue;
+    const key = makeScopeId({
+      filePath: parent.filePath,
+      range: parent.declarationRange,
+      kind: 'Class',
+    });
+    for (const { def } of scopes.scopeTree.getScope(key)?.bindings.get(name) ?? []) {
+      const visibility = memberExtensionVisibility(def);
+      if (!visibility || visibility === 'private') continue;
+      const access = visibility === 'protected' ? 'public' : visibility;
+      if (isJvmSourceVisible(owner.filePath, def.filePath, access)) inherited.push(def);
+    }
+  }
+  return inherited;
+}
+
+// A member extension needs two receivers. The dispatch receiver must
+// be in scope even when the extension receiver is written explicitly.
+function memberExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  if (!kotlinMemberExtensions.size) return [];
+  const tree = scopes.scopeTree;
+  for (let scope = tree.getScope(site.inScope); scope; scope = tree.getParent(scope.id)) {
+    if (scope.kind !== 'Class') continue;
+    const local =
+      scope.bindings
+        .get(name)
+        ?.map(({ def }) => def)
+        .filter(isKotlinMemberExtension) ?? [];
+    const owner = scope.ownedDefs.find((def) => isClassLike(def.type));
+    return owner ? local.concat(inheritedExtensions(owner, name, scopes)) : local;
+  }
+  return [];
 }
 
 // Standard library classes rarely have source declarations. Their generic
@@ -363,8 +412,34 @@ function selectApplicableExtension(
   const tied = new Set(best.candidateIds);
   const concrete = overloads.filter((def) => tied.has(def.nodeId) && !def.typeParameters?.length);
   if (concrete.length === 1) return { kind: 'resolved', definition: concrete[0] };
-  const specific = mostSpecificCollection(concrete, scopes);
+  const specific =
+    overridingExtension(concrete, scopes) ?? mostSpecificCollection(concrete, scopes);
   return specific ? { kind: 'resolved', definition: specific } : best;
+}
+
+// Among tied extensions of the same receiver type keep a derived
+// implementation only when the parameter lists agree. Different overloads
+// remain available, including overloads inherited from the same parent.
+function overridingExtension(candidates: SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const [first, ...others] = candidates;
+  if (!first?.ownerId || !others.length) return;
+  const ancestors = scopes.methodDispatch.mroFor(first.ownerId);
+  const receiver = extensionReceiver(first, scopes);
+  const parameters = first.declaredParameterTypes ?? first.parameterTypes ?? [];
+  if (parameters.length !== first.parameterCount) return;
+  for (const other of others) {
+    if (!other.ownerId || !ancestors.includes(other.ownerId)) return;
+    const base = extensionReceiver(other, scopes);
+    if (
+      receiver?.declaredSpelling !== base?.declaredSpelling ||
+      receiver?.rawName !== base?.rawName
+    )
+      return;
+    const types = other.declaredParameterTypes ?? other.parameterTypes ?? [];
+    if (other.parameterCount !== first.parameterCount || parameters.some((p, i) => p !== types[i]))
+      return;
+  }
+  return first;
 }
 
 // A unique receiver narrower than all other tied collections is the
@@ -458,6 +533,22 @@ function selectInheritedExtension(
   };
 }
 
+function extensionTiers(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
+  const functions = visibleExtensions(site, name, scopes);
+  const members = memberExtensions(site, name, scopes);
+  if (!members.length) return [functions];
+  if (!functions.length) return [members];
+  // A local extension takes precedence over an implicit dispatch receiver.
+  // A package extension comes after it.
+  const claim = lookupNameClaim(site.inScope, name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+    skipEnclosingClasses: true,
+  });
+  return claim.scope && claim.scope.kind !== 'Module' ? [functions, members] : [members, functions];
+}
+
 function selectExtension(
   target: ExtensionTarget,
   name: string,
@@ -468,9 +559,12 @@ function selectExtension(
 ) {
   const applicable = (def: SymbolDefinition) =>
     !exclude?.(def) && (!nullableOnly || acceptsNullReceiver(def, scopes));
-  const local = visibleExtensions(site, name, scopes).filter(applicable);
-  const first = chooseExtension(target, local, site, scopes);
-  if (first && first.kind !== 'inapplicable') return first;
+  let first: ReceiverMemberResolution | undefined;
+  for (const tier of extensionTiers(site, name, scopes)) {
+    const result = chooseExtension(target, tier.filter(applicable), site, scopes);
+    if (result && result.kind !== 'inapplicable') return result;
+    first ??= result;
+  }
   const stars = importedExtensions(site, name, scopes);
   if (!stars) return first;
   const named: SymbolDefinition[] = [];
@@ -533,6 +627,26 @@ export const resolveKotlinExternalMember: NonNullable<
   return result?.kind === 'resolved' ? result.definition : undefined;
 };
 
+function selectOrdinaryMember(
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  inherited: boolean,
+  excludedExtensions: boolean,
+): ReceiverMemberResolution | undefined {
+  const result = select(methods, site);
+  // Shared dispatch would consider the member extensions again.
+  if (excludedExtensions || result.kind === 'inapplicable') return result;
+  if (inherited) return;
+  // An implicit extension receiver has no lexical class to dispatch
+  // through. Named arguments and lambdas also depend on this overload set.
+  const explicit = site.explicitReceiver || site.receiverChain;
+  const contextual =
+    methods.length > 1 &&
+    result.kind === 'resolved' &&
+    (kotlinNamedArgumentTypes(site) !== undefined || site.argumentTypes?.some(isKotlinLambda));
+  return explicit && !contextual ? undefined : result;
+}
+
 // Applicable members win over extensions. Resolve the declared receiver
 // in its own scope to distinguish unrelated classes with the same spelling.
 export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
@@ -548,41 +662,31 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
   // Only a plain dot on a nullable value restricts lookup to nullable extensions.
   if (requiresSafeCall(site, scopes))
     return selectExtension(owner, name, site, scopes, true, exclude);
-  const owned = model.methods.lookupAllByOwner(owner.nodeId, name);
-  const methods = exclude ? owned.filter((method) => !exclude(method)) : owned;
   let rejection: ReceiverMemberResolution | undefined;
-  if (methods.length) {
-    const result = select(methods, site);
-    if (result.kind !== 'inapplicable') {
-      // An implicit extension receiver has no lexical class to dispatch
-      // through. A lambda's expected type and the slots for named arguments
-      // are local to this overload set, so retain that choice here.
-      const explicit = site.explicitReceiver || site.receiverChain;
-      const contextual =
-        methods.length > 1 &&
-        result.kind === 'resolved' &&
-        (kotlinNamedArgumentTypes(site) !== undefined || site.argumentTypes?.some(isKotlinLambda));
-      return explicit && !contextual ? undefined : result;
-    }
-    rejection = result;
-  } else if (owned.length) {
-    return;
-  }
-  if (model.fields.lookupAllByOwner(owner.nodeId, name).length) return;
-  // Leave applicable and uncertain inherited calls to normal dispatch.
-  // A proven mismatch, like a mismatch on the receiver, permits an extension.
-  const inherited = scopes.methodDispatch.mroFor(owner.nodeId).some((id) => {
-    if (id === owner.nodeId) return false;
-    if (model.fields.lookupAllByOwner(id, name).length) return true;
-    const members = model.methods.lookupAllByOwner(id, name);
-    const candidates = exclude ? members.filter((method) => !exclude(method)) : members;
-    if (!candidates.length) return false;
-    const result = select(candidates, site);
-    if (result.kind !== 'inapplicable') return true;
-    rejection ??= result;
+  // Dispatching directly on Host cannot call Host's Card.render().
+  // Exclude those declarations from ordinary and inherited method lookup.
+  const extensions: string[] = [];
+  const ordinary = (method: SymbolDefinition) => {
+    if (!isKotlinMemberExtension(method)) return !exclude?.(method);
+    extensions.push(method.nodeId);
     return false;
-  });
-  if (inherited) return;
+  };
+  const ancestors = scopes.methodDispatch.mroFor(owner.nodeId);
+  for (const id of [owner.nodeId, ...ancestors]) {
+    const inherited = id !== owner.nodeId;
+    const field = model.fields.lookupAllByOwner(id, name).length;
+    if (inherited && field) return;
+    const members = model.methods.lookupAllByOwner(id, name);
+    const candidates = members.filter(ordinary);
+    if (candidates.length) {
+      const result = selectOrdinaryMember(candidates, site, inherited, extensions.length > 0);
+      if (result?.kind !== 'inapplicable') return result;
+      rejection ??= result;
+    }
+    const excluded = !inherited && members.length && !candidates.length && !extensions.length;
+    if (field || excluded) return;
+  }
+  if (extensions.length) rejection ??= { kind: 'inapplicable', candidateIds: extensions };
   return selectExtension(owner, name, site, scopes, false, exclude) ?? rejection;
 };
 
@@ -645,6 +749,7 @@ export function resolveKotlinExtensionCall(
     // Leave ordinary implicit class calls to the shared dispatch path.
     if (
       !importedExtensions(site, site.name, scopes) &&
+      !memberExtensions(site, site.name, scopes).length &&
       !visibleExtensions(site, site.name, scopes).some((def) => extensionReceiver(def, scopes))
     )
       return;
@@ -741,7 +846,7 @@ function selectKotlinBinding(
     if (isFreeWildcard(ref, scopes)) continue;
     const { def } = ref;
     if (def.type === 'Function') functions.push(def);
-    else if (def.type === 'Class')
+    else if (isClassLike(def.type))
       constructorPossible ||= !file || !excludesCall(def, site, file, scopes);
     else return;
   }

@@ -446,7 +446,7 @@ export function kotlinNestedResult(
   });
 }
 
-function selectFactory(
+export function selectFactory(
   candidates: readonly SymbolDefinition[],
   site: ReferenceSite,
 ): UnqualifiedCallResolution {

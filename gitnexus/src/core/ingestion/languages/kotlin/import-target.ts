@@ -7,6 +7,7 @@
 import type { ParsedFile, ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { perFileSet } from '../../utils/per-file-set.js';
+import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import {
   buildKotlinPackageIndex,
@@ -52,14 +53,12 @@ export const kotlinImportedOverloads: NonNullable<ScopeResolver['namedItems']> =
     .get(targetFile)
     ?.get(source.importedName);
   if (!refs) return undefined;
-  const functions = refs.filter(
-    ({ origin, def }) =>
-      origin === 'local' && def.filePath === targetFile && def.type === 'Function',
-  );
-  // A single top-level function can share its name with an earlier class member.
-  // Keep mixed declarations (e.g. a class and a factory) on the default path.
-  if (functions.length === 1 && refs.length !== 1) return undefined;
-  return functions.length ? functions.map(({ def }) => def) : undefined;
+  // Import the classifier alongside every factory. Selecting only the
+  // functions loses construction and the type of an aliased receiver.
+  const local = refs.filter(({ origin, def }) => origin === 'local' && def.filePath === targetFile);
+  if (!local.some(({ def }) => def.type === 'Function')) return;
+  if (local.some(({ def }) => def.type !== 'Function' && !isClassLike(def.type))) return;
+  return local.map(({ def }) => def);
 };
 
 export function resolveKotlinImportTarget(

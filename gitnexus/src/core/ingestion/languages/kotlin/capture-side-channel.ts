@@ -52,6 +52,11 @@ import {
 } from './index-operators.js';
 import type { ParsedFile, Range, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
+  kotlinMemberExtensions,
+  setKotlinMemberExtensions,
+  type KotlinMemberExtensions,
+} from './receiver-binding.js';
+import {
   createClassAnnotationFactStore,
   type ClassAnnotationFact,
 } from '../../frameworks/spring/bean-candidates.js';
@@ -131,6 +136,8 @@ export interface KotlinCaptureSideChannel {
   readonly literalReceivers?: Readonly<Record<string, string>>;
   /** The member sees a non-null receiver through ?. or a local smart cast. */
   readonly safeCalls?: readonly string[];
+  /** Visibility by name position for methods with a declared extension receiver. */
+  readonly memberExtensions?: KotlinMemberExtensions;
   /** Inner call ranges or loop:line:column origins, indexed by outer call and slot. */
   readonly argumentCalls?: ArgumentCalls;
   /** Source-order types kept apart from positional evidence until labels bind. */
@@ -164,6 +171,7 @@ export function clearKotlinClassAnnotationFacts(): void {
   kotlinGradleProjects.clear();
   literalReceivers.clear();
   safeCalls.clear();
+  kotlinMemberExtensions.clear();
   argumentCalls.clear();
   clearKotlinIndexDeclarations();
   classAnnotations.clear();
@@ -220,11 +228,13 @@ export function setKotlinWorkspaceFacts(
   file: string,
   loops?: readonly KotlinLoopReturn[],
   projects?: readonly (string | null)[],
+  extensions?: KotlinMemberExtensions,
 ) {
   if (Array.isArray(loops) && loops.length) kotlinLoopReturns.set(file, loops);
   else kotlinLoopReturns.delete(file);
   if (Array.isArray(projects)) kotlinGradleProjects.set(file, projects);
   else kotlinGradleProjects.delete(file);
+  setKotlinMemberExtensions(file, extensions);
 }
 
 export function setKotlinPackageFunctions(
@@ -388,15 +398,25 @@ function restoredPackageFunctions(
 
 function kotlinCallableFacts(filePath: string) {
   const functions = packageFunctions.get(filePath);
+  const extensions = kotlinMemberExtensions.get(filePath);
   const literals = literalReceivers.get(filePath);
   const safe = safeCalls.get(filePath);
   const calls = argumentCalls.get(filePath);
   const lambdaTypes = kotlinLambdaFacts.get(filePath);
   const classifiers = getKotlinClassifierEntries(filePath);
-  if (!functions && !literals && !safe && !calls && !lambdaTypes && !classifiers.length)
+  if (
+    !functions &&
+    !extensions &&
+    !literals &&
+    !safe &&
+    !calls &&
+    !lambdaTypes &&
+    !classifiers.length
+  )
     return undefined;
   return {
     ...(functions && { packageFunctions: functions }),
+    ...(extensions && { memberExtensions: extensions }),
     ...(literals && { literalReceivers: literals }),
     ...(safe && { safeCalls: [...safe] }),
     ...calls,
@@ -515,7 +535,12 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
   );
   setKotlinIndexDeclarations(parsed.filePath, data.indexDeclarations);
   setKotlinPackageFunctions(parsed.filePath, restoredPackageFunctions(data.packageFunctions));
-  setKotlinWorkspaceFacts(parsed.filePath, data.loopReturns, data.gradleProjects);
+  setKotlinWorkspaceFacts(
+    parsed.filePath,
+    data.loopReturns,
+    data.gradleProjects,
+    data.memberExtensions,
+  );
   setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinSafeCalls(parsed.filePath, data.safeCalls);
   setKotlinArgumentCalls(parsed.filePath, data.argumentCalls, data.namedArgumentTypes);

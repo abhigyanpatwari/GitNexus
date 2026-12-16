@@ -11,7 +11,11 @@ import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scop
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
-import { excludesCall, resolveKotlinClassifierFactory } from './classifier-factories.js';
+import {
+  excludesCall,
+  resolveKotlinClassifierFactory,
+  selectFactory,
+} from './classifier-factories.js';
 import { setKotlinNamedArgumentTypes } from './conversion-rank.js';
 import { KOTLIN_INT_REFERENCE, KOTLIN_LOCAL_INT } from './argument-types.js';
 import { extensionReceiver } from './receiver-binding.js';
@@ -38,7 +42,17 @@ export function kotlinFactoryOrConstructor(
       !extensionReceiver(def, scopes) &&
       kotlinArityCompatibility(def, call) !== 'incompatible',
   );
-  if (!functions.length) return classes.length === 1 ? classes[0].def : undefined;
+  // A named import can contain a classifier and same-arity factories.
+  // If argument conversions rule out every factory, keep the constructor.
+  if (
+    classes.length === 1 &&
+    (!functions.length ||
+      selectFactory(
+        functions.map(({ def }) => def),
+        call,
+      ).kind === 'inapplicable')
+  )
+    return classes[0].def;
   if (functions.length !== 1) return;
   const fn = functions[0].def;
   // Without constructor signatures, an argument-taking factory can compete
