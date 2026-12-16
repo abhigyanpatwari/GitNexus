@@ -93,6 +93,51 @@ function resolveLuaBaseMember(
   return candidates.length > 1 ? 'ambiguous' : undefined;
 }
 
+function resolveLuaExportedModuleMember(
+  target: ParsedFile,
+  memberName: string,
+): SymbolDefinition | 'ambiguous' | undefined {
+  const channel = target.captureSideChannel as LuaCaptureSideChannel | undefined;
+  if (channel === undefined || channel.kind !== 'lua') return undefined;
+
+  const matched: SymbolDefinition[] = [];
+  const seenIds = new Set<string>();
+  const pushUnique = (def: SymbolDefinition): void => {
+    if (!seenIds.has(def.nodeId)) {
+      seenIds.add(def.nodeId);
+      matched.push(def);
+    }
+  };
+
+  // 1. Explicit returned table fields: `return { [exportName] = localName }`.
+  for (const field of channel.returnedFields) {
+    if (field.exportName !== memberName) continue;
+    for (const def of luaCallableCandidates(target, field.localName)) {
+      pushUnique(def);
+    }
+  }
+
+  // 2. Methods attached to a returned module table/class: `function M.foo()` + `return M`.
+  if (channel.returnedValues.length > 0) {
+    const returnedTables = new Set(channel.returnedValues);
+    for (const pair of channel.methodOwners) {
+      if (pair.method !== memberName || !returnedTables.has(pair.owner)) continue;
+      for (const def of target.localDefs) {
+        if (
+          def.type === 'Method' &&
+          def.qualifiedName === pair.method &&
+          definitionIdPosition(def.nodeId, def.filePath)?.line === pair.defRow + 1
+        ) {
+          pushUnique(def);
+        }
+      }
+    }
+  }
+
+  if (matched.length === 1) return matched[0];
+  return matched.length > 1 ? 'ambiguous' : undefined;
+}
+
 function resolveLuaNamespaceMember(
   receiverText: string,
   memberName: string,
@@ -112,13 +157,7 @@ function resolveLuaNamespaceMember(
       const targetFile = imports[0]?.targetFile;
       const target = parsedFiles.find((file) => file.filePath === targetFile);
       if (target === undefined) return undefined;
-      const candidates = target.localDefs.filter(
-        (def) =>
-          (def.type === 'Function' || def.type === 'Method') &&
-          (def.qualifiedName === memberName || def.qualifiedName?.endsWith(`.${memberName}`)),
-      );
-      if (candidates.length === 1) return candidates[0];
-      return candidates.length > 1 ? 'ambiguous' : undefined;
+      return resolveLuaExportedModuleMember(target, memberName);
     }
     current = scope.parent;
   }
@@ -182,12 +221,12 @@ function resolveLuaCallableAlias(
       .filter((edge) => edge.localName === receiver && edge.targetFile !== null);
     if (imports.length > 1) return 'ambiguous';
     const importedTarget = imports[0]?.targetFile;
-    const targetFile =
-      importedTarget === null || importedTarget === undefined
-        ? currentParsed
-        : parsedFilesByPath.get(importedTarget);
-    if (targetFile === undefined) return undefined;
-    const candidates = memberCandidates(targetFile, member);
+    if (importedTarget !== null && importedTarget !== undefined) {
+      const targetFile = parsedFilesByPath.get(importedTarget);
+      if (targetFile === undefined) return undefined;
+      return resolveLuaExportedModuleMember(targetFile, member);
+    }
+    const candidates = memberCandidates(currentParsed, member);
     return candidates.length === 1
       ? candidates[0]
       : candidates.length > 1

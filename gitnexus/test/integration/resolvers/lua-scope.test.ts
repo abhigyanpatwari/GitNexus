@@ -36,6 +36,7 @@ import { interpretLuaImport } from '../../../src/core/ingestion/languages/lua/in
 import {
   AMBIGUOUS_POSITION,
   positionKey,
+  qualifiedKey,
 } from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 
@@ -172,6 +173,75 @@ describe('Lua scope resolver require syntax and positional bindings', () => {
       expect(
         calls.some(
           (e) => e.source === 'run' && e.target === 'from_y' && e.targetFilePath?.endsWith('y.lua'),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('preserves namespace bindings for parenthesized require initializers', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-paren-require-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'util.lua': `local M = {}
+function M.answer()
+  return 42
+end
+return M
+`,
+        'main.lua': `local util = (require("util"))
+function run()
+  return util.answer()
+end
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      expect(
+        getRelationships(result, 'CALLS').some(
+          (edge) =>
+            edge.source === 'run' &&
+            edge.target === 'answer' &&
+            edge.targetFilePath?.endsWith('util.lua'),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('does not bind namespace calls or aliases to unexported local functions', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-unexported-member-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'util.lua': `local M = {}
+local function hidden()
+  return 0
+end
+function M.public_fn()
+  return 1
+end
+return M
+`,
+        'main.lua': `local util = require("util")
+local leaked = util.hidden
+function run()
+  util.hidden()
+  leaked()
+  util.public_fn()
+end
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      const calls = getRelationships(result, 'CALLS').filter((edge) =>
+        edge.sourceFilePath?.endsWith('main.lua'),
+      );
+      expect(
+        calls.some((edge) => edge.target === 'hidden' && edge.targetFilePath?.endsWith('util.lua')),
+      ).toBe(false);
+      expect(
+        calls.some(
+          (edge) => edge.target === 'public_fn' && edge.targetFilePath?.endsWith('util.lua'),
         ),
       ).toBe(true);
     } finally {
@@ -958,9 +1028,11 @@ return Dog
   it('skips HAS_METHOD emission when nodeLookup reports AMBIGUOUS_POSITION', () => {
     const graph = createKnowledgeGraph();
     const classId = 'Class:dog.lua:Dog';
+    const wagId = 'Method:dog.lua:Dog.wag';
     const nodeLookup = new Map<string, string>([
-      [positionKey('dog.lua', 'Class', 0, 'Dog'), classId],
+      [qualifiedKey('dog.lua', 'Class', 'Dog'), classId],
       [positionKey('dog.lua', 'Method', 1, 'bark'), AMBIGUOUS_POSITION],
+      [positionKey('dog.lua', 'Method', 2, 'wag'), wagId],
     ]);
     emitLuaHeritageEdges(
       graph,
@@ -983,8 +1055,12 @@ return Dog
           captureSideChannel: {
             kind: 'lua',
             extendsPairs: [],
-            methodOwners: [{ owner: 'Dog', method: 'bark', defRow: 1, defEndRow: 1 }],
+            methodOwners: [
+              { owner: 'Dog', method: 'bark', defRow: 1, defEndRow: 1 },
+              { owner: 'Dog', method: 'wag', defRow: 2, defEndRow: 2 },
+            ],
             returnedNames: [],
+            returnedValues: [],
             returnedFields: [],
             callableAliases: [],
           },
@@ -992,7 +1068,13 @@ return Dog
       ],
       nodeLookup,
     );
-    expect(graph.relationships).toEqual([]);
+    // Class lookup MUST succeed (emitting wag) while AMBIGUOUS_POSITION skips bark.
+    expect(graph.relationships).toHaveLength(1);
+    expect(graph.relationships[0]).toMatchObject({
+      type: 'HAS_METHOD',
+      sourceId: classId,
+      targetId: wagId,
+    });
   });
 });
 

@@ -587,7 +587,8 @@ export function extractCallChain(
         funcNode.childForFieldName?.('object') ??
         funcNode.childForFieldName?.('value') ??
         funcNode.childForFieldName?.('operand') ??
-        funcNode.childForFieldName?.('expression');
+        funcNode.childForFieldName?.('expression') ??
+        funcNode.childForFieldName?.('table');
     }
     // Java method_invocation: object field is on the call node
     if (!innerReceiver && current.type === 'method_invocation') {
@@ -867,6 +868,7 @@ export function extractMixedChain(
           funcNode.childForFieldName?.('operand') ??
           funcNode.childForFieldName?.('argument') ?? // C/C++ field_expression
           funcNode.childForFieldName?.('expression') ??
+          funcNode.childForFieldName?.('table') ??
           conditionalAccessReceiver(funcNode);
       }
       if (!innerReceiver && current.type === 'method_invocation') {

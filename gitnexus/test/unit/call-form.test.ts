@@ -138,6 +138,23 @@ describe('inferCallForm', () => {
       expect(extractReceiverNode(match!.nameNode)?.text).toBe('getService()');
     });
 
+    it('extracts the base receiver for chained Lua table method calls', () => {
+      parser.setLanguage(Lua!);
+      const captures = extractCallCaptures(
+        parser,
+        'factory:getService():run()',
+        SupportedLanguages.Lua,
+      );
+      const match = captures.find((c) => c.calledName === 'run');
+      expect(match).toBeDefined();
+      const receiverNode = extractReceiverNode(match!.nameNode);
+      expect(receiverNode?.text).toBe('factory:getService()');
+      expect(extractMixedChain(receiverNode!)).toEqual({
+        chain: [{ kind: 'call', name: 'getService' }],
+        baseReceiverName: 'factory',
+      });
+    });
+
     it('captures a bare middleclass class binding', () => {
       parser.setLanguage(Lua!);
       const provider = getProvider(SupportedLanguages.Lua);

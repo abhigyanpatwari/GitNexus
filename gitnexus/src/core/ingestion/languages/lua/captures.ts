@@ -144,8 +144,8 @@ function collectLuaImportCaptures(root: Parser.SyntaxNode): readonly CaptureMatc
       // Pair by source position. Never reuse an RHS for multiple LHS names.
       const pairedRequires = new Set<Parser.SyntaxNode>();
       for (let i = 0; i < Math.min(names.length, expressions.length); i++) {
-        const expression = expressions[i];
-        if (!isRequireCall(expression)) continue;
+        const expression = unwrapLuaParenthesized(expressions[i]);
+        if (expression === null || !isRequireCall(expression)) continue;
         const source = requireStringNode(expression);
         if (source !== undefined) {
           pairedRequires.add(expression);
@@ -573,15 +573,17 @@ export function emitLuaScopeCaptures(
       .map((match) => match['@declaration.name']?.text)
       .filter((name): name is string => name !== undefined),
   );
-  const returnedNames = collectLuaReturnedNames(tree.rootNode).filter((name) =>
-    classNames.has(name),
-  );
+  const rawReturnedNames = collectLuaReturnedNames(tree.rootNode);
+  const methodOwnerNames = new Set(methodOwners.map((pair) => pair.owner));
+  const returnedValues = rawReturnedNames.filter((name) => methodOwnerNames.has(name));
+  const returnedNames = rawReturnedNames.filter((name) => classNames.has(name));
   const returnedFields = collectLuaReturnedFields(tree.rootNode);
   const callableAliases = collectLuaCallableAliases(tree.rootNode);
   if (
     extendsPairs.length > 0 ||
     methodOwners.length > 0 ||
     returnedNames.length > 0 ||
+    returnedValues.length > 0 ||
     returnedFields.length > 0 ||
     callableAliases.length > 0
   ) {
@@ -590,6 +592,7 @@ export function emitLuaScopeCaptures(
       extendsPairs,
       methodOwners,
       returnedNames,
+      returnedValues,
       returnedFields,
       callableAliases,
     });

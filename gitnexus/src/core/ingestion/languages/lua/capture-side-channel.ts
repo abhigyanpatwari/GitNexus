@@ -40,8 +40,10 @@ export interface LuaCaptureSideChannel {
   readonly kind: 'lua';
   readonly extendsPairs: readonly LuaExtendsPair[];
   readonly methodOwners: readonly LuaMethodOwnerPair[];
-  /** Bare class/value names returned directly by the module. */
+  /** Bare class names returned directly by the module (for middleclass EXTENDS). */
   readonly returnedNames: readonly string[];
+  /** All bare identifiers returned directly by the module (e.g. `return M`). */
+  readonly returnedValues: readonly string[];
   /** Static fields returned from a table literal, e.g. `{ Animal = Animal }`. */
   readonly returnedFields: readonly LuaReturnedField[];
   /** Module-level static callable aliases, e.g. `local f = util.answer`. */
