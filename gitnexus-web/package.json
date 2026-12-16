@@ -41,7 +41,7 @@
     "langchain": "^1.6.6",
     "lru-cache": "^11.5.3",
     "lucide-react": "^1.72.0",
-    "mermaid": "^12.3.0",
+    "mermaid": "^12.4.1",
     "mnemonist": "^0.40.8",
     "pandemonium": "^2.4.0",
     "react": "^19.3.0",
