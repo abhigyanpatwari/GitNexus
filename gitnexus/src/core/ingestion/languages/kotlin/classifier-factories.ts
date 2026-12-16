@@ -20,6 +20,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   isKotlinFunInterface,
   kotlinParameterBinding,
+  kotlinParameters,
   type KotlinParameter,
 } from './arity-metadata.js';
 import { canonicalName } from './identifiers.js';
@@ -116,7 +117,7 @@ function companionArities(
   if (companion?.namedChildren.some((child) => child.type === 'delegation_specifier')) return;
   const members = companion?.namedChildren.find((child) => child.type === 'class_body');
   return (members?.namedChildren ?? []).filter(isCompanionInvoke).map((fn) => ({
-    ...constructorArity(fn, kotlinMethodConfig.extractParameters?.(fn) ?? []),
+    ...constructorArity(fn, kotlinParameters(fn)),
     invokeAt: `${fn.startPosition.row + 1}:${fn.startPosition.column}`,
     ...(nested && { invokeResult: kotlinMethodConfig.extractReturnType?.(fn) }),
   }));
@@ -152,7 +153,7 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
   const compareTypes = nested && companion.length > 0;
   const arities = secondary.map((ctor) =>
-    constructorArity(ctor, kotlinMethodConfig.extractParameters?.(ctor) ?? [], compareTypes),
+    constructorArity(ctor, kotlinParameters(ctor), compareTypes),
   );
   if (primary)
     arities.push(constructorArity(primary, primaryParameters(primary, compareTypes), compareTypes));

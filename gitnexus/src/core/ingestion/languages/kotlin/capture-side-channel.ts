@@ -83,7 +83,8 @@ const ordinaryGetters = new Map<string, ReadonlySet<string>>();
 export type PackageFunctions = Readonly<Record<string, JvmFunctionVisibility>>;
 const packageFunctions = new Map<string, PackageFunctions>();
 export const kotlinLoopReturns = new Map<string, readonly string[]>();
-export const kotlinGradleProjects = new Map<string, readonly string[]>();
+// A null entry means an include could not be assigned a project directory.
+export const kotlinGradleProjects = new Map<string, readonly (string | null)[]>();
 const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
 const safeCalls = new Map<string, ReadonlySet<string>>();
 type ArgumentCalls = Readonly<Record<string, readonly string[]>>;
@@ -118,8 +119,8 @@ export interface KotlinCaptureSideChannel {
   readonly packageFunctions?: PackageFunctions;
   /** Loop headers whose iterable return type is known only after imports link. */
   readonly loopReturns?: readonly string[];
-  /** Literal project paths from top-level Gradle Kotlin settings. */
-  readonly gradleProjects?: readonly string[];
+  /** Known project paths and any unresolved include, preserved on replay. */
+  readonly gradleProjects?: readonly (string | null)[];
   /** Literal types by call range. Never retain the source string itself. */
   readonly literalReceivers?: Readonly<Record<string, string>>;
   /** The member sees a non-null receiver through ?. or a local smart cast. */
@@ -202,11 +203,11 @@ export function setKotlinArgumentCalls(file: string, calls?: ArgumentCalls): voi
 export function setKotlinWorkspaceFacts(
   file: string,
   loops?: readonly string[],
-  projects?: readonly string[],
+  projects?: readonly (string | null)[],
 ) {
   if (Array.isArray(loops) && loops.length) kotlinLoopReturns.set(file, loops);
   else kotlinLoopReturns.delete(file);
-  if (Array.isArray(projects) && projects.length) kotlinGradleProjects.set(file, projects);
+  if (Array.isArray(projects)) kotlinGradleProjects.set(file, projects);
   else kotlinGradleProjects.delete(file);
 }
 

@@ -914,6 +914,28 @@ void valid(List<Writer> writers, Index<int Function()> key) { writers[key].write
   );
 }, 120_000);
 
+it('rejects enum keys through aliases and prefixes but accepts their integer index', async () => {
+  await assertCachedCalls(
+    {
+      'keys.dart': `enum Key { first, second }
+typedef Alias = Key;`,
+      'client.dart': `import 'keys.dart';
+import 'keys.dart' as lib;
+class Writer { void write() {} }
+void direct(List<Writer> xs, Key k){ xs[k].write(); }
+void alias(List<Writer> xs, Alias k){ xs[k].write(); }
+void asserted(List<Writer> xs, Key? k){ xs[k!].write(); }
+void prefixed(List<Writer> xs, lib.Key k){ xs[k].write(); }
+void valid(List<Writer> xs, int k){ xs[k].write(); }
+void byIndex(List<Writer> xs, Key k){ xs[k.index].write(); }`,
+    },
+    [
+      'Function:client.dart:byIndex -> Method:client.dart:Writer.write#0',
+      'Function:client.dart:valid -> Method:client.dart:Writer.write#0',
+    ],
+  );
+}, 120_000);
+
 it('resolves generic alias keys in the library that supplies each type argument', async () => {
   await assertCachedCalls(
     {

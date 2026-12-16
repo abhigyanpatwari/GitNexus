@@ -164,7 +164,7 @@ function claimedIndexType(
   if (claim.status === 'resolved' && claim.bindings.length === 1) return claim.bindings[0].def;
 }
 
-// A concrete class cannot implement the SDK's final int. An unknown name
+// A concrete class or enum cannot implement the SDK's final int. An unknown name
 // may still denote an integer alias, so keep it distinct from a known mismatch.
 function indexAliasTarget(
   via: IndexRoute,
@@ -182,7 +182,7 @@ function indexAliasTarget(
     asserted ? 'asserted-key' : 'key',
   );
   if (typeof target === 'string') return target;
-  if (target?.type === 'Class') return false;
+  if (target?.type === 'Class' || target?.type === 'Enum') return false;
 }
 
 type IndexedTypeUse = 'key' | 'asserted-key' | 'literal' | 'null';

@@ -23,6 +23,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
+import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { isKotlinCheckedReceiver, isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
 import { canonicalName } from './identifiers.js';
@@ -541,6 +542,7 @@ export function emitKotlinScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(groupedNodes[declTag], 'function_declaration');
       if (fnNode !== null) {
+        captureExtensionConstraints(grouped, fnNode);
         const name = groupedNodes['@declaration.name'];
         if (fnNode.parent?.type === 'source_file' && name) {
           const visibility = packageFunctionVisibility(fnNode);
@@ -689,6 +691,27 @@ function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
   return !modifiers?.namedChildren.some(
     (child) => child.type === 'class_modifier' && child.text.trim() === 'annotation',
   );
+}
+
+// Extension receivers need both inline bounds and bounds written after
+// the parameter list. Project the latter onto the same type parameter.
+function captureExtensionConstraints(grouped: Record<string, Capture>, fn: SyntaxNode) {
+  const header = grouped['@declaration.type-parameters'];
+  if (!header || !fn.childForFieldName('receiver')) return;
+  const where = fn.namedChildren.find((part) => part.type === 'type_constraints');
+  if (!where) return;
+  const parameters = parseTypeParameterList(header.text);
+  if (!parameters) return;
+  const constraints = where.namedChildren.filter((child) => child.type === 'type_constraint');
+  const items = parameters.map(({ name, bound }) => {
+    const bounds = bound ? [bound] : [];
+    for (const constraint of constraints) {
+      if (constraint.firstNamedChild?.text === name && constraint.lastNamedChild)
+        bounds.push(constraint.lastNamedChild.text);
+    }
+    return bounds.length ? name + ': ' + bounds.join(' & ') : name;
+  });
+  grouped['@declaration.type-parameters'] = { ...header, text: '<' + items.join(', ') + '>' };
 }
 
 export const kotlinIterableBases: ReadonlySet<string> = new Set(['Iterable', 'MutableIterable']);
@@ -886,18 +909,21 @@ function includedProjectPath(arg: SyntaxNode): string | undefined {
   return parts.join('/');
 }
 
-// Only direct, literal include calls are evidence of a project directory.
-// Comments, interpolation and conditional or computed includes are not.
-function gradleProjects(file: string, root: SyntaxNode): string[] | undefined {
+// Only direct, literal includes establish a project directory. Keep known
+// paths even when another include makes the set of roots incomplete.
+function gradleProjects(file: string, root: SyntaxNode): (string | null)[] | undefined {
   if (!/(?:^|[/\\])settings\.gradle\.kts$/.test(file)) return;
-  const projects = new Set<string>();
-  for (const call of root.namedChildren) {
-    if (call.type !== 'call_expression' || call.firstNamedChild?.text !== 'include') continue;
+  const projects = new Set<string | null>();
+  for (const call of root.descendantsOfType('call_expression')) {
+    const callee = call.firstNamedChild;
+    if (callee?.text !== 'include' && callee?.lastNamedChild?.text !== '.include') continue;
     const args = call.lastNamedChild?.firstNamedChild;
-    if (args?.type !== 'value_arguments') continue;
+    if (call.parent?.id !== root.id || args?.type !== 'value_arguments') {
+      projects.add(null);
+      continue;
+    }
     for (const arg of args.namedChildren) {
-      const path = includedProjectPath(arg);
-      if (path) projects.add(path);
+      if (!arg.isExtra) projects.add(includedProjectPath(arg) ?? null);
     }
   }
   return [...projects];
@@ -2299,10 +2325,11 @@ function inferKotlinIterableElementType(
 export function kotlinContainerElementType(
   rawType: string,
   member: string,
-  fallback?: string | null,
+  // An explicit null defers custom iterables until their declarations are linked.
+  fallback: string | null = normalizeKotlinType(rawType),
 ): string | null {
   const parsed = parseKotlinGeneric(rawType);
-  if (parsed === null) return fallback === undefined ? normalizeKotlinType(rawType) : fallback;
+  if (parsed === null) return fallback;
 
   const base = parsed.base.split('.').pop() ?? parsed.base;
   if (isKotlinMapType(base)) {
@@ -2315,7 +2342,7 @@ export function kotlinContainerElementType(
     return `${entry}<${parsed.args.join(', ')}>`;
   }
   if (isKotlinIterableType(base)) return parsed.args[0] ?? null;
-  return fallback === undefined ? normalizeKotlinType(rawType) : fallback;
+  return fallback;
 }
 
 function parseKotlinGeneric(text: string): { base: string; args: string[] } | null {

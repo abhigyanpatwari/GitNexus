@@ -11,6 +11,34 @@ import path from 'path';
 import type { GraphNode, RelationshipType } from 'gitnexus-shared';
 import { objectiveCGraphReport } from '../../graph.mjs';
 
+it('separates a declaration and its implementation on the same line', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-compact-objc-'));
+  try {
+    fs.writeFileSync(
+      path.join(root, 'Compact.m'),
+      '@interface Widget + (void)ping; @end @implementation Widget + (void)ping {} @end void demo(void) { [Widget ping]; }\n',
+    );
+    const report = await objectiveCGraphReport(root, new Set(['ping']), ['Compact.m']);
+    expect(report.declarations).toEqual([
+      { name: 'ping', at: 'Compact.m#1:18' },
+      { name: 'ping', at: 'Compact.m#1:60' },
+    ]);
+    expect(report.sites).toEqual([
+      {
+        file: 'Compact.m',
+        start: '1:99',
+        end: '1:112',
+        name: 'ping',
+        status: 'resolved',
+        target: 'Compact.m#1:18',
+      },
+    ]);
+    expect(report.edges).toEqual([{ from: 'Compact.m#1:81', to: 'Compact.m#1:18' }]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
 describe('Objective-C provider integration', () => {
   const result = useProject(
     path.resolve(import.meta.dirname, '../../../../../test/fixtures/objective-c'),

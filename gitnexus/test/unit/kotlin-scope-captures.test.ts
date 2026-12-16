@@ -356,6 +356,37 @@ describe('Kotlin scope captures', () => {
     }
   });
 
+  it('records functional interfaces with or without modifiers, but not their ordinary peers', () => {
+    const file = 'sam/Actions.kt';
+    emitKotlinScopeCaptures(
+      `fun interface Action { fun run(): String }
+internal fun interface Local { fun call(): Int }
+interface Ordinary { fun run(): String }
+`,
+      file,
+    );
+    expect(collectKotlinCaptureSideChannel(file)?.lambdaTypes?.declarations).toEqual([
+      ['1:14', 'public'],
+      ['2:23', 'internal'],
+    ]);
+  });
+
+  it.each([
+    ['include(":known", *projects)', ['known', null]],
+    ['settings.include(rootName)', [null]],
+    ['if (flag) include(":feature")', [null]],
+    ['include( /* root */ ":shared")', ['shared']],
+    ['rootProject.name = "simple"', []],
+  ] as const)('keeps project boundary evidence for %s', (settings, expected) => {
+    const file = 'dynamic/settings.gradle.kts';
+    try {
+      emitKotlinScopeCaptures(settings + '\n', file);
+      expect(collectKotlinCaptureSideChannel(file)?.gradleProjects).toEqual(expected);
+    } finally {
+      setKotlinWorkspaceFacts(file);
+    }
+  });
+
   it('retains included projects when they are the only facts in a settings file', () => {
     const filePath = 'workspace-only/settings.gradle.kts';
     setKotlinWorkspaceFacts(filePath, undefined, ['lib']);

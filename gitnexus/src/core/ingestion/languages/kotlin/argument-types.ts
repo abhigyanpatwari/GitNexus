@@ -17,6 +17,7 @@
 import type { Range } from 'gitnexus-shared';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { simpleValue } from './index-values.js';
+import { qualifiedKotlinInt } from './identifiers.js';
 
 // Only inferred variables consult the lexical binding. An explicit but
 // unusable annotation (e.g. List<T>) must stay unknown even if it hides an Int.
@@ -239,7 +240,7 @@ function variableTypeSpelling(typeNode: SyntaxNode | undefined): string {
     return (type === KOTLIN_INT_REFERENCE ? 'Int' : type) + '?';
   }
   if (typeNode?.type !== 'user_type') return '';
-  if (typeNode.namedChildCount !== 1) return typeNode.text === 'kotlin.Int' ? 'kotlin.Int' : '';
+  if (typeNode.namedChildCount !== 1) return qualifiedKotlinInt(typeNode.text) ?? '';
   const name = typeNode.namedChild(0);
   return name?.type === 'type_identifier' ? variableArgumentType(name, name.text) : '';
 }

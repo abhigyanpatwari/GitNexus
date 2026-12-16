@@ -11,6 +11,35 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('preserves qualified Int overloads across whitespace and comments', async () => {
+  await assertCachedCalls(
+    {
+      'Spaced.kt': `package test
+class Int
+class Router {
+  fun send(n: Int) = 1
+  fun send(n: kotlin.Int ?) = 2
+}
+fun local(r: Router,n: Int) = r.send(n)
+fun primitive(r: Router,n: kotlin.Int ?) = r.send(n)
+fun literal(r: Router) = r.send(2)
+fun narrow(v: kotlin . Int) = 1
+fun narrow(v: Int) = 2
+fun comment(v: kotlin./*ok*/Int /* note */ ?) = 1
+fun comment(v: Int) = 2
+fun narrowInt() = narrow(2)
+fun plainInt() = comment(3)`,
+    },
+    [
+      'Function:Spaced.kt:literal#1~Router -> Method:Spaced.kt:Router.send#1~kotlin.Int?',
+      'Function:Spaced.kt:local#2~Router,Int -> Method:Spaced.kt:Router.send#1~Int',
+      'Function:Spaced.kt:narrowInt#0 -> Function:Spaced.kt:narrow#1~kotlin.Int',
+      'Function:Spaced.kt:plainInt#0 -> Function:Spaced.kt:comment#1~kotlin.Int?',
+      'Function:Spaced.kt:primitive#2~Router,kotlin.Int? -> Method:Spaced.kt:Router.send#1~kotlin.Int?',
+    ],
+  );
+}, 120_000);
+
 it('keeps file-private integer aliases in their declaring file', async () => {
   await assertCachedCalls(
     {

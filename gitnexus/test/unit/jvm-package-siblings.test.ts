@@ -34,6 +34,18 @@ it('uses the nearest available JVM build marker without sharing state between wo
   expect(jvmWorkspaceVisibility([])('Root.kt', 'app/App.kt', 'internal')).toBe(true);
 });
 
+it('limits uncertain project layouts to the same folder and retains known roots', () => {
+  const settings = new Map([['app/settings.gradle.kts', ['lib', null]]]);
+  const visible = jvmWorkspaceVisibility(settings.keys(), settings);
+  expect(visible('app/a/F.kt', 'app/b/G.kt', 'internal')).toBe(false);
+  expect(visible('app/srcs/a/F.kt', 'app/srcs/b/G.kt', 'internal')).toBe(false);
+  expect(visible('app/F.kt', 'app/b/G.kt', 'internal')).toBe(false);
+  expect(visible('app/a/F.kt', 'app\\a\\G.kt', 'internal')).toBe(true);
+  expect(visible('app/a/F.kt', 'app/b/G.kt', 'public')).toBe(true);
+  expect(visible('app/F.kt', 'app/lib/G.kt', 'internal')).toBe(false);
+  expect(visible('app/lib/F.kt', 'app/lib/sub/G.kt', 'internal')).toBe(true);
+});
+
 it('resolves included project paths relative to the settings file', () => {
   const included = new Map([
     ['settings.gradle.kts', ['app']],

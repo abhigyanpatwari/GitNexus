@@ -4,6 +4,7 @@ import {
   type ReferenceSite,
   type ScopeId,
   type SymbolDefinition,
+  type TypeParameter,
   type TypeRef,
 } from 'gitnexus-shared';
 import type {
@@ -144,28 +145,98 @@ function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionI
     purpose: 'type',
     uniqueQualifiedNameFallback: base.includes('.'),
   });
-  const simple = base.replace(/^kotlin\./, '');
-  const known = BASIC_TYPES.has(simple) || simple === 'Any';
+  const simple = base.replace(/^kotlin\.(?:collections\.|sequences\.)?/, '');
+  const known =
+    BASIC_TYPES.has(simple) ||
+    simple === 'Any' ||
+    simple === 'Number' ||
+    collectionParents.has(simple);
   const fallback = known ? simple : scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
   const identity = owner?.nodeId ?? wildcardArgument(base, scope, scopes) ?? fallback;
   return name.endsWith('?') ? identity + '?' : identity;
 }
 
+// Unsigned primitives and Char do not extend kotlin.Number.
+const numberSubtypes = new Set(['Byte', 'Short', 'Int', 'Long', 'Float', 'Double']);
+
+function satisfiesElementBound(
+  bound: string,
+  identity: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (identity.endsWith('?') && !bound.endsWith('?')) return false;
+  const actual = identity.replace(/\?$/, '');
+  const expected = argumentIdentity(bound.replace(/\?$/, ''), scope, scopes);
+  if (expected === 'Any' || expected === actual) return true;
+  if (expected === 'Number' && numberSubtypes.has(actual)) return true;
+  return scopes.methodDispatch.mroFor(actual).includes(expected);
+}
+
+// Match a parameter only when the extension declares it. A class named T
+// still has to match by identity. Repeated parameters share one substitution.
+function collectionMatcher(
+  parameters: readonly TypeParameter[],
+  declaration: ScopeId,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+) {
+  const substitutions = new Map<string, string>();
+  return (name: string, supplied: string): boolean => {
+    if (name === '*') return true;
+    const value = argumentIdentity(supplied, caller, scopes);
+    const key = name.replace(/\?$/, '');
+    const parameter = parameters.find((p) => p.name === key);
+    if (!parameter) return argumentIdentity(name, declaration, scopes) === value;
+    // The upper bound of a star projection on these containers is Any?.
+    // A parameter in T? can absorb nullability. A bare T must keep it.
+    const projected = supplied === '*' ? 'Any?' : value;
+    const type = name.endsWith('?') ? projected.replace(/\?$/, '') : projected;
+    if (
+      parameter.bound
+        ?.split(' & ')
+        .some((bound) => !satisfiesElementBound(bound, type, declaration, scopes))
+    )
+      return false;
+    if (!substitutions.has(key)) substitutions.set(key, type);
+    return substitutions.get(key) === type;
+  };
+}
+
 function matchesCollection(
   actual: ReceiverType,
   receiver: TypeRef,
+  def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ) {
   const wanted = collectionArguments(receiver);
   if (!wanted) return false;
   const supplied = collectionArguments(actual);
   if (wanted.length !== supplied?.length) return false;
-  return wanted.every(
-    (name, i) =>
-      name === '*' ||
-      argumentIdentity(name, receiver.declaredAtScope, scopes) ===
-        argumentIdentity(supplied[i], actual.declaredAtScope, scopes),
+  const matches = collectionMatcher(
+    def.typeParameters ?? [],
+    receiver.declaredAtScope,
+    actual.declaredAtScope,
+    scopes,
   );
+  // A parameter can also occur inside another application, e.g. List<List<T>>.
+  // Check the enclosing classifier before descending into its arguments.
+  for (let i = 0; i < wanted.length; i++) {
+    const name = wanted[i];
+    const value = supplied[i];
+    const nested = extractTemplateArguments(name);
+    if (!nested) {
+      if (!matches(name, value)) return false;
+      continue;
+    }
+    const values = extractTemplateArguments(value);
+    if (values?.length !== nested.length || value.endsWith('?') !== name.endsWith('?'))
+      return false;
+    if (!matches(name.split('<', 1)[0], value.split('<', 1)[0])) return false;
+    wanted.push(...nested);
+    supplied.push(...values);
+  }
+  return true;
 }
 
 // Any supports extensions but belongs outside the conversion ranking's
@@ -185,14 +256,28 @@ function selectReceiverOverloads(
 ): ReceiverMemberResolution {
   if (overloads.length < 2) return select(overloads, site);
   const strict = overloads.filter((def) => !acceptsNullReceiver(def, scopes));
-  if (!strict.length || strict.length === overloads.length) return select(overloads, site);
-  const best = select(strict, site);
+  if (!strict.length || strict.length === overloads.length)
+    return selectApplicableExtension(overloads, site);
+  const best = selectApplicableExtension(strict, site);
   return best.kind === 'inapplicable'
-    ? select(
+    ? selectApplicableExtension(
         overloads.filter((def) => acceptsNullReceiver(def, scopes)),
         site,
       )
     : best;
+}
+
+// When two receiver overloads are otherwise equally applicable Kotlin
+// prefers the non-parameterized function.
+function selectApplicableExtension(
+  overloads: readonly SymbolDefinition[],
+  site: ReferenceSite,
+): ReceiverMemberResolution {
+  const best = select(overloads, site);
+  if (best.kind !== 'ambiguous') return best;
+  const tied = new Set(best.candidateIds);
+  const concrete = overloads.filter((def) => tied.has(def.nodeId) && !def.typeParameters?.length);
+  return concrete.length === 1 ? { kind: 'resolved', definition: concrete[0] } : best;
 }
 
 function receiverHierarchy(target: ExtensionTarget, scopes: ScopeResolutionIndexes) {
@@ -222,7 +307,7 @@ function groupExtensions(
       continue;
     }
     if (owner !== key && !ancestors.has(owner)) continue;
-    if (collection && !matchesCollection(collection, receiver, scopes)) continue;
+    if (collection && !matchesCollection(collection, receiver, def, scopes)) continue;
     if (owner === key) exact.push(def);
     else {
       const group = inherited.get(owner) ?? [];

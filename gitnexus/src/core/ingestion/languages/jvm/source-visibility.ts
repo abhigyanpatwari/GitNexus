@@ -83,23 +83,34 @@ function sourceLayout(file: string) {
 /** A nested build or a literal Gradle include marks a separate project even
  * when both source layouts are custom. Only Kotlin settings supply include
  * facts that distinguish ordinary folders from included projects. */
-export function jvmWorkspaceVisibility(
+function projectRoots(
   paths: Iterable<string>,
-  includedProjects?: ReadonlyMap<string, readonly string[]>,
-): typeof isJvmSourceVisible {
+  includedProjects?: ReadonlyMap<string, readonly (string | null)[]>,
+) {
   const roots = new Set<string>();
-  const kotlinSettings = new Set<string>();
+  const completeSettings = new Map<string, boolean>();
   for (const file of paths) {
     const path = file.replaceAll('\\', '/');
     const match = /(?:^|\/)(?:(?:build|settings)\.gradle(?:\.kts)?|pom\.xml)$/.exec(path);
     if (!match) continue;
     const root = path.slice(0, match.index);
     roots.add(root);
-    if (path.endsWith('settings.gradle.kts')) kotlinSettings.add(root);
-    for (const child of includedProjects?.get(file) ?? []) {
-      roots.add(root ? root + '/' + child : child);
+    const children = includedProjects?.get(file) ?? [];
+    if (path.endsWith('settings.gradle.kts')) {
+      completeSettings.set(root, !children.includes(null));
+    }
+    for (const child of children) {
+      if (child) roots.add(root ? root + '/' + child : child);
     }
   }
+  return { roots, completeSettings };
+}
+
+export function jvmWorkspaceVisibility(
+  paths: Iterable<string>,
+  includedProjects?: ReadonlyMap<string, readonly (string | null)[]>,
+): typeof isJvmSourceVisible {
+  const { roots, completeSettings } = projectRoots(paths, includedProjects);
   if (!roots.size) return isJvmSourceVisible;
 
   const projects = new Map<string, string>();
@@ -120,7 +131,10 @@ export function jvmWorkspaceVisibility(
       const root = project(from);
       if (root !== project(candidate)) return false;
       if (roots.has(root) && sourceLayout(from).custom && sourceLayout(candidate).custom) {
-        if (kotlinSettings.has(root)) return true;
+        // A computed include can put siblings in different projects even
+        // below the same top-level directory. Keep same-folder calls local.
+        const complete = completeSettings.get(root);
+        if (complete !== undefined) return complete || directory(from) === directory(candidate);
         // Groovy settings can include projects without a nested build file.
         // Apply the directory heuristic relative to the nearest build.
         const offset = root ? root.length + 1 : 0;
@@ -129,6 +143,11 @@ export function jvmWorkspaceVisibility(
     }
     return isJvmSourceVisible(from, candidate, visibility);
   };
+}
+
+function directory(file: string): string {
+  const normalized = file.replaceAll('\\', '/');
+  return normalized.slice(0, normalized.lastIndexOf('/') + 1);
 }
 
 /** Use conventional JVM/Kotlin source roots to rule out inaccessible candidates.

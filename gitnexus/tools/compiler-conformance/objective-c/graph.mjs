@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { makeScopeId } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../../dist/core/graph/graph.js';
 import { finalizeScopeModel } from '../../../dist/core/ingestion/finalize-orchestrator.js';
 import {
@@ -42,7 +43,24 @@ function location(def) {
   return def.filePath + '#' + startLine + ':' + startCol;
 }
 
+// Objective-C declarations and implementations can share a file and a
+// line. Only the implementation owns a body in the parsed scope tree.
+function primarySource(node, group, bodies) {
+  const { filePath, startLine, declarationRole } = node.properties;
+  const matching = group.filter(
+    (def) => def.filePath === filePath && def.declarationRange.startLine === startLine + 1,
+  );
+  if (matching.length < 2 || node.label !== 'Method') return matching;
+  return matching.filter((def) => {
+    const id = makeScopeId({ filePath, range: def.declarationRange, kind: 'Function' });
+    return declarationRole === (bodies.has(id) ? 'implementation' : 'declaration');
+  });
+}
+
 function methodLocations(graph, parsed, names) {
+  const bodies = new Set(
+    parsed.flatMap((file) => file.scopes.filter((s) => s.kind === 'Block').map((s) => s.parent)),
+  );
   const methods = parsed.flatMap((file) =>
     file.localDefs.filter((def) => def.type === 'Method' || def.type === 'Function'),
   );
@@ -51,11 +69,9 @@ function methodLocations(graph, parsed, names) {
   const declarations = [];
   for (const node of graph.nodes) {
     if (node.label !== 'Method' && node.label !== 'Function') continue;
-    const { qualifiedName, name, filePath, startLine } = node.properties;
+    const { qualifiedName, name } = node.properties;
     const group = methods.filter((def) => def.qualifiedName === qualifiedName);
-    const primary = group.filter(
-      (def) => def.filePath === filePath && def.declarationRange.startLine === startLine + 1,
-    );
+    const primary = primarySource(node, group, bodies);
     assert.equal(primary.length, 1, 'Missing or ambiguous source for ' + node.id);
     assert.ok(!canonical.has(qualifiedName), 'Duplicate callable ' + qualifiedName);
     canonical.set(qualifiedName, location(primary[0]));

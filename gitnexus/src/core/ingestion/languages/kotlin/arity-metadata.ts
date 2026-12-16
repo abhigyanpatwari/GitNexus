@@ -1,11 +1,14 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { ParameterInfo } from '../../method-types.js';
-import { canonicalName } from './identifiers.js';
+import { canonicalName, qualifiedKotlinInt } from './identifiers.js';
 import { extensionReceiverNode, extensionReceiverType } from './receiver-binding.js';
 import { kotlinNominalType } from './nullable-heritage.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
-import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
+import {
+  declarationParameterTypes,
+  memoizeDeclarationFact,
+} from '../../method-extractors/declaration-facts.js';
 
 type LambdaTypeResult = string | true | undefined;
 
@@ -93,8 +96,19 @@ export function kotlinParameterBinding(params: readonly KotlinParameter[]) {
   return { parameterNames, requiredParameterNames, requiredParameterCount: required.length };
 }
 
+// A local Int and kotlin.Int can coexist in one overload set. Use the raw
+// JVM fact to keep the same qualified type in structure and scope resolution.
+export const kotlinParameters = memoizeDeclarationFact((node) => {
+  const params = kotlinMethodConfig.extractParameters(node);
+  if (!params.some((p) => p.rawType?.startsWith('kotlin'))) return params;
+  return params.map((p) => {
+    const type = qualifiedKotlinInt(p.rawType);
+    return type ? { ...p, type, rawType: type } : p;
+  });
+});
+
 export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetadata {
-  const params = kotlinMethodConfig.extractParameters?.(fnNode) ?? [];
+  const params = kotlinParameters(fnNode);
   const variadicIndex = params.findIndex((param) => param.isVariadic);
   const hasVararg = variadicIndex >= 0;
   const lambdaTailType =
@@ -144,8 +158,8 @@ function overloadedVariadicNames(body: SyntaxNode): ReadonlySet<string> {
   const overloaded = new Set<string>();
   for (const member of body.namedChildren) {
     if (member.type !== 'function_declaration' || extensionReceiverNode(member)) continue;
-    const params = kotlinMethodConfig.extractParameters?.(member);
-    if (!params?.some((p) => p.isVariadic)) continue;
+    const params = kotlinParameters(member);
+    if (!params.some((p) => p.isVariadic)) continue;
     const name = kotlinMethodConfig.extractName?.(member);
     if (!name) continue;
     if (seen.has(name)) overloaded.add(name);
@@ -159,8 +173,8 @@ export function kotlinMethodIdSuffix(node: SyntaxNode, arity: number): string | 
   const extension = kotlinExtensionIdSuffix(node, arity);
   if (extension || node.parent?.type !== 'class_body' || node.type !== 'function_declaration')
     return extension;
-  const params = kotlinMethodConfig.extractParameters?.(node);
-  if (!params?.some((p) => p.isVariadic)) return;
+  const params = kotlinParameters(node);
+  if (!params.some((p) => p.isVariadic)) return;
   const name = kotlinMethodConfig.extractName?.(node);
   if (!name || !overloadedVariadicNames(node.parent).has(name)) return;
   const types = params.map((p) => (p.rawType ?? p.type ?? '?') + (p.isVariadic ? '...' : ''));

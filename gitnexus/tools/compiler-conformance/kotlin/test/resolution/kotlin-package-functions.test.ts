@@ -11,6 +11,27 @@ import {
 } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('isolates custom folders when settings compute project paths', async () => {
+  await assertCachedCalls(
+    {
+      'settings.gradle.kts': `rootProject.name="app"
+val list = arrayOf(":feature", ":shared")
+include(*list)`,
+      'feature/App.kt': `package api
+fun app() = helper()
+fun open() = exposed()`,
+      'shared/Api.kt': `package api
+internal fun helper() = 1
+fun exposed() = 2
+fun local() = helper()`,
+    },
+    [
+      'Function:feature/App.kt:open#0 -> Function:shared/Api.kt:exposed#0',
+      'Function:shared/Api.kt:local#0 -> Function:shared/Api.kt:helper#0',
+    ],
+  );
+}, 120_000);
+
 it('checks enclosing conversions when the local overload has the wrong arity', async () => {
   await assertCachedCalls(
     {

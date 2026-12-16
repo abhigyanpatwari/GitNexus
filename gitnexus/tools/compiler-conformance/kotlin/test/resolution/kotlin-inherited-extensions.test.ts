@@ -1,6 +1,97 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('checks numeric and non-null bounds on star-projected collection receivers', async () => {
+  await assertCachedCalls(
+    {
+      'Shapes.kt': `package bounded
+class Label
+fun <T : Any> List<T>.nonNullItems() = 1
+fun <T : Any> List<T?>.nullableItems() = 2
+fun <T : Number> Iterable<T>.sumTag() = 3
+fun <T> List<T>.anyItems() = 4`,
+      'Uses.kt': `package bounded
+fun concrete(a: List<Label>) = a.nonNullItems()
+fun nullable(a: List<Label?>) = a.nullableItems()
+fun captured(a: List<*>) = a.anyItems()
+fun nullableStar(a: List<*>) = a.nullableItems()
+fun numbers(a: List<Int>) = a.sumTag()
+fun doubles(a: List<Double>) = a.sumTag()`,
+      'Rejected.kt': `package bounded
+fun unknown(a: List<*>) = a.nonNullItems()
+fun optional(a: List<Label?>) = a.nonNullItems()
+fun unknownNumber(a: List<*>) = a.sumTag()
+fun unsignedNumber(a: List<UInt>) = a.sumTag()
+fun nullableNumber(a: List<Int?>) = a.sumTag()
+fun letter(a: List<Char>) = a.sumTag()
+fun label(a: List<Label>) = a.sumTag()`,
+    },
+    [
+      'Function:Uses.kt:captured#1~List -> Function:Shapes.kt:anyItems#0~receiver:List<T>',
+      'Function:Uses.kt:concrete#1~List -> Function:Shapes.kt:nonNullItems#0~receiver:List<T>',
+      'Function:Uses.kt:doubles#1~List -> Function:Shapes.kt:sumTag#0~receiver:Iterable<T>',
+      'Function:Uses.kt:nullable#1~List -> Function:Shapes.kt:nullableItems#0~receiver:List<T?>',
+      'Function:Uses.kt:nullableStar#1~List -> Function:Shapes.kt:nullableItems#0~receiver:List<T?>',
+      'Function:Uses.kt:numbers#1~List -> Function:Shapes.kt:sumTag#0~receiver:Iterable<T>',
+    ],
+  );
+}, 120_000);
+
+it('binds generic collection receivers and keeps bounds and concrete overloads on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Extensions.kt': `package api
+open class Item
+class Part : Item()
+class Other
+fun <T> List<T>.tag() = 1
+fun <T> Iterable<T>.describeTag() = 2
+fun <T : Item> List<T>.bounded() = 3
+fun <T> Map<T,T>.same() = 4
+fun <K, V> Map<K,V>.pair() = 5
+fun <T> List<T?>.nullable() = 6
+fun <T> List<List<T>>.nested() = 7
+fun <T> List<T>.over() = 8
+fun <T> List<T>.stars() = 11
+fun <T> List<T>.checked() where T : Item = 12`,
+      'Main.kt': `package api
+fun List<Item>.over() = 10
+fun simple(a: List<Item>) = a.tag()
+fun builtIn(a: List<String>) = a.tag()
+fun sub(a: MutableList<Item>) = a.describeTag()
+fun bounded(a: List<Item>) = a.bounded()
+fun boundedSub(a: List<Part>) = a.bounded()
+fun pair(a: Map<Item,Other>) = a.pair()
+fun repeat(a: Map<Item,Item>) = a.same()
+fun nullable(a: List<Item?>) = a.nullable()
+fun nested(a: List<List<Item>>) = a.nested()
+fun choose(a: List<Item>) = a.over()
+fun other(a: List<Other>) = a.over()
+fun star(a: List<*>) = a.stars()
+fun constrained(a: List<Item>) = a.checked()`,
+      'Bad.kt': `package api
+fun different(a: Map<Item,Other>) = a.same()
+fun badBound(a: List<Other>) = a.bounded()
+fun badWhere(a: List<Other>) = a.checked()`,
+    },
+    [
+      'Function:Main.kt:bounded#1~List -> Function:Extensions.kt:bounded#0~receiver:List<T>',
+      'Function:Main.kt:boundedSub#1~List -> Function:Extensions.kt:bounded#0~receiver:List<T>',
+      'Function:Main.kt:builtIn#1~List -> Function:Extensions.kt:tag#0~receiver:List<T>',
+      'Function:Main.kt:choose#1~List -> Function:Main.kt:over#0~receiver:List<Item>',
+      'Function:Main.kt:constrained#1~List -> Function:Extensions.kt:checked#0~receiver:List<T>',
+      'Function:Main.kt:nested#1~List -> Function:Extensions.kt:nested#0~receiver:List<List<T>>',
+      'Function:Main.kt:nullable#1~List -> Function:Extensions.kt:nullable#0~receiver:List<T?>',
+      'Function:Main.kt:other#1~List -> Function:Extensions.kt:over#0~receiver:List<T>',
+      'Function:Main.kt:pair#1~Map -> Function:Extensions.kt:pair#0~receiver:Map<K,V>',
+      'Function:Main.kt:repeat#1~Map -> Function:Extensions.kt:same#0~receiver:Map<T,T>',
+      'Function:Main.kt:simple#1~List -> Function:Extensions.kt:tag#0~receiver:List<T>',
+      'Function:Main.kt:star#1~List -> Function:Extensions.kt:stars#0~receiver:List<T>',
+      'Function:Main.kt:sub#1~MutableList -> Function:Extensions.kt:describeTag#0~receiver:Iterable<T>',
+    ],
+  );
+}, 120_000);
+
 it('uses the declared custom iterable element only inside the loop', async () => {
   await assertCachedCalls(
     {
