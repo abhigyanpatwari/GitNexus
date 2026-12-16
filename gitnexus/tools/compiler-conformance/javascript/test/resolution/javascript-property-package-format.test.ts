@@ -2,17 +2,18 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
-import { createFileResultsFixture } from '../helpers/file-results-fixture.js';
-import { graphIdentity } from '../helpers/graph-identity.js';
-import { javascriptParseContext } from '../../src/core/ingestion/languages/javascript/parse-context.js';
-import { javascriptScopeResolver } from '../../src/core/ingestion/languages/javascript/scope-resolver.js';
-import { runScopeResolution } from '../../src/core/ingestion/scope-resolution/pipeline/run.js';
-import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
-import { createSemanticModel } from '../../src/core/ingestion/model/semantic-model.js';
-import { closeLbug, executeQuery, initLbug } from '../../src/core/lbug/lbug-adapter.js';
-import { initGitRepo } from '../helpers/temp-git-repo.js';
-import { gitCommitAll } from '../helpers/incremental-test-repo.js';
+import { bundledParseWorker } from '../../../bundled-worker.mjs';
+import { expect, it } from '../../../support/fixtures.js';
+import { createFileResultsFixture } from '../../../../../test/helpers/file-results-fixture.js';
+import { graphIdentity } from '../../../../../test/helpers/graph-identity.js';
+import { javascriptParseContext } from '../../../../../dist/core/ingestion/languages/javascript/parse-context.js';
+import { javascriptScopeResolver } from '../../../../../dist/core/ingestion/languages/javascript/scope-resolver.js';
+import { runScopeResolution } from '../../../../../dist/core/ingestion/scope-resolution/pipeline/run.js';
+import { createKnowledgeGraph } from '../../../../../dist/core/graph/graph.js';
+import { createSemanticModel } from '../../../../../dist/core/ingestion/model/semantic-model.js';
+import { closeLbug, executeQuery, initLbug } from '../../../../../dist/core/lbug/lbug-adapter.js';
+import { initGitRepo } from '../../../../../test/helpers/temp-git-repo.js';
+import { gitCommitAll } from '../../../../../test/helpers/incremental-test-repo.js';
 
 const legacySource = 'const obj = { [077]() {} }; function use() { obj[077](); }';
 const jsxSource = 'const obj = { [077]() { return <i />; } }; function use() { obj[077](); }';
@@ -53,7 +54,7 @@ it.each([
 it('changes only format-sensitive parse results on a package-only edit', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-property-package-'));
   try {
-    const fixture = await createFileResultsFixture(root, {
+    const sources = {
       'script.js': legacySource,
       'script.jsx': jsxSource,
       'explicit/plain.jsx': legacySource,
@@ -69,7 +70,8 @@ it('changes only format-sensitive parse results on a package-only edit', async (
       'nested/script.js': legacySource,
       'syntax.js': legacySource + '\nexport {};',
       'ordinary.js': ordinarySource,
-    });
+    };
+    const fixture = await createFileResultsFixture(root, sources, bundledParseWorker);
     for (const format of [undefined, 'module', 'commonjs']) {
       if (format)
         await writeFile(path.join(fixture.repo, 'package.json'), JSON.stringify({ type: format }));

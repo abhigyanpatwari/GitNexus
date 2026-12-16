@@ -18,9 +18,12 @@
  * `SignalService.other` and the free function `makeSignal` — so resolving to the
  * wrong owner is a detectable failure rather than a coin flip that looks right.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
-import path from 'path';
+import path from 'node:path';
 import {
+  describe,
+  it,
+  expect,
+  beforeAll,
   FIXTURES,
   getRelationships,
   hasAccessesAtSite,
@@ -28,7 +31,7 @@ import {
   suppressionReasonsAt,
   type OutcomeSite,
   type PipelineResult,
-} from './helpers.js';
+} from '../../../support/fixtures.js';
 
 describe('member-call producers (W2-1)', () => {
   let result: PipelineResult;
@@ -50,8 +53,8 @@ describe('member-call producers (W2-1)', () => {
       (e) => e.source === 'readFree' && e.targetLabel === 'Property',
     );
     expect(edge).toBeDefined();
-    expect(edge!.rel.targetId).toContain('makeSignal.secretFlag');
-    expect(edge!.rel.confidence).toBe(0.9);
+    expect(edge?.rel.targetId).toContain('makeSignal.secretFlag');
+    expect(edge?.rel.confidence).toBe(0.9);
   });
 
   it('resolves a member-call producer to the METHOD that returned the shape', () => {

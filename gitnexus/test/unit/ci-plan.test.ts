@@ -130,7 +130,15 @@ it.each([
     ['quality', 'cli', 'conformance'],
   ],
   [
+    ['gitnexus/test/fixtures/lang-resolution/member-call-producer/src/consumer.js'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
     ['gitnexus/test/fixtures/lang-resolution/nuxt-auto-imports/app.ts'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
+    ['gitnexus/test/fixtures/lang-resolution/parameter-producer/src/nested-block.js'],
     ['quality', 'cli', 'conformance'],
   ],
   [

@@ -27,7 +27,9 @@ const conformanceInputs = new RegExp(
 );
 const conformanceFixtureRoots = [
   'lang-resolution/field-types/',
+  'lang-resolution/member-call-producer/',
   'lang-resolution/nuxt-auto-imports/',
+  'lang-resolution/parameter-producer/',
   'lang-resolution/polyglot-property-isolation/',
   'lang-resolution/spring-conditional-app/',
   'lang-resolution/spring-constructor-bean-lookup/',

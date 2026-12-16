@@ -15,9 +15,12 @@
  * name inference must refuse, so an edge to the RIGHT one is only meaningful
  * while the wrong one is also a candidate.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
-import path from 'path';
+import path from 'node:path';
 import {
+  describe,
+  it,
+  expect,
+  beforeAll,
   FIXTURES,
   getRelationships,
   hasAccessesAtSite,
@@ -25,7 +28,7 @@ import {
   suppressionReasonsAt,
   type OutcomeSite,
   type PipelineResult,
-} from './helpers.js';
+} from '../../../support/fixtures.js';
 
 describe('caller-derived parameter types (W2-2)', () => {
   let result: PipelineResult;

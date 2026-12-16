@@ -32,10 +32,13 @@
  * miss. That pair guards the PHP parity view itself; a raw shared-index handoff
  * would make the root file resolve even though the traversal count stayed one.
  */
-import { describe, it, expect } from 'vitest';
-import { phpScopeResolver } from '../../src/core/ingestion/languages/php/scope-resolver.js';
-import type { ComposerConfig } from '../../src/core/ingestion/language-config.js';
-import { CountingSet, expectDistinctFileSetsGetOwnIndex } from '../helpers/counting-file-set.js';
+import { describe, it, expect } from '../../../support/fixtures.js';
+import { phpScopeResolver } from '../../../../../dist/core/ingestion/languages/php/scope-resolver.js';
+import type { ComposerConfig } from '../../../../../dist/core/ingestion/language-config.js';
+import {
+  CountingSet,
+  expectDistinctFileSetsGetOwnIndex,
+} from '../../../../../test/helpers/counting-file-set.js';
 
 const { resolveImportTarget } = phpScopeResolver;
 

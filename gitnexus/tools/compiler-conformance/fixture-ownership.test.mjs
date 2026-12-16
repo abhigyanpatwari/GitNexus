@@ -537,6 +537,50 @@ test('guards shared resolution suites without claiming unrelated products or met
   );
 });
 
+test('checks filename and source pairs in table-driven resolver fixtures', () => {
+  const source = `
+    const legacy = 'const obj = { [077]() {} };';
+    const cases = [
+      ['process import', 'main.js', "import runtime from 'process';", 'env', true],
+      ['controller', 'User.php', '<?php class User {}'],
+      ['metadata', 'other.js', 'Function:other.js:read'],
+    ] as const;
+    it.each(cases)('%s', (label, file, content) => writeFixtureRepo(root, { [file]: content }));
+    it.each([['component.jsx', legacy]])('%s', (file, source) => run(file, source));
+  `;
+  const suite = 'integration/resolvers/receiver-origin-provider-review.test.ts';
+  const paths = (provider) => fixtureUses(provider, source, suite).map((issue) => issue.path);
+  assert.deepEqual(paths('javascript'), ['main.js', 'component.jsx']);
+  assert.deepEqual(paths('php'), ['User.php']);
+  assert.deepEqual(fixtureUses('javascript', source, 'integration/embedding.test.ts'), []);
+});
+
+test('checks the importing file in conformance suites that exercise resolver adapters', () => {
+  const source = `
+    const from = 'app/Main.php';
+    const { resolveImportTarget } = phpScopeResolver;
+    resolveImportTarget('User', from, files, config);
+  `;
+  const uses = fixtureUses('php', source, 'integration/php-import-index-reuse.test.ts');
+  assert.deepEqual(
+    uses.map((issue) => issue.path),
+    ['app/Main.php'],
+  );
+  assert.deepEqual(fixtureUses('php', source, 'unit/php-import-target-parity.test.ts'), []);
+});
+
+test('checks the source and file passed to the method extraction helper', () => {
+  const source = `
+    const code = 'class Example { #private() {} }';
+    parseAndExtractMethods(parser, code, SupportedLanguages.JavaScript, 'src/example.js');
+  `;
+  const uses = fixtureUses('javascript', source, 'integration/has-method.test.ts');
+  assert.deepEqual(
+    uses.map((issue) => issue.path),
+    ['src/example.js'],
+  );
+});
+
 test('detects migrated Kotlin and Dart fixtures outside the Vitest resolver directory', () => {
   const examples = [
     ['kotlin', 'inheritance-source-visibility-review', 'Child.kt', 'class Child : Base()'],
@@ -558,6 +602,8 @@ test('reserves provider project paths even when a suite is outside the resolver 
   for (const [owner, folder] of [
     ['javascript', 'js-consumer-before-provider'],
     ['javascript', 'javascript-array-method-callback'],
+    ['javascript', 'member-call-producer'],
+    ['javascript', 'parameter-producer'],
     ['php', 'php-calls'],
     ['typescript', 'ts-references'],
     ['typescript', 'nuxt-auto-imports'],

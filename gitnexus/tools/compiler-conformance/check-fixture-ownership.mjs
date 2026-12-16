@@ -82,6 +82,7 @@ const rules = new Map([
       ['.js', '.jsx', '.mjs', '.cjs'],
       [
         /(?:^|\/)(?:compiler-conformance|lang-resolution|cross-file-binding)\/(?:js|javascript)-[^/]+/,
+        /(?:^|\/)lang-resolution\/(?:member-call-producer|parameter-producer)(?:\/|$)/,
       ],
       /\b(?:import\s*["']|(?:class|import|export|let|const|var|function)\s+[\p{L}_$*{]|module\.exports\b|require\s*\()/u,
       // Route tests exercise HTTP discovery. The worker recovery test injects
@@ -456,7 +457,26 @@ function fixtureRow(node, parent, bindings, policy) {
   return source && policy.matchesSource(literal(source.value, bindings)) ? file : undefined;
 }
 
+function sourcePair(filename, source, bindings, policy) {
+  const file = literal(filename, bindings);
+  return policy.sourceFile(file) && policy.matchesSource(literal(source, bindings))
+    ? file
+    : undefined;
+}
+
+// Table-driven tests may build a file map with a computed key in the callback.
+// Check adjacent filename and source columns while both are still literals.
+function tupleFixture(elements, bindings, policy) {
+  for (let i = 0; i + 1 < elements.length; i++) {
+    const file = sourcePair(elements[i], elements[i + 1], bindings, policy);
+    if (file) return file;
+  }
+  return undefined;
+}
+
 function virtualSource(node, parent, bindings, policy) {
+  if (node.type === 'ArrayExpression' && policy.resolutionRows)
+    return tupleFixture(node.elements, bindings, policy);
   if (node.type !== 'ObjectProperty') return undefined;
   const row = policy.resolutionRows && fixtureRow(node, parent, bindings, policy);
   if (row) return row;
@@ -562,6 +582,19 @@ function fixturePathArgument(paths, bindings, actualFs, policy) {
   return '';
 }
 
+function resolutionArgument(method, args, bindings, policy) {
+  if (method === 'runFixture') {
+    const project = literal(args[0], bindings);
+    if (policy.ownsProject('lang-resolution/' + project)) return project;
+  }
+  if (method === 'parseAndExtractMethods') return sourcePair(args[3], args[1], bindings, policy);
+  if (method === 'resolveImportTarget') {
+    const from = literal(args[1], bindings);
+    if (policy.sourceFile(from)) return from;
+  }
+  return '';
+}
+
 function fixtureArgument(
   node,
   bindings,
@@ -574,13 +607,9 @@ function fixtureArgument(
     const fixture = fixturePathArgument(paths, bindings, actualFs, policy);
     if (fixture) return fixture;
   }
-  if (policy.resolutionRows && method === 'runFixture') {
-    const project = literal(node.arguments[0], bindings);
-    if (policy.ownsProject('lang-resolution/' + project)) return project;
-  }
   if (isProject && (method === 'useFixture' || method === 'writeFixtureRepo'))
     return sourceMapFixture(node.arguments[1], bindings, policy.projectFile);
-  return '';
+  return policy.resolutionRows ? resolutionArgument(method, node.arguments, bindings, policy) : '';
 }
 
 function writtenFixture(node, bindings, { identifier, binding }, mocked, policy) {
@@ -672,7 +701,7 @@ export function fixtureUses(
       writtenFixture(node, bindings, call, mocked, policy);
     if (match) findings.push({ line: node.loc.start.line, method: call.method, path: match });
   }
-  traverse(tree, { 'ObjectProperty|CallExpression|NewExpression': visit });
+  traverse(tree, { 'ObjectProperty|ArrayExpression|CallExpression|NewExpression': visit });
   const reportedPaths = new Set(findings.map((issue) => issue.path));
   return [...findings, ...inlineSources.filter((issue) => !reportedPaths.has(issue.path))];
 }
