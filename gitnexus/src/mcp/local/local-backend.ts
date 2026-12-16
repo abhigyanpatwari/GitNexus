@@ -4292,6 +4292,10 @@ export class LocalBackend {
           method?: string;
         }>
       >();
+      // The route's own `handlerSymbolId` names its handler. HANDLES_ROUTE also
+      // links the handler's File to every route (linkRouteOwner), so the edge
+      // list alone cannot tell a File from the Method a controller route runs.
+      const ownHandlerByRoute = new Map<string, string>();
       try {
         for (const ids of chunk(
           routeDefinitions.map((def) => def.id as string),
@@ -4303,7 +4307,9 @@ export class LocalBackend {
             MATCH (handler)-[r:CodeRelation {type: 'HANDLES_ROUTE'}]->(route:Route)
             WHERE route.id IN $routeIds
             RETURN route.id AS routeId, handler.id AS handlerId, handler.name AS handlerName,
-                   handler.filePath AS handlerFilePath, route.name AS url, route.method AS method
+                   handler.filePath AS handlerFilePath, route.name AS url, route.method AS method,
+                   route.handlerSymbolId AS ownHandlerId
+            ORDER BY routeId, handlerId
           `,
             { routeIds: ids },
           );
@@ -4313,11 +4319,14 @@ export class LocalBackend {
               ['handlerFilePath', 3],
               ['url', 4],
               ['method', 5],
+              ['ownHandlerId', 6],
             ]);
             assertSymbolIdentity(queryRowValue(row, 'handlerId', 1));
             const routeId = String(row.routeId ?? row[0] ?? '');
             const handlerId = String(row.handlerId ?? row[1] ?? '');
             if (!routeId || !handlerId) continue;
+            const ownHandlerId = row.ownHandlerId ?? row[6];
+            if (ownHandlerId) ownHandlerByRoute.set(routeId, String(ownHandlerId));
             const list = handlersByRoute.get(routeId) ?? [];
             list.push({
               handlerId,
@@ -4340,8 +4349,12 @@ export class LocalBackend {
           def.follow_up = { tool: 'route_map', route: url };
         }
         const handlers = handlersByRoute.get(def.id);
+        const ownHandlerId = ownHandlerByRoute.get(def.id);
         const preferred =
-          handlers?.find((h) => h.handlerId.startsWith('Function:')) ?? handlers?.[0];
+          handlers?.find((h) => h.handlerId === ownHandlerId) ??
+          handlers?.find((h) => h.handlerId.startsWith('Function:')) ??
+          handlers?.find((h) => !h.handlerId.startsWith('File:')) ??
+          handlers?.[0];
         if (preferred) {
           def.handlerSymbolId = preferred.handlerId;
           if (preferred.handlerName) def.handlerName = preferred.handlerName;

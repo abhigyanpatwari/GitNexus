@@ -23,14 +23,30 @@ vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
 const HANDLER_ID = 'Function:src/server.ts:postInvoice';
 const ROUTE_ID = 'Route:POST /api/invoices';
 const LEDGER_ID = 'Class:src/ledger.ts:LedgerBook';
+const CONTROLLER_FILE = 'src/invoices.controller.ts';
+const METHOD_ID = `Method:${CONTROLLER_FILE}:InvoicesController.list`;
+const METHOD_ROUTE_ID = 'Route:GET /invoices';
+
+// The pipeline links a route to its handler's File as well as to the handler
+// (linkRouteOwner), and records the handler itself on the Route node.
+const routeOwners = (routeId: string, fileId: string, handlerLabel: string, handlerId: string) => [
+  `MATCH (f:File), (r:Route) WHERE f.id = '${fileId}' AND r.id = '${routeId}'
+   CREATE (f)-[:CodeRelation {type: 'HANDLES_ROUTE', confidence: 1.0, reason: 'express', step: 0}]->(r)`,
+  `MATCH (h:${handlerLabel}), (r:Route) WHERE h.id = '${handlerId}' AND r.id = '${routeId}'
+   CREATE (h)-[:CodeRelation {type: 'HANDLES_ROUTE', confidence: 1.0, reason: 'express', step: 0}]->(r)`,
+];
 
 const SEED = [
   `CREATE (:Function {id: '${HANDLER_ID}', name: 'postInvoice', filePath: 'src/server.ts', startLine: 3, endLine: 8, isExported: true, content: 'function postInvoice() {}', description: ''})`,
   `CREATE (:Class {id: '${LEDGER_ID}', name: 'LedgerBook', filePath: 'src/ledger.ts', startLine: 0, endLine: 20, isExported: true, content: 'class LedgerBook {}', description: ''})`,
-  `CREATE (:Route {id: '${ROUTE_ID}', name: '/api/invoices', filePath: 'src/server.ts', method: 'POST'})`,
+  `CREATE (:File {id: 'File:src/server.ts', name: 'server.ts', filePath: 'src/server.ts', content: ''})`,
+  `CREATE (:File {id: 'File:${CONTROLLER_FILE}', name: 'invoices.controller.ts', filePath: '${CONTROLLER_FILE}', content: ''})`,
+  `CREATE (:Method {id: '${METHOD_ID}', name: 'list', filePath: '${CONTROLLER_FILE}', startLine: 4, endLine: 6, isExported: false, content: 'list() {}', description: ''})`,
+  `CREATE (:Route {id: '${ROUTE_ID}', name: '/api/invoices', filePath: 'src/server.ts', method: 'POST', handlerSymbolId: '${HANDLER_ID}'})`,
+  `CREATE (:Route {id: '${METHOD_ROUTE_ID}', name: '/invoices', filePath: '${CONTROLLER_FILE}', method: 'GET', handlerSymbolId: '${METHOD_ID}'})`,
   `CREATE (:Process {id: 'proc:post-invoice', label: 'PostInvoice', heuristicLabel: 'Post invoice', processType: 'intra_community', stepCount: 1, communities: [], entryPointId: '${HANDLER_ID}', terminalId: '${HANDLER_ID}'})`,
-  `MATCH (h:Function), (r:Route) WHERE h.id = '${HANDLER_ID}' AND r.id = '${ROUTE_ID}'
-   CREATE (h)-[:CodeRelation {type: 'HANDLES_ROUTE', confidence: 1.0, reason: 'express', step: 0}]->(r)`,
+  ...routeOwners(ROUTE_ID, 'File:src/server.ts', 'Function', HANDLER_ID),
+  ...routeOwners(METHOD_ROUTE_ID, `File:${CONTROLLER_FILE}`, 'Method', METHOD_ID),
   `MATCH (h:Function), (p:Process) WHERE h.id = '${HANDLER_ID}' AND p.id = 'proc:post-invoice'
    CREATE (h)-[:CodeRelation {type: 'STEP_IN_PROCESS', confidence: 1.0, reason: '', step: 1}]->(p)`,
 ];
@@ -59,7 +75,7 @@ withTestLbugDB(
         });
       });
 
-      it('links a Route hit to its handler', async () => {
+      it('links a Route hit to its handler, not to the handler file', async () => {
         const result = await query('invoices');
 
         expect(result.error).toBeUndefined();
@@ -69,6 +85,12 @@ withTestLbugDB(
           handlerName: 'postInvoice',
           routes: [{ url: '/api/invoices', method: 'POST' }],
           follow_up: { tool: 'route_map', route: '/api/invoices' },
+        });
+        expect(result.definitions?.find((s) => s.id === METHOD_ROUTE_ID)).toMatchObject({
+          type: 'Route',
+          handlerSymbolId: METHOD_ID,
+          handlerName: 'list',
+          handlerFilePath: CONTROLLER_FILE,
         });
       });
     });
@@ -89,7 +111,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'abc123',
-          stats: { files: 2, nodes: 4, communities: 0, processes: 1 },
+          stats: { files: 3, nodes: 8, communities: 0, processes: 1 },
         },
       ]);
       const backend = new LocalBackend();
