@@ -48,6 +48,8 @@ function nullableRank(argument: string, paramType: string): number | undefined {
     : undefined;
 }
 
+// <Int:nodeId> identifies a user declaration named Int. A signed literal
+// is represented by plain Int and can still take its width from the parameter.
 function differentIntegerTypes(argument: string, paramType: string): boolean {
   return (
     (argument.startsWith('<Int:') && BASIC_TYPES.has(paramType.replace(/\?$/, ''))) ||
@@ -115,6 +117,7 @@ function commonLambdaType(
   methods: readonly SymbolDefinition[],
   arg: string,
   index: number,
+  named: boolean,
 ): string {
   let expected: string | undefined;
   for (const method of methods) {
@@ -125,7 +128,9 @@ function commonLambdaType(
     if (accepts === undefined || (expected !== undefined && type !== expected)) return '';
     expected = type;
   }
-  return expected ?? '';
+  // Only a label-bound slot can reject the original marker here. A trailing
+  // lambda may still skip a default parameter when checking a constructor.
+  return expected ?? (named ? arg : '');
 }
 
 // An incompatible value (including a spread element) cannot supply a
@@ -143,12 +148,13 @@ function acceptsValues(def: SymbolDefinition, args: readonly string[]): boolean 
 export function kotlinOverloadArguments(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
+  named?: readonly string[],
 ): readonly string[] | undefined {
-  const args = site.argumentTypes;
+  const args = named ?? site.argumentTypes;
   // Named values are not positional evidence. The arity hook binds their
   // labels and verifies required parameters. The argument view below
   // binds a trailing lambda independently of the vararg it follows.
-  if (methods[0]?.type === 'Function' && site.callForm === 'free') {
+  if (!named && methods[0]?.type === 'Function' && site.callForm === 'free') {
     if (site.namedArguments?.length) return;
     const spread = site.spreadArguments?.firstPositional;
     if (spread !== undefined && !site.hasTrailingLambda) return args?.slice(0, spread);
@@ -157,10 +163,13 @@ export function kotlinOverloadArguments(
   const choices = candidatesByArity(methods, site.arity, (def) =>
     kotlinArityCompatibility(def, site),
   );
-  const views = argumentViews(choices, args.length, site.hasTrailingLambda === true).filter((def) =>
-    acceptsValues(def, args),
+  const parameters = named
+    ? choices.map((def) => namedParameterView(def, site, named))
+    : argumentViews(choices, args.length, site.hasTrailingLambda === true);
+  const views = parameters.filter((def) => acceptsValues(def, args));
+  return args.map((arg, i) =>
+    isKotlinLambda(arg) ? commonLambdaType(views, arg, i, named !== undefined) : arg,
   );
-  return args.map((arg, i) => (isKotlinLambda(arg) ? commonLambdaType(views, arg, i) : arg));
 }
 
 // Positional arguments stop advancing at a vararg. A lambda outside
@@ -194,15 +203,29 @@ function argumentViews(
   });
 }
 
+// A named vararg can take the whole array. With a spread, capture already
+// supplied its element type and the ordinary parameter type applies.
+function varargArrayType(type: string | undefined): string {
+  if (!type) return '';
+  const element = unqualifiedInteger(type);
+  return element !== 'String' && BASIC_TYPES.has(element) ? element + 'Array' : 'Array';
+}
+
 // Arity has already checked labels, omissions and positional order. Project
 // each surviving declaration into source order before comparing conversions.
 function namedParameterView(def: SymbolDefinition, site: ReferenceSite, args: readonly string[]) {
   const names = def.parameterNames;
   const types = integerParameterTypes(def) ?? def.declaredParameterTypes ?? def.parameterTypes;
-  if (!names || !types || def.variadicParameter || site.spreadArguments || site.hasTrailingLambda)
-    return { ...def, parameterTypes: [], declaredParameterTypes: undefined };
+  if (!names || !types) return { ...def, parameterTypes: [], declaredParameterTypes: undefined };
   const slots = new Map(names.map((name, index) => [name, types[index]]));
-  const parameterTypes = types.slice(0, args.length);
+  // Positional values repeat the vararg element type. A label can skip the
+  // vararg entirely, and an outside lambda always fills the final slot.
+  const vararg = def.variadicParameter;
+  const limit = vararg && !site.namedArguments?.includes(vararg.name) ? vararg.index : args.length;
+  const parameterTypes = args.map((_, i) => types[Math.min(i, limit)] ?? '');
+  if (vararg && !site.spreadArguments?.names?.includes(vararg.name))
+    slots.set(vararg.name, varargArrayType(types[vararg.index]));
+  if (site.hasTrailingLambda) parameterTypes[args.length - 1] = types[names.length - 1] ?? '';
   site.namedArguments?.forEach((name, index) => {
     const position = site.namedArgumentPositions?.[index] ?? index;
     parameterTypes[position] = slots.get(name) ?? '';
@@ -211,7 +234,11 @@ function namedParameterView(def: SymbolDefinition, site: ReferenceSite, args: re
 }
 
 function conversionRank(trailingLambda: boolean, named?: ReferenceSite): ConversionRankFn {
-  return Object.assign((arg: string, param: string) => rankKotlinConversion(arg, param), {
+  const rank = (arg: string, param: string) => {
+    if (named && isKotlinLambda(arg) && acceptsLambda(param, arg) === false) return Infinity;
+    return rankKotlinConversion(arg, param);
+  };
+  return Object.assign(rank, {
     ranksDeclaredParameterTypes: true,
     unknownArgumentsAreOpaque: true,
     // A sole member (including a generated setter) needs no overload choice.

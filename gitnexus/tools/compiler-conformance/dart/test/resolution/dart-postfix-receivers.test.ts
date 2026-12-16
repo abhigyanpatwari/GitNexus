@@ -1082,6 +1082,65 @@ void valid(List<Writer> writers, Index<int Function()> key) { writers[key].write
   );
 }, 120_000);
 
+it('resolves a qualified int key before accepting the subscript', async () => {
+  await assertCachedCalls(
+    {
+      'custom.dart': `class int {}`,
+      'alias.dart': `import 'dart:core' as sdk;
+typedef int = sdk.int;`,
+      'app.dart': `import 'dart:core';
+import 'custom.dart' as other;
+import 'alias.dart' as alias;
+import 'dart:core' as sdk;
+class Writer { void write() {} }
+void shadow(List<Writer> xs, dynamic seed){ other.int k = seed; xs[k].write(); }
+void argument(List<Writer> xs, other.int k){ xs[k].write(); }
+void knownAlias(List<Writer> xs, dynamic seed){ alias.int k = seed; xs[k].write(); }
+void knownCore(List<Writer> xs, dynamic seed){ sdk.int k = seed; xs[k].write(); }
+void literal(List<Writer> xs){ xs[1].write(); }
+void fraction(List<Writer> xs){ xs[1.5].write(); }
+void exponent(List<Writer> xs){ xs[1e2].write(); }`,
+    },
+    [
+      'Function:app.dart:knownAlias -> Method:app.dart:Writer.write#0',
+      'Function:app.dart:knownCore -> Method:app.dart:Writer.write#0',
+      'Function:app.dart:literal -> Method:app.dart:Writer.write#0',
+    ],
+  );
+}, 120_000);
+
+it('checks null against SDK types, aliases and prefixed declarations on replay', async () => {
+  await assertCachedCalls(
+    {
+      'trace.dart': `import 'dart:core';
+import 'dart:core' as sdk;
+typedef Trace = StackTrace;
+class Log {
+  void record(StackTrace trace) {}
+  void qualified(sdk.StackTrace trace) {}
+  void aliased(Trace trace) {}
+  void optional(StackTrace? trace) {}
+  void errors(Error value) {}
+  void match(Match value) {}
+  void safe(Object? value) {}
+}
+void plain(List<Log> xs) { xs[0].record(null); }
+void prefix(List<Log> xs) { xs[0].qualified(null); }
+void alias(List<Log> xs) { xs[0].aliased(null); }
+void nullable(List<Log> xs) { xs[0].optional(null); }
+void error(List<Log> xs) { xs[0].errors(null); }
+void matcher(List<Log> xs) { xs[0].match(null); }
+void valid(List<Log> xs, StackTrace t) { xs[0].record(t); }
+void safe(List<Log> xs) { xs[0].safe(null); }`,
+    },
+    [
+      'Function:trace.dart:nullable -> Method:trace.dart:Log.optional#1',
+      'Function:trace.dart:safe -> Method:trace.dart:Log.safe#1',
+      'Function:trace.dart:valid -> Method:trace.dart:Log.record#1',
+    ],
+  );
+}, 120_000);
+
 it('rejects enum keys through aliases and prefixes but accepts their integer index', async () => {
   await assertCachedCalls(
     {

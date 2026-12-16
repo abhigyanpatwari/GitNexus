@@ -695,6 +695,28 @@ static int helper(void) { return 1; }
     ]);
   });
 
+  it('separates pointers to C tags from Objective-C ivars with the same name', () => {
+    const source = `struct Parcel { int value; };
+union Entry { int value; };
+@interface Parcel { @public int value; }
+@end
+@interface Entry { @public int value; }
+@end
+int sample(struct Parcel *p, Parcel *box, union Entry *u, Entry *record) {
+  struct Parcel *local = p;
+  union Entry *copy = u;
+  Parcel *real = box;
+  return p->value + local->value + u->value + copy->value
+       + box->value + record->value + real->value;
+}`;
+    const facts = collectObjectiveCFacts(parseSource(source), 'Tagged.m');
+    expect(facts.memberAccesses?.map((a) => [a.receiverText, a.accessKind, a.selector])).toEqual([
+      ['box', 'ivar', 'value'],
+      ['record', 'ivar', 'value'],
+      ['real', 'ivar', 'value'],
+    ]);
+  });
+
   it('keeps C struct fields out of property bindings in functions', () => {
     const source = `typedef struct Coordinate { int x; int y; } Coordinate;
 @interface Box

@@ -11,6 +11,39 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('selects named member overloads from labels, types and lambda arity', async () => {
+  await assertCachedCalls(
+    {
+      'Named.kt': `package labels
+class Router {
+  fun route(key: Int, count: Int = 1) = 1
+  fun route(key: String, count: Int = 1) = 2
+  fun pick(text: String, size: Int = 1) = 3
+  fun pick(size: Int = 1, text: Long) = 4
+  fun visit(block: (Int) -> Int) = 5
+  fun visit(block: (Int, Int) -> Int) = 6
+}
+fun direct(r: Router) = r.route(key = "x")
+fun reverse(r: Router) = r.route(count = 4, key = 2)
+fun defaulted(r: Router) = r.pick(text = 3L)
+fun mixed(r: Router, s: String) = r.pick(s, size = 1)
+fun unary(r: Router) = r.visit(block = { n -> n })
+fun binary(r: Router) = r.visit(block = { a, b -> a + b })
+fun wrong(r: Router) = r.route(key = false)
+fun wrongLabel(r: Router) = r.pick(y = 4)
+fun wrongArity(r: Router) = r.visit(block = { a, b, c -> a + b + c })`,
+    },
+    [
+      'Function:Named.kt:direct#1~Router -> Method:Named.kt:Router.route#2~String,Int',
+      'Function:Named.kt:reverse#1~Router -> Method:Named.kt:Router.route#2~Int,Int',
+      'Function:Named.kt:defaulted#1~Router -> Method:Named.kt:Router.pick#2~Int,Long',
+      'Function:Named.kt:mixed#2~Router,String -> Method:Named.kt:Router.pick#2~String,Int',
+      'Function:Named.kt:unary#1~Router -> Method:Named.kt:Router.visit#1~(Int) -> Int',
+      'Function:Named.kt:binary#1~Router -> Method:Named.kt:Router.visit#1~(Int, Int) -> Int',
+    ],
+  );
+}, 120_000);
+
 it('preserves qualified Int overloads across whitespace and comments', async () => {
   await assertCachedCalls(
     {
@@ -522,7 +555,7 @@ const ROWS: readonly Row[] = [
   { source: 'callShadowedCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callShadowedWhen', member: 's', targets: ['Method:Targets.kt:Smart.s#1~Base'] },
   { source: 'callCapturedCast', member: 's', targets: ['Method:Targets.kt:Smart.s#1~LogA'] },
-  { source: 'callNamed', member: 'k', targets: [] },
+  { source: 'callNamed', member: 'k', targets: ['Method:Targets.kt:Named.k#2~LogA,Int'] },
   { source: 'callBeforeDeclaration', member: 'p', targets: [] },
 ];
 

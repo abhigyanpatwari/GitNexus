@@ -177,10 +177,10 @@ export function resolveKotlinArgumentCalls(
         return inner ? argumentCallType(inner, scopes, integerTypes, implicitCall) : type;
       });
       if (values) {
-        // Only Kotlin's label-aware selector may read non-positional values.
-        const linked = { ...site };
-        namedValues.set(linked, argumentTypes);
-        return linked;
+        // Rename indexes bindings by the original site. Keep named values
+        // separate so positional ranking and the cached snapshot stay intact.
+        namedValues.set(site, argumentTypes);
+        return site;
       }
       return { ...site, argumentTypes };
     });

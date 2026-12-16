@@ -164,6 +164,8 @@ export interface ObjCFileFacts {
   readonly messages: readonly ObjCMessageFact[];
   readonly unresolvedMessages: readonly ObjCUnresolvedMessageFact[];
   readonly memberAccesses?: readonly ObjCMemberAccessFact[];
+  /** Field tokens with a statically known C record receiver, for rename. */
+  readonly cFieldOffsets?: readonly number[];
   readonly propertyImplementations?: readonly ObjCPropertyImplementationFact[];
 }
 
@@ -359,11 +361,16 @@ function cleanType(raw: string | undefined): string | undefined {
   return text;
 }
 
+const cTag = /^(?:struct|union|enum)\b/;
+
 export function parseObjCType(raw: string | undefined): ObjCTypeInfo | undefined {
   const text = cleanType(raw);
   if (text === undefined) return undefined;
   if (text === 'id' || text === 'instancetype') return { kind: 'dynamic', raw: text };
   if (text === 'Class') return { kind: 'class-object', raw: text };
+  // C tags live in a separate namespace. A pointer to struct Foo can
+  // coexist with an Objective-C class named Foo in the same file.
+  if (cTag.test(text)) return { kind: 'unknown', raw: text };
 
   const protocolMatch = text.match(/^id\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>/);
   if (protocolMatch !== null) {
@@ -581,6 +588,9 @@ function declaratorName(node: SyntaxNode): string | undefined {
 
 function firstTypeNode(node: SyntaxNode): SyntaxNode | undefined {
   if (
+    node.type === 'struct_specifier' ||
+    node.type === 'union_specifier' ||
+    node.type === 'enum_specifier' ||
     node.type === 'type_identifier' ||
     node.type === 'primitive_type' ||
     node.type === 'typedefed_specifier'
@@ -960,7 +970,7 @@ function collectMethodMessages(
   classNames: ReadonlySet<string>,
   messages: ObjCMessageFact[],
   unresolvedMessages: ObjCUnresolvedMessageFact[],
-  memberAccesses: ObjCMemberAccessFact[],
+  fields: { memberAccesses: ObjCMemberAccessFact[]; cFieldOffsets: number[] },
 ): void {
   const owner = 'methodKind' in method ? method : undefined;
   const source = {
@@ -1007,8 +1017,14 @@ function collectMethodMessages(
             classNames,
           )
         : { kind: 'self' as const };
-      if (!owner && classified.kind === 'local' && classified.type?.kind === 'unknown') return;
-      memberAccesses.push({
+      if (classified.kind === 'local' && classified.type?.kind === 'unknown') {
+        if (field && cTag.test(classified.type.raw)) {
+          fields.cFieldOffsets.push(field.startIndex);
+          return;
+        }
+        if (!owner) return;
+      }
+      fields.memberAccesses.push({
         selector: token.text,
         receiverText: receiver?.text ?? 'self',
         receiverKind: classified.kind,
@@ -1077,6 +1093,8 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
   const messages: ObjCMessageFact[] = [];
   const unresolvedMessages: ObjCUnresolvedMessageFact[] = [];
   const memberAccesses: ObjCMemberAccessFact[] = [];
+  const cFieldOffsets: number[] = [];
+  const fields = { memberAccesses, cFieldOffsets };
   const propertyImplementations: ObjCPropertyImplementationFact[] = [];
   const membersByOwner = new Map<string, Map<string, ObjCTypeInfo>>();
   const macroNames = new Set<string>();
@@ -1108,7 +1126,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
           classNames,
           messages,
           unresolvedMessages,
-          memberAccesses,
+          fields,
         );
       }
     }
@@ -1247,7 +1265,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
             classNames,
             messages,
             unresolvedMessages,
-            memberAccesses,
+            fields,
           );
         } else if (inner.type === 'property_declaration') {
           const { startLine, endLine } = range(inner);
@@ -1356,7 +1374,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
               classNames,
               messages,
               unresolvedMessages,
-              memberAccesses,
+              fields,
             );
           }
         }
@@ -1382,6 +1400,7 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
     messages,
     unresolvedMessages,
     memberAccesses,
+    ...(cFieldOffsets.length && { cFieldOffsets }),
     propertyImplementations,
   };
 }

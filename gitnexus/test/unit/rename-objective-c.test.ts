@@ -148,6 +148,26 @@ int readValue(Worker *worker, Other *other) {
     ]);
   }, 60000);
 
+  it('keeps C tag members out of Objective-C ivar edits', async () => {
+    const content = `struct Parcel { int value; };
+@interface Parcel { @public int value; }
+@end
+int total(struct Parcel *raw, Parcel *parcel) {
+  struct Parcel *local = raw;
+  return raw->value + local->value + parcel->value;
+}
+`;
+    const { root, nodes, symbol } = await fixture(
+      { 'Parcel.m': content },
+      'objc:ivar:objc:class:Parcel:value',
+    );
+    const preview = await planGraphRename(root, symbol, { new_name: 'count' }, nodes);
+    expect(preview.edits.map((edit) => edit.start).sort((a, b) => a - b)).toEqual([
+      content.indexOf('value;', content.indexOf('@interface')),
+      content.indexOf('parcel->value') + 'parcel->'.length,
+    ]);
+  }, 60000);
+
   it('renames an ivar and its accesses while preserving a local shadow', async () => {
     const content =
       '@interface Worker { int _value; }\n@end\n@implementation Worker\n- (int)read { return _value; }\n- (int)shadow:(int)_value { return _value; }\n- (int)multiple { int first = 1, _value = 2; return _value; }\n- (void)block { void (^block)(int) = ^(int _value) { (void)_value; }; }\n@end\n';

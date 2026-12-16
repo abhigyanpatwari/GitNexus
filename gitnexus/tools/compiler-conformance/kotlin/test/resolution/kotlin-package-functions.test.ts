@@ -40,6 +40,33 @@ fun local() = helper()`,
   );
 }, 120_000);
 
+it('matches named lambdas to extension parameters on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package tasks
+fun String.submit(task: (Int) -> Int, n: Int = 1) = 1
+fun String.submit(task: (Int, Int) -> Int, n: Int = 1) = 2
+fun String.only(task: (Int, Int) -> Int) = 3
+fun String.one() = submit(task = { x -> x })`,
+      'Use.kt': `package tasks
+fun unary(s: String) = s.submit(task = { x -> x })
+fun binary(s: String) = s.submit(n = 3, task = { a, b -> a + b })
+fun implicit(s: String) = s.submit(task = { it })
+fun sole(s: String) = s.only(task = { a, b -> a + b })
+fun wrong(s: String) = s.submit(task = { a, b, c -> a + b + c })
+fun tooFew(s: String) = s.only(task = { a -> a })
+fun noLambda(s: String) = s.only(task = 2)`,
+    },
+    [
+      'Function:Api.kt:one#0~receiver:String -> Function:Api.kt:submit#2~(Int) -> Int,Int~receiver:String',
+      'Function:Use.kt:unary#1~String -> Function:Api.kt:submit#2~(Int) -> Int,Int~receiver:String',
+      'Function:Use.kt:binary#1~String -> Function:Api.kt:submit#2~(Int, Int) -> Int,Int~receiver:String',
+      'Function:Use.kt:implicit#1~String -> Function:Api.kt:submit#2~(Int) -> Int,Int~receiver:String',
+      'Function:Use.kt:sole#1~String -> Function:Api.kt:only#1~(Int, Int) -> Int~receiver:String',
+    ],
+  );
+}, 120_000);
+
 it('binds named values to the matching extension only with an applicable receiver', async () => {
   await assertCachedCalls(
     {
@@ -66,6 +93,43 @@ fun duplicate(s: String) = s.tag(text = "x", text = "y")
       'Function:Use.kt:reversed#2~String,Long -> Function:Api.kt:tag#2~Long,Int~receiver:String',
       'Function:Use.kt:afterDefault#2~String,String -> Function:Api.kt:label#2~Int,String~receiver:String',
       'Function:Use.kt:mixed#1~String -> Function:Api.kt:tag#2~Long,Int~receiver:String',
+    ],
+  );
+}, 120_000);
+
+it('matches named arrays, vararg tails and trailing callbacks on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package labels
+fun pick(vararg xs: Int, label: String) = 1
+fun pick(vararg xs: String, label: Int) = 2
+fun exec(flag: Boolean = false, mode: String, done: (Int) -> Int) = 3
+fun exec(flag: Boolean = false, mode: String, done: (Int, Int) -> Int) = 4`,
+      'Use.kt': `package labels
+fun empty() = pick(label = "ok")
+fun namedSpread(xs: IntArray) = pick(xs = *xs, label = "ok")
+fun namedArray(xs: IntArray) = pick(xs = xs, label = "ok")
+fun repeated() = pick("a", "b", label = 2)
+fun reverse(xs: IntArray) = pick(label = "x", xs = *xs)
+fun unary() = exec(mode = "a") { x -> x }
+fun binary() = exec(mode = "b") { a, b -> a + b }
+fun mixed(xs: IntArray) = pick(xs = xs, "ok")
+fun wrongArray(xs: IntArray) = pick(xs = xs, label = 2)
+fun wrongNumber() = pick(xs = 1, label = "text")
+fun wrongTail() = pick(1, label = 2)
+fun wrongArity() = exec(mode = "x") { a, b, c -> a + b + c }
+fun wrongSpread(xs: IntArray) = pick(xs = *xs, label = 1)
+fun wrongLabel() = pick(no = 1)`,
+    },
+    [
+      'Function:Use.kt:empty#0 -> Function:Api.kt:pick~Int,String',
+      'Function:Use.kt:namedSpread#1~IntArray -> Function:Api.kt:pick~Int,String',
+      'Function:Use.kt:namedArray#1~IntArray -> Function:Api.kt:pick~Int,String',
+      'Function:Use.kt:repeated#0 -> Function:Api.kt:pick~String,Int',
+      'Function:Use.kt:reverse#1~IntArray -> Function:Api.kt:pick~Int,String',
+      'Function:Use.kt:unary#0 -> Function:Api.kt:exec#3~Boolean,String,(Int) -> Int',
+      'Function:Use.kt:binary#0 -> Function:Api.kt:exec#3~Boolean,String,(Int, Int) -> Int',
+      'Function:Use.kt:mixed#1~IntArray -> Function:Api.kt:pick~Int,String',
     ],
   );
 }, 120_000);

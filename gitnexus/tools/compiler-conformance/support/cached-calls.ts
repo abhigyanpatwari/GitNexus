@@ -6,10 +6,6 @@ import { runtimeParseIdentity } from '../bundled-worker.mjs';
 import { compareCodeUnits } from '../compare.mjs';
 import { runPipelineFromRepo, writeFixtureRepo, type PipelineResult } from './fixtures.js';
 import { loadParseCache, saveParseCache } from '../../../dist/storage/parse-cache.js';
-import {
-  getDurableParsedFileDir,
-  pruneAndSaveDurableParsedFileStore,
-} from '../../../dist/storage/parsedfile-store.js';
 
 function calls({ graph }: PipelineResult) {
   return Array.from(
@@ -18,7 +14,7 @@ function calls({ graph }: PipelineResult) {
   ).sort(compareCodeUnits);
 }
 
-/** Exercise worker serialization and durable scope replay on the same sources. */
+/** Replay the worker's per-file packs, which store both parse facts and scopes. */
 export async function assertCachedCalls(files: Record<string, string>, expected: string[]) {
   const identity = await runtimeParseIdentity();
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-call-replay-'));
@@ -34,15 +30,18 @@ export async function assertCachedCalls(files: Record<string, string>, expected:
     });
     assert.equal(cold.usedWorkerPool, true);
     assert.deepEqual(calls(cold), [...expected].sort(compareCodeUnits));
-    const keys = await saveParseCache(storage, cache);
-    await pruneAndSaveDurableParsedFileStore(
-      getDurableParsedFileDir(storage),
-      identity.base,
-      new Set(keys),
+    await saveParseCache(storage, cache);
+    const replay = await loadParseCache(storage, identity, storage);
+    const published = replay.fileResults?.live;
+    assert.ok(published, 'Expected a file result store on disk');
+    const scopes = [...published.records.values()].filter((record) => record.scopesLength > 0);
+    assert.deepEqual(
+      scopes.map((record) => record.path).sort(compareCodeUnits),
+      Object.keys(files).sort(compareCodeUnits),
     );
     const warm = await runPipelineFromRepo(root, () => {}, {
       workerPoolSize: 1,
-      parseCache: await loadParseCache(storage, identity, storage),
+      parseCache: replay,
     });
     assert.equal(warm.usedWorkerPool, false);
     assert.equal(warm.parseCacheHitFileCount, Object.keys(files).length);

@@ -616,7 +616,7 @@ export function emitKotlinScopeCaptures(
               grouped[callTag]!.range,
               argumentCalls,
               binderTypes.argumentTypes,
-              callTag === '@reference.call.member' ? namedArgumentTypes : undefined,
+              namedArgumentTypes,
             ),
           ),
         );

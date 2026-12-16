@@ -45,8 +45,8 @@ function select(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
 ): ReceiverMemberResolution {
-  const named = methods[0]?.type === 'Function' ? kotlinNamedArgumentTypes(site) : undefined;
-  const args = named ?? kotlinOverloadArguments(methods, site);
+  const named = kotlinNamedArgumentTypes(site);
+  const args = kotlinOverloadArguments(methods, site, named);
   const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
     providerArity: (def) => kotlinArityCompatibility(def, site),
     conversionRankFn: kotlinCallRank(site, named !== undefined),
@@ -558,12 +558,13 @@ export const resolveKotlinMember: NonNullable<ScopeResolver['resolveReceiverMemb
     const result = select(methods, site);
     if (result.kind !== 'inapplicable') {
       // An implicit extension receiver has no lexical class to dispatch
-      // through. A lambda's expected type is also local to this overload set.
+      // through. A lambda's expected type and the slots for named arguments
+      // are local to this overload set, so retain that choice here.
       const explicit = site.explicitReceiver || site.receiverChain;
       const contextual =
         methods.length > 1 &&
         result.kind === 'resolved' &&
-        site.argumentTypes?.some(isKotlinLambda);
+        (kotlinNamedArgumentTypes(site) !== undefined || site.argumentTypes?.some(isKotlinLambda));
       return explicit && !contextual ? undefined : result;
     }
     rejection = result;

@@ -1607,6 +1607,7 @@ function dartIndexOperand(index: SyntaxNode): IndexOperand | undefined {
   if (index.namedChildCount !== 1 && !hasAssertedKey(index)) return;
   const key = index.namedChild(0);
   if (key?.type === 'identifier') return { kind: 'binding', value: key.text };
+  // Literal operands carry their Dart type. Both 1.5 and 1e2 yield double.
   const value = dartLiteralType(key);
   return value && { kind: 'literal', value };
 }
@@ -2272,7 +2273,10 @@ function emitVarTypeBinding(
   if (
     annotation &&
     (invalidDartListIndex(annotation) ||
-      isDartIntegerSpelling(initVarDef, annotation) ||
+      // Keep the prefix for lookup. The import may expose a user class
+      // named int or a typedef that resolves to the SDK integer type.
+      annotation === 'int' ||
+      annotation.endsWith('.int') ||
       annotation.includes('<'))
   ) {
     const binding = {

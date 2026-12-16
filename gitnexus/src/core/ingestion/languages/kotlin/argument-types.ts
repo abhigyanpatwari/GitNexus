@@ -55,12 +55,11 @@ export function kotlinArgumentTypes(
   range: Range,
   calls: Record<string, string[]>,
   bindings: ReadonlyMap<number, string>,
-  namedTypes?: Record<string, string[]>,
+  namedTypes: Record<string, string[]>,
 ): string[] {
   // A named argument binds by name. A positional spread contributes
   // evidence about the vararg element type, never the array itself.
   const named = args.some(bindsOutOfSlot);
-  if (named && !namedTypes) return args.map(() => '');
   const types = args.map((arg, index) => {
     const type = argumentType(arg, named);
     if (type === INFERRED_LOCAL) return inferredVariableType(arg, bindings.get(arg.id));
@@ -73,7 +72,7 @@ export function kotlinArgumentTypes(
     return '';
   });
   if (!named) return types;
-  if (namedTypes) namedTypes[sourceRangeKey(range)] = types;
+  namedTypes[sourceRangeKey(range)] = types;
   return args.map(() => '');
 }
 
