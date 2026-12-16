@@ -29,6 +29,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import {
+  AMBIGUOUS_POSITION,
   positionKey,
   type GraphNodeLookup,
 } from '../../scope-resolution/graph-bridge/node-lookup.js';
@@ -73,11 +74,7 @@ export function emitLuaHeritageEdges(
         ),
       )
       .filter((def, index, all) => all.indexOf(def) === index);
-    if (exportName !== undefined) {
-      return returnedClasses.length === 1 ? returnedClasses[0] : undefined;
-    }
-    if (returnedClasses.length === 1) return returnedClasses[0];
-    return classes.length === 1 ? classes[0] : undefined;
+    return returnedClasses.length === 1 ? returnedClasses[0] : undefined;
   };
 
   // (filePath, name) → graphId (per-file, for child resolution).
@@ -132,6 +129,9 @@ export function emitLuaHeritageEdges(
       const methodGid = nodeLookup.get(
         positionKey(parsed.filePath, 'Method' as NodeLabel, defRow, method),
       );
+      // Fail closed when multiple same-named methods share a row: nodeLookup
+      // stores AMBIGUOUS_POSITION (''), which must never become a targetId.
+      if (methodGid === AMBIGUOUS_POSITION) continue;
       const resolvedMethodGid =
         methodGid ?? generateId('Method', `${parsed.filePath}:${owner}.${method}`);
       if (methodGid === undefined) {

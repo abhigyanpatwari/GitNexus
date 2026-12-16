@@ -35,12 +35,54 @@ import { assertCloneable } from '../workers/clone-safety.js';
 import { collectLuaCaptureSideChannel } from './lua/capture-side-channel.js';
 import { emitLuaScopeCaptures, interpretLuaImport } from './lua/index.js';
 
+const isSameSyntaxNode = (
+  a:
+    | { readonly startIndex: number; readonly endIndex: number; readonly type: string }
+    | null
+    | undefined,
+  b:
+    | { readonly startIndex: number; readonly endIndex: number; readonly type: string }
+    | null
+    | undefined,
+): boolean =>
+  a != null &&
+  b != null &&
+  a.startIndex === b.startIndex &&
+  a.endIndex === b.endIndex &&
+  a.type === b.type;
+
 export const luaProvider = defineLanguage({
   id: SupportedLanguages.Lua,
   extensions: ['.lua'],
   treeSitterQueries: LUA_QUERIES,
   typeConfig: luaTypeConfig,
   exportChecker: luaExportChecker,
+  // LUA_QUERIES matches `local_variable_declaration` for `class(...)` and
+  // `middleclass(...)` without positional indexing. Pair `@name` with its
+  // same-index RHS expression here so `local ordinary, Foo = 1, class("Foo")`
+  // emits only `Foo` and never cross-pairs `ordinary`.
+  shouldSkipDefinitionCapture: (captureMap, defaultLabel) => {
+    if (defaultLabel !== 'Class') return false;
+    const decl = captureMap['definition.class'];
+    const nameNode = captureMap['name'];
+    const ctorNode = captureMap['_class'] ?? captureMap['_middleclass'];
+    if (!decl || decl.type !== 'local_variable_declaration' || !nameNode || !ctorNode) {
+      return false;
+    }
+    const variables =
+      decl.namedChildren?.find((child) => child.type === 'variable_list')?.namedChildren ?? [];
+    const expressions =
+      decl.namedChildren?.find((child) => child.type === 'expression_list')?.namedChildren ?? [];
+    const varIndex = variables.findIndex((variable) =>
+      isSameSyntaxNode(variable.childForFieldName('name'), nameNode),
+    );
+    if (varIndex < 0) return true;
+    const expr = expressions[varIndex];
+    if (expr?.type !== 'call') return true;
+    const fn = expr.childForFieldName('function');
+    const fnName = fn?.type === 'variable' ? fn.childForFieldName('name') : null;
+    return !isSameSyntaxNode(fnName, ctorNode);
+  },
   callExtractor: createCallExtractor(luaCallConfig),
   emitScopeCaptures: emitLuaScopeCaptures,
   collectCaptureSideChannel: (filePath) => assertCloneable(collectLuaCaptureSideChannel(filePath)),

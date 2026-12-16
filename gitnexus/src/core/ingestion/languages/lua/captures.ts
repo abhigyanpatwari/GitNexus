@@ -80,6 +80,22 @@ function stripQuotes(s: string): string {
   return s.replace(/^["']|["']$/g, '');
 }
 
+function unwrapLuaParenthesized(
+  node: Parser.SyntaxNode | null | undefined,
+): Parser.SyntaxNode | null {
+  let current: Parser.SyntaxNode | null = node ?? null;
+  while (current?.type === 'parenthesized_expression') {
+    current = current.namedChildren[0] ?? null;
+  }
+  return current;
+}
+
+function isMiddleclassCall(node: Parser.SyntaxNode | undefined): boolean {
+  if (node?.type !== 'call') return false;
+  const fn = node.childForFieldName('function');
+  return fn?.type === 'variable' && fn.childForFieldName('name')?.text === 'middleclass';
+}
+
 function isRequireCall(node: Parser.SyntaxNode): boolean {
   if (node.type !== 'call') return false;
   const fn = node.childForFieldName('function');
@@ -214,12 +230,46 @@ function collectLuaCallableBindingCaptures(root: Parser.SyntaxNode): readonly Ca
   return out;
 }
 
+function collectLuaMiddleclassCaptures(root: Parser.SyntaxNode): readonly CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  const visit = (node: Parser.SyntaxNode): void => {
+    if (node.type === 'local_variable_declaration') {
+      const variables =
+        node.namedChildren.find((child) => child.type === 'variable_list')?.namedChildren ?? [];
+      const sources =
+        node.namedChildren.find((child) => child.type === 'expression_list')?.namedChildren ?? [];
+      const count = Math.min(variables.length, sources.length);
+      for (let index = 0; index < count; index++) {
+        const destination = variables[index];
+        const source = sources[index];
+        const name = destination?.childForFieldName('name');
+        if (
+          destination?.type !== 'variable' ||
+          destination.childForFieldName('table') !== null ||
+          destination.childForFieldName('field') !== null ||
+          name?.type !== 'identifier' ||
+          !isMiddleclassCall(source)
+        ) {
+          continue;
+        }
+        out.push({
+          '@declaration.class': nodeToCapture('@declaration.class', node),
+          '@declaration.name': nodeToCapture('@declaration.name', name),
+        });
+      }
+    }
+    for (const child of node.namedChildren) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
 function collectLuaReturnedNames(root: Parser.SyntaxNode): readonly string[] {
   const returnedNames: string[] = [];
   for (const node of root.namedChildren) {
     if (node.type !== 'return_statement') continue;
     const expressionList = node.namedChildren.find((child) => child.type === 'expression_list');
-    const first = expressionList?.namedChildren[0];
+    const first = unwrapLuaParenthesized(expressionList?.namedChildren[0]);
     const name = first?.childForFieldName('name');
     if (name?.type === 'identifier') returnedNames.push(name.text);
   }
@@ -231,13 +281,13 @@ function collectLuaReturnedFields(root: Parser.SyntaxNode): readonly LuaReturned
   for (const node of root.namedChildren) {
     if (node.type !== 'return_statement') continue;
     const expressionList = node.namedChildren.find((child) => child.type === 'expression_list');
-    const table = expressionList?.namedChildren[0];
+    const table = unwrapLuaParenthesized(expressionList?.namedChildren[0]);
     if (table?.type !== 'table') continue;
     const fields = table.namedChildren.find((child) => child.type === 'field_list');
     for (const field of fields?.namedChildren ?? []) {
       if (field.type !== 'field') continue;
       const key = field.childForFieldName('key');
-      const value = field.childForFieldName('value');
+      const value = unwrapLuaParenthesized(field.childForFieldName('value'));
       if ((key?.type !== 'identifier' && key?.type !== 'string') || value?.type !== 'variable')
         continue;
       const localName = value.childForFieldName('name');
@@ -248,8 +298,12 @@ function collectLuaReturnedFields(root: Parser.SyntaxNode): readonly LuaReturned
   return returnedFields;
 }
 
-function collectLuaAssignmentMethodCaptures(root: Parser.SyntaxNode): readonly CaptureMatch[] {
-  const out: CaptureMatch[] = [];
+function collectLuaAssignmentMethodCaptures(root: Parser.SyntaxNode): {
+  readonly captures: readonly CaptureMatch[];
+  readonly methodOwners: readonly LuaMethodOwnerPair[];
+} {
+  const captures: CaptureMatch[] = [];
+  const methodOwners: LuaMethodOwnerPair[] = [];
   const visit = (node: Parser.SyntaxNode): void => {
     if (node.type === 'variable_assignment') {
       const variables =
@@ -285,43 +339,56 @@ function collectLuaAssignmentMethodCaptures(root: Parser.SyntaxNode): readonly C
         if (nestedInFunction) {
           continue;
         }
+        const methodName = method.type === 'string' ? stripQuotes(method.text) : method.text;
         const match: Record<string, Capture> = {
-          '@scope.function': nodeToCapture('@scope.function', value),
           '@declaration.method': nodeToCapture('@declaration.method', value),
           '@declaration.name': {
             ...nodeToCapture('@declaration.name', method),
-            text: method.type === 'string' ? stripQuotes(method.text) : method.text,
+            text: methodName,
           },
         };
         addLuaArityCaptures(match, value);
-        out.push(match);
+        captures.push(match);
+        methodOwners.push({
+          owner: owner.text,
+          method: methodName,
+          defRow: value.startPosition.row,
+          defEndRow: value.endPosition.row,
+        });
       }
     }
     for (const child of node.namedChildren) visit(child);
   };
   visit(root);
-  return out;
+  return { captures, methodOwners };
 }
 
 function collectLuaCallableAliases(root: Parser.SyntaxNode): readonly LuaCallableAlias[] {
-  const aliases: LuaCallableAlias[] = [];
+  const candidates = new Map<string, string>();
+  const invalidated = new Set<string>();
   const visit = (node: Parser.SyntaxNode, inFunction: boolean): void => {
+    if (
+      !inFunction &&
+      (node.type === 'function_definition_statement' ||
+        node.type === 'local_function_definition_statement')
+    ) {
+      const name = node.childForFieldName('name');
+      if (name?.type === 'identifier') {
+        invalidated.add(name.text);
+      }
+    }
     const nextInFunction =
       inFunction ||
       node.type === 'function_definition_statement' ||
       node.type === 'local_function_definition_statement' ||
       node.type === 'function_definition';
-    if (
-      !nextInFunction &&
-      (node.type === 'local_variable_declaration' || node.type === 'variable_assignment')
-    ) {
+    if (node.type === 'local_variable_declaration' || node.type === 'variable_assignment') {
       const destinations =
         node.namedChildren.find((child) => child.type === 'variable_list')?.namedChildren ?? [];
       const sources =
         node.namedChildren.find((child) => child.type === 'expression_list')?.namedChildren ?? [];
-      for (let index = 0; index < Math.min(destinations.length, sources.length); index++) {
+      for (let index = 0; index < destinations.length; index++) {
         const destination = destinations[index];
-        const source = sources[index];
         const destinationName =
           destination?.type === 'variable' &&
           destination.childForFieldName('name')?.type === 'identifier' &&
@@ -329,6 +396,16 @@ function collectLuaCallableAliases(root: Parser.SyntaxNode): readonly LuaCallabl
           destination.childForFieldName('field') === null
             ? destination.childForFieldName('name')?.text
             : undefined;
+        if (destinationName === undefined) continue;
+        if (nextInFunction) {
+          // Non-local assignment inside a function can mutate a module-level
+          // binding; fail closed for that destination.
+          if (node.type === 'variable_assignment') {
+            invalidated.add(destinationName);
+          }
+          continue;
+        }
+        const source = sources[index];
         const sourceIsStaticMember =
           source?.type === 'variable' &&
           source.childForFieldName('table')?.type === 'identifier' &&
@@ -339,14 +416,28 @@ function collectLuaCallableAliases(root: Parser.SyntaxNode): readonly LuaCallabl
           source.childForFieldName('name')?.type === 'identifier' &&
           source.childForFieldName('table') === null &&
           source.childForFieldName('field') === null;
-        if (destinationName !== undefined && (sourceIsStaticMember || sourceIsSimple)) {
-          aliases.push({ destination: destinationName, source: source.text });
+        if (source !== undefined && (sourceIsStaticMember || sourceIsSimple)) {
+          if (candidates.has(destinationName)) {
+            invalidated.add(destinationName);
+          } else {
+            candidates.set(destinationName, source.text);
+          }
+        } else {
+          // Any non-alias write (e.g. `answer = nil`, `local answer = factory()`)
+          // invalidates this destination so overwritten aliases stay dropped.
+          invalidated.add(destinationName);
         }
       }
     }
     for (const child of node.namedChildren) visit(child, nextInFunction);
   };
   visit(root, false);
+  const aliases: LuaCallableAlias[] = [];
+  for (const [destination, source] of candidates) {
+    if (!invalidated.has(destination)) {
+      aliases.push({ destination, source });
+    }
+  }
   return aliases;
 }
 
@@ -419,13 +510,15 @@ export function emitLuaScopeCaptures(
     out.push(grouped);
   }
 
+  out.push(...collectLuaMiddleclassCaptures(tree.rootNode));
   out.push(...collectLuaCallableBindingCaptures(tree.rootNode));
 
   // Imports are collected structurally instead of through the generic query:
   // the AST lists preserve positional local/RHS pairing and support all Lua
   // string-call forms without producing a cross-product of captures.
   out.push(...collectLuaImportCaptures(tree.rootNode));
-  out.push(...collectLuaAssignmentMethodCaptures(tree.rootNode));
+  const assignmentMethods = collectLuaAssignmentMethodCaptures(tree.rootNode);
+  out.push(...assignmentMethods.captures);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, LUA_CALLABLE_CAPTURE_OPTIONS));
 
   // Heritage pairs (middleclass EXTENDS + HAS_METHOD) — collected here in the
@@ -445,7 +538,7 @@ export function emitLuaScopeCaptures(
       extendsPairs.push({ child, parent });
     }
   }
-  const methodOwners: LuaMethodOwnerPair[] = [];
+  const methodOwners: LuaMethodOwnerPair[] = [...assignmentMethods.methodOwners];
   for (const m of getMethodOwnerQuery().matches(tree.rootNode)) {
     const caps: Record<string, Parser.SyntaxNode> = {};
     for (const c of m.captures) caps[c.name] = c.node;

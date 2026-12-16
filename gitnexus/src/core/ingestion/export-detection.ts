@@ -219,9 +219,10 @@ export const rubyExportChecker: ExportChecker = (_node, _name) => true;
 
 /**
  * Lua module exports are structural rather than keyword-based:
- *   - `function foo()` is global and therefore visible across files;
- *   - `local function foo()` is private unless the module returns it directly
- *     or exposes it through a returned table (`return { foo = foo }`).
+ *   - `function foo()` and global assignments are global and therefore visible across files;
+ *   - `local function foo()` and `local Foo = ...` are private unless the module returns
+ *     them directly (`return foo`, `return (foo)`) or exposes them through a returned table
+ *     (`return { foo = foo }`, `return { foo = (foo) }`).
  *
  * The query passes the captured identifier node, not the declaration node, so
  * the declaration must be recovered through the parent chain. Only direct
@@ -232,11 +233,19 @@ export const luaExportChecker: ExportChecker = (node, name) => {
   let current: SyntaxNode | null = node;
   let declaration: SyntaxNode | null = null;
   while (current !== null) {
-    if (current.type === 'local_function_definition_statement') {
+    if (
+      current.type === 'local_function_definition_statement' ||
+      current.type === 'local_variable_declaration'
+    ) {
       declaration = current;
       break;
     }
-    if (current.type === 'function_definition_statement') return true;
+    if (
+      current.type === 'function_definition_statement' ||
+      current.type === 'variable_assignment'
+    ) {
+      return true;
+    }
     current = current.parent;
   }
 
@@ -253,14 +262,22 @@ function findLuaRoot(node: SyntaxNode): SyntaxNode {
   return root;
 }
 
+function unwrapLuaParenthesized(node: SyntaxNode | null | undefined): SyntaxNode | null {
+  let current: SyntaxNode | null = node ?? null;
+  while (current?.type === 'parenthesized_expression') {
+    current = current.namedChildren?.[0] ?? null;
+  }
+  return current;
+}
+
 function luaModuleReturnExposesName(root: SyntaxNode, name: string): boolean {
   for (const statement of root.namedChildren ?? []) {
     if (statement.type !== 'return_statement') continue;
     const expressionList = statement.namedChildren?.find(
       (child) => child.type === 'expression_list',
     );
-    const expression = expressionList?.namedChildren?.[0];
-    if (expression === undefined) continue;
+    const expression = unwrapLuaParenthesized(expressionList?.namedChildren?.[0]);
+    if (expression === null) continue;
 
     const directName = expression.childForFieldName('name');
     if (directName?.type === 'identifier' && directName.text === name) return true;
@@ -269,7 +286,7 @@ function luaModuleReturnExposesName(root: SyntaxNode, name: string): boolean {
     const fields = expression.namedChildren?.find((child) => child.type === 'field_list');
     for (const field of fields?.namedChildren ?? []) {
       if (field.type !== 'field') continue;
-      const value = field.childForFieldName('value');
+      const value = unwrapLuaParenthesized(field.childForFieldName('value'));
       const valueName = value?.childForFieldName('name');
       if (valueName?.type === 'identifier' && valueName.text === name) return true;
     }

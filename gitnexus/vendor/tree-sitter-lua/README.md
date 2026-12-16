@@ -12,5 +12,6 @@ The upstream npm package ships `nan`-based node bindings that are ABI-incompatib
 - `bindings/node/binding.cc` — Napi binding (adapted from `tree-sitter-c`)
 - `bindings/node/index.js`, `index.d.ts` — node entry + types (adapted from `tree-sitter-c`)
 - `binding.gyp`, `package.json` — build config
+- `prebuilds/` — committed N-API prebuilds for all 6 platform tuples + `SHA256SUMS`
 
-Built by `scripts/build-tree-sitter-grammars.cjs` at install time; `build/` artifacts are gitignored.
+Loaded directly from `prebuilds/` at runtime via `node-gyp-build`; `scripts/build-tree-sitter-grammars.cjs` falls back to a source build on toolchain hosts lacking a matching prebuild (`build/` artifacts are gitignored).

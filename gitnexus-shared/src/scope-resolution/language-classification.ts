@@ -11,9 +11,7 @@
  *                 ruby, rust, php, kotlin, swift, dart
  *   - experimental: objective-c (fork provider MVP),
  *                   vue (embedded-language / SFC complexity),
- *                   cobol (regex-provider path),
- *                   lua (scope-resolution provider is active; broader
- *                   language-contract coverage is still experimental)
+ *                   cobol (regex-provider path)
  *   - quarantined: (none)
  *
  * Added after Ring 1: zig enters as `experimental` (new language

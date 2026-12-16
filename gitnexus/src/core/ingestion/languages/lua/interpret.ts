@@ -32,28 +32,42 @@ const LUA_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
   "'": "'",
 };
 
+function pushUtf8Bytes(bytes: number[], text: string): void {
+  for (const byte of Buffer.from(text, 'utf8')) {
+    bytes.push(byte);
+  }
+}
+
 /**
  * Decode a Lua short-string body (inside `"..."` or `'...'`) per the Lua
  * reference manual §3.1: simple escapes, escaped newlines, `\z` whitespace
- * skipping, `\xXX`, `\ddd`, and `\u{XXX}` Unicode escapes.
+ * skipping, raw-byte `\xXX` / `\ddd`, and `\u{XXX}` Unicode escapes.
+ *
+ * Byte escapes accumulate into a single byte buffer before UTF-8 decoding so
+ * multi-byte UTF-8 sequences such as `\195\169` or `\xc3\xa9` decode to `é`
+ * instead of Latin-1 mojibake.
  */
 function decodeLuaShortString(body: string): string {
-  let out = '';
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (ch !== '\\' || i + 1 >= body.length) {
-      out += ch;
-      continue;
+  const bytes: number[] = [];
+  let textStart = 0;
+  const flushText = (end: number): void => {
+    if (end > textStart) {
+      pushUtf8Bytes(bytes, body.slice(textStart, end));
     }
+  };
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '\\' || i + 1 >= body.length) continue;
+    flushText(i);
     const next = body[i + 1];
     if (next in LUA_SIMPLE_ESCAPES) {
-      out += LUA_SIMPLE_ESCAPES[next];
+      pushUtf8Bytes(bytes, LUA_SIMPLE_ESCAPES[next]);
       i += 1;
+      textStart = i + 1;
       continue;
     }
     if (next === '\r' || next === '\n') {
       // Escaped newline (CRLF, LFCR, LF, or CR) produces a single LF.
-      out += '\n';
+      bytes.push(0x0a);
       if (
         i + 2 < body.length &&
         ((next === '\r' && body[i + 2] === '\n') || (next === '\n' && body[i + 2] === '\r'))
@@ -62,6 +76,7 @@ function decodeLuaShortString(body: string): string {
       } else {
         i += 1;
       }
+      textStart = i + 1;
       continue;
     }
     if (next === 'z') {
@@ -69,13 +84,15 @@ function decodeLuaShortString(body: string): string {
       let j = i + 2;
       while (j < body.length && /[ \t\r\n\f\v]/.test(body[j])) j++;
       i = j - 1;
+      textStart = i + 1;
       continue;
     }
     if (next === 'x' && i + 3 < body.length) {
       const hex = body.slice(i + 2, i + 4);
       if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        out += String.fromCharCode(parseInt(hex, 16));
+        bytes.push(parseInt(hex, 16));
         i += 3;
+        textStart = i + 1;
         continue;
       }
     }
@@ -86,8 +103,9 @@ function decodeLuaShortString(body: string): string {
         if (/^[0-9a-fA-F]+$/.test(hex)) {
           const codePoint = parseInt(hex, 16);
           if (codePoint <= 0x10ffff) {
-            out += String.fromCodePoint(codePoint);
+            pushUtf8Bytes(bytes, String.fromCodePoint(codePoint));
             i = close;
+            textStart = i + 1;
             continue;
           }
         }
@@ -100,16 +118,21 @@ function decodeLuaShortString(body: string): string {
       }
       const value = parseInt(body.slice(i + 1, end), 10);
       if (value <= 255) {
-        out += String.fromCharCode(value);
+        bytes.push(value);
         i = end - 1;
+        textStart = i + 1;
         continue;
       }
     }
-    // Fallback for unrecognized escape sequences: preserve the escaped char.
-    out += next;
-    i += 1;
+    // Fallback for unrecognized escape sequences: preserve the escaped code point.
+    const cp = body.codePointAt(i + 1);
+    const ch = cp !== undefined ? String.fromCodePoint(cp) : next;
+    pushUtf8Bytes(bytes, ch);
+    i += ch.length;
+    textStart = i + 1;
   }
-  return out;
+  flushText(body.length);
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function stripLuaString(s: string): string {

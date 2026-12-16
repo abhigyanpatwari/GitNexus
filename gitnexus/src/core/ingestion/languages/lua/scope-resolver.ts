@@ -139,12 +139,11 @@ function resolveLuaCallableAlias(
   scopes: ScopeResolutionIndexes,
   parsedFilesByPath: ReadonlyMap<string, ParsedFile>,
 ): SymbolDefinition | 'ambiguous' | undefined {
-  const aliasesFor = (file: ParsedFile): ReadonlyMap<string, LuaCallableAlias> | 'ambiguous' => {
-    const out = new Map<string, LuaCallableAlias>();
+  const aliasesFor = (file: ParsedFile): ReadonlyMap<string, LuaCallableAlias | 'ambiguous'> => {
+    const out = new Map<string, LuaCallableAlias | 'ambiguous'>();
     for (const alias of (file.captureSideChannel as LuaCaptureSideChannel | undefined)
       ?.callableAliases ?? []) {
-      if (out.has(alias.destination)) return 'ambiguous';
-      out.set(alias.destination, alias);
+      out.set(alias.destination, out.has(alias.destination) ? 'ambiguous' : alias);
     }
     return out;
   };
@@ -161,9 +160,8 @@ function resolveLuaCallableAlias(
     if (depth > 16 || seen.has(`${currentParsed.filePath}:${current}`)) return undefined;
     seen.add(`${currentParsed.filePath}:${current}`);
 
-    const aliases = aliasesFor(currentParsed);
-    if (aliases === 'ambiguous') return 'ambiguous';
-    const alias = aliases.get(current);
+    const alias = aliasesFor(currentParsed).get(current);
+    if (alias === 'ambiguous') return 'ambiguous';
     if (alias !== undefined) return resolve(alias.source, currentParsed, depth + 1);
 
     const parts = current.split('.');

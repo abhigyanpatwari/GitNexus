@@ -26,10 +26,18 @@ import {
   type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
-import { emitLuaScopeCaptures } from '../../../src/core/ingestion/languages/lua/index.js';
+import {
+  emitLuaHeritageEdges,
+  emitLuaScopeCaptures,
+} from '../../../src/core/ingestion/languages/lua/index.js';
 import { collectLuaCaptureSideChannel } from '../../../src/core/ingestion/languages/lua/capture-side-channel.js';
 import { luaScopeResolver } from '../../../src/core/ingestion/languages/lua/scope-resolver.js';
 import { interpretLuaImport } from '../../../src/core/ingestion/languages/lua/interpret.js';
+import {
+  AMBIGUOUS_POSITION,
+  positionKey,
+} from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
+import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 
 function writeFixtureRepo(root: string, files: Record<string, string>): void {
   for (const [rel, content] of Object.entries(files)) {
@@ -90,6 +98,17 @@ describe('Lua scope resolver import extensions', () => {
         } as never),
         source,
       ).toEqual({ kind: 'wildcard', targetRaw: 'lib.util' });
+    }
+  });
+
+  it('decodes multi-byte UTF-8 hex and decimal byte escapes as UTF-8 instead of Latin-1', () => {
+    for (const source of ['"lib.\\195\\169"', '"lib.\\xc3\\xa9"', '"lib.\\u{e9}"']) {
+      expect(
+        interpretLuaImport({
+          '@import.source': { text: source },
+        } as never),
+        source,
+      ).toEqual({ kind: 'wildcard', targetRaw: 'lib.é' });
     }
   });
 });
@@ -267,6 +286,62 @@ return { exposed = exposed }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('recognizes parenthesized module returns and keeps unreturned local classes private', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-paren-exports-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'direct.lua': `local function exposed() end
+return (exposed)
+`,
+        'table.lua': `local function exposed() end
+local PublicClass = class("PublicClass")
+local PrivateClass = class("PrivateClass")
+return { exposed = (exposed), PublicClass = (PublicClass) }
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      const directFns = getNodesByLabelFull(result, 'Function').filter((node) =>
+        node.properties.filePath?.endsWith('direct.lua'),
+      );
+      expect(directFns).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'exposed',
+            properties: expect.objectContaining({ isExported: true }),
+          }),
+        ]),
+      );
+      const tableFns = getNodesByLabelFull(result, 'Function').filter((node) =>
+        node.properties.filePath?.endsWith('table.lua'),
+      );
+      expect(tableFns).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'exposed',
+            properties: expect.objectContaining({ isExported: true }),
+          }),
+        ]),
+      );
+      const tableClasses = getNodesByLabelFull(result, 'Class').filter((node) =>
+        node.properties.filePath?.endsWith('table.lua'),
+      );
+      expect(tableClasses).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'PublicClass',
+            properties: expect.objectContaining({ isExported: true }),
+          }),
+          expect.objectContaining({
+            name: 'PrivateClass',
+            properties: expect.objectContaining({ isExported: false }),
+          }),
+        ]),
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
 
 describe('Lua local callable declarations', () => {
@@ -309,6 +384,9 @@ end
           match['@callable-flow.destination']?.text === 'alias',
       ),
     ).toBe(true);
+    expect(
+      captures.filter((match) => match['@scope.function']?.text === 'function() end'),
+    ).toHaveLength(1);
   });
 });
 
@@ -659,6 +737,34 @@ return Dog
     }
   }, 60000);
 
+  it('does not cross-pair multi-assignment class or method declarations', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-multi-class-positional-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'main.lua': `local ordinary, Foo = 1, class("Foo")
+local plain, Bar = 2, middleclass("Bar")
+Foo.other, Foo.run = nil, function(self)
+  return "run"
+end
+return { Foo = Foo, Bar = Bar }
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      const classes = getNodesByLabel(result, 'Class');
+      expect(classes).toContain('Foo');
+      expect(classes).toContain('Bar');
+      expect(classes).not.toContain('ordinary');
+      expect(classes).not.toContain('plain');
+      const hasMethod = getRelationships(result, 'HAS_METHOD');
+      expect(hasMethod.some((edge) => edge.source === 'Foo' && edge.target === 'run')).toBe(true);
+      expect(hasMethod.some((edge) => edge.source === 'Foo' && edge.target === 'other')).toBe(
+        false,
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it('captures static string-key assignment-form methods', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-string-method-'));
     try {
@@ -824,6 +930,70 @@ return Dog
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('does not fall back to an unreturned sole class when the module returns an empty table', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-unreturned-class-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'base.lua': `local Animal = class("Animal")
+return {}
+`,
+        'dog.lua': `local Base = require("base")
+local Dog = class("Dog", Base)
+return Dog
+`,
+      });
+
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      expect(
+        getRelationships(result, 'EXTENDS').some(
+          (edge) => edge.source === 'Dog' && edge.target === 'Animal',
+        ),
+      ).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('skips HAS_METHOD emission when nodeLookup reports AMBIGUOUS_POSITION', () => {
+    const graph = createKnowledgeGraph();
+    const classId = 'Class:dog.lua:Dog';
+    const nodeLookup = new Map<string, string>([
+      [positionKey('dog.lua', 'Class', 0, 'Dog'), classId],
+      [positionKey('dog.lua', 'Method', 1, 'bark'), AMBIGUOUS_POSITION],
+    ]);
+    emitLuaHeritageEdges(
+      graph,
+      [
+        {
+          filePath: 'dog.lua',
+          language: SupportedLanguages.Lua,
+          moduleScope: 'scope:dog.lua' as ScopeId,
+          scopes: [],
+          localDefs: [
+            {
+              nodeId: 'def:dog.lua:1:Dog',
+              filePath: 'dog.lua',
+              type: 'Class',
+              qualifiedName: 'Dog',
+            },
+          ],
+          parsedImports: [],
+          referenceSites: [],
+          captureSideChannel: {
+            kind: 'lua',
+            extendsPairs: [],
+            methodOwners: [{ owner: 'Dog', method: 'bark', defRow: 1, defEndRow: 1 }],
+            returnedNames: [],
+            returnedFields: [],
+            callableAliases: [],
+          },
+        } as never,
+      ],
+      nodeLookup,
+    );
+    expect(graph.relationships).toEqual([]);
+  });
 });
 
 describe('Lua scope: middleclass inherited dispatch', () => {
@@ -979,6 +1149,43 @@ made()
             edge.targetFilePath?.endsWith('util.lua'),
         ),
       ).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('invalidates overwritten module-level callable aliases without breaking sibling aliases', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-scope-callable-alias-overwrite-'));
+    try {
+      writeFixtureRepo(tmpDir, {
+        'util.lua': `function dropped()
+  return 1
+end
+function kept()
+  return 2
+end
+return { dropped = dropped, kept = kept }
+`,
+        'main.lua': `local util = require("util")
+local stale = util.dropped
+stale = nil
+stale()
+local active = util.kept
+active()
+`,
+      });
+      const result = await runPipelineFromRepo(tmpDir, () => {});
+      const calls = getRelationships(result, 'CALLS').filter((edge) =>
+        edge.sourceFilePath?.endsWith('main.lua'),
+      );
+      expect(
+        calls.some(
+          (edge) => edge.target === 'dropped' && edge.targetFilePath?.endsWith('util.lua'),
+        ),
+      ).toBe(false);
+      expect(
+        calls.some((edge) => edge.target === 'kept' && edge.targetFilePath?.endsWith('util.lua')),
+      ).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

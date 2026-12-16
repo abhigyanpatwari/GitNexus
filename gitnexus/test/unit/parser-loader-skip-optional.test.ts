@@ -44,9 +44,10 @@ describe('parser-loader GITNEXUS_SKIP_OPTIONAL_GRAMMARS runtime gate', () => {
     expect(isLanguageAvailable(SupportedLanguages.Swift)).toBe(false);
     expect(isLanguageAvailable(SupportedLanguages.Dart)).toBe(false);
     expect(isLanguageAvailable(SupportedLanguages.Kotlin)).toBe(false);
-    // Zig is a vendored optional grammar: the documented opt-out must cover
-    // it too (`optional-grammars.ts` lists it among the skippable grammars).
+    // Zig and Lua are vendored optional grammars: the documented opt-out must
+    // cover them too (`optional-grammars.ts` lists them among skippable grammars).
     expect(isLanguageAvailable(SupportedLanguages.Zig)).toBe(false);
+    expect(isLanguageAvailable(SupportedLanguages.Lua)).toBe(false);
   });
 
   it('a comma list can name zig on its own', async () => {
@@ -56,6 +57,7 @@ describe('parser-loader GITNEXUS_SKIP_OPTIONAL_GRAMMARS runtime gate', () => {
     expect(isLanguageAvailable(SupportedLanguages.Zig)).toBe(false);
     expect(isGrammarRuntimeSkipped(SupportedLanguages.Zig)).toBe(true);
     expect(isGrammarRuntimeSkipped(SupportedLanguages.Swift)).toBe(false);
+    expect(isGrammarRuntimeSkipped(SupportedLanguages.Lua)).toBe(false);
     expect(isLanguageAvailable(SupportedLanguages.Lua)).toBe(luaBase);
   });
 

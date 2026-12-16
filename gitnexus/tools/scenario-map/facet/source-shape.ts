@@ -124,7 +124,7 @@ const PATH_LANG: readonly [RegExp, SupportedLanguages][] = [
   [/swift/, SupportedLanguages.Swift],
   [/dart/, SupportedLanguages.Dart],
   [/zig/, SupportedLanguages.Zig],
-  [/lua/, SupportedLanguages.Lua],
+  [/\/lua[-/.]|lua-/, SupportedLanguages.Lua],
   [/\/r[-/]/, SupportedLanguages.R],
 ];
 

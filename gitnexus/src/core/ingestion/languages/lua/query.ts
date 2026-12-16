@@ -30,6 +30,7 @@ const LUA_SCOPE_QUERY = `
 
 (function_definition_statement) @scope.function
 (local_function_definition_statement) @scope.function
+(function_definition) @scope.function
 
 ;; ── Declarations — functions ─────────────────────────────────────────────────
 (function_definition_statement
@@ -51,23 +52,16 @@ const LUA_SCOPE_QUERY = `
 ;; ── Declarations — middleclass classes: class("Name"[, Parent]) ──────────────
 ;;   local Foo = class("Foo", Parent) — class() is a plain call; the first
 ;;   string arg is the class name (quotes stripped in captures.ts) and emits a
-;;   Class node. The parent arg (Parent) → EXTENDS is captured by the separate
-;;   HERITAGE_QUERY below (snapshotted via the capture side channel; see
-;;   captures.ts + heritage.ts) — this pattern only matches the 1-arg form.
+;;   Class node for both 1-arg and 2-arg forms. The parent arg (Parent) → EXTENDS
+;;   is captured by the separate HERITAGE_QUERY below (snapshotted via the
+;;   capture side channel; see captures.ts + heritage.ts).
+;;   Direct middleclass("Name") bindings are collected positionally in captures.ts
+;;   so multi-assignments like 'local ordinary, Foo = 1, middleclass("Foo")'
+;;   never cross-pair.
 (call
   function: (variable name: (identifier) @_class)
-  arguments: (argument_list (expression_list (string) @declaration.name))
+  arguments: (argument_list (expression_list . (string) @declaration.name))
   (#eq? @_class "class")) @declaration.class
-
-;; local Foo = middleclass("Name") — the local binding is the class identity
-;; used by method ownership and heritage resolution, so keep it aligned with
-;; the legacy graph query instead of deriving a second name from the string.
-(local_variable_declaration
-  (variable_list (variable name: (identifier) @declaration.name))
-  (expression_list
-    value: (call
-      function: (variable name: (identifier) @_middleclass)
-      (#eq? @_middleclass "middleclass")))) @declaration.class
 
 ;; ── Imports — Lua module-loading calls ───────────────────────────────────────
 ;;   Import captures are emitted by captures.ts rather than this query. A
@@ -111,16 +105,16 @@ const HERITAGE_QUERY = `
   function: (variable name: (identifier) @_class)
   arguments: (argument_list
     (expression_list
-      (string) @child.name
-      (variable name: (identifier) @parent.name)))
+      . (string) @child.name
+      . (variable name: (identifier) @parent.name)))
   (#eq? @_class "class")) @heritage
 
 (call
   function: (variable name: (identifier) @_class)
   arguments: (argument_list
     (expression_list
-      (string) @child.name
-      (variable
+      . (string) @child.name
+      . (variable
         table: (identifier) @parent.module
         field: (identifier) @parent.field)))
   (#eq? @_class "class")) @heritage
@@ -129,7 +123,9 @@ const HERITAGE_QUERY = `
 // function ClassName:method() (colon) and function ClassName.method() (dot).
 // The receiver (table) is captured as @method.owner; resolves to a Class node
 // for HAS_METHOD. middleclass methods are file-top-level (not in a class body),
-// so lexical HAS_METHOD cannot produce these.
+// so lexical HAS_METHOD cannot produce these. Assignment-form methods
+// (`ClassName.method = function() ... end`) are paired positionally in
+// captures.ts so multi-assignments never cross-pair.
 const METHOD_OWNER_QUERY = `
 (function_definition_statement
   name: (variable
@@ -140,22 +136,6 @@ const METHOD_OWNER_QUERY = `
   name: (variable
     table: (identifier) @method.owner
     field: (identifier) @method.name)) @method.def
-
-(variable_assignment
-  (variable_list
-    (variable
-      table: (identifier) @method.owner
-      field: (identifier) @method.name))
-  (expression_list
-    value: (function_definition) @method.def))
-
-(variable_assignment
-  (variable_list
-    (variable
-      table: (identifier) @method.owner
-      field: (string) @method.name))
-  (expression_list
-    value: (function_definition) @method.def))
 `;
 
 let _parser: Parser | null = null;
