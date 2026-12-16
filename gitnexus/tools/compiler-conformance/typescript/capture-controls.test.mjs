@@ -65,6 +65,7 @@ const cases = [
     content: 'module.exports.value = 1;',
     resolver: typescriptScopeResolver,
     expected: true,
+    scriptUnlessConfigured: true,
   },
   {
     path: 'esm.ts',
@@ -81,7 +82,7 @@ test('CommonJS export writes agree between main-thread and worker parsing', asyn
     const files = output.flatMap((result) => result.parsedFiles);
     assert.equal(files.length, cases.length);
     const workerFiles = new Map(files.map((file) => [file.filePath, file]));
-    for (const { path, content, resolver, expected } of cases) {
+    for (const { path, content, resolver, expected, scriptUnlessConfigured } of cases) {
       for (const worker of [false, true]) {
         let observed = false;
         runScopeResolution(
@@ -97,7 +98,14 @@ test('CommonJS export writes agree between main-thread and worker parsing', asyn
                 (site) => site.kind === 'write' && site.name === 'value',
               );
               assert.equal(writes.length, 1, path);
-              assert.equal(parsed.captureSideChannel, expected, path);
+              const channel = parsed.captureSideChannel;
+              if (scriptUnlessConfigured) {
+                assert.equal(channel.kind, 'typescript-declarations', path);
+                assert.equal(channel.scriptUnlessConfigured, true, path);
+                assert.equal(channel.commonJs, expected, path);
+              } else {
+                assert.equal(channel, expected, path);
+              }
               assert.equal(isCommonJsExportAssignment(writes[0], indexes, parsed), expected, path);
               observed = true;
             },

@@ -58,7 +58,10 @@ import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
-import { indexEmbeddedProjectOptions } from '../typescript/global-declarations.js';
+import {
+  createGlobalReceiverLookup,
+  indexEmbeddedProjectOptions,
+} from '../typescript/global-declarations.js';
 import { validateTsIndexElement } from '../typescript/index-operand.js';
 import { indexTsCallArguments } from '../typescript/call-arguments.js';
 import { indexTsSignatures } from '../typescript/index-signatures.js';
@@ -132,6 +135,8 @@ const vueScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => typescriptArityCompatibility(def, callsite),
 
   buildMro: typescriptScopeResolver.buildMro,
+
+  createGlobalReceiverLookup,
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 

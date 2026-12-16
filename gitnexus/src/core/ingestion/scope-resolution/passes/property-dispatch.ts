@@ -60,6 +60,7 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -887,6 +888,40 @@ function indexBoundedOwner(
     indexAssignmentHistory(group);
 }
 
+export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  /** Values, namespaces and types supplied by the host or standard library. */
+  readonly externalReceiverNames?: ReadonlySet<string>;
+  /** A program-visible declaration that can replace the host receiver. */
+  readonly hasGlobalReceiver?: (caller: ParsedFile, name: string) => boolean;
+}
+
+/**
+ * Always check local bindings per call. Only the conservative fallback for
+ * providers without program boundaries can cache by receiver name alone.
+ */
+function isUnshadowedGlobalReceiver(
+  site: ReferenceSite,
+  caller: ParsedFile,
+  scopes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
+  options: PropertyDispatchOptions | undefined,
+  fileScopeDeclared: Map<string, boolean>,
+): boolean {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return false;
+  if (options?.externalReceiverNames?.has(name) !== true) return false;
+  if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  if (options.hasGlobalReceiver) return !options.hasGlobalReceiver(caller, name);
+  let declared = fileScopeDeclared.get(name);
+  if (declared === undefined) {
+    declared = parsedFiles.some(
+      (file) => lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+    );
+    fileScopeDeclared.set(name, declared);
+  }
+  return !declared;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -901,7 +936,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
   recordHandledCall?: (filePath: string, site: ReferenceSite) => void,
 ): {
@@ -911,6 +946,7 @@ export function emitPropertyDispatchCalls(
   skippedKeyNames: readonly string[];
 } {
   const seen = new Set<string>();
+  const fileScopeDeclared = new Map<string, boolean>();
   let usesEmitted = 0;
   const executionScope = makeExecutionScopeLookup(scopes);
 
@@ -1017,6 +1053,18 @@ export function emitPropertyDispatchCalls(
         const generic = registrations.get(site.name);
         const byOwner = ownedRegistrations.get(site.name);
         if (!generic && !byOwner) continue;
+        if (
+          isUnshadowedGlobalReceiver(
+            site,
+            parsed,
+            scopes,
+            parsedFiles,
+            namespaceOptions,
+            fileScopeDeclared,
+          )
+        ) {
+          continue;
+        }
         const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
         let owned: OwnerAssignments | undefined;
         if (byOwner !== undefined && receiverName) {

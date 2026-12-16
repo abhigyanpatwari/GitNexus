@@ -1389,6 +1389,18 @@ export interface ScopeResolver {
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
+   * Check whether another file can replace a host receiver in the caller's
+   * program. Built once per pass, after the optional scope seal. Property
+   * dispatch checks lexical bindings first. Without this hook any top-level
+   * declaration keeps the receiver eligible for dispatch.
+   */
+  readonly createGlobalReceiverLookup?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    resolutionConfig: unknown,
+  ) => (caller: ParsedFile, name: string) => boolean;
+
+  /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
    *
    * The fallback picks a callable because its SIMPLE NAME is unique in the
