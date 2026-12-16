@@ -194,13 +194,30 @@ function argumentViews(
   });
 }
 
-function conversionRank(trailingLambda: boolean): ConversionRankFn {
+// Arity has already checked labels, omissions and positional order. Project
+// each surviving declaration into source order before comparing conversions.
+function namedParameterView(def: SymbolDefinition, site: ReferenceSite, args: readonly string[]) {
+  const names = def.parameterNames;
+  const types = integerParameterTypes(def) ?? def.declaredParameterTypes ?? def.parameterTypes;
+  if (!names || !types || def.variadicParameter || site.spreadArguments || site.hasTrailingLambda)
+    return { ...def, parameterTypes: [], declaredParameterTypes: undefined };
+  const slots = new Map(names.map((name, index) => [name, types[index]]));
+  const parameterTypes = types.slice(0, args.length);
+  site.namedArguments?.forEach((name, index) => {
+    const position = site.namedArgumentPositions?.[index] ?? index;
+    parameterTypes[position] = slots.get(name) ?? '';
+  });
+  return { ...def, parameterTypes, declaredParameterTypes: undefined };
+}
+
+function conversionRank(trailingLambda: boolean, named?: ReferenceSite): ConversionRankFn {
   return Object.assign((arg: string, param: string) => rankKotlinConversion(arg, param), {
     ranksDeclaredParameterTypes: true,
     unknownArgumentsAreOpaque: true,
     // A sole member (including a generated setter) needs no overload choice.
     rankOverloadedReceiversOnly: true,
     variadicOverloads(candidates: readonly SymbolDefinition[], args: readonly string[]) {
+      if (named) return candidates.map((def) => namedParameterView(def, named, args));
       return argumentViews(candidates, args.length, trailingLambda);
     },
   });
@@ -209,6 +226,7 @@ function conversionRank(trailingLambda: boolean): ConversionRankFn {
 export const kotlinConversionRank = conversionRank(false);
 const trailingLambdaRank = conversionRank(true);
 
-export function kotlinCallRank(site: ReferenceSite): ConversionRankFn {
+export function kotlinCallRank(site: ReferenceSite, named = false): ConversionRankFn {
+  if (named) return conversionRank(false, site);
   return site.hasTrailingLambda ? trailingLambdaRank : kotlinConversionRank;
 }

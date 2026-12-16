@@ -1,12 +1,13 @@
-import type { BindingRef, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type { BindingRef, ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import { excludesCall, resolveKotlinClassifierFactory } from './classifier-factories.js';
 import { KOTLIN_INT_REFERENCE, KOTLIN_LOCAL_INT } from './argument-types.js';
+import { extensionReceiver } from './receiver-binding.js';
 import { kotlinIntegerTypes, nullableIntegerType } from './integer-types.js';
 
 // Box() and Box(1) may select a factory and a constructor respectively.
@@ -14,11 +15,20 @@ import { kotlinIntegerTypes, nullableIntegerType } from './integer-types.js';
 export function kotlinFactoryOrConstructor(
   bindings: readonly BindingRef[],
   call: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  implicitCall?: ImplicitCall,
 ): SymbolDefinition | undefined {
+  // Only receiver lookup can select an extension. A matching name and
+  // argument list do not make it a factory for the sibling class.
+  if (implicitCall && bindings.some(({ def }) => extensionReceiver(def, scopes))) {
+    const member = implicitCall(call, scopes);
+    if (member) return member.kind === 'resolved' ? member.definition : undefined;
+  }
   const classes = bindings.filter(({ def }) => def.type === 'Class');
   const functions = bindings.filter(
     ({ def }) =>
       (def.type === 'Function' || def.type === 'Method') &&
+      !extensionReceiver(def, scopes) &&
       kotlinArityCompatibility(def, call) !== 'incompatible',
   );
   if (!functions.length) return classes.length === 1 ? classes[0].def : undefined;
@@ -31,11 +41,16 @@ export function kotlinFactoryOrConstructor(
 }
 
 type IntegerType = ReturnType<typeof kotlinIntegerTypes>;
+type ImplicitCall = (
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) => ReceiverMemberResolution | undefined;
 
 function argumentCallType(
   call: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   integer: IntegerType,
+  implicitCall: ImplicitCall,
 ): string {
   // A star-imported factory hidden by a classifier lives outside the ordinary
   // binding table. Use the same winner as the call itself.
@@ -55,7 +70,12 @@ function argumentCallType(
   // An in-scope factory or class with this name still owns the call.
   if (claim.status === 'absent' && call.name === 'StringBuilder') return call.name;
   if (claim.status !== 'resolved') return '';
-  const def = kotlinFactoryOrConstructor(claim.bindings, call);
+  const def = kotlinFactoryOrConstructor(
+    claim.bindings,
+    call,
+    scopes,
+    claim.scope?.kind === 'Module' ? implicitCall : undefined,
+  );
   if (!def) return '';
   if (def.type === 'Class') return call.name === 'Int' ? integer(call.inScope) : call.name;
   return factoryReturnType(def, scopes, integer);
@@ -91,6 +111,11 @@ function needsIntegerBinding(type: string): boolean {
 }
 
 const receivers = new WeakMap<ReferenceSite, ReferenceSite>();
+const namedValues = new WeakMap<ReferenceSite, readonly string[]>();
+
+export function kotlinNamedArgumentTypes(site: ReferenceSite) {
+  return site.namedArguments?.length ? namedValues.get(site) : undefined;
+}
 
 // In A.B().f(), B and f share a start position. Index each file once,
 // using the actual B call for argument evidence, including named arguments.
@@ -114,16 +139,20 @@ export function kotlinReceiverCall(site: ReferenceSite): ReferenceSite | undefin
   return receivers.get(site);
 }
 
-export const resolveKotlinArgumentCalls: NonNullable<
-  ScopeResolver['resolveDependentReferences']
-> = (files, scopes) => {
+export function resolveKotlinArgumentCalls(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  implicitCall: ImplicitCall,
+) {
   const replacements = new Map<string, readonly ReferenceSite[]>();
   const integerTypes = kotlinIntegerTypes(files, scopes);
   for (const file of files) {
     const data = file.captureSideChannel as KotlinCaptureSideChannel | undefined;
     const sources = data?.argumentCalls;
+    const named = data?.namedArgumentTypes;
     if (
       !sources &&
+      !named &&
       !file.referenceSites.some((site) => site.argumentTypes?.some(needsIntegerBinding))
     ) {
       linkReceiverCalls(file.referenceSites);
@@ -137,19 +166,26 @@ export const resolveKotlinArgumentCalls: NonNullable<
     const sites = file.referenceSites.map((site) => {
       if (!site.argumentTypes?.length) return site;
       const inputs = sources?.[sourceRangeKey(site.atRange)];
-      if (!inputs && !site.argumentTypes.some(needsIntegerBinding)) return site;
-      const argumentTypes = site.argumentTypes.map((type, index) => {
+      const values = named?.[sourceRangeKey(site.atRange)];
+      if (!inputs && !values && !site.argumentTypes.some(needsIntegerBinding)) return site;
+      const argumentTypes = (values ?? site.argumentTypes).map((type, index) => {
         if (needsIntegerBinding(type)) {
           const name = integerTypes(site.inScope, !type.startsWith(KOTLIN_LOCAL_INT));
           return type.endsWith('?') ? nullableIntegerType(name) : name;
         }
         const inner = inputs && calls.get(inputs[index]);
-        return inner ? argumentCallType(inner, scopes, integerTypes) : type;
+        return inner ? argumentCallType(inner, scopes, integerTypes, implicitCall) : type;
       });
+      if (values) {
+        // Only Kotlin's label-aware selector may read non-positional values.
+        const linked = { ...site };
+        namedValues.set(linked, argumentTypes);
+        return linked;
+      }
       return { ...site, argumentTypes };
     });
     linkReceiverCalls(sites);
     replacements.set(file.filePath, sites);
   }
   return replacements;
-};
+}

@@ -545,13 +545,19 @@ describe('Kotlin arguments for overload selection', () => {
 
   it('clears deferred argument calls when replaying an older Kotlin capture', () => {
     const filePath = 'factory.kt';
-    emitKotlinScopeCaptures('fun use() = sink.take(Box())', filePath);
+    emitKotlinScopeCaptures(
+      'fun use() = sink.take(Box())\nfun tag() = sink.tag(text = "hi")',
+      filePath,
+    );
     const captured = collectKotlinCaptureSideChannel(filePath);
     expect(Object.values(captured?.argumentCalls ?? {})).toHaveLength(1);
+    expect(Object.values(captured?.namedArgumentTypes ?? {})).toEqual([['String']]);
     const old = { ...captured };
     delete old.argumentCalls;
+    delete old.namedArgumentTypes;
     applyKotlinCaptureSideChannel({ filePath, captureSideChannel: old } as ParsedFile);
     expect(collectKotlinCaptureSideChannel(filePath)?.argumentCalls).toBeUndefined();
+    expect(collectKotlinCaptureSideChannel(filePath)?.namedArgumentTypes).toBeUndefined();
   });
 
   it('restores outer arguments after catch and destructuring scopes', () => {

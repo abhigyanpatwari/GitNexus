@@ -1,6 +1,71 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('keeps a sibling extension out of constructor calls without a receiver', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package same
+class Build
+class Echo(val input: Int = 1)
+class PairOf(val n: Int)
+class Service private constructor()
+class Unknown(val input: String)
+fun String.Build(): Int = 1
+fun String.Echo() = 2
+fun String.PairOf() = 3
+fun String.Service() = 4
+fun String.Unknown(input: Int) = 5
+object Sink {
+    fun accept(value: Build) = 1
+    fun accept(value: Int) = 2
+}
+`,
+      'Use.kt': `package same
+fun create() = Build()
+fun defaulted() = Echo()
+fun explicit(s: String) = s.Build()
+fun String.implicit() = Build()
+fun String.defaultImplicit() = Echo()
+fun makeEcho() = Echo(42)
+fun makePair() = PairOf(2)
+fun String.makePairNoArg() = PairOf()
+fun makeUnknown() = Unknown("hi")
+fun nested() = Sink.accept(Build())
+fun String.inner() = Sink.accept(Build())
+fun String.letOuter(): Int { val t = Build(); return Sink.accept(t) }
+fun Int.other() = Sink.accept(Build())
+fun outer(): Int { val b = Build(); return Sink.accept(b) }
+`,
+      'Invalid.kt': `package same
+fun noArg() = PairOf()
+fun noPrivate() = Service()
+fun noUnknown() = Unknown(3)
+`,
+    },
+    [
+      'Function:Use.kt:create#0 -> Class:Api.kt:Build',
+      'Function:Use.kt:defaulted#0 -> Class:Api.kt:Echo',
+      'Function:Use.kt:explicit#1~String -> Function:Api.kt:Build#0~receiver:String',
+      'Function:Use.kt:implicit#0~receiver:String -> Function:Api.kt:Build#0~receiver:String',
+      'Function:Use.kt:defaultImplicit#0~receiver:String -> Function:Api.kt:Echo#0~receiver:String',
+      'Function:Use.kt:makeEcho#0 -> Class:Api.kt:Echo',
+      'Function:Use.kt:makePair#0 -> Class:Api.kt:PairOf',
+      'Function:Use.kt:makePairNoArg#0~receiver:String -> Function:Api.kt:PairOf#0~receiver:String',
+      'Function:Use.kt:makeUnknown#0 -> Class:Api.kt:Unknown',
+      'Function:Use.kt:nested#0 -> Class:Api.kt:Build',
+      'Function:Use.kt:nested#0 -> Method:Api.kt:Sink.accept#1~Build',
+      'Function:Use.kt:inner#0~receiver:String -> Function:Api.kt:Build#0~receiver:String',
+      'Function:Use.kt:inner#0~receiver:String -> Method:Api.kt:Sink.accept#1~Int',
+      'Function:Use.kt:letOuter#0~receiver:String -> Function:Api.kt:Build#0~receiver:String',
+      'Function:Use.kt:letOuter#0~receiver:String -> Method:Api.kt:Sink.accept#1~Int',
+      'Function:Use.kt:other#0~receiver:Int -> Class:Api.kt:Build',
+      'Function:Use.kt:other#0~receiver:Int -> Method:Api.kt:Sink.accept#1~Build',
+      'Function:Use.kt:outer#0 -> Class:Api.kt:Build',
+      'Function:Use.kt:outer#0 -> Method:Api.kt:Sink.accept#1~Build',
+    ],
+  );
+}, 120_000);
+
 it('replays the selected constructor or same-name factory and its consumer', async () => {
   await assertCachedCalls(
     {

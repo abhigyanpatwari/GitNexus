@@ -152,7 +152,9 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   const primary = node.namedChildren.find((child) => child.type === 'primary_constructor');
   const secondary =
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
-  const compareTypes = nested && companion.length > 0;
+  // A top-level constructor can share its name with a package function.
+  // Nested classifiers only compete here when their companion has invoke.
+  const compareTypes = !nested || companion.length > 0;
   const arities = secondary.map((ctor) =>
     constructorArity(ctor, kotlinParameters(ctor), compareTypes),
   );

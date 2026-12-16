@@ -1,6 +1,7 @@
 import { linkKotlinLambdaTypes } from './lambda-types.js';
 import { startKotlinClassifierFactories } from './classifier-factories.js';
-import { extensionReceiver, startKotlinWildcardExtensions } from './member-lookup.js';
+import { startKotlinWildcardExtensions } from './member-lookup.js';
+import { extensionReceiver } from './receiver-binding.js';
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { kotlinGradleProjects, kotlinPackageFunctionVisibility } from './capture-side-channel.js';

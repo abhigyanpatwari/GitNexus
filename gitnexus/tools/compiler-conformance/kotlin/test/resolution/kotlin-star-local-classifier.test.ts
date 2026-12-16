@@ -399,7 +399,15 @@ describe('Kotlin classifier worker facts', () => {
       1: [],
       2: [{ min: 1, max: 1, names: ['function'], sam: true }],
       3: [{ min: 0, max: 0, names: [] }],
-      4: [{ min: 1, max: 2, names: ['value', 'optional'], requiredNames: ['value'] }],
+      4: [
+        {
+          min: 1,
+          max: 2,
+          names: ['value', 'optional'],
+          requiredNames: ['value'],
+          parameterTypes: ['Int', 'String'],
+        },
+      ],
       5: [
         {
           min: 1,
@@ -409,8 +417,8 @@ describe('Kotlin classifier worker facts', () => {
         },
       ],
       6: [
-        { min: 2, max: 2, names: ['a', 'b'] },
-        { min: 1, max: 1, names: ['a'] },
+        { min: 2, max: 2, names: ['a', 'b'], parameterTypes: ['Int', 'Int'] },
+        { min: 1, max: 1, names: ['a'], parameterTypes: ['String'] },
       ],
       7: [
         { min: 0, max: 0, names: [] },
@@ -418,10 +426,10 @@ describe('Kotlin classifier worker facts', () => {
       ],
       8: [{ min: 0, max: 0, names: [] }],
       9: [],
-      10: [{ min: 1, max: 1, names: ['id'] }],
+      10: [{ min: 1, max: 1, names: ['id'], parameterTypes: ['Int'] }],
       11: [{ min: 1, max: 1, names: ['code'], invokeAt: '11:42' }],
       12: [],
-      13: [{ min: 0, max: 1, names: ['size'] }],
+      13: [{ min: 0, max: 1, names: ['size'], parameterTypes: ['Int'] }],
     });
     expect(payload.lambdaTypes.declarations.map(([at]: [string]) => at.split(':')[0])).toEqual([
       '2',

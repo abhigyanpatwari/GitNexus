@@ -55,12 +55,14 @@ export function kotlinArgumentTypes(
   range: Range,
   calls: Record<string, string[]>,
   bindings: ReadonlyMap<number, string>,
+  namedTypes?: Record<string, string[]>,
 ): string[] {
   // A named argument binds by name. A positional spread contributes
   // evidence about the vararg element type, never the array itself.
-  if (args.some(bindsOutOfSlot)) return args.map(() => '');
-  return args.map((arg, index) => {
-    const type = argumentType(arg);
+  const named = args.some(bindsOutOfSlot);
+  if (named && !namedTypes) return args.map(() => '');
+  const types = args.map((arg, index) => {
+    const type = argumentType(arg, named);
     if (type === INFERRED_LOCAL) return inferredVariableType(arg, bindings.get(arg.id));
     if (typeof type === 'string') return type;
     if ('element' in type) return '';
@@ -70,6 +72,9 @@ export function kotlinArgumentTypes(
     sources[index] = type.call;
     return '';
   });
+  if (!named) return types;
+  if (namedTypes) namedTypes[sourceRangeKey(range)] = types;
+  return args.map(() => '');
 }
 
 function bindsOutOfSlot(arg: SyntaxNode): boolean {
@@ -77,12 +82,14 @@ function bindsOutOfSlot(arg: SyntaxNode): boolean {
   return arg.children.some((child) => !child.isNamed && child.type === '=');
 }
 
-function argumentType(arg: SyntaxNode): ArgumentType {
+function argumentType(arg: SyntaxNode, named: boolean): ArgumentType {
   if (arg.type === 'annotated_lambda') {
     const lambda = arg.namedChildren.find((node) => node.type === 'lambda_literal');
     return lambda ? lambdaType(lambda) : '';
   }
-  const value = arg.namedChild(0);
+  // A named argument starts with its label. Skip comments after the value.
+  let value = named ? arg.lastNamedChild : arg.namedChild(0);
+  while (named && value?.isExtra) value = value.previousNamedSibling;
   if (arg.type !== 'value_argument' || !value) return '';
   if (value.type === 'spread_expression') return spreadElementType(value);
   return expressionType(value, declaredIdentifierType);

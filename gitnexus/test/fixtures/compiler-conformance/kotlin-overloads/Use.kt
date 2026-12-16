@@ -24,7 +24,7 @@ fun send(sink: Sink, value: Long) {
     sink.emit(3000000000)
 }
 fun intVariable(n: Int) = choose(n)
-fun split(value: Int) = 2
+fun split(value: Int) = 2 // Helpers.kt contributes split(Long) in the same package.
 fun splitCall() { split(1L); split(1) }
 fun subject() = when (val width = 5L) {
     5L -> choose(width)

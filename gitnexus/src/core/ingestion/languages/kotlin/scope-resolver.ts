@@ -61,6 +61,7 @@ import { kotlinConversionRank } from './conversion-rank.js';
 import { resolveKotlinArgumentCalls } from './argument-calls.js';
 import {
   bindKotlinIterableArguments,
+  resolveKotlinExtensionCall,
   resolveKotlinMember,
   resolveKotlinFreeCall,
   resolveKotlinExternalMember,
@@ -160,7 +161,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
 
   conversionRankFn: kotlinConversionRank,
-  resolveDependentReferences: resolveKotlinArgumentCalls,
+  resolveDependentReferences: (files, scopes) =>
+    resolveKotlinArgumentCalls(files, scopes, resolveKotlinExtensionCall),
   resolveReceiverMember: resolveKotlinMember,
   resolveReceiverChainOwner: resolveKotlinNestedReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,

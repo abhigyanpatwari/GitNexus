@@ -197,6 +197,7 @@ export function emitKotlinScopeCaptures(
   const literalReceivers: Record<string, string> = {};
   const safeCalls: string[] = [];
   const argumentCalls: Record<string, string[]> = {};
+  const namedArgumentTypes: Record<string, string[]> = {};
   const springMemberCallNodeIds = new Set<number>();
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
@@ -615,6 +616,7 @@ export function emitKotlinScopeCaptures(
               grouped[callTag]!.range,
               argumentCalls,
               binderTypes.argumentTypes,
+              callTag === '@reference.call.member' ? namedArgumentTypes : undefined,
             ),
           ),
         );
@@ -659,7 +661,7 @@ export function emitKotlinScopeCaptures(
   );
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
-  setKotlinArgumentCalls(filePath, argumentCalls);
+  setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);

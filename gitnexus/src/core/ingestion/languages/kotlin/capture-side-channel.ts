@@ -88,7 +88,10 @@ export const kotlinGradleProjects = new Map<string, readonly (string | null)[]>(
 const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
 const safeCalls = new Map<string, ReadonlySet<string>>();
 type ArgumentCalls = Readonly<Record<string, readonly string[]>>;
-const argumentCalls = new Map<string, ArgumentCalls>();
+const argumentCalls = new Map<
+  string,
+  Pick<KotlinCaptureSideChannel, 'argumentCalls' | 'namedArgumentTypes'>
+>();
 const classAnnotations = createClassAnnotationFactStore();
 const springAopFacts = new Map<string, readonly KotlinSpringAopFact[]>();
 const springConditionalFacts = new Map<string, readonly KotlinSpringConditionalFact[]>();
@@ -127,6 +130,8 @@ export interface KotlinCaptureSideChannel {
   readonly safeCalls?: readonly string[];
   /** Ranges of calls supplying arguments, indexed by outer call range and slot. */
   readonly argumentCalls?: ArgumentCalls;
+  /** Source-order types kept apart from positional evidence until labels bind. */
+  readonly namedArgumentTypes?: ArgumentCalls;
   /** Class annotation syntax collected by the existing scope traversal. */
   readonly classAnnotations: readonly ClassAnnotationFact[];
   /** Spring proxy/advice syntax captured per class or callable owner. */
@@ -195,8 +200,16 @@ export function isKotlinSafeCall(file: string, range: Range): boolean {
   return safeCalls.get(file)?.has(literalReceiverKey(range)) === true;
 }
 
-export function setKotlinArgumentCalls(file: string, calls?: ArgumentCalls): void {
-  if (calls && Object.keys(calls).length) argumentCalls.set(file, calls);
+export function setKotlinArgumentCalls(
+  file: string,
+  calls?: ArgumentCalls,
+  named?: ArgumentCalls,
+): void {
+  const facts = {
+    ...(calls && Object.keys(calls).length && { argumentCalls: calls }),
+    ...(named && Object.keys(named).length && { namedArgumentTypes: named }),
+  };
+  if (facts.argumentCalls || facts.namedArgumentTypes) argumentCalls.set(file, facts);
   else argumentCalls.delete(file);
 }
 
@@ -383,7 +396,7 @@ function kotlinCallableFacts(filePath: string) {
     ...(functions && { packageFunctions: functions }),
     ...(literals && { literalReceivers: literals }),
     ...(safe && { safeCalls: [...safe] }),
-    ...(calls && { argumentCalls: calls }),
+    ...calls,
     ...(lambdaTypes && { lambdaTypes }),
     ...(classifiers.length ? { classifiers } : {}),
   };
@@ -502,7 +515,7 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
   setKotlinWorkspaceFacts(parsed.filePath, data.loopReturns, data.gradleProjects);
   setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinSafeCalls(parsed.filePath, data.safeCalls);
-  setKotlinArgumentCalls(parsed.filePath, data.argumentCalls);
+  setKotlinArgumentCalls(parsed.filePath, data.argumentCalls, data.namedArgumentTypes);
   setKotlinOrdinaryGetters(
     parsed.filePath,
     Array.isArray(data.ordinaryGetters) ? data.ordinaryGetters : [],

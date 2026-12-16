@@ -1,4 +1,10 @@
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type Capture,
+  type CaptureMatch,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeKotlinType } from './interpret.js';
 
@@ -7,6 +13,12 @@ const TYPE_DECL_NODE_TYPES = new Set([
   'object_declaration',
   'companion_object',
 ]);
+
+export function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  if (def.type !== 'Function' || !def.declarationRange) return;
+  const id = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind: 'Function' });
+  return scopes.scopeTree.getScope(id)?.typeBindings.get('this');
+}
 
 export function synthesizeKotlinReceiverBinding(fnNode: SyntaxNode): CaptureMatch[] {
   if (fnNode.type !== 'function_declaration') return [];

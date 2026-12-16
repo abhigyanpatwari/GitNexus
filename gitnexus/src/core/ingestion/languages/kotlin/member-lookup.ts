@@ -19,17 +19,23 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
 import {
   BASIC_TYPES,
   isKotlinLambda,
   kotlinCallRank,
   kotlinOverloadArguments,
 } from './conversion-rank.js';
-import { kotlinFactoryOrConstructor, kotlinReceiverCall } from './argument-calls.js';
+import {
+  kotlinFactoryOrConstructor,
+  kotlinNamedArgumentTypes,
+  kotlinReceiverCall,
+} from './argument-calls.js';
 import { kotlinArityCompatibility } from './arity.js';
 import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
 import { isKotlinStaticOnly } from './owners.js';
+import { extensionReceiver } from './receiver-binding.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
@@ -39,10 +45,11 @@ function select(
   methods: readonly SymbolDefinition[],
   site: ReferenceSite,
 ): ReceiverMemberResolution {
-  const args = kotlinOverloadArguments(methods, site);
+  const named = methods[0]?.type === 'Function' ? kotlinNamedArgumentTypes(site) : undefined;
+  const args = named ?? kotlinOverloadArguments(methods, site);
   const { candidates, unresolved } = narrowOverloads(methods, site.arity, args, {
     providerArity: (def) => kotlinArityCompatibility(def, site),
-    conversionRankFn: kotlinCallRank(site),
+    conversionRankFn: kotlinCallRank(site, named !== undefined),
     incompatibleConversionsAreFinal: true,
   });
   if (candidates.length === 1 && !unresolved) {
@@ -53,12 +60,6 @@ function select(
     kind: unresolved ? 'unknown' : kind,
     candidateIds: (candidates.length ? candidates : methods).map((def) => def.nodeId),
   };
-}
-
-export function extensionReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
-  if (def.type !== 'Function' || !def.declarationRange) return;
-  const id = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind: 'Function' });
-  return scopes.scopeTree.getScope(id)?.typeBindings.get('this');
 }
 
 function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
@@ -632,11 +633,11 @@ export const resolveKotlinNestedReceiver: NonNullable<
 
 // Both class methods and top-level extensions have an implicit receiver.
 // Their applicable extensions take precedence over ordinary package functions.
-const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
-  site,
-  scopes,
-  model,
-) => {
+export function resolveKotlinExtensionCall(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model?: SemanticModel,
+): ReceiverMemberResolution | undefined {
   const scope = scopes.scopeTree.getScope(site.inScope);
   if (scope?.kind !== 'Function') return;
   const receiver = scope.typeBindings.get('this');
@@ -656,10 +657,15 @@ const resolveKotlinExtensionCall: NonNullable<ScopeResolver['resolveUnqualifiedC
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
   if (owner && nullableOnly)
     return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
-  if (owner) return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+  if (owner) {
+    // Dependent arguments are typed before member dispatch is available.
+    // An unseen member might win over both an extension and a constructor.
+    if (!model) return { kind: 'unknown', candidateIds: [] };
+    return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
+  }
   const result = builtInExtension(receiver.rawName, site, scopes, nullableOnly, receiver);
   if (result?.kind !== 'inapplicable') return result;
-};
+}
 
 // Stop at an applicable or uncertain lexical claim. A local function with
 // the wrong arity cannot hide a callable in the next enclosing scope.
@@ -744,7 +750,7 @@ function selectKotlinBinding(
   if (!constructorPossible)
     return selectFreeFunctions(functions, site, scopes, claim.scope?.id, skippedLocal);
   if (!functions.length) return;
-  const definition = kotlinFactoryOrConstructor(claim.bindings, site);
+  const definition = kotlinFactoryOrConstructor(claim.bindings, site, scopes);
   if (definition) return { kind: 'resolved', definition };
 }
 

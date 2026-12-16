@@ -40,6 +40,36 @@ fun local() = helper()`,
   );
 }, 120_000);
 
+it('binds named values to the matching extension only with an applicable receiver', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package sample
+fun String.tag(text: String, count: Int = 1) = 1
+fun String.tag(text: Long, count: Int = 1) = 2
+fun String.label(prefix: Int = 0, text: String) = 3
+`,
+      'Use.kt': `package sample
+fun named(s: String) = s.tag(text = "hi")
+fun reversed(s: String, n: Long) = s.tag(count = 2, text = n)
+fun afterDefault(s: String, t: String) = s.label(text = t)
+fun mixed(s: String) = s.tag(1L, count = 2)
+fun outside() = tag(text = "hi")
+fun wrongReceiver(i: Int) = i.tag(text = "hi")
+fun wrongValue(s: String) = s.tag(text = true)
+fun wrongName(s: String) = s.tag(name = "hi")
+fun missing(s: String) = s.tag(count = 2)
+fun duplicate(s: String) = s.tag(text = "x", text = "y")
+`,
+    },
+    [
+      'Function:Use.kt:named#1~String -> Function:Api.kt:tag#2~String,Int~receiver:String',
+      'Function:Use.kt:reversed#2~String,Long -> Function:Api.kt:tag#2~Long,Int~receiver:String',
+      'Function:Use.kt:afterDefault#2~String,String -> Function:Api.kt:label#2~Int,String~receiver:String',
+      'Function:Use.kt:mixed#1~String -> Function:Api.kt:tag#2~Long,Int~receiver:String',
+    ],
+  );
+}, 120_000);
+
 it('checks enclosing conversions when the local overload has the wrong arity', async () => {
   await assertCachedCalls(
     {
@@ -417,7 +447,7 @@ describe('Kotlin files at the project root', () => {
 val sample = "include(\\"plain\\")"
 include(
     ":nested",
-    "libs:storage",
+    "libs:storage-core",
 )
 `,
         'Root.kt': `package api
@@ -434,7 +464,8 @@ internal fun nestedOnly() = 2
 fun exported() = 3
 fun otherProject() = rootOnly()
 `,
-        'libs/storage/Store.kt': 'package api\ninternal fun stored() = rootOnly()\n',
+        'libs/storage-core/Store.kt': 'package api\ninternal fun stored() = rootOnly()\n',
+        'libs/storage-core/Use.kt': 'package api\nfun store() = stored()\n',
         'nested/Inside.kt': 'package api\nfun inside() = nestedOnly()\n',
         'Stars.kt': 'package consumer\nimport api.*\nfun hidden() = nestedOnly()\n',
       },
@@ -444,6 +475,7 @@ fun otherProject() = rootOnly()
         'Function:other/Peer.kt:peer#0 -> Function:plain/Helper.kt:shared#0',
         'Function:Root.kt:callPublic#0 -> Function:nested/Library.kt:exported#0',
         'Function:nested/Inside.kt:inside#0 -> Function:nested/Library.kt:nestedOnly#0',
+        'Function:libs/storage-core/Use.kt:store#0 -> Function:libs/storage-core/Store.kt:stored#0',
       ],
     );
   }, 120_000);
