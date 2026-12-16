@@ -621,6 +621,98 @@ void valid(List<Item> xs, Valid key) { xs[key].save(); }
   );
 }, 120_000);
 
+it('matches reordered and interleaved named literals to the declared parameters on replay', async () => {
+  await assertCachedCalls(
+    {
+      'api.dart': `class Box {
+  void save({required int id, required String label}) {}
+  void mixed(int id, {String? tag, bool enabled = true}) {}
+  void option({int? id, double ratio = 0.0}) {}
+  void some(x, {y, required String text}) {}
+  void loose(x, {required y}) {}
+}`,
+      'app.dart': `import 'api.dart';
+void reversed(List<Box> xs) { xs[0].save(label: 'ok', id: 3); }
+void wrongName(List<Box> xs) { xs[0].save(label: 1, id: 'bad'); }
+void before(List<Box> xs) { xs[0].mixed(tag: 'x', 7); }
+void after(List<Box> xs) { xs[0].mixed(7, enabled: false); }
+void wrongPosition(List<Box> xs) { xs[0].mixed(tag: 'x', 'bad'); }
+void wrongNamed(List<Box> xs) { xs[0].mixed(7, enabled: null); }
+void omit(List<Box> xs) { xs[0].option(ratio: 2.5); }
+void miss(List<Box> xs) { xs[0].option(ratio: true); }
+void loose(List<Box> xs) { xs[0].loose(y: null, false); }
+void comments(List<Box> xs) { xs[0].save(label /* key */: 'hi', id: /* value */ 8); }
+void partial(List<Box> xs) { xs[0].some(y: 8, text: 'hey', false); }
+void wrongPartial(List<Box> xs) { xs[0].some(y: false, text: 8, 'hi'); }`,
+    },
+    [
+      'Function:app.dart:after -> Method:api.dart:Box.mixed#3',
+      'Function:app.dart:before -> Method:api.dart:Box.mixed#3',
+      'Function:app.dart:comments -> Method:api.dart:Box.save#2',
+      'Function:app.dart:loose -> Method:api.dart:Box.loose#2',
+      'Function:app.dart:omit -> Method:api.dart:Box.option#2',
+      'Function:app.dart:partial -> Method:api.dart:Box.some#3',
+      'Function:app.dart:reversed -> Method:api.dart:Box.save#2',
+    ],
+  );
+}, 120_000);
+
+it('checks the nullability of callbacks and records separately from their results on replay', async () => {
+  await assertCachedCalls(
+    {
+      'api.dart': `class Box {
+  void maybe(void Function()? f) {}
+  void requiredFn(void Function() f) {}
+  void result(int? Function() f) {}
+  void nullable(int? Function()? f) {}
+  void plain(Function? f) {}
+  void actual(void f()) {}
+  void implicit(int f()?) {}
+  void trailing(void Function()? f, int n) {}
+  void optional({void Function()? f}) {}
+  void named({required void Function() f}) {}
+  void strict(int? f()) {}
+  void shorthand({required int start()?}) {}
+  void requiredTuple((int, int?) x) {}
+  void tuple((int, int)? x) {}
+}`,
+      'app.dart': `import 'api.dart';
+void maybe(List<Box> xs) { xs[0].maybe(null); }
+void requiredFn(List<Box> xs) { xs[0].requiredFn(null); }
+void result(List<Box> xs) { xs[0].result(null); }
+void nullable(List<Box> xs) { xs[0].nullable(null); }
+void plain(List<Box> xs) { xs[0].plain(null); }
+void actual(List<Box> xs) { xs[0].actual(null); }
+void implicit(List<Box> xs) { xs[0].implicit(null); }
+void trailing(List<Box> xs) { xs[0].trailing(null, 1); }
+void optional(List<Box> xs) { xs[0].optional(f: null); }
+void named(List<Box> xs) { xs[0].named(f: null); }
+void tuple(List<Box> xs) { xs[0].tuple(null); }
+void strict(List<Box> xs) { xs[0].strict(null); }
+void shorthand(List<Box> xs) { xs[0].shorthand(start: null); }
+void requiredTuple(List<Box> xs) { xs[0].requiredTuple(null); }`,
+    },
+    [
+      'Function:app.dart:implicit -> Method:api.dart:Box.implicit#1',
+      'Function:app.dart:maybe -> Method:api.dart:Box.maybe#1',
+      'Function:app.dart:nullable -> Method:api.dart:Box.nullable#1',
+      'Function:app.dart:optional -> Method:api.dart:Box.optional#1',
+      'Function:app.dart:plain -> Method:api.dart:Box.plain#1',
+      'Function:app.dart:shorthand -> Method:api.dart:Box.shorthand#1',
+      'Function:app.dart:trailing -> Method:api.dart:Box.trailing#2',
+      'Function:app.dart:tuple -> Method:api.dart:Box.tuple#1',
+    ],
+  );
+}, 120_000);
+
+it('retains dynamic slots for a method with only untyped parameters', () => {
+  const source = 'class Box { void loose(x, {required y}) {} }';
+  const file = extractParsedFile(dartScopeResolver.languageProvider, source, 'box.dart');
+  const method = file?.localDefs.find((def) => def.nodeId.endsWith(':Method:loose'));
+  expect(method?.parameterNames?.[1]).toBe('y');
+  expect(method?.declaredParameterTypes).toEqual(['dynamic', 'dynamic']);
+});
+
 it('checks null against FutureOr arguments and aliases in the declaring library', async () => {
   await assertCachedCalls(
     {

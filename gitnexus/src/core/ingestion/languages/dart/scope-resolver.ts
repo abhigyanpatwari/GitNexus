@@ -27,7 +27,7 @@
  */
 
 import { dartNominalType } from './nullable-heritage.js';
-import type { ParsedFile, ReferenceSite, Range } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, Range, SymbolDefinition } from 'gitnexus-shared';
 import type { DartCaptureSideChannel } from './language-version.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
@@ -259,16 +259,34 @@ function incompatibleLiteral(actual: string, formal: string): boolean {
   }
 }
 
+// Named arguments select their declared slot without consuming a positional
+// slot. Omitted named parameters can leave gaps in declaration order.
+function indexedFormalTypes(def: SymbolDefinition, site: ReferenceSite) {
+  const formals = def.declaredParameterTypes ?? def.parameterTypes;
+  if (!formals?.length || formals.length !== def.parameterCount) return;
+  const labels = site.namedArguments;
+  if (!labels?.length) return formals;
+  const positions = site.namedArgumentPositions;
+  const names = def.parameterNames;
+  if (positions?.length !== labels.length || names?.length !== formals.length) return;
+  const byName = new Map(names.map((name, i) => [name, formals[i]]));
+  let named = 0;
+  return site.argumentTypes?.map((_, i) => {
+    if (positions[named] === i) return byName.get(labels[named++]);
+    return formals[i - named];
+  });
+}
+
 const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> = (
   def,
   site,
   _callerFile,
   scopes,
 ) => {
-  const formals = def.declaredParameterTypes ?? def.parameterTypes;
-  if (!site.argumentTypes || !formals || !site.receiverChain) return;
-  if (formals.length !== def.parameterCount) return;
+  if (!site.argumentTypes || !site.receiverChain) return;
   if (decodeReceiverChain(site.receiverChain)?.steps.at(-1)?.kind !== 'index') return;
+  const formals = indexedFormalTypes(def, site);
+  if (!formals) return;
   const module = scopes.moduleScopes.get(def.filePath);
   if (!module) return;
   const owner = def.ownerId ? scopes.defs.byId.get(def.ownerId) : undefined;

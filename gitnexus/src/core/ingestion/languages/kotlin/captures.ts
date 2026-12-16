@@ -2385,7 +2385,9 @@ function isKotlinIterableType(base: string): boolean {
     'Set',
     'MutableSet',
     'Collection',
+    'MutableCollection',
     'Iterable',
+    'MutableIterable',
     'Sequence',
     'Array',
   ].includes(base);

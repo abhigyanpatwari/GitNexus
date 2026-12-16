@@ -1376,6 +1376,13 @@ function attachArityMetadata(grouped: Record<string, Capture>, declNode: SyntaxN
       String(meta.requiredParameterCount),
     );
   }
+  if (meta.parameterNames && grouped['@declaration.method']) {
+    grouped['@declaration.parameter-names'] = syntheticCapture(
+      '@declaration.parameter-names',
+      declNode,
+      JSON.stringify(meta.parameterNames),
+    );
+  }
   if (meta.declaredParameterTypes && grouped['@declaration.method']) {
     grouped['@declaration.declared-parameter-types'] = syntheticCapture(
       '@declaration.declared-parameter-types',
@@ -1621,19 +1628,48 @@ function dartLiteralType(node: SyntaxNode | null) {
   }
 }
 
-/** Preserve positional alignment. A named argument needs its label to select a formal. */
-function indexedArgumentTypes(part: SyntaxNode, name: SyntaxNode): Capture | undefined {
+/** Keep literal types in source order. A named argument can precede a positional one. */
+function indexedArgumentTypes(part: SyntaxNode, name: SyntaxNode): CaptureMatch | undefined {
   const args = findChild(part, 'arguments');
   if (!args) return;
-  const types = args.namedChildren
-    .filter((arg) => arg.type === 'argument' || arg.type === 'named_argument')
-    .map((arg) =>
-      arg.type === 'argument' && arg.namedChildCount === 1
-        ? (dartLiteralType(arg.firstNamedChild) ?? '')
-        : '',
+  const types: string[] = [];
+  const labels: string[] = [];
+  const positions: number[] = [];
+  for (const arg of args.namedChildren) {
+    if (arg.type !== 'argument' && arg.type !== 'named_argument') continue;
+    if (arg.type === 'named_argument') {
+      const label = findChild(arg, 'label');
+      const identifier = label && findChild(label, 'identifier');
+      if (!identifier) return;
+      labels.push(identifier.text);
+      positions.push(types.length);
+    }
+    const value = arg.namedChildren.filter(
+      (n) => n.type !== 'label' && n.type !== 'comment' && n.type !== 'documentation_comment',
     );
-  if (types.some(Boolean))
-    return syntheticCapture('@reference.parameter-types', name, JSON.stringify(types));
+    types.push(value.length === 1 ? (dartLiteralType(value[0]) ?? '') : '');
+  }
+  if (!types.some(Boolean)) return;
+  const facts: Record<string, Capture> = {
+    '@reference.parameter-types': syntheticCapture(
+      '@reference.parameter-types',
+      name,
+      JSON.stringify(types),
+    ),
+  };
+  if (labels.length) {
+    facts['@reference.named-arguments'] = syntheticCapture(
+      '@reference.named-arguments',
+      name,
+      JSON.stringify(labels),
+    );
+    facts['@reference.named-argument-positions'] = syntheticCapture(
+      '@reference.named-argument-positions',
+      name,
+      JSON.stringify(positions),
+    );
+  }
+  return facts;
 }
 
 // A null assertion preserves the owner. Never shorten an unsupported
@@ -1875,7 +1911,7 @@ function emitSelectorReference(
         const receiver =
           computeReceiverText(prev, links, undefined, nameId) ?? parenthesizedReceiver(prev, links);
         const receiverText = receiver?.text ?? null;
-        let argumentTypes: Capture | undefined;
+        let argumentTypes: CaptureMatch | undefined;
         if (
           receiver?.chain &&
           decodeReceiverChain(receiver.chain)?.steps.at(-1)?.kind === 'index'
@@ -1891,7 +1927,7 @@ function emitSelectorReference(
           '@reference.call.member': nodeToCapture('@reference.call.member', nameId),
           '@reference.name': nodeToCapture('@reference.name', nameId),
           '@reference.arity': syntheticCapture('@reference.arity', nameId, String(arity)),
-          ...(argumentTypes && { '@reference.parameter-types': argumentTypes }),
+          ...argumentTypes,
           ...(receiverText !== null
             ? { '@reference.receiver': syntheticCapture('@reference.receiver', prev, receiverText) }
             : {}),

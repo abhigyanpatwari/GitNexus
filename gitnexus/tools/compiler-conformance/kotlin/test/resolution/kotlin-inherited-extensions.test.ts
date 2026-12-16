@@ -1,6 +1,55 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('selects mutable collection extensions and preserves iterable elements on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Ext.kt': `package demo
+class Item { fun runTask() = 0 }
+fun Collection<Item>.choose() = 1
+@JvmName("chooseMutable")
+fun MutableCollection<Item>.choose() = 2
+fun Iterable<Item>.firstTag() = 3
+fun MutableIterable<Item>.mutableTag() = 4
+fun Collection<Item>.parentTag() = 5
+fun MutableCollection<Any>.appendTag() = 6
+fun MutableIterable<Any>.widenIter() = 7`,
+      'Use.kt': `package demo
+fun direct(xs: MutableCollection<Item>) = xs.choose()
+fun parent(xs: MutableCollection<Item>) = xs.parentTag()
+fun root(xs: MutableCollection<Item>) = xs.firstTag()
+fun list(xs: MutableList<Item>) = xs.choose()
+fun set(xs: MutableSet<Item>) = xs.choose()
+fun array(xs: ArrayList<Item>) = xs.choose()
+fun iter(xs: MutableIterable<Item>) = xs.firstTag()
+fun base(xs: MutableCollection<Item>) = xs.mutableTag()
+fun readOnly(xs: List<Item>) = xs.choose()
+fun traverse(xs: MutableCollection<Item>) { for (v in xs) v.runTask() }
+fun via(xs: MutableIterable<Item>) { for (v in xs) v.runTask() }
+fun wider(xs: MutableList<Item>) = xs.widenIter()
+fun typed(xs: kotlin.collections.MutableCollection<Item>) = xs.choose()`,
+      'Invalid.kt': `package demo
+fun bad(xs: MutableCollection<Item>) = xs.appendTag()
+fun immutable(xs: List<Item>) = xs.mutableTag()`,
+    },
+    [
+      'Function:Use.kt:array#1~ArrayList -> Function:Ext.kt:choose#0~receiver:MutableCollection<Item>',
+      'Function:Use.kt:base#1~MutableCollection -> Function:Ext.kt:mutableTag#0~receiver:MutableIterable<Item>',
+      'Function:Use.kt:direct#1~MutableCollection -> Function:Ext.kt:choose#0~receiver:MutableCollection<Item>',
+      'Function:Use.kt:iter#1~MutableIterable -> Function:Ext.kt:firstTag#0~receiver:Iterable<Item>',
+      'Function:Use.kt:list#1~MutableList -> Function:Ext.kt:choose#0~receiver:MutableCollection<Item>',
+      'Function:Use.kt:parent#1~MutableCollection -> Function:Ext.kt:parentTag#0~receiver:Collection<Item>',
+      'Function:Use.kt:readOnly#1~List -> Function:Ext.kt:choose#0~receiver:Collection<Item>',
+      'Function:Use.kt:root#1~MutableCollection -> Function:Ext.kt:firstTag#0~receiver:Iterable<Item>',
+      'Function:Use.kt:set#1~MutableSet -> Function:Ext.kt:choose#0~receiver:MutableCollection<Item>',
+      'Function:Use.kt:traverse#1~MutableCollection -> Method:Ext.kt:Item.runTask#0',
+      'Function:Use.kt:typed#1~kotlin -> Function:Ext.kt:choose#0~receiver:MutableCollection<Item>',
+      'Function:Use.kt:via#1~MutableIterable -> Method:Ext.kt:Item.runTask#0',
+      'Function:Use.kt:wider#1~MutableList -> Function:Ext.kt:widenIter#0~receiver:MutableIterable<Any>',
+    ],
+  );
+}, 120_000);
+
 it('respects collection variance and the most specific applicable extension', async () => {
   await assertCachedCalls(
     {

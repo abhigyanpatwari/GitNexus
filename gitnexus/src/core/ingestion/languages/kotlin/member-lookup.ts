@@ -100,14 +100,18 @@ function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResol
 
 // Standard library classes rarely have source declarations. Their generic
 // arguments keep the same order along these inheritance paths.
+const mutableCollectionParents = ['Collection', 'MutableIterable', 'Iterable'];
+const mutableListParents = ['List', 'MutableCollection', ...mutableCollectionParents];
 const collectionParents = new Map<string, readonly string[]>([
   ['Iterable', []],
+  ['MutableIterable', ['Iterable']],
   ['Collection', ['Iterable']],
+  ['MutableCollection', mutableCollectionParents],
   ['List', ['Collection', 'Iterable']],
-  ['MutableList', ['List', 'Collection', 'Iterable']],
-  ['ArrayList', ['MutableList', 'List', 'Collection', 'Iterable']],
+  ['MutableList', mutableListParents],
+  ['ArrayList', ['MutableList', ...mutableListParents]],
   ['Set', ['Collection', 'Iterable']],
-  ['MutableSet', ['Set', 'Collection', 'Iterable']],
+  ['MutableSet', ['Set', 'MutableCollection', ...mutableCollectionParents]],
   ['Map', []],
   ['MutableMap', ['Map']],
   ['HashMap', ['MutableMap', 'Map']],
@@ -217,10 +221,11 @@ function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionI
 // Unsigned primitives and Char do not extend kotlin.Number.
 const numberSubtypes = new Set(['Byte', 'Short', 'Int', 'Long', 'Float', 'Double']);
 
-// Only read-only element positions are covariant. In Map<K, out V>
-// the key remains invariant, as do both positions of MutableMap.
+// MutableIterable can remove an item but never takes a T. MutableCollection
+// can add a T, so its element is invariant, as are the keys of Map<K, out V>.
 const covariantCollections = new Set([
   'Iterable',
+  'MutableIterable',
   'Collection',
   'List',
   'Set',
