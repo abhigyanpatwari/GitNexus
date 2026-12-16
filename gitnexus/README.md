@@ -619,11 +619,18 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
 
 ## Release candidates
 
-Stable releases publish to the default `latest` dist-tag. When a pull request
-with non-documentation changes merges into `main`, an automated workflow also
-publishes a prerelease build under the `rc` dist-tag, so early adopters can
-try in-flight fixes without waiting for the next stable cut. (Docs-only
-merges are skipped.)
+A merge to `main` does not publish a package. Run `npm view gitnexus dist-tags`
+to see which versions are available on npm.
+
+- **Stable (`latest`)** — Maintainers trigger a stable release by pushing a
+  `vX.Y.Z` tag. To check whether a fix has shipped, look up the version shown
+  under `latest` in the [release notes](https://github.com/abhigyanpatwari/GitNexus/releases).
+  To keep that version, replace `X.Y.Z` in `npm install -g gitnexus@X.Y.Z`
+  with the exact version number.
+- **Release candidate (`rc`)** — Maintainers manually start the
+  [Publish workflow](https://github.com/abhigyanpatwari/GitNexus/blob/main/.github/workflows/publish.yml)
+  on `main` to test changes before a stable release. Publishing an RC leaves
+  `latest` unchanged.
 
 ```bash
 # Try the latest release candidate (pre-stable — may change at any time)
@@ -632,13 +639,9 @@ npm install -g gitnexus@rc
 npx gitnexus@rc analyze
 ```
 
-Release-candidate versions follow the standard semver prerelease format
-`X.Y.Z-rc.N`, where `X.Y.Z` is the next stable target (bumped from the
-current `latest` by patch by default; `minor` or `major` when kicking off a
-bigger cycle) and `N` increments per published rc. Example sequence:
-`1.6.2-rc.1`, `1.6.2-rc.2`, …, then once `1.6.2` ships stable,
-`1.6.3-rc.1`. See the [Releases page](https://github.com/abhigyanpatwari/GitNexus/releases)
-for the full list; stable `latest` is unaffected.
+In `X.Y.Z-rc.N`, `X.Y.Z` is the target version and `N` identifies the candidate.
+The [release process](https://github.com/abhigyanpatwari/GitNexus/blob/main/CONTRIBUTING.md#releases)
+explains how maintainers select the target and which checks run before publication.
 
 ## Update notifications
 
