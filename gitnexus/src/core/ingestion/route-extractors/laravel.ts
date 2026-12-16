@@ -221,8 +221,9 @@ export function foldPhpStringLiteral(
   while (work.length > 0) {
     const item = work.pop();
     const known = leaf?.(item);
+    if (known === null) return null;
     if (known === undefined && pushLiteralOperands(item, work)) continue;
-    const value = known === undefined ? literalString(item) : known;
+    const value = known ?? literalString(item);
     if (value === null) return null;
     parts.push(value);
   }

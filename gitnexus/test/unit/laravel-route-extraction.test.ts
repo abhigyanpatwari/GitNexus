@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import PHP from 'tree-sitter-php';
-import { extractLaravelRoutes } from '../../src/core/ingestion/route-extractors/laravel.js';
+import {
+  extractLaravelRoutes,
+  foldPhpStringLiteral,
+} from '../../src/core/ingestion/route-extractors/laravel.js';
 
 const parser = new Parser();
 parser.setLanguage(PHP.php_only);
@@ -143,6 +146,17 @@ Route::get($base ?? '/fallback', [OrderController::class, 'index']);
       controllerName: 'OrderController',
       methodName: 'index',
     });
+  });
+
+  it('distinguishes rejected literals from default and empty values in a concatenation', () => {
+    const tree = parser.parse("<?php '/api' . '/orders';");
+    const [expression] = tree.rootNode.descendantsOfType('binary_expression');
+    const fold = (prefix?: string | null) =>
+      foldPhpStringLiteral(expression, (node) => (node.text === "'/api'" ? prefix : undefined));
+
+    expect(fold()).toBe('/api/orders');
+    expect(fold('')).toBe('/orders');
+    expect(fold(null)).toBeNull();
   });
 
   it('folds a concatenated URI when tree-sitter hands out fresh node wrappers', () => {
