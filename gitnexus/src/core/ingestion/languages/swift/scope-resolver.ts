@@ -798,12 +798,16 @@ function resolveAcrossSwiftLevels(
   return definition === undefined ? undefined : { kind: 'resolved', definition };
 }
 
-/** Without both parameter lists an inherited method is treated as overridden. */
+/**
+ * An inherited method is overridden only when every parameter type is known
+ * and equal. A method without parameters has no `parameterTypes`, and an
+ * unknown type is an empty slot (see `computeSwiftArityMetadata`), which never
+ * proves an override, so such an inherited overload keeps competing.
+ */
 function sameSwiftParameterTypes(a: SymbolDefinition, b: SymbolDefinition): boolean {
-  const left = a.parameterTypes;
-  const right = b.parameterTypes;
-  if (left === undefined || right === undefined) return true;
-  return left.length === right.length && left.every((type, i) => type === right[i]);
+  const left = a.parameterTypes ?? [];
+  const right = b.parameterTypes ?? [];
+  return left.length === right.length && left.every((type, i) => type !== '' && type === right[i]);
 }
 
 function uniqueOwnerForExtensionPrefix(

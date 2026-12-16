@@ -21,10 +21,12 @@ const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 const TYPES = `class Picker {
     func choose(_ value: String) -> Int { 1 }
     func pick(_ value: Int) -> Int { value }
+    func reset() -> Int { 0 }
 }
 class Chooser: Picker {
     func choose(_ value: Any) -> Int { 2 }
     override func pick(_ value: Int) -> Int { value + 1 }
+    func reset(_ to: Int = 1) -> Int { to }
     func fromBody() -> Int { choose("x") }
 }
 `;
@@ -33,6 +35,7 @@ const CALLERS = `extension Chooser {
     func fromExtension() -> Int { choose("x") }
     func general() -> Int { choose(3) }
     func overridden() -> Int { pick(1) }
+    func parameterless() -> Int { reset() }
 }
 `;
 
@@ -62,6 +65,15 @@ describe.skipIf(!swiftAvailable)(
         (outcome) => outcome.kind === 'suppressed' && outcome.name === 'choose',
       );
       expect(suppressed.length).toBeGreaterThanOrEqual(3);
+    });
+
+    // swiftc resolves reset() to Picker.reset(); a parameterless inherited
+    // method is not hidden by a nearer overload whose only parameter is defaulted.
+    it('does not let a defaulted nearer overload hide a parameterless inherited one', () => {
+      const targets = getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === 'parameterless')
+        .map((edge) => edge.rel.targetId);
+      expect(targets.some((id) => id.includes('Chooser.reset'))).toBe(false);
     });
 
     it('keeps an override as the target of a call with its base method signature', () => {
