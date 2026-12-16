@@ -4792,6 +4792,10 @@ export class LocalBackend {
     // FTS supplies at most three exact symbol IDs per file. Fetch a bounded
     // batch of files together instead of scanning the graph once per file.
     // Keep the database's ORDER BY for each file, including null line values.
+    // `labels(n)`, not `labels(n)[0]`: LadybugDB returns the label as a scalar
+    // string, so `[0]` is always '' and no keyword hit would carry its type (#4442).
+    const symbolColumns =
+      'n.id AS id, n.name AS name, labels(n) AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine';
     const hydratedSymbols = new Map<BM25SearchResult, any[]>();
     for (const hit of bm25Results) {
       assertIdentityFields(hit.filePath);
@@ -4814,7 +4818,7 @@ export class LocalBackend {
           `
               MATCH (n)
               WHERE n.id IN $nodeIds
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
             `,
           { nodeIds: [...hitsByNodeId.keys()] },
@@ -4850,7 +4854,7 @@ export class LocalBackend {
                 `
               MATCH (n)
               WHERE n.id IN $nodeIds
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
             `,
                 { nodeIds },
@@ -4865,7 +4869,7 @@ export class LocalBackend {
               MATCH (n)
               WHERE n.filePath = $filePath
                 AND NOT n.id STARTS WITH 'BasicBlock:'
-              RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+              RETURN ${symbolColumns}
               ORDER BY startLine, id
               LIMIT 3
             `,
