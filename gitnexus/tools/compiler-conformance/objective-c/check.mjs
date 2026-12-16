@@ -80,11 +80,14 @@ function objectiveCReport(reporter, { root, files, names }) {
     errors.every((error) => error.used),
     'Unexpected compiler error: ' + JSON.stringify(errors),
   );
-  const report = compilerReport('Clang', symbols, calls);
+  // All enclosing functions contribute caller locations. Only the selected
+  // selectors contribute declarations, including both interface and body.
+  const { producer, sites, edges } = compilerReport('Clang', symbols, calls);
   return {
-    ...report,
+    producer,
+    edges,
     declarations,
-    sites: [...report.sites, ...rejected],
+    sites: [...sites, ...rejected],
     diagnostics: errors.map((e) => e.reason),
   };
 }

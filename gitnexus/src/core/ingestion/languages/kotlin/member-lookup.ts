@@ -121,6 +121,45 @@ const collectionParents = new Map<string, readonly string[]>([
 type ReceiverType = Pick<TypeRef, 'rawName' | 'declaredSpelling' | 'declaredAtScope'>;
 type ExtensionTarget = SymbolDefinition | ReceiverType;
 
+// Each argument has a lookup scope. In Map<Token, T>, Token belongs to
+// the iterable declaration even when the use supplies a different Token.
+const iterableArgumentScopes = new WeakMap<
+  ReceiverType,
+  {
+    formal: string;
+    substituted: ReadonlySet<string>;
+    suppliedAt: ScopeId;
+  }
+>();
+
+export function bindKotlinIterableArguments(
+  element: TypeRef,
+  formal: string,
+  substituted: ReadonlySet<string>,
+  suppliedAt: ScopeId,
+) {
+  if (collectionParents.has(element.rawName))
+    iterableArgumentScopes.set(element, { formal, substituted, suppliedAt });
+}
+
+function collectionArgumentScope(element: ReceiverType) {
+  const origin = iterableArgumentScopes.get(element);
+  if (!origin) return;
+  const pattern = extractTemplateArguments(origin.formal);
+  if (!pattern) return;
+  // Append only the children that the matcher visits. A star may consume
+  // a whole subtree. Arguments replacing a parameter keep its use scope.
+  return (i: number, children?: string[]) => {
+    const name = pattern[i];
+    const use = !name || origin.substituted.has(name.replace(/\?$/, ''));
+    if (children) {
+      const fixed = use ? undefined : extractTemplateArguments(name);
+      pattern.push(...(fixed ?? children.map(() => '')));
+    }
+    return use ? origin.suppliedAt : element.declaredAtScope;
+  };
+}
+
 function collectionArguments(type: ReceiverType) {
   if (!type.declaredSpelling) return;
   const written = kotlinNominalType(type.declaredSpelling);
@@ -213,11 +252,10 @@ function satisfiesElementBound(
 function collectionMatcher(
   parameters: readonly TypeParameter[],
   declaration: ScopeId,
-  caller: ScopeId,
   scopes: ScopeResolutionIndexes,
 ) {
   const substitutions = new Map<string, string>();
-  return (name: string, supplied: string, covariant: boolean): boolean => {
+  return (name: string, supplied: string, covariant: boolean, caller: ScopeId): boolean => {
     if (name === '*') return true;
     const value = supplied === '*' ? 'Any?' : argumentIdentity(supplied, caller, scopes);
     const key = name.replace(/\?$/, '');
@@ -255,12 +293,8 @@ function matchesCollection(
   if (!wanted) return false;
   const supplied = collectionArguments(actual);
   if (wanted.length !== supplied?.length) return false;
-  const matches = collectionMatcher(
-    def.typeParameters ?? [],
-    receiver.declaredAtScope,
-    actual.declaredAtScope,
-    scopes,
-  );
+  const matches = collectionMatcher(def.typeParameters ?? [], receiver.declaredAtScope, scopes);
+  const origins = collectionArgumentScope(actual);
   // A parameter can also occur inside another application, e.g. List<List<T>>.
   // Check the enclosing classifier before descending into its arguments.
   const covariant = wanted.map((_, index) => covariantSlot(receiver.rawName, index));
@@ -268,13 +302,15 @@ function matchesCollection(
     const name = wanted[i];
     const value = supplied[i];
     const nested = extractTemplateArguments(name);
+    const caller = origins?.(i, nested) ?? actual.declaredAtScope;
     if (!nested) {
-      if (!matches(name, value, covariant[i])) return false;
+      if (!matches(name, value, covariant[i], caller)) return false;
       continue;
     }
     const values = extractTemplateArguments(value);
     if (values?.length !== nested.length) return false;
-    if (!matches(appliedClassifier(name), appliedClassifier(value), covariant[i])) return false;
+    if (!matches(appliedClassifier(name), appliedClassifier(value), covariant[i], caller))
+      return false;
     const identity = argumentIdentity(name.split('<', 1)[0], receiver.declaredAtScope, scopes);
     covariant.push(...nested.map((_, j) => covariant[i] && covariantSlot(identity, j)));
     wanted.push(...nested);
@@ -434,8 +470,14 @@ function selectExtension(
   if (first && first.kind !== 'inapplicable') return first;
   const stars = importedExtensions(site, name, scopes);
   if (!stars) return first;
-  const imported = stars.map((ref) => ref.def).filter(applicable);
-  return chooseExtension(target, imported, site, scopes) ?? first;
+  const named: SymbolDefinition[] = [];
+  const imported: SymbolDefinition[] = [];
+  for (const ref of stars) {
+    if (applicable(ref.def)) (ref.origin === 'import' ? named : imported).push(ref.def);
+  }
+  const direct = chooseExtension(target, named, site, scopes);
+  if (direct && direct.kind !== 'inapplicable') return direct;
+  return chooseExtension(target, imported, site, scopes) ?? direct ?? first;
 }
 
 function chooseExtension(

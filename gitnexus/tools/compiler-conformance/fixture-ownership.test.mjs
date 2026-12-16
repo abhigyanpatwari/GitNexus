@@ -414,6 +414,9 @@ test('owns resolution fixtures embedded as matrix rows, file maps and worker inp
     ['dart', 'library.dart', 'data.User read(int id) => data.User(id);'],
     ['objective-c', 'A.m', '@implementation A\n@end'],
     ['objective-c', 'B.mm', '#import "B.h"'],
+    ['objective-c', 'Helper.m', 'id helper(void) { return (id)0; }'],
+    ['objective-c', 'Value.mm', 'static double value() { return 1.5; }'],
+    ['objective-c', 'Read.m', 'NSString *readTitle(void) { return @"title"; }'],
     ['rust', 'a.rs', 'fn main() {}'],
   ]) {
     const snippet = `const src = ${JSON.stringify(code)}; const name = '${file}';`;
@@ -475,6 +478,20 @@ test('reports a shared .h header under exactly one compiler owner', () => {
       );
       assert.deepEqual(owners, [owner], filename + ' ' + file);
     }
+  }
+});
+
+test('recognizes Objective-C function prototypes only in headers owned by that provider', () => {
+  const source = 'const inputs = [{ "Helper.h": "id helper(void);" }];';
+  assert.equal(
+    fixtureUses('objective-c', source, 'integration/resolvers/objc-api.test.ts').length,
+    1,
+  );
+  for (const suite of ['cpp-api', 'c-api', 'mixed']) {
+    assert.equal(
+      fixtureUses('objective-c', source, 'integration/resolvers/' + suite + '.test.ts').length,
+      0,
+    );
   }
 });
 

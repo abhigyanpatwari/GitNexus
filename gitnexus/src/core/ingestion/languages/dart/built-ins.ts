@@ -65,6 +65,8 @@ const nonNullableSdkTypes = new Set([
 // FutureOr<T> can accept null when T can. Null and void also admit null.
 const nonIntegerIndexTypes = new Set(['Null', 'void', 'FutureOr']);
 
+// resolveDartIndexedType has followed aliases and FutureOr and reduced
+// ordinary SDK applications (e.g. List<int?>) to their outer name.
 export function dartTypeExcludesNull(type: string): boolean {
   return type === 'Never' || type.endsWith(')') || nonNullableSdkTypes.has(type);
 }

@@ -60,6 +60,7 @@ import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
 import { kotlinConversionRank } from './conversion-rank.js';
 import { resolveKotlinArgumentCalls } from './argument-calls.js';
 import {
+  bindKotlinIterableArguments,
   resolveKotlinMember,
   resolveKotlinFreeCall,
   resolveKotlinExternalMember,
@@ -357,20 +358,25 @@ function loopElementResolver(scopes: ScopeResolutionIndexes) {
     elements ??= iterableElements(scopes);
     const formal = elements.get(id);
     if (!formal) return;
-    // A fixed element belongs to the iterable declaration. Substituted
-    // arguments use the imports where the collection type was written.
+    // Holder in Iterable<Holder<T>> belongs to the declaration. Only T
+    // comes from the producer or parameter that supplied the arguments.
     const element = kotlinIterableElement(
       formal,
       owner.typeParameters ?? [],
       typeApplicationArguments(spelling),
     );
     if (!element) return;
-    return {
+    const fromArgument = element.substituted.has(element.formal.replace(/\?$/, ''));
+    const result = {
       ...ref,
-      declaredAtScope: element.substituted ? ref.declaredAtScope : id,
+      declaredAtScope: fromArgument ? ref.declaredAtScope : id,
       rawName: normalizeKotlinType(element.spelling),
       declaredSpelling: element.spelling,
     };
+    if (!fromArgument && element.substituted.size) {
+      bindKotlinIterableArguments(result, element.formal, element.substituted, ref.declaredAtScope);
+    }
+    return result;
   };
 }
 
@@ -379,14 +385,17 @@ function bindLoopElements(
   headers: ReadonlySet<string>,
   elementOf: ReturnType<typeof loopElementResolver>,
 ) {
+  let updated: TypeBindingTakeover[] | undefined;
   for (const [i, entry] of entries.entries()) {
     if (!headers.has(declarationPosition(entry.declaration))) continue;
     const ref = entry.type;
     if (!ref) continue;
     // An unproven element must not inherit the collection's own methods.
     const type = elementOf(ref);
-    (entries as TypeBindingTakeover[])[i] = { ...entry, type };
+    updated ??= entries.slice();
+    updated[i] = { ...entry, type };
   }
+  return updated;
 }
 
 // The producer's return annotation and local class imports are now linked.
@@ -399,8 +408,13 @@ function populateKotlinRangeBindings(files: readonly ParsedFile[], scopes: Scope
     if (!positions) continue;
     const headers = new Set(positions);
     for (const scope of file.scopes) {
-      for (const entries of scope.typeBindingTakeovers?.values() ?? []) {
-        bindLoopElements(entries, headers, elementOf);
+      const bindings = scope.typeBindingTakeovers;
+      if (!bindings) continue;
+      for (const [name, entries] of bindings) {
+        const updated = bindLoopElements(entries, headers, elementOf);
+        // The range hook writes the type map. Keep the finalized array and
+        // each declaration anchor intact for other readers of the old facts.
+        if (updated) (bindings as Map<string, readonly TypeBindingTakeover[]>).set(name, updated);
       }
     }
   }

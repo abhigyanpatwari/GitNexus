@@ -154,6 +154,8 @@ const rules = new Map([
       [
         cDirective,
         /#\s*import\b|@(?:interface|implementation|class|protocol|property)\b|\b(?:struct|typedef|int|void)\s+[\w*{]/,
+        // A C-style function can be the only declaration in an Objective-C unit.
+        /\b[A-Za-z_]\w*[\s*]+[A-Za-z_]\w*\s*\([^(){};]*\)\s*[{;]/,
       ],
     ),
   ],

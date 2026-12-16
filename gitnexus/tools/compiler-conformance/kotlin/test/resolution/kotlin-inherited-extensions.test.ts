@@ -86,6 +86,97 @@ fun map(a: MutableMap<String,Circle>) = a.putShape()`,
   );
 }, 120_000);
 
+it('keeps the declared iterable owner separate from the factory type arguments on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package api
+class Holder<T> { fun accept() = 1 }
+class Rows<T>(private val values: List<Holder<T>>) : Iterable<Holder<T>> by values
+class Maybe<T>(private val values: List<List<T?>>) : Iterable<List<T ?>> by values
+class Direct<T>(private val values: List<T>) : Iterable<T> by values
+class User`,
+      'Factory.kt': `package client
+import api.Rows
+import api.Maybe
+import api.Direct
+class Holder<T> { fun accept() = 0 }
+class User { fun submit() = 2 }
+fun rows(): Rows<String> = Rows(emptyList())
+fun group(): Maybe<User> = Maybe(emptyList())
+fun direct(): Direct<User> = Direct(emptyList())
+fun List<User?>.nullable() = 3
+fun local(input: Rows<String>) { for (item in input) item.accept() }`,
+      'Use.kt': `package consumer
+import client.rows
+import client.group
+import client.direct
+import client.nullable
+class Holder<T> { fun accept() = 0 }
+class User { fun submit() = 0 }
+fun test() { for (item in rows()) item.accept() }
+fun nullable() { for (item in group()) item.nullable() }
+fun directCall() { for (item in direct()) item.submit() }`,
+    },
+    [
+      'Function:Factory.kt:direct#0 -> Class:Api.kt:Direct',
+      'Function:Factory.kt:group#0 -> Class:Api.kt:Maybe',
+      'Function:Factory.kt:local#1~Rows -> Method:Api.kt:Holder.accept#0',
+      'Function:Factory.kt:rows#0 -> Class:Api.kt:Rows',
+      'Function:Use.kt:directCall#0 -> Function:Factory.kt:direct#0',
+      'Function:Use.kt:directCall#0 -> Method:Factory.kt:User.submit#0',
+      'Function:Use.kt:nullable#0 -> Function:Factory.kt:group#0',
+      'Function:Use.kt:nullable#0 -> Function:Factory.kt:nullable#0~receiver:List<User?>',
+      'Function:Use.kt:test#0 -> Function:Factory.kt:rows#0',
+      'Function:Use.kt:test#0 -> Method:Api.kt:Holder.accept#0',
+    ],
+  );
+}, 120_000);
+
+it('keeps fixed and supplied names in their own scopes inside nested collection elements on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Api.kt': `package lib
+class Token
+class Row<T>(private val data: List<Map<Token, T>>) : Iterable<Map<Token, T>> by data
+class Wrappers<T>(private val data: List<List<Holder<T>>>) : Iterable<List<Holder<T>>> by data
+class Holder<T>`,
+      'Factory.kt': `package factory
+import lib.Row
+import lib.Wrappers
+class Token
+class Holder<T>
+class Item
+fun rows(): Row<Item> = Row(emptyList())
+fun wrap(): Wrappers<Item> = Wrappers(emptyList())`,
+      'Use.kt': `package invoke
+import factory.Item
+import lib.Token
+import lib.Holder
+import factory.wrap
+import factory.rows
+fun Map<Token,Item>.ok() = 1
+fun List<Holder<Item>>.nested() = 2
+fun consume() { for (item in rows()) item.ok() }
+fun visit() { for (item in wrap()) item.nested() }`,
+      'Wrong.kt': `package factory
+fun Map<Token,Item>.bad() = 1
+fun List<Holder<Item>>.invalid() = 2
+fun wrong() { for (item in rows()) item.bad() }
+fun decoy() { for (item in wrap()) item.invalid() }`,
+    },
+    [
+      'Function:Factory.kt:rows#0 -> Class:Api.kt:Row',
+      'Function:Factory.kt:wrap#0 -> Class:Api.kt:Wrappers',
+      'Function:Use.kt:consume#0 -> Function:Factory.kt:rows#0',
+      'Function:Use.kt:consume#0 -> Function:Use.kt:ok#0~receiver:Map<Token,Item>',
+      'Function:Use.kt:visit#0 -> Function:Factory.kt:wrap#0',
+      'Function:Use.kt:visit#0 -> Function:Use.kt:nested#0~receiver:List<Holder<Item>>',
+      'Function:Wrong.kt:decoy#0 -> Function:Factory.kt:wrap#0',
+      'Function:Wrong.kt:wrong#0 -> Function:Factory.kt:rows#0',
+    ],
+  );
+}, 120_000);
+
 it('substitutes nested iterable elements in the argument scope on replay', async () => {
   await assertCachedCalls(
     {

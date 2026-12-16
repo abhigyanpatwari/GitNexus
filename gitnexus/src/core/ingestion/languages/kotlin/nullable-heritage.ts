@@ -88,10 +88,10 @@ export function kotlinIterableElement(
 ) {
   const type = kotlinNominalType(formal);
   if (!type) return;
-  let substituted = false;
+  const substituted = new Set<string>();
   let missing = false;
   const spelling = type.replace(nullableNames, (name) => {
-    const key = name.replace(/\?$/, '');
+    const key = name.replace(/\?$/, '').trimEnd();
     const slot = parameters.findIndex((p) => p.name === key);
     if (slot < 0) return name;
     const value = supplied?.[slot];
@@ -99,9 +99,9 @@ export function kotlinIterableElement(
       missing = true;
       return name;
     }
-    substituted = true;
+    substituted.add(key);
     return name.endsWith('?') && !value.endsWith('?') && value !== '*' ? value + '?' : value;
   });
   if (missing || !kotlinNominalType(spelling)) return;
-  return { spelling, substituted };
+  return { spelling, formal: type, substituted };
 }

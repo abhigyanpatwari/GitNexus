@@ -632,6 +632,9 @@ typedef Loose = FutureOr<Maybe>;
 class User {
   void save(FutureOr<int> x) {}
   void write(a.FutureOr<List<int>> x) {}
+  void store(List<int?> x) {}
+  void replace(a.FutureOr<Map<String, int?>> x) {}
+  void maybe(a.FutureOr<Map<String, int>?> x) {}
   void allow(a.FutureOr<int?> x) {}
   void optional(FutureOr<int>? x) {}
   void strict(Strict x) {}
@@ -641,6 +644,9 @@ class User {
       'app.dart': `import 'user.dart';
 void scalar(List<User> xs) { xs[0].save(null); }
 void list(List<User> xs) { xs[0].write(null); }
+void direct(List<User> xs) { xs[0].store(null); }
+void mapValue(List<User> xs) { xs[0].replace(null); }
+void nullableMap(List<User> xs) { xs[0].maybe(null); }
 void inner(List<User> xs) { xs[0].allow(null); }
 void outer(List<User> xs) { xs[0].optional(null); }
 void strict(List<User> xs) { xs[0].strict(null); }
@@ -649,6 +655,7 @@ void inferred(List<User> xs) { xs[0].generic(null); }`,
     },
     [
       'Function:app.dart:inner -> Method:user.dart:User.allow#1',
+      'Function:app.dart:nullableMap -> Method:user.dart:User.maybe#1',
       'Function:app.dart:outer -> Method:user.dart:User.optional#1',
       'Function:app.dart:loose -> Method:user.dart:User.loose#1',
       'Function:app.dart:inferred -> Method:user.dart:User.generic#1',

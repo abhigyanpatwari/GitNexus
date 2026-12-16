@@ -330,13 +330,15 @@ function populateWildcardFunctions(
   sourceVisible: typeof isJvmSourceVisible,
 ): void {
   const catalog = new WildcardFunctionCatalog(sourceVisible);
+  const extensions = startKotlinWildcardExtensions(indexes);
   const requests: WildcardRequest[] = [];
   for (const parsed of parsedFiles) {
+    if (parsed.parsedImports?.some((entry) => entry.kind === 'named' || entry.kind === 'alias'))
+      retainNamedExtensions(parsed, indexes, extensions, sourceVisible);
     requests.push(...wildcardRequest(parsed, indexes, augmented, catalog));
   }
   const providers = wildcardCatalog(requests);
   const classifierFactories = startKotlinClassifierFactories(indexes);
-  const extensions = startKotlinWildcardExtensions(indexes);
   for (const request of requests)
     applyWildcardRequest(
       request,
@@ -344,6 +346,29 @@ function populateWildcardFunctions(
       classifierFactories,
       request.extensions ? extensions : augmented,
     );
+}
+
+// A regular function in this file wins the lexical name but cannot
+// replace a named import when the call supplies an extension receiver.
+function retainNamedExtensions(
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  extensions: Map<ScopeId, Map<string, BindingRef[]>>,
+  sourceVisible: typeof isJvmSourceVisible,
+) {
+  const bindings = file.scopes.find((scope) => scope.id === file.moduleScope)?.bindings;
+  if (!bindings?.size) return;
+  for (const edge of indexes.imports.statementsAt(file.moduleScope) ?? []) {
+    if (edge.kind !== 'named' && edge.kind !== 'alias') continue;
+    if (!edge.targetDefId || !bindings.has(edge.localName)) continue;
+    const def = indexes.defs.byId.get(edge.targetDefId);
+    if (!def || !extensionReceiver(def, indexes)) continue;
+    const visibility = kotlinPackageFunctionVisibility(def);
+    if (!visibility || !sourceVisible(file.filePath, def.filePath, visibility)) continue;
+    const names = getOrCreate(extensions, file.moduleScope, () => new Map());
+    const refs = getOrCreate(names, edge.localName, () => []);
+    if (!refs.some((ref) => ref.def.nodeId === def.nodeId)) refs.push({ origin: 'import', def });
+  }
 }
 
 /** Only request names used by this file. An unqualified call can still
