@@ -970,3 +970,272 @@ class Other {
     ],
   );
 }, 120_000);
+
+it('dispatches String extensions through CharSequence after filtering overloads', async () => {
+  await assertCachedCalls(
+    {
+      'Ext.kt': `package builtins
+fun CharSequence.custom() = 1
+fun CharSequence.kind() = 1
+fun String.kind() = 2
+fun Any.kind() = 3
+fun Any.describe() = 4
+fun CharSequence.describe() = 5
+fun CharSequence?.maybe() = 6
+fun CharSequence.probe(n: Int) = 7
+fun String.probe(s: String) = 8
+fun CharSequence.onlyText() = 9
+fun CharSequence.result() = 10`,
+      'Use.kt': `package builtins
+fun declared(s: String) = s.custom()
+fun literal() = "abc".custom()
+fun implicitReceiver(s: CharSequence) = s.result()
+fun String.inside() = custom()
+fun exact(s: String) = s.kind()
+fun supertype(s: String) = s.describe()
+fun nullable(s: String?) = s.maybe()
+fun safe(s: String?) = s?.custom()
+fun mismatch(s: String) = s.probe(1)
+fun same(s: String) = s.probe("x")
+fun invalid(s: String?) = s.onlyText()
+fun wrong(c: Char) = c.onlyText()`,
+    },
+    [
+      'Function:Use.kt:declared#1~String -> Function:Ext.kt:custom#0~receiver:CharSequence',
+      'Function:Use.kt:exact#1~String -> Function:Ext.kt:kind#0~receiver:String',
+      'Function:Use.kt:implicitReceiver#1~CharSequence -> Function:Ext.kt:result#0~receiver:CharSequence',
+      'Function:Use.kt:inside#0~receiver:String -> Function:Ext.kt:custom#0~receiver:CharSequence',
+      'Function:Use.kt:literal#0 -> Function:Ext.kt:custom#0~receiver:CharSequence',
+      'Function:Use.kt:mismatch#1~String -> Function:Ext.kt:probe#1~Int~receiver:CharSequence',
+      'Function:Use.kt:nullable#1~String -> Function:Ext.kt:maybe#0~receiver:CharSequence?',
+      'Function:Use.kt:safe#1~String -> Function:Ext.kt:custom#0~receiver:CharSequence',
+      'Function:Use.kt:same#1~String -> Function:Ext.kt:probe#1~String~receiver:String',
+      'Function:Use.kt:supertype#1~String -> Function:Ext.kt:describe#0~receiver:CharSequence',
+    ],
+  );
+}, 120_000);
+
+it('applies Number extensions only to signed numeric receivers', async () => {
+  await assertCachedCalls(
+    {
+      'Ext.kt': `package primitive
+fun Number.id() = 1
+fun Number?.optional() = 2
+fun Number.select() = 3
+fun Any.select() = 4
+fun Int.select() = 5`,
+      'Use.kt': `package primitive
+fun byte(b: Byte) = b.id()
+fun short(s: Short) = s.id()
+fun integer(i: Int) = i.id()
+fun long(l: Long) = l.id()
+fun float(f: Float) = f.id()
+fun double(d: Double) = d.id()
+fun declared(n: Number) = n.id()
+fun nullable(i: Int?) = i.optional()
+fun choose(i: Int) = i.select()
+fun decimal(f: Float) = f.select()
+fun unsigned(u: UInt) = u.select()
+fun invalid(c: Char) = c.id()
+fun wrong(u: ULong) = u.id()
+fun wrongNull(n: Int?) = n.id()`,
+    },
+    [
+      'Function:Use.kt:byte#1~Byte -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:choose#1~Int -> Function:Ext.kt:select#0~receiver:Int',
+      'Function:Use.kt:decimal#1~Float -> Function:Ext.kt:select#0~receiver:Number',
+      'Function:Use.kt:declared#1~Number -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:double#1~Double -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:float#1~Float -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:integer#1~Int -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:long#1~Long -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:nullable#1~Int -> Function:Ext.kt:optional#0~receiver:Number?',
+      'Function:Use.kt:short#1~Short -> Function:Ext.kt:id#0~receiver:Number',
+      'Function:Use.kt:unsigned#1~UInt -> Function:Ext.kt:select#0~receiver:Any',
+    ],
+  );
+}, 120_000);
+
+it('respects variance and bounds for collections of built-in subtypes', async () => {
+  await assertCachedCalls(
+    {
+      'Ext.kt': `package generic
+fun List<CharSequence>.texts() = 1
+fun MutableList<CharSequence>.mutate() = 2
+fun <T : CharSequence> Iterable<T>.countTexts() = 3
+fun List<Number>.numbers() = 4
+fun List<CharSequence?>.nullable() = 5`,
+      'Use.kt': `package generic
+fun read(xs: List<String>) = xs.texts()
+fun sub(xs: MutableList<String>) = xs.texts()
+fun generic(xs: List<String>) = xs.countTexts()
+fun number(xs: List<Long>) = xs.numbers()
+fun nullable(xs: List<String?>) = xs.nullable()
+fun invalid(xs: MutableList<String>) = xs.mutate()
+fun wrong(xs: List<String?>) = xs.texts()
+fun wrongBound(xs: List<Char>) = xs.countTexts()`,
+    },
+    [
+      'Function:Use.kt:generic#1~List -> Function:Ext.kt:countTexts#0~receiver:Iterable<T>',
+      'Function:Use.kt:nullable#1~List -> Function:Ext.kt:nullable#0~receiver:List<CharSequence?>',
+      'Function:Use.kt:number#1~List -> Function:Ext.kt:numbers#0~receiver:List<Number>',
+      'Function:Use.kt:read#1~List -> Function:Ext.kt:texts#0~receiver:List<CharSequence>',
+      'Function:Use.kt:sub#1~MutableList -> Function:Ext.kt:texts#0~receiver:List<CharSequence>',
+    ],
+  );
+}, 120_000);
+
+it('distinguishes qualified built-ins from local String and Int classes', async () => {
+  await assertCachedCalls(
+    {
+      'Library.kt': `package library
+fun CharSequence.custom() = 1
+fun Number.intValue() = 2`,
+      'Use.kt': `package user
+import library.custom
+import library.intValue
+class String
+class Int
+fun invalid(s: String) = s.custom()
+fun wrong(n: Int) = n.intValue()
+fun qualified(s: kotlin.String) = s.custom()
+fun qualifiedNumber(n: kotlin.Int) = n.intValue()`,
+    },
+    [
+      'Function:Use.kt:qualified#1~kotlin -> Function:Library.kt:custom#0~receiver:CharSequence',
+      'Function:Use.kt:qualifiedNumber#1~kotlin.Int -> Function:Library.kt:intValue#0~receiver:Number',
+    ],
+  );
+}, 120_000);
+
+it('selects member extensions on built-in supertypes only in their host', async () => {
+  await assertCachedCalls(
+    {
+      'Use.kt': `package member
+class Formatter {
+    fun CharSequence.label() = 1
+    fun Number.label() = 2
+    fun text(s: String) = s.label()
+    fun number(i: Int) = i.label()
+}
+fun invalid(s: String) = s.label()`,
+    },
+    [
+      'Method:Use.kt:Formatter.number#1 -> Method:Use.kt:Formatter.label#0~receiver:Number',
+      'Method:Use.kt:Formatter.text#1 -> Method:Use.kt:Formatter.label#0~receiver:CharSequence',
+    ],
+  );
+}, 120_000);
+
+it('keeps qualified CharSequence and Number separate from local names', async () => {
+  await assertCachedCalls(
+    {
+      'Ext.kt': `package builtins
+class CharSequence
+class Number
+fun CharSequence.fake() = 1
+fun Number.fake() = 2
+fun kotlin.CharSequence.q() = 3
+fun kotlin.Number.q() = 4
+fun String.test() = q()`,
+      'Use.kt': `package builtins
+fun txt(t: String) = t.q()
+fun num(t: Int) = t.q()
+fun wrong(t: String) = t.fake()
+fun invalid(t: Int) = t.fake()
+fun builder(t: StringBuilder) = t.q()
+fun explicit(t: kotlin.text.StringBuilder) = t.q()`,
+    },
+    [
+      'Function:Ext.kt:test#0~receiver:String -> Function:Ext.kt:q#0~receiver:kotlin.CharSequence',
+      'Function:Use.kt:builder#1~StringBuilder -> Function:Ext.kt:q#0~receiver:kotlin.CharSequence',
+      'Function:Use.kt:explicit#1~kotlin -> Function:Ext.kt:q#0~receiver:kotlin.CharSequence',
+      'Function:Use.kt:num#1~Int -> Function:Ext.kt:q#0~receiver:kotlin.Number',
+      'Function:Use.kt:txt#1~String -> Function:Ext.kt:q#0~receiver:kotlin.CharSequence',
+    ],
+  );
+}, 120_000);
+
+it('excludes foreign classes with built-in receiver names', async () => {
+  await assertCachedCalls(
+    {
+      'Library.kt': `package custom
+class String
+class Int
+class CharSequence
+class StringBuilder
+class Number`,
+      'Use.kt': `package builtin
+fun CharSequence.x() = 1
+fun Number.x() = 2
+fun custom.CharSequence.y() = 3
+fun custom.Number.y() = 4
+fun invalid(a: custom.String) = a.x()
+fun wrong(a: custom.Int) = a.x()
+fun wrongBuilder(a: custom.StringBuilder) = a.x()
+fun wrongChar(a: String) = a.y()
+fun wrongNum(a: Int) = a.y()
+fun text(a: String) = a.x()
+fun number(a: Int) = a.x()`,
+    },
+    [
+      'Function:Use.kt:number#1~Int -> Function:Use.kt:x#0~receiver:Number',
+      'Function:Use.kt:text#1~String -> Function:Use.kt:x#0~receiver:CharSequence',
+    ],
+  );
+}, 120_000);
+
+it('preserves core types but lets a star import shadow StringBuilder', async () => {
+  await assertCachedCalls(
+    {
+      'Library.kt': `package custom
+class String
+class Int
+class StringBuilder
+class Number`,
+      'Use.kt': `package builtin
+import custom.*
+fun CharSequence.x() = 1
+fun kotlin.Number.x() = 2
+fun stringValue(a: String) = a.x()
+fun intValue(a: Int) = a.x()
+fun wrongBuilder(a: StringBuilder) = a.x()
+fun text(a: kotlin.String) = a.x()
+fun number(a: kotlin.Int) = a.x()`,
+    },
+    [
+      'Function:Use.kt:intValue#1~Int -> Function:Use.kt:x#0~receiver:kotlin.Number',
+      'Function:Use.kt:number#1~kotlin.Int -> Function:Use.kt:x#0~receiver:kotlin.Number',
+      'Function:Use.kt:stringValue#1~String -> Function:Use.kt:x#0~receiver:CharSequence',
+      'Function:Use.kt:text#1~kotlin -> Function:Use.kt:x#0~receiver:CharSequence',
+    ],
+  );
+}, 120_000);
+
+it('lets named imports shadow built-in receiver types', async () => {
+  await assertCachedCalls(
+    {
+      'Library.kt': `package custom
+class String
+class Int
+class StringBuilder
+class Number`,
+      'Use.kt': `package builtin
+import custom.String
+import custom.Int
+import custom.StringBuilder
+import custom.Number
+fun CharSequence.x() = 1
+fun kotlin.Number.x() = 2
+fun invalid(a: String) = a.x()
+fun wrong(a: Int) = a.x()
+fun wrongBuilder(a: StringBuilder) = a.x()
+fun text(a: kotlin.String) = a.x()
+fun number(a: kotlin.Int) = a.x()`,
+    },
+    [
+      'Function:Use.kt:number#1~kotlin.Int -> Function:Use.kt:x#0~receiver:kotlin.Number',
+      'Function:Use.kt:text#1~kotlin -> Function:Use.kt:x#0~receiver:CharSequence',
+    ],
+  );
+}, 120_000);

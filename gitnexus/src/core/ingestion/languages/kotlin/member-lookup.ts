@@ -44,6 +44,7 @@ import { getKotlinPackageFact } from './package-facts.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
 import { kotlinNominalType } from './nullable-heritage.js';
+import { kotlinQualifiedTypeLookupSpelling } from './qualified-callee.js';
 
 function select(
   methods: readonly SymbolDefinition[],
@@ -66,11 +67,12 @@ function select(
   };
 }
 
+// Only an unqualified name can be shadowed by a local class or an import.
+// Preserve unknown qualifications so a foreign String cannot match kotlin.String.
 function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
-  return findClassBindingInScope(receiver.declaredAtScope, receiver.rawName, scopes, undefined, {
-    purpose: 'type',
-    uniqueQualifiedNameFallback: false,
-  });
+  const name = kotlinQualifiedTypeLookupSpelling(receiver) ?? receiver.rawName;
+  const definition = classifier(name, receiver.declaredAtScope, scopes);
+  return { definition, key: definition?.nodeId ?? standardName(name) ?? name };
 }
 
 type ExtensionImports = Map<ScopeId, Map<string, BindingRef[]>>;
@@ -216,15 +218,9 @@ function collectionArguments(type: ReceiverType) {
   const written = kotlinNominalType(type.declaredSpelling);
   if (!written) return;
   const name = written.split('<', 1)[0];
-  const prefix = collectionPackages.get(type.rawName) ?? 'kotlin.collections.';
-  if (name !== type.rawName && name !== prefix + type.rawName) return;
+  if (standardName(name) !== type.rawName) return;
   return extractTemplateArguments(written);
 }
-
-const collectionPackages = new Map([
-  ['Array', 'kotlin.'],
-  ['Sequence', 'kotlin.sequences.'],
-]);
 
 // A wildcard can import the element class without introducing a lexical
 // binding. Only a single visible declaration can supply its identity.
@@ -239,34 +235,65 @@ function wildcardArgument(name: string, scope: ScopeId, scopes: ScopeResolutionI
     if (pkg?.status !== 'known') continue;
     const refs = scopes.workspaceFqnBindings?.get(pkg.packageName + '.' + name);
     const def = refs?.find((ref) => ref.def.filePath === edge.targetFile)?.def;
-    if (!def || def.isExported === false) continue;
+    if (!def || def.isExported === false || !isClassLike(def.type)) continue;
     if (match && match.nodeId !== def.nodeId) return;
     match = def;
   }
   return match;
 }
 
+// The compiler gives core types such as String and Int priority over star
+// imports. These default imports, including JVM type aliases, can be shadowed.
+const shadowableByStar = new Set([
+  'StringBuilder',
+  'Sequence',
+  'ArrayList',
+  'HashMap',
+  'LinkedHashMap',
+  'UByte',
+  'UShort',
+  'UInt',
+  'ULong',
+]);
+
+function classifier(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  if (qualifiedBuiltIns.has(name)) return;
+  const qualified = name.includes('.');
+  const owner = findClassBindingInScope(scope, name, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: qualified,
+  });
+  if (owner || qualified) return owner;
+  if (EXTENSION_RECEIVERS.has(name) && !shadowableByStar.has(name)) return;
+  return wildcardArgument(name, scope, scopes);
+}
+
+function standardName(name: string) {
+  return EXTENSION_RECEIVERS.has(name) ? name : qualifiedBuiltIns.get(name);
+}
+
 // Compare each argument in its own declaration scope. Two imports can
 // both spell User while denoting different classes.
 function argumentIdentity(name: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
   const base = name.replace(/\?$/, '');
-  const owner = findClassBindingInScope(scope, base, scopes, undefined, {
-    purpose: 'type',
-    uniqueQualifiedNameFallback: base.includes('.'),
-  });
-  const simple = base.replace(/^kotlin\.(?:collections\.|sequences\.)?/, '');
-  const known =
-    BASIC_TYPES.has(simple) ||
-    simple === 'Any' ||
-    simple === 'Number' ||
-    collectionParents.has(simple);
-  const fallback = known ? simple : scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
-  const identity = owner?.nodeId ?? wildcardArgument(base, scope, scopes)?.nodeId ?? fallback;
+  const owner = classifier(base, scope, scopes);
+  const identity =
+    owner?.nodeId ?? standardName(base) ?? scopes.scopeTree.getScope(scope)?.filePath + '#' + base;
   return name.endsWith('?') ? identity + '?' : identity;
 }
 
+// Kotlin's standard types are usually absent from the workspace MRO.
+// Only the collections carry type arguments through these parent links.
+const builtInParents = new Map<string, readonly string[]>([
+  ...collectionParents,
+  ['CharSequence', []],
+  ['String', ['CharSequence']],
+  ['StringBuilder', ['CharSequence']],
+  ['Number', []],
+]);
 // Unsigned primitives and Char do not extend kotlin.Number.
-const numberSubtypes = new Set(['Byte', 'Short', 'Int', 'Long', 'Float', 'Double']);
+for (const type of ['Byte', 'Short', 'Int', 'Long', 'Float', 'Double'])
+  builtInParents.set(type, ['Number']);
 
 // MutableIterable can remove an item but never takes a T. MutableCollection
 // can add a T, so its element is invariant, as are the keys of Map<K, out V>.
@@ -294,8 +321,7 @@ function satisfiesElementBound(
   const actual = identity.replace(/\?$/, '');
   const expected = argumentIdentity(bound.replace(/\?$/, ''), scope, scopes);
   if (expected === 'Any' || expected === actual) return true;
-  if (expected === 'Number' && numberSubtypes.has(actual)) return true;
-  if (collectionParents.get(actual)?.includes(expected)) return true;
+  if (builtInParents.get(actual)?.includes(expected)) return true;
   return scopes.methodDispatch.mroFor(actual).includes(expected);
 }
 
@@ -373,7 +399,18 @@ function matchesCollection(
 
 // Any supports extensions but belongs outside the conversion ranking's
 // mutually incompatible basic types. Every non-null type is a subtype of Any.
-const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any', ...collectionParents.keys()]);
+const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any', ...builtInParents.keys()]);
+const qualifiedBuiltIns = new Map<string, string>();
+const packageOverrides = new Map([
+  ['Array', 'kotlin.'],
+  ['Sequence', 'kotlin.sequences.'],
+  ['StringBuilder', 'kotlin.text.'],
+]);
+for (const name of EXTENSION_RECEIVERS) {
+  const prefix =
+    packageOverrides.get(name) ?? (collectionParents.has(name) ? 'kotlin.collections.' : 'kotlin.');
+  qualifiedBuiltIns.set(prefix + name, name);
+}
 
 function acceptsNullReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
   return extensionReceiver(def, scopes)?.declaredSpelling?.endsWith('?') === true;
@@ -465,8 +502,11 @@ function mostSpecificCollection(candidates: SymbolDefinition[], scopes: ScopeRes
 
 function receiverHierarchy(target: ExtensionTarget, scopes: ScopeResolutionIndexes) {
   if ('rawName' in target) {
-    const parents = collectionParents.get(target.rawName);
-    return { key: target.rawName, ancestors: new Set(parents), collection: parents && target };
+    return {
+      key: target.rawName,
+      ancestors: new Set(builtInParents.get(target.rawName)),
+      collection: collectionParents.has(target.rawName) ? target : undefined,
+    };
   }
   const ancestors = new Set(scopes.methodDispatch.mroFor(target.nodeId));
   return { key: target.nodeId, ancestors, collection: undefined };
@@ -484,7 +524,7 @@ function groupExtensions(
   for (const def of candidates) {
     const receiver = extensionReceiver(def, scopes);
     if (!receiver) continue;
-    const owner = extensionOwner(receiver, scopes)?.nodeId ?? receiver.rawName;
+    const { key: owner } = extensionOwner(receiver, scopes);
     if (owner === 'Any') {
       general.push(def);
       continue;
@@ -518,7 +558,7 @@ function selectInheritedExtension(
       continue;
     }
     choices.set(id, choice);
-    for (const parent of collectionParents.get(id) ?? scopes.methodDispatch.mroFor(id)) {
+    for (const parent of builtInParents.get(id) ?? scopes.methodDispatch.mroFor(id)) {
       if (parent !== id) shadowed.add(parent);
     }
   }
@@ -619,8 +659,8 @@ export const resolveKotlinExternalMember: NonNullable<
         position: site.atRange,
       });
   const type = literal ?? binding?.rawName;
-  if (!type || !EXTENSION_RECEIVERS.has(type) || (binding && extensionOwner(binding, scopes)))
-    return;
+  if (!type || !EXTENSION_RECEIVERS.has(type)) return;
+  if (binding && extensionOwner(binding, scopes).key !== type) return;
   const nullableOnly =
     binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange);
   const result = builtInExtension(type, site, scopes, nullableOnly, binding);
@@ -754,9 +794,7 @@ export function resolveKotlinExtensionCall(
     )
       return;
   } else if (parent?.kind !== 'Module') return;
-  const owner =
-    extensionOwner(receiver, scopes) ??
-    wildcardArgument(receiver.rawName, receiver.declaredAtScope, scopes);
+  const { definition: owner, key } = extensionOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
   if (owner && nullableOnly)
     return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
@@ -766,7 +804,7 @@ export function resolveKotlinExtensionCall(
     if (!model) return { kind: 'unknown', candidateIds: [] };
     return resolveKotlinMember(owner, site.name, site, scopes, model, isKotlinStaticOnly);
   }
-  const result = builtInExtension(receiver.rawName, site, scopes, nullableOnly, receiver);
+  const result = builtInExtension(key, site, scopes, nullableOnly, receiver);
   if (result?.kind !== 'inapplicable') return result;
 }
 
