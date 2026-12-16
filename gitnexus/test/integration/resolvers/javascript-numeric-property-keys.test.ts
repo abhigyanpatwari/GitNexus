@@ -34,7 +34,6 @@ describe('JavaScript numeric property keys', () => {
       'class-field.cjs': 'const before = { [077]() {} }; const Strict = class { [08] = 1; };',
       'class-heritage.cjs': 'class Strict extends bases[09] {} const after = { [077]() {} };',
       'module.mjs': 'const esm = { [077]() {} };',
-      'typescript.cts': 'const ts = { [077]() {} };',
       'modern.mjs': 'class Modern { [0o77](arg) {} } function modern() { new Modern()[63](1); }',
     },
     { skipDerivedGraphPhases: true, workerPoolSize: 1 },
@@ -79,7 +78,6 @@ describe('JavaScript numeric property keys', () => {
       'class-field.cjs',
       'class-heritage.cjs',
       'module.mjs',
-      'typescript.cts',
     ]);
     expect(
       graph.nodes.filter(

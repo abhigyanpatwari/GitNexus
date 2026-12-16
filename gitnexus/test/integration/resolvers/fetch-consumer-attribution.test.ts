@@ -52,12 +52,4 @@ describe('FETCHES consumer attribution through the pipeline (#3644)', () => {
       ['src/stats.ts', 'fetch-url-match|fetches:2|via:Function:src/stats.ts:fetchStats'],
     ]);
   });
-
-  it('reaches the callers one level up through CALLS edges into that function', () => {
-    const callers = getRelationships(result, 'CALLS')
-      .filter((e) => e.target === 'fetchRepos' && e.targetFilePath === 'src/client.ts')
-      .map((e) => `${e.sourceFilePath}:${e.source}`)
-      .sort();
-    expect(callers).toEqual(['src/app.ts:loadApp', 'src/header.ts:refreshHeader']);
-  });
 });

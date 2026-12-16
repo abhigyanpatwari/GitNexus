@@ -11,7 +11,7 @@ import { canonicalName } from './identifiers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { kotlinElementType, kotlinIndexValidationElementType } from './index-operand.js';
 import { kotlinProvider } from '../kotlin.js';
 import {
   kotlinArityCompatibility,
@@ -21,6 +21,7 @@ import {
   type KotlinResolveContext,
 } from './index.js';
 import { clearCompanionScopes } from './companion-scopes.js';
+import { kotlinImportedOverloads } from './import-target.js';
 import {
   applyKotlinCaptureSideChannel,
   clearKotlinClassAnnotationFacts,
@@ -83,6 +84,14 @@ export const kotlinScopeResolver: ScopeResolver = {
   },
   normalizeNullableHeritageSignature: (type) => kotlinNominalType(type) ?? type,
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
+  namedItems: kotlinImportedOverloads,
+  // Visible overloads coexist under one import name until call-site narrowing.
+  // An empty namespace list excludes a file-private declaration from the import.
+  wildcardCollisionNamespaces: (def, from) => {
+    if (def.type !== 'Function') return ['default'];
+    if (def.filePath !== from && def.isExported === false) return [];
+    return [def.nodeId];
+  },
   populateWorkspaceReferences: (parsedFiles) =>
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Kotlin,
@@ -152,7 +161,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   // `normalizeKotlinType` had already reduced to `User`. `undefined` means "not
   // a container", so an `operator fun get` class does not fold `cache[k]` onto
   // `Cache` itself.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: kotlinElementType,
+  indexValidationElementType: kotlinIndexValidationElementType,
 
   isStaticOnly: isKotlinStaticOnly,
 

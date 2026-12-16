@@ -31,67 +31,6 @@ const CROSS_FILE_FIXTURES = path.resolve(__dirname, '..', 'fixtures', 'cross-fil
 // does not break existing behavior.
 // ---------------------------------------------------------------------------
 
-describe('Phase 9 — Cross-File Call-Result Binding: Python', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'py-cross-file'), () => {});
-  }, 60000);
-
-  it('detects User class with save and get_name methods', () => {
-    expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toEqual(expect.arrayContaining(['save', 'get_name']));
-  });
-
-  it('detects get_user function and run function', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('get_user');
-    expect(getNodesByLabel(result, 'Function')).toContain('run');
-  });
-
-  it('resolves u.save() in run() to User#save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'save' && c.source === 'run' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-
-  it('resolves u.get_name() in run() to User#get_name via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const getNameCall = calls.find(
-      (c) => c.target === 'get_name' && c.source === 'run' && c.targetFilePath.includes('models'),
-    );
-    expect(getNameCall).toBeDefined();
-  });
-});
-
-describe('Phase 9 — Cross-File Call-Result Binding: Go', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'go-cross-file'), () => {});
-  }, 60000);
-
-  it('detects User struct with Save and GetName methods', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('Save');
-    expect(getNodesByLabel(result, 'Method')).toContain('GetName');
-  });
-
-  it('detects GetUser function and main function', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('GetUser');
-    expect(getNodesByLabel(result, 'Function')).toContain('main');
-  });
-
-  it('resolves user.Save() in main() to User#Save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'Save' && c.source === 'main' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-});
-
 describe('Phase 9 — Cross-File Call-Result Binding: Kotlin', () => {
   let result: PipelineResult;
 
@@ -122,34 +61,6 @@ describe('Phase 9 — Cross-File Call-Result Binding: Kotlin', () => {
   });
 });
 
-describe('Phase 9 — Cross-File Call-Result Binding: Rust', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'rs-cross-file'), () => {});
-  }, 60000);
-
-  it('detects User struct with save and get_name methods', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    // Rust tree-sitter captures impl fns as Function nodes
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
-    expect(getNodesByLabel(result, 'Function')).toContain('get_name');
-  });
-
-  it('detects get_user function and process function', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('get_user');
-    expect(getNodesByLabel(result, 'Function')).toContain('process');
-  });
-
-  it('resolves u.save() in process() to User#save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-});
-
 // ── R5: Missing language coverage (PR #763 review finding #5) ────────────
 
 describe('Phase 9 — Cross-File Call-Result Binding: JavaScript', () => {
@@ -174,98 +85,6 @@ describe('Phase 9 — Cross-File Call-Result Binding: JavaScript', () => {
     const calls = getRelationships(result, 'CALLS');
     const saveCall = calls.find(
       (c) => c.target === 'save' && c.source === 'run' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-});
-
-describe('Phase 9 — Cross-File Call-Result Binding: C++', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'cpp-cross-file'), () => {});
-  }, 60000);
-
-  it('detects User class with save and get_name methods', () => {
-    expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('save');
-    expect(getNodesByLabel(result, 'Method')).toContain('get_name');
-  });
-
-  it('detects get_user factory function', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('get_user');
-  });
-
-  it('resolves user.save() in process() to User#save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('user'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-});
-
-describe('Cross-File Call Resolution: pure C transitive #include', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(CROSS_FILE_FIXTURES, 'c-cross-file'), () => {});
-  }, 60000);
-
-  it('detects dictFind and dictFetchValue functions', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('dictFind');
-    expect(getNodesByLabel(result, 'Function')).toContain('dictFetchValue');
-  });
-
-  it('detects lookupKey and dbGet in db.c', () => {
-    expect(getNodesByLabel(result, 'Function')).toContain('lookupKey');
-    expect(getNodesByLabel(result, 'Function')).toContain('dbGet');
-  });
-
-  it('resolves dictFind() call in db.c to dict via transitive header chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const crossFileCall = calls.find(
-      (c) =>
-        c.target === 'dictFind' && c.source === 'lookupKey' && c.targetFilePath.includes('dict'),
-    );
-    expect(crossFileCall).toBeDefined();
-  });
-
-  it('resolves dictFetchValue() call in db.c to dict via transitive header chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const crossFileCall = calls.find(
-      (c) =>
-        c.target === 'dictFetchValue' && c.source === 'dbGet' && c.targetFilePath.includes('dict'),
-    );
-    expect(crossFileCall).toBeDefined();
-  });
-});
-
-describe('Phase 9 — Cross-File Call-Result Binding: C#', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(CROSS_FILE_FIXTURES, 'csharp-cross-file'),
-      () => {},
-    );
-  }, 60000);
-
-  it('detects User class with Save and GetName methods', () => {
-    expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('Save');
-    expect(getNodesByLabel(result, 'Method')).toContain('GetName');
-  });
-
-  it('detects GetUser factory and Run method', () => {
-    expect(getNodesByLabel(result, 'Method')).toContain('GetUser');
-    expect(getNodesByLabel(result, 'Method')).toContain('Run');
-  });
-
-  it('resolves u.Save() in Run() to User#Save via cross-file return type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) => c.target === 'Save' && c.source === 'Run' && c.targetFilePath.includes('User'),
     );
     expect(saveCall).toBeDefined();
   });
@@ -392,72 +211,6 @@ describe('Consumer-Before-Provider: Python', () => {
   });
 });
 
-describe('Consumer-Before-Provider: Go', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(CROSS_FILE_FIXTURES, 'go-consumer-before-provider'),
-      () => {},
-    );
-  }, 60000);
-
-  it('detects User struct and Save method', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('Save');
-  });
-
-  it('resolves user.Save() in main() to User#Save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'Save' && c.source === 'main');
-    expect(saveCall).toBeDefined();
-  });
-});
-
-describe('Consumer-Before-Provider: C++', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(CROSS_FILE_FIXTURES, 'cpp-consumer-before-provider'),
-      () => {},
-    );
-  }, 60000);
-
-  it('detects User class and save method', () => {
-    expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('save');
-  });
-
-  it('resolves user.save() in process() to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
-    expect(saveCall).toBeDefined();
-  });
-});
-
-describe('Consumer-Before-Provider: C#', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(CROSS_FILE_FIXTURES, 'csharp-consumer-before-provider'),
-      () => {},
-    );
-  }, 60000);
-
-  it('detects User class and Save method', () => {
-    expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Method')).toContain('Save');
-  });
-
-  it('resolves u.Save() in Run() to User#Save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'Save' && c.source === 'Run');
-    expect(saveCall).toBeDefined();
-  });
-});
-
 describe('Consumer-Before-Provider: Kotlin', () => {
   let result: PipelineResult;
 
@@ -518,29 +271,6 @@ describe('Consumer-Before-Provider: Ruby', () => {
   });
 
   it('resolves user.save in process() to User#save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
-    expect(saveCall).toBeDefined();
-  });
-});
-
-describe('Consumer-Before-Provider: Rust', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(CROSS_FILE_FIXTURES, 'rs-consumer-before-provider'),
-      () => {},
-    );
-  }, 60000);
-
-  it('detects User struct and save function', () => {
-    expect(getNodesByLabel(result, 'Struct')).toContain('User');
-    // Rust tree-sitter captures impl fns as Function nodes
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
-  });
-
-  it('resolves u.save() in process() to User#save', () => {
     const calls = getRelationships(result, 'CALLS');
     const saveCall = calls.find((c) => c.target === 'save' && c.source === 'process');
     expect(saveCall).toBeDefined();

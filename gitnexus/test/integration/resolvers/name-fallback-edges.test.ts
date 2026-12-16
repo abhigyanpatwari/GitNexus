@@ -10,12 +10,9 @@
  *     `reason: 'import-resolved'`, i.e. spelled exactly like an edge a real
  *     import produced, so no consumer could discount it.
  *
- * These tests pin both. The Go arm proves the impossible edge is now REFUSED,
- * with a same-file call confirming ordinary local resolution is preserved.
- * That control does not exercise the global-name tier. The Ruby arm proves a
- * surviving guess is LABELED, since Ruby deliberately keeps the tier for
- * autoload. The last test is the regression that matters most: no edge from
- * this tier may ever again carry `import-resolved`.
+ * The Go compiler conformance suite checks the unexported identifier and the
+ * local control. The Ruby and JavaScript arms here check the fallback reason
+ * on languages that permit such guesses.
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -37,103 +34,7 @@ const rmRepo = (dir: string | undefined): void => {
   }
 };
 
-describe('Go: an unexported identifier is not callable from another package', () => {
-  let result: PipelineResult;
-  let repoDir: string | undefined;
-
-  beforeAll(async () => {
-    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ws1-go-fallback-'));
-    writeFixtureRepo(repoDir, {
-      'go.mod': 'module example.com/mod\n\ngo 1.22\n',
-      // Package `a` owns `uniqueHelperXyz`. The name is unique repo-wide, which
-      // is the ONLY reason the old fallback matched it from package `b`.
-      'a/helper.go': `package a
-
-func uniqueHelperXyz() int {
-	return 41
-}
-
-func UseItLocally() int {
-	return uniqueHelperXyz() + 1
-}
-`,
-      // Package `b` cannot see `uniqueHelperXyz` under any spelling: Go's
-      // lower-case initial makes it package-private, so no import helps.
-      'b/caller.go': `package b
-
-func CallItRemotely() int {
-	return uniqueHelperXyz() + 1
-}
-`,
-    });
-    result = await runPipelineFromRepo(repoDir, () => {});
-  }, 120000);
-
-  afterAll(() => rmRepo(repoDir));
-
-  it('keeps ordinary same-file resolution as a control', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const local = calls.find((c) => c.source === 'UseItLocally' && c.target === 'uniqueHelperXyz');
-    expect(local).toBeDefined();
-    expect(local!.rel.reason).not.toBe(GLOBAL_NAME_FALLBACK_REASON);
-  });
-
-  it('emits NO caller edge from the other package', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const crossPackage = calls.filter(
-      (c) => c.source === 'CallItRemotely' && c.target === 'uniqueHelperXyz',
-    );
-    expect(crossPackage).toEqual([]);
-  });
-
-  it('records the drop as a refusal rather than losing it silently', () => {
-    const refusals = getResolutionOutcomes(result).filter(
-      (o) => o.kind === 'fallback-refused' && o.name === 'uniqueHelperXyz',
-    );
-    expect(refusals.length).toBeGreaterThan(0);
-    expect(refusals.every((o) => o.kind === 'fallback-refused' && o.language === 'go')).toBe(true);
-  });
-
-  it('lists no cross-package caller for the unexported helper at all', () => {
-    // The shape an `impact --direction upstream` answer is built from: every
-    // CALLS edge whose target is the helper. Package `b` must not appear.
-    const callers = getRelationships(result, 'CALLS')
-      .filter((c) => c.target === 'uniqueHelperXyz')
-      .map((c) => c.sourceFilePath);
-    expect(callers.some((filePath) => filePath.includes('b/caller.go'))).toBe(false);
-    expect(callers.some((filePath) => filePath.includes('a/helper.go'))).toBe(true);
-  });
-});
-
-describe('Go/JS: constructor-form unique-name guesses are labeled, not import-resolved', () => {
-  it('refuses an unexported Go composite literal from another package', async () => {
-    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ws1-go-ctor-'));
-    try {
-      writeFixtureRepo(repoDir, {
-        'go.mod': 'module example.com/mod\n\ngo 1.22\n',
-        'a/t.go': `package a
-
-type uniqueWidget struct{}
-`,
-        'b/c.go': `package b
-
-func F() { _ = uniqueWidget{} }
-`,
-      });
-      const result = await runPipelineFromRepo(repoDir, () => {});
-      const cross = getRelationships(result, 'CALLS').filter(
-        (c) => c.source === 'F' && c.target === 'uniqueWidget',
-      );
-      expect(cross).toEqual([]);
-      const refusals = getResolutionOutcomes(result).filter(
-        (o) => o.kind === 'fallback-refused' && o.name === 'uniqueWidget',
-      );
-      expect(refusals.length).toBeGreaterThan(0);
-    } finally {
-      rmRepo(repoDir);
-    }
-  }, 120000);
-
+describe('JS constructor-form unique-name guesses', () => {
   it('labels a JS `new UniqueWidget()` guess instead of import-resolved', async () => {
     const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ws1-js-ctor-'));
     try {

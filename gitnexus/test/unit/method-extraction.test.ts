@@ -2094,6 +2094,28 @@ describe('C++ MethodExtractor', () => {
       expect(result!.methods.find((method) => method.name === 'doWork')?.isDeleted).toBeUndefined();
     });
 
+    it('marks deleted member templates and deleted conversion functions as unavailable', () => {
+      const tree = parseCPP(`
+        struct Guarded {
+          template <class T> void accept(T) = delete;
+          void accept(int);
+          explicit operator bool() const = delete;
+          operator int() const;
+          static void make(double) = delete;
+        };
+      `);
+      const classNode = tree.rootNode.child(0)!;
+      const result = extractor.extract(classNode, cppCtx);
+
+      expect(result!.methods.map((method) => [method.name, method.isDeleted === true])).toEqual([
+        ['accept', true],
+        ['accept', false],
+        ['operator bool() const', true],
+        ['operator int() const', false],
+        ['make', true],
+      ]);
+    });
+
     it('retains = default special members as callable', () => {
       const tree = parseCPP(`
         class Widget {
@@ -4012,6 +4034,17 @@ describe('Rust MethodExtractor', () => {
       const result = extractor.extract(implNode, rustCtx);
 
       expect(result!.methods[0].visibility).toBe('private');
+    });
+
+    it('keeps the reference impl distinct and excludes typed self from ordinary parameters', () => {
+      const tree = parseRust('impl Inspect for &Item { fn inspect(self: &Self, x: u8) {} }');
+      const result = extractor.extract(tree.rootNode.namedChildren[0], rustCtx);
+      expect(result?.ownerName).toBe('&Item');
+      expect(result?.methods[0]).toMatchObject({
+        isStatic: false,
+        receiverType: '&Self',
+        parameters: [{ name: 'x', rawType: 'u8' }],
+      });
     });
 
     it('extracts &mut self receiver', () => {

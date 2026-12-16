@@ -12,9 +12,9 @@
  *   3. Go is the ONLY registered provider that implements it, so every other
  *      language keeps seeing every namespace member (the default).
  *
- * The end-to-end behaviour (edges in a real graph, the rename re-resolution
- * pass) lives in `test/integration/resolvers/go-namespace-member-visibility`
- * and `test/unit/rename-go-reresolution`.
+ * End-to-end namespace visibility cases run in
+ * `tools/compiler-conformance/go/product/visibility-and-values.ts`. Rename
+ * re-resolution is covered in `test/unit/rename-go-reresolution.test.ts`.
  */
 
 import { describe, expect, it } from 'vitest';

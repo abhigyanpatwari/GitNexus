@@ -42,13 +42,13 @@ function classDefinitionName(classNode: SyntaxNode): string | null {
 /** Accept a local `@property` accessor chain, skipping only plain unrelated
  * methods. Other intervening class-suite statements may rebind the descriptor,
  * including tuple assignment or control flow. */
-function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolean {
-  const methodName = fnNode.childForFieldName('name')?.text;
-  if (
-    methodName === undefined ||
-    !['getter', 'setter', 'deleter'].some((kind) => expression === `${methodName}.${kind}`)
-  )
-    return false;
+export function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolean {
+  const methodName = fnNode.childForFieldName('name')?.text.normalize('NFKC');
+  const namesAccessor = (decorator: string) => {
+    const normalized = decorator.normalize('NFKC');
+    return ['getter', 'setter', 'deleter'].some((kind) => normalized === `${methodName}.${kind}`);
+  };
+  if (methodName === undefined || !namesAccessor(expression)) return false;
   const wrapper = fnNode.parent;
   const classBody = findEnclosingClassDefinition(fnNode)?.childForFieldName('body');
   if (wrapper?.type !== 'decorated_definition' || classBody === null || classBody === undefined) {
@@ -66,7 +66,7 @@ function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolea
     const sibling = classBody.namedChild(i);
     if (
       sibling?.type === 'function_definition' &&
-      sibling.childForFieldName('name')?.text !== methodName
+      sibling.childForFieldName('name')?.text.normalize('NFKC') !== methodName
     ) {
       // A plain function definition binds only its own name in the class suite.
       continue;
@@ -77,21 +77,26 @@ function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolea
       const child = sibling.namedChild(j);
       if (child?.type === 'function_definition') candidate = child;
     }
-    if (candidate?.childForFieldName('name')?.text !== methodName) return false;
+    if (candidate?.childForFieldName('name')?.text.normalize('NFKC') !== methodName) return false;
     const [decorator, ...rest] = decoratorNames(candidate);
     if (decorator === undefined || rest.length > 0) return false;
     if (isBuiltinDescriptor(candidate, decorator, 'property')) return true;
-    if (!['getter', 'setter', 'deleter'].some((kind) => decorator === `${methodName}.${kind}`)) {
+    if (!namesAccessor(decorator)) {
       return false;
     }
   }
   return false;
 }
 
+/** CPython normalizes identifiers with NFKC, so a method's name is its normalized form. */
+function methodName(fnNode: SyntaxNode): string | undefined {
+  return fnNode.childForFieldName('name')?.text.normalize('NFKC');
+}
+
 /** Static-like descriptors do not inject an instance on attribute access. */
 export function isPythonStaticLikeMethod(fnNode: SyntaxNode): boolean {
   return (
-    fnNode.childForFieldName('name')?.text === '__new__' ||
+    methodName(fnNode) === '__new__' ||
     decoratorNames(fnNode).some((name) => isBuiltinDescriptor(fnNode, name, 'staticmethod'))
   );
 }
@@ -156,6 +161,15 @@ export interface PythonBoundReceiver {
   readonly className: string;
 }
 
+/** Once a method is known to bind a receiver, Python determines its kind
+ * from the descriptor, even when the signature has no slot to receive it. */
+export function nonStaticReceiverKind(fn: SyntaxNode, classmethod: boolean): 'class' | 'instance' {
+  const name = methodName(fn);
+  return classmethod || name === '__init_subclass__' || name === '__class_getitem__'
+    ? 'class'
+    : 'instance';
+}
+
 /**
  * Classify the parameter that Python's descriptor protocol binds implicitly.
  * Class-suite control flow does not change descriptor ownership, while an
@@ -176,7 +190,6 @@ export function classifyPythonBoundReceiver(fnNode: SyntaxNode): PythonBoundRece
     return null;
   }
 
-  const functionName = fnNode.childForFieldName('name')?.text;
   const params = fnNode.childForFieldName('parameters');
   if (params === null) return null;
   const parameter = firstBoundReceiverParameter(params);
@@ -187,14 +200,7 @@ export function classifyPythonBoundReceiver(fnNode: SyntaxNode): PythonBoundRece
   if (name === null || className === null) return null;
 
   return {
-    // Python makes __init_subclass__ and __class_getitem__ implicit
-    // classmethods, so they receive the class even without a decorator.
-    kind:
-      decorators.includes('classmethod') ||
-      functionName === '__init_subclass__' ||
-      functionName === '__class_getitem__'
-        ? 'class'
-        : 'instance',
+    kind: nonStaticReceiverKind(fnNode, decorators.includes('classmethod')),
     parameter,
     name,
     className,
@@ -207,7 +213,7 @@ export function classifyPythonBoundReceiver(fnNode: SyntaxNode): PythonBoundRece
  * that explicit parameter in arity metadata while still typing its local name.
  */
 function classifyPythonExplicitNewReceiver(fnNode: SyntaxNode): PythonBoundReceiver | null {
-  if (fnNode.childForFieldName('name')?.text !== '__new__') return null;
+  if (methodName(fnNode) !== '__new__') return null;
   const enclosingClass = findEnclosingClassDefinition(fnNode);
   const params = fnNode.childForFieldName('parameters');
   if (enclosingClass === null || params === null) return null;

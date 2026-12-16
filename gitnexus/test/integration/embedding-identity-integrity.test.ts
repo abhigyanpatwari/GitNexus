@@ -163,10 +163,11 @@ describe('embedding identity integrity (#3569)', () => {
     { limit: '2048', invalid: 'negative' },
     { limit: '0', invalid: 'negative' },
     { limit: '0', invalid: 'blank' },
+    { limit: '2048', invalid: 'blank', force: true },
     { limit: '2048', invalid: 'duplicate' },
   ])(
     'preserves healthy cached vectors before writeback ($invalid, limit=$limit)',
-    async ({ limit, invalid }) => {
+    async ({ limit, invalid, force = false }) => {
       tmp = await createTempDir('gitnexus-test-corrupt-cache-');
       const repo = path.join(tmp.dbPath, 'repo');
       await fs.mkdir(repo);
@@ -219,7 +220,7 @@ describe('embedding identity integrity (#3569)', () => {
       await fs.appendFile(source, '// incremental update\n');
       const failure = await runFullAnalysis(
         repo,
-        { skipFts: true },
+        { skipFts: true, force },
         { onProgress: () => {} },
       ).catch((error: unknown) => error);
       await adapter.closeLbug();
@@ -228,6 +229,11 @@ describe('embedding identity integrity (#3569)', () => {
       expect(await loadMeta(storagePath)).toEqual(oldMeta);
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toMatch(/embedding.*(identity|node.?id|key|chunk)/i);
+      if (invalid === 'blank') {
+        // --force also reads cached vectors. Retrying it cannot repair a blank key (#3818).
+        expect((failure as Error).message).toContain('GITNEXUS_STORAGE_PATH');
+        expect((failure as Error).message).not.toContain('analyze --force');
+      }
     },
     180_000,
   );

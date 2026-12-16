@@ -1,3 +1,4 @@
+import { memberCalls, declinesAt } from '../../helpers/resolution-graph.js';
 /**
  * DART-11 — the receiver type walk stops at the NEAREST scope that binds the
  * receiver name, typed or not.
@@ -18,18 +19,18 @@
  * The TypeScript and Python shapes are already correct on this tree (their
  * name claims stop the walk); they are pinned so the shared change cannot
  * regress them. Ruby now publishes parameter names (RUBY-03), so its block
- * parameter stops the walk too. PHP emits no lexical binder names: its pins
- * characterize today's edges, including known wrong ones, until it opts in.
+ * parameter stops the walk too. PHP publishes the outer variables a function
+ * or closure cannot see (no `global`/`use`), so a closure or function parameter
+ * stops the walk. Its tests also check ownership before a later assignment.
  */
 import { describe, expect, it } from 'vitest';
-import type { PipelineResult } from '../../../src/types/pipeline.js';
 import {
   isLanguageAvailable,
   loadLanguage,
   loadParser,
 } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
-import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
+import { getRelationships, useFixture } from './helpers.js';
 
 // The Dart grammar is optional; its suites skip where it cannot load.
 let dartAvailable = isLanguageAvailable(SupportedLanguages.Dart);
@@ -40,56 +41,6 @@ if (dartAvailable) {
   } catch {
     dartAvailable = false;
   }
-}
-
-/**
- * Every CALLS edge whose target is named `member`, as
- * `source -> target @line:col` — the call site comes from the relationship id
- * suffix, so two sites with the same endpoints stay distinct. `@-` marks an edge
- * whose id carries no site (a collapsed or fallback edge).
- */
-function memberCalls(result: PipelineResult, member: string): string[] {
-  return getRelationships(result, 'CALLS')
-    .filter((edge) => edge.target === member)
-    .map((edge) => {
-      const suffix = edge.rel.id.slice(
-        edge.rel.id.lastIndexOf(edge.rel.targetId) + edge.rel.targetId.length,
-      );
-      const site = /^:(\d+):(\d+)/.exec(suffix);
-      return `${edge.rel.sourceId} -> ${edge.rel.targetId} @${site === null ? '-' : `${site[1]}:${site[2]}`}`;
-    })
-    .sort();
-}
-
-/**
- * Every suppression recorded for the `siteKind` reference `name` at
- * `file:line:col`, with its decline detail and binder. A call and a read can
- * share a name and a start position, so the kind is part of the site.
- */
-function declinesAt(
-  result: PipelineResult,
-  file: string,
-  line: number,
-  col: number,
-  name: string,
-  siteKind: 'call' | 'read' | 'write' = 'call',
-): string[] {
-  return getResolutionOutcomes(result)
-    .flatMap((outcome) =>
-      outcome.kind === 'suppressed' &&
-      outcome.filePath === file &&
-      outcome.range.startLine === line &&
-      outcome.range.startCol === col &&
-      outcome.name === name &&
-      outcome.siteKind === siteKind
-        ? [
-            [outcome.reason, outcome.declineDetail, outcome.binderScopeId]
-              .filter((part) => part !== undefined)
-              .join(' '),
-          ]
-        : [],
-    )
-    .sort();
 }
 
 const UNTYPED = 'receiver-type-unresolved untyped-binder';
@@ -455,54 +406,6 @@ class Box4 {
   });
 });
 
-// ── TypeScript and Python: already stopped by name claims; pinned ──────────
-describe('TypeScript — untyped parameters and arrow parameters (already stopped by name claims)', () => {
-  const run = useFixture('dart11-ts', {
-    'models.ts': `export class Address {
-  saveTs() {}
-}
-
-export class Other {
-  saveTs() {}
-}
-`,
-    'app.ts': `import { Address } from './models';
-
-export const cs: Address = new Address();
-
-export function gTs(cs) {
-  cs.saveTs();
-}
-
-export function fTs(cs: Address) {
-  const inner = (cs) => {
-    cs.saveTs();
-  };
-  cs.saveTs();
-}
-
-export function fPlain(cs: Address, items) {
-  {
-    const cs = items[0];
-    cs.saveTs();
-  }
-}
-`,
-  });
-
-  it('only the typed outer parameter site resolves', () => {
-    expect(memberCalls(run(), 'saveTs')).toEqual([
-      'Function:app.ts:fTs -> Method:models.ts:Address.saveTs#0 @13:2',
-    ]);
-  });
-
-  it('records no lexical-binder decline: TypeScript stops through name claims, not lexical names', () => {
-    expect(declinesAt(run(), 'app.ts', 6, 2, 'saveTs')).toEqual([]);
-    expect(declinesAt(run(), 'app.ts', 11, 4, 'saveTs')).toEqual([]);
-    expect(declinesAt(run(), 'app.ts', 19, 4, 'saveTs')).toEqual([]);
-  });
-});
-
 describe('Python — nested def parameter and untyped parameter (already stopped by name claims)', () => {
   const run = useFixture('dart11-py', {
     'models.py': `class Address:
@@ -544,7 +447,7 @@ def g_py(cs):
   });
 });
 
-// ── Ruby opts into lexical binder names; PHP remains a characterization ───
+// ── Ruby and PHP opt into lexical binder names ──────────────────────────
 describe('Ruby — a block parameter stops the receiver walk (RUBY-03)', () => {
   const run = useFixture('dart11-rb', {
     'models.rb': `class Address
@@ -577,7 +480,7 @@ end
   });
 });
 
-describe('PHP — characterization: closure and module climbs, and the unique-name fallback', () => {
+describe('PHP receiver visibility before and after a parameter assignment', () => {
   const run = useFixture('dart11-php', {
     'models.php': `<?php
 class Address { public function savePhp() {} }
@@ -627,36 +530,47 @@ function rebind_query($query) {
 function only_fallback($date) {
   $date->formatOnly();
 }
+
+function typed_format(FormatOwner $date) {
+  $date->formatCoal();
+}
 `,
   });
 
-  it('KNOWN WRONG EDGES at the closure site (6:4) and in g_php (5:2): PHP publishes no lexical binders', () => {
+  it('resolves the typed outer call and declines untyped receivers before their next assignment', () => {
     expect(memberCalls(run(), 'savePhp')).toEqual([
-      'Function:php_closure.php:f_php -> Method:models.php:Address.savePhp#0 @6:4',
       'Function:php_closure.php:f_php -> Method:models.php:Address.savePhp#0 @8:2',
-      'Function:php_module.php:g_php -> Method:models.php:Address2.savePhp#0 @5:2',
-      'Function:php_routes.php:before_then_rebind -> Method:models.php:AuditLog.savePhp#0 @5:2',
     ]);
   });
 
-  it('the 0.6 unique-name fallback is unchanged: no PHP site stops at a lexical binder today', () => {
+  it('preserves the independent unique-name fallback and records each untyped receiver', () => {
     expect(memberCalls(run(), 'formatCoal')).toEqual([
-      'Function:php_routes.php:render_date_default -> Method:models.php:FormatOwner.formatCoal#0 @-',
+      'Function:php_routes.php:typed_format -> Method:models.php:FormatOwner.formatCoal#0 @24:2',
     ]);
     expect(memberCalls(run(), 'formatOnly')).toEqual([
       'Function:php_routes.php:only_fallback -> Method:models.php:OnlyFormat.formatOnly#0 @-',
     ]);
-    for (const [file, line, col, name] of [
-      ['php_closure.php', 6, 4, 'savePhp'],
-      ['php_module.php', 5, 2, 'savePhp'],
-      ['php_routes.php', 11, 2, 'formatCoal'],
-      ['php_routes.php', 20, 2, 'formatOnly'],
+    expect(declinesAt(run(), 'php_closure.php', 6, 4, 'savePhp')).toEqual([
+      `${UNTYPED} scope:php_closure.php#5:15-7:3:Function`,
+    ]);
+    expect(declinesAt(run(), 'php_module.php', 5, 2, 'savePhp')).toEqual([
+      `${UNTYPED} scope:php_module.php#4:0-6:1:Function`,
+    ]);
+    for (const [line, name, scope] of [
+      [5, 'savePhp', '4:0-7:1'],
+      [11, 'formatCoal', '9:0-12:1'],
+      [15, 'savePhp', '14:0-17:1'],
     ] as const) {
-      expect(
-        declinesAt(run(), file, line, col, name).filter((d) =>
-          d.startsWith('receiver-type-unresolved'),
-        ),
-      ).toEqual([]);
+      expect(declinesAt(run(), 'php_routes.php', line, 2, name)).toEqual([
+        `${UNTYPED} scope:php_routes.php#${scope}:Function`,
+      ]);
+    }
+    for (const [file, line, col, name] of [
+      ['php_closure.php', 8, 2, 'savePhp'],
+      ['php_routes.php', 20, 2, 'formatOnly'],
+      ['php_routes.php', 24, 2, 'formatCoal'],
+    ] as const) {
+      expect(declinesAt(run(), file, line, col, name)).toEqual([]);
     }
   });
 });

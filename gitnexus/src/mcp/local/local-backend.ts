@@ -47,6 +47,7 @@ import {
   mergeRepositoryQueries,
   type RepositoryQueryResult,
 } from './multi-repo-query.js';
+import { changedRouteConsumers, type ChangedRouteConsumer } from './changed-route-consumers.js';
 import { queryClassBeanMetadata } from './bean-metadata.js';
 import { GUARD_TAINT_LIMITATION } from '../taint-limitations.js';
 import { querySpringAopMetadata } from './aop-metadata.js';
@@ -81,13 +82,15 @@ import { isWalCorruptionError, WAL_RECOVERY_SUGGESTION } from '../../core/lbug/l
 // git utilities available if needed
 // import { isGitRepo, getCurrentCommit, getGitRoot } from '../../storage/git.js';
 import {
-  parseDiffHunksResult,
+  parseDiffWithPreImage,
   coalesceHunksByPath,
   hunksOverlapRange,
   findGitRootByDotGit,
   getCanonicalRepoRoot,
   getGitRoot,
   listUntrackedPaths,
+  type DiffHunk,
+  type FileDiff,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
@@ -138,6 +141,7 @@ import {
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
 import { metadataMatchesGraph, selectVectorGeneration } from '../../storage/vector-generation.js';
+import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../../core/search/fts-policy.js';
@@ -7246,7 +7250,7 @@ export class LocalBackend {
       return { error: `Git diff failed: ${err.message}` };
     }
 
-    const { files: fileDiffs, unparsedGitHeaders } = parseDiffHunksResult(diffOutput);
+    const { files: fileDiffs, unparsedGitHeaders, preImages } = parseDiffWithPreImage(diffOutput);
 
     if (fileDiffs.length === 0) {
       // Git printed a diff but none of it parsed: no `diff --git` / `+++`
@@ -7310,9 +7314,28 @@ export class LocalBackend {
     // the gate look complete.
     let queryDegraded = unparsedGitHeaders > 0;
 
+    // Map each file with the side of the diff the index holds (#4136). After
+    // analyze-then-edit that is the OLD side: the post-image ranges would land
+    // every hunk below an inserted or removed line on the wrong symbol.
+    const fileHashes = await loadIndexedFileHashes(repo.lbugPath);
+    const indexedImages = fileHashes
+      ? await classifyIndexedImages(diffCwd, selection.scope, fileHashes, fileDiffs, preImages)
+      : { preImage: new Map<FileDiff, DiffHunk[]>(), neither: [] };
+    // An index that holds neither side (analyzed at a third revision) fits no
+    // ranges: either side's lines would name a wrong, real symbol. Leave such a
+    // file out of range mapping and withhold the verdict; other files still map.
+    const unmatched = new Set(indexedImages.neither);
+    if (unmatched.size > 0) queryDegraded = true;
+    const rangeDiffs = fileDiffs
+      .filter((fileDiff) => !unmatched.has(fileDiff))
+      .map((fileDiff) => {
+        const hunks = indexedImages.preImage.get(fileDiff);
+        return hunks ? { ...fileDiff, hunks } : fileDiff;
+      });
+
     // Hunks arrive grouped per path and already in the graph's 0-based line
     // space, so every comparison below is base-neutral (#2377).
-    const hunksByPath = coalesceHunksByPath(fileDiffs);
+    const hunksByPath = coalesceHunksByPath(rangeDiffs);
     // The graph may still use the pre-rename path, while the caller check
     // needs the destination in the selected post-image.
     const { getQueryProviderForFile, isIndexedSourceFile } = await loadQueryProviders();
@@ -7659,6 +7682,24 @@ export class LocalBackend {
       }
     }
 
+    let routeConsumers: ChangedRouteConsumer[] = [];
+    let consumersTruncated = false;
+    try {
+      const ids = [...changedSymbols.values()]
+        .filter((symbol) => ['Function', 'Method', 'Constructor'].includes(symbol.type))
+        .map((symbol) => symbol.id);
+      const result = await changedRouteConsumers(
+        repo.lbugPath,
+        ids,
+        (batch) => this.fetchRequestFunctionCallers(repo.lbugPath, batch),
+        DETECT_CHANGES_MAX_LISTED_SYMBOLS,
+      );
+      routeConsumers = result.consumers;
+      consumersTruncated = result.truncated;
+    } catch (error) {
+      queryDegraded = true;
+      logQueryError('detect-changes:route-consumers', error);
+    }
     const processCount = affectedProcesses.size;
     const processRisk =
       processCount > 15
@@ -7721,6 +7762,7 @@ export class LocalBackend {
         incompatible_calls: brokenCalls.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
       }),
       affected_processes: Array.from(affectedProcesses.values()),
+      ...(routeConsumers.length && { affected_route_consumers: routeConsumers }),
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
       ...(untracked.sources?.length && {
         omitted_untracked_sources: untracked.sources,
@@ -7733,6 +7775,7 @@ export class LocalBackend {
         partial: true,
       }),
       ...((listedSymbols.length < changedSymbols.size ||
+        consumersTruncated ||
         brokenCalls.length > DETECT_CHANGES_MAX_LISTED_SYMBOLS ||
         (keywordCheck?.skipped.length ?? 0) > DETECT_CHANGES_MAX_LISTED_SYMBOLS) && {
         truncated: true,
@@ -10937,10 +10980,11 @@ export class LocalBackend {
         `
         MATCH (caller)-[r:CodeRelation]->(via)
         WHERE r.type = 'CALLS' AND list_contains($viaIds, via.id)
+          AND (r.reason IS NULL OR r.reason <> $fallback)
         RETURN DISTINCT via.id AS viaId, via.name AS viaName,
                caller.name AS callerName, caller.filePath AS callerFile
       `,
-        { viaIds },
+        { viaIds, fallback: GLOBAL_NAME_FALLBACK_REASON },
       );
       for (const row of rows) {
         const viaId = row.viaId ?? row[0];

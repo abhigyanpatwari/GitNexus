@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
@@ -19,7 +20,8 @@ import type {
 import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
-import { extractFrameworkRouteFacts } from '../../../ingestion/route-extractors/framework-route-facts.js';
+import { importsExpressFour } from '../../../ingestion/languages/typescript/workspace-packages.js';
+import { extractFrameworkRouteFacts } from '../../../ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
 import type {
   FrameworkRoute,
@@ -51,7 +53,7 @@ import {
   resolveJsPathExpression,
   type JsModuleFacts,
   type JsRepoFacts,
-} from '../../../ingestion/route-extractors/js-const-resolver.js';
+} from '../../../ingestion/languages/typescript/js-const-resolver.js';
 
 /**
  * Node.js / TypeScript HTTP plugin family. Handles:
@@ -469,10 +471,10 @@ async function buildNodeRepoContext(args: {
 
   if (sawAxios) {
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    for (const { rel, language } of eligible) {
+    await inSeries(eligible, async ({ rel, language }) => {
       try {
         const content = args.readFile(rel);
-        if (content === null) continue;
+        if (content === null) return;
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         // `parseSource` belongs INSIDE the guard: `safe-parse.ts` throws
@@ -482,7 +484,7 @@ async function buildNodeRepoContext(args: {
         // caches per plugin NAME, made all three JS/TS plugins re-walk it and
         // fail the same way before falling back to literal-only scanning.
         const tree = args.parseSource(parserFor(language), content);
-        if (!tree) continue;
+        if (!tree) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree)));
@@ -490,7 +492,7 @@ async function buildNodeRepoContext(args: {
         // One malformed file must never abort the pre-pass — it simply stays
         // unresolved, exactly as it is without this pass at all.
       }
-    }
+    });
   }
 
   // Both Node resolvers consume the same tsconfig/jsconfig/workspace inputs;
@@ -619,7 +621,9 @@ function resolveNodeProject(
     );
     return typeof target === 'string' ? [target] : (target ?? []);
   };
-  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets);
+  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets, (file) =>
+    importsExpressFour(file, context?.resolutionConfig),
+  );
   const detections = new Map<string, HttpDetection[]>();
   const detect = (filePath: string, detection: HttpDetection): void => {
     const found = detections.get(filePath) ?? [];
@@ -803,6 +807,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }
@@ -822,6 +827,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }

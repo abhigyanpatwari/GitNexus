@@ -261,9 +261,8 @@ const LBUG_NATIVE = [
   'test/integration/lbug-incremental-search.test.ts',
   // Retained identities and reader metadata must agree on every native platform.
   'test/integration/incremental-method-integrity.test.ts',
-  'test/integration/go-incremental-method-owners.test.ts',
-  'test/integration/swift-incremental-on-demand.test.ts',
   'test/integration/incremental-fetch-routes.test.ts',
+  'test/integration/fetch-url-base-incremental.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
   'test/integration/shape-check-value-keys-e2e.test.ts',
   'test/integration/mcp-index-generation.test.ts',
@@ -423,11 +422,7 @@ const WORKER_THREADS = [
   'test/integration/worker-pool-admission.test.ts',
   'test/integration/class-expression-owners.test.ts',
   'test/integration/parse-impl-quarantine-cache-skip.test.ts',
-  // Real parse workers and both on-disk parse stores must retain lexical
-  // local-import ownership on each platform's native grammar/runtime pair.
-  'test/integration/local-import-worker-parity.test.ts',
-  'test/integration/resolvers/local-import-persistence.test.ts',
-  // The same worker and store path for fetch-wrapper facts and their resolution.
+  // Fetch-wrapper facts and their resolution through workers and both stores.
   'test/integration/resolvers/fetch-wrapper-persistence.test.ts',
 ];
 

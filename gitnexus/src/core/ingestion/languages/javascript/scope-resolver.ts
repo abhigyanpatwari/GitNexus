@@ -49,6 +49,7 @@ import { jsDocArrayElement } from './jsdoc-arrays.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
+import { createGlobalReceiverLookup } from '../typescript/global-declarations.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
@@ -61,6 +62,8 @@ import {
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+
+import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
 
 /**
  * `elementTypeOf` for JavaScript: only an array spelling — JSDoc `{User[]}`,
@@ -95,6 +98,7 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
+  suppressReceiverLookup: suppressDestructuredReceiver,
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,
@@ -165,6 +169,7 @@ const javascriptScopeResolver: ScopeResolver = {
   // recovers these edges.
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: isJsSelfBoundCallableFallbackPlausible,
+  createGlobalReceiverLookup,
 
   // Same ECMAScript `export *` exclusivity as TypeScript: a name declared by
   // two wildcard sources is refused, not guessed.

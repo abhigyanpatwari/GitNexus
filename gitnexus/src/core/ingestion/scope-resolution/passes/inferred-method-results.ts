@@ -1,5 +1,6 @@
 import type { ParsedFile, Range, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
 
 export type MethodResultOrigin = 'receiver' | 'declaring-type';
 export type AcceptsMethodResultCall = (
@@ -28,6 +29,56 @@ export function registerInferredMethodResult(
     byWorkspace.set(scopes, methods);
   }
   methods.set(methodId, { origin, acceptsCall });
+}
+
+/**
+ * Which class a `declaring-type` result names for a method found on the owner
+ * `declaringId` when the call goes through `receiverId`. A declaring owner that
+ * is only copied into the classes that use it (a trait) names a different
+ * class for each receiver; `undefined` declines the result.
+ */
+export type DeclaringTypeResolver = (declaringId: string, receiverId: string) => string | undefined;
+
+const declaringTypeResolvers = new WeakMap<ScopeResolutionIndexes, DeclaringTypeResolver>();
+
+export function registerDeclaringTypeResolver(
+  scopes: ScopeResolutionIndexes,
+  resolver: DeclaringTypeResolver,
+): void {
+  declaringTypeResolvers.set(scopes, resolver);
+}
+
+/** The class a `declaring-type` result names: the declaring owner itself unless a provider says otherwise. */
+export function declaringTypeOf(
+  scopes: ScopeResolutionIndexes,
+  declaringId: string,
+  receiverId: string,
+): SymbolDefinition | undefined {
+  const resolver = declaringTypeResolvers.get(scopes);
+  const id = resolver ? resolver(declaringId, receiverId) : declaringId;
+  return id === undefined ? undefined : scopes.defs.get(id);
+}
+
+// A provider that read the syntax proves which call produces a receiver whose first token is
+// not the first token of its chain (grouping): `outer call range -> head call range`, per file.
+const headsByWorkspace = new WeakMap<ScopeResolutionIndexes, Map<string, Range>>();
+
+export function registerReceiverHead(
+  scopes: ScopeResolutionIndexes,
+  filePath: string,
+  outerCall: Range,
+  head: Range,
+): void {
+  let heads = headsByWorkspace.get(scopes);
+  if (!heads) {
+    heads = new Map();
+    headsByWorkspace.set(scopes, heads);
+  }
+  heads.set(`${filePath}\0${sourceRangeKey(outerCall)}`, head);
+}
+
+function sameRange(a: Range, b: Range): boolean {
+  return sourceRangeKey(a) === sourceRangeKey(b);
 }
 
 export function getInferredMethodResults(
@@ -85,13 +136,19 @@ export function inferredMethodResultsForFile(scopes: ScopeResolutionIndexes, par
     return (method, name) => {
       const result = methods.get(method.nodeId);
       if (!result) return undefined;
-      let found = false;
-      for (const call of byName.get(key(scope, name)) ?? []) {
-        if (!isCallInReceiver(call, range, outerSelector)) continue;
-        if (!result.acceptsCall(call, method, parsed.filePath)) return undefined;
-        found = true;
+      const named = byName.get(key(scope, name)) ?? [];
+      let producers = named.filter((call) => isCallInReceiver(call, range, outerSelector));
+      const head = outerSelector
+        ? headsByWorkspace.get(scopes)?.get(`${parsed.filePath}\0${sourceRangeKey(range)}`)
+        : undefined;
+      // A receiver the provider proved to be wrapped (not shared start): its head call.
+      if (producers.length === 0 && head) {
+        producers = named.filter((call) => sameRange(call.atRange, head));
       }
-      return found ? result.origin : undefined;
+      for (const call of producers) {
+        if (!result.acceptsCall(call, method, parsed.filePath)) return undefined;
+      }
+      return producers.length > 0 ? result.origin : undefined;
     };
   };
 }

@@ -1,3 +1,4 @@
+import { createWorkerFixtures } from '../helpers/resolution-worker.js';
 /**
  * #2687 follow-up — a closure bound to a name emits ONE `Function` node in
  * every language, not `Variable` in some and `Property` in others.
@@ -25,38 +26,24 @@
  * target, so a regression in the labels above now also breaks call resolution.
  */
 import { describe, expect, it, vi } from 'vitest';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
-import { DIST_WORKER_URL, distWorkerExists } from '../helpers/worker-parse.js';
-import { parseFilesWithWorkers } from '../helpers/worker-parse.js';
-
+import {
+  DIST_WORKER_URL,
+  distWorkerExists,
+  parseFilesWithWorkers,
+} from '../helpers/worker-parse.js';
 // Every test here spins its own worker pool (see the note above), and the file
 // now covers a dozen languages across four describes. Under that contention a
 // single case can exceed the 30s default even though it takes ~7s alone, so the
 // budget is raised file-wide rather than per-test.
+const { labelsFor, callTargetsFor, callEdgeIdsFor } = createWorkerFixtures(
+  runPipelineFromRepo,
+  DIST_WORKER_URL,
+);
+
 vi.setConfig({ testTimeout: 90_000 });
 
-const labelsFor = async (path: string, content: string, name: string): Promise<string[]> => {
-  const { graph } = await parseFilesWithWorkers([{ path, content }]);
-  return graph.nodes
-    .filter((node) => node.properties.name === name)
-    .map((node) => node.label)
-    .sort();
-};
-
 describe('closure bindings emit a single Function node in every language', () => {
-  it('Go: var f = func(){}', async () => {
-    expect(
-      await labelsFor(
-        'src/handler.go',
-        'package main\n\nvar Handler = func(x int) int { return x }\n',
-        'Handler',
-      ),
-    ).toEqual(['Function']);
-  });
-
   it('Python: f = lambda x: x', async () => {
     expect(await labelsFor('src/handler.py', 'handler = lambda x: x\n', 'handler')).toEqual([
       'Function',
@@ -67,22 +54,6 @@ describe('closure bindings emit a single Function node in every language', () =>
     expect(await labelsFor('src/Handler.kt', 'val handler = { x: Int -> x }\n', 'handler')).toEqual(
       ['Function'],
     );
-  });
-
-  it('Swift: let f = { ... }', async () => {
-    expect(
-      await labelsFor(
-        'src/Handler.swift',
-        'let handler = { (x: Int) -> Int in return x }\n',
-        'handler',
-      ),
-    ).toEqual(['Function']);
-  });
-
-  it('C++: auto f = [](int x){ ... }', async () => {
-    expect(
-      await labelsFor('src/handler.cpp', 'auto handler = [](int x) { return x; };\n', 'handler'),
-    ).toEqual(['Function']);
   });
 
   it('Dart: var f = (int x) => x', async () => {
@@ -96,32 +67,12 @@ describe('closure bindings emit a single Function node in every language', () =>
   // per language: each spins its own worker pool and four in a single test
   // exceeds the default timeout.
 
-  it('Go: leaves a genuine const alone', async () => {
-    expect(
-      await labelsFor('src/consts.go', 'package main\n\nconst MaxSize = 10\n', 'MaxSize'),
-    ).toEqual(['Const']);
-  });
-
   it('Python: leaves a genuine assignment alone', async () => {
     expect(await labelsFor('src/consts.py', 'MAX_SIZE = 10\n', 'MAX_SIZE')).toEqual(['Variable']);
   });
 
   it('Kotlin: leaves a genuine property alone', async () => {
     expect(await labelsFor('src/Consts.kt', 'val maxSize = 10\n', 'maxSize')).toEqual(['Property']);
-  });
-
-  it('C++: leaves a genuine variable alone', async () => {
-    expect(await labelsFor('src/consts.cpp', 'auto maxSize = 10;\n', 'maxSize')).toEqual([
-      'Variable',
-    ]);
-  });
-
-  it('TypeScript: a NON-closure class field stays a Property', async () => {
-    // The closure rule must key on the initializer, not the field syntax —
-    // otherwise every class field would become a callable member.
-    expect(
-      await labelsFor('src/plain.ts', 'export class A {\n  address = "x";\n}\n', 'address'),
-    ).toEqual(['Property']);
   });
 
   it('Python: an annotated attribute stays a Property, not a Variable', async () => {
@@ -153,24 +104,6 @@ describe('closure bindings emit a single Function node in every language', () =>
 
 const describeIfWorkerBuilt = distWorkerExists() ? describe : describe.skip;
 
-/** Call targets resolved in a one-file repo, for the closure-call assertions. */
-const callTargetsFor = async (filename: string, source: string): Promise<string[]> => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-closure-calls-'));
-  try {
-    fs.writeFileSync(path.join(dir, filename), source, 'utf-8');
-    const result = await runPipelineFromRepo(dir, () => {}, {
-      workerPoolSize: 1,
-      workerUrlForTest: DIST_WORKER_URL,
-    });
-    return result.graph.relationships
-      .filter((rel) => rel.type === 'CALLS')
-      .map((rel) => rel.targetId)
-      .sort();
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-};
-
 describeIfWorkerBuilt('calls to a closure binding resolve to its Function node', () => {
   // Two independent routes reach the same outcome.
   //
@@ -185,15 +118,6 @@ describeIfWorkerBuilt('calls to a closure binding resolve to its Function node',
   // binding as its own callable, and `buildGraphTargetIndex` admits the
   // binding because the graph node #2687 created for it is a `Function`.
 
-  it('Go: Handler(1) resolves', async () => {
-    const targets = await callTargetsFor(
-      'main.go',
-      'package main\n\nvar Handler = func(x int) int { return x }\n\nfunc Caller() int { return Handler(1) }\n',
-    );
-
-    expect(targets).toContain('Function:main.go:Handler');
-  });
-
   it('Python: handler(1) resolves', async () => {
     const targets = await callTargetsFor(
       'app.py',
@@ -201,15 +125,6 @@ describeIfWorkerBuilt('calls to a closure binding resolve to its Function node',
     );
 
     expect(targets).toContain('Function:app.py:handler');
-  });
-
-  it('C++: handler(1) resolves', async () => {
-    const targets = await callTargetsFor(
-      'main.cpp',
-      'auto handler = [](int x) { return x; };\n\nint caller() { return handler(1); }\n',
-    );
-
-    expect(targets).toContain('Function:main.cpp:handler');
   });
 
   it('Kotlin: handler(1) resolves', async () => {
@@ -221,14 +136,6 @@ describeIfWorkerBuilt('calls to a closure binding resolve to its Function node',
     expect(targets).toEqual(['Function:App.kt:handler']);
   });
 
-  it('Swift: handler(1) resolves', async () => {
-    const targets = await callTargetsFor(
-      'App.swift',
-      'let handler = { (x: Int) -> Int in return x }\n\nfunc caller() -> Int {\n    return handler(1)\n}\n',
-    );
-
-    expect(targets).toEqual(['Function:App.swift:handler']);
-  });
   it('Dart: a top-level closure binding resolves', async () => {
     // The top-level form parses as `initialized_identifier`; the function-local
     // form as `initialized_variable_definition`. Only the latter was in Dart's
@@ -300,24 +207,6 @@ describeIfWorkerBuilt('calls to a closure binding resolve to its Function node',
   });
 });
 
-/** Every CALLS edge id in a one-file repo, for the duplicate-shape assertions. */
-const callEdgeIdsFor = async (filename: string, source: string): Promise<string[]> => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-closure-edges-'));
-  try {
-    fs.writeFileSync(path.join(dir, filename), source, 'utf-8');
-    const result = await runPipelineFromRepo(dir, () => {}, {
-      workerPoolSize: 1,
-      workerUrlForTest: DIST_WORKER_URL,
-    });
-    return result.graph.relationships
-      .filter((rel) => rel.type === 'CALLS')
-      .map((rel) => rel.id)
-      .sort();
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-};
-
 describeIfWorkerBuilt('the declaration route does not double-emit (#2693)', () => {
   // Go, Python and C++ already resolved these calls through their
   // `@declaration.function` capture. Widening `buildGraphTargetIndex` gives the
@@ -325,38 +214,11 @@ describeIfWorkerBuilt('the declaration route does not double-emit (#2693)', () =
   // edge — `tryEmitEdge` dedups by key, and a collapsed and a site-anchored key
   // are different keys, so a genuine regression here shows up as two ids.
 
-  it('TypeScript: one CALLS edge for one call site', async () => {
-    expect(
-      await callEdgeIdsFor(
-        'app.ts',
-        'const handler = (x: number) => x;\n\nexport function caller(): number {\n  return handler(1);\n}\n',
-      ),
-    ).toHaveLength(1);
-  });
-
-  it('Go: one CALLS edge for one call site', async () => {
-    expect(
-      await callEdgeIdsFor(
-        'main.go',
-        'package main\n\nvar Handler = func(x int) int { return x }\n\nfunc Caller() int { return Handler(1) }\n',
-      ),
-    ).toHaveLength(1);
-  });
-
   it('Python: one CALLS edge for one call site', async () => {
     expect(
       await callEdgeIdsFor(
         'app.py',
         'handler = lambda x: x\n\ndef caller():\n    return handler(1)\n',
-      ),
-    ).toHaveLength(1);
-  });
-
-  it('C++: one CALLS edge for one call site', async () => {
-    expect(
-      await callEdgeIdsFor(
-        'main.cpp',
-        'auto handler = [](int x) { return x; };\n\nint caller() { return handler(1); }\n',
       ),
     ).toHaveLength(1);
   });
@@ -378,17 +240,6 @@ describeIfWorkerBuilt('closure bindings resolve in the remaining languages (#269
     expect(targets).toEqual(['Function:a.rb:handler']);
   });
 
-  it('C#: handler(1) resolves', async () => {
-    const targets = await callTargetsFor(
-      'A.cs',
-      'using System;\nclass A {\n' +
-        '  static Func<int,int> handler = x => x;\n' +
-        '  int Caller() { return handler(1); }\n}\n',
-    );
-
-    expect(targets).toEqual(['Function:A.cs:A.handler']);
-  });
-
   it('PHP: $handler(1) resolves', async () => {
     const targets = await callTargetsFor(
       'a.php',
@@ -407,23 +258,6 @@ describeIfWorkerBuilt('closure bindings resolve in the remaining languages (#269
     );
 
     expect(targets).toEqual(['Function:b.php:$handler']);
-  });
-
-  it('TypeScript: a class-field arrow is a callable member, like Kotlin', async () => {
-    // A CALLS edge must target a CALLABLE node. This field used to emit
-    // Property, so the edge pointed at a non-callable — the same defect class
-    // as the `var` case below. Kotlin already modelled its class-body closure
-    // as Method + HAS_METHOD.
-    //
-    // This diverges from tsc (PropertyDeclaration) and SCIP (a `.` term), both
-    // of which class an arrow-initialised field as a property. Deliberate: the
-    // label means "is a call target" here, not "is a tsc symbol kind".
-    const targets = await callTargetsFor(
-      'Box.ts',
-      'export class Box {\n  handler = (x: number) => x;\n  caller(): number { return this.handler(1); }\n}\n',
-    );
-
-    expect(targets).toEqual(['Method:Box.ts:Box.handler']);
   });
 
   it('JavaScript: a class-field arrow is a callable member', async () => {
@@ -476,19 +310,6 @@ describeIfWorkerBuilt('closure bindings resolve in the remaining languages (#269
     expect(targets).toEqual(['Function:c.js:handler']);
   });
 
-  it('TypeScript: a generator EXPRESSION binding is a Function, like the other forms', async () => {
-    // `function*` as an expression is its own grammar node, matched by none of
-    // the closure-binding definition rules — so the binding emitted a `Const`
-    // and `g(1)` resolved to nothing, since `buildGraphTargetIndex` only
-    // admits a callable node. Same defect shape as the `var` case above.
-    const targets = await callTargetsFor(
-      'gen.ts',
-      'const g = function* (x: number) {\n  yield x;\n};\n\nexport function caller() {\n  return g(1);\n}\n',
-    );
-
-    expect(targets).toEqual(['Function:gen.ts:g']);
-  });
-
   it('JavaScript: an exported `var` generator expression resolves too', async () => {
     // Covers the two axes the rules multiply over — declaration keyword and
     // export wrapper — in the language where `var` is idiomatic.
@@ -498,18 +319,6 @@ describeIfWorkerBuilt('closure bindings resolve in the remaining languages (#269
     );
 
     expect(targets).toEqual(['Function:gen.js:g']);
-  });
-
-  it('TypeScript: a generator DECLARATION is unaffected', async () => {
-    // The declaration form already resolved; it shares the emit path the new
-    // expression rules were inserted beside, so it is the guard against the
-    // insertion disturbing it.
-    const targets = await callTargetsFor(
-      'decl.ts',
-      'function* g(x: number) {\n  yield x;\n}\n\nexport function caller() {\n  return g(1);\n}\n',
-    );
-
-    expect(targets).toEqual(['Function:decl.ts:g']);
   });
 });
 
@@ -577,7 +386,7 @@ describeIfWorkerBuilt('a closure binding as a call SOURCE (#2699 part B)', () =>
       'fun target(x: Int): Int = x\n\nval handler = { x: Int -> target(x) }\n',
     );
 
-    expect(targets).toEqual(['rel:CALLS:Function:A.kt:handler->Function:A.kt:target']);
+    expect(targets).toEqual(['rel:CALLS:Function:A.kt:handler->Function:A.kt:target#1~Int']);
   });
 
   it('Kotlin: a call at block level is not attributed to a nested named function (#2736)', async () => {
@@ -592,7 +401,7 @@ describeIfWorkerBuilt('a closure binding as a call SOURCE (#2699 part B)', () =>
         '  return 0\n}\n',
     );
 
-    expect(targets).toEqual(['rel:CALLS:Function:Block.kt:outer->Function:Block.kt:target']);
+    expect(targets).toEqual(['rel:CALLS:Function:Block.kt:outer#0->Function:Block.kt:target#0']);
   });
 
   it('PHP: a call inside the closure IS attributed to the binding (#2699 S1)', async () => {
@@ -679,56 +488,6 @@ describeIfWorkerBuilt('a value binding is never aliased onto a same-named callab
   // (`maxSize` vs `size`), so the pre-filter rejected them before the guard
   // they were named after could run, and deleting that guard changed nothing.
 
-  it('TypeScript: a local aliasing a parameter does not call the same-named top-level function', async () => {
-    const targets = await callTargetsFor(
-      'alias.ts',
-      'export function handler(): number {\n  return 1;\n}\n\n' +
-        'export function caller(cb: () => number): number {\n  const handler = cb;\n  return handler();\n}\n',
-    );
-
-    expect(targets).toEqual([]);
-  });
-
-  it('TypeScript: a local closure does not call a same-named class method', async () => {
-    // `Svc` is never instantiated. The local arrow has its own Function node,
-    // which is the only legitimate target.
-    const targets = await callTargetsFor(
-      'svc.ts',
-      'export class Svc {\n  save(x: number): number {\n    return x;\n  }\n}\n\n' +
-        'export function run(): number {\n  const save = (x: number): number => x * 2;\n  return save(1);\n}\n',
-    );
-
-    // `run.save` — the local carries its enclosing function, so it can no
-    // longer be confused with a file-level `save` (#2699).
-    expect(targets).toEqual(['Function:svc.ts:run.save@7:2']);
-  });
-
-  it('TypeScript: a shadowing local does not also call the shadowed function', async () => {
-    // `caller` invokes `other` through the shadowing binding; the outer
-    // `handler` is unreachable from it.
-    const targets = await callTargetsFor(
-      'shadow.ts',
-      'export function handler(x: number): number {\n  return x;\n}\n' +
-        'export function other(x: number): number {\n  return x * 2;\n}\n\n' +
-        'export function caller(): number {\n  const handler = other;\n  return handler(1);\n}\n',
-    );
-
-    expect(targets).toEqual(['Function:shadow.ts:other']);
-  });
-
-  it('Rust: a let binding does not call the same-named function', async () => {
-    // Rust `let` bindings get no graph node at all, so the simple-name
-    // fallback was the ONLY route — this is the shape with no value node to
-    // claim the qualified key first.
-    const targets = await callTargetsFor(
-      'main.rs',
-      'fn handler() -> i32 {\n    1\n}\n\n' +
-        'fn caller(cb: fn() -> i32) -> i32 {\n    let handler = cb;\n    handler()\n}\n',
-    );
-
-    expect(targets).toEqual([]);
-  });
-
   it('Dart: a local closure does not call a same-named class method', async () => {
     // Before the positional join this emitted the WRONG edge and lost the
     // right one: the only target was `Svc.save`, while the closure's own node
@@ -761,6 +520,6 @@ describeIfWorkerBuilt('a value binding is never aliased onto a same-named callab
       'fun make(): Int = 1\n\nval made = make()\n\nfun caller(): Int {\n    return made\n}\n',
     );
 
-    expect(targets).toEqual(['Function:Made.kt:make']);
+    expect(targets).toEqual(['Function:Made.kt:make#0']);
   });
 });

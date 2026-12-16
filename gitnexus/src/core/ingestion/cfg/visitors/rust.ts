@@ -91,7 +91,7 @@ import { CfgBuilder } from '../cfg-builder.js';
 import { ControlFlowContext, wireJumpThroughFinalizers } from '../control-flow-context.js';
 import type { TraversalResult } from '../traversal-result.js';
 import type { CfgVisitor, FunctionCfg } from '../types.js';
-import { RustHarvester } from './rust-harvest.js';
+import { RustHarvester, type CallRangeOf } from './rust-harvest.js';
 
 /** Rust node types that own a CFG-bearing function body. */
 const RUST_FUNCTION_TYPES = new Set(['function_item', 'closure_expression']);
@@ -673,7 +673,11 @@ class RustCfgWalk {
 }
 
 /** Build the CFG for one Rust function / closure node, or `undefined`. */
-function buildFunctionCfg(fnNode: SyntaxNode, filePath: string): FunctionCfg | undefined {
+function buildFunctionCfg(
+  fnNode: SyntaxNode,
+  filePath: string,
+  callRangeOf?: CallRangeOf,
+): FunctionCfg | undefined {
   try {
     if (!RUST_FUNCTION_TYPES.has(fnNode.type)) return undefined;
     const startLine = startLineOf(fnNode);
@@ -684,8 +688,9 @@ function buildFunctionCfg(fnNode: SyntaxNode, filePath: string): FunctionCfg | u
     if (!body) return undefined; // trait method signature / no body
 
     const builder = new CfgBuilder(filePath, startLine, endLine, startColumn);
-    const harvest = new RustHarvester(fnNode);
+    const harvest = new RustHarvester(fnNode, callRangeOf);
 
+    const finish = () => harvest.attachCallRanges(builder.finish(harvest.bindingTable()));
     const paramFacts = harvest.paramFacts();
     if (paramFacts) builder.attachFacts(builder.entryIndex, paramFacts);
 
@@ -697,17 +702,17 @@ function buildFunctionCfg(fnNode: SyntaxNode, filePath: string): FunctionCfg | u
       const res = walk.visitStmt(body);
       builder.edge(builder.entryIndex, res ? res.entry : builder.exitIndex, 'seq');
       builder.connect(res ? res.exits : [builder.entryIndex], builder.exitIndex, 'seq');
-      return builder.finish(harvest.bindingTable());
+      return finish();
     }
 
     const res = walk.visitSeq(body.namedChildren.filter(isNotComment));
     if (!res) {
       builder.edge(builder.entryIndex, builder.exitIndex, 'seq'); // empty body
-      return builder.finish(harvest.bindingTable());
+      return finish();
     }
     builder.edge(builder.entryIndex, res.entry, 'seq');
     builder.connect(res.exits, builder.exitIndex, 'seq'); // normal fall-off → EXIT
-    return builder.finish(harvest.bindingTable());
+    return finish();
   } catch (err) {
     // Never throw out of buildFunctionCfg — a malformed AST shape must skip only
     // this one function's CFG, never drop the whole file's language group (R4).
@@ -723,8 +728,11 @@ function isFunction(node: SyntaxNode): boolean {
 }
 
 /** The Rust CFG visitor. */
-export function createRustCfgVisitor(): CfgVisitor<SyntaxNode> {
-  return { buildFunctionCfg, isFunction };
+export function createRustCfgVisitor(callRangeOf?: CallRangeOf): CfgVisitor<SyntaxNode> {
+  return {
+    buildFunctionCfg: (node, file) => buildFunctionCfg(node, file, callRangeOf),
+    isFunction,
+  };
 }
 
 export { RUST_FUNCTION_TYPES };

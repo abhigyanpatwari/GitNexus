@@ -30,7 +30,9 @@ import {
 } from '../../heritage-substitutions.js';
 import {
   EdgeConfidence,
+  declarationSlotsAt,
   makeScopeId,
+  typeBindingTakeoverAt,
   type CallResultAssignmentSite,
   type ParsedFile,
   type GroupedImportKind,
@@ -39,7 +41,9 @@ import {
   type Scope,
   type ScopeId,
   type SymbolDefinition,
+  type TypeBindingTakeover,
   type TypeRef,
+  type Range,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { GraphReferenceIntegrityError } from '../../../graph/relationship-integrity.js';
@@ -97,7 +101,7 @@ import {
   emitReceiverBoundCalls,
   MAX_INTERFACE_DISPATCH_FANOUT,
 } from '../passes/receiver-bound-calls.js';
-import { emitFreeCallFallback } from '../passes/free-call-fallback.js';
+import { emitFreeCallFallback, type PublishedFreeCallSite } from '../passes/free-call-fallback.js';
 import {
   emitPropertyDispatchCalls,
   MAX_PROPERTY_DISPATCH_FANOUT,
@@ -146,28 +150,86 @@ import { isDebugHeapEnabled, logHeapProbe } from '../../utils/heap-probe.js';
 import { parseTruthyEnv } from '../../utils/env.js';
 import { callResultBindingKey, selectedCallKey } from '../passes/provider-call-outcome.js';
 
-function setCallResultBinding(scope: Scope, name: string, returned: TypeRef | undefined): boolean {
-  const bindings = scope.typeBindings as Map<string, TypeRef>;
-  if (returned === undefined) return bindings.delete(name);
-  const binding: TypeRef = {
-    rawName: returned.rawName,
-    ...(returned.declaredSpelling !== undefined
-      ? { declaredSpelling: returned.declaredSpelling }
-      : {}),
-    declaredAtScope: returned.declaredAtScope,
-    ...(returned.lookupPosition !== undefined ? { lookupPosition: returned.lookupPosition } : {}),
-    source: 'assignment-inferred',
-  };
-  const previous = bindings.get(name);
-  if (
+function sameCallResultBinding(previous: TypeRef | undefined, binding: TypeRef): boolean {
+  return (
     previous?.rawName === binding.rawName &&
     previous.declaredSpelling === binding.declaredSpelling &&
     previous.declaredAtScope === binding.declaredAtScope &&
     previous.source === binding.source &&
     previous.lookupPosition?.startLine === binding.lookupPosition?.startLine &&
     previous.lookupPosition?.startCol === binding.lookupPosition?.startCol
-  )
-    return false;
+  );
+}
+
+/**
+ * The assignment declares a name that owns only a span of its scope (#4483):
+ * its result is the fact of that declaration's takeover, never the scope's
+ * fact (a parameter's, say). Returns `undefined` when it is no such declaration.
+ */
+function setTakeoverCallResultBinding(
+  scope: Scope,
+  name: string,
+  callSite: Range,
+  binding: TypeRef | undefined,
+): boolean | undefined {
+  const takeovers = scope.typeBindingTakeovers?.get(name) as TypeBindingTakeover[] | undefined;
+  if (takeovers === undefined) return undefined;
+  const slots = declarationSlotsAt(takeovers, callSite);
+  if (slots === undefined) {
+    // No declaration holds the call. Inside a takeover's span the scope-wide
+    // fact is not what the name means there, so leave it alone rather than
+    // let the result leak to the rest of the scope; outside every span the
+    // scope-wide fact is the one to update.
+    const at = { startLine: callSite.startLine, startCol: callSite.startCol };
+    return typeBindingTakeoverAt(scope, name, at) === undefined ? undefined : false;
+  }
+  // Every span of that declaration takes the result: one confined to a branch
+  // arm also continues after the branch.
+  let changed = false;
+  for (const i of slots) {
+    const takeover = takeovers[i];
+    if (
+      binding === undefined
+        ? takeover.type === undefined
+        : sameCallResultBinding(takeover.type, binding)
+    )
+      continue;
+    takeovers[i] = {
+      from: takeover.from,
+      ...(takeover.until ? { until: takeover.until } : {}),
+      declaration: takeover.declaration,
+      ...(binding ? { type: { ...binding, bindingRange: takeover.declaration } } : {}),
+    };
+    changed = true;
+  }
+  return changed;
+}
+
+function setCallResultBinding(
+  scope: Scope,
+  name: string,
+  returned: TypeRef | undefined,
+  callSite: Range,
+): boolean {
+  const bindings = scope.typeBindings as Map<string, TypeRef>;
+  const binding: TypeRef | undefined =
+    returned === undefined
+      ? undefined
+      : {
+          rawName: returned.rawName,
+          ...(returned.declaredSpelling !== undefined
+            ? { declaredSpelling: returned.declaredSpelling }
+            : {}),
+          declaredAtScope: returned.declaredAtScope,
+          ...(returned.lookupPosition !== undefined
+            ? { lookupPosition: returned.lookupPosition }
+            : {}),
+          source: 'assignment-inferred',
+        };
+  const takeover = setTakeoverCallResultBinding(scope, name, callSite, binding);
+  if (takeover !== undefined) return takeover;
+  if (binding === undefined) return bindings.delete(name);
+  if (sameCallResultBinding(bindings.get(name), binding)) return false;
   bindings.set(name, binding);
   return true;
 }
@@ -190,7 +252,7 @@ function applySelectedCallResultBinding(
     selected == null || returned === undefined || assignment.element === undefined
       ? returned
       : elementType?.(selected, returned, assignment.element, indexes);
-  return setCallResultBinding(scope, assignment.lhs, bound);
+  return setCallResultBinding(scope, assignment.lhs, bound, assignment.callSite);
 }
 
 /**
@@ -314,11 +376,16 @@ export function applyPreciseCallResultBindings(
           continue;
       }
       if (
-        setCallResultBinding(scope, assignment.lhs, {
-          ...returned.type,
-          declaredAtScope: assignment.inScope,
-          lookupPosition: undefined,
-        })
+        setCallResultBinding(
+          scope,
+          assignment.lhs,
+          {
+            ...returned.type,
+            declaredAtScope: assignment.inScope,
+            lookupPosition: undefined,
+          },
+          assignment.callSite,
+        )
       )
         updated++;
     }
@@ -388,6 +455,23 @@ function emitInheritanceEdgeDirect(
     confidence: EdgeConfidence.resolvedInheritance,
     reason: 'scope-resolution: inherits',
   });
+}
+
+function refineImportedReferences(
+  files: ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  provider: ScopeResolver,
+  fileContents: () => ReadonlyMap<string, string>,
+): ScopeResolutionIndexes {
+  const replacements = provider.refineImportedReferences?.(files, scopes, fileContents());
+  if (!replacements?.size) return scopes;
+  const refine = (site: ReferenceSite) => replacements.get(site) ?? site;
+  for (const [index, file] of files.entries()) {
+    if (file.referenceSites.some((site) => replacements.has(site))) {
+      files[index] = { ...file, referenceSites: file.referenceSites.map(refine) };
+    }
+  }
+  return { ...scopes, referenceSites: Object.freeze(scopes.referenceSites.map(refine)) };
 }
 
 /**
@@ -618,6 +702,29 @@ function preEmitInheritanceEdges(
   return handledSites;
 }
 
+function emitStructuralMethodImplementations(
+  graph: KnowledgeGraph,
+  nodeLookup: ReturnType<typeof buildGraphNodeLookup>,
+  matches: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>> | undefined,
+): void {
+  matches?.forEach((contracts, method) => {
+    const sourceId = resolveDefGraphId(method.filePath, method, nodeLookup);
+    if (!sourceId) return;
+    for (const contract of contracts) {
+      const targetId = resolveDefGraphId(contract.filePath, contract, nodeLookup);
+      if (!targetId) continue;
+      graph.addRelationship({
+        id: generateId('METHOD_IMPLEMENTS', `${sourceId}->${targetId}`),
+        sourceId,
+        targetId,
+        type: 'METHOD_IMPLEMENTS',
+        confidence: EdgeConfidence.methodImplementationMatch,
+        reason: '',
+      });
+    }
+  });
+}
+
 /**
  * Emit language-inferred structural interface implementations before MRO and
  * interface dispatch are built. Languages such as Go do not declare
@@ -685,6 +792,8 @@ function emitDetectedInterfaceImplementations(
     }
   }
 
+  emitStructuralMethodImplementations(graph, nodeLookup, detected.methodImplementations);
+
   // The interfaces this provider could not decide. They mint no edges — they
   // exist so a query can report a lower bound instead of a confident zero
   // (#2873); see `undecided-satisfaction.ts`.
@@ -707,6 +816,7 @@ interface RunScopeResolutionInput {
     readonly indexes: ScopeResolutionIndexes;
     readonly referenceBindings: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
   }) => void;
+  readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
   readonly graph: KnowledgeGraph;
   /**
    * Semantic model populated by the legacy `parse` phase. Scope-
@@ -938,6 +1048,13 @@ interface RunScopeResolutionStats {
    */
   readonly callSummaries: readonly CallSummary[];
 }
+
+/** What a reference site is recorded as until a pass binds it. */
+const unresolvedBinding = (): SourceBindingResolution => ({
+  status: 'unresolved',
+  targetDefIds: [],
+  basis: 'unresolved',
+});
 
 /** Leave room for call indexes and PDG rows after the last bulk scope read.
  * The rc.247 reproduction entered emission with over 75% of its 2 GiB heap in use. */
@@ -1218,7 +1335,7 @@ export function runScopeResolution(
     scopeStorePath !== undefined &&
     input.onResolved === undefined &&
     !parseTruthyEnv(process.env.INGESTION_EMIT_SCOPES);
-  const finalized = finalizeScopeModel(parsedFiles, {
+  const extracted = finalizeScopeModel(parsedFiles, {
     spillableScopeTree: forceScopeSpill || allowPressureSpill,
     moduleExports: provider.moduleExports,
     hooks: {
@@ -1283,16 +1400,12 @@ export function runScopeResolution(
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
   });
+  const finalized = refineImportedReferences(parsedFiles, extracted, provider, getFileContents);
   // Import-visible namespaces are bindings: publish them before the first pass
   // that reads one (inheritance resolution below).
   provider.populateImportNamespaces?.(parsedFiles, finalized);
   if (referenceBindings !== undefined) {
-    for (const site of finalized.referenceSites)
-      referenceBindings.set(site, {
-        status: 'unresolved',
-        targetDefIds: [],
-        basis: 'unresolved',
-      });
+    for (const site of finalized.referenceSites) referenceBindings.set(site, unresolvedBinding());
   }
   logHeapProbe('sr-post-finalize', `lang=${provider.language}`);
   // `export *` collisions the shared finalize refused to bind (WS1 C2). Recorded
@@ -1420,8 +1533,9 @@ export function runScopeResolution(
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
   const sourceResolverForFile = input.sourceResolverForFile;
-  const indexes: ScopeResolutionIndexes = {
+  let indexes: ScopeResolutionIndexes = {
     ...finalized,
+    namespaceReceiverPaths: provider.namespaceReceiverPaths,
     // Keep all files available through lexical and import bindings. Name-only
     // guesses see the same file universe as the pass's own language.
     nameFallbackFiles:
@@ -1446,6 +1560,27 @@ export function runScopeResolution(
       treeCache,
       resolutionConfig,
     });
+  }
+
+  const providerFiles = indexes.nameFallbackFiles;
+  const dependentSites = provider.resolveDependentReferences?.(
+    providerFiles ? parsedFiles.filter((file) => providerFiles.has(file.filePath)) : parsedFiles,
+    indexes,
+    workspaceIndex,
+    allFilePaths,
+  );
+  if (dependentSites?.size) {
+    for (const [i, file] of parsedFiles.entries()) {
+      const referenceSites = dependentSites.get(file.filePath);
+      if (!referenceSites) continue;
+      parsedFiles[i] = { ...file, referenceSites };
+      // A site the hook added is no finalized site: record it as every other site
+      // starts, so that a pass which leaves it unbound still leaves a record.
+      if (referenceBindings === undefined) continue;
+      for (const site of referenceSites)
+        if (!referenceBindings.has(site)) referenceBindings.set(site, unresolvedBinding());
+    }
+    indexes = { ...indexes, referenceSites: parsedFiles.flatMap((file) => file.referenceSites) };
   }
 
   const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;
@@ -1620,16 +1755,17 @@ export function runScopeResolution(
   // chain can consume a selected result even without an assignment.
   const receiverCallSite = provider.receiverCallSite;
   const callResultFiles = new Set<string>();
-  if (receiverCallSite !== undefined) {
+  if (receiverCallSite !== undefined || provider.callResultElementType !== undefined) {
     for (const file of parsedFiles) {
       if (
         file.callResultAssignmentSites?.some((site) => !refusedCallResultSites.has(site)) ||
-        file.referenceSites.some(
-          (site) =>
-            site.kind === 'call' &&
-            site.explicitReceiver !== undefined &&
-            receiverCallSite(site, indexes) !== undefined,
-        )
+        (receiverCallSite !== undefined &&
+          file.referenceSites.some(
+            (site) =>
+              site.kind === 'call' &&
+              site.explicitReceiver !== undefined &&
+              receiverCallSite(site, indexes) !== undefined,
+          ))
       ) {
         callResultFiles.add(file.filePath);
       }
@@ -1657,6 +1793,19 @@ export function runScopeResolution(
       }
     }
   }
+  // An argument declaration can acquire a type before a call is rejected.
+  // Only release that declaration, never a binding for the call's return.
+  const onInferredArgument = (key: string, name: string, type: TypeRef): void => {
+    for (const assignment of assignmentsByProducer.get(key) ?? []) {
+      if (assignment.lhs !== name || assignment.element === undefined) continue;
+      const binding = callResultBindingKey(assignment.inScope, name);
+      if (callResultProducers?.get(binding) !== assignment) continue;
+      const scope = indexes.scopeTree.getScope(assignment.inScope);
+      if (!scope) continue;
+      setCallResultBinding(scope, name, type, assignment.callSite);
+      callResultProducers.delete(binding);
+    }
+  };
   const onSelectedCall =
     selectedCalls === undefined
       ? undefined
@@ -1697,6 +1846,12 @@ export function runScopeResolution(
     scopes: indexes,
     providers: registryProviders,
     qualifiedTypeMemberKind: provider.qualifiedTypeMemberKind,
+    typeReferenceBindings: provider.bindTypeReferences?.(
+      parsedFiles,
+      indexes,
+      input.resolutionConfig,
+    ),
+    recordResolutionOutcome,
     isNamespaceMemberVisible:
       memberVisibleToQualifier === undefined
         ? undefined
@@ -1854,6 +2009,7 @@ export function runScopeResolution(
           recordSourceBinding,
           selectedCalls,
           onSelectedCall,
+          onInferredArgument,
           pendingCallReceivers,
           callResultProducers,
           allFilePaths,
@@ -1866,6 +2022,7 @@ export function runScopeResolution(
           isBuiltInName: provider.languageProvider.isBuiltInName,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
           isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
+          resolutionConfig,
           // What each heritage clause instantiated its base with, so the
           // interface-dispatch fan-out can refuse an incompatible instantiation
           // (#2912). Empty under `callableFlowOnly`, which emits no dispatch.
@@ -1915,8 +2072,10 @@ export function runScopeResolution(
         {
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
+          invocationRejection: provider.invocationRejection,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
+          isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
@@ -1945,6 +2104,7 @@ export function runScopeResolution(
           recordResolutionOutcome,
           recordSourceBinding,
           calleeIdSink: calleeIdAccumulator,
+          onFreeCallSite: input.onFreeCallSite,
           skipSites: deferredIndirectSites,
         },
       );
@@ -1985,11 +2145,13 @@ export function runScopeResolution(
         recordResolutionOutcome: selectedCalls === undefined ? undefined : recordResolutionOutcome,
         selectedCalls,
         onSelectedCall,
+        onInferredArgument,
         pendingCallReceivers,
         callResultProducers,
         isBuiltInName: provider.languageProvider.isBuiltInName,
         externalReceiverNames: provider.languageProvider.externalReceiverNames,
         isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
+        resolutionConfig,
         allFilePaths,
         functionLocalValueDefIds,
         heritageTypeArguments,
@@ -2139,7 +2301,8 @@ export function runScopeResolution(
         answeredAfterReceiverPass,
       );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+  const nameFallbackDisabled =
+    (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
   const uniqueNameProperties = callableFlowOnly
     ? {
         emitted: 0,
@@ -2201,6 +2364,12 @@ export function runScopeResolution(
           bindingIdentity: provider.namespaceBindingIdentity,
           skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
+          externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          hasGlobalReceiver: provider.createGlobalReceiverLookup?.(
+            emitParsedFiles,
+            indexes,
+            resolutionConfig,
+          ),
         },
         recordSourceBinding,
         recordHandledPropertyCall,
@@ -2296,6 +2465,7 @@ export function runScopeResolution(
     provider.emitPostResolutionEdges(graph, emitParsedFiles, postHeritageNodeLookup, indexes, {
       fileContents: getFileContents(),
       resolutionConfig,
+      recordResolutionOutcome,
       recordSourceBinding,
     });
   }

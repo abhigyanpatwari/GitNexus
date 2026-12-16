@@ -43,8 +43,10 @@ function patternNames(pattern: SyntaxNode): string[] {
     return name?.type === 'shorthand_field_identifier' ? [name.text] : [];
   }
   const type = pattern.childForFieldName('type');
+  // A match arm's guard is the `condition` field of its `match_pattern`. It reads names, it binds none.
+  const guard = pattern.childForFieldName('condition');
   return pattern.namedChildren.flatMap((child) =>
-    child.id === type?.id ? [] : patternNames(child),
+    child.id === type?.id || child.id === guard?.id ? [] : patternNames(child),
   );
 }
 

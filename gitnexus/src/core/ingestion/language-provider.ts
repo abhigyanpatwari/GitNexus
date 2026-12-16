@@ -57,6 +57,7 @@ import type {
   FetchWrapperFacts,
   FetchWrapperReexport,
 } from './route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from './route-extractors/fetch-url-base.js';
 import type {
   ExtractedDecoratorRoute,
   ExtractedToolDef,
@@ -108,6 +109,10 @@ export interface SpringMessagingFacts {
 }
 
 // ── Shared type aliases ────────────────────────────────────────────────────
+/** The syntax endpoint and, when the final line contains following code, its exact source slice. */
+export type DefinitionEndPosition = SyntaxNode['endPosition'] &
+  Pick<GraphNode['properties'], 'sharedLineSource'>;
+
 /** Tree-sitter query captures: capture name → AST node (or undefined if not captured). */
 export type CaptureMap = Record<string, SyntaxNode | undefined>;
 
@@ -312,6 +317,12 @@ export interface DeclaredSourceDirectory {
   ): readonly (readonly string[])[];
 }
 
+/** Select independent first-pass captures when a provider cannot rescan a file. */
+export interface RouteRetention {
+  route(capture: ExtractedDecoratorRoute): boolean;
+  inheritance(capture: SharedSpringType): SharedSpringType | undefined;
+}
+
 interface LanguageProviderConfig {
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
@@ -335,6 +346,27 @@ interface LanguageProviderConfig {
    */
   readonly incrementalResolutionGroup?: (filePath: string) => string | undefined;
 
+  /**
+   * Whether a repository-relative path names a build configuration file this
+   * provider's import resolution reads (a module manifest, path-alias or
+   * autoload map). Editing one can re-target imports between files that did
+   * not change, so every file of this provider becomes a rewrite candidate
+   * with the same row-digest check as a resolution group. The path is any
+   * scanned file, including deleted ones; decide from the path alone.
+   */
+  readonly isResolutionConfigFile?: (filePath: string) => boolean;
+
+  /**
+   * Repository-relative files this provider's resolution configuration was
+   * built from that {@link isResolutionConfigFile} cannot name from the path
+   * alone, such as a base configuration reached through `extends` under any
+   * file name. Read from the repository as it is now, so it covers what the
+   * resolver would follow on this run, including paths it tried and did not
+   * find. A changed or deleted file in the list counts as a changed
+   * configuration file.
+   */
+  readonly readResolutionConfigFiles?: (repoPath: string) => Promise<readonly string[]>;
+
   /** Entry-point function name patterns specific to this language.
    *  Merged with universal patterns at runtime for process detection scoring.
    *  Default: [] (only universal patterns apply). */
@@ -353,6 +385,8 @@ interface LanguageProviderConfig {
   /** Tree-sitter query strings for definitions, imports, calls, heritage.
    *  Required for tree-sitter languages; empty string for standalone processors. */
   readonly treeSitterQueries: string;
+  /** Extract the terminal name from a nested `@name.declarator` in a definition query. */
+  readonly declaratorName?: (declarator: SyntaxNode) => SyntaxNode | null;
 
   /**
    * Optional source-text transform that runs **before** tree-sitter parses the file.
@@ -393,6 +427,10 @@ interface LanguageProviderConfig {
    * Default: undefined (no preprocessing — `file.content` is parsed verbatim).
    */
   readonly preprocessSource?: (sourceText: string, filePath: string) => string;
+
+  /** Recover a grammar ambiguity from a degraded tree. A replacement must
+   * preserve the original source text and offsets for every reported node. */
+  readonly recoverParseTree?: (tree: Parser.Tree, sourceText: string) => Parser.Tree;
 
   /** Buffer whose coordinates appear in reference-edge identities, when they
    * are not original-file coordinates. The ingestion guard checks bounds in
@@ -572,6 +610,8 @@ interface LanguageProviderConfig {
 
   /** Free functions have distinct graph identities for each callable signature. */
   readonly overloadsFreeFunctions?: boolean;
+  /** Additional receiver qualification that distinguishes member overloads with the same explicit signature. */
+  readonly receiverQualifier?: (declaration: SyntaxNode) => string | undefined;
 
   // ── Template constraint extraction (SFINAE / `requires`) ────────────
   /**
@@ -637,6 +677,9 @@ interface LanguageProviderConfig {
   readonly mroStrategy?: MroStrategy;
   /** Static and instance methods have separate override and implementation contracts. */
   readonly separateStaticAndInstanceMethods?: boolean;
+  /** The structural resolver publishes all method-to-contract edges. An
+   * embedded owner's interfaces need not hold for the embedding type. */
+  readonly providesStructuralMethodImplementations?: boolean;
   /** Compare language-specific override annotations after ordinary type substitution.
    * A nearer CLR/ABI-identical slot can prohibit fallback to a deeper ancestor. */
   readonly overrideSignature?: {
@@ -675,6 +718,12 @@ interface LanguageProviderConfig {
    *  cross the worker boundary and must therefore be structured-clone-safe.
    *  Shared ingestion code treats these properties as opaque. */
   readonly definitionPropertiesExtractor?: DefinitionPropertiesExtractor;
+  /** Extend the stored range when a definition capture anchors only the signature.
+   * The original capture still supplies its identity, start, and metadata. */
+  readonly definitionEndPosition?: (
+    definitionNode: SyntaxNode,
+    nodeLabel: NodeLabel,
+  ) => DefinitionEndPosition | undefined;
   /** Class/type extractor for deriving canonical qualified names for class-like symbols.
    *  Uses the same provider-driven strategy pattern as method/field extraction so
    *  namespace/package/module rules stay language-specific. */
@@ -776,7 +825,17 @@ interface LanguageProviderConfig {
   readonly resolveRouteFacts?: (
     files: readonly { filePath: string; facts: unknown }[],
     context: {
+      readonly graph?: KnowledgeGraph;
       readonly routeHookConfig?: RouteHookConfig;
+      /** Read the source of a fact-bearing file when other files settle its bindings. */
+      readonly readRouteSource?: (filePath: string) => string | undefined;
+      /** Displace that file's first-pass routes, including a result with zero routes. */
+      readonly replaceFileRoutes?: (
+        filePath: string,
+        inheritance?: readonly SharedSpringType[],
+        retainFirstPass?: RouteRetention,
+      ) => void;
+      readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },
   ) => ExtractedDecoratorRoute[];
@@ -820,6 +879,25 @@ interface LanguageProviderConfig {
     parsedFile: ParsedFile,
     lineOffset: number,
   ) => FetchWrapperReexport[];
+
+  /** What the leading `${name}` of a request URL template names, when it may
+   * hold a path: a base read in this file, or an import resolved after parsing. */
+  readonly extractFetchUrlBase?: (
+    url: Parser.SyntaxNode,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => FetchUrlBase | undefined;
+
+  /** Exported URL bases that carry a path, so a call importing one finds it. */
+  readonly extractFetchUrlConstants?: (
+    tree: Parser.Tree,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => FetchUrlConstant[];
+
+  /** Dependencies that can participate in a partially initialized export. An
+   * incomplete inventory leaves that export unresolved. */
+  readonly snapshotDependencies?: (file: ParsedFile) => readonly string[] | undefined;
 
   /** Scope-aware evidence for every callable declaration, including non-wrappers. */
   readonly extractFetchWrapperFacts?: (
@@ -1034,10 +1112,7 @@ interface LanguageProviderConfig {
    * Fold one file's non-literal route-path operand list
    * (`routePathExpr`/`routePathOperands` of an `ExtractedDecoratorRoute`)
    * against the repo-wide, file-path-keyed constant map, or null when it cannot
-   * be fully folded (skip floor — never a phantom path). Languages whose
-   * qualified refs resolve through class imports (`Outer.CONST`,
-   * `com.example.ApiPaths.USERS`) need this hook because the shared fold has no
-   * notion of qualified names; Python's bare-name refs use the shared default.
+   * be fully folded. An empty string represents a successfully folded empty path.
    *
    * Default: undefined (the parse phase falls back to the shared
    * language-agnostic operand fold).
@@ -1070,27 +1145,16 @@ interface LanguageProviderConfig {
    *  Default: undefined (no language-specific filtering). */
   readonly builtInNames?: ReadonlySet<string>;
 
-  // ── Program boundary (receiver-origin classification only) ───────────
+  // ── Program boundary ────────────────────────────────────────────────
   /**
-   * Values, namespaces and types the language's RUNTIME or STANDARD LIBRARY
-   * supplies without the program declaring them — `document`, `process`,
-   * `System`, `Dictionary` — matched against a bare identifier: a dropped
-   * receiver's chain base, or the head of the type a receiver chain ends at.
+   * Values, namespaces and types supplied by the runtime or standard library.
+   * `classifyReceiverOrigin` uses these names to identify external calls.
+   * `emitPropertyDispatchCalls` skips a matching receiver unless a local binding
+   * or a declaration visible in the caller's program can replace it.
    *
-   * Read ONLY by `classifyReceiverOrigin`, which labels a call it could not
-   * resolve `external` (nothing in the program could have been the target)
-   * instead of `unknown`. Kept apart from `builtInNames` on purpose: that set
-   * also filters CALLEE names out of the call graph (`parse-worker.ts`,
-   * `type-env.ts`, the free-call fallback), so `process` there would drop every
-   * call to an in-program function named `process`. Nothing here can change an
-   * edge.
-   *
-   * A name only counts where the program binds nothing by it at the site and
-   * declares no type or value by it, so a local `document` parameter or an
-   * in-program `class System` still wins. The failure is asymmetric — a wrong
-   * entry hides a real resolver gap behind `epistemic: 'exact'`, a missing one
-   * only costs a hedge — so a set should under-include. Default: undefined (no
-   * name is evidence).
+   * Keep this set conservative. A false positive can hide a resolution gap
+   * or a real call. `builtInNames` also filters callee names, so using it
+   * here would suppress dispatch on ordinary user-defined receivers.
    */
   readonly externalReceiverNames?: ReadonlySet<string>;
   /**
@@ -1175,6 +1239,13 @@ interface LanguageProviderConfig {
     sourceMeta?: {
       readonly sourceKind?: 'full-file' | 'pre-extracted-script';
       readonly parseContext?: string;
+      /**
+       * The file text before `preprocessSource` rewrote it, when the rewrite
+       * discards something a provider reads back (it is as long as
+       * `sourceText`, so indices agree). Absent when `sourceText` is already
+       * that text.
+       */
+      readonly originalText?: string;
       /** Explicit language of an embedded script, interpreted by its provider. */
       readonly scriptLanguage?: string;
       /** Row offset from an embedded parse buffer to graph-source positions. */

@@ -43,6 +43,10 @@ argument-label or generic-aware overload completeness.
 spelling. Argument-aware inherited-overload selection and associated/generic type
 handling remain bounded follow-up work.
 
+An index on a type the program declares (SWIFT-06) reads that type's own
+`subscript` instead: `l[0].save()` on `l: Array<User>`, where the module declares
+`class Array<T> { subscript(i: Int) -> Address }`, resolves to `Address.save`.
+
 Sources: [receiver baseline](../../gitnexus/bench/receiver-resolution/BASELINE.md),
 [Swift resolver](../../gitnexus/src/core/ingestion/languages/swift/scope-resolver.ts),
 [override replay tests](../../gitnexus/test/integration/swift-parameterized-override-replay.test.ts).
@@ -52,8 +56,9 @@ Sources: [receiver baseline](../../gitnexus/bench/receiver-resolution/BASELINE.m
 | ID       | Evidence           | Gap or boundary                                                                                                          | Next planning step and acceptance                                                                                                           |
 | -------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | SWIFT-01 | Fixed              | `indexElement` was visible but Swift had no elementTypeOf hook. `swiftElementType` now answers array sugar; the [walker spelling rows](../../gitnexus/test/integration/resolvers/receiver-chain-walker-spellings.test.ts) assert exact `User.save` / `Address.save` owners and keep dictionary and partial `[[User]]` indexes unresolved. Only a single integer-literal operand counts as an element: ranges (inline, grouped or held in a variable) and other operands (`repos[i]`) mint no receiver chain and stay unresolved. | Done. |
-| SWIFT-04 | Measured gap       | `repos[0].save()` on `repos: Array<User>` stays unresolved: parameter capture keeps only `Array`, so no element reaches `elementTypeOf`. | Preserve the written generic spelling for parameters, then answer `Array<T>` in `swiftElementType`. |
+| SWIFT-04 | Fixed | A named array parameter supplies its element after Swift name lookup establishes the standard array in the declaring scope. The resolver checks local and imported declarations, package and file access, and re-exports. Variadics retain their outer array. Optional containers and elements require a valid unwrap at the index or member access. A rebound name, generic parameter, or ambiguous array declaration can leave the call unresolved. | Done. |
 | SWIFT-05 | Fixed              | `holder.users[0].save()` on a `[User]` field stayed unresolved: a property typed with array sugar produced no type binding at all, so the field step had no spelling to hand the index step. The property query now binds `[T]` and `[T]?` annotations (fields and locals) with their written spelling; walker rows assert `User.save`, an `[Address]` decoy, an optional field and a local, and a range on a field stays unresolved. `Array<T>` properties still bind only `Array` (follow-up once SWIFT-04's written spelling lands). | Done. |
+| SWIFT-06 | Fixed (#4461)      | An index on a module-declared type that shares a standard container's name read the element off the spelling. Captures now record each `subscript` one plain operand can select (an instance subscript callable with one unlabeled argument, including defaulted and variadic parameters, in a class, struct, enum, actor or extension body; never a protocol requirement) as a `subscript` method with its concrete element type, an extension subscript is stamped onto the extended type so it counts as an overload, and `indexedTypeName` sends the index step to it whenever `Array` names a type the file can see (same module, or an imported one). Rows in [swift-shadowed-container-subscript.test.ts](../../gitnexus/test/integration/resolvers/swift-shadowed-container-subscript.test.ts). | Generic or aliased results, unknown access or isolation, effectful getters, conditions and ambiguous overloads can leave the call unresolved. The Swift resolver checks integer-literal fit and preference. Each viable result is looked up in its declaration's scope, including for inherited overloads. An extension subscript is stamped onto the unique type its extension can name: in its own module first, otherwise among the modules its file imports and what they `@_exported import` (an extension in a dependent target still counts; a namesake in a module the file does not import is no candidate), with the written header choosing between `extension Bar`, `extension Foo.Bar` and `extension Coll.Array`. A nested declaration under an extension takes its enclosing path from that extension’s header. If multiple visible declarations still match the full name, the extension stays ownerless. Escaped names in extension headers and owner declarations use the same canonical spelling. A one-file or non-importable module counts as potentially visible, since discovery may have missed what imports it. An extension with uncertain import visibility can still prevent the body subscript from answering. |
 | SWIFT-02 | Recorded boundary  | Inherited overload selection is bounded; fixed/variadic positives do not prove argument-label or generic-aware dispatch. | Specify one callable identity rule at a time and retain the current override replay positives and owner-mismatch negatives.                 |
 | SWIFT-03 | Historical reports | The extraction, inheritance and module items below have not all been revalidated.                                        | Reproduce each item on a pinned base before assigning implementation priority. Record both reference resolution and extraction evidence.    |
 
@@ -94,7 +99,7 @@ TypeEnv extraction support alone does not prove reference resolution.
 | Gap                     | Description                                                             | Impact                                |
 | ----------------------- | ----------------------------------------------------------------------- | ------------------------------------- |
 | Enum `case` as callable | `MyEnum.case` calls are member-form, not caught by constructor fallback | Enum-heavy code (Result, State enums) |
-| Subscript declarations  | `subscript(i:) -> T` not captured                                       | Protocol conformance tracking         |
+| Subscript declarations  | Only scope-level `subscript` defs for the index step (SWIFT-06); no graph nodes | Protocol conformance tracking         |
 | Operator overloads      | `static func + (lhs:, rhs:)` not captured                               | Mathematical types                    |
 | `deinit`                | `deinit {}` not captured                                                | Minor — rarely called explicitly      |
 | Macro declarations      | `@macro` / `#macro` (Swift 5.9+) not captured                           | Swift macro ecosystem is growing      |
@@ -126,29 +131,30 @@ TypeEnv extraction support alone does not prove reference resolution.
 
 ### Type Inference
 
-| Gap                                   | Description                                          | Impact                          |
-| ------------------------------------- | ---------------------------------------------------- | ------------------------------- |
-| `switch` / `case` pattern binding     | `case let x as Foo:` not tracked                     | Enum pattern matching           |
-| Tuple destructuring                   | `let (a, b) = fn()` not handled                      | Uncommon pattern                |
-| `@Environment` / `@EnvironmentObject` | SwiftUI dependency injection — no AST representation | Would need heuristic resolution |
-| `@Query` (SwiftData)                  | Property wrapper types not inferrable from AST       | SwiftData-specific              |
-| `#if canImport(...)`                  | Conditional compilation not evaluated                | Cross-platform projects         |
+| Gap                                | Description                                                                                 | Impact                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------------- | ----------------------- |
+| `switch` / `case` pattern binding  | `case let x as Foo:` not tracked                                                            | Enum pattern matching   |
+| Tuple destructuring                | `let (a, b) = fn()` not handled                                                             | Uncommon pattern        |
+| `@Query` without a type annotation | `@Query(FetchDescriptor<T>()) var items` names `T` only in the initializer, so no USES edge | SwiftData-specific      |
+| `@Model` / `@Relationship`         | `@Relationship(deleteRule: .cascade) var entries: [T]` gets no edge from the model to `T`   | SwiftData model graph   |
+| `#if canImport(...)`               | Conditional compilation not evaluated                                                       | Cross-platform projects |
 
 ## ✅ Historical extraction fixes
 
 These entries record earlier fixes. They are not proof that every corresponding
 receiver or cross-file form is covered by the current pipeline.
 
-| Gap                               | Resolution                                                                                               | Commit    |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------- | --------- |
-| Cross-chunk implicit imports      | `addSwiftImplicitImports` now uses `allFileList` instead of chunk-only `files`                           | `956dfd0` |
-| `private(set)` false positive     | Regex excludes `private(set)` / `fileprivate(set)` from unexported check                                 | `0a3cdce` |
-| `if let` / `guard let` binding    | `extractIfGuardBinding` handles optional bindings                                                        | `16b1a63` |
-| `await` / `try` unwrapping        | `unwrapSwiftExpression` strips wrappers before RHS analysis                                              | `16b1a63` |
-| For-loop element type extraction  | `extractForLoopBinding` + `extractSwiftElementTypeFromTypeNode` + type_annotation population in type-env | `956dfd0` |
-| `self` / `super` resolution       | `lookupInEnv` handles `self`/`super` via AST walk                                                        | `16b1a63` |
-| Optional chaining `obj?.method()` | Handled via `optional_chaining_expression`                                                               | `16b1a63` |
-| Initial inheritance capture       | First-specifier capture was added; this does not establish complete protocol-list coverage               | `16b1a63` |
+| Gap                                   | Resolution                                                                                                                                                                                                                                       | Commit    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------- |
+| Cross-chunk implicit imports          | `addSwiftImplicitImports` now uses `allFileList` instead of chunk-only `files`                                                                                                                                                                   | `956dfd0` |
+| `private(set)` false positive         | Regex excludes `private(set)` / `fileprivate(set)` from unexported check                                                                                                                                                                         | `0a3cdce` |
+| `if let` / `guard let` binding        | `extractIfGuardBinding` handles optional bindings                                                                                                                                                                                                | `16b1a63` |
+| `await` / `try` unwrapping            | `unwrapSwiftExpression` strips wrappers before RHS analysis                                                                                                                                                                                      | `16b1a63` |
+| For-loop element type extraction      | `extractForLoopBinding` + `extractSwiftElementTypeFromTypeNode` + type_annotation population in type-env                                                                                                                                         | `956dfd0` |
+| `self` / `super` resolution           | `lookupInEnv` handles `self`/`super` via AST walk                                                                                                                                                                                                | `16b1a63` |
+| Optional chaining `obj?.method()`     | Handled via `optional_chaining_expression`                                                                                                                                                                                                       | `16b1a63` |
+| Initial inheritance capture           | First-specifier capture was added; this does not establish complete protocol-list coverage                                                                                                                                                       | `16b1a63` |
+| SwiftUI / SwiftData property wrappers | Framework `@Environment(T.self)`, annotated object wrappers and array `@Query` refer to the visible model declaration. Resolution preserves owners and generic arguments. Unproven imports, wrapper identity or operands produce a type-reference refusal. | #4561 |
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

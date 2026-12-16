@@ -63,6 +63,7 @@
  * rather than through `tryEmitEdge`, whose target side takes a def.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import type { ImportVisibility, ParsedFile, ReferenceSite, ScopeId } from 'gitnexus-shared';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -537,7 +538,7 @@ export function emitUniqueNamePropertyAccesses(
       // would link a local variable to an unrelated object's key.
       if (site.explicitReceiver === undefined) continue;
       const siteKey = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (skipSites.has(siteKey)) continue;
+      if (skipsReferenceSite(skipSites, siteKey, site)) continue;
 
       const indexedWithName = byName.get(site.name);
       if (indexedWithName === undefined) continue;

@@ -8,6 +8,11 @@ import type {
   MethodVisibility,
 } from '../../method-types.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
+import {
+  isRustSelfParameter,
+  rustSelfParameter,
+  specializedTraitReceiver,
+} from '../../languages/rust/receiver-binding.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -21,6 +26,47 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 function extractRustMethodName(node: SyntaxNode): string | undefined {
   const nameNode = node.childForFieldName('name');
   return nameNode?.text;
+}
+
+const implCollisions = new WeakMap<SyntaxNode['tree'], ReadonlySet<number>>();
+
+/** Separate impl blocks can define the same method for a single receiver.
+ * A per-block overload list cannot see the other declaration in that file. */
+function collidingImplMethods(root: SyntaxNode): ReadonlySet<number> {
+  const first = new Map<string, number>();
+  const collisions = new Set<number>();
+  for (const impl of root.descendantsOfType('impl_item')) {
+    const owner = impl.childForFieldName('type');
+    const body = impl.childForFieldName('body');
+    if (!owner || !body) continue;
+    for (const method of body.namedChildren) {
+      if (method.type !== 'function_item') continue;
+      const name = extractRustMethodName(method);
+      if (!name) continue;
+      const arity = extractRustParameters(method).length;
+      const key = owner.text + '\0' + name + '\0' + arity;
+      const previous = first.get(key);
+      if (previous === undefined) first.set(key, method.id);
+      else {
+        collisions.add(previous);
+        collisions.add(method.id);
+      }
+    }
+  }
+  return collisions;
+}
+
+function rustImplMethodSuffix(node: SyntaxNode, arity: number): string | undefined {
+  if (node.parent?.parent?.type !== 'impl_item') return;
+  let collisions = implCollisions.get(node.tree);
+  if (!collisions) {
+    collisions = collidingImplMethods(node.tree.rootNode);
+    implCollisions.set(node.tree, collisions);
+  }
+  // Impl methods without a distinct nominal owner still need their own ID.
+  if (!collisions.has(node.id) && !specializedTraitReceiver(node.parent.parent)) return;
+  const { row, column } = node.startPosition;
+  return `#${arity}~impl:${row}:${column}`;
 }
 
 /**
@@ -48,8 +94,7 @@ function extractRustParameters(node: SyntaxNode): ParameterInfo[] {
     const param = paramList.namedChild(i);
     if (!param) continue;
 
-    // Skip self_parameter — it is the receiver, not a regular parameter
-    if (param.type === 'self_parameter') continue;
+    if (isRustSelfParameter(param)) continue;
 
     if (param.type === 'parameter') {
       const patternNode = param.childForFieldName('pattern');
@@ -90,11 +135,8 @@ function extractRustVisibility(node: SyntaxNode): MethodVisibility {
  *   - `self: Box<Self>` → "Box<Self>" (explicit self type)
  */
 function extractRustReceiverType(node: SyntaxNode): string | undefined {
-  const paramList = node.childForFieldName('parameters');
-  if (!paramList) return undefined;
-  const first = paramList.namedChild(0);
-  if (!first || first.type !== 'self_parameter') return undefined;
-  return first.text;
+  const receiver = rustSelfParameter(node);
+  return receiver?.childForFieldName('type')?.text ?? receiver?.text;
 }
 
 /**
@@ -160,6 +202,8 @@ export const rustMethodConfig: MethodExtractionConfig = {
   // For `trait Foo`, let the default name-field resolution handle it.
   extractOwnerName(node) {
     if (node.type !== 'impl_item') return undefined;
+    const receiver = specializedTraitReceiver(node);
+    if (receiver) return receiver.text;
     const children = node.children ?? [];
     const forIdx = children.findIndex((c: SyntaxNode) => c.text === 'for');
     if (forIdx !== -1) {
@@ -177,17 +221,13 @@ export const rustMethodConfig: MethodExtractionConfig = {
   },
 
   extractName: extractRustMethodName,
+  extractGraphIdSuffix: rustImplMethodSuffix,
   extractReturnType: extractRustReturnType,
   extractParameters: extractRustParameters,
   extractVisibility: extractRustVisibility,
 
   isStatic(node) {
-    // A Rust method is an "associated function" (static) if it lacks a
-    // self_parameter as first parameter.
-    const paramList = node.childForFieldName('parameters');
-    if (!paramList) return true;
-    const first = paramList.namedChild(0);
-    return !first || first.type !== 'self_parameter';
+    return rustSelfParameter(node) === undefined;
   },
 
   isAbstract(node, ownerNode) {

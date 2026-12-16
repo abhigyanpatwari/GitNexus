@@ -130,9 +130,14 @@
  * survive the worker boundary and the parsed-file cache without a re-parse.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import type { SwiftNamedOptionalIndex } from './optional-index.js';
+import { swiftArrayCallEffects, swiftArrayExtensionMethods } from './array-extension-members.js';
+import type { ParsedFile, Range } from 'gitnexus-shared';
+import { swiftDeclaredAccess } from './declared-access.js';
+import type { SwiftWrapperFacts } from './wrapper-facts.js';
+import { swiftArrayDeclarations, swiftTestableModules } from './array-identity.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 /** What a file declares, by how another file reaches it. Sorted, distinct;
  *  an empty category is omitted. */
@@ -223,8 +228,32 @@ export type SwiftUnknownDeclarations =
  *  not read. */
 export const SWIFT_NAME_FACTS_VERSION = 22;
 
+/** Selection evidence for one plain integer-literal subscript, keyed by its declaration start. */
+export interface SwiftIndexSignature {
+  readonly line: number;
+  readonly column: number;
+  readonly operand?: string;
+  readonly form: 'ordinary' | 'defaulted' | 'variadic';
+  readonly access: 'private' | 'fileprivate' | 'internal' | 'package' | 'public';
+  readonly contextual: boolean;
+  readonly overrides: boolean;
+  /** Resolved in the written extension after its extended type has been identified. */
+  readonly extensionResult?: string;
+}
+
 export interface SwiftCaptureSideChannel {
+  readonly wrappers?: SwiftWrapperFacts;
   readonly kind: 'swift';
+  /** Nominal source coordinates and the access written on each declaration. */
+  readonly indexTypeAccess?: readonly (readonly [number, number, string])[];
+  readonly indexSignatures?: readonly SwiftIndexSignature[];
+  readonly indexTypeParameters?: readonly (readonly [Range, readonly string[]])[];
+  readonly indexAliases?: readonly SwiftAlias[];
+  readonly arrayDeclarations?: ReturnType<typeof swiftArrayDeclarations>;
+  readonly nominalIndices?: readonly SwiftNamedOptionalIndex[];
+  readonly arrayCallEffects?: ReturnType<typeof swiftArrayCallEffects>;
+  readonly arrayExtensionMethods?: ReturnType<typeof swiftArrayExtensionMethods>;
+  readonly testableModules?: readonly string[];
   readonly nameFacts: {
     readonly version: typeof SWIFT_NAME_FACTS_VERSION;
     /** Null when the file holds a form the facts do not model (`unknown`). */
@@ -430,7 +459,7 @@ function assertParsed(node: SyntaxNode): void {
 }
 
 /** A `static` or `class` member declaration. */
-function isStaticMember(decl: SyntaxNode): boolean {
+export function isStaticMember(decl: SyntaxNode): boolean {
   for (const child of decl.children) {
     if (child === null) continue;
     if (child.type === 'static' || child.type === 'class') return true;
@@ -2770,10 +2799,77 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
   }
 }
 
+/** Gather the evidence used by indexed receivers separately from the module's
+ * name facts. Missing arrayDeclarations tells the resolver that this file
+ * could contain a shadow it could not inspect. */
+function collectIndexFacts(
+  root: SyntaxNode,
+  indexSignatures: readonly SwiftIndexSignature[],
+  unknown: SwiftUnknownDeclarations | undefined,
+): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
+  try {
+    if (
+      root.hasError ||
+      unknown === 'unknown-node' ||
+      unknown === 'failure' ||
+      unknown === 'aliases-lost'
+    )
+      return {};
+    const types = root
+      .descendantsOfType(['class_declaration', 'protocol_declaration'])
+      .filter((node) => declarationKind(node) !== 'extension');
+    const indexTypeAccess = types.map(
+      (node) =>
+        [node.startPosition.row + 1, node.startPosition.column, swiftDeclaredAccess(node)] as const,
+    );
+    // Record each generic clause once. Walking every nominal's ancestry is
+    // quadratic in nested types, even when the file has no generic parameters.
+    const indexTypeParameters = root.descendantsOfType('type_parameters').flatMap((clause) => {
+      const declaration = clause.parent;
+      if (!declaration) return [];
+      const names = genericParameters(declaration);
+      names.delete('Self');
+      return names.size ? [[syntheticCapture('', declaration, '').range, [...names]] as const] : [];
+    });
+    // Even a private or local typealias can redirect an extension on a
+    // subscript's owner or the result type visible in its declaration.
+    const indexAliases = root.descendantsOfType('typealias_declaration').flatMap((node) => {
+      const [name, ...right] = node.childrenForFieldName('name');
+      return name === undefined
+        ? []
+        : [{ name: identifierText(name.text), of: sortedNames(aliasedNames(right)) }];
+    });
+    const arrayDeclarations = swiftArrayDeclarations(root);
+    const arrayCallEffects = swiftArrayCallEffects(root);
+    const arrayExtensionMethods = swiftArrayExtensionMethods(root);
+    const testableModules = swiftTestableModules(root);
+    return {
+      ...(indexTypeAccess.length ? { indexTypeAccess } : {}),
+      // An empty list proves that a nominal owner has no generic parameters.
+      // A file with only generic functions still contributes shadowing names.
+      ...(types.length || indexTypeParameters.length ? { indexTypeParameters } : {}),
+      ...(indexAliases.length ? { indexAliases } : {}),
+      ...(indexSignatures.length > 0 ? { indexSignatures } : {}),
+      arrayDeclarations,
+      ...(arrayCallEffects.length ? { arrayCallEffects } : {}),
+      ...(arrayExtensionMethods.length ? { arrayExtensionMethods } : {}),
+      ...(testableModules.length ? { testableModules } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /** Record the name facts of `filePath` from its syntax tree. Gathering never
  *  throws: a failure leaves the declarations unknown or the uses absent, which
  *  keeps every edge the facts would decide. */
-export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
+export function recordSwiftNameFacts(
+  filePath: string,
+  root: SyntaxNode,
+  indexSignatures: readonly SwiftIndexSignature[] = [],
+  wrappers?: SwiftWrapperFacts,
+  nominalIndices: readonly SwiftNamedOptionalIndex[] = [],
+): void {
   let declared: ReturnType<typeof collectDeclarations>;
   let uses: SwiftUsedNames | undefined;
   try {
@@ -2794,6 +2890,10 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     filePath,
     facts: {
       kind: 'swift',
+      // A malformed declaration can hide an Array/Optional shadow from the index scan.
+      ...collectIndexFacts(root, indexSignatures, declared.unknown),
+      ...(nominalIndices.length ? { nominalIndices } : {}),
+      ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,
         declares: declared.declares,

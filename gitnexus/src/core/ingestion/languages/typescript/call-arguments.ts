@@ -24,6 +24,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
+import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import {
   callNullModes,
   type CallNullMode,
@@ -46,7 +47,9 @@ type Argument = Extract<CallableFlowSite, { kind: 'argument' }>;
 const argumentsByCall = new WeakMap<ReferenceSite, Argument[]>();
 const evidenceByCall = new WeakMap<ReferenceSite, (ArgumentEvidence | null)[]>();
 
-function isSpreadArgument(arg: ArgumentEvidence | null): arg is { spread: string | null } {
+function isSpreadArgument(
+  arg: ArgumentEvidence | null,
+): arg is Extract<ArgumentEvidence, { spread: unknown }> {
   return typeof arg === 'object' && arg !== null && 'spread' in arg;
 }
 
@@ -278,20 +281,48 @@ function recordAssignmentUse(
   usesByAssignment.set(assignment, entry);
 }
 
+/** A selected signature can return a different element type from its
+ * implementation. Keep the exact producer only for a complete chain whose
+ * indexes can be checked against the receiver and selected result. */
+function indexOverloadedReceivers(
+  producers: Readonly<Record<string, string>>,
+  calls: ReadonlyMap<string, ReferenceSite>,
+  families: OverloadFamilies,
+): void {
+  for (const [outerKey, innerKey] of Object.entries(producers)) {
+    const outer = calls.get(outerKey);
+    const inner = calls.get(innerKey);
+    if (!outer || !inner?.explicitReceiver || !families.methodOwners.has(inner.name)) continue;
+    const chain = decodeReceiverChain(outer.receiverChain);
+    if (
+      !chain ||
+      chain.truncated ||
+      hasRejectedIndexOperand(chain) ||
+      chain.steps.some((step) => step.kind === 'index' && !step.operand)
+    )
+      continue;
+    receiverCalls.set(outer, inner);
+  }
+}
+
 /** Join worker facts after imports and their local aliases have been bound. */
 export function indexTsCallArguments(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ): void {
+  for (const file of files) indexEnumArguments(file, indexes);
   const families = indexOverloadFamilies(files, indexes);
   if (!families.methodOwners.size && !families.functionNames.size) return;
   for (const file of files) {
-    indexEnumArguments(file, indexes);
-    const argumentFacts = declarationScope(file.captureSideChannel)?.callArguments;
+    const declarations = declarationScope(file.captureSideChannel);
+    const argumentFacts = declarations?.callArguments;
+    const producers = declarations?.indexedInvocations?.producers;
     const assignments = file.callResultAssignmentSites ?? [];
-    if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts) continue;
+    if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts && !producers)
+      continue;
     const calls = indexReferenceCalls(file.referenceSites, families, argumentFacts);
     if (!calls) continue;
+    if (producers) indexOverloadedReceivers(producers, calls, families);
     const usesByScope = assignmentScopes(assignments);
     for (const fact of file.callableFlowSites ?? [])
       recordArgumentUse(fact, calls, families, usesByScope, indexes);
@@ -412,12 +443,22 @@ function byPosition(a: Range, b: Range): number {
   return a.startLine - b.startLine || a.startCol - b.startCol;
 }
 
-/** A tuple with a statically known length and primitive element types. */
-function fixedPrimitiveTuple(spelling?: string): string[] | undefined {
+/** A tuple's length is independent of whether its elements can be ranked. */
+function fixedTupleItems(spelling?: string): string[] | undefined {
   const tuple = spelling?.replace(/^readonly\s+/u, '').trim();
   if (!tuple?.startsWith('[') || !tuple.endsWith(']')) return undefined;
   if (/^\[\s*\]$/u.test(tuple)) return [];
   const items = typeApplicationArguments(tuple);
+  const optionalLabel = /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*\s*\?\s*:/u;
+  if (
+    items?.some((item) => item.startsWith('...') || item.endsWith('?') || optionalLabel.test(item))
+  )
+    return undefined;
+  return items;
+}
+
+function fixedPrimitiveTuple(spelling?: string): string[] | undefined {
+  const items = fixedTupleItems(spelling);
   return items?.every((item) => primitiveTypes.has(item)) ? items : undefined;
 }
 
@@ -718,6 +759,36 @@ function boundCallArguments(
   return { types, evidence: evidenceByCall.get(site), enumArguments };
 }
 
+function spreadBinding(name: string, site: ReferenceSite, indexes: ScopeResolutionIndexes) {
+  const binding = findReceiverTypeBinding(site.inScope, name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  return binding?.declaredSpelling ?? binding?.rawName;
+}
+
+/** Arity needs only the tuple lengths, even when argument types are unavailable. */
+export function expandedSpreadArity(
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  evidence?: readonly (ArgumentEvidence | null)[],
+): number | undefined {
+  if (!evidence?.some(isSpreadArgument)) return;
+  let arity = 0;
+  for (const arg of evidence) {
+    if (!isSpreadArgument(arg)) {
+      arity++;
+      continue;
+    }
+    const length = arg.spread
+      ? fixedTupleItems(spreadBinding(arg.spread, site, indexes))?.length
+      : arg.tupleLength;
+    if (length === undefined) return;
+    arity += length;
+  }
+  return arity;
+}
+
 function expandSpreadArguments(
   call: CallArguments,
   site: ReferenceSite,
@@ -736,11 +807,7 @@ function expandSpreadArguments(
       continue;
     }
     if (!arg.spread) return undefined;
-    const binding = findReceiverTypeBinding(site.inScope, arg.spread, indexes, {
-      purpose: 'value',
-      position: site.atRange,
-    });
-    const items = fixedPrimitiveTuple(binding?.declaredSpelling ?? binding?.rawName);
+    const items = fixedPrimitiveTuple(spreadBinding(arg.spread, site, indexes));
     if (!items) return undefined;
     for (const item of items) {
       types.push(item);

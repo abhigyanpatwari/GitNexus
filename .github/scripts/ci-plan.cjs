@@ -19,14 +19,39 @@ const checks = {
 };
 const lanes = Object.keys(checks);
 const providerIds = providers.map(({ id }) => id).join('|');
+// Native product checks live beside each compiler runner and import shared test helpers.
+// Most fixture paths contain their provider ID. Some older projects use a
+// shorthand or the name of the feature under test instead.
 const conformanceInputs = new RegExp(
-  String.raw`^(src/|tools/compiler-conformance/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
+  String.raw`^(src/|tools/compiler-conformance/|test/helpers/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
 );
+const conformanceFixtureRoots = [
+  'lang-resolution/field-types/',
+  'lang-resolution/nuxt-auto-imports/',
+  'lang-resolution/polyglot-property-isolation/',
+  'lang-resolution/spring-conditional-app/',
+  'lang-resolution/spring-constructor-bean-lookup/',
+  'lang-resolution/vue-basic/',
+  'mini-repo/src/',
+  'nullable-reference-heritage/',
+  'vue-scope/',
+];
+
+function conformanceFixture(file) {
+  if (!file.startsWith('test/fixtures/')) return false;
+  const project = file.slice('test/fixtures/'.length);
+  return (
+    /^(?:cross-file-binding|lang-resolution)\/(?:ts|tsx|rs|py)-/.test(project) ||
+    conformanceFixtureRoots.some((root) => project.startsWith(root))
+  );
+}
 
 function cliLanes(file) {
   const selected = ['quality', 'cli'];
   const install = /^package(?:-lock)?\.json$/.test(file);
-  if (install || conformanceInputs.test(file)) selected.push('conformance');
+  if (install || conformanceInputs.test(file) || conformanceFixture(file)) {
+    selected.push('conformance');
+  }
   if (
     install ||
     /^(vendor\/|scripts\/|src\/core\/tree-sitter|.*(?:parser-loader|grpc-extractor))/.test(file)

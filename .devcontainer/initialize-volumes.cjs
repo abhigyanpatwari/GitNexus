@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { X509Certificate } = require('node:crypto');
 const { execFileSync, spawn } = require('node:child_process');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
@@ -15,6 +16,8 @@ const {
 } = require('./seed-workspace.cjs');
 
 const SNAPSHOT_MARKER = '.devcontainer-snapshot-v1';
+// The disposable Linux helper runs as root. Keep executable scripts in its private home.
+const HELPER_DIR = '/root';
 // Tests replace the Docker CLI with a Node adapter (JSON argv). Windows spawn
 // resolves only .exe/.com files, so a script on PATH cannot stand in for docker.
 const [DOCKER, ...DOCKER_ARGS] = JSON.parse(process.env.GITNEXUS_IMPORT_DOCKER || '["docker"]');
@@ -47,6 +50,49 @@ const IDENTITIES = {
   git: '.config/git',
 };
 
+// The host's NODE_EXTRA_CA_CERTS bundle, kept in the /host snapshot so the CLI
+// installs at container start can trust it (agent-clis.cjs). Only those
+// downloads use it; the image never contains it.
+const HOST_CA_FILE = '.devcontainer-extra-ca.pem';
+const MAX_CA_BYTES = 4 * 1024 ** 2;
+
+// X509Certificate reads one certificate per call. Parse each block so a
+// valid first root cannot hide a malformed certificate later in the bundle.
+function isCertificateBundle(pem) {
+  if (pem.includes(0)) return false;
+  const blocks = pem.toString('latin1').split('-----BEGIN ');
+  if (blocks.length < 2) return false;
+  try {
+    return blocks
+      .slice(1)
+      .every(
+        (block) =>
+          block.startsWith('CERTIFICATE-----') &&
+          new X509Certificate(`-----BEGIN ${block}`).raw.length > 0,
+      );
+  } catch {
+    return false;
+  }
+}
+
+/** Reads the bundle NODE_EXTRA_CA_CERTS names: `{}` when unset, `{ warning }` when unusable. */
+function readHostCa(env = process.env) {
+  const file = env.NODE_EXTRA_CA_CERTS;
+  if (!file) return {};
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return { warning: `${file} is not a regular file` };
+    if (stat.size > MAX_CA_BYTES)
+      return { warning: `${file} is larger than ${MAX_CA_BYTES} bytes` };
+    const pem = fs.readFileSync(file);
+    if (pem.length > MAX_CA_BYTES || !isCertificateBundle(pem))
+      return { warning: `${file} is not a PEM certificate bundle` };
+    return { pem };
+  } catch (error) {
+    return { warning: `${file} cannot be read: ${error.message}` };
+  }
+}
+
 function snapshotState(root) {
   const marker = path.join(root, SNAPSHOT_MARKER);
   return fs.existsSync(marker) && fs.lstatSync(marker).isFile() ? 'ready' : 'stale';
@@ -58,9 +104,11 @@ function finishSnapshot(root, uid, gid, complete) {
   const owner = fs.statSync(root);
   if (complete || owner.uid !== uid || owner.gid !== gid) {
     // Never follow host symlinks, including links whose target exists in the helper.
-    execFileSync('find', [root, '-xdev', '-type', 'd', '-exec', 'chmod', '700', '{}', '+']);
-    execFileSync('find', [root, '-xdev', '-type', 'f', '-exec', 'chmod', 'u+rw,go-rwx', '{}', '+']);
-    execFileSync('find', [root, '-xdev', '-exec', 'chown', '-h', `${uid}:${gid}`, '{}', '+']);
+    const find = (...args) => execFileSync('/usr/bin/find', [root, '-xdev', ...args, '{}', '+']);
+    const chown = process.platform === 'darwin' ? '/usr/sbin/chown' : '/bin/chown';
+    find('-type', 'd', '-exec', '/bin/chmod', '700');
+    find('-type', 'f', '-exec', '/bin/chmod', 'u+rw,go-rwx');
+    find('-exec', chown, '-h', `${uid}:${gid}`);
   }
   if (complete) {
     fs.writeFileSync(
@@ -106,44 +154,53 @@ function paxRecord(key, value) {
   return `${length}${body}`;
 }
 
+function* entryHeaders(name, before) {
+  const directory = before.isDirectory();
+  // Windows reports 0666/0777 modes; normalizeGit restores tracked executable bits.
+  let mode = before.mode & 0o777;
+  if (process.platform === 'win32') mode = directory ? 0o755 : 0o644;
+  const mtime = Math.max(0, Math.floor(before.mtimeMs / 1000));
+  const size = directory ? 0 : before.size;
+  const entry = directory ? `${name}/` : name;
+  const records = [];
+  if (!/^[ -~]{1,100}$/.test(entry)) records.push(paxRecord('path', entry));
+  if (size > MAX_OCTAL_SIZE) records.push(paxRecord('size', String(size)));
+  if (records.length) {
+    const body = Buffer.from(records.join(''));
+    yield tarHeader('PaxHeader', 'x', body.length, 0o644, mtime);
+    yield body;
+    yield tarPadding(body.length);
+  }
+  yield tarHeader(entry, directory ? '5' : '0', size > MAX_OCTAL_SIZE ? 0 : size, mode, mtime);
+}
+
+async function* fileContents(file, before) {
+  const { size } = before;
+  let read = 0;
+  // Reading a small file whole is ~10x faster than opening a stream for it.
+  const chunks =
+    size <= 1 << 20
+      ? [fs.readFileSync(file)]
+      : fs.createReadStream(file, { highWaterMark: 1 << 20 });
+  for await (const chunk of chunks) {
+    read += chunk.length;
+    if (read > size) break;
+    yield chunk;
+  }
+  const after = fs.statSync(file, { throwIfNoEntry: false });
+  if (read !== size || after?.size !== size || after.mtimeMs !== before.mtimeMs)
+    throw new Error(`${file} changed during the import; stop host writers and retry`);
+  yield tarPadding(size);
+}
+
 async function* tarStream(source, names) {
   for (const name of names) {
     const file = path.join(source, name);
     const before = fs.statSync(file, { throwIfNoEntry: false });
-    const directory = before?.isDirectory();
-    if (!directory && !before?.isFile())
+    if (!before?.isDirectory() && !before?.isFile())
       throw new Error(`${file} changed during the import; stop host writers and retry`);
-    // Windows reports 0666/0777 modes; normalizeGit restores tracked executable bits.
-    const mode = process.platform === 'win32' ? (directory ? 0o755 : 0o644) : before.mode & 0o777;
-    const mtime = Math.max(0, Math.floor(before.mtimeMs / 1000));
-    const size = directory ? 0 : before.size;
-    const entry = directory ? `${name}/` : name;
-    const records = [];
-    if (!/^[ -~]{1,100}$/.test(entry)) records.push(paxRecord('path', entry));
-    if (size > MAX_OCTAL_SIZE) records.push(paxRecord('size', String(size)));
-    if (records.length) {
-      const body = Buffer.from(records.join(''));
-      yield tarHeader('PaxHeader', 'x', body.length, 0o644, mtime);
-      yield body;
-      yield tarPadding(body.length);
-    }
-    yield tarHeader(entry, directory ? '5' : '0', size > MAX_OCTAL_SIZE ? 0 : size, mode, mtime);
-    if (directory) continue;
-    let read = 0;
-    // Reading a small file whole is ~10x faster than opening a stream for it.
-    const chunks =
-      size <= 1 << 20
-        ? [fs.readFileSync(file)]
-        : fs.createReadStream(file, { highWaterMark: 1 << 20 });
-    for await (const chunk of chunks) {
-      read += chunk.length;
-      if (read > size) break;
-      yield chunk;
-    }
-    const after = fs.statSync(file, { throwIfNoEntry: false });
-    if (read !== size || after?.size !== size || after.mtimeMs !== before.mtimeMs)
-      throw new Error(`${file} changed during the import; stop host writers and retry`);
-    yield tarPadding(size);
+    yield* entryHeaders(name, before);
+    if (before.isFile()) yield* fileContents(file, before);
   }
   yield Buffer.alloc(1024);
 }
@@ -237,7 +294,7 @@ async function copyArchive(source, entries, destination, exclude = () => false) 
           '-i',
           destination.slice(0, separator),
           'node',
-          '/tmp/seed-workspace.cjs',
+          `${HELPER_DIR}/seed-workspace.cjs`,
           '--restore-links',
           destination.slice(separator + 1),
         ],
@@ -249,6 +306,32 @@ async function copyArchive(source, entries, destination, exclude = () => false) 
     copy.kill();
     finish('failed');
     throw error;
+  }
+}
+
+// Refresh the CA even for a reused snapshot. A missing or invalid bundle must
+// clear any previous copy, and a failed hand-off must not block startup.
+function refreshHostCa(docker, name, uid, gid) {
+  try {
+    const target = `/host/${HOST_CA_FILE}`;
+    docker('exec', name, 'rm', '-f', target);
+    const ca = readHostCa();
+    if (ca.warning)
+      console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${ca.warning}`);
+    if (!ca.pem) return;
+    const staged = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-ca-'));
+    try {
+      // Copy the checked bytes, never the symlink that may have named them.
+      fs.writeFileSync(path.join(staged, HOST_CA_FILE), ca.pem, { mode: 0o600 });
+      docker('cp', path.join(staged, HOST_CA_FILE), `${name}:${target}`);
+    } finally {
+      fs.rmSync(staged, { recursive: true, force: true });
+    }
+    docker('exec', name, 'chown', `${uid}:${gid}`, target);
+    docker('exec', name, 'chmod', '600', target);
+    console.log('[volumes] NODE_EXTRA_CA_CERTS passed to the container for the CLI installs');
+  } catch (error) {
+    console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${error.message}`);
   }
 }
 
@@ -268,8 +351,7 @@ async function initialize(
   const image = fs
     .readFileSync(path.join(__dirname, 'Dockerfile'), 'utf8')
     .match(/^FROM (\S+)$/m)?.[1];
-  if (!image || !image.includes('@sha256:'))
-    throw new Error('A digest-pinned importer image is required');
+  if (!image?.includes('@sha256:')) throw new Error('A digest-pinned importer image is required');
   const snapshots = [
     { volume: `gitnexus-host-snapshot-${id}`, target: '/host', source: home, entries: HOST_PATHS },
     ...Object.entries(IDENTITIES).map(([name, dir]) => ({
@@ -309,8 +391,9 @@ async function initialize(
     created = true;
     await runWithProgress('Starting import helper', ['start', name]);
     for (const file of ['initialize-volumes.cjs', 'seed-workspace.cjs'])
-      docker('cp', path.join(__dirname, file), `${name}:/tmp/${file}`);
-    const run = (script, ...args) => docker('exec', name, 'node', `/tmp/${script}`, ...args);
+      docker('cp', path.join(__dirname, file), `${name}:${HELPER_DIR}/${file}`);
+    const run = (script, ...args) =>
+      docker('exec', name, 'node', `${HELPER_DIR}/${script}`, ...args);
     const clear = (target) =>
       docker('exec', name, 'find', target, '-xdev', '-mindepth', '1', '-delete');
     // Stages and snapshot retakes are best-effort: initializeCommand also runs
@@ -350,7 +433,7 @@ async function initialize(
     const realign = process.platform === 'linux' && process.getuid() !== 0;
     const uid = String(realign ? process.getuid() : 1000);
     const gid = String(realign ? process.getgid() : 1000);
-    for (const snapshot of snapshots) {
+    const refreshSnapshot = async (snapshot) => {
       // Snapshots are read-only host copies, so replacing one is always safe.
       // Refresh partial ones, and all of them until the workspace is committed.
       const fresh =
@@ -376,19 +459,26 @@ async function initialize(
             (relative) => relative === SNAPSHOT_MARKER,
           );
         }));
-      if (fresh && !copied) continue; // Never mark a cleared snapshot complete.
+      if (fresh && !copied) return; // Never mark a cleared snapshot complete.
       await runWithProgress(`Finalizing ${snapshot.target}`, [
         'exec',
         name,
         'node',
-        '/tmp/initialize-volumes.cjs',
+        `${HELPER_DIR}/initialize-volumes.cjs`,
         '--snapshot-finish',
         snapshot.target,
         uid,
         gid,
         fresh ? 'fresh' : 'kept',
       ]);
-    }
+    };
+    // Stream one archive at a time. On failure no other copy may still be using
+    // the disposable helper when the finally block removes it.
+    await snapshots.reduce(
+      (ready, snapshot) => ready.then(() => refreshSnapshot(snapshot)),
+      Promise.resolve(),
+    );
+    refreshHostCa(docker, name, uid, gid);
     console.log('[volumes] Linux volumes ready. Host files are not synchronized.');
   } finally {
     // Only the disposable helper is removed, never any volume or host file.
@@ -401,6 +491,8 @@ module.exports = {
   tarStream,
   startProgress,
   snapshotState,
+  readHostCa,
+  HOST_CA_FILE,
   HOST_PATHS,
 };
 if (require.main === module) {

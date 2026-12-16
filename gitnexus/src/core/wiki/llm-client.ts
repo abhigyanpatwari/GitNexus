@@ -556,6 +556,8 @@ export async function callLLM(
     return readAnthropicMessage(json as AnthropicMessage | null, config.maxTokens);
   }
   const choice = json.choices?.[0];
+  const providerError = chatCompletionsError(json);
+  if (providerError) throw new Error(`LLM API error: ${providerError}`);
   if (choice?.finish_reason === 'length') {
     throw truncatedResponseError(config.maxTokens, chatCompletionsStream.truncationReason);
   }
@@ -769,7 +771,30 @@ interface StreamProtocol {
 /** OpenAI-compatible chat completions chunks. */
 /** The fields of a chat completions stream chunk the wiki reads. */
 interface ChatCompletionsChunk {
-  choices?: Array<{ finish_reason?: string | null; delta?: { content?: string | null } }>;
+  error?: ChatCompletionsError | string | null;
+  choices?: Array<{
+    finish_reason?: string | null;
+    delta?: { content?: string | null };
+    error?: ChatCompletionsError | string | null;
+  }>;
+}
+
+interface ChatCompletionsError {
+  code?: string | number | null;
+  message?: string;
+}
+
+/**
+ * The error in a chat completions payload, if any. A provider that fails after
+ * a 200 was sent can only report it here. OpenRouter puts it on the payload or
+ * on the choice, next to the partial answer.
+ */
+function chatCompletionsError(payload: ChatCompletionsChunk | null): string | undefined {
+  const choice = payload?.choices?.[0];
+  const error = payload?.error || choice?.error;
+  if (!error && choice?.finish_reason !== 'error') return undefined;
+  if (typeof error === 'string') return `error: ${error}`;
+  return `${error?.code ?? 'error'}: ${error?.message ?? 'no message'}`;
 }
 
 /** The fields of an Anthropic stream event the wiki reads. */
@@ -781,7 +806,10 @@ interface AnthropicStreamPayload {
 
 const chatCompletionsStream: StreamProtocol = {
   readEvent: (payload) => {
-    const choice = (payload as ChatCompletionsChunk | null)?.choices?.[0];
+    const chunk = payload as ChatCompletionsChunk | null;
+    const providerError = chatCompletionsError(chunk);
+    if (providerError) throw new Error(`LLM API error mid-stream: ${providerError}`);
+    const choice = chunk?.choices?.[0];
     // A content-filtered chunk's delta is dropped.
     if (choice?.finish_reason === 'content_filter') return { stop: 'content_filter' };
     const text = choice?.delta?.content;
@@ -823,6 +851,62 @@ const anthropicStream: StreamProtocol = {
   completionEvent: 'message_stop',
 };
 
+function parseSSEData(data: string): unknown {
+  try {
+    return JSON.parse(data);
+  } catch {
+    return undefined;
+  }
+}
+
+function flushSSEData(fragments: string[]): unknown[] {
+  if (fragments.length === 0) return [];
+  const fields = fragments.splice(0);
+  const event = parseSSEData(fields.join('\n'));
+  if (event !== undefined) return [event];
+  // A malformed field must not hide a later complete record from a provider
+  // that omits the blank separator between its records.
+  return fields.map(parseSSEData).filter((value) => value !== undefined);
+}
+
+function readSSEDataLine(line: string, fragments: string[]): unknown[] {
+  const trimmed = line.trim();
+  if (!trimmed) return flushSSEData(fragments);
+  if (!trimmed.startsWith('data:')) return [];
+  const data = trimmed.slice(5).trimStart();
+  if (data === '[DONE]') return [];
+  // Most events are complete on a single line. Deliver them immediately.
+  if (fragments.length === 0) {
+    const event = parseSSEData(data);
+    if (event !== undefined) return [event];
+  }
+  fragments.push(data);
+  return [];
+}
+
+async function* readSSEPayloads(body: ReadableStream<Uint8Array>): AsyncGenerator<unknown> {
+  const decoder = new TextDecoder();
+  const fragments: string[] = [];
+  let buffer = '';
+  let previousEndedWithCR = false;
+  try {
+    for await (const bytes of body.values({ preventCancel: true })) {
+      const chunk = decoder.decode(bytes, { stream: true });
+      if (!chunk) continue;
+      // A CRLF can straddle two network reads. Treat it as one line ending.
+      const text = previousEndedWithCR && chunk.startsWith('\n') ? chunk.slice(1) : chunk;
+      previousEndedWithCR = chunk.endsWith('\r');
+      const lines = (buffer + text).split(/\r\n|[\r\n]/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) yield* readSSEDataLine(line, fragments);
+    }
+    yield* flushSSEData(fragments);
+  } finally {
+    // A provider can reject cancellation after its terminal event has already arrived.
+    await body.cancel().catch(() => {});
+  }
+}
+
 /**
  * Read an SSE stream, letting the provider's protocol say what each `data:`
  * payload contributes.
@@ -833,75 +917,38 @@ async function readSSEStream(
   maxTokens: number,
   protocol: StreamProtocol,
 ): Promise<LLMResponse> {
-  const decoder = new TextDecoder();
-  const reader = body.getReader();
   let content = '';
-  let buffer = '';
-  let contentFilterTriggered = false;
-  let lengthLimitReached = false;
-  let refused = false;
-  let contextWindowExceeded = false;
+  const stops = new Set<StreamEvent['stop']>();
   let complete = false;
 
-  try {
-    stream: while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const data = trimmed.slice(5).trimStart();
-        if (data === '[DONE]') continue;
-
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          // Skip malformed SSE chunks
-          continue;
-        }
-
-        const event = protocol.readEvent(parsed);
-        if (event?.stop === 'content_filter') contentFilterTriggered = true;
-        if (event?.stop === 'length') lengthLimitReached = true;
-        if (event?.stop === 'refusal') refused = true;
-        if (event?.stop === 'context_window') contextWindowExceeded = true;
-        if (event?.text) {
-          content += event.text;
-          onChunk(content.length);
-        }
-        if (event?.complete) {
-          complete = true;
-          break stream;
-        }
-      }
+  for await (const payload of readSSEPayloads(body)) {
+    const event = protocol.readEvent(payload);
+    if (event?.stop) stops.add(event.stop);
+    if (event?.text) {
+      content += event.text;
+      onChunk(content.length);
     }
-  } finally {
-    // Release the HTTP response on protocol errors and terminal events, too.
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    if (event?.complete) {
+      complete = true;
+      break;
+    }
   }
 
-  if (contentFilterTriggered) {
+  if (stops.has('content_filter')) {
     throw new Error(
       'content filter triggered mid-stream. The generated content was blocked by content policy. Adjust your prompt and retry.',
     );
   }
 
-  if (refused) {
+  if (stops.has('refusal')) {
     throw anthropicRefusalError();
   }
 
-  if (lengthLimitReached) {
+  if (stops.has('length')) {
     throw truncatedResponseError(maxTokens, protocol.truncationReason);
   }
 
-  if (contextWindowExceeded) {
+  if (stops.has('context_window')) {
     throw anthropicContextWindowError();
   }
 

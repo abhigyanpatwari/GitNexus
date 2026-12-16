@@ -645,7 +645,7 @@ function dartCallableCallee(selector: SyntaxNode, links: DartTreeLinks): SyntaxN
  * Top-level `function_signature` (parent `program`) and abstract `declaration`
  * nodes are unaffected.
  */
-function findFunctionBody(declNode: SyntaxNode): SyntaxNode | null {
+export function findFunctionBody(declNode: SyntaxNode): SyntaxNode | null {
   // A closure literal carries its body as a CHILD (function_expression_body),
   // unlike a Dart declaration whose body is the next named SIBLING. Without
   // this branch the caller synthesizes no @scope.function for a closure at all,

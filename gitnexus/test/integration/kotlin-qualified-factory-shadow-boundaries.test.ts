@@ -26,6 +26,10 @@ const cases: Record<string, string> = {
   'implicit.kt': `fun probeImplicit() { listOf(Shadow()).forEach { val x = it.make(); x.m(); it.make().m() } }`,
   'catch.kt': `fun probeCatch() { try { throw ShadowError() } catch (kqfmod: ShadowError) { ${body} } }`,
   'loop.kt': `fun probeLoop(items: List<Shadow>) { for (kqfmod in items) { ${body} } }`,
+  // A typed loop variable owns its name only inside the body (#4483); the
+  // head is still that value there.
+  'annotatedloop.kt': `fun probeAnnotatedLoop(items: List<Shadow>) { for (kqfmod: Shadow in items) { ${body} } }`,
+  'nestedloop.kt': `fun probeNestedLoop(flag: Boolean, items: List<Shadow>) { if (flag) { for (kqfmod in items) { ${body} } } }`,
   'member.kt': `class Host(val kqfmod: Shadow) { fun probeMember() { ${body} } }`,
   'companion.kt': `class Host { companion object { val kqfmod = Shadow() }; fun probeCompanion() { ${body} } }`,
   'alias.kt': `import parents.kqfObject as kqfmod\nfun probeAlias() { ${body} }`,
@@ -51,6 +55,10 @@ beforeAll(async () => {
     'star-property.kt': 'package shadowed\nimport parents.Shadow\nval kqfmod = Shadow()',
     'unrelated.kt':
       'package p.unrelated\nfun unrelated() { val kqfmod = 1 }\nfun unrelatedBound() { val x = kqfmod.make(); x.m() }\nfun unrelatedInline() { kqfmod.make().m() }',
+    // A loop variable owns its name only inside the body (#4483): a package
+    // call before or after the loop in the same scope still names the package.
+    'loop-span.kt':
+      'package p.loopspan\nimport parents.Shadow\nfun afterLoopBound(items: List<Shadow>) { for (kqfmod in items) { val y = kqfmod.make(); y.m() }; val x = kqfmod.make(); x.m() }\nfun afterLoopInline(items: List<Shadow>) { for (kqfmod in items) { kqfmod.make().m() }; kqfmod.make().m() }\nfun afterAnnotatedLoopBound(items: List<Shadow>) { for (kqfmod: Shadow in items) { val y = kqfmod.make(); y.m() }; val x = kqfmod.make(); x.m() }\nfun beforeLoopBound(items: List<Shadow>) { val x = kqfmod.make(); x.m(); for (kqfmod in items) { val y = kqfmod.make(); y.m() } }',
   };
   for (const [file, source] of Object.entries(cases)) {
     files[file] =
@@ -72,6 +80,32 @@ it.each(['unrelatedBound', 'unrelatedInline'])(
     expect(calls[0]?.rel.targetId).toBe('Method:factory.kt:Product.m#0');
   },
 );
+const product = 'Method:factory.kt:Product.m#0';
+const other = 'Method:parents.kt:Other.m#0';
+// Each CALLS edge id ends with its call site `:line:col:line:col`; ordering by
+// that site ties each target to the loop-body call or the call outside it.
+const callSite = (id: string, targetId: string): [number, number] => {
+  const [line, col] = id
+    .slice(id.lastIndexOf(targetId) + targetId.length + 1)
+    .split(':')
+    .map(Number);
+  // A parse miss must fail loudly; a NaN site would leave edge order to chance.
+  if (!Number.isInteger(line) || !Number.isInteger(col)) throw new Error(`no call site in ${id}`);
+  return [line, col];
+};
+it.each([
+  ['afterLoopBound', [other, product]],
+  ['afterLoopInline', [other, product]],
+  ['afterAnnotatedLoopBound', [other, product]],
+  ['beforeLoopBound', [product, other]],
+])('uses the package factory outside the loop variable span in %s', (caller, expected) => {
+  const targets = getRelationships(result, 'CALLS')
+    .filter((edge) => edge.source === caller && edge.target === 'm')
+    .map((edge) => ({ id: edge.rel.targetId, site: callSite(edge.rel.id, edge.rel.targetId) }))
+    .sort((a, b) => a.site[0] - b.site[0] || a.site[1] - b.site[1])
+    .map((call) => call.id);
+  expect(targets).toEqual(expected);
+});
 it.each(Object.keys(cases))('never uses a package factory for a shadowed head in %s', (file) => {
   const calls = getRelationships(result, 'CALLS').filter(
     (edge) => edge.rel.sourceId.includes(`:${file}:`) && edge.rel.targetId.includes('Product.m'),

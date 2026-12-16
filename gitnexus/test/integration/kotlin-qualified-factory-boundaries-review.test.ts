@@ -73,7 +73,7 @@ describe('Kotlin package heads under incomplete inheritance', () => {
     ]);
   });
   it('retains the package call outside a class', () => {
-    expect(memberTargets(result, 'Function:plain.kt:plain')).toEqual([
+    expect(memberTargets(result, 'Function:plain.kt:plain#0')).toEqual([
       'Method:factory.kt:Product.m#0',
     ]);
   });
@@ -93,7 +93,7 @@ it.each(['a', 'b'])(
     });
     try {
       const result = await runPipelineFromRepo(root, () => {}, {});
-      for (const method of ['inlineCall', 'boundCall']) {
+      for (const method of ['inlineCall#0', 'boundCall#0']) {
         expect(
           memberTargets(result, 'Function:' + producer + '/src/main/kotlin/app/App.kt:' + method),
         ).toEqual([]);
@@ -125,7 +125,7 @@ it.each(['unique', 'declaration-local'])(
     const root = await writeProject(sources);
     try {
       const result = await runPipelineFromRepo(root, () => {}, {});
-      for (const method of ['inlineCall', 'boundCall']) {
+      for (const method of ['inlineCall#0', 'boundCall#0']) {
         expect(memberTargets(result, 'Function:b/src/main/kotlin/app/App.kt:' + method)).toEqual([
           'Method:b/src/main/kotlin/model/Product.kt:Product.m#0',
         ]);

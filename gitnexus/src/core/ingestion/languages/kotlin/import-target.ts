@@ -5,6 +5,7 @@
  */
 
 import type { ParsedFile, ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import {
@@ -24,6 +25,39 @@ const getKotlinPackageIndex = perFileSet(
   (parsedFiles: readonly ParsedFile[]): KotlinPackageIndex =>
     buildKotlinPackageIndex(parsedFiles, getKotlinPackageFact),
 );
+
+const kotlinModuleBindings = perFileSet(
+  (files: readonly ParsedFile[]) =>
+    new Map(
+      files.map((file) => [
+        file.filePath,
+        file.scopes.find((scope) => scope.id === file.moduleScope)?.bindings,
+      ]),
+    ),
+);
+
+/** A named or aliased import brings every visible overload into scope together. */
+export const kotlinImportedOverloads: NonNullable<ScopeResolver['namedItems']> = (
+  source,
+  targetFile,
+  _from,
+  workspace,
+) => {
+  if (source.kind !== 'named' && source.kind !== 'alias') return undefined;
+  // An import from an object or class may share a name with a top-level function.
+  const fact = getKotlinPackageFact(targetFile);
+  const qualifier = source.targetRaw.split('.').slice(0, -1).join('.');
+  if (fact?.status !== 'known' || fact.packageName !== qualifier) return undefined;
+  const refs = kotlinModuleBindings(workspace.parsedFiles)
+    .get(targetFile)
+    ?.get(source.importedName);
+  if (!refs || refs.length < 2) return undefined;
+  const functions = refs.filter(
+    ({ origin, def }) =>
+      origin === 'local' && def.filePath === targetFile && def.type === 'Function',
+  );
+  return functions.length > 1 ? functions.map(({ def }) => def) : undefined;
+};
 
 export function resolveKotlinImportTarget(
   parsedImport: ParsedImport,

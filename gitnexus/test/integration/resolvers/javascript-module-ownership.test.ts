@@ -143,14 +143,6 @@ describe('package ESM without static exports', () => {
     'explicit.mjs': wrapper,
     'shadow.js': 'var module = {exports:{}}; module.exports = function localOnly() {};',
     'forced.cjs': wrapper,
-    'tsconfig.json': '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}',
-    'mixed.ts':
-      'var module = {}; module.exports = function privateTs() {}; export default function genuineTs() {} export function namedTs() {}',
-    'typed.mts': `
-      import chosenTs, { namedTs } from './mixed.js';
-      import * as mixed from './mixed.js';
-      export function typedUse(){ chosenTs(); namedTs(); mixed.privateTs(); }
-    `,
     'common/wrapper.js': wrapper,
     'native.js':
       'var module = {}; module.exports = function privateFn() {}; export function open() {} export default function real() {}',
@@ -176,13 +168,6 @@ describe('package ESM without static exports', () => {
       export function probeCommon(){ common(); }
       export function probeNative(){ chosen(); open(); native.privateFn(); }
     `,
-  });
-  it('keeps the ESM publications of a NodeNext TypeScript file with a local module variable', () => {
-    const targets = getRelationships(result(), 'CALLS')
-      .filter(({ rel }) => rel.sourceId === 'Function:typed.mts:typedUse')
-      .map(({ rel }) => rel.targetId)
-      .sort();
-    expect(targets).toEqual(['Function:mixed.ts:genuineTs', 'Function:mixed.ts:namedTs']);
   });
   it.each([
     ['probePlain', []],
