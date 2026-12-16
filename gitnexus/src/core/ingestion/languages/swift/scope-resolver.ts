@@ -117,6 +117,7 @@ import {
   indexSwiftOverloadLabels,
   swiftArgumentLabels,
   swiftLabelsMatch,
+  swiftParameterLabels,
 } from './overload-labels.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
@@ -745,7 +746,12 @@ function resolveSwiftExtensionCall(
     if (matches.matchingReceiver.length > 0) levels.push(matches.matchingReceiver);
   }
   if (levels.length > 0) {
-    return resolveAcrossSwiftLevels(site, levels, inExtension || rejectedLabels.length > 0);
+    return resolveAcrossSwiftLevels(
+      site,
+      indexes,
+      levels,
+      inExtension || rejectedLabels.length > 0,
+    );
   }
   const rejected = [...rejectedLabels, ...rejectedVisibility];
   if (rejected.length === 0 || (!inExtension && rejectedLabels.length === 0)) return undefined;
@@ -764,9 +770,9 @@ function resolveSwiftExtensionCall(
 /**
  * Narrow the applicable candidates of every level, nearest type first, as
  * one overload set, the way Swift does. An inherited method with the same
- * parameter types as a nearer one is overridden by it and leaves the set, so
- * `pick(1)` stays on the override. An inherited overload with other
- * parameter types competes: `choose("x")` with `Child.choose(_: Any)` and
+ * argument labels and parameter types as a nearer one is overridden by it and
+ * leaves the set, so `pick(1)` stays on the override. An inherited overload
+ * with another signature competes: `choose("x")` with `Child.choose(_: Any)` and
  * `Base.choose(_: String)` is ambiguous while the call's argument types are
  * unknown, instead of resolving to the nearer `Any` overload.
  *
@@ -775,6 +781,7 @@ function resolveSwiftExtensionCall(
  */
 function resolveAcrossSwiftLevels(
   site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
   levels: readonly (readonly SymbolDefinition[])[],
   answersNearest: boolean,
 ): ReceiverMemberResolution | undefined {
@@ -782,7 +789,7 @@ function resolveAcrossSwiftLevels(
   const overloadSet = [...nearest];
   for (const level of levels.slice(1)) {
     for (const def of level) {
-      if (!overloadSet.some((nearer) => sameSwiftParameterTypes(nearer, def))) {
+      if (!overloadSet.some((nearer) => sameSwiftParameterTypes(indexes, nearer, def))) {
         overloadSet.push(def);
       }
     }
@@ -799,15 +806,33 @@ function resolveAcrossSwiftLevels(
 }
 
 /**
- * An inherited method is overridden only when every parameter type is known
- * and equal. A method without parameters has no `parameterTypes`, and an
- * unknown type is an empty slot (see `computeSwiftArityMetadata`), which never
- * proves an override, so such an inherited overload keeps competing.
+ * An inherited method is overridden only when its external argument labels
+ * and every parameter type are known and equal: `step(child: Int)` does not
+ * override `step(base: Int)`. A method without parameters has neither
+ * `parameterTypes` nor recorded labels, so two of them match. An unknown type
+ * is an empty slot (see `computeSwiftArityMetadata`), and missing labels on a
+ * method with parameters are unknown too; neither proves an override, so such
+ * an inherited overload keeps competing.
  */
-function sameSwiftParameterTypes(a: SymbolDefinition, b: SymbolDefinition): boolean {
+function sameSwiftParameterTypes(
+  indexes: ScopeResolutionIndexes,
+  a: SymbolDefinition,
+  b: SymbolDefinition,
+): boolean {
   const left = a.parameterTypes ?? [];
   const right = b.parameterTypes ?? [];
-  return left.length === right.length && left.every((type, i) => type !== '' && type === right[i]);
+  if (left.length !== right.length || !left.every((type, i) => type !== '' && type === right[i])) {
+    return false;
+  }
+  if (left.length === 0) return true;
+  const leftLabels = swiftParameterLabels(indexes, a);
+  const rightLabels = swiftParameterLabels(indexes, b);
+  return (
+    leftLabels !== undefined &&
+    rightLabels !== undefined &&
+    leftLabels.length === rightLabels.length &&
+    leftLabels.every((label, i) => label === rightLabels[i])
+  );
 }
 
 function uniqueOwnerForExtensionPrefix(

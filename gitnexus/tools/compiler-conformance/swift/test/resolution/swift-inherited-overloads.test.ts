@@ -68,12 +68,20 @@ describe.skipIf(!swiftAvailable)(
     });
 
     // swiftc resolves reset() to Picker.reset(); a parameterless inherited
-    // method is not hidden by a nearer overload whose only parameter is defaulted.
+    // method is not hidden by a nearer overload whose only parameter is
+    // defaulted. Without overload ranking for defaults, the call keeps both.
     it('does not let a defaulted nearer overload hide a parameterless inherited one', () => {
-      const targets = getRelationships(result(), 'CALLS')
-        .filter((edge) => edge.source === 'parameterless')
-        .map((edge) => edge.rel.targetId);
-      expect(targets.some((id) => id.includes('Chooser.reset'))).toBe(false);
+      expect(callTargetsFrom('parameterless')).toEqual([]);
+      const resetOutcomes = getResolutionOutcomes(result()).filter(
+        (outcome) => outcome.name === 'reset' && outcome.filePath === 'Callers.swift',
+      );
+      expect(resetOutcomes).toHaveLength(1);
+      const [outcome] = resetOutcomes;
+      expect(outcome?.kind).toBe('suppressed');
+      const candidateIds = outcome?.kind === 'suppressed' ? outcome.candidateIds : [];
+      // Picker.reset() is declared on line 4 of Types.swift, Chooser.reset(_:) on line 9.
+      expect(candidateIds.some((id) => id.startsWith('def:Types.swift#4:'))).toBe(true);
+      expect(candidateIds.some((id) => id.startsWith('def:Types.swift#9:'))).toBe(true);
     });
 
     it('keeps an override as the target of a call with its base method signature', () => {
