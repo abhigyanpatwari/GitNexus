@@ -32,6 +32,7 @@ import { luaExportChecker } from '../export-detection.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { luaCallConfig } from '../call-extractors/configs/lua.js';
 import { createLuaCfgVisitor } from '../cfg/visitors/lua.js';
+import { luaRenameProvider } from './lua/rename.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 import { collectLuaCaptureSideChannel } from './lua/capture-side-channel.js';
 import { emitLuaScopeCaptures, interpretLuaImport } from './lua/index.js';
@@ -87,6 +88,7 @@ export const luaProvider = defineLanguage({
   callExtractor: createCallExtractor(luaCallConfig),
   // Control-flow-only CFG (no def/use harvest) for `--pdg`; see cfg/visitors/lua.ts.
   cfgVisitor: createLuaCfgVisitor(),
+  rename: luaRenameProvider,
   emitScopeCaptures: emitLuaScopeCaptures,
   collectCaptureSideChannel: (filePath) => assertCloneable(collectLuaCaptureSideChannel(filePath)),
   interpretImport: interpretLuaImport,
