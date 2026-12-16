@@ -522,6 +522,23 @@ test('guards shared resolution suites without claiming unrelated products or met
   );
 });
 
+test('detects migrated Kotlin and Dart fixtures outside the Vitest resolver directory', () => {
+  const examples = [
+    ['kotlin', 'inheritance-source-visibility-review', 'Child.kt', 'class Child : Base()'],
+    ['dart', 'dart-import-index-reuse', 'lib/main.dart', "import 'models.dart';"],
+    ['dart', 'dart-shared-line-calls', 'calls.dart', 'int first() => bound();'],
+  ];
+  for (const [provider, suite, file, content] of examples) {
+    const source = `writeFixtureRepo(root, ${JSON.stringify({ [file]: content })});`;
+    const uses = fixtureUses(provider, source, `integration/${suite}.test.ts`);
+    assert.deepEqual(
+      uses.map((use) => use.path),
+      [file],
+      suite,
+    );
+  }
+});
+
 test('reserves provider project paths even when a suite is outside the resolver directory', () => {
   for (const [owner, folder] of [
     ['typescript', 'ts-references'],

@@ -20,9 +20,12 @@
  * has stopped resolving anything at all, so counting alone would stay green
  * while every Dart IMPORTS edge disappeared.
  */
-import { describe, it, expect } from 'vitest';
-import { dartScopeResolver } from '../../src/core/ingestion/languages/dart/scope-resolver.js';
-import { CountingSet, expectDistinctFileSetsGetOwnIndex } from '../helpers/counting-file-set.js';
+import { describe, it, expect } from '../../../support/fixtures.js';
+import { dartScopeResolver } from '../../../../../dist/core/ingestion/languages/dart/scope-resolver.js';
+import {
+  CountingSet,
+  expectDistinctFileSetsGetOwnIndex,
+} from '../../../../../test/helpers/counting-file-set.js';
 
 const { resolveImportTarget } = dartScopeResolver;
 

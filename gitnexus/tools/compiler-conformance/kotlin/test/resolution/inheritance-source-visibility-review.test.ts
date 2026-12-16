@@ -1,20 +1,23 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
   getRelationships,
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from '../integration/resolvers/helpers.js';
+} from '../../../support/fixtures.js';
 
 describe('review probes for candidate visibility', () => {
   let root: string;
   let result: PipelineResult;
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-source-visibility-'));
-    writeFixtureRepo(root, {});
     writeFixtureRepo(root, {
       'alias/p/B.kt': 'package aliasp\nopen class B',
       'alias/p/C.kt': 'package aliasp\nimport aliasq.B\nclass AliasChild : B()',
