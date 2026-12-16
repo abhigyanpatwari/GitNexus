@@ -40,6 +40,40 @@ fun plainInt() = comment(3)`,
   );
 }, 120_000);
 
+it('narrows the operand after an assigned checked cast until a write on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Cast.kt': `package demo
+fun pick(x: Any) = 1
+fun pick(x: String) = 2
+fun checked(x: Any): Int {
+    val converted = x as String
+    return pick(x)
+}
+fun safe(x: Any): Int {
+    val converted = x as? String
+    return pick(x)
+}
+fun reset(x: Any, other: Any): Int {
+    var v: Any = x
+    val converted = v as String
+    v = other
+    return pick(v)
+}
+fun conditional(x: Any, ok: Boolean): Int {
+    if (ok) { val converted = x as String }
+    return pick(x)
+}`,
+    },
+    [
+      'Function:Cast.kt:checked#1~Any -> Function:Cast.kt:pick#1~String',
+      'Function:Cast.kt:conditional#2~Any,Boolean -> Function:Cast.kt:pick#1~Any',
+      'Function:Cast.kt:reset#2~Any,Any -> Function:Cast.kt:pick#1~Any',
+      'Function:Cast.kt:safe#1~Any -> Function:Cast.kt:pick#1~Any',
+    ],
+  );
+}, 120_000);
+
 it('keeps file-private integer aliases in their declaring file', async () => {
   await assertCachedCalls(
     {

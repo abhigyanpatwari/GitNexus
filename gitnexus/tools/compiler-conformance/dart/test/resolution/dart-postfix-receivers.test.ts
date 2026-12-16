@@ -947,6 +947,36 @@ void typed(List<User> xs) { xs[0].pair(null, null); }
   );
 }, 120_000);
 
+it('allows null from legacy callers without ignoring other indexed arguments on replay', async () => {
+  const calls = `import 'api.dart';
+void custom(List<Api> xs) { xs[0].take(null); }
+void literal(List<Api> xs) { xs[0].number(null); }
+void named(List<Api> xs) { xs[0].tag(name: null); }
+void wrong(List<Api> xs) { xs[0].pair(null, 'bad'); }
+void valid(List<Api> xs) { xs[0].pair(1, true); }`;
+  await assertCachedCalls(
+    {
+      'api.dart': `// @dart=2.12
+class Arg {}
+class Api {
+  void take(Arg a) {}
+  void number(int n) {}
+  void tag({required String name}) {}
+  void pair(int n, bool b) {}
+}`,
+      'legacy.dart': '// @dart=2.9\n' + calls,
+      'strict.dart': '// @dart=2.19\n' + calls,
+    },
+    [
+      'Function:legacy.dart:custom -> Method:api.dart:Api.take#1',
+      'Function:legacy.dart:literal -> Method:api.dart:Api.number#1',
+      'Function:legacy.dart:named -> Method:api.dart:Api.tag#1',
+      'Function:legacy.dart:valid -> Method:api.dart:Api.pair#2',
+      'Function:strict.dart:valid -> Method:api.dart:Api.pair#2',
+    ],
+  );
+}, 120_000);
+
 it('uses the declaring library version for null arguments on replay', async () => {
   await assertCachedCalls(
     {

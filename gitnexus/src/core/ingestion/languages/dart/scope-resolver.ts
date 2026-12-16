@@ -280,7 +280,7 @@ function indexedFormalTypes(def: SymbolDefinition, site: ReferenceSite) {
 const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> = (
   def,
   site,
-  _callerFile,
+  callerFilePath,
   scopes,
 ) => {
   if (!site.argumentTypes || !site.receiverChain) return;
@@ -290,11 +290,14 @@ const rejectIndexedArguments: NonNullable<ScopeResolver['invocationRejection']> 
   const module = scopes.moduleScopes.get(def.filePath);
   if (!module) return;
   const owner = def.ownerId ? scopes.defs.byId.get(def.ownerId) : undefined;
+  // A legacy caller sees imported parameter types as nullable. The same
+  // applies to a null-safe caller importing a legacy declaration.
+  const legacy = legacyLibraries.get(scopes.moduleScopes);
+  const legacyCall = legacy?.has(callerFilePath) || legacy?.has(def.filePath);
   const rejected = site.argumentTypes.some((actual, i) => {
     const formal = formals[i];
-    if (!actual || !formal || (actual === 'Null' && formal.endsWith('?'))) return false;
-    if (actual === 'Null' && legacyLibraries.get(scopes.moduleScopes)?.has(def.filePath))
-      return false;
+    if (!actual || !formal) return false;
+    if (actual === 'Null' && (legacyCall || formal.endsWith('?'))) return false;
     const expected = formal.replace(/\?$/, '');
     if (def.typeParameters?.some((p) => p.name === expected)) return false;
     if (owner?.typeParameters?.some((p) => p.name === expected)) return false;
