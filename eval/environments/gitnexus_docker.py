@@ -153,16 +153,15 @@ class GitNexusDockerEnvironment(DockerEnvironment):
             return
 
         logger.info("Running gitnexus analyze...")
-        skip_flag = "--skip-embeddings" if self.skip_embeddings else ""
-        result = self.execute({
-            "command": f"cd /testbed && npx gitnexus analyze . {skip_flag} 2>&1",
-            "timeout": self.gitnexus_timeout,
-        })
+        embeddings = "" if self.skip_embeddings else " --embeddings"
+        result = self.execute(
+            {"command": f"cd /testbed && npx gitnexus analyze . --index-only{embeddings} 2>&1"},
+            timeout=self.gitnexus_timeout,
+        )
 
         if result.get("returncode", 1) != 0:
             output = result.get("output", "")
-            if "error" in output.lower() and "indexed" not in output.lower():
-                raise RuntimeError(f"gitnexus analyze failed: {output[-500:]}")
+            raise RuntimeError(f"gitnexus analyze failed: {output[-500:]}")
 
         self._save_cache(cache_path, repo_info)
 
