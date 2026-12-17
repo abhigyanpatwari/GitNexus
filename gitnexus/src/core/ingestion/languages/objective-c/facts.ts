@@ -10,7 +10,7 @@ import type {
 } from '../../language-provider.js';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 
-export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.12';
+export const OBJECTIVE_C_PROVIDER_VERSION = '0.1.13';
 export const OBJECTIVE_C_GRAMMAR_PACKAGE = 'tree-sitter-objc';
 export const OBJECTIVE_C_GRAMMAR_VERSION = '3.0.2';
 
@@ -604,16 +604,39 @@ function firstTypeNode(node: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-// In a C function a class instance is passed by pointer. A by-value
-// identifier such as a typedef for a struct is not an Objective-C owner.
-// Keep the binding so that the local still shadows a same-named class.
-function functionBindingType(name: SyntaxNode, type: ObjCTypeInfo): ObjCTypeInfo {
-  if (type.kind === 'class' && name.parent?.type !== 'pointer_declarator')
+// A class pointer can be spelled at the use or in a typedef. Even an
+// unknown local still shadows a same-named class.
+function functionBindingType(
+  name: SyntaxNode,
+  type: ObjCTypeInfo,
+  aliases: ReturnType<typeof recordAliases> | undefined,
+): ObjCTypeInfo {
+  // Array parameters decay to pointers, and function declarators describe
+  // the return type. Neither is an instance of the written type.
+  let parent = name.parent;
+  let pointers = 0;
+  while (parent?.type === 'pointer_declarator' || parent?.type === 'parenthesized_declarator') {
+    if (parent.type === 'pointer_declarator') pointers++;
+    parent = parent.parent;
+  }
+  if (
+    parent?.type !== 'declaration' &&
+    parent?.type !== 'parameter_declaration' &&
+    parent?.type !== 'init_declarator'
+  )
     return { kind: 'unknown', raw: type.raw };
-  return type;
+  if (type.kind !== 'class') return type;
+  const alias = aliases?.(type.name ?? type.raw, name.startIndex);
+  pointers += alias?.pointers ?? 0;
+  if (pointers === 1 && !alias) return type;
+  if (pointers === 1 && alias?.target) return alias.target;
+  return { kind: 'unknown', raw: type.raw };
 }
 
-function functionInfos(node: SyntaxNode): Array<{
+function functionInfos(
+  node: SyntaxNode,
+  aliases?: ReturnType<typeof recordAliases>,
+): Array<{
   name: string;
   linkage: 'external' | 'internal';
   returnType?: string;
@@ -665,7 +688,8 @@ function functionInfos(node: SyntaxNode): Array<{
       if (typeText !== undefined) parameterTypes.push(typeText);
       const parameter = objectiveCDeclaratorName(child);
       const type = parseObjCType(typeText);
-      if (parameter && type) typeBindings.set(parameter.text, functionBindingType(parameter, type));
+      if (parameter && type)
+        typeBindings.set(parameter.text, functionBindingType(parameter, type, aliases));
     }
     return [{ name, linkage, returnType, parameterTypes, typeBindings }];
   });
@@ -781,6 +805,7 @@ function enclosingCompoundScope(node: SyntaxNode, methodBody: SyntaxNode): Synta
 function collectMethodBindings(
   methodNode: SyntaxNode,
   parameterTypes: ReadonlyMap<string, ObjCTypeInfo>,
+  aliases: ReturnType<typeof recordAliases>,
 ): ObjCBinding[] {
   const methodBody = directNamedChildren(methodNode).find(
     (child) => child.type === 'compound_statement',
@@ -818,7 +843,10 @@ function collectMethodBindings(
       if (!name) continue;
       bindings.push({
         name: name.text,
-        type: methodNode.type === 'function_definition' ? functionBindingType(name, type) : type,
+        type:
+          methodNode.type === 'function_definition'
+            ? functionBindingType(name, type, aliases)
+            : type,
         declarationIndex: name.endIndex,
         scopeStartIndex: scope.startIndex,
         scopeEndIndex: scope.endIndex,
@@ -963,32 +991,57 @@ function classifyReceiver(
   };
 }
 
+interface CTypedef {
+  start: number;
+  end: number;
+  record: boolean;
+  pointers: number;
+  target?: ObjCTypeInfo;
+}
+
+// Count only pointers on the alias itself. A callback or array declarator
+// does not make its element type the receiver.
+function typedefDeclarator(node: SyntaxNode) {
+  let name: SyntaxNode | null = node;
+  let pointers = 0;
+  while (name?.type === 'pointer_declarator') {
+    pointers++;
+    name = name.childForFieldName('declarator');
+  }
+  if (name?.type === 'type_identifier') return { name, pointers };
+}
+
 // C aliases are lexical. A pointer to a record can itself have a typedef,
 // and an inner typedef for an Objective-C pointer can hide that name.
 function recordAliases(root: SyntaxNode) {
-  const aliases = new Map<string, { start: number; end: number; record: boolean }[]>();
-  const isRecord = (name: string, at: number) =>
-    aliases.get(name)?.find(({ start, end }) => start <= at && at < end)?.record === true;
+  const aliases = new Map<string, CTypedef[]>();
+  const lookup = (name: string, at: number) =>
+    aliases.get(name)?.find(({ start, end }) => start <= at && at < end);
   for (const node of root.descendantsOfType('type_definition')) {
     const type = node.childForFieldName('type');
     if (!type || node.hasError) continue;
+    const identifier = type.type === 'type_identifier' ? type.text : undefined;
+    const base = identifier ? lookup(identifier, node.startIndex) : undefined;
     const record =
-      type.type === 'struct_specifier' ||
-      type.type === 'union_specifier' ||
-      (type.type === 'type_identifier' && isRecord(type.text, node.startIndex));
+      type.type === 'struct_specifier' || type.type === 'union_specifier' || base?.record === true;
+    const target = base ? base.target : parseObjCType(identifier);
     const end = enclosingCompoundScope(node, root).endIndex;
     for (const declarator of node.childrenForFieldName('declarator')) {
-      const name =
-        declarator.type === 'pointer_declarator'
-          ? declarator.childForFieldName('declarator')
-          : declarator;
-      if (name?.type !== 'type_identifier') continue;
+      const alias = typedefDeclarator(declarator);
+      if (!alias) continue;
+      const { name, pointers } = alias;
       const entries = aliases.get(name.text) ?? [];
-      entries.unshift({ start: name.endIndex, end, record });
+      entries.unshift({
+        start: name.endIndex,
+        end,
+        record,
+        pointers: (base?.pointers ?? 0) + pointers,
+        target,
+      });
       aliases.set(name.text, entries);
     }
   }
-  return isRecord;
+  return lookup;
 }
 
 function collectMethodMessages(
@@ -1003,7 +1056,7 @@ function collectMethodMessages(
   fields: {
     memberAccesses: ObjCMemberAccessFact[];
     cFieldOffsets: number[];
-    isRecord: ReturnType<typeof recordAliases>;
+    aliases: ReturnType<typeof recordAliases>;
   },
 ): void {
   const owner = 'methodKind' in method ? method : undefined;
@@ -1017,7 +1070,7 @@ function collectMethodMessages(
     }),
     filePath: method.filePath,
   };
-  const methodBindings = collectMethodBindings(methodNode, parameterTypes);
+  const methodBindings = collectMethodBindings(methodNode, parameterTypes, fields.aliases);
   const methodBody = directNamedChildren(methodNode).find(
     (node) => node.type === 'compound_statement',
   );
@@ -1056,7 +1109,7 @@ function collectMethodMessages(
         const name = type.kind === 'class' ? (type.name ?? type.raw) : type.raw;
         if (
           cTag.test(type.raw) ||
-          fields.isRecord(name, classified.declarationIndex ?? field.startIndex)
+          fields.aliases(name, classified.declarationIndex ?? field.startIndex)?.record
         ) {
           fields.cFieldOffsets.push(field.startIndex);
           return;
@@ -1133,14 +1186,14 @@ export function collectObjectiveCFacts(tree: Parser.Tree, filePath: string): Obj
   const unresolvedMessages: ObjCUnresolvedMessageFact[] = [];
   const memberAccesses: ObjCMemberAccessFact[] = [];
   const cFieldOffsets: number[] = [];
-  const fields = { memberAccesses, cFieldOffsets, isRecord: recordAliases(tree.rootNode) };
+  const fields = { memberAccesses, cFieldOffsets, aliases: recordAliases(tree.rootNode) };
   const propertyImplementations: ObjCPropertyImplementationFact[] = [];
   const membersByOwner = new Map<string, Map<string, ObjCTypeInfo>>();
   const macroNames = new Set<string>();
   const classNames = new Set<string>();
 
   const addFunctionFact = (node: SyntaxNode): void => {
-    for (const info of functionInfos(node)) {
+    for (const info of functionInfos(node, fields.aliases)) {
       const qualifiedName = objcFunctionQualifiedName(info.name, info.linkage, filePath);
       const { startLine, endLine } = range(node);
       const fn: ObjCFunctionFact = {

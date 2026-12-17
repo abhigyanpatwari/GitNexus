@@ -37,7 +37,7 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
 /** Keep the optional library prefix until the index step can check its import. */
 export const listType = /^(?:([$_\p{ID_Start}][$\p{ID_Continue}]*)\.)?List<.+>\??$/su;
 
-// Public dart:core types, including Future and Stream. Null and void
+// Public dart:core and dart:async types. Null and void
 // admit null. resolveDartIndexedType follows local aliases before lookup.
 const nonNullableSdkTypes = new Set([
   'int',
@@ -99,6 +99,45 @@ const nonNullableSdkTypes = new Set([
   'UriData',
   'WeakReference',
   'pragma',
+  // dart:async also exposes non-nullable callback typedefs.
+  'AsyncError',
+  'Completer',
+  'ControllerCallback',
+  'ControllerCancelCallback',
+  'CreatePeriodicTimerHandler',
+  'CreateTimerHandler',
+  'DeferredLoadException',
+  'ErrorCallbackHandler',
+  'EventSink',
+  'ForkHandler',
+  'HandleUncaughtErrorHandler',
+  'MultiStreamController',
+  'ParallelWaitError',
+  'PrintHandler',
+  'RegisterBinaryCallbackHandler',
+  'RegisterCallbackHandler',
+  'RegisterUnaryCallbackHandler',
+  'RunBinaryHandler',
+  'RunHandler',
+  'RunUnaryHandler',
+  'ScheduleMicrotaskHandler',
+  'StreamConsumer',
+  'StreamController',
+  'StreamIterator',
+  'StreamSink',
+  'StreamSubscription',
+  'StreamTransformer',
+  'StreamTransformerBase',
+  'StreamView',
+  'SynchronousStreamController',
+  'TimeoutException',
+  'Timer',
+  'Zone',
+  'ZoneBinaryCallback',
+  'ZoneCallback',
+  'ZoneDelegate',
+  'ZoneSpecification',
+  'ZoneUnaryCallback',
 ]);
 
 // FutureOr<T> can accept null when T can. Null and void also admit null.

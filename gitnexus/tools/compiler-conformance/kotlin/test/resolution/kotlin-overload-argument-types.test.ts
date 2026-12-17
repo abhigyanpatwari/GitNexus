@@ -778,3 +778,23 @@ describe('Kotlin overload selection from argument types (#4349)', () => {
     expect(reached).toEqual(targets);
   });
 });
+
+it('infers Unicode constructor names in branches when selecting a local overload', async () => {
+  await assertCachedCalls(
+    {
+      'Unicode.kt': `class Ångström
+class ǅuro
+fun pick(arg: Ångström) = 1
+fun pick(arg: ǅuro) = 2
+fun pick(arg: String) = 3
+fun upper(flag: Boolean) { val s = if (flag) Ångström() else Ångström(); pick(s) }
+fun title(flag: Boolean) { val s = if (flag) ǅuro() else ǅuro(); pick(s) }`,
+    },
+    [
+      'Function:Unicode.kt:title#1~Boolean -> Class:Unicode.kt:ǅuro',
+      'Function:Unicode.kt:title#1~Boolean -> Function:Unicode.kt:pick#1~ǅuro',
+      'Function:Unicode.kt:upper#1~Boolean -> Class:Unicode.kt:Ångström',
+      'Function:Unicode.kt:upper#1~Boolean -> Function:Unicode.kt:pick#1~Ångström',
+    ],
+  );
+}, 120_000);

@@ -79,6 +79,29 @@ export function kotlinNullableTypePattern(type: string): RegExp | undefined {
   return type.includes('?') && kotlinNominalType(type) !== null ? nullableNames : undefined;
 }
 
+// A star in the element position reads as its upper bound. Follow direct
+// bounds (B : A) before substituting nested arguments (B : List<A>).
+function elementBound(
+  formal: string,
+  parameters: readonly { name: string; bound?: string }[],
+  supplied: readonly string[] | undefined,
+) {
+  let type = kotlinNominalType(formal);
+  if (!supplied?.includes('*')) return type;
+  const seen = new Set<number>();
+  while (type) {
+    const key = type.replace(/\?$/, '');
+    const slot = parameters.findIndex((p) => p.name === key);
+    if (slot < 0 || supplied[slot] !== '*') return type;
+    if (seen.has(slot)) return;
+    seen.add(slot);
+    // The implicit bound is the standard type even when a parameter is named Any.
+    const bound = kotlinNominalType(parameters[slot].bound ?? 'kotlin.Any?');
+    if (!bound) return;
+    type = type.endsWith('?') && !bound.endsWith('?') ? bound + '?' : bound;
+  }
+}
+
 // In Iterable<List<T?>> the type variable can occur at any nesting depth.
 // Replace whole, unqualified parameters once, preserving their nullability.
 export function kotlinIterableElement(
@@ -86,7 +109,7 @@ export function kotlinIterableElement(
   parameters: readonly { name: string; bound?: string }[],
   supplied: readonly string[] | undefined,
 ) {
-  const type = kotlinNominalType(formal);
+  const type = elementBound(formal, parameters, supplied);
   if (!type) return;
   const substituted = new Set<string>();
   let missing = false;
@@ -98,12 +121,6 @@ export function kotlinIterableElement(
     if (!value) {
       missing = true;
       return name;
-    }
-    // Only a projection that becomes the entire element needs its
-    // upper bound. Resolve the bound where the iterable is declared.
-    if (value === '*' && name === type) {
-      const bound = parameters[slot].bound ?? 'Any?';
-      return name.endsWith('?') && !bound.endsWith('?') ? bound + '?' : bound;
     }
     substituted.add(key);
     return name.endsWith('?') && !value.endsWith('?') && value !== '*' ? value + '?' : value;

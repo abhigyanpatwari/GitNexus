@@ -24,3 +24,38 @@ void shadowed(id Base) { [Base ping]; }
     ],
   );
 }, 120_000);
+
+it('resolves Objective-C pointer typedefs in C functions with lexical shadowing', async () => {
+  await assertCachedCalls(
+    {
+      'Send.m': `@interface Foo
+- (void)run;
+@property(readonly) int count;
+@end
+@interface Bar
+- (void)run;
+@end
+typedef Foo *FooRef;
+typedef FooRef Other;
+typedef struct Pair { int count; } *PairRef;
+void direct(FooRef obj) { [obj run]; }
+int local(FooRef input) { Other obj = input; [obj run]; return obj.count; }
+void inner(FooRef outer, Bar *value) {
+  { typedef Bar *FooRef; FooRef tmp = value; [tmp run]; }
+  FooRef tmp = outer; [tmp run];
+}
+int record(PairRef pair) { return pair->count; }
+void indirect(FooRef *value, Foo **ptr) { [value run]; [ptr run]; }
+void callback(FooRef factory(void)) { [factory run]; }
+void array(FooRef items[3]) { [items run]; }
+void block(void) { Other items[3]; [items run]; }
+`,
+    },
+    [
+      'Function:objc:function:direct -> Method:objc:method:objc:class:Foo:-:run',
+      'Function:objc:function:inner -> Method:objc:method:objc:class:Bar:-:run',
+      'Function:objc:function:inner -> Method:objc:method:objc:class:Foo:-:run',
+      'Function:objc:function:local -> Method:objc:method:objc:class:Foo:-:run',
+    ],
+  );
+}, 120_000);

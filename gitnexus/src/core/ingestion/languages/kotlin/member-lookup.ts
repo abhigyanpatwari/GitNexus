@@ -168,6 +168,7 @@ const collectionParents = new Map<string, readonly string[]>([
   ['Map.Entry', []],
   ['MutableMap.MutableEntry', ['Map.Entry']],
   ['Array', []],
+  ['Comparable', []],
   ['Sequence', []],
 ]);
 
@@ -311,6 +312,20 @@ function covariantSlot(owner: string, index: number) {
   return owner === 'Map' ? index === 1 : covariantCollections.has(owner);
 }
 
+type ArgumentVariance = 'in' | 'out' | 'invariant';
+
+// Comparable<in T> reverses the subtype check. For example, a value that
+// compares List<Any> can also compare List<String>.
+function argumentVariance(
+  owner: string,
+  index: number,
+  outer: ArgumentVariance = 'out',
+): ArgumentVariance {
+  if (outer === 'invariant') return outer;
+  if (owner === 'Comparable') return outer === 'out' ? 'in' : 'out';
+  return covariantSlot(owner, index) ? outer : 'invariant';
+}
+
 function satisfiesElementBound(
   bound: string,
   identity: string,
@@ -333,14 +348,18 @@ function collectionMatcher(
   scopes: ScopeResolutionIndexes,
 ) {
   const substitutions = new Map<string, string>();
-  return (name: string, supplied: string, covariant: boolean, caller: ScopeId): boolean => {
+  return (name: string, supplied: string, variance: ArgumentVariance, caller: ScopeId): boolean => {
     if (name === '*') return true;
     const value = supplied === '*' ? 'Any?' : argumentIdentity(supplied, caller, scopes);
     const key = name.replace(/\?$/, '');
     const parameter = parameters.find((p) => p.name === key);
     if (!parameter) {
-      if (covariant) return satisfiesElementBound(name, value, declaration, scopes);
-      return supplied !== '*' && argumentIdentity(name, declaration, scopes) === value;
+      if (variance === 'out') return satisfiesElementBound(name, value, declaration, scopes);
+      if (supplied === '*') return false;
+      const expected = argumentIdentity(name, declaration, scopes);
+      return variance === 'in'
+        ? satisfiesElementBound(supplied, expected, caller, scopes)
+        : expected === value;
     }
     // The upper bound of a star projection on these containers is Any?.
     // A parameter in T? can absorb nullability. A bare T must keep it.
@@ -375,22 +394,22 @@ function matchesCollection(
   const origins = collectionArgumentScope(actual);
   // A parameter can also occur inside another application, e.g. List<List<T>>.
   // Check the enclosing classifier before descending into its arguments.
-  const covariant = wanted.map((_, index) => covariantSlot(receiver.rawName, index));
+  const variances = wanted.map((_, index) => argumentVariance(receiver.rawName, index));
   for (let i = 0; i < wanted.length; i++) {
     const name = wanted[i];
     const value = supplied[i];
     const nested = extractTemplateArguments(name);
     const caller = origins?.(i, nested) ?? actual.declaredAtScope;
     if (!nested) {
-      if (!matches(name, value, covariant[i], caller)) return false;
+      if (!matches(name, value, variances[i], caller)) return false;
       continue;
     }
     const values = extractTemplateArguments(value);
     if (values?.length !== nested.length) return false;
-    if (!matches(appliedClassifier(name), appliedClassifier(value), covariant[i], caller))
+    if (!matches(appliedClassifier(name), appliedClassifier(value), variances[i], caller))
       return false;
     const identity = argumentIdentity(name.split('<', 1)[0], receiver.declaredAtScope, scopes);
-    covariant.push(...nested.map((_, j) => covariant[i] && covariantSlot(identity, j)));
+    variances.push(...nested.map((_, j) => argumentVariance(identity, j, variances[i])));
     wanted.push(...nested);
     supplied.push(...values);
   }
@@ -403,6 +422,7 @@ const EXTENSION_RECEIVERS = new Set([...BASIC_TYPES, 'Any', ...builtInParents.ke
 const qualifiedBuiltIns = new Map<string, string>();
 const packageOverrides = new Map([
   ['Array', 'kotlin.'],
+  ['Comparable', 'kotlin.'],
   ['Sequence', 'kotlin.sequences.'],
   ['StringBuilder', 'kotlin.text.'],
 ]);

@@ -131,9 +131,13 @@ describe('Objective-C semantic rename from the production parsing pipeline', () 
 @interface Other
 @property int value;
 @end
+typedef Worker *WorkerRef;
+typedef WorkerRef Handle;
+int readHandle(Handle handle) { return handle.value; }
 int readValue(Worker *worker, Other *other) {
   Worker *local = worker;
-  return worker.value + local.value + other.value;
+  WorkerRef ref = worker;
+  return worker.value + local.value + ref.value + other.value;
 }
 `;
     const { root, nodes, symbol } = await fixture(
@@ -143,8 +147,10 @@ int readValue(Worker *worker, Other *other) {
     const preview = await planGraphRename(root, symbol, { new_name: 'count' }, nodes);
     expect(preview.edits.map((edit) => edit.start).sort((a, b) => a - b)).toEqual([
       content.indexOf('value;'),
+      content.indexOf('handle.value') + 'handle.'.length,
       content.indexOf('worker.value') + 'worker.'.length,
       content.indexOf('local.value') + 'local.'.length,
+      content.indexOf('ref.value') + 'ref.'.length,
     ]);
   }, 60000);
 

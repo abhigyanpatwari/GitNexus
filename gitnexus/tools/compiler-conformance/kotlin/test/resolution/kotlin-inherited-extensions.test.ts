@@ -1239,3 +1239,42 @@ fun number(a: kotlin.Int) = a.x()`,
     ],
   );
 }, 120_000);
+
+it('substitutes supplied arguments in star-projected bounds in their own scope', async () => {
+  await assertCachedCalls(
+    {
+      'Loop.kt': `package loop
+class Rows<A, B : List<A>> : Iterable<B> { override fun iterator(): Iterator<B> = TODO() }
+class Direct<A, B : A> : Iterable<B> { override fun iterator(): Iterator<B> = TODO() }
+class Item { fun mark() = 0 }
+class Ranked<A, B : Comparable<A>> : Iterable<B> { override fun iterator(): Iterator<B> = TODO() }
+class Plain<Any, B> : Iterable<B> { override fun iterator(): Iterator<B> = TODO() }`,
+      'Use.kt': `package client
+import loop.Rows
+import loop.Direct
+import loop.Ranked
+import loop.Plain
+class Item { fun mark() = 1 }
+fun List<Item>.save() = 2
+fun List<String>.text() = 3
+fun nested(xs: Rows<Item, *>) { for (v in xs) v.save() }
+fun direct(xs: Direct<Item, *>) { for (v in xs) v.mark() }
+fun kotlin.Comparable<String>.label() = 4
+fun comparable(xs: Ranked<String, *>) { for (v in xs) v.label() }
+fun broader(xs: Ranked<Any, *>) { for (v in xs) v.label() }
+fun nestedInput(xs: Ranked<List<Any>, *>) { for (v in xs) v.process() }
+fun Comparable<List<String>>.process() = 5
+fun String?.asText() = 6
+fun shadow(xs: Plain<String, *>) { for (v in xs) v.asText() }
+fun mismatch(xs: Ranked<Int, *>) { for (v in xs) v.label() }
+fun wrong(xs: Rows<Item, *>) { for (v in xs) v.text() }`,
+    },
+    [
+      'Function:Use.kt:broader#1~Ranked -> Function:Use.kt:label#0~receiver:kotlin.Comparable<String>',
+      'Function:Use.kt:comparable#1~Ranked -> Function:Use.kt:label#0~receiver:kotlin.Comparable<String>',
+      'Function:Use.kt:direct#1~Direct -> Method:Use.kt:Item.mark#0',
+      'Function:Use.kt:nested#1~Rows -> Function:Use.kt:save#0~receiver:List<Item>',
+      'Function:Use.kt:nestedInput#1~Ranked -> Function:Use.kt:process#0~receiver:Comparable<List<String>>',
+    ],
+  );
+}, 120_000);

@@ -193,7 +193,7 @@ function integerExpressionType(
 }
 
 export function isUppercaseName(text: string): boolean {
-  return /^[A-Z]/.test(text);
+  return /^[\p{Lu}\p{Lt}]/u.test(text);
 }
 
 // A type parameter can shadow a class or even a built-in like Int. Check

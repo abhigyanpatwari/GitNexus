@@ -1288,3 +1288,32 @@ void qualified(sdk.List<data.User> users) { users[0].save(); }`,
     );
   }, 120_000);
 });
+
+it('rejects null for dart:async types through prefixes and aliases on replay', async () => {
+  await assertCachedCalls(
+    {
+      'send.dart': `import 'dart:async' as a;
+import 'dart:async' show Timer;
+typedef Subscription = a.StreamSubscription<String>;
+typedef StreamSubscription = String?;
+class User {
+  void save(a.StreamSubscription<String> value) {}
+  void consume(Subscription value) {}
+  void timer(Timer value) {}
+  void optional(a.StreamSubscription<String>? value) {}
+  void local(StreamSubscription value) {}
+}
+void invalid(List<User> xs) { xs[0].save(null); }
+void aliased(List<User> xs) { xs[0].consume(null); }
+void bare(List<User> xs) { xs[0].timer(null); }
+void yes(List<User> xs, Subscription s) { xs[0].save(s); }
+void nullable(List<User> xs) { xs[0].optional(null); }
+void shadow(List<User> xs) { xs[0].local(null); }`,
+    },
+    [
+      'Function:send.dart:nullable -> Method:send.dart:User.optional#1',
+      'Function:send.dart:shadow -> Method:send.dart:User.local#1',
+      'Function:send.dart:yes -> Method:send.dart:User.save#1',
+    ],
+  );
+}, 120_000);
