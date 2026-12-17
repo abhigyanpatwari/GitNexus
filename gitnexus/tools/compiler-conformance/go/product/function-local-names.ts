@@ -49,10 +49,12 @@ func callBuiltin() int { return max(3, 4) }
 
 func callVariable() int { return handler() }
 
+var later func() int
+
 func callBeforeLocal() int {
-	result := handler()
-	handler := func() int { return 11 }
-	_ = handler
+	result := later()
+	later := func() int { return 11 }
+	_ = later
 	return result
 }
 `,
