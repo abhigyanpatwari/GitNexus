@@ -1337,3 +1337,37 @@ void otherwise(List<User> users, int? key) { if (null != key) {} else { users[ke
     ],
   );
 }, 120_000);
+
+it('normalizes spaced List annotations without erasing nullability', () => {
+  expect(normalizeDartType('List <int>')).toBe('List<int>');
+  expect(normalizeDartType('List< int >')).toBe('List<int>');
+  expect(normalizeDartType('sdk . List < data.Item? > ?')).toBe('sdk.List<data.Item?>?');
+});
+
+it('resolves indexed elements of spaced and multiline lists on cache replay', async () => {
+  await assertCachedCalls(
+    {
+      'types.dart': 'class Item { void save() {} }',
+      'app.dart': `import 'dart:core';
+import 'dart:core' as sdk;
+import 'types.dart' as data;
+class Item { void save() {} }
+void before(List <Item> items) { items[0].save(); }
+void inside(List< Item > items) { items[0].save(); }
+void qualified(sdk.List < data.Item > items) { items[0].save(); }
+void nested(List <
+  List < data.Item? >
+> items) { items[0][0]?.save(); }
+List < data.Item > load() => [];
+void fromCall() { load()[0].save(); }`,
+    },
+    [
+      'Function:app.dart:before -> Method:app.dart:Item.save#0',
+      'Function:app.dart:inside -> Method:app.dart:Item.save#0',
+      'Function:app.dart:qualified -> Method:types.dart:Item.save#0',
+      'Function:app.dart:nested -> Method:types.dart:Item.save#0',
+      'Function:app.dart:fromCall -> Function:app.dart:load',
+      'Function:app.dart:fromCall -> Method:types.dart:Item.save#0',
+    ],
+  );
+}, 120_000);

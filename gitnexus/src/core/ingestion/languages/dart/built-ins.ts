@@ -35,7 +35,8 @@ export const DART_BUILT_INS: ReadonlySet<string> = new Set<string>([
 ]);
 
 /** Keep the optional library prefix until the index step can check its import. */
-export const listType = /^(?:([$_\p{ID_Start}][$\p{ID_Continue}]*)\.)?List<.+>\??$/su;
+export const listType =
+  /^(?:([$_\p{ID_Start}][$\p{ID_Continue}]*)\s*\.\s*)?List\s*<.+>(?:\s*\?)?$/su;
 
 // Public dart:core and dart:async types. Null and void
 // admit null. resolveDartIndexedType follows local aliases before lookup.

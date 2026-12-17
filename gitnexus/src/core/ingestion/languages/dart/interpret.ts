@@ -324,8 +324,12 @@ export function dartElementTypeOf(
 function coreListType(type: string, via: IndexRoute): string | undefined {
   const match = listType.exec(type);
   if (!match) return;
+  // Indexing can receive the original declaration spelling, including
+  // whitespace inside nested type arguments. Keep both library prefixes.
+  const list = dartNominalType(type);
+  if (!list) return;
   const prefix = match[1];
-  if (!prefix) return via.hasDeclaration?.('List') ? undefined : type;
+  if (!prefix) return via.hasDeclaration?.('List') ? undefined : list;
   // A qualified List is looked up through its prefix alone. Its element
   // may have its own, unrelated namespace qualifier.
   const core = via.hasDeclaration?.(prefix, (claim) =>
@@ -335,7 +339,7 @@ function coreListType(type: string, via: IndexRoute): string | undefined {
         importNameFiltersAllow(entry.nameFilters, 'List'),
     ),
   );
-  return core ? type.slice(prefix.length + 1) : undefined;
+  return core ? list.slice(prefix.length + 1) : undefined;
 }
 
 function listElement(
