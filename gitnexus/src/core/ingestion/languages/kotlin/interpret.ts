@@ -1,4 +1,5 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 
 export function interpretKotlinImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -73,21 +74,38 @@ export function interpretKotlinTypeBinding(captures: CaptureMatch): ParsedTypeBi
 }
 
 export function normalizeKotlinType(text: string): string {
-  let out = text.trim();
-  while (out.endsWith('?')) out = out.slice(0, -1).trim();
-  const lastDot = out.lastIndexOf('.');
-  if (lastDot >= 0) out = out.slice(lastDot + 1);
+  // A binding names the container. Index and iteration routes select its
+  // element separately from the written generic arguments.
+  let type = text.trim();
+  while (type.endsWith('?')) type = type.slice(0, -1).trim();
+  const end = classifierEnd(type);
+  if (end === undefined) return text.trim();
+  // Keep standard map entries distinct from an unrelated class named Entry.
+  const name = type
+    .slice(0, end)
+    .trim()
+    .replace(/^kotlin\.collections\./, '');
+  if (name === 'Map.Entry' || name === 'MutableMap.MutableEntry') return name;
+  return type.slice(type.lastIndexOf('.', end) + 1, end).trim();
+}
 
-  const collection = out.match(
-    /^(?:List|MutableList|ArrayList|Set|MutableSet|Collection|Iterable|Sequence|Array)<([^,<>]+)>$/,
-  );
-  if (collection !== null) return normalizeKotlinType(collection[1]!);
-
-  const map = out.match(/^(?:Map|MutableMap|HashMap|LinkedHashMap)<[^,<>]+,\s*([^,<>]+)>$/);
-  if (map !== null) return normalizeKotlinType(map[1]!);
-
-  const erased = out.match(/^([A-Za-z_][A-Za-z0-9_]*)<.+>$/s);
-  if (erased !== null) return erased[1]!;
-
-  return out;
+function classifierEnd(type: string): number | undefined {
+  const hasArrow = type.includes('->');
+  const hasArguments = type.endsWith('>');
+  if (!hasArrow && !hasArguments) return type.length;
+  // Only the final classifier's arguments are a suffix. In
+  // Outer<A>.Inner<pkg.B> the first '<' still precedes the owner we need.
+  let end = type.length;
+  let depth = 0;
+  for (const i of syntaxOffsets(type)) {
+    // A function's return type owns its arguments and nullable suffix.
+    // A callback inside a generic argument still belongs to its container.
+    if (hasArrow && depth === 0 && type[i] === '(') return;
+    if (type[i] === '<') {
+      if (depth === 0) end = i;
+      depth++;
+    } else if (type[i] === '>') depth--;
+  }
+  // An owner may have callback arguments even when the final class has none.
+  return hasArguments ? end : type.length;
 }

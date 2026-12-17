@@ -18,13 +18,20 @@
  * which descend the `method_signature`/`declaration` wrapper internally.
  */
 
-import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  findChild,
+  nodeToCapture,
+  syntheticCapture,
+  type SyntaxNode,
+} from '../../utils/ast-helpers.js';
 import type { CaptureMatch } from 'gitnexus-shared';
 import { dartUsesWildcardVariables } from './language-version.js';
-import type { ParameterInfo } from '../../method-types.js';
+import { stripQuotes } from './interpret.js';
 import {
+  type DartParameterInfo,
   dartMethodConfig,
   extractDartFormalParameterList,
+  skipTypeComments,
 } from '../../method-extractors/configs/dart.js';
 
 const AWAITABLE_BASES: ReadonlySet<string> = new Set(['Future', 'FutureOr']);
@@ -36,31 +43,36 @@ const INNER_SIGNATURE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `Future<User>` as written. tree-sitter-dart splits a generic return into a
- * `type_identifier` and a SIBLING `type_arguments`, and `extractReturnType`
- * reads only the former, so every generic return arrived bare and
- * `interpretDartTypeBinding` suppressed it as a container name. Only an
- * awaitable return is re-joined: the fold's await step unwraps it to what the
- * await yields (DART-04), while `List<User>` and the other containers keep
- * today's bare spelling — unwrapping those to the element would let a container
- * and its element share a method name and mint a wrong edge, and the binding
- * is for the FUNCTION's name, which a caller reads with or without an await.
+ * Dart parses the type arguments as a sibling of the return type. Keep
+ * the container intact until an await or index operation selects its value.
  */
 function awaitableReturnSpelling(declNode: SyntaxNode, bare: string): string | undefined {
-  if (!AWAITABLE_BASES.has(bare)) return undefined;
-  let inner: SyntaxNode | null = INNER_SIGNATURE_TYPES.has(declNode.type) ? declNode : null;
-  for (let i = 0; inner === null && i < declNode.namedChildCount; i++) {
-    const child = declNode.namedChild(i);
-    if (child !== null && INNER_SIGNATURE_TYPES.has(child.type)) inner = child;
-  }
-  if (inner === null) return undefined;
-  for (let i = 0; i < inner.namedChildCount; i++) {
-    const child = inner.namedChild(i);
-    if (child === null || child.type !== 'type_identifier' || child.text !== bare) continue;
-    const args = child.nextNamedSibling;
-    return args !== null && args.type === 'type_arguments' ? `${bare}${args.text}` : undefined;
-  }
-  return undefined;
+  const inner = INNER_SIGNATURE_TYPES.has(declNode.type)
+    ? declNode
+    : declNode.namedChildren.find((node) => INNER_SIGNATURE_TYPES.has(node.type));
+  const first = inner && findChild(inner, 'type_identifier');
+  if (first?.text !== bare) return undefined;
+  // The prefix distinguishes an SDK List from a local class named List.
+  const next = skipTypeComments(first.nextNamedSibling);
+  const qualified = next?.type === 'type_identifier';
+  if (qualified) {
+    if (next.text !== 'List' || !importsCoreList(declNode, bare)) return undefined;
+  } else if (!AWAITABLE_BASES.has(bare) && bare !== 'List') return undefined;
+  const type = qualified ? next : first;
+  const args = skipTypeComments(type.nextNamedSibling);
+  if (args?.type !== 'type_arguments') return;
+  if (qualified) return bare + '.' + dartListSpelling(args);
+  return type.text === 'List' ? dartListSpelling(args) : type.text + args.text;
+}
+
+/** Nullability after the closing bracket belongs to the list itself. */
+export function dartListSpelling(args: SyntaxNode): string {
+  return dartTypeApplication('List', args);
+}
+
+export function dartTypeApplication(name: string, args: SyntaxNode): string {
+  const suffix = skipTypeComments(args.nextNamedSibling);
+  return name + args.text + (suffix?.type === 'nullable_type' ? '?' : '');
 }
 
 function buildBindingMatch(
@@ -85,23 +97,7 @@ export function synthesizeDartSignatureBindings(
   declNode: SyntaxNode,
   bodyNode: SyntaxNode | null,
 ): CaptureMatch[] {
-  const out: CaptureMatch[] = [];
-
-  if (bodyNode !== null) {
-    const params = dartMethodConfig.extractParameters?.(declNode) ?? [];
-    for (const p of params) {
-      // `_` declares nothing (Dart 3.7 wildcard variables), the same rule as
-      // `synthesizeDartParameterBindings` below, so this parameter types no
-      // `_` read. A field named `_` remains visible in wildcard language versions.
-      if (
-        p.type === null ||
-        p.name === '' ||
-        (p.name === '_' && dartUsesWildcardVariables(declNode))
-      )
-        continue;
-      out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
-    }
-  }
+  const out = bodyNode === null ? [] : synthesizeDartParameterBindings(declNode, bodyNode);
 
   const returnType = dartMethodConfig.extractReturnType?.(declNode);
   const funcName = dartMethodConfig.extractName?.(declNode);
@@ -131,15 +127,68 @@ export function synthesizeDartSignatureBindings(
   return out;
 }
 
+// Only the SDK's List and int have the built-in index and promotion rules.
+// Keep the qualified names exposed by each import, including show and hide.
+const coreIndexTypes = new WeakMap<object, ReadonlySet<string>>();
+
+function importsCoreList(owner: SyntaxNode, prefix: string): boolean {
+  return importedIndexTypes(owner).has(prefix + '.List');
+}
+
+function coreImportSpecification(directive: SyntaxNode): SyntaxNode | undefined {
+  if (directive.type !== 'import_or_export') return;
+  const library = findChild(directive, 'library_import');
+  const spec = library && findChild(library, 'import_specification');
+  if (!spec) return;
+  const uri = findChild(spec, 'configurable_uri')?.text;
+  if (uri && stripQuotes(uri) === 'dart:core') return spec;
+}
+
+function importedIndexTypes(owner: SyntaxNode): ReadonlySet<string> {
+  const cached = coreIndexTypes.get(owner.tree);
+  if (cached) return cached;
+  const names = new Set<string>();
+  for (const directive of owner.tree.rootNode.namedChildren) {
+    const spec = coreImportSpecification(directive);
+    if (!spec) continue;
+    const alias = findChild(spec, 'identifier');
+    if (!alias) continue;
+    for (const name of ['List', 'int']) {
+      if (spec.namedChildren.every((part) => exposesCoreName(part, name)))
+        names.add(alias.text + '.' + name);
+    }
+  }
+  coreIndexTypes.set(owner.tree, names);
+  return names;
+}
+
+function exposesCoreName(part: SyntaxNode, name: string): boolean {
+  if (part.type !== 'combinator') return true;
+  const listed = part.namedChildren.some((id) => id.text === name);
+  return part.child(0)?.type === 'show' ? listed : !listed;
+}
+
+export function isDartIntegerSpelling(owner: SyntaxNode, type: string): boolean {
+  return type === 'int' || (type.endsWith('.int') && importedIndexTypes(owner).has(type));
+}
+
+/** Local and field annotations split a qualified type into two siblings. */
+export function dartQualifiedAnnotation(prefix: SyntaxNode, name: SyntaxNode): string {
+  const type = prefix.text + '.' + name.text;
+  const next = skipTypeComments(name.nextNamedSibling);
+  if (next?.type === 'type_arguments') return dartTypeApplication(type, next);
+  return next?.type === 'nullable_type' ? type + '?' : type;
+}
+
 /**
- * Parameter-type bindings ONLY, for a closure or a local function (DART-11).
+ * Parameter-type bindings for a declaration, closure or local function (DART-11).
  *
  * Anchored on `bodyNode` like the member bindings above, so each lands on the
  * closure's or local function's OWN Function scope and types only the sites
  * inside it: `(Other cs) { cs.save(); }` reads `Other` even when the
  * enclosing function declares `Address cs`.
  *
- * `paramOwner` is the `function_expression` for a closure, whose
+ * `paramOwner` is a declaration wrapper, the `function_expression` for a closure, whose
  * `formal_parameter_list` is a direct child, or the `function_signature` of a
  * local function. No return binding: a closure declares no return type, and a
  * local function's is published with its declaration
@@ -150,7 +199,7 @@ export function synthesizeDartParameterBindings(
   paramOwner: SyntaxNode,
   bodyNode: SyntaxNode,
 ): CaptureMatch[] {
-  let params: readonly ParameterInfo[] = [];
+  let params: readonly DartParameterInfo[] = [];
   if (paramOwner.type === 'function_expression') {
     for (let i = 0; i < paramOwner.namedChildCount; i++) {
       const child = paramOwner.namedChild(i);
@@ -175,7 +224,14 @@ export function synthesizeDartParameterBindings(
       (p.name === '_' && dartUsesWildcardVariables(paramOwner))
     )
       continue;
-    out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
+    out.push(
+      buildBindingMatch(
+        bodyNode,
+        '@type-binding.parameter',
+        p.name,
+        p.nullableHeritageType ?? p.type,
+      ),
+    );
   }
   return out;
 }

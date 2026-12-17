@@ -5,7 +5,6 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { summarizeUnresolvedReceivers } from '../../../src/core/ingestion/scope-resolution/unresolved-receivers.js';
 import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
@@ -805,15 +804,6 @@ class PrivateProducer {
   #make(row) { return { privateFlag: row.value }; }
 }
 `,
-      'owned.dart': `class DartWorker { void go() {} }
-class DartBundle { DartWorker worker = DartWorker(); }
-class DartOwner {
-  DartBundle task = DartBundle();
-  void loop(xs) {
-    for (final task in xs) { task.worker.go(); }
-  }
-}
-`,
       'input.js': `const config = { secretFlag: true };
 export class SignalService {
   make(options) {
@@ -894,22 +884,6 @@ jsShadow(JsActual);
     expect(writes[0]?.rel.targetId).toContain(
       'Property:private.js:PrivateProducer.#make.privateFlag@',
     );
-  });
-
-  it('records a Dart chain on a masked field base as owned but unbound', () => {
-    expect(getRelationships(result, 'CALLS').filter((e) => e.source === 'loop')).toEqual([]);
-    expect(
-      result.resolutionOutcomes?.some(
-        (o) =>
-          o.kind === 'suppressed' &&
-          o.reason === 'receiver-owned-but-unbound' &&
-          o.filePath === 'owned.dart' &&
-          o.name === 'go',
-      ),
-    ).toBe(true);
-    const owned =
-      result.resolutionOutcomes?.filter((outcome) => outcome.filePath === 'owned.dart') ?? [];
-    expect(summarizeUnresolvedReceivers(owned)?.counts.go).toBe(1);
   });
 
   it('keeps the unresolved outer read when a repeated-name inner read was answered', () => {

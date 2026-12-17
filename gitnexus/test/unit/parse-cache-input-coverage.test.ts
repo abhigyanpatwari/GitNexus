@@ -196,11 +196,14 @@ function sourceFiles(directory: string): string[] {
 }
 
 describe('parse artifact input ownership', () => {
-  it('classifies every local import, re-export, literal dynamic import and runtime asset', () => {
-    const buildRoots = [sourceRoot];
-    const distRoot = path.resolve(sourceRoot, '../dist');
-    if (existsSync(path.join(distRoot, 'core/ingestion'))) buildRoots.push(distRoot);
-    const violations = buildRoots.flatMap((root) => {
+  const distRoot = path.resolve(sourceRoot, '../dist');
+  const builds = [{ name: 'src', root: sourceRoot }];
+  if (existsSync(path.join(distRoot, 'core/ingestion')))
+    builds.push({ name: 'dist', root: distRoot });
+
+  it.each(builds)(
+    'classifies every local import, re-export, literal dynamic import and runtime asset in $name',
+    ({ root }) => {
       const compiled = root === distRoot;
       const files = new Set([
         ...PARSE_CACHE_BASE_ROOTS.flatMap((owned) => sourceFiles(path.join(root, owned))),
@@ -213,14 +216,14 @@ describe('parse artifact input ownership', () => {
           ),
         ),
       ]);
-      return [...files]
+      const violations = [...files]
         .filter(existsSync)
         .flatMap((file) =>
           audit(path.relative(root, file).split(path.sep).join('/'), readFileSync(file, 'utf8')),
         );
-    });
-    expect([...new Set(violations)].sort()).toEqual([]);
-  });
+      expect([...new Set(violations)].sort()).toEqual([]);
+    },
+  );
 
   it.each([
     ['ts', 'ts'],

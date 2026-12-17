@@ -135,6 +135,28 @@ function enclosing(
   return undefined;
 }
 
+const cFieldDeclarations = new Set(['field_declaration']);
+const cTags = new Set(['struct_specifier', 'union_specifier', 'enum_specifier']);
+
+function unrelatedName(node: Parser.SyntaxNode, cFields: ReadonlySet<number>): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (
+    node.type === 'field_identifier' &&
+    (cFields.has(node.startIndex) || enclosing(node, cFieldDeclarations))
+  )
+    return true;
+  if (cTags.has(parent.type) && parent.childForFieldName('name')?.id === node.id) return true;
+  return (
+    nonNames.has(node.text) ||
+    parent.type === 'property_attribute' ||
+    parent.type === 'module_import' ||
+    parent.type === 'preproc_def' ||
+    parent.type === 'preproc_function_def' ||
+    parent.type === 'labeled_statement'
+  );
+}
+
 /** Add exact declaration, lexical, and reference captures to the provider's existing facts. */
 function sourceCaptures(
   root: Parser.SyntaxNode,
@@ -144,6 +166,7 @@ function sourceCaptures(
   const captures = base.filter((match) => match['@scope.module'] || match['@import.statement']);
   const written: WrittenName[] = [];
   const occupied = new Set<number>();
+  const cFields = new Set(facts.cFieldOffsets);
   const all = [
     ...walkNamedNodes(
       root,
@@ -291,13 +314,7 @@ function sourceCaptures(
   for (const node of all) {
     if (!names.has(node.type) || occupied.has(node.id)) continue;
     const parent = node.parent;
-    const unrelated =
-      nonNames.has(node.text) ||
-      parent?.type === 'property_attribute' ||
-      parent?.type === 'module_import' ||
-      parent?.type === 'preproc_def' ||
-      parent?.type === 'preproc_function_def' ||
-      parent?.type === 'labeled_statement';
+    const unrelated = unrelatedName(node, cFields);
     written.push({
       name: node.text,
       nodes: [node],

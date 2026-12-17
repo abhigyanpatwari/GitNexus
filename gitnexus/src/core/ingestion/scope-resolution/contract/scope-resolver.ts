@@ -1479,6 +1479,10 @@ export interface ScopeResolver {
    */
   readonly freeCallsRequireInstanceOwnership?: boolean;
 
+  /** Apply the resolver's language-specific arity verdict to cross-file functions
+   * before selecting the target of a free call. */
+  readonly checkCrossFileFunctionArity?: boolean;
+
   /** Whether an unqualified call inside a type may dispatch to an inherited
    * instance method. Languages such as Swift allow implicit-self lookup,
    * while Python/JavaScript/PHP require an explicit receiver. */
@@ -1685,7 +1689,7 @@ export interface ScopeResolver {
    * Opting in is per-language ON PURPOSE rather than universal, for two
    * reasons. Correctness: `bare` would mistype `stat(&st).field` in C,
    * where a struct and a function may share a name and the free call is
-   * NOT a construction. Evidence: PHP, Swift, Dart and Kotlin already
+   * NOT a construction. Evidence: PHP, Swift and Dart already
    * resolve this shape through their own capture-side paths (verified
    * per language — the receiver typing here changed nothing for them),
    * so they stay unwired rather than carrying a redundant declaration.

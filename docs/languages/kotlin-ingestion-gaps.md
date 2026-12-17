@@ -37,11 +37,12 @@ Every applicable shape in this row resolves. Separate qualified-factory controls
 
 ## Code and regression entry points
 
+- [Kotlin compiler fixtures](../../gitnexus/tools/compiler-conformance/kotlin/fixtures.json) and [package visibility checks](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/kotlin-package-functions.test.ts).
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/kotlin/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/kotlin/scope-resolver.ts).
-- [kotlin-qualified-factory-implicit-receivers.test.ts](../../gitnexus/test/integration/kotlin-qualified-factory-implicit-receivers.test.ts).
-- [kotlin-qualified-factory-type-ownership.test.ts](../../gitnexus/test/integration/kotlin-qualified-factory-type-ownership.test.ts).
-- [kotlin-qualified-factory-identifier-review.test.ts](../../gitnexus/test/integration/kotlin-qualified-factory-identifier-review.test.ts).
+- [kotlin-qualified-factory-implicit-receivers.test.ts](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/kotlin-qualified-factory-implicit-receivers.test.ts).
+- [kotlin-qualified-factory-type-ownership.test.ts](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/kotlin-qualified-factory-type-ownership.test.ts).
+- [kotlin-qualified-factory-identifier-review.test.ts](../../gitnexus/tools/compiler-conformance/kotlin/test/resolution/kotlin-qualified-factory-identifier-review.test.ts).
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).
