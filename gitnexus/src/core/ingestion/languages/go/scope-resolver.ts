@@ -19,6 +19,7 @@ import { goRangeAssignmentMember } from './range-assignment.js';
 import { goCallResultElementType, goVarResultNeedsSelection } from './var-spec.js';
 import { goReceiverCallSite } from './receiver-call.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
+import { goModuleExports } from './function-local.js';
 import { bindGoIndexedCalls } from './index-call-result.js';
 import { suppressMissingGoStructMember } from './index-structure.js';
 import { goContainerElement } from './index-container.js';
@@ -52,6 +53,7 @@ export const goScopeResolver: ScopeResolver = {
   refineImportedReferences: refineGoImportedReferences,
   bindTypeReferences: (_files, scopes) => goConversionTypeBindings(scopes),
 
+  moduleExports: goModuleExports,
   expandsWildcardTo: (targetModuleScope, parsedFiles) =>
     expandGoWildcardNames(targetModuleScope, parsedFiles),
 

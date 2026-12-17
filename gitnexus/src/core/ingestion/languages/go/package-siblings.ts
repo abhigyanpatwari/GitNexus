@@ -4,6 +4,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { GO_PREDECLARED_VALUES } from './index-operand.js';
 import { GO_INDEX_SCALAR, goTypeDeclarationKey } from './index-scalar.js';
 import { expandGoDotImports } from './expand-wildcards.js';
+import { isGoFunctionLocal } from './function-local.js';
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
 
 const packageClauses = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, string>>();
@@ -75,7 +76,7 @@ function appendToIndex(index: NameIndex, file: ParsedFile): void {
   const moduleBindings = file.scopes.find((scope) => scope.id === file.moduleScope)?.bindings;
   for (const def of file.localDefs) {
     const name = defBareName(def);
-    if (name === '') continue;
+    if (name === '' || isGoFunctionLocal(file, def)) continue;
     // A block-local type or predeclared-value shadow is invisible to its sibling files.
     const scoped =
       SCOPED_TYPES.has(def.type) ||
