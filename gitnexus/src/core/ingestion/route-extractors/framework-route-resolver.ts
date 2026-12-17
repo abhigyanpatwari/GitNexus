@@ -568,6 +568,9 @@ export function resolveFrameworkRouteFacts(
     // No call site proves an argument: evaluate the call as written, which keeps
     // an unknown mount path suppressing its child router (no invented root).
     if (!fn || !sites || fns.size > 1) return undefined;
+    // A path that is not a parameter is the same at every site: read it as the call is written,
+    // including from a constant another file declares.
+    const writtenPaths = call.paths || pathParam ? null : importedPaths(call, filePath);
     return sites.map((site) => {
       const fromSite = (expression: FrameworkExpression | undefined) => {
         const forwarded = parameter(expression);
@@ -577,7 +580,7 @@ export function resolveFrameworkRouteFacts(
       };
       return {
         receiver: fromSite(call.receiver),
-        paths: call.paths ?? (pathParam ? (site.paths[pathParam.index] ?? null) : null),
+        paths: call.paths ?? (pathParam ? (site.paths[pathParam.index] ?? null) : writtenPaths),
         argument: fromSite,
       };
     });

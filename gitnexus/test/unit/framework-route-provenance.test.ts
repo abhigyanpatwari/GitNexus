@@ -2318,6 +2318,17 @@ describe('a route path read from a constant another file declares', () => {
       'createRequire',
       { 'paths.ts': `import { createRequire } from 'node:module'; export const USERS = '/users';` },
     ],
+    [
+      'createRequire through require',
+      {
+        'paths.ts': `import './setup'; export const USERS = '/users';`,
+        'setup.js': `const { createRequire } = require('module'); createRequire(__filename)('./server');`,
+      },
+    ],
+    [
+      'createRequire through import()',
+      { 'paths.ts': `import('node:module'); export const USERS = '/users';` },
+    ],
     ['eval', { 'paths.ts': `eval(code); export const USERS = '/users';` }],
     ['an export let', { 'paths.ts': `export let USERS = '/users';` }],
     ['a CommonJS module', { 'paths.ts': `const USERS = '/users'; module.exports = { USERS };` }],
@@ -2396,7 +2407,19 @@ describe('a route path read from a constant another file declares', () => {
     ).toEqual([]);
   });
 
-  it('leaves same-file constants and unrelated resolution unchanged', () => {
+  it('reads an imported path inside a helper whose receiver is forwarded from its call site', () => {
+    expect(
+      served({
+        'paths.ts': `export const USERS = '/users';`,
+        'server.ts': `${SERVER} import {USERS} from './paths';
+          function mount(target) { target.get(USERS, h); } mount(app);`,
+      }),
+    ).toEqual(['GET /users']);
+  });
+
+  it('leaves same-file constants and calls that register nothing unchanged', () => {
+    // `use` with only a path mounts nothing, and a verb with only a path has no handler, so
+    // neither registers a route whatever the path is.
     expect(
       served({
         'paths.ts': `export const USERS = '/users';`,

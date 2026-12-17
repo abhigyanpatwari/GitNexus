@@ -129,6 +129,11 @@ export function extractFrameworkRouteFacts(
   const { bindingId, isGlobal, ambiguous } = lexical;
   const moduleSources = new Set<string>();
   let dynamicLoads = false;
+  const loadsModule = (specifier: string): void => {
+    moduleSources.add(specifier);
+    // `createRequire` from `module` loads modules no specifier names, however `module` is loaded.
+    if (specifier === 'module' || specifier === 'node:module') dynamicLoads = true;
+  };
   /** Identifier reads that leave a plain member read, kept until import bindings are all known. */
   const escapingReads: Node[] = [];
   /** `require('…')` / `import('…')` results that leave a declaration or a member read. */
@@ -303,13 +308,11 @@ export function extractFrameworkRouteFacts(
           .find((child) => child.type === 'import_require_clause')
           ?.childForFieldName('source');
       const specifier = source && plainString(source);
-      if (specifier !== null && specifier !== undefined) moduleSources.add(specifier);
-      // `createRequire` loads modules no specifier above names.
-      if (specifier === 'module' || specifier === 'node:module') dynamicLoads = true;
+      if (specifier !== null && specifier !== undefined) loadsModule(specifier);
     } else if (type === 'export_statement' && !typeOnlyStatement(node)) {
       const source = node.childForFieldName('source');
       const specifier = source && plainString(source);
-      if (specifier) moduleSources.add(specifier);
+      if (specifier) loadsModule(specifier);
     } else if (type === 'call_expression') {
       const callee = node.childForFieldName('function');
       const arguments_ = args(node);
@@ -318,7 +321,7 @@ export function extractFrameworkRouteFacts(
         callee?.type === 'import' ||
         (callee?.type === 'identifier' && callee.text === 'require' && isGlobal(callee, 'require'));
       if (loads && specifier) {
-        moduleSources.add(specifier);
+        loadsModule(specifier);
         // `import()` hands its namespace to a callback; a required value that is not bound or
         // read through a member is handed on as well.
         const parent = node.parent;
