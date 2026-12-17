@@ -17,6 +17,7 @@ import {
   normalizeKotlinType,
 } from '../../src/core/ingestion/languages/kotlin/interpret.js';
 import { kotlinNominalType } from '../../src/core/ingestion/languages/kotlin/nullable-heritage.js';
+import { kotlinScopeResolver } from '../../src/core/ingestion/languages/kotlin/scope-resolver.js';
 
 function captureTexts(source: string): Array<Record<string, string>> {
   return emitKotlinScopeCaptures(source, 'fixture.kt').map((match) =>
@@ -404,6 +405,16 @@ interface Ordinary { fun run(): String }
     } finally {
       setKotlinWorkspaceFacts(filePath);
     }
+  });
+
+  it('drops projects from a Gradle settings file absent in the next workspace', async () => {
+    const filePath = 'previous/settings.gradle.kts';
+    emitKotlinScopeCaptures('include(":lib")\n', filePath);
+    expect(collectKotlinCaptureSideChannel(filePath)?.gradleProjects).toEqual(['lib']);
+
+    await kotlinScopeResolver.loadResolutionConfig?.('/next-workspace');
+
+    expect(collectKotlinCaptureSideChannel(filePath)?.gradleProjects).toBeUndefined();
   });
 
   it('discards previous package and literal types when replay has no capture data', () => {
