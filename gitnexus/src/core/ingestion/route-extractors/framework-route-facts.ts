@@ -332,18 +332,32 @@ export function extractFrameworkRouteFacts(
           escapingLoads.push({ kind: 'import', source: specifier, name: '*' });
       } else if (loads) dynamicLoads = true;
       else if (
-        (callee?.type === 'identifier' &&
-          ['eval', 'Function'].includes(callee.text) &&
-          isGlobal(callee, callee.text)) ||
-        (callee?.type === 'member_expression' &&
-          callee.childForFieldName('property')?.text === 'require')
+        callee?.type === 'identifier' &&
+        ['eval', 'Function'].includes(callee.text) &&
+        isGlobal(callee, callee.text)
       )
         dynamicLoads = true;
-    } else if (
-      type === 'new_expression' &&
-      node.childForFieldName('constructor')?.text === 'Function'
-    ) {
-      dynamicLoads = true;
+      else if (
+        callee?.type === 'member_expression' &&
+        callee.childForFieldName('property')?.text === 'require'
+      ) {
+        // `module.require('./x')` loads like `require`, and `module` can be reached under any
+        // name. So a `.require` call with a literal specifier is followed as a load whose result
+        // may be rewritten (`logger.require('debug')` only adds an unresolved package name), and
+        // one without a literal can load anything.
+        if (specifier) {
+          loadsModule(specifier);
+          escapingLoads.push({ kind: 'import', source: specifier, name: '*' });
+        } else dynamicLoads = true;
+      }
+    } else if (type === 'new_expression') {
+      const constructor = node.childForFieldName('constructor');
+      if (
+        constructor?.type === 'identifier' &&
+        constructor.text === 'Function' &&
+        isGlobal(constructor, 'Function')
+      )
+        dynamicLoads = true;
     }
     if (
       type === 'identifier' &&

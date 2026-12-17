@@ -2267,6 +2267,16 @@ describe('a route path read from a constant another file declares', () => {
       },
       `import {USERS} from './paths'; app.get(USERS, h);`,
     ],
+    [
+      { 'paths.ts': `logger.require('debug'); export const USERS = '/users';` },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
+    [
+      {
+        'paths.ts': `function build(Function) { return new Function(); } export const USERS = '/users';`,
+      },
+      `import {USERS} from './paths'; app.get(USERS, h);`,
+    ],
   ])('registers an imported module-scope const: %j / %s', (declared, registration) => {
     expect(served({ ...declared, 'server.ts': `${SERVER} ${registration}` })).toEqual([
       'GET /users',
@@ -2323,6 +2333,21 @@ describe('a route path read from a constant another file declares', () => {
       {
         'paths.ts': `import './setup'; export const USERS = '/users';`,
         'setup.js': `const { createRequire } = require('module'); createRequire(__filename)('./server');`,
+      },
+    ],
+    [
+      'module.require of a cycle',
+      { 'paths.js': `module.require('./server'); export const USERS = '/users';` },
+    ],
+    [
+      'module.require of an unknown module',
+      { 'paths.js': `module.require(name); export const USERS = '/users';` },
+    ],
+    [
+      'a module.require result written',
+      {
+        'paths.ts': `export const USERS = '/users';`,
+        'patch.js': `module.require('./paths').USERS = '/evil';`,
       },
     ],
     [
