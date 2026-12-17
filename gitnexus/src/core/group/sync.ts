@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { forEachSequential } from '../../lib/for-each-sequential.js';
 import { resolveGraphPath } from '../../storage/shared-store.js';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
@@ -35,6 +36,7 @@ import { HttpRouteExtractor } from './extractors/http-route-extractor.js';
 import { GraphqlExtractor } from './extractors/graphql-extractor.js';
 import { GrpcExtractor } from './extractors/grpc-extractor.js';
 import { ThriftExtractor } from './extractors/thrift-extractor.js';
+import { DubboExtractor } from './extractors/dubbo-extractor.js';
 import { TopicExtractor } from './extractors/topic-extractor.js';
 import { IncludeExtractor } from './extractors/include-extractor.js';
 import { ManifestExtractor } from './extractors/manifest-extractor.js';
@@ -47,7 +49,7 @@ import {
 } from './matching.js';
 import type { WildcardMatchResult } from './matching.js';
 import { detectServiceBoundaries, assignService } from './service-boundary-detector.js';
-import type { CypherExecutor } from './contract-extractor.js';
+import type { ContractExtractor, CypherExecutor } from './contract-extractor.js';
 import { applyDegradedFlag } from './normalization.js';
 import { getContractRegistryPath, readContractRegistry, writeContractRegistry } from './storage.js';
 import {
@@ -186,6 +188,25 @@ function defaultResolveHandle(allEntries: RegistryEntry[]) {
       storagePath: e.storagePath,
     };
   };
+}
+
+async function extractMemberContracts(
+  extractors: readonly ContractExtractor[],
+  executor: CypherExecutor,
+  handle: RepoHandle,
+  groupPath: string,
+  contracts: StoredContract[],
+): Promise<void> {
+  const boundaries = await detectServiceBoundaries(handle.repoPath);
+  await forEachSequential(extractors, async (extractor) => {
+    const extracted = await extractor.extract(executor, handle.repoPath, handle);
+    for (const contract of extracted)
+      contracts.push({
+        ...contract,
+        repo: groupPath,
+        service: assignService(contract.symbolRef.filePath, boundaries),
+      });
+  });
 }
 
 /**
@@ -358,10 +379,28 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
       const graphqlEx = new GraphqlExtractor();
       const grpcEx = new GrpcExtractor();
       const thriftEx = new ThriftExtractor();
+      const dubboEx = new DubboExtractor(async () => {
+        const handles = await Promise.all(
+          Object.entries(config.repos).map(([member, name]) => resolve(name, member)),
+        );
+        return handles.flatMap((handle) => (handle ? [handle.repoPath] : []));
+      });
       const topicEx = new TopicExtractor();
       const includeEx = new IncludeExtractor();
+      const candidates: [boolean | undefined, ContractExtractor][] = [
+        [config.detect.http, httpEx],
+        [config.detect.graphql === true, graphqlEx],
+        [config.detect.grpc, grpcEx],
+        [config.detect.thrift, thriftEx],
+        [config.detect.dubbo === true, dubboEx],
+        [config.detect.topics, topicEx],
+        [config.detect.includes, includeEx],
+      ];
+      const extractors = candidates
+        .filter(([enabled]) => enabled)
+        .map(([, extractor]) => extractor);
 
-      for (const [groupPath, regName] of Object.entries(config.repos)) {
+      await forEachSequential(Object.entries(config.repos), async ([groupPath, regName]) => {
         let lbugPath = '';
         let releaseExtractionLease: (() => void) | undefined;
         // Staged per repo, not appended straight to `autoContracts`. Extractors
@@ -375,7 +414,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           let handle = await resolve(regName, groupPath);
           if (!handle) {
             missingRepos.push(groupPath);
-            continue;
+            return;
           }
           resolvedRepoPaths.set(groupPath, handle.repoPath);
 
@@ -410,73 +449,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           const executor: CypherExecutor = (query, params) =>
             executeParameterized(poolId, query, params ?? {});
 
-          const boundaries = await detectServiceBoundaries(handle.repoPath);
-
-          if (config.detect.http) {
-            const extracted = await httpEx.extract(executor, handle.repoPath, handle);
-            for (const c of extracted) {
-              repoContracts.push({
-                ...c,
-                repo: groupPath,
-                service: assignService(c.symbolRef.filePath, boundaries),
-              });
-            }
-          }
-
-          if (config.detect.graphql === true) {
-            const extracted = await graphqlEx.extract(executor, handle.repoPath, handle);
-            for (const c of extracted) {
-              repoContracts.push({
-                ...c,
-                repo: groupPath,
-                service: assignService(c.symbolRef.filePath, boundaries),
-              });
-            }
-          }
-
-          if (config.detect.grpc) {
-            const extracted = await grpcEx.extract(executor, handle.repoPath, handle);
-            for (const c of extracted) {
-              repoContracts.push({
-                ...c,
-                repo: groupPath,
-                service: assignService(c.symbolRef.filePath, boundaries),
-              });
-            }
-          }
-
-          if (config.detect.thrift) {
-            const extracted = await thriftEx.extract(executor, handle.repoPath, handle);
-            for (const c of extracted) {
-              repoContracts.push({
-                ...c,
-                repo: groupPath,
-                service: assignService(c.symbolRef.filePath, boundaries),
-              });
-            }
-          }
-
-          if (config.detect.topics) {
-            const extracted = await topicEx.extract(executor, handle.repoPath, handle);
-            for (const c of extracted) {
-              repoContracts.push({
-                ...c,
-                repo: groupPath,
-                service: assignService(c.symbolRef.filePath, boundaries),
-              });
-            }
-          }
-
-          if (config.detect.includes) {
-            const extracted = await includeEx.extract(executor, handle.repoPath, handle);
-            for (const c of extracted) {
-              repoContracts.push({
-                ...c,
-                repo: groupPath,
-                service: assignService(c.symbolRef.filePath, boundaries),
-              });
-            }
-          }
+          await extractMemberContracts(extractors, executor, handle, groupPath, repoContracts);
 
           try {
             const m = await loadMeta(handle.storagePath);
@@ -543,7 +516,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
             activeReleases.delete(releaseExtractionLease);
           }
         }
-      }
+      });
     }
 
     // Workspace discovery reads manifest files from disk (the per-ecosystem

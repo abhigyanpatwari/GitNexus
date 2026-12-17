@@ -485,6 +485,50 @@ describe('writeBridge + read', () => {
     await closeBridgeDb(handle!);
   });
 
+  itLbugReopen(
+    'persists known overload links and reports an ambiguous name-only link as dropped',
+    async () => {
+      const provider = makeContract();
+      const consumers = ['a', '', 'b'].map((symbolUid) =>
+        makeContract({
+          repo: 'client',
+          role: 'consumer',
+          symbolUid,
+          symbolName: 'load',
+          symbolRef: { filePath: 'client.ts', name: 'load' },
+        }),
+      );
+      const links: CrossLink[] = consumers.map((from) => ({
+        from,
+        to: provider,
+        type: 'http',
+        contractId: provider.contractId,
+        matchType: 'exact',
+        confidence: 1,
+      }));
+      const report = await writeBridge(tmpDir, {
+        contracts: [...consumers, provider],
+        crossLinks: links,
+        missingRepos: [],
+        repoSnapshots: {},
+      });
+      expect(report.linksInserted).toBe(2);
+      expect(report.linksDroppedMissingNode).toBe(1);
+      const handle = await openBridgeDbReadOnly(tmpDir);
+      expect(handle).not.toBeNull();
+      if (!handle) throw new Error('bridge was not written');
+      try {
+        const rows = await queryBridge<{ uid: string }>(
+          handle,
+          'MATCH (a:Contract)-[:ContractLink]->(:Contract) RETURN a.symbolUid AS uid ORDER BY uid',
+        );
+        expect(rows).toEqual([{ uid: 'a' }, { uid: 'b' }]);
+      } finally {
+        await closeBridgeDb(handle);
+      }
+    },
+  );
+
   it('test_openBridgeDbReadOnly_returns_null_for_missing', async () => {
     const handle = await openBridgeDbReadOnly(path.join(tmpDir, 'nonexistent'));
     expect(handle).toBeNull();
