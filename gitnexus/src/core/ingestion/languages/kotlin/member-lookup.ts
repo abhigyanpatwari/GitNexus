@@ -703,8 +703,9 @@ function selectOrdinaryMember(
   // An index site (#4461) must keep the selected `get` here: the compound
   // receiver's subscript path calls this resolver with an explicit receiver
   // and would otherwise bail out to shared dispatch, which never runs for
-  // synthetic index forms.
-  if (site.callForm === 'index') return inherited ? undefined : result;
+  // synthetic index forms. Inherited operators count — `List` may only
+  // inherit `get` from a base class.
+  if (site.callForm === 'index') return result;
   if (inherited) return;
   // An implicit extension receiver has no lexical class to dispatch
   // through. Named arguments and lambdas also depend on this overload set.

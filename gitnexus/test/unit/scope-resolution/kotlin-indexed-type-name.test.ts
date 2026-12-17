@@ -26,6 +26,10 @@ describe('Kotlin indexedTypeName', () => {
     ['(User) -> Address', undefined],
     ['`List`<User>', 'List'],
     ['pkg.`List`<User>', 'pkg.List'],
+    // A user type may be named `kotlin`; only an unquoted kotlin.* qualifier
+    // is the standard library and cannot be taken over.
+    ['`kotlin`<User>', 'kotlin'],
+    ['Map.Entry<String, User>', 'Map.Entry'],
   ])('%s names %s', (type, name) => {
     expect(kotlinIndexedTypeName(type)).toBe(name);
     expect(resolver?.indexedTypeName?.(type)).toBe(name);
