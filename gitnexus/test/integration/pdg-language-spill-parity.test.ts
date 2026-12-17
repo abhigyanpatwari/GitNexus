@@ -39,6 +39,10 @@ const fixtures: Partial<Record<SupportedLanguages, [filename: string, source?: s
     'sample.cbl',
     '       >>SOURCE FORMAT FREE\nidentification division.\nprogram-id. Counter.\ndata division.\nworking-storage section.\n01 X PIC 9.\nprocedure division.\nif x = 1\nmove 2 to x\nelse\nmove 3 to x\nend-if\ndisplay x\ngoback.\nend program Counter.\n',
   ],
+  plsql: [
+    'sample.sql',
+    'CREATE OR REPLACE FUNCTION choose(x IN NUMBER) RETURN NUMBER IS\nBEGIN\n  IF x > 0 THEN\n    RETURN 1;\n  END IF;\n  RETURN 2;\nEND choose;\n/\n',
+  ],
 };
 
 const pdgLanguages = Object.values(SupportedLanguages).filter((language) => {

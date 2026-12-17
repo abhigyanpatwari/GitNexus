@@ -27,6 +27,7 @@ receiver examples do not establish whole-language, CFG/PDG or rename completenes
 | [JavaScript](javascript-ingestion-gaps.md)   | Preserve JSDoc container evidence for indexed receivers.                 |
 | [Kotlin](kotlin-ingestion-gaps.md)           | Inventory companion and inherited-receiver limits.                       |
 | [Objective-C](objective-c-ingestion-gaps.md) | Add receiver measurements without weakening dynamic-dispatch boundaries. |
+| [PL/SQL](plsql-ingestion-gaps.md)            | Measure call and table-access recall on real Oracle package corpora.     |
 | [PHP](php-ingestion-gaps.md)                 | Retain PHPDoc container types and establish namespace owners.            |
 | [Python](python-ingestion-gaps.md)           | Audit constructor-field and module ownership coverage.                   |
 | [R](r-ingestion-gaps.md)                     | Type receivers beyond same-function constructors; revisit R-02 and R-12. |
