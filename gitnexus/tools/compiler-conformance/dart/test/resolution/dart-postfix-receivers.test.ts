@@ -11,7 +11,10 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { finalizeScopeModel } from '../../../../../dist/core/ingestion/finalize-orchestrator.js';
 import { extractParsedFile } from '../../../../../dist/core/ingestion/scope-extractor-bridge.js';
 import { emitDartScopeCaptures } from '../../../../../dist/core/ingestion/languages/dart/captures.js';
-import { normalizeDartType } from '../../../../../dist/core/ingestion/languages/dart/interpret.js';
+import {
+  interpretDartTypeBinding,
+  normalizeDartType,
+} from '../../../../../dist/core/ingestion/languages/dart/interpret.js';
 import { collectDartCaptureSideChannel } from '../../../../../dist/core/ingestion/languages/dart/language-version.js';
 import { dartScopeResolver } from '../../../../../dist/core/ingestion/languages/dart/scope-resolver.js';
 
@@ -289,6 +292,45 @@ describe('Dart typed postfix receivers', () => {
 });
 
 describe('a prefixed Dart List', () => {
+  it('preserves List-returning callbacks in parameters, locals and return types', () => {
+    const generic = 'sdk.List<model.User?> Function<T>(T value)?';
+    expect(normalizeDartType('List<int> Function()')).toBe('List<int> Function()');
+    expect(normalizeDartType(generic)).toBe(generic);
+    const captures = emitDartScopeCaptures(
+      `import 'dart:core';
+import 'dart:core' as sdk;
+import 'models.dart' as model;
+List<int> Function() factory() => () => [];
+void use(${generic} callback) { List<int> Function()? local = null; }
+sdk.List<int>? items() => null;`,
+      'callbacks.dart',
+    );
+    const bindings = new Map<string, string>();
+    for (const capture of captures) {
+      const binding = interpretDartTypeBinding(capture);
+      if (binding) bindings.set(binding.boundName, binding.rawTypeName);
+    }
+    expect(bindings.get('factory')).toBe('List<int> Function()');
+    expect(bindings.get('callback')).toBe(generic);
+    expect(bindings.get('local')).toBe('List<int> Function()?');
+    expect(bindings.get('items')).toBe('sdk.List<int>?');
+    const lists = captures
+      .filter((capture) => capture['@declaration.return-type'])
+      .map((capture) => capture['@declaration.name']?.text);
+    expect(lists).toEqual(['items']);
+  });
+
+  it('distinguishes a list from a List-returning callback on cache replay', async () => {
+    await assertCachedCalls(
+      {
+        'writers.dart': `class Writer { void write() {} }
+void invalid(List<Writer> Function() getWriters) { getWriters[0].write(); }
+void valid(List<Writer> writers) { writers[0].write(); }`,
+      },
+      ['Function:writers.dart:valid -> Method:writers.dart:Writer.write#0'],
+    );
+  }, 120_000);
+
   it('preserves a nullable container and a qualified element when normalizing', () => {
     expect(normalizeDartType('core.List<User>?')).toBe('core.List<User>?');
     expect(normalizeDartType('core.List<data.User?>?')).toBe('core.List<data.User?>?');

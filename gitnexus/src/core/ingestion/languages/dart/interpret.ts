@@ -100,8 +100,12 @@ const BARE_CONTAINER_TYPES: ReadonlySet<string> = new Set([
   'Optional',
 ]);
 
+// A callback's return type and a record's fields can have their own prefixes.
+const FUNCTION_OR_RECORD = /\)\??$/;
+
 export function normalizeDartType(text: string): string {
   let s = text.trim();
+  if (FUNCTION_OR_RECORD.test(s)) return s;
   // Keep the element type for the index step only. A dynamic or void
   // element gives the resolver no usable type fact at this binding.
   if (listType.test(s)) {
@@ -363,7 +367,7 @@ function bindingType(captures: CaptureMatch, text: string): string {
     // The nominal parser cannot represent callback signatures. Preserve the
     // outer type so List<T> Function() and List<int Function()> remain distinct
     // until the index step has checked whether List is an integer alias.
-    if (listType.test(text) && text.includes('(')) return text;
+    if (FUNCTION_OR_RECORD.test(text) || (listType.test(text) && text.includes('('))) return text;
     if (/^(?:List|Set|Iterable|Future|FutureOr|Stream)\??$/.test(text))
       return text.replace(/\?$/, '') + '<dynamic>';
     if (/^(?:Set|Iterable|Future|FutureOr|Stream)</.test(text)) return text;

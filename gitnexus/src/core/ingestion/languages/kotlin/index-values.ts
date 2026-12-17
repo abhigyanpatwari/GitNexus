@@ -18,18 +18,8 @@ const named = (node: SyntaxNode, kind: string) =>
 
 export function simpleValue(node: SyntaxNode | undefined): string | undefined {
   switch (node?.type) {
-    case 'prefix_expression': {
-      const sign = node.firstChild?.type;
-      if (sign !== '+' && sign !== '-') return;
-      // Only a literal has a known built-in operator. A user type can
-      // overload unary minus or plus with an unrelated return type.
-      let operand = node.namedChildren.find((child) => !child.isExtra);
-      while (operand?.type === 'parenthesized_expression')
-        operand = operand.namedChildren.find((child) => !child.isExtra);
-      // Unsigned values have no built-in unary plus or minus.
-      if (operand?.type === 'unsigned_literal') return;
-      return operand && numericLiteralType(operand, sign === '-');
-    }
+    case 'prefix_expression':
+      return signedLiteralType(node);
     case 'string_literal':
     case 'line_string_literal':
     case 'multi_line_string_literal':
@@ -43,18 +33,41 @@ export function simpleValue(node: SyntaxNode | undefined): string | undefined {
   }
 }
 
+function signedLiteralType(node: SyntaxNode): string | undefined {
+  // Fold all signs before checking width. K2 selects Long for -(-2147483648).
+  let negative = false;
+  let operand: SyntaxNode | undefined = node;
+  while (operand?.type === 'prefix_expression' || operand?.type === 'parenthesized_expression') {
+    if (operand.type === 'prefix_expression') {
+      const sign = operand.firstChild?.type;
+      if (sign === '-') negative = !negative;
+      else if (sign !== '+') return;
+    }
+    operand = operand.namedChildren.find((child) => !child.isExtra);
+  }
+  // Unsigned literals have no built-in signs. User types can overload them.
+  if (!operand || operand.type === 'unsigned_literal') return;
+  return numericLiteralType(operand, negative);
+}
+
+function signedIntegerLiteralType(node: SyntaxNode, negative: boolean): string | undefined {
+  const explicitLong = node.type === 'long_literal';
+  if (explicitLong && !node.text.endsWith('L')) return;
+  // K2 rejects a magnitude beyond Long.MAX_VALUE before applying signs,
+  // but uses the signed value to decide whether Int.MIN_VALUE fits.
+  const magnitude = safeInteger(explicitLong ? node.text.slice(0, -1) : node.text);
+  if (BigInt.asIntN(64, magnitude) !== magnitude) return;
+  const value = negative ? -magnitude : magnitude;
+  return !explicitLong && BigInt.asIntN(32, value) === value ? 'Int' : 'Long';
+}
+
 function numericLiteralType(node: SyntaxNode, negative: boolean): string | undefined {
   switch (node.type) {
     case 'integer_literal':
     case 'bin_literal':
-    case 'hex_literal': {
-      // Apply the sign before checking the width so Int.MIN_VALUE fits.
-      const value = safeInteger(node.text) * (negative ? -1n : 1n);
-      if (BigInt.asIntN(64, value) !== value) return;
-      return BigInt.asIntN(32, value) === value ? 'Int' : 'Long';
-    }
+    case 'hex_literal':
     case 'long_literal':
-      return 'Long';
+      return signedIntegerLiteralType(node, negative);
     case 'unsigned_literal': {
       // The grammar keeps the digits in the child. Kotlin accepts u or U,
       // followed only by uppercase L. K2 rejects 1ul and 1Ul at parse time.
@@ -70,7 +83,7 @@ function numericLiteralType(node: SyntaxNode, negative: boolean): string | undef
 function safeInteger(token: string): bigint {
   const clean = token.replaceAll('_', '');
   // A full-width binary literal has 64 digits plus the 0b prefix.
-  if (clean.length > 66 || !/^(?:0x[0-9a-f]+|0b[01]+|\d+)$/i.test(clean)) return 1n << 64n;
+  if (clean.length > 66 || !/^(?:0x[0-9a-f]+|0b[01]+|0|[1-9]\d*)$/i.test(clean)) return 1n << 64n;
   return BigInt(clean);
 }
 

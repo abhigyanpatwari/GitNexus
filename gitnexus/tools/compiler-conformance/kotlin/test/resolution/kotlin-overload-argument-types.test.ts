@@ -11,6 +11,42 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, getRelationships, useFixture } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 
+it('selects numeric overloads from nested unary signs before and after cache replay', async () => {
+  await assertCachedCalls(
+    {
+      'Signed.kt': `package signed
+fun pick(n: Int) = 1
+fun pick(n: Long) = 2
+fun pick(n: Float) = 3
+fun pick(n: Double) = 4
+fun spaced() = pick(- -1)
+fun nested() = pick(-(-1))
+fun commented() = pick(+ /* sign */ ( /* value */ -1L))
+fun positive() = pick(-(-2_147_483_648))
+fun minimum() = pick(-(+2_147_483_648))
+fun largest() = pick(-(-0x7fff_ffff_ffff_ffffL))
+fun fraction() = pick(+(-1.5F))
+fun decimal() = pick(-(+1.5))
+fun unsigned() = pick(-(-1u))
+fun increment() = pick(-(++2))
+fun outside() = pick(-(+9223372036854775808))
+fun overflow() = pick(-(-9223372036854775809L))
+fun lower() = pick(+(-1l))
+fun leading() = pick(+(-01))`,
+    },
+    [
+      'Function:Signed.kt:spaced#0 -> Function:Signed.kt:pick#1~Int',
+      'Function:Signed.kt:nested#0 -> Function:Signed.kt:pick#1~Int',
+      'Function:Signed.kt:commented#0 -> Function:Signed.kt:pick#1~Long',
+      'Function:Signed.kt:positive#0 -> Function:Signed.kt:pick#1~Long',
+      'Function:Signed.kt:minimum#0 -> Function:Signed.kt:pick#1~Int',
+      'Function:Signed.kt:largest#0 -> Function:Signed.kt:pick#1~Long',
+      'Function:Signed.kt:fraction#0 -> Function:Signed.kt:pick#1~Float',
+      'Function:Signed.kt:decimal#0 -> Function:Signed.kt:pick#1~Double',
+    ],
+  );
+}, 120_000);
+
 it('selects named member overloads from labels, types and lambda arity', async () => {
   await assertCachedCalls(
     {
