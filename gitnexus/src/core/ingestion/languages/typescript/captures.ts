@@ -68,7 +68,9 @@ import {
 import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
+  isSymbolShadowed,
   methodPropertyName,
+  patternDeclaresName,
   signedNumericLiteral,
 } from './identifiers.js';
 import { defaultFactoryResult } from './default-factory.js';
@@ -165,6 +167,31 @@ function callsParentMethod(expr: SyntaxNode, methodName: string | undefined): bo
   );
 }
 
+/** Include captured assignments, but leave a nested function's own bindings alone. */
+function methodWriteLookup(body: SyntaxNode | null) {
+  let writes: SyntaxNode[] | undefined;
+  return (name: string): boolean => {
+    if (!body) return false;
+    writes ??= body.descendantsOfType([
+      'assignment_expression',
+      'augmented_assignment_expression',
+      'update_expression',
+      'for_in_statement',
+    ]);
+    const canonical = canonicalTypeScriptName(name);
+    return writes.some((write) => {
+      const kind = write.childForFieldName('kind')?.type;
+      if (kind === 'let' || kind === 'const') return false;
+      const target = write.childForFieldName(
+        write.type === 'update_expression' ? 'argument' : 'left',
+      );
+      if (!target || !patternDeclaresName(unwrapTransparentReceiver(target), canonical))
+        return false;
+      return !isSymbolShadowed(write, canonical, body);
+    });
+  };
+}
+
 function classifyTsJsUntypedMethodReturn(
   fnNode: SyntaxNode,
   methodName: string | undefined,
@@ -177,8 +204,9 @@ function classifyTsJsUntypedMethodReturn(
   if (fnNode.children.some((child) => WRAPPED_METHOD_MODIFIERS.has(child.type))) {
     return declared ? undefined : 'unknown';
   }
-  let unshadowed: boolean | undefined;
-  const kind = classifyUntypedMethodReturn(fnNode.childForFieldName('body'), {
+  const body = fnNode.childForFieldName('body');
+  const isWritten = methodWriteLookup(body);
+  const kind = classifyUntypedMethodReturn(body, {
     nestedScopeTypes: TS_JS_NESTED_SCOPE_TYPES,
     blockTypes: STATEMENT_BLOCK,
     returnNodeType: 'return_statement',
@@ -189,18 +217,17 @@ function classifyTsJsUntypedMethodReturn(
     isSelfExpr: (expr) => expr.type === 'this',
     isSelfConstructionExpr: (expr) => {
       const ctor = expr.type === 'new_expression' ? expr.childForFieldName('constructor') : null;
-      if (ctor?.type !== 'identifier' || ctor.text !== className) return false;
-      // A parameter or local binding can hide the enclosing class.
-      unshadowed ??= !fnNode
-        .descendantsOfType('identifier')
-        .some(
-          (id) =>
-            id.text === className && id.parent?.childForFieldName('constructor')?.id !== id.id,
-        );
-      return unshadowed;
+      if (ctor?.type !== 'identifier' || !className) return false;
+      const name = canonicalTypeScriptName(className);
+      return (
+        canonicalTypeScriptName(ctor.text) === name &&
+        !isSymbolShadowed(ctor, name, fnNode.parent) &&
+        !isWritten(name)
+      );
     },
     isSuperCallExpr: (expr) => callsParentMethod(expr, methodName),
     aliasName: (expr) => (expr.type === 'identifier' ? expr.text : undefined),
+    isAliasWritten: isWritten,
     parseSimpleAssignment: methodAliasAssignment,
     extractExhaustiveBranchArms: conditionalArms,
   });

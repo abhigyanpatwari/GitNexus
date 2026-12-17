@@ -83,12 +83,20 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
 
   const binding = interpretTsTypeBinding(resolvedTags);
   if (!binding) return null;
-  // Preserve ordinary type lookup while withholding the spelling used as index evidence.
+  const written = typeCap?.text.trim();
   if (captures['@jsdoc.shadowed-array']) {
+    // A custom container is neither an indexable array nor a receiver of
+    // the methods shared by its element types.
+    if (written?.includes('|')) {
+      const container = written.startsWith('ReadonlyArray') ? 'ReadonlyArray' : 'Array';
+      return { ...binding, rawTypeName: container, declaredSpelling: container };
+    }
     return { ...binding, declaredSpelling: binding.rawTypeName };
   }
-  if (unionText?.includes('|') && typeCap && typeCap.text.trim() !== binding.rawTypeName) {
-    return { ...binding, declaredSpelling: typeCap.text.trim() };
+  // The TypeScript interpreter can strip an import qualifier even when
+  // normalization declined the union. Validate dispatch against the source.
+  if (written?.includes('|') && written !== binding.rawTypeName) {
+    return { ...binding, declaredSpelling: written };
   }
   return binding;
 }

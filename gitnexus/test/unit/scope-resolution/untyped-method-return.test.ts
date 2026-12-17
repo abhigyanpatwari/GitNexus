@@ -136,6 +136,78 @@ class Factory(Allocator):
     expect(kinds['C.ret_fallthrough']).toBeUndefined();
   });
 
+  it.each([
+    ['app.ts', typescriptScopeResolver],
+    ['app.js', javascriptScopeResolver],
+  ] as const)(
+    'distinguishes class references from bindings at the construction site in %s',
+    (file, resolver) => {
+      const kinds = untypedKindsByMethod(
+        resolver,
+        `class C {
+      logged() { console.log(C); return new C(); }
+      parameter(C) { return new C(); }
+      defaultValue(value = C) { return new C(); }
+      destructured({ C }) { return new C(); }
+      withDefault({ C = Other }) { return new C(); }
+      renamed({ C: other }) { return new C(); }
+      nested() { function log(C) { console.log(C); } return new C(); }
+      local() { const C = Other; return new C(); }
+      escaped() { function \\u0043() {} return new C(); }
+      overwritten() { C = Other; return new C(); }
+      sibling() { { const C = Other; log(C); } return new C(); }
+      hoisted() { if (flag) { var C = Other; } return new C(); }
+      branches(flag) { if (flag) { const C = Other; return new C(); } else return new C(); }
+    }`,
+        file,
+      );
+      expect(kinds).toMatchObject({
+        'C.logged': 'declaring-type',
+        'C.parameter': 'unknown',
+        'C.defaultValue': 'declaring-type',
+        'C.destructured': 'unknown',
+        'C.withDefault': 'unknown',
+        'C.renamed': 'declaring-type',
+        'C.nested': 'declaring-type',
+        'C.local': 'unknown',
+        'C.escaped': 'unknown',
+        'C.overwritten': 'unknown',
+        'C.sibling': 'declaring-type',
+        'C.hoisted': 'unknown',
+        'C.branches': 'unknown',
+      });
+    },
+  );
+
+  it('keeps aliases read by closures but rejects captured writes', () => {
+    const kinds = untypedKindsByMethod(
+      typescriptScopeResolver,
+      `class C {
+      reader() { const same = this; function read() { return same; } return same; }
+      callback() { const same = this; inspect(() => same); return same; }
+      arrow() { const same = this; const f = () => same; return same; }
+      shadow() { const same = this; function reset(same) { same = other; } return same; }
+      loopLocal() { const same = this; function visit() { for (const same of items) log(same); } return same; }
+      loopWrite() { let same = this; function visit() { for (same of items) log(same); } visit(); return same; }
+      written() { let same = this; function reset() { same = other; } reset(); return same; }
+      assigned() { let same = this; const reset = () => { same = other; }; reset(); return same; }
+      pattern() { let same = this; function update() { ({ value: same } = other); } update(); return same; }
+    }`,
+      'closures.ts',
+    );
+    expect(kinds).toMatchObject({
+      'C.reader': 'self',
+      'C.callback': 'self',
+      'C.arrow': 'self',
+      'C.shadow': 'self',
+      'C.loopLocal': 'self',
+      'C.loopWrite': 'unknown',
+      'C.written': 'unknown',
+      'C.assigned': 'unknown',
+      'C.pattern': 'unknown',
+    });
+  });
+
   it('classifies TypeScript and JavaScript untyped methods accurately', () => {
     const tsSrc = `class Q { retSuper() { return this; } }
 class Other {}

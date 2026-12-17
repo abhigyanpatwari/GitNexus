@@ -522,46 +522,62 @@ describe('di phase — Symfony constructor autowiring (#1857)', () => {
     await fs.rm(repoPath, { recursive: true, force: true });
   });
 
-  it('does not enable PHP DI when composer only requires symfony/runtime', async () => {
-    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-runtime-only-'));
-    await fs.writeFile(
-      path.join(repoPath, 'composer.json'),
-      JSON.stringify({
-        require: { 'symfony/runtime': '^7.0' },
-      }),
-      'utf8',
-    );
+  it.for(['runtime only', 'oversized', 'external link'])(
+    'ignores a Composer manifest with %s',
+    async (kind, { skip, onTestFinished }) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-manifest-'));
+      onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
+      const repoPath = path.join(root, 'project');
+      await fs.mkdir(repoPath);
+      const file = path.join(repoPath, 'composer.json');
+      const dependency = kind === 'runtime only' ? 'symfony/runtime' : 'symfony/framework-bundle';
+      const manifest = JSON.stringify({ require: { [dependency]: '^7.0' } });
+      if (kind === 'external link') {
+        const external = path.join(root, 'outside.json');
+        await fs.writeFile(external, manifest);
+        try {
+          await fs.symlink(external, file);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EPERM')
+            skip('Symlink creation is restricted');
+          throw error;
+        }
+      } else {
+        await fs.writeFile(
+          file,
+          kind === 'oversized' ? manifest.padEnd(2 * 1024 * 1024 + 1) : manifest,
+        );
+      }
 
-    const graph = createKnowledgeGraph();
-    const orderId = addNode(graph, 'Class', 'OrderService');
-    const ctorId = addNode(graph, 'Method', 'OrderService.__construct', {
-      name: '__construct',
-      parameterTypes: ['Logger'],
-      parameterCount: 1,
-      filePath: 'src/OrderService.php',
-    });
-    addHasMethod(graph, orderId, ctorId);
+      const graph = createKnowledgeGraph();
+      const orderId = addNode(graph, 'Class', 'OrderService');
+      const ctorId = addNode(graph, 'Method', 'OrderService.__construct', {
+        name: '__construct',
+        parameterTypes: ['Logger'],
+        parameterCount: 1,
+        filePath: 'src/OrderService.php',
+      });
+      addHasMethod(graph, orderId, ctorId);
 
-    const deps = new Map<string, PhaseResult<unknown>>([
-      [
-        'parse',
-        {
-          phaseName: 'parse',
-          output: { allPaths: ['composer.json', 'src/OrderService.php'] },
-          durationMs: 0,
-        },
-      ],
-    ]);
+      const deps = new Map<string, PhaseResult<unknown>>([
+        [
+          'parse',
+          {
+            phaseName: 'parse',
+            output: { allPaths: ['composer.json', 'src/OrderService.php'] },
+            durationMs: 0,
+          },
+        ],
+      ]);
 
-    const output = await symfonyConfigPhase.execute(makeCtx(graph, repoPath), deps);
-    expect(output.aliasesFound).toBe(0);
-    expect(
-      graph.getNode(ctorId)!.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY],
-    ).toBeUndefined();
-    expect(graph.getNode(orderId)!.properties[SYMFONY_DI_PROVIDER_PROPERTY]).toBeUndefined();
-
-    await fs.rm(repoPath, { recursive: true, force: true });
-  });
+      const output = await symfonyConfigPhase.execute(makeCtx(graph, repoPath), deps);
+      expect(output.aliasesFound).toBe(0);
+      expect(
+        graph.getNode(ctorId)!.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY],
+      ).toBeUndefined();
+      expect(graph.getNode(orderId)!.properties[SYMFONY_DI_PROVIDER_PROPERTY]).toBeUndefined();
+    },
+  );
 
   it('skips unqualified aliases that match multiple same-named classes', async () => {
     const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-di-'));

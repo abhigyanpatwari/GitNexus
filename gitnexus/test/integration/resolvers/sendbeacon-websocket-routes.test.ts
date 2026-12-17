@@ -60,6 +60,9 @@ describe('navigator.sendBeacon and WebSocket route mapping persistence', () => {
         export function connectVoiceJs() {
           return new WebSocket('wss://example.com/api/voice/listen');
         }
+        export function liveJs(host, port) {
+          return new WebSocket(\`wss://\${host}:\${port}/api/events/stream\`);
+        }
         export function shadowedJs(globalThis, WebSocket) {
           globalThis.navigator.sendBeacon('/api/decoy', 'ignore');
           return new WebSocket('/api/proto');
@@ -78,8 +81,9 @@ describe('navigator.sendBeacon and WebSocket route mapping persistence', () => {
       .sort();
 
     expect(fetches).toEqual([
-      'client.js -> /api/site/fail (fetch-url-match|fetches:2|via:Function:client.js:reportFailJs)',
-      'client.js -> /api/voice/listen (fetch-url-match|fetches:2|via:Function:client.js:connectVoiceJs)',
+      'client.js -> /api/events/stream (fetch-url-match|fetches:3|via:Function:client.js:liveJs)',
+      'client.js -> /api/site/fail (fetch-url-match|fetches:3|via:Function:client.js:reportFailJs)',
+      'client.js -> /api/voice/listen (fetch-url-match|fetches:3|via:Function:client.js:connectVoiceJs)',
       'client.ts -> /api/events/stream (fetch-url-match|fetches:5|via:Function:client.ts:openStreamTs)',
       'client.ts -> /api/page/live (fetch-url-match|fetches:5|via:Function:client.ts:reportLiveTs)',
       'client.ts -> /api/room/seen (fetch-url-match|fetches:5|via:Function:client.ts:openStreamTs)',

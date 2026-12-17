@@ -10,6 +10,8 @@ export interface UntypedMethodReturnConfig {
   readonly isSelfConstructionExpr?: (expr: SyntaxNode) => boolean;
   readonly isSuperCallExpr: (expr: SyntaxNode) => boolean;
   readonly aliasName?: (expr: SyntaxNode) => string | undefined;
+  /** Providers that can rule out captured writes may ignore reads in nested scopes. */
+  readonly isAliasWritten?: (name: string) => boolean;
   readonly parseSimpleAssignment?: (
     stmt: SyntaxNode,
   ) => { readonly targetName: string; readonly valueNode: SyntaxNode | null } | null;
@@ -30,16 +32,11 @@ function classifyExpr(
   return undefined;
 }
 
-/** After the initial assignments, only direct returns may mention a proven alias. */
-function returnAliases(
-  statements: readonly SyntaxNode[],
-  expressions: readonly (SyntaxNode | null)[],
-  config: UntypedMethodReturnConfig,
-): Map<string, UntypedReturnKind> {
+function initialAliases(statements: readonly SyntaxNode[], config: UntypedMethodReturnConfig) {
   const aliases = new Map<string, UntypedReturnKind>();
   const nameOf = config.aliasName;
-  if (!nameOf || !config.parseSimpleAssignment) return aliases;
   let prefix = 0;
+  if (!nameOf || !config.parseSimpleAssignment) return { aliases, prefix };
   for (const statement of statements) {
     const assignment = config.parseSimpleAssignment(statement);
     if (!assignment) break;
@@ -49,11 +46,26 @@ function returnAliases(
     else aliases.delete(assignment.targetName);
     prefix++;
   }
+  return { aliases, prefix };
+}
+
+/** After initialization, only direct returns may mention a proven alias in this scope. */
+function returnAliases(
+  statements: readonly SyntaxNode[],
+  expressions: readonly (SyntaxNode | null)[],
+  config: UntypedMethodReturnConfig,
+): Map<string, UntypedReturnKind> {
+  const { aliases, prefix } = initialAliases(statements, config);
   if (!aliases.size) return aliases;
+  // A closure can also appear in an initializer consumed by the prefix above.
+  for (const name of aliases.keys()) {
+    if (config.isAliasWritten?.(name)) aliases.delete(name);
+  }
   const returns = new Set(expressions.map((expr) => expr?.id));
   const pending = statements.slice(prefix);
   for (let node = pending.pop(); node; node = pending.pop()) {
-    const name = nameOf(node);
+    if (config.isAliasWritten && config.nestedScopeTypes.has(node.type)) continue;
+    const name = config.aliasName?.(node);
     if (name && !returns.has(node.id)) aliases.delete(name);
     pending.push(...node.namedChildren);
   }

@@ -15,6 +15,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { Minimatch } from 'minimatch';
 import { SupportedLanguages, type GraphNode } from 'gitnexus-shared';
+import { readSafeBounded } from '../../../group/extractors/fs-utils.js';
 import { isProviderMatch } from '../../di-extractors/types.js';
 import { directoryOf } from '../../scope-resolution/utils/name-fallback-visibility.js';
 import { applicationRootResolver } from './application-root.js';
@@ -303,11 +304,9 @@ async function collectServiceYamlPaths(
 }
 
 async function composerRequiresSymfony(repoPath: string): Promise<boolean> {
-  const composerPath = path.join(repoPath, 'composer.json');
+  const raw = await readSafeBounded(repoPath, 'composer.json', MAX_CONFIG_FILE_BYTES);
+  if (raw === null) return false;
   try {
-    const stat = await fs.stat(composerPath);
-    if (!stat.isFile() || stat.size > MAX_CONFIG_FILE_BYTES) return false;
-    const raw = await fs.readFile(composerPath, 'utf8');
     const json = JSON.parse(raw) as {
       require?: Record<string, string>;
       'require-dev'?: Record<string, string>;
@@ -384,13 +383,8 @@ async function readServiceConfigurations(
   async function load(filePath: string): Promise<void> {
     if (visited.has(filePath)) return;
     visited.add(filePath);
-    let content: string;
-    try {
-      content = await fs.readFile(path.join(repoPath, filePath), 'utf8');
-    } catch {
-      return;
-    }
-    if (Buffer.byteLength(content, 'utf8') > MAX_CONFIG_FILE_BYTES) return;
+    const content = await readSafeBounded(repoPath, filePath, MAX_CONFIG_FILE_BYTES);
+    if (content === null) return;
     const doc = loadDocument(content);
     await loadImports(filePath, doc.imports);
     if (isMapping(doc.services)) {

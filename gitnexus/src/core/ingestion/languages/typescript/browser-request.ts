@@ -32,7 +32,7 @@ export const browserRequestQuery = `
 function webSocketPath(url: string, template: boolean): string {
   const raw = template ? url.slice(1, -1) : url;
   const origin = template
-    ? /^(?:wss?|\$\{[^}]+\}):\/\/(?:[^/?#$]+|\$\{[^}]+\})(?=\/(?!\/))/i
+    ? /^(?:wss?|\$\{[^}]+\}):\/\/(?:[^/?#$]|\$\{[^}]+\})+(?=\/(?!\/))/i
     : /^wss?:\/\/[^/?#]+(?=\/(?!\/))/i;
   const path = raw.replace(origin, '');
   return template ? '`' + path + '`' : path;

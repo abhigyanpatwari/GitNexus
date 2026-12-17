@@ -153,18 +153,26 @@ const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
   'abstract_class_declaration',
 ]);
 
-function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
+function identifierMatches(node: SyntaxNode | null, name: string): boolean {
+  return node !== null && canonicalTypeScriptName(node.text) === name;
+}
+
+export function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
   if (!node) return false;
   switch (node.type) {
     case 'identifier':
     case 'shorthand_property_identifier_pattern':
-      return node.text === name;
+      return identifierMatches(node, name);
     case 'variable_declarator':
       return patternDeclaresName(node.childForFieldName('name'), name);
     case 'pair_pattern':
       return patternDeclaresName(node.childForFieldName('value'), name);
     case 'assignment_pattern':
+    case 'object_assignment_pattern':
       return patternDeclaresName(node.childForFieldName('left'), name);
+    case 'required_parameter':
+    case 'optional_parameter':
+      return patternDeclaresName(node.childForFieldName('pattern'), name);
     case 'import_specifier':
       return patternDeclaresName(
         node.childForFieldName('alias') ?? node.childForFieldName('name'),
@@ -176,8 +184,6 @@ function patternDeclaresName(node: SyntaxNode | null, name: string): boolean {
     case 'lexical_declaration':
     case 'variable_declaration':
     case 'formal_parameters':
-    case 'required_parameter':
-    case 'optional_parameter':
     case 'import_clause':
     case 'named_imports':
     case 'namespace_import':
@@ -224,9 +230,9 @@ function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
       while (identifier?.type === 'nested_identifier' || identifier?.type === 'member_expression') {
         identifier = identifier.childForFieldName('object');
       }
-      return identifier?.text === name && namespaceCreatesValue(target);
+      return identifierMatches(identifier, name) && namespaceCreatesValue(target);
     }
-    return identifier?.text === name;
+    return identifierMatches(identifier, name);
   }
   if (target.type === 'import_statement') {
     const clause = target.namedChildren.find((child) => child.type === 'import_clause') ?? null;
@@ -261,65 +267,71 @@ function hasHoistedVar(hoistRoot: SyntaxNode, name: string): boolean {
   return false;
 }
 
-function functionBindsSymbol(scope: SyntaxNode): boolean {
+function functionBindsSymbol(scope: SyntaxNode, name: string): boolean {
   if (
     (scope.type === 'function_expression' || scope.type === 'generator_function') &&
-    scope.childForFieldName('name')?.text === 'Symbol'
+    identifierMatches(scope.childForFieldName('name'), name)
   )
     return true;
   const params = scope.childForFieldName('parameters') ?? scope.childForFieldName('parameter');
-  return patternDeclaresName(params, 'Symbol');
+  return patternDeclaresName(params, name);
 }
 
-function loopBindsSymbol(scope: SyntaxNode): boolean {
+function loopBindsSymbol(scope: SyntaxNode, name: string): boolean {
   if (scope.type === 'for_statement') {
     const init = scope.childForFieldName('initializer');
-    return !!init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, 'Symbol');
+    return !!init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, name);
   }
   const left = scope.childForFieldName('left');
   if (!left) return false;
   const hasDeclKind = scope.children.some(
     (child) => child.type === 'var' || child.type === 'let' || child.type === 'const',
   );
-  return (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) && patternDeclaresName(left, 'Symbol');
+  return (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) && patternDeclaresName(left, name);
 }
 
-function scopeBindsSymbol(scope: SyntaxNode, child: SyntaxNode): boolean {
-  if (FUNCTION_SCOPE_TYPES.has(scope.type)) return functionBindsSymbol(scope);
+function scopeBindsSymbol(scope: SyntaxNode, child: SyntaxNode, name: string): boolean {
+  if (FUNCTION_SCOPE_TYPES.has(scope.type)) return functionBindsSymbol(scope, name);
   switch (scope.type) {
     case 'class':
     case 'class_declaration':
       return (
         child.id === scope.childForFieldName('body')?.id &&
-        scope.childForFieldName('name')?.text === 'Symbol'
+        identifierMatches(scope.childForFieldName('name'), name)
       );
     case 'catch_clause':
-      return patternDeclaresName(scope.childForFieldName('parameter'), 'Symbol');
+      return patternDeclaresName(scope.childForFieldName('parameter'), name);
     case 'for_statement':
     case 'for_in_statement':
-      return loopBindsSymbol(scope);
+      return loopBindsSymbol(scope, name);
     case 'switch_body':
       return scope.namedChildren.some(
         (clause) =>
           (clause.type === 'switch_case' || clause.type === 'switch_default') &&
-          clause.namedChildren.some((stmt) => statementDeclaresName(stmt, 'Symbol')),
+          clause.namedChildren.some((stmt) => statementDeclaresName(stmt, name)),
       );
     default:
       return (
         BLOCK_SCOPE_TYPES.has(scope.type) &&
-        scope.namedChildren.some((stmt) => statementDeclaresName(stmt, 'Symbol'))
+        scope.namedChildren.some((stmt) => statementDeclaresName(stmt, name))
       );
   }
 }
 
-function isSymbolShadowed(node: SyntaxNode): boolean {
+/** Check for a nearer binding between this use and its declaring scope. */
+export function isSymbolShadowed(
+  node: SyntaxNode,
+  name: string,
+  stopBefore?: SyntaxNode | null,
+): boolean {
   for (let child = node; child.parent; child = child.parent) {
     const scope = child.parent;
+    if (scope.id === stopBefore?.id) break;
     // A computed method key is evaluated outside the method's own scope.
     if (scope.type === 'method_definition' && child.id === scope.childForFieldName('name')?.id)
       continue;
-    if (scopeBindsSymbol(scope, child)) return true;
-    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, 'Symbol')) return true;
+    if (scopeBindsSymbol(scope, child, name)) return true;
+    if (VAR_HOIST_BOUNDARIES.has(scope.type) && hasHoistedVar(scope, name)) return true;
   }
   return false;
 }
@@ -335,7 +347,7 @@ export function wellKnownSymbolMethodName(node: SyntaxNode | null): string | und
     object.text !== 'Symbol' ||
     property?.type !== 'property_identifier' ||
     !WELL_KNOWN_SYMBOLS.has(property.text) ||
-    isSymbolShadowed(object)
+    isSymbolShadowed(object, 'Symbol')
   ) {
     return undefined;
   }

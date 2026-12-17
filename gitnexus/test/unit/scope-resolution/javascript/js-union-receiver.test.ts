@@ -62,8 +62,22 @@ describe('jsdoc union receivers — interpretJsTypeBinding', () => {
 
   it('leaves array-of-union and non-reference union wrappers untouched', () => {
     expect(interpretType('(User | Admin)[]')?.rawTypeName).toBe('User | Admin');
-    expect(interpretType("import('./a').User | Admin")?.rawTypeName).toBe('User | Admin');
+    const type = "import('./a').User | Admin";
+    expect(interpretType(type)).toMatchObject({
+      rawTypeName: 'User | Admin',
+      declaredSpelling: type,
+    });
   });
+
+  it.each(["Admin | import('./a').User", 'Array<User | Admin>', '(User | Admin)[]'])(
+    'keeps %s ineligible for dispatch after reducing its type name',
+    (type) => {
+      const binding = interpretType(type);
+      if (!binding) throw new Error('Missing JSDoc union binding');
+      expect(binding.declaredSpelling).toBe(type);
+      expect(parseJsUnionArms(binding.declaredSpelling ?? binding.rawTypeName)).toBeNull();
+    },
+  );
 });
 
 describe('jsdoc union receivers — parseJsUnionArms & paren unwrapping', () => {

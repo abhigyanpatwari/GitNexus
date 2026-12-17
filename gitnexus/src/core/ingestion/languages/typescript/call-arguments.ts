@@ -316,18 +316,35 @@ function indexOverloadedReceivers(
   }
 }
 
-function fluentMethodsByOwner(files: readonly ParsedFile[]) {
+function fluentCandidate(method: SymbolDefinition): SymbolDefinition | null {
+  return method.untypedReturnKind && method.untypedReturnKind !== 'unknown' ? method : null;
+}
+
+function fluentMethodNames(files: readonly ParsedFile[]) {
   const names = new Set<string>();
-  const byOwner = new Map<string, Map<string, SymbolDefinition | null>>();
   for (const file of files) {
     for (const method of file.localDefs) {
-      if (!method.ownerId || !method.untypedReturnKind || method.untypedReturnKind === 'unknown')
-        continue;
+      if (!method.ownerId || !fluentCandidate(method)) continue;
       const name = simpleQualifiedName(method);
-      if (!name) continue;
-      names.add(name);
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+function fluentMethodsByOwner(files: readonly ParsedFile[]) {
+  // Only allocate entries for names that have a fluent result somewhere.
+  const names = fluentMethodNames(files);
+  const byOwner = new Map<string, Map<string, SymbolDefinition | null>>();
+  if (!names.size) return { names, byOwner };
+  for (const file of files) {
+    for (const method of file.localDefs) {
+      if (!method.ownerId || method.type !== 'Method') continue;
+      const name = simpleQualifiedName(method);
+      if (!name || !names.has(name)) continue;
+      // A null entry stops lookup at a typed, unknown or ambiguous override.
       const methods = byOwner.get(method.ownerId) ?? new Map<string, SymbolDefinition | null>();
-      methods.set(name, methods.has(name) ? null : method);
+      methods.set(name, methods.has(name) ? null : fluentCandidate(method));
       byOwner.set(method.ownerId, methods);
     }
   }

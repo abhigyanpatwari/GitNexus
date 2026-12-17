@@ -1419,6 +1419,23 @@ export function paramNullableUnion(actor) {
   return actor.save('x');
 }
 
+/** @param {import('./decoy.js').User | Admin} actor */
+export function importTypeArm(actor) {
+  return actor.save('x');
+}
+
+class Array {}
+
+/** @param {Array<User | Admin>} actor */
+export function shadowedContainer(actor) {
+  return actor.save('x');
+}
+
+/** @param {Array<User | Admin>} actor */
+export function shadowedElement(actor) {
+  return actor[0].save('x');
+}
+
 /** @param {(User|Admin)} actor */
 export function paramParenUnion(actor) {
   return actor.save('x');
@@ -1514,6 +1531,9 @@ export function unknownQualifiedUnion(actor) {
     'arityMismatch',
     'unknownArm',
     'unknownQualifiedUnion',
+    'importTypeArm',
+    'shadowedContainer',
+    'shadowedElement',
   ])(
     'suppresses %s when arms diverge, lack the member, mismatch arity, or are unknown',
     (source) => {
