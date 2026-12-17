@@ -136,11 +136,6 @@ const BLOCK_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'switch_body',
 ]);
 
-const VALUE_DECL_TYPES: ReadonlySet<string> = new Set([
-  'lexical_declaration',
-  'variable_declaration',
-]);
-
 const NAMESPACE_DECL_TYPES: ReadonlySet<string> = new Set(['internal_module', 'module']);
 
 const NAMED_DECL_TYPES: ReadonlySet<string> = new Set([
@@ -223,7 +218,9 @@ function namespaceCreatesValue(node: SyntaxNode): boolean {
 function statementDeclaresName(stmt: SyntaxNode, name: string): boolean {
   const target = unwrapDeclarationStatement(stmt);
   if (!target) return false;
-  if (VALUE_DECL_TYPES.has(target.type)) return patternDeclaresName(target, name);
+  // Only lexical declarations shadow a binding inside a block or loop.
+  // hasHoistedVar checks `var` at the enclosing function or program boundary.
+  if (target.type === 'lexical_declaration') return patternDeclaresName(target, name);
   if (NAMED_DECL_TYPES.has(target.type)) {
     let identifier = target.childForFieldName('name');
     if (NAMESPACE_DECL_TYPES.has(target.type)) {
@@ -268,8 +265,10 @@ function hasHoistedVar(hoistRoot: SyntaxNode, name: string): boolean {
 }
 
 function functionBindsSymbol(scope: SyntaxNode, name: string): boolean {
+  // Declarations and named expressions both bind their name inside the function.
+  // A method's property name does not introduce a lexical binding.
   if (
-    (scope.type === 'function_expression' || scope.type === 'generator_function') &&
+    scope.type !== 'method_definition' &&
     identifierMatches(scope.childForFieldName('name'), name)
   )
     return true;
@@ -280,14 +279,12 @@ function functionBindsSymbol(scope: SyntaxNode, name: string): boolean {
 function loopBindsSymbol(scope: SyntaxNode, name: string): boolean {
   if (scope.type === 'for_statement') {
     const init = scope.childForFieldName('initializer');
-    return !!init && VALUE_DECL_TYPES.has(init.type) && patternDeclaresName(init, name);
+    return init?.type === 'lexical_declaration' && patternDeclaresName(init, name);
   }
   const left = scope.childForFieldName('left');
   if (!left) return false;
-  const hasDeclKind = scope.children.some(
-    (child) => child.type === 'var' || child.type === 'let' || child.type === 'const',
-  );
-  return (VALUE_DECL_TYPES.has(left.type) || hasDeclKind) && patternDeclaresName(left, name);
+  const lexical = scope.children.some((child) => child.type === 'let' || child.type === 'const');
+  return (left.type === 'lexical_declaration' || lexical) && patternDeclaresName(left, name);
 }
 
 function scopeBindsSymbol(scope: SyntaxNode, child: SyntaxNode, name: string): boolean {

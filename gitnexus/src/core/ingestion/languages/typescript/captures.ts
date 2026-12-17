@@ -145,7 +145,10 @@ function methodAliasAssignment(stmt: SyntaxNode) {
   const declaration = stmt.namedChild(0);
   const name = declaration?.childForFieldName('name');
   if (name?.type !== 'identifier') return null;
-  return { targetName: name.text, valueNode: declaration?.childForFieldName('value') ?? null };
+  return {
+    targetName: canonicalTypeScriptName(name.text),
+    valueNode: declaration?.childForFieldName('value') ?? null,
+  };
 }
 
 function conditionalArms(stmt: SyntaxNode) {
@@ -167,27 +170,34 @@ function callsParentMethod(expr: SyntaxNode, methodName: string | undefined): bo
   );
 }
 
+function methodWriteTarget(write: SyntaxNode, initializedThrough: number) {
+  if (write.type === 'variable_declarator') {
+    // A later `var x = ...` can overwrite the same function-scoped binding.
+    if (write.startIndex < initializedThrough || write.parent?.type !== 'variable_declaration')
+      return null;
+    return write.childForFieldName('value') && write.childForFieldName('name');
+  }
+  const kind = write.childForFieldName('kind')?.type;
+  if (kind === 'let' || kind === 'const') return null;
+  return write.childForFieldName(write.type === 'update_expression' ? 'argument' : 'left');
+}
+
 /** Include captured assignments, but leave a nested function's own bindings alone. */
 function methodWriteLookup(body: SyntaxNode | null) {
   let writes: SyntaxNode[] | undefined;
-  return (name: string): boolean => {
+  return (name: string, initializedThrough = 0): boolean => {
     if (!body) return false;
     writes ??= body.descendantsOfType([
       'assignment_expression',
       'augmented_assignment_expression',
       'update_expression',
       'for_in_statement',
+      'variable_declarator',
     ]);
-    const canonical = canonicalTypeScriptName(name);
     return writes.some((write) => {
-      const kind = write.childForFieldName('kind')?.type;
-      if (kind === 'let' || kind === 'const') return false;
-      const target = write.childForFieldName(
-        write.type === 'update_expression' ? 'argument' : 'left',
-      );
-      if (!target || !patternDeclaresName(unwrapTransparentReceiver(target), canonical))
-        return false;
-      return !isSymbolShadowed(write, canonical, body);
+      const target = methodWriteTarget(write, initializedThrough);
+      if (!target || !patternDeclaresName(unwrapTransparentReceiver(target), name)) return false;
+      return !isSymbolShadowed(write, name, body);
     });
   };
 }
@@ -226,7 +236,11 @@ function classifyTsJsUntypedMethodReturn(
       );
     },
     isSuperCallExpr: (expr) => callsParentMethod(expr, methodName),
-    aliasName: (expr) => (expr.type === 'identifier' ? expr.text : undefined),
+    aliasName: (expr) => {
+      if (expr.type !== 'identifier') return undefined;
+      const name = canonicalTypeScriptName(expr.text);
+      return isSymbolShadowed(expr, name, body) ? undefined : name;
+    },
     isAliasWritten: isWritten,
     parseSimpleAssignment: methodAliasAssignment,
     extractExhaustiveBranchArms: conditionalArms,

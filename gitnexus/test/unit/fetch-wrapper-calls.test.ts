@@ -67,6 +67,13 @@ for (const [name, grammar, provider] of grammars) {
         new WebSocket(\`wss://\${host}:8443/api/live\`);
         new WebSocket(\`wss://\${host}:\${port}?next=/api/decoy\`);
         new WebSocket(\`wss://\${host}:\${port}//api/decoy\`);
+        navigator.sendBeacon('\\x2fapi\\u002freport', data);
+        globalThis.navigator.sendBeacon("\\x2f", data);
+        navigator.sendBeacon('/api/\\x72eport', data);
+        new WebSocket('wss://example.org\\u002fapi\\x2flive');
+        new WebSocket(\`wss://\${host}\\x2fapi/rooms/\${id}\\u002fjoin\`);
+        navigator.sendBeacon(\`\\x2fapi/\${id}\\x2fsave\`, data);
+        navigator.sendBeacon('/api/\\044', '/api/decoy');
         navigator.sendBeacon(/* target */ url, /* payload */ '/api/decoy');
         new WebSocket(url, /* protocol */ '/api/decoy');
         function masked(navigator) { navigator.sendBeacon('/api/shadow', data); }
@@ -90,6 +97,13 @@ for (const [name, grammar, provider] of grammars) {
         { fetchURL: '`/api/live`', httpMethod: 'GET' },
         { fetchURL: '`wss://${host}:${port}?next=/api/decoy`', httpMethod: 'GET' },
         { fetchURL: '`wss://${host}:${port}//api/decoy`', httpMethod: 'GET' },
+        { fetchURL: '/api/report', httpMethod: 'POST' },
+        { fetchURL: '/', httpMethod: 'POST' },
+        { fetchURL: '/api/report', httpMethod: 'POST' },
+        { fetchURL: '/api/live', httpMethod: 'GET' },
+        { fetchURL: '`/api/rooms/${id}/join`', httpMethod: 'GET' },
+        { fetchURL: '`/api/${id}/save`', httpMethod: 'POST' },
+        { fetchURL: '', httpMethod: 'POST' },
         { fetchURL: '', httpMethod: 'POST' },
         { fetchURL: '', httpMethod: 'GET' },
         undefined,

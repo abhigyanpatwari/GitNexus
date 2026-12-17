@@ -27,7 +27,12 @@
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding } from 'gitnexus-shared';
 import { interpretTsImport, interpretTsTypeBinding } from '../typescript/interpret.js';
-import { JS_UNION_ARM_RE, NULLISH_ARMS, stripOuterBalancedParens } from './union-receiver.js';
+import { jsDocArrayElement } from './jsdoc-arrays.js';
+import {
+  MAX_UNION_SPELLING_LENGTH,
+  parseJsUnionArms,
+  stripOuterBalancedParens,
+} from './union-receiver.js';
 
 function stripArmQualifier(arm: string): string {
   const dot = arm.lastIndexOf('.');
@@ -43,20 +48,25 @@ function stripArmQualifier(arm: string): string {
  *   all arms before the last dot.
  */
 function normalizeJsUnionTypeText(rawText: string): string | null {
+  const arms = parseJsUnionArms(rawText);
+  if (arms === null) return null;
+  if (arms) return arms.length === 1 ? arms[0] : arms.map(stripArmQualifier).join('|');
   const unwrapped = stripOuterBalancedParens(rawText);
   if (/[<>{}:]/.test(unwrapped) || unwrapped.endsWith('[]')) return null;
-  if (!unwrapped.includes('|')) {
-    return unwrapped === rawText.trim() ? null : unwrapped;
-  }
-  const arms = unwrapped
-    .split('|')
-    .map(stripOuterBalancedParens)
-    .filter((arm) => arm.length > 0);
-  if (!arms.every((arm) => JS_UNION_ARM_RE.test(arm))) return null;
-  const nonNull = arms.filter((arm) => !NULLISH_ARMS.has(arm));
-  if (nonNull.length === 0) return null;
-  if (nonNull.length === 1) return nonNull[0];
-  return nonNull.map(stripArmQualifier).join('|');
+  return unwrapped === rawText.trim() ? null : unwrapped;
+}
+
+function jsUnionTypeBinding(
+  binding: ParsedTypeBinding,
+  written: string,
+  normalized: string | null,
+) {
+  // A valid array can retain its element binding for indexed lookup. Other
+  // unsupported unions must survive even if the scope discards declaredSpelling.
+  const element = written.length <= MAX_UNION_SPELLING_LENGTH && jsDocArrayElement(written);
+  const rawTypeName =
+    normalized || (element && parseJsUnionArms(element)) ? binding.rawTypeName : written;
+  return { ...binding, rawTypeName, declaredSpelling: written };
 }
 
 export function interpretJsImport(captures: CaptureMatch): ParsedImport | null {
@@ -93,10 +103,5 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     }
     return { ...binding, declaredSpelling: binding.rawTypeName };
   }
-  // The TypeScript interpreter can strip an import qualifier even when
-  // normalization declined the union. Validate dispatch against the source.
-  if (written?.includes('|') && written !== binding.rawTypeName) {
-    return { ...binding, declaredSpelling: written };
-  }
-  return binding;
+  return written?.includes('|') ? jsUnionTypeBinding(binding, written, unionText) : binding;
 }

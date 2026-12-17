@@ -179,10 +179,42 @@ class Factory(Allocator):
     },
   );
 
-  it('keeps aliases read by closures but rejects captured writes', () => {
+  it.each([
+    ['app.ts', typescriptScopeResolver],
+    ['app.js', javascriptScopeResolver],
+  ] as const)('tracks function-scoped writes to aliases in %s', (file, resolver) => {
+    const kinds = untypedKindsByMethod(
+      resolver,
+      `class C {
+        conditional() { var same = this; if (flag) { var same = other; } return same; }
+        assigned() { var same = this; if (flag) { var same; same = other; } return same; }
+        loop() { var same = this; for (var same = other; flag;) log(same); return same; }
+        nested() { var same = this; function change() { var same = other; } return same; }
+        block() { var same = this; { let same = other; log(same); } return same; }
+      }`,
+      file,
+    );
+    expect(kinds).toMatchObject({
+      'C.conditional': 'unknown',
+      'C.assigned': 'unknown',
+      'C.loop': 'unknown',
+      'C.nested': 'self',
+      'C.block': 'self',
+    });
+  });
+
+  it('keeps read-only aliases and rejects writes and shadowed returns', () => {
     const kinds = untypedKindsByMethod(
       typescriptScopeResolver,
       `class C {
+      logged() { const same = this; log(same); return same; }
+      used() { let same = this; same.run(); return same; }
+      fresh() { const same = new C(); inspect(same); return same; }
+      branch() { const same = this; if (flag) { const same = other; return same; } return same; }
+      redeclared() { var same = this; log(same); var same = other; return same; }
+      reassigned() { let same = this; log(same); same = other; return same; }
+      updated() { let same = this; same++; return same; }
+      escapedWrite() { let same = this; s\\u0061me = other; return same; }
       reader() { const same = this; function read() { return same; } return same; }
       callback() { const same = this; inspect(() => same); return same; }
       arrow() { const same = this; const f = () => same; return same; }
@@ -196,6 +228,14 @@ class Factory(Allocator):
       'closures.ts',
     );
     expect(kinds).toMatchObject({
+      'C.logged': 'self',
+      'C.used': 'self',
+      'C.fresh': 'declaring-type',
+      'C.branch': 'unknown',
+      'C.redeclared': 'unknown',
+      'C.reassigned': 'unknown',
+      'C.updated': 'unknown',
+      'C.escapedWrite': 'unknown',
       'C.reader': 'self',
       'C.callback': 'self',
       'C.arrow': 'self',

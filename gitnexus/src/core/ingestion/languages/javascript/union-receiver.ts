@@ -4,9 +4,9 @@ import type { SemanticModel } from '../../model/semantic-model.js';
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { jsArityCompatibility } from './arity.js';
 
-const MAX_UNION_SPELLING_LENGTH = 200;
-export const NULLISH_ARMS: ReadonlySet<string> = new Set(['null', 'undefined']);
-export const JS_UNION_ARM_RE =
+export const MAX_UNION_SPELLING_LENGTH = 200;
+const NULLISH_ARMS: ReadonlySet<string> = new Set(['null', 'undefined']);
+const JS_UNION_ARM_RE =
   /^(?:[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)(?:\.[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)*$/u;
 
 /** Unwrap one balanced outer `(...)` pair when it encloses the whole text. */
@@ -107,10 +107,11 @@ export function selectJsUnionReceiverOwner(
   model: SemanticModel,
   staticOnly: (member: SymbolDefinition) => boolean,
 ): SymbolDefinition | null | undefined {
-  const spelling = receiver.declaredSpelling ?? receiver.rawName;
-  const arms = parseJsUnionArms(spelling);
-  if (!arms) return arms === undefined ? undefined : null;
-  if (site.kind !== 'call') return null;
+  // The scope may omit a long or unchanged spelling. The interpreter keeps
+  // unsupported unions intact in rawName so the same validation still applies.
+  const arms = parseJsUnionArms(receiver.declaredSpelling ?? receiver.rawName);
+  if (arms === undefined) return undefined;
+  if (arms === null || site.kind !== 'call') return null;
 
   let firstOwner: SymbolDefinition | undefined;
   let sharedMethod: SymbolDefinition | undefined;

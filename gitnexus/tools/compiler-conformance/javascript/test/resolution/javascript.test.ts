@@ -1424,6 +1424,16 @@ export function importTypeArm(actor) {
   return actor.save('x');
 }
 
+/** @param {import('./${'x'.repeat(260)}').User | Admin} actor */
+export function longImportTypeArm(actor) {
+  return actor.save('x');
+}
+
+/** @param {User | | Admin} actor */
+export function missingUnionArm(actor) {
+  return actor.save('x');
+}
+
 class Array {}
 
 /** @param {Array<User | Admin>} actor */
@@ -1532,6 +1542,8 @@ export function unknownQualifiedUnion(actor) {
     'unknownArm',
     'unknownQualifiedUnion',
     'importTypeArm',
+    'longImportTypeArm',
+    'missingUnionArm',
     'shadowedContainer',
     'shadowedElement',
   ])(

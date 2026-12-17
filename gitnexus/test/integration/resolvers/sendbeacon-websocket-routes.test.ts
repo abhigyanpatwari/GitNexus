@@ -55,10 +55,10 @@ describe('navigator.sendBeacon and WebSocket route mapping persistence', () => {
       `,
       'client.js': `
         export function reportFailJs(payload) {
-          globalThis.navigator.sendBeacon('/api/site/fail', payload);
+          globalThis.navigator.sendBeacon('\\x2fapi/site\\u002ffail', payload);
         }
         export function connectVoiceJs() {
-          return new WebSocket('wss://example.com/api/voice/listen');
+          return new WebSocket('wss://example.com\\u002fapi/voice/listen');
         }
         export function liveJs(host, port) {
           return new WebSocket(\`wss://\${host}:\${port}/api/events/stream\`);

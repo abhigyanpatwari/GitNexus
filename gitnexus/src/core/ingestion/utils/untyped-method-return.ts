@@ -10,8 +10,8 @@ export interface UntypedMethodReturnConfig {
   readonly isSelfConstructionExpr?: (expr: SyntaxNode) => boolean;
   readonly isSuperCallExpr: (expr: SyntaxNode) => boolean;
   readonly aliasName?: (expr: SyntaxNode) => string | undefined;
-  /** Providers that can rule out captured writes may ignore reads in nested scopes. */
-  readonly isAliasWritten?: (name: string) => boolean;
+  /** Check for writes, including captured writes inside the initialization prefix. */
+  readonly isAliasWritten?: (name: string, initializedThrough: number) => boolean;
   readonly parseSimpleAssignment?: (
     stmt: SyntaxNode,
   ) => { readonly targetName: string; readonly valueNode: SyntaxNode | null } | null;
@@ -49,7 +49,7 @@ function initialAliases(statements: readonly SyntaxNode[], config: UntypedMethod
   return { aliases, prefix };
 }
 
-/** After initialization, only direct returns may mention a proven alias in this scope. */
+/** Keep read-only aliases when the provider can distinguish reads from writes. */
 function returnAliases(
   statements: readonly SyntaxNode[],
   expressions: readonly (SyntaxNode | null)[],
@@ -57,14 +57,17 @@ function returnAliases(
 ): Map<string, UntypedReturnKind> {
   const { aliases, prefix } = initialAliases(statements, config);
   if (!aliases.size) return aliases;
-  // A closure can also appear in an initializer consumed by the prefix above.
-  for (const name of aliases.keys()) {
-    if (config.isAliasWritten?.(name)) aliases.delete(name);
+  if (config.isAliasWritten) {
+    const initializedThrough = statements[prefix - 1].endIndex;
+    for (const name of aliases.keys()) {
+      if (config.isAliasWritten(name, initializedThrough)) aliases.delete(name);
+    }
+    return aliases;
   }
+  // Other providers can only prove an alias used exclusively by direct returns.
   const returns = new Set(expressions.map((expr) => expr?.id));
   const pending = statements.slice(prefix);
   for (let node = pending.pop(); node; node = pending.pop()) {
-    if (config.isAliasWritten && config.nestedScopeTypes.has(node.type)) continue;
     const name = config.aliasName?.(node);
     if (name && !returns.has(node.id)) aliases.delete(name);
     pending.push(...node.namedChildren);
