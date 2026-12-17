@@ -113,6 +113,9 @@ export function visibleAliases(
   if (imports.length) return imports.flatMap((entry) => aliases.get(entry.targetRaw) ?? []);
   const own = aliases.get(packageSpelling(file, name) ?? '');
   if (own) return own;
+  // A wildcard-imported alias named Int loses to kotlin.Int. An explicit
+  // import or same-package alias above can still shadow the default.
+  if (name === 'Int') return [];
   return file.parsedImports.flatMap((entry) =>
     entry.kind === 'wildcard' ? (aliases.get(entry.targetRaw.slice(0, -1) + name) ?? []) : [],
   );

@@ -1167,20 +1167,25 @@ function testedIntegerSpelling(test: SyntaxNode): string | undefined {
   if (isDartIntegerSpelling(first, spelling)) return spelling;
 }
 
+// A selector can be a sibling of its receiver. In null != key?.abs()
+// the identifier alone is not the operand being checked.
+function nonNullOperand(test: SyntaxNode) {
+  const left = test.firstNamedChild;
+  if (!left) return;
+  const operator = nextDartNonCommentSibling(left);
+  if (operator?.type !== 'equality_operator' || operator.text !== '!=') return;
+  const right = nextDartNonCommentSibling(operator);
+  if (!right || nextDartNonCommentSibling(right)) return;
+  if (left.type === 'null_literal') return right;
+  if (right.type === 'null_literal') return left;
+}
+
 function nonNullIndexSpelling(
   test: SyntaxNode,
   name: SyntaxNode,
   owner: DartLexicalScope,
   branch: DartLexicalScope,
 ) {
-  if (test.type !== 'equality_expression') return;
-  const operator = nextDartNonCommentSibling(name);
-  if (
-    operator?.type !== 'equality_operator' ||
-    operator.text !== '!=' ||
-    nextDartNonCommentSibling(operator)?.type !== 'null_literal'
-  )
-    return;
   branch.nonNullKeys ??= new Map();
   branch.nonNullKeys.set(name.text, test.endIndex);
   const binding =
@@ -1198,7 +1203,8 @@ function guardedIndexBinding(
   branch: DartLexicalScope,
   written: ReadonlySet<string> | undefined,
 ) {
-  const name = test.firstNamedChild;
+  if (test.type !== 'type_test_expression' && test.type !== 'equality_expression') return;
+  const name = test.type === 'equality_expression' ? nonNullOperand(test) : test.firstNamedChild;
   if (name?.type !== 'identifier') return;
   if (branch.names.has(name.text) || owner.declared.get(name.text) !== 1 || written?.has(name.text))
     return;

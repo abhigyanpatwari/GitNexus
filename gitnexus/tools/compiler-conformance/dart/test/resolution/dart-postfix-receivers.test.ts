@@ -1317,3 +1317,23 @@ void shadow(List<User> xs) { xs[0].local(null); }`,
     ],
   );
 }, 120_000);
+
+it('promotes a nullable list or key when null is the left operand of inequality', async () => {
+  await assertCachedCalls(
+    {
+      'guard.dart': `class User { void save() {} }
+void reversed(List<User> users, int? key) { if (null != key) users[key].save(); }
+void both(List<User>? users, int? key) { if (null /* left */ != /* right */ users && null != key) users[key].save(); }
+void plain(List<User>? users, int? key) { if (users != null && key != null) users[key].save(); }
+void wrong(List<User> users, int? key) { if (null == key) users[key].save(); }
+void notKey(List<User> users, int? key) { if (null != key?.abs()) users[key].save(); }
+void changed(List<User> users, int? key) { if (null != key) { key = null; users[key].save(); } }
+void otherwise(List<User> users, int? key) { if (null != key) {} else { users[key].save(); } }`,
+    },
+    [
+      'Function:guard.dart:both -> Method:guard.dart:User.save#0',
+      'Function:guard.dart:plain -> Method:guard.dart:User.save#0',
+      'Function:guard.dart:reversed -> Method:guard.dart:User.save#0',
+    ],
+  );
+}, 120_000);

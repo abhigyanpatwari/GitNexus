@@ -798,3 +798,58 @@ fun title(flag: Boolean) { val s = if (flag) ǅuro() else ǅuro(); pick(s) }`,
     ],
   );
 }, 120_000);
+
+it('keeps test-only and internal Int aliases out of inaccessible source sets on replay', async () => {
+  await assertCachedCalls(
+    {
+      'src/main/kotlin/Use.kt': `package prod
+fun choose(n: Int) = 1
+fun choose(n: Long) = 2
+fun pick(n: kotlin.Int) = 1
+fun pick(n: String) = 2
+fun literal() = choose(1)
+fun typed(n: Int) = pick(n)`,
+      'src/test/kotlin/Test.kt': `package prod
+typealias Int = String
+fun fromTest(n: Int) = pick(n)`,
+      'lib/src/main/kotlin/Hidden.kt': `package hidden
+internal typealias Int = String
+class Api`,
+      'app/src/main/kotlin/Use.kt': `package hidden
+fun pick(n: kotlin.Int) = 1
+fun pick(n: String) = 2
+fun external(n: Int) = pick(n)`,
+      'lib/src/main/kotlin/Same.kt': `package inside
+import hidden.*
+fun pick2(n: kotlin.Int) = 1
+fun pick2(n: String) = 2
+fun local(n: Int) = pick2(n)`,
+      'src/main/kotlin/api/Chosen.kt': `package api
+typealias Code = String`,
+      'src/test/kotlin/api/Shadow.kt': `package api
+typealias Code = Double`,
+      'src/main/kotlin/Call.kt': `package caller
+import api.Code as Int
+fun take(x: String) = 1
+fun take(x: Double) = 2
+fun selected(n: Int) = take(n)`,
+      'src/main/kotlin/Unavailable.kt': `package missing
+import prod.Int
+fun use(n: kotlin.Int) = 1
+fun use(n: String) = 2
+fun unavailable(n: Int) = use(n)`,
+      'lib/src/main/kotlin/Named.kt': `package inside
+import hidden.Int
+fun named(n: Int) = pick2(n)`,
+    },
+    [
+      'Function:app/src/main/kotlin/Use.kt:external#1~Int -> Function:app/src/main/kotlin/Use.kt:pick#1~kotlin.Int',
+      'Function:lib/src/main/kotlin/Named.kt:named#1~Int -> Function:lib/src/main/kotlin/Same.kt:pick2#1~String',
+      'Function:lib/src/main/kotlin/Same.kt:local#1~Int -> Function:lib/src/main/kotlin/Same.kt:pick2#1~kotlin.Int',
+      'Function:src/main/kotlin/Call.kt:selected#1~Int -> Function:src/main/kotlin/Call.kt:take#1~String',
+      'Function:src/main/kotlin/Use.kt:literal#0 -> Function:src/main/kotlin/Use.kt:choose#1~Int',
+      'Function:src/main/kotlin/Use.kt:typed#1~Int -> Function:src/main/kotlin/Use.kt:pick#1~kotlin.Int',
+      'Function:src/test/kotlin/Test.kt:fromTest#1~Int -> Function:src/main/kotlin/Use.kt:pick#1~String',
+    ],
+  );
+}, 120_000);

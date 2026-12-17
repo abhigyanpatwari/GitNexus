@@ -329,7 +329,14 @@ export function createJvmPackageSiblingVisibility(
           for (const candidate of rankFor(functionDefs, functionRankingByDirectory)) {
             const name = candidate.def.qualifiedName;
             if (candidate.filePath === filePath || name === undefined) continue;
-            if (imports?.get(name)?.some((ref) => ref.origin === 'import')) continue;
+            // A class import can supply a constructor. Keep sibling functions
+            // available until the call arguments decide its applicability.
+            if (
+              imports
+                ?.get(name)
+                ?.some((ref) => ref.origin === 'import' && !isClassLike(ref.def.type))
+            )
+              continue;
             if (!sourceVisible(filePath, candidate.filePath, candidate.functionVisibility))
               continue;
             const group = overloads.get(name);

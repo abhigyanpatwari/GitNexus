@@ -343,3 +343,41 @@ fun make() = N("a")`,
     ],
   );
 }, 120_000);
+
+it('falls back to a sibling function only when the imported constructor is inapplicable', async () => {
+  await assertCachedCalls(
+    {
+      'Types.kt': `package lib
+class convert(val raw: String)
+class Parse(val value: Int)
+class Maker
+class Prefer(val value: String)`,
+      'Local.kt': `package p
+fun convert(value: Int) = value + 1
+fun read(value: String) = value
+fun Maker(flag: Boolean) = flag
+fun Prefer(value: String) = value`,
+      'Use.kt': `package p
+import lib.convert
+import lib.Parse as read
+import lib.Maker
+import lib.Prefer
+fun number() = convert(1)
+fun word() = convert("ok")
+fun direct() = read("text")
+fun aliased() = read(7)
+fun bool() = Maker(true)
+fun noarg() = Maker()
+fun prefer() = Prefer("x")`,
+    },
+    [
+      'Function:Use.kt:aliased#0 -> Class:Types.kt:Parse',
+      'Function:Use.kt:bool#0 -> Function:Local.kt:Maker#1~Boolean',
+      'Function:Use.kt:direct#0 -> Function:Local.kt:read#1~String',
+      'Function:Use.kt:noarg#0 -> Class:Types.kt:Maker',
+      'Function:Use.kt:number#0 -> Function:Local.kt:convert#1~Int',
+      'Function:Use.kt:prefer#0 -> Class:Types.kt:Prefer',
+      'Function:Use.kt:word#0 -> Class:Types.kt:convert',
+    ],
+  );
+}, 120_000);

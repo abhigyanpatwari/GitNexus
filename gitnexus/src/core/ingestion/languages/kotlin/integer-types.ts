@@ -1,7 +1,9 @@
 import type { ParsedFile, Range, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
-import { declarationPosition } from './package-facts.js';
+import { isJvmSourceVisible, jvmWorkspaceVisibility } from '../jvm/source-visibility.js';
+import { kotlinGradleProjects } from './capture-side-channel.js';
+import { declarationPosition, type declarationVisibility } from './package-facts.js';
 import { indexAliases, kotlinLambdaFacts, visibleAliases } from './lambda-types.js';
 
 // Keep the original signature and graph ID intact. In particular a caller
@@ -13,11 +15,12 @@ export function integerParameterTypes(def: SymbolDefinition): readonly string[] 
 }
 
 interface IntegerAlias {
-  readonly isPrivate: boolean;
+  readonly visibility: ReturnType<typeof declarationVisibility>;
   readonly spelling?: string;
 }
 
 interface IntegerIndex {
+  readonly sourceVisible: typeof isJvmSourceVisible;
   readonly scopes: ScopeResolutionIndexes;
   readonly aliases: ReturnType<typeof indexAliases>;
   readonly files: ReadonlyMap<string, ParsedFile>;
@@ -29,11 +32,19 @@ function typeBinding(scope: ScopeId, name: string, index: IntegerIndex): string 
   const file = path && index.files.get(path);
   if (!file) return '';
   const claim = lookupNameClaim(scope, name, index.scopes, { purpose: 'type' });
-  const defs = claim.bindings.length
+  const candidates = claim.bindings.length
     ? claim.bindings.map(({ def }) => def)
-    : visibleAliases(file, name, index.aliases).filter(
-        (def) => def.filePath === file.filePath || aliasTarget(def, index)?.isPrivate === false,
-      );
+    : visibleAliases(file, name, index.aliases);
+  // A named import can link multiple source sets. Apply the same rule
+  // to linked aliases and to those found by package or wildcard lookup.
+  const defs = candidates.filter((def) => {
+    if (def.type !== 'TypeAlias' || def.filePath === file.filePath) return true;
+    const visibility = aliasTarget(def, index)?.visibility;
+    return (
+      (visibility === 'public' || visibility === 'internal') &&
+      index.sourceVisible(file.filePath, def.filePath, visibility)
+    );
+  });
   if (!defs.length) {
     if (claim.status !== 'absent') return '';
     return name === 'Int' ? 'kotlin.Int' : name;
@@ -52,11 +63,11 @@ function aliasTarget(def: SymbolDefinition, index: IntegerIndex): IntegerAlias |
     const facts = kotlinLambdaFacts.get(def.filePath);
     const entries = new Map<string, IntegerAlias>();
     for (const [position, visibility, , spelling] of facts?.aliases ?? []) {
-      entries.set(position, { isPrivate: visibility === 'private', spelling });
+      entries.set(position, { visibility, spelling });
     }
     // Function type aliases have visibility but no nominal integer target.
     for (const [position, visibility] of facts?.declarations ?? []) {
-      entries.set(position, { isPrivate: visibility === 'private' });
+      entries.set(position, { visibility });
     }
     targets = entries;
     index.targets.set(def.filePath, targets);
@@ -118,10 +129,18 @@ function bindParameters(scope: Scope, resolve: (id: ScopeId, position?: Range) =
 }
 
 /** Resolve a potentially shadowed default import only after linking. */
-export function kotlinIntegerTypes(files: readonly ParsedFile[], scopes: ScopeResolutionIndexes) {
+export function kotlinIntegerTypes(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  allFilePaths: ReadonlySet<string>,
+) {
+  const aliases = indexAliases(files);
   const index: IntegerIndex = {
     scopes,
-    aliases: indexAliases(files),
+    aliases,
+    sourceVisible: aliases.size
+      ? jvmWorkspaceVisibility(allFilePaths, kotlinGradleProjects)
+      : isJvmSourceVisible,
     files: new Map(files.map((file) => [file.filePath, file])),
     targets: new Map(),
   };

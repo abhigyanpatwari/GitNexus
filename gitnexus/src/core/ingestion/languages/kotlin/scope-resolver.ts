@@ -161,8 +161,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
 
   conversionRankFn: kotlinConversionRank,
-  resolveDependentReferences: (files, scopes) =>
-    resolveKotlinArgumentCalls(files, scopes, resolveKotlinExtensionCall),
+  resolveDependentReferences: (files, scopes, _workspace, allFilePaths) =>
+    resolveKotlinArgumentCalls(files, scopes, resolveKotlinExtensionCall, allFilePaths),
   resolveReceiverMember: resolveKotlinMember,
   resolveReceiverChainOwner: resolveKotlinNestedReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,

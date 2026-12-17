@@ -36,8 +36,12 @@ export function kotlinFactoryOrConstructor(
     if (member) return member.kind === 'resolved' ? member.definition : undefined;
   }
   const classes = bindings.filter(({ def }) => def.type === 'Class');
+  // The caller has already ruled out incompatible constructors. An
+  // applicable explicit import precedes functions from the same package.
+  const importedClass = classes.some(({ origin }) => origin === 'import');
   const functions = bindings.filter(
-    ({ def }) =>
+    ({ def, origin }) =>
+      !(importedClass && origin === 'namespace') &&
       (def.type === 'Function' || def.type === 'Method') &&
       !extensionReceiver(def, scopes) &&
       kotlinArityCompatibility(def, call) !== 'incompatible',
@@ -195,9 +199,10 @@ export function resolveKotlinArgumentCalls(
   files: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
   implicitCall: ImplicitCall,
+  allFilePaths: ReadonlySet<string>,
 ) {
   const replacements = new Map<string, readonly ReferenceSite[]>();
-  const integerTypes = kotlinIntegerTypes(files, scopes);
+  const integerTypes = kotlinIntegerTypes(files, scopes, allFilePaths);
   const loops = new Map<string, LoopSlot[]>();
   for (const file of files) {
     const data = file.captureSideChannel as KotlinCaptureSideChannel | undefined;
