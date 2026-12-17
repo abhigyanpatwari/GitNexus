@@ -98,7 +98,7 @@ const safeCalls = new Map<string, ReadonlySet<string>>();
 type ArgumentCalls = Readonly<Record<string, readonly string[]>>;
 const argumentCalls = new Map<
   string,
-  Pick<KotlinCaptureSideChannel, 'argumentCalls' | 'namedArgumentTypes'>
+  Pick<KotlinCaptureSideChannel, 'argumentCalls' | 'namedArgumentTypes' | 'receiverCalls'>
 >();
 const classAnnotations = createClassAnnotationFactStore();
 const springAopFacts = new Map<string, readonly KotlinSpringAopFact[]>();
@@ -140,6 +140,8 @@ export interface KotlinCaptureSideChannel {
   readonly memberExtensions?: KotlinMemberExtensions;
   /** Inner call ranges or loop:line:column origins, indexed by outer call and slot. */
   readonly argumentCalls?: ArgumentCalls;
+  /** Member call range to the exact call expression used as its receiver. */
+  readonly receiverCalls?: Readonly<Record<string, string>>;
   /** Source-order types kept apart from positional evidence until labels bind. */
   readonly namedArgumentTypes?: ArgumentCalls;
   /** Class annotation syntax collected by the existing scope traversal. */
@@ -215,12 +217,15 @@ export function setKotlinArgumentCalls(
   file: string,
   calls?: ArgumentCalls,
   named?: ArgumentCalls,
+  receivers?: KotlinCaptureSideChannel['receiverCalls'],
 ): void {
   const facts = {
     ...(calls && Object.keys(calls).length && { argumentCalls: calls }),
     ...(named && Object.keys(named).length && { namedArgumentTypes: named }),
+    ...(receivers && Object.keys(receivers).length && { receiverCalls: receivers }),
   };
-  if (facts.argumentCalls || facts.namedArgumentTypes) argumentCalls.set(file, facts);
+  if (facts.argumentCalls || facts.namedArgumentTypes || facts.receiverCalls)
+    argumentCalls.set(file, facts);
   else argumentCalls.delete(file);
 }
 
@@ -543,7 +548,12 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
   );
   setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinSafeCalls(parsed.filePath, data.safeCalls);
-  setKotlinArgumentCalls(parsed.filePath, data.argumentCalls, data.namedArgumentTypes);
+  setKotlinArgumentCalls(
+    parsed.filePath,
+    data.argumentCalls,
+    data.namedArgumentTypes,
+    data.receiverCalls,
+  );
   setKotlinOrdinaryGetters(
     parsed.filePath,
     Array.isArray(data.ordinaryGetters) ? data.ordinaryGetters : [],

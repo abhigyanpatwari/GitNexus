@@ -1,25 +1,33 @@
-import type {
-  BindingRef,
-  ParsedFile,
-  ReferenceSite,
-  SymbolDefinition,
-  TypeRef,
+import {
+  makeScopeId,
+  type BindingRef,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+  type TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
-import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import {
+  bindsTypeParameter,
+  findReceiverTypeBinding,
+  isClassLike,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { kotlinArityCompatibility } from './arity.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import {
   excludesCall,
   resolveKotlinClassifierFactory,
+  resolveKotlinCompanionCall,
   selectFactory,
 } from './classifier-factories.js';
 import { setKotlinNamedArgumentTypes } from './conversion-rank.js';
 import { KOTLIN_INT_REFERENCE, KOTLIN_LOCAL_INT } from './argument-types.js';
 import { extensionReceiver } from './receiver-binding.js';
 import { kotlinIntegerTypes, nullableIntegerType } from './integer-types.js';
+import { kotlinNominalType } from './nullable-heritage.js';
 
 // Box() and Box(1) may select a factory and a constructor respectively.
 // The package's functions are visible only after sibling and import binding.
@@ -65,6 +73,28 @@ export function kotlinFactoryOrConstructor(
   return fn;
 }
 
+// A classifier and a package function can share a name, even under an
+// import alias. Only try invoke when the classifier owns the call.
+export function kotlinClassifierCall(
+  claim: ReturnType<typeof lookupNameClaim>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (claim.scope?.kind !== 'Module') return;
+  const { bindings } = claim;
+  const classifier = bindings.find(({ def }) => isClassLike(def.type));
+  if (!classifier) return;
+  const companion = resolveKotlinCompanionCall([classifier], site, claim.scope.filePath, scopes);
+  if (bindings.length === 1) return companion;
+  // An inapplicable imported classifier still permits a sibling factory.
+  if (
+    companion &&
+    companion.kind !== 'inapplicable' &&
+    kotlinFactoryOrConstructor(bindings, site, scopes) === classifier.def
+  )
+    return companion;
+}
+
 type IntegerType = ReturnType<typeof kotlinIntegerTypes>;
 type ImplicitCall = (
   site: ReferenceSite,
@@ -81,7 +111,7 @@ function argumentCallType(
   // binding table. Use the same winner as the call itself.
   const factory = resolveKotlinClassifierFactory(call, scopes);
   if (factory)
-    return factory.kind === 'resolved'
+    return factory.kind === 'resolved' || factory.kind === 'implementation'
       ? factoryReturnType(factory.definition, scopes, integer)
       : '';
   const file = scopes.scopeTree.getScope(call.inScope)?.filePath;
@@ -102,8 +132,31 @@ function argumentCallType(
     claim.scope?.kind === 'Module' ? implicitCall : undefined,
   );
   if (!def) return '';
-  if (def.type === 'Class') return call.name === 'Int' ? integer(call.inScope) : call.name;
-  return factoryReturnType(def, scopes, integer);
+  if (def.type !== 'Class') return factoryReturnType(def, scopes, integer);
+  const companion = kotlinClassifierCall(claim, call, scopes);
+  if (!companion) return call.name === 'Int' ? integer(call.inScope) : call.name;
+  return companion.kind === 'implementation'
+    ? factoryReturnType(companion.definition, scopes, integer)
+    : '';
+}
+
+// Overloaded companion operators carry a separate annotation on each method.
+function operatorReturnType(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  integer: IntegerType,
+): string {
+  if (!def.returnType || !def.declarationRange) return '';
+  const scope = makeScopeId({
+    filePath: def.filePath,
+    range: def.declarationRange,
+    kind: 'Function',
+  });
+  const type = kotlinNominalType(def.returnType);
+  if (!type || type.includes('<') || bindsTypeParameter(scope, type.replace(/\?$/, ''), scopes))
+    return '';
+  if (type === 'Int?') return nullableIntegerType(integer(scope, true));
+  return type === 'Int' ? integer(scope, true) : type;
 }
 
 function factoryReturnType(
@@ -111,6 +164,7 @@ function factoryReturnType(
   scopes: ScopeResolutionIndexes,
   integer: IntegerType,
 ): string {
+  if (def.type === 'Method' && def.returnType) return operatorReturnType(def, scopes, integer);
   const module = scopes.moduleScopes.get(def.filePath);
   const name = def.qualifiedName;
   if (!module || !name) return '';
@@ -139,7 +193,13 @@ const receivers = new WeakMap<ReferenceSite, ReferenceSite>();
 
 // In A.B().f(), B and f share a start position. Index each file once,
 // using the actual B call for argument evidence, including named arguments.
-function linkReceiverCalls(sites: readonly ReferenceSite[]): void {
+function linkReceiverCalls(
+  sites: readonly ReferenceSite[],
+  companionScopes?: ScopeResolutionIndexes,
+  receiverCalls?: KotlinCaptureSideChannel['receiverCalls'],
+): void {
+  if (companionScopes && sites.some((site) => site.kind === 'call' && site.explicitReceiver))
+    linkCompanionReceivers(sites, companionScopes, receiverCalls);
   if (!sites.some((site) => site.receiverChain)) return;
   const key = (site: ReferenceSite) =>
     site.inScope + ':' + site.atRange.startLine + ':' + site.atRange.startCol;
@@ -157,6 +217,48 @@ function linkReceiverCalls(sites: readonly ReferenceSite[]): void {
 
 export function kotlinReceiverCall(site: ReferenceSite): ReferenceSite | undefined {
   return receivers.get(site);
+}
+
+// In Make(x).next().end(), only next has Make(x) as its receiver.
+// For a local variable, match the end of its initializer instead.
+function linkCompanionReceivers(
+  sites: readonly ReferenceSite[],
+  scopes: ScopeResolutionIndexes,
+  receiverCalls: KotlinCaptureSideChannel['receiverCalls'],
+) {
+  const calls = new Map<string, ReferenceSite>();
+  const ends = new Map<string, ReferenceSite>();
+  for (const site of sites) {
+    if (site.kind !== 'call' || site.callForm !== 'free') continue;
+    const claim = lookupNameClaim(site.inScope, site.name, scopes, {
+      purpose: 'value',
+      callee: true,
+      position: site.atRange,
+    });
+    if (kotlinClassifierCall(claim, site, scopes)?.kind !== 'implementation') continue;
+    const { endLine, endCol } = site.atRange;
+    calls.set(sourceRangeKey(site.atRange), site);
+    ends.set(site.inScope + ':' + endLine + ':' + endCol, site);
+  }
+  if (!calls.size) return;
+  const initializer = (site: ReferenceSite, name: string) => {
+    const binding = findReceiverTypeBinding(site.inScope, name, scopes, { position: site.atRange });
+    const range = binding?.bindingRange;
+    if (!binding || !range) return;
+    const call = ends.get(binding.declaredAtScope + ':' + range.endLine + ':' + range.endCol);
+    if (call && binding.rawName === call.name) return call;
+  };
+  for (const site of sites) {
+    if (site.kind !== 'call' || !site.explicitReceiver || site.receiverChain) continue;
+    const receiver = receiverCalls?.[sourceRangeKey(site.atRange)];
+    const call = receiver ? calls.get(receiver) : initializer(site, site.explicitReceiver.name);
+    if (call) receivers.set(site, call);
+  }
+}
+
+export function kotlinCompanionReceiver(site: ReferenceSite) {
+  const call = receivers.get(site);
+  if (call?.callForm === 'free') return { name: call.name, range: call.atRange };
 }
 
 // Import propagation refines the loop binding after argument sites have
@@ -204,6 +306,12 @@ export function resolveKotlinArgumentCalls(
   const replacements = new Map<string, readonly ReferenceSite[]>();
   const integerTypes = kotlinIntegerTypes(files, scopes, allFilePaths);
   const loops = new Map<string, LoopSlot[]>();
+  const hasOperators = files.some((file) =>
+    (file.captureSideChannel as KotlinCaptureSideChannel | undefined)?.classifiers?.some(
+      ([, shapes]) => shapes.some((shape) => shape.invokeAt),
+    ),
+  );
+  const companionScopes = hasOperators ? scopes : undefined;
   for (const file of files) {
     const data = file.captureSideChannel as KotlinCaptureSideChannel | undefined;
     const sources = data?.argumentCalls;
@@ -213,7 +321,7 @@ export function resolveKotlinArgumentCalls(
       !named &&
       !file.referenceSites.some((site) => site.argumentTypes?.some(needsIntegerBinding))
     ) {
-      linkReceiverCalls(file.referenceSites);
+      linkReceiverCalls(file.referenceSites, companionScopes, data?.receiverCalls);
       continue;
     }
     const calls = new Map<string, ReferenceSite>();
@@ -249,7 +357,7 @@ export function resolveKotlinArgumentCalls(
       }
       return { ...site, argumentTypes };
     });
-    linkReceiverCalls(sites);
+    linkReceiverCalls(sites, companionScopes, data?.receiverCalls);
     replacements.set(file.filePath, sites);
   }
   if (loops.size)

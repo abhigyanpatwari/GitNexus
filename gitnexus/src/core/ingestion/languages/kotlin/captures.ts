@@ -7,6 +7,7 @@ import { kotlinIndexValues, simpleValue } from './index-values.js';
 import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
 import {
   collectKotlinClassifier,
+  kotlinCompanionReturnType,
   setKotlinClassifierEntries,
   type KotlinClassifierEntry,
 } from './classifier-factories.js';
@@ -18,6 +19,7 @@ import {
 import {
   nodeIfType,
   nodeToCapture,
+  sourceRangeKey,
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
@@ -27,6 +29,7 @@ import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { isKotlinCheckedReceiver, isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
 import { canonicalName } from './identifiers.js';
+import { kotlinReadProjection } from './nullable-heritage.js';
 import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
@@ -203,6 +206,7 @@ export function emitKotlinScopeCaptures(
   const safeCalls: string[] = [];
   const memberExtensions: KotlinMemberExtensions = {};
   const argumentCalls: Record<string, string[]> = {};
+  const receiverCalls: Record<string, string> = {};
   const namedArgumentTypes: Record<string, string[]> = {};
   const springMemberCallNodeIds = new Set<number>();
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
@@ -552,6 +556,13 @@ export function emitKotlinScopeCaptures(
       if (fnNode !== null) {
         captureExtensionConstraints(grouped, fnNode);
         const name = groupedNodes['@declaration.name'];
+        const result = kotlinCompanionReturnType(fnNode);
+        if (result)
+          grouped['@declaration.return-type'] = syntheticCapture(
+            '@declaration.return-type',
+            fnNode,
+            result,
+          );
         if (name && fnNode.parent?.type === 'class_body' && extensionReceiverNode(fnNode))
           memberExtensions[declarationPosition(grouped['@declaration.name'].range)] =
             declarationVisibility(fnNode);
@@ -651,6 +662,9 @@ export function emitKotlinScopeCaptures(
     const member = grouped['@reference.call.member'];
     if (member) {
       const receiver = groupedNodes['@reference.receiver'];
+      const capture = grouped['@reference.receiver'];
+      if (capture && receiver?.type === 'call_expression')
+        receiverCalls[sourceRangeKey(member.range)] = sourceRangeKey(capture.range);
       const type = simpleValue(receiver);
       if (type) literalReceivers[literalReceiverKey(member.range)] = type;
       if (
@@ -672,7 +686,7 @@ export function emitKotlinScopeCaptures(
   );
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
-  setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes);
+  setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes, receiverCalls);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);
@@ -2389,7 +2403,8 @@ export function kotlinContainerElementType(
 // Reading a projected standard collection yields its upper bound.
 // A star nested in a Map.Entry or another application stays a projection.
 function projectedElement(type: string | undefined) {
-  return type === '*' ? 'Any?' : (type ?? null);
+  const value = kotlinReadProjection(type);
+  return value === '*' ? 'Any?' : (value ?? null);
 }
 
 function parseKotlinGeneric(text: string): { base: string; args: string[] } | null {

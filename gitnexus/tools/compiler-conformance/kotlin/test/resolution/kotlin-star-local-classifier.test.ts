@@ -423,12 +423,12 @@ describe('Kotlin classifier worker facts', () => {
       ],
       7: [
         { min: 0, max: 0, names: [] },
-        { min: 1, max: 1, names: ['value'], invokeAt: '7:41' },
+        { min: 1, max: 1, names: ['value'], parameterTypes: ['Int'], invokeAt: '7:41' },
       ],
       8: [{ min: 0, max: 0, names: [] }],
       9: [],
       10: [{ min: 1, max: 1, names: ['id'], parameterTypes: ['Int'] }],
-      11: [{ min: 1, max: 1, names: ['code'], invokeAt: '11:42' }],
+      11: [{ min: 1, max: 1, names: ['code'], parameterTypes: ['Int'], invokeAt: '11:42' }],
       12: [],
       13: [{ min: 0, max: 1, names: ['size'], parameterTypes: ['Int'] }],
     });
@@ -440,3 +440,104 @@ describe('Kotlin classifier worker facts', () => {
     expect(getKotlinClassifierEntries(file)).toEqual([]);
   });
 });
+
+it('selects sealed companion operators ahead of wildcard factories on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Factory.kt': `package makers
+fun Token(code: Int) = code
+fun Token() = 123
+fun Plain() = 0`,
+      'Use.kt': `package app
+import makers.*
+sealed class Token {
+    companion object { operator fun invoke(label: String): String = label }
+}
+sealed class Plain
+fun text() = Token("red")
+fun number() = Token(2)
+fun fallback() = Token()
+fun plain() = Plain()`,
+    },
+    [
+      'Function:Use.kt:fallback#0 -> Function:Factory.kt:Token#0',
+      'Function:Use.kt:number#0 -> Function:Factory.kt:Token#1~Int',
+      'Function:Use.kt:plain#0 -> Function:Factory.kt:Plain#0',
+      'Function:Use.kt:text#0 -> Method:Use.kt:Token.invoke#1',
+    ],
+  );
+}, 120_000);
+
+it('propagates the selected sealed companion result into enclosing calls and aliases', async () => {
+  await assertCachedCalls(
+    {
+      'Event.kt': `package direct
+sealed class Event {
+    companion object {
+        operator fun invoke(label: String): String = label
+        operator fun invoke(code: Int): Int = code
+    }
+}
+fun Event(enabled: Boolean): Boolean = enabled
+fun consume(v: Int) = 1
+fun consume(v: String) = 2
+fun consume(v: Event) = 3
+fun consume(v: Boolean) = 4
+fun flag() = consume(Event(true))
+fun text() = consume(Event("red"))
+fun number() = consume(Event(4))
+fun named() = consume(Event(label = "blue"))`,
+      'Use.kt': `package client
+import direct.Event as Signal
+fun explicit() = Signal("ok")
+fun integer() = Signal(1)
+fun flag() = Signal(false)
+fun invalid() = Signal()
+fun wrong() = Signal(size = 1)`,
+    },
+    [
+      'Function:Event.kt:flag#0 -> Function:Event.kt:Event#1~Boolean',
+      'Function:Event.kt:flag#0 -> Function:Event.kt:consume#1~Boolean',
+      'Function:Event.kt:named#0 -> Function:Event.kt:consume#1~String',
+      'Function:Event.kt:named#0 -> Method:Event.kt:Event.invoke#1~String',
+      'Function:Event.kt:number#0 -> Function:Event.kt:consume#1~Int',
+      'Function:Event.kt:number#0 -> Method:Event.kt:Event.invoke#1~Int',
+      'Function:Event.kt:text#0 -> Function:Event.kt:consume#1~String',
+      'Function:Event.kt:text#0 -> Method:Event.kt:Event.invoke#1~String',
+      'Function:Use.kt:explicit#0 -> Method:Event.kt:Event.invoke#1~String',
+      'Function:Use.kt:flag#0 -> Function:Event.kt:Event#1~Boolean',
+      'Function:Use.kt:integer#0 -> Method:Event.kt:Event.invoke#1~Int',
+    ],
+  );
+}, 120_000);
+
+it('dispatches on the sealed companion result for immediate and assigned receivers', async () => {
+  await assertCachedCalls(
+    {
+      'Make.kt': `package demo
+class Receipt { fun persist() = 2 }
+class Response {
+    fun persist() = 0
+    fun next(): Receipt = Receipt()
+}
+sealed class Make {
+    companion object { operator fun invoke(x: String): Response = Response() }
+    fun persist() = 1
+}
+fun chain() = Make("ok").next().persist()
+fun direct() = Make("ok").persist()
+fun local() { val obj = Make("ok"); obj.persist() }`,
+    },
+    [
+      'Function:Make.kt:chain#0 -> Method:Make.kt:Make.invoke#1',
+      'Function:Make.kt:chain#0 -> Method:Make.kt:Receipt.persist#0',
+      'Function:Make.kt:chain#0 -> Method:Make.kt:Response.next#0',
+      'Function:Make.kt:direct#0 -> Method:Make.kt:Make.invoke#1',
+      'Function:Make.kt:direct#0 -> Method:Make.kt:Response.persist#0',
+      'Function:Make.kt:local#0 -> Method:Make.kt:Make.invoke#1',
+      'Function:Make.kt:local#0 -> Method:Make.kt:Response.persist#0',
+      'Method:Make.kt:Make.invoke#1 -> Class:Make.kt:Response',
+      'Method:Make.kt:Response.next#0 -> Class:Make.kt:Receipt',
+    ],
+  );
+}, 120_000);

@@ -58,7 +58,11 @@ import { attachKotlinSpringNonHttpHandlerMetadata } from './spring-non-http-hand
 import { attachKotlinSpringConfigBindings } from './spring-config-bindings.js';
 import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
 import { kotlinConversionRank } from './conversion-rank.js';
-import { bindKotlinLoopArguments, resolveKotlinArgumentCalls } from './argument-calls.js';
+import {
+  bindKotlinLoopArguments,
+  resolveKotlinArgumentCalls,
+  kotlinCompanionReceiver,
+} from './argument-calls.js';
 import {
   bindKotlinIterableArguments,
   resolveKotlinExtensionCall,
@@ -165,6 +169,7 @@ export const kotlinScopeResolver: ScopeResolver = {
     resolveKotlinArgumentCalls(files, scopes, resolveKotlinExtensionCall, allFilePaths),
   resolveReceiverMember: resolveKotlinMember,
   resolveReceiverChainOwner: resolveKotlinNestedReceiver,
+  receiverCallSite: kotlinCompanionReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,
   resolveUnqualifiedCall: (site, scopes, model) =>
     resolveKotlinClassifierFactory(site, scopes) ?? resolveKotlinFreeCall(site, scopes, model),

@@ -1278,3 +1278,59 @@ fun wrong(xs: Rows<Item, *>) { for (v in xs) v.text() }`,
     ],
   );
 }, 120_000);
+
+it('reads projected loop elements at the accessible upper type on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Rows.kt': `package loop
+open class Account { fun base() = 0 }
+class User : Account() { fun mark() = 1 }
+class Rows<T> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }
+class Bounded<T : Account> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }
+fun User.read() = 2
+fun asUser(xs: Rows<out User>) { for (v in xs) v.mark() }
+fun ext(xs: Rows<out User>) { for (v in xs) v.read() }
+fun maybe(xs: Rows<out User?>) { for (v in xs) v?.mark() }
+fun bound(xs: Bounded<in User>) { for (v in xs) v.base() }
+fun fromList(xs: MutableList<out User>) { for (v in xs) v.mark() }
+fun fromMap(xs: MutableMap<Int, out User>) { for (v in xs.values) v.mark() }`,
+      'Invalid.kt': `package loop
+fun unsafe(xs: Rows<in User>) { for (v in xs) v.mark() }
+fun hidden(xs: Bounded<in User>) { for (v in xs) v.mark() }
+fun list(xs: MutableList<in User>) { for (v in xs) v.mark() }`,
+    },
+    [
+      'Function:Rows.kt:asUser#1~Rows -> Method:Rows.kt:User.mark#0',
+      'Function:Rows.kt:bound#1~Bounded -> Method:Rows.kt:Account.base#0',
+      'Function:Rows.kt:ext#1~Rows -> Function:Rows.kt:read#0~receiver:User',
+      'Function:Rows.kt:fromList#1~MutableList -> Method:Rows.kt:User.mark#0',
+      'Function:Rows.kt:fromMap#1~MutableMap -> Method:Rows.kt:User.mark#0',
+      'Function:Rows.kt:maybe#1~Rows -> Method:Rows.kt:User.mark#0',
+    ],
+  );
+}, 120_000);
+
+it('looks up projected elements and upper bounds in their respective scopes', async () => {
+  await assertCachedCalls(
+    {
+      'Defs.kt': `package lib
+class User { fun go() = 123 }
+open class Account { fun base() = 1 }
+class Bound<T : Account> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }
+class Rows<T> : Iterable<T> { override fun iterator(): Iterator<T> = TODO() }`,
+      'Use.kt': `package client
+import lib.Bound
+import lib.Rows
+class Account { fun base() = 3 }
+class User : lib.Account() { fun go() = 4 }
+fun fromBound(r: Bound<in User>) { for (v in r) v.base() }
+fun fromOut(r: Rows<out User>) { for (v in r) v.go() }
+fun fromQualified(r: Rows<out lib.User>) { for (v in r) v.go() }`,
+    },
+    [
+      'Function:Use.kt:fromBound#1~Bound -> Method:Defs.kt:Account.base#0',
+      'Function:Use.kt:fromOut#1~Rows -> Method:Use.kt:User.go#0',
+      'Function:Use.kt:fromQualified#1~Rows -> Method:Defs.kt:User.go#0',
+    ],
+  );
+}, 120_000);

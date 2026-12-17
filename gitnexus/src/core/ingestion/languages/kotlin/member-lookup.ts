@@ -28,7 +28,11 @@ import {
   kotlinNamedArgumentTypes,
   kotlinOverloadArguments,
 } from './conversion-rank.js';
-import { kotlinFactoryOrConstructor, kotlinReceiverCall } from './argument-calls.js';
+import {
+  kotlinClassifierCall,
+  kotlinFactoryOrConstructor,
+  kotlinReceiverCall,
+} from './argument-calls.js';
 import { kotlinArityCompatibility } from './arity.js';
 import { excludesCall, kotlinNestedResult } from './classifier-factories.js';
 import { isKotlinSafeCall, kotlinLiteralReceiver } from './capture-side-channel.js';
@@ -888,7 +892,10 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   if (lexical && !skippedLocal) return;
   const member = lexical ? undefined : resolveKotlinExtensionCall(site, scopes, model);
   if (member) return member;
-  return selectKotlinBinding(claim, site, scopes, skippedLocal);
+  return (
+    kotlinClassifierCall(claim, site, scopes) ??
+    selectKotlinBinding(claim, site, scopes, skippedLocal)
+  );
 };
 
 function selectKotlinBinding(

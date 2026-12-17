@@ -112,3 +112,22 @@ for (const testCase of CASES) {
     });
   });
 }
+
+it('uses the result of a nested sealed companion on replay', async () => {
+  await assertCachedCalls(
+    {
+      'Nested.kt': `package nested
+class Result { fun save() = 1 }
+class Outer {
+    sealed class Token {
+        companion object { operator fun invoke(text: String): Result = Result() }
+    }
+}
+fun nested() = Outer.Token("go").save()`,
+    },
+    [
+      'Function:Nested.kt:nested#0 -> Method:Nested.kt:Result.save#0',
+      'Method:Nested.kt:Token.invoke#1 -> Class:Nested.kt:Result',
+    ],
+  );
+}, 120_000);

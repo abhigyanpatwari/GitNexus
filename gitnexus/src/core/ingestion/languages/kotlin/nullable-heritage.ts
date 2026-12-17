@@ -79,6 +79,13 @@ export function kotlinNullableTypePattern(type: string): RegExp | undefined {
   return type.includes('?') && kotlinNominalType(type) !== null ? nullableNames : undefined;
 }
 
+// An out projection supplies the readable type. An in projection only
+// promises the declared upper bound, just like a star on a read.
+export function kotlinReadProjection(argument: string | undefined) {
+  if (argument && /^in\s/u.test(argument)) return '*';
+  return argument?.replace(/^out\s+/u, '');
+}
+
 // A star in the element position reads as its upper bound. Follow direct
 // bounds (B : A) before substituting nested arguments (B : List<A>).
 function elementBound(
@@ -87,12 +94,12 @@ function elementBound(
   supplied: readonly string[] | undefined,
 ) {
   let type = kotlinNominalType(formal);
-  if (!supplied?.includes('*')) return type;
+  if (!supplied?.length) return type;
   const seen = new Set<number>();
   while (type) {
     const key = type.replace(/\?$/, '');
     const slot = parameters.findIndex((p) => p.name === key);
-    if (slot < 0 || supplied[slot] !== '*') return type;
+    if (slot < 0 || kotlinReadProjection(supplied[slot]) !== '*') return type;
     if (seen.has(slot)) return;
     seen.add(slot);
     // The implicit bound is the standard type even when a parameter is named Any.
@@ -117,7 +124,9 @@ export function kotlinIterableElement(
     const key = name.replace(/\?$/, '').trimEnd();
     const slot = parameters.findIndex((p) => p.name === key);
     if (slot < 0) return name;
-    const value = supplied?.[slot];
+    const argument = supplied?.[slot];
+    // Only the element itself is read here. Keep projections inside e.g. Box<T>.
+    const value = name === type ? kotlinReadProjection(argument) : argument;
     if (!value) {
       missing = true;
       return name;

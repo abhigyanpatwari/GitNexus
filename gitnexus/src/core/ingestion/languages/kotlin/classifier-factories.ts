@@ -46,7 +46,6 @@ import {
 type ConstructorArity = {
   readonly min: number;
   readonly invokeAt?: string;
-  readonly invokeResult?: string;
   readonly parameterTypes?: readonly string[];
   readonly names?: readonly string[];
   readonly requiredNames?: readonly string[];
@@ -110,18 +109,19 @@ function isCompanionInvoke(member: SyntaxNode): boolean {
   return modifiers?.namedChildren.some((modifier) => modifier.text === 'operator') ?? false;
 }
 
-function companionArities(
-  body: SyntaxNode | undefined,
-  nested: boolean,
-): ConstructorArity[] | undefined {
+export function kotlinCompanionReturnType(fn: SyntaxNode) {
+  if (fn.parent?.parent?.type === 'companion_object' && isCompanionInvoke(fn))
+    return kotlinMethodConfig.extractReturnType?.(fn);
+}
+
+function companionArities(body: SyntaxNode | undefined): ConstructorArity[] | undefined {
   const companion = body?.namedChildren.find((child) => child.type === 'companion_object');
   // Inherited or delegated invoke signatures need information from other classes.
   if (companion?.namedChildren.some((child) => child.type === 'delegation_specifier')) return;
   const members = companion?.namedChildren.find((child) => child.type === 'class_body');
   return (members?.namedChildren ?? []).filter(isCompanionInvoke).map((fn) => ({
-    ...constructorArity(fn, kotlinParameters(fn)),
+    ...constructorArity(fn, kotlinParameters(fn), true),
     invokeAt: `${fn.startPosition.row + 1}:${fn.startPosition.column}`,
-    ...(nested && { invokeResult: kotlinMethodConfig.extractReturnType?.(fn) }),
   }));
 }
 
@@ -136,20 +136,21 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   const body = node.namedChildren.find(
     (child) => child.type === 'class_body' || child.type === 'enum_class_body',
   );
-  const companion = companionArities(body, nested);
+  const companion = companionArities(body);
   if (!companion) return;
   // Enum entries alone can call their constructor. An enum companion can
   // still supply invoke. Annotation classes have callable constructors.
   if (node.children.some((child) => child.type === 'enum')) return companion;
-  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers')?.text ?? '';
   if (node.children.some((child) => child.type === 'interface')) {
     if (isKotlinFunInterface(node))
       companion.push({ min: 1, max: 1, names: ['function'], sam: true });
     return companion;
   }
-  // Kotlin still selects matching abstract constructors and then diagnoses
-  // instantiation. An inapplicable abstract signature permits a lower-tier factory.
-  if (/\bsealed\b/u.test(modifiers)) return;
+  // A sealed constructor is only available for delegation. Kotlin still
+  // selects ordinary abstract constructors before diagnosing instantiation.
+  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
+  if (modifiers?.namedChildren.some((m) => m.type === 'class_modifier' && m.text === 'sealed'))
+    return companion;
   const primary = node.namedChildren.find((child) => child.type === 'primary_constructor');
   const secondary =
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
@@ -361,25 +362,33 @@ export function resolveKotlinClassifierFactory(
     callee: true,
   });
   if (claim.scope?.kind !== 'Module' || !claim.bindings.length) return;
-  const invokes = companionCandidates(claim.bindings, site, file, scopes);
-  if (!invokes) return;
-  if (invokes.length) {
-    const selected = selectFactory(invokes, site);
-    if (selected.kind === 'resolved') {
-      // The written name denotes the classifier, not a rename of invoke.
-      return {
-        kind: 'implementation',
-        definition: selected.definition,
-        commonReturnSource: selected.definition,
-        candidateIds: claim.bindings.map(({ def }) => def.nodeId),
-      };
-    }
-    if (selected.kind !== 'inapplicable') return selected;
-  }
+  const companion = resolveKotlinCompanionCall(claim.bindings, site, file, scopes);
+  if (companion?.kind !== 'inapplicable') return companion;
   return selectFactory(
     candidates.map((ref) => ref.def),
     site,
   );
+}
+
+export function resolveKotlinCompanionCall(
+  bindings: readonly BindingRef[],
+  site: ReferenceSite,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+): UnqualifiedCallResolution | undefined {
+  const invokes = companionCandidates(bindings, site, file, scopes);
+  if (!invokes) return;
+  if (!invokes.length)
+    return { kind: 'inapplicable', candidateIds: bindings.map(({ def }) => def.nodeId) };
+  const selected = selectFactory(invokes, site);
+  if (selected.kind !== 'resolved') return selected;
+  // The written name denotes the classifier, even when invoke runs.
+  return {
+    kind: 'implementation',
+    definition: selected.definition,
+    commonReturnSource: selected.definition,
+    candidateIds: bindings.map(({ def }) => def.nodeId),
+  };
 }
 
 // A possible constructor or missing declaration keeps the classifier in
@@ -435,9 +444,7 @@ export function kotlinNestedResult(
   if (choice.kind !== 'resolved') return;
   const { filePath, declarationRange: range } = choice.definition;
   if (!range) return;
-  const result = shapes.find(
-    (shape) => shape.invokeAt === declarationPosition(range),
-  )?.invokeResult;
+  const result = choice.definition.returnType;
   if (!result) return;
   const scope = makeScopeId({ filePath, range, kind: 'Function' });
   return findClassBindingInScope(scope, result, scopes, undefined, {

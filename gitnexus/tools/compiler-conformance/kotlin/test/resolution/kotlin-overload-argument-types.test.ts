@@ -853,3 +853,27 @@ fun named(n: Int) = pick2(n)`,
     ],
   );
 }, 120_000);
+
+it('binds reordered labels by name and disallows positional values after a skipped default', async () => {
+  await assertCachedCalls(
+    {
+      'Named.kt': `package named
+fun f(first: String, second: Int) = first
+fun f(first: Int, second: String) = second
+fun str() = f(second = 1, first = "x")
+fun num() = f(second = "x", first = 1)
+fun order(n: Int, s: String) = f(first = n, second = s)
+fun g(a: Int = 0, b: Int, c: Int) = a + b + c
+fun skipped() = g(b = 2, c = 3)
+fun forward() = g(a = 1, 2, 3)
+fun invalid() = g(b = 2, 3)`,
+    },
+    [
+      'Function:Named.kt:forward#0 -> Function:Named.kt:g#3~Int,Int,Int',
+      'Function:Named.kt:num#0 -> Function:Named.kt:f#2~Int,String',
+      'Function:Named.kt:order#2~Int,String -> Function:Named.kt:f#2~Int,String',
+      'Function:Named.kt:skipped#0 -> Function:Named.kt:g#3~Int,Int,Int',
+      'Function:Named.kt:str#0 -> Function:Named.kt:f#2~String,Int',
+    ],
+  );
+}, 120_000);
